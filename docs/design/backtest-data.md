@@ -1,0 +1,189 @@
+# 回测历史数据结构设计
+
+本文档定义 QSuite 沪深日线回测清洗后落地的业务数据结构、历史交易制度规则、数据不变量及本地 Parquet 物理存储规范。数据源选型与抓取清洗实现另行设计。
+
+## 设计状态与变更约定
+
+本文档记录当前阶段确定的数据模型，并非不可变更。后续在数据抓取清洗或回测引擎开发过程中，若发现业务数据结构或底层存储格式需要调整，应先提出修改建议与原因，**经用户确认后再修改文档与代码**。
+
+## 适用范围与建模原则
+
+### 品种与场景范围
+
+面向沪深市场日线级量价交易与指数成分选股，覆盖三类品种（不包含北交所股票及北交所相关指数）：
+
+- **沪深A股**：上交所、深交所的主板、创业板、科创板股票（含已退市股票）。
+- **场内 ETF**：上交所、深交所上市的交易型开放式指数基金（含已终止上市/清盘基金）。
+- **沪深宽基指数**：用于业绩基准对比、大盘择时及历史成分股池还原的指数。
+
+### 建模原则
+
+1. **原始事实与动态复权分离**：只存储未复权的真实成交价与客观权益事件；连续复权价格在回测观察日按需折算，避免未来函数及每次除权重写历史数据。
+2. **时变状态带日期记录**：停牌、风险状态、涨跌停边界和指数成分归属均随时间变化，按交易日或生效区间保存，不放入静态证券档案。
+3. **交易制度在清洗阶段固化**：最小变动价位、申报数量约束、结算周期及当日涨跌停价在清洗入库时确定，回测引擎直接消费确定字段，不内嵌历史规则变迁逻辑。
+
+## 业务数据结构
+
+清洗后的数据由 6 个业务实体组成。沪深A股和场内 ETF 作为可交易证券，共用基础档案、日度行情与权益事件结构；宽基指数使用指数行情与历史成分股结构。
+
+### 1. `TradingCalendar`（交易日历）
+
+定义离散交易时间轴，用于推进回测时钟、定位相邻交易日及处理 `T+1` 持仓解锁。沪、深两市共用同一套开市日历。
+
+- **主键**：`trade_date`
+- **字段**：严格递增的开市日期 `trade_date`。
+
+### 2. `SecurityInfo`（证券基础档案）
+
+描述证券从上市到退市的固有身份与交易制度参数。必须包含已退市股票及已清盘摘牌 ETF，以消除幸存者偏差。
+
+- **主键**：`security_id`
+
+| 字段 | 含义与约束 |
+| --- | --- |
+| `security_id` | 统一证券标识（如 `600000.SH`、`000001.SZ`、`510300.SH`、`000300.SH`）。 |
+| `security_type` | `Stock`（股票）、`ETF`（场内 ETF）或 `Index`（指数）。 |
+| `exchange` | `SSE`（上交所）或 `SZSE`（深交所）。 |
+| `board` | 主板（`Main`）、创业板（`ChiNext`）、科创板（`STAR`）、`ETF` 或 `Index`。 |
+| `display_name` | 当前简称，仅用于展示，不作为历史状态判断依据。 |
+| `list_date` | 上市日期。 |
+| `delist_date` | 退市或终止上市摘牌生效日（须晚于 `list_date`，允许为非交易自然日），在市证券为空。 |
+| `tick_size` | 最小变动价位（`Stock` 为 `0.01` 元，`ETF` 为 `0.001` 元；仅可交易证券有效，指数为空，下同）。 |
+| `min_order_qty` | 买入最小申报数量（主板/创业板股票及场内 ETF 为 `100`，科创板股票为 `200`）。 |
+| `order_qty_step` | 买入申报递增步长（主板/创业板股票及场内 ETF 为 `100`，科创板股票为 `1`；卖出不足最小单位的零股须一次性申报，由撮合层统一处理）。 |
+| `settlement_cycle` | 回转交收制度，`T+1`（全部 A股、A股股票型 ETF）或 `T+0`（跨境、债券、黄金/商品、货币类 ETF）。 |
+| `fee_type` | 费率类别，区分股票费率组（含卖出印花税、过户费与佣金）与 ETF 费率组（免印花税与过户费，仅收佣金）。 |
+
+### 3. `DailyBar`（可交易证券日度行情）
+
+记录单只股票或场内 ETF 在单个交易日的行情与可交易性边界。
+
+- **主键**：`(security_id, trade_date)`
+- **覆盖约束**：可交易证券在左闭右开区间 `[list_date, delist_date)`（若 `list_date` 早于日历起点则自日历首日起）内的**每个交易日均保留一条记录**；摘牌生效日当天及之后不保留日线。全天停牌日显式保留记录并标记停牌，用于在数据校验时区分真实停牌与源数据漏采。
+
+| 字段 | 含义与约束 |
+| --- | --- |
+| `security_id` | 对应 `SecurityInfo` 中的可交易证券标识。 |
+| `trade_date` | 交易日期。 |
+| `pre_close` | 交易所官方前收盘价（除权除息日为官方除权参考价），未复权，单位元。 |
+| `open`、`high`、`low`、`close` | 当日开、高、低、收真实成交价，未复权，单位元，精度与 `tick_size` 一致。 |
+| `volume` | 当日成交量，统一折算为**股**（股票）或**份**（ETF）。 |
+| `amount` | 当日成交额，单位元。 |
+| `trade_status` | 当日交易状态，区分正常交易（`Trading`）与全天停牌（`Suspended`）。 |
+| `risk_status` | 三态枚举：`Normal`（正常）、`ST`（风险警示，含 ST 与 \*ST）、`Delisting`（退市整理期）；ETF 恒为 `Normal`。 |
+| `has_price_limit` | 当日是否设涨跌幅限制（新股无涨跌幅限制期、退市整理期首日及历史特殊制度日为 `false`）。 |
+| `limit_up`、`limit_down` | 清洗阶段按当日板块规则、`risk_status`、`pre_close` 及 `tick_size` 舍入计算的涨跌停价；`has_price_limit` 为 `false` 时置 `0` 且不限制成交价。 |
+
+### 4. `CorporateAction`（除权除息与份额变动）
+
+稀疏事件，仅在发生现金分红、送转股、配股/缩扩股等除权事件及 ETF 份额拆分或逆向合并的生效日存在记录，同时用于账户权益记账和连续复权折算。
+
+- **主键**：`(security_id, ex_date)`
+
+| 字段 | 含义与约束 |
+| --- | --- |
+| `security_id` | 可交易证券标识。 |
+| `ex_date` | 除权除息或份额折算生效日。 |
+| `cash_dividend_per_unit` | 每股/每份税前现金分红（元），无派现为 `0`。 |
+| `share_multiplier` | 份额乘数，无份额变动为 `1.0`（如 10 送转 5 为 `1.5`，ETF 1 拆 2 为 `2.0`，ETF 2 合 1 为 `0.5`；配股等非分红除权按等值正股折算为 `close(t-1) / pre_close(t)`）。 |
+| `cum_adj_factor` | 自上市首日（基准 `1.0`）起的累计后复权因子，在每个生效日按 $F(t) = F(t-1) \times \text{close}(t-1) / \text{pre\_close}(t)$ 四舍五入至 10 位小数递推，自 `ex_date` 起生效直至下次权益变动。 |
+
+- **账户简化记账口径**：在 `ex_date` 开盘前直接入账，暂不计差异化红利税：
+  - 现金增加：$\Delta \text{cash} = \text{qty} \times \text{cash\_dividend\_per\_unit}$
+  - 持仓数量更新：$\text{new\_qty} = \lfloor \text{qty} \times \text{share\_multiplier} \rfloor$；若逆向合并产生不足 1 份的碎股，按 $(\text{qty} \times \text{share\_multiplier} - \text{new\_qty}) \times \text{pre\_close}(t)$ 折算现金退回账户。
+- **定点前复权折算**：撮合与资金扣减一律使用 `DailyBar` 的真实价格；策略计算连续量价指标时，在观察日 $T$ 对历史日 $t \le T$ 使用各自生效的累计后复权因子 $F(\cdot)$（以 `i128` 作为中间精度）动态计算：
+  $$P_{\text{adj}}(t; T) = P_{\text{raw}}(t) \times \frac{F(t)}{F(T)}$$
+
+### 5. `IndexDailyBar`（指数日度行情）
+
+保存沪深宽基指数日线，用于业绩基准对比与大盘量价信号计算。
+
+- **主键**：`(index_id, trade_date)`（`index_id` 对应 `SecurityInfo` 中 `security_type = Index` 的标识）
+- **字段**：`index_id`、`trade_date`、`pre_close`、`open`、`high`、`low`、`close`、`volume`、`amount`。
+
+### 6. `IndexConstituent`（指数历史成分股）
+
+记录宽基指数成分股的纳入与剔除历史，用于还原任意历史交易日的真实成分股池。
+
+- **主键**：`(index_id, security_id, in_date)`
+- **字段**：`index_id`、`security_id`、`in_date`（纳入生效日）、`out_date`（剔除生效日，仍在成分内为空）。交易日 $t$ 的有效成分满足左闭右开条件：`in_date <= t` 且（`out_date` 为空或 `t < out_date`）。
+- **换股吸收合并过渡期口径**：当原成分股因被换股吸收合并先行终止上市、合并方新股稍后挂牌上市时，空窗期内二级市场客观上仅有 `N - 1` 只在市成分股，保留真实的在市样本集合，自合并方新股上市日起补入恢复额定样本数。
+
+## 涨跌停制度与清洗校验约束
+
+### 1. 涨跌停历史制度与定点舍入规则
+
+涨跌停价按十进制四舍五入（`ROUND_HALF_UP`，禁止使用二进制浮点乘法或银行家舍入）对齐至证券的 `tick_size`：
+
+- **无涨跌幅限制日**（`has_price_limit = false`，`limit_up = 0`，`limit_down = 0`）：
+  1. `1996-12-16` 之前的所有交易日；
+  2. 科创板（`2019-07-22` 起）、创业板注册制（`2020-08-24` 起）及主板全面注册制（`2023-04-10` 起上市新股）上市后的前 5 个交易日；
+  3. 其他时期股票上市首日（第 1 个交易日）；
+  4. 退市整理期首个正常交易日（`2021-07-01` 前整理期最长 30 个交易日，之后最长 15 个交易日）；
+  5. 股改复牌、重整/恢复上市及早期 PT 股等交易所不设涨跌幅限制的历史特殊制度日（须经多源交叉核实后显式标记）。
+- **常规有涨跌幅限制日**（`has_price_limit = true`）：
+  - `Main`：`Normal` 与 `Delisting`（次日起）为 ±10%；`ST` 在 `2026-07-06` 前为 ±5%，`2026-07-06` 起为 ±10%；
+  - `ChiNext`：`2020-08-24` 前同同期 `Main`；`2020-08-24` 起 `Normal`、`ST`、`Delisting`（次日起）均为 ±20%；
+  - `STAR`：`Normal`、`ST`、`Delisting`（次日起）均为 ±20%；
+  - `ETF`：跟踪创业板或科创板相关指数的 ETF 为 ±20%，其余场内 ETF 为 ±10%。
+
+### 2. 数据不变量
+
+清洗后的数据在落盘发布前必须满足以下不变量：
+
+1. **引用与日历完备性**：所有记录引用的证券均存在于 `SecurityInfo`，日期均属于 `TradingCalendar`（`delist_date` 作为摘牌生效上界除外）；可交易证券在 `[list_date, delist_date)` 内（受日历起止裁剪）的每个交易日有且仅有一条 `DailyBar`。
+2. **价格与成交合法性**：正常交易日（`Trading`）价格均为正且满足 `low <= open <= high`、`low <= close <= high`；`has_price_limit` 为 `true` 时，四价落在 `[limit_down, limit_up]` 内（2002 年前深市采用收市均价计算涨跌停基准导致 ±2% 以内边界偏差的历史交易日，须经多源核实四价一致后调整当日 `limit_up` / `limit_down`）。全天停牌日（`Suspended`）`volume = 0`、`amount = 0`。
+3. **除权参考价勾稽**：发生 `CorporateAction` 的交易日 $t$，官方 `pre_close(t)` 应与前一交易日收盘价 `close(t-1)` 满足：
+   $$\text{pre\_close}(t) \approx \frac{\text{close}(t-1) - \text{cash\_dividend\_per\_unit}}{\text{share\_multiplier}}$$
+   校验时计入上市公司回购专户股份不参与分派导致的差异化除权区间（法定回购上限不超过总股本 10%，有效折算比 $\alpha \in [0.90, 1.00]$）及 ±1 个报价单位的舍入容差（`1995-01-01` 前兼容早年 `0.05` 元报价单位）。反之，任何满足 `|pre_close(t) - close(t-1)| >= tick_size` 的交易日（除 `1996-12-16` 前因早期周六开市或源端脏数据经对齐修复的日期外）必须存在对应的 `CorporateAction` 记录。
+
+## 本地物理存储规范
+
+### 1. 目录结构与分区方式
+
+小体量表各存单个 Parquet 文件，全市场可交易证券日线按自然年切分文件，统一采用 `ZSTD` 压缩：
+
+```text
+<data_root>/
+  manifest.json                  # 格式版本、最新更新交易日、各表行数与校验摘要
+  logs/                          # 每次采集清洗的审计与异常日志
+  trading_calendar.parquet
+  security_info.parquet
+  corporate_action.parquet
+  index_daily_bar.parquet
+  index_constituent.parquet
+  daily_bar/
+    1990.parquet                 # 内部按 (security_id, trade_date) 升序排列
+    ...
+    2026.parquet
+```
+
+- **读取裁剪**：指定回测起止日期时，仅打开覆盖该年份区间的 `daily_bar/YYYY.parquet` 文件。
+- **原子发布与增量更新**：产物先写入同盘临时文件并刷盘，全部通过不变量校验且无未决错误后，逐个原子替换目标 Parquet 文件，最后原子更新 `manifest.json`。往年日线分区冻结，日常增量更新仅重写当年分区。
+
+### 2. Parquet 列类型与定点精度
+
+落盘数据不使用二进制浮点数。价格、金额、分红与复权因子统一采用 Parquet 原生十进制类型 `DECIMAL(18, S)`（总位数固定为 18，底层物理存储类型固定为 8 字节 `INT64`）：
+
+| 字段类别 | 涵盖字段 | Parquet 逻辑/物理类型 | 精度与范围说明 |
+| --- | --- | --- | --- |
+| 日期 | `trade_date`、`list_date`、`delist_date`、`ex_date`、`in_date`、`out_date` | `DATE32`（`INT32`） | 自 `1970-01-01` 起的天数；在市证券 `delist_date` 与在任成分 `out_date` 存为 `null`。 |
+| 价格与成交额 | `pre_close`、`open`、`high`、`low`、`close`、`limit_up`、`limit_down`、`tick_size`、`amount` | `DECIMAL(18, 4)`（物理 `INT64`） | 单位 `0.0001` 元，整数上限约 100 万亿元，覆盖股票、ETF、指数点位及万亿级成交额。 |
+| 分红与份额乘数 | `cash_dividend_per_unit`、`share_multiplier` | `DECIMAL(18, 8)`（物理 `INT64`） | 保留 8 位小数，无损容纳高精度每股派现与 ETF 份额折算比。 |
+| 累计复权因子 | `cum_adj_factor` | `DECIMAL(18, 10)`（物理 `INT64`） | 保留 10 位小数，整数上限近 1 亿倍，覆盖长期连乘拆股分红与缩股。 |
+| 成交量 | `volume` | `INT64` | 股或份，容纳百亿份级单日 ETF 成交量。 |
+| 申报数量参数 | `min_order_qty`、`order_qty_step` | `INT32` | 买入最小申报量与步长；指数存为 `null`。 |
+| 布尔标志 | `has_price_limit` | `BOOLEAN` | 当日是否设涨跌幅限制。 |
+| 标识与枚举 | `security_id`、`index_id`、`display_name` 及各类状态/分类枚举 | `STRING`（字典编码） | Rust 加载时校验受控取值并映射为强类型 `enum` 与连续整数内部 ID。 |
+
+枚举列的 Parquet 字符串字面量固定如下：
+
+| 字段 | 允许的字符串字面量 |
+| --- | --- |
+| `security_type` | `"Stock"`、`"ETF"`、`"Index"` |
+| `exchange` | `"SSE"`、`"SZSE"` |
+| `board` | `"Main"`、`"ChiNext"`、`"STAR"`、`"ETF"`、`"Index"` |
+| `settlement_cycle` | `"T+1"`、`"T+0"`（`Index` 填 `""`） |
+| `fee_type` | `"Stock"`、`"ETF"`（`Index` 填 `""`） |
+| `trade_status` | `"Trading"`、`"Suspended"` |
+| `risk_status` | `"Normal"`、`"ST"`、`"Delisting"` |
