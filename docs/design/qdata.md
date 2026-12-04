@@ -1,0 +1,175 @@
+# 历史数据工具 `qdata` 设计
+
+本文档定义 QSuite 历史数据工具 `qdata` 的职责边界、Cargo workspace 模块划分、命令行交互语义、`<data_root>/raw/` 原始数据层、多源表决机制及 6 张业务表的数据源与清洗规范。落盘业务模型与 Parquet 物理格式遵循[回测历史数据结构设计](backtest-data.md)。
+
+## 设计状态与变更约定
+
+本文档记录 `qdata` 当前确定的工程与数据源方案。后续在各数据源接入、反爬限流适配或清洗规则验证过程中，若发现接口选型、表决策略或 CLI 交互需要调整，应先提出修改建议与原因，**经用户确认后再修改文档与代码**。
+
+## 1. 定位与范围边界
+
+`qdata` 负责将外部免费、免 Token 的公开金融数据源转化为满足严格不变量的本地回测 Parquet 数据集，统一打包下载、清洗、校验与状态查看工作：
+
+- **市场与品种范围**：
+  - **交易日历**：自上交所正式开市日 **`1990-12-19`** 起至目标截止交易日。
+  - **可交易证券**：上交所、深交所主板、创业板、科创板 A 股（含已退市股票）与场内 ETF（含已清盘/终止上市基金），不含北交所。
+  - **沪深宽基指数**：首版（`v1`）纳入 **`000300.SH`（沪深300）** 的指数日线与历史成分股变动；数据结构与管道按指数列表参数化设计，便于后续扩展更多宽基指数。（上证综指 `000001.SH` 的原始日线仅作为交易日历交叉核验信源保存在 `raw/` 中，不写入指数业务表。）
+- **网络采集与离线构建彻底分离**：
+  - `fetch` 阶段唯一允许发起外部网络请求，只负责将原始响应字节与抓取元数据持久化到 `<data_root>/raw/`。
+  - `build` 与 `verify` 阶段为 **100% 纯离线确定性计算**，仅读取本地文件，保证清洗规则或制度边界调整时无需重复请求外部公开接口即可全量重算。
+
+## 2. Workspace 架构与 Crate 划分
+
+按职责拆分为 3 个库 crate 与 1 个可执行程序 crate，确保未来回测与交易程序复用领域模型和 Parquet 读取能力时不引入网络抓取依赖：
+
+| Crate 路径 | 类型 | 核心职责 |
+| --- | --- | --- |
+| `crates/qsuite-core` | Library | 共享领域实体、受控枚举、`TradeDate` / `SecurityId` 值类型，以及基于 `i64` 存储、`i128` 中间精度的十进制精确算术与 `ROUND_HALF_UP` 定点舍入（严禁 `f32` / `f64`）。 |
+| `crates/qsuite-store` | Library | `<data_root>` 目录协议、`manifest.json` 读写、Parquet `DECIMAL(18, S)` / `DATE32` 编解码、单表及跨表数据不变量校验器、同盘临时文件刷盘与 `rename` 原子发布。 |
+| `crates/qsuite-ingest` | Library | HTTP 限速重试客户端、`<data_root>/raw/` 原始层存取、多源表决引擎、各公开数据源解析器、数据清洗与交易规则计算管线（停牌补齐、复权因子递推、涨跌停价计算）及审计日志输出。 |
+| `bins/qdata` | Binary | 基于 `clap` 的 CLI 参数与环境变量解析、运行参数校验及子命令流程编排。 |
+
+## 3. CLI 交互与时间上界规则
+
+### 3.1 全局参数与配置方式
+
+零配置文件起步，所有运行参数通过 CLI 选项或环境变量传递：
+
+- `--data-root <PATH>`（环境变量 `QSUITE_DATA_ROOT`，默认 `./data`）：指定本地数据根目录。
+
+### 3.2 同步截止日期（`cutoff_date`）判定规则
+
+由于东方财富、腾讯等公开日 K 接口在交易时段会直接返回当日尚未收盘的动态 K 线，为防止未收盘数据污染日历与历史行情，严格执行以下截止日期规则（以北京时间 `Asia/Shanghai` 为准）：
+
+1. **默认截止至昨日**：未指定特殊参数时，`cutoff_date` 固定为运行时刻的**前一个自然日**（`today - 1 day`），任何等于或晚于 `today` 的源端记录在 `build` 时一律截断忽略。
+2. **显式纳入当日（`--include-today`）**：仅当用户显式传入 `--include-today` 时，检查当前北京时间是否已满 **`15:30`**（收盘归档安全窗口）；若早于 `15:30` 直接报错退出，已满则将 `cutoff_date` 设为 `today`。
+3. **指定历史截止日（`--until <YYYY-MM-DD>`）**：显式锁定历史截止日期（不得晚于上述允许的最大日期），用于回归测试与可复现快照构建。
+
+### 3.3 子命令定义
+
+| 子命令 | 联网 | 说明与常用选项 |
+| --- | --- | --- |
+| `qdata fetch` | 是 | 拉取外部公开源数据并写入 `<data_root>/raw/`。支持 `--only <dataset>`、`--include-today`、`--until <DATE>`、`--force`（忽略已冻结历史缓存强制重抓）。 |
+| `qdata build` | 否 | 读取 `<data_root>/raw/`，执行多源表决、数据清洗（含停牌补齐、复权递推与涨跌停等交易规则字段计算）及不变量校验，原子发布 Parquet 与 `manifest.json`。默认增量重写当年日线分区，`--force` 强制全量重算所有年份分区。 |
+| `qdata verify` | 否 | 离线加载 `<data_root>` 下已发布的 `manifest.json` 与全部 Parquet 文件，执行完整引用、价格边界及除权勾稽不变量检查。 |
+| `qdata status` | 否 | 读取并打印 `manifest.json` 摘要（格式版本、最新更新交易日、各表行数与分区范围）及 `raw/` 缓存概况。 |
+| `qdata sync` | 是 | 按依赖顺序一键串联 `fetch -> build -> verify`，支持透传 `--only <dataset>`、`--include-today`、`--until <DATE>`、`--force`。 |
+
+其中 `--only <dataset>` 用于限定本次操作的数据集分组（省略时按序执行全部 4 组）：
+
+- `calendar`：交易日历（对应 `TradingCalendar`）
+- `security`：证券基础档案（对应 `SecurityInfo`）
+- `index`：宽基指数日线与历史成分股（对应 `IndexDailyBar`、`IndexConstituent`）
+- `market`：可交易证券日线与除权事件（对应 `DailyBar`、`CorporateAction`）
+
+### 3.4 采集阶段（`fetch`）内部依赖与内存预归并衔接
+
+虽然 `fetch` 只写 `raw/`、不读写落盘 Parquet，但后续数据集的抓取目标客观依赖前置数据集的列表信息：
+
+1. **模块内两步抓取（`security`）**：先拉取沪深交易所与门户的全市场在市/终止上市列表落盘 `raw/security_info/`；再从列表响应中提取候选代码，补抓 ETF 细分资产类别/跟踪指数或个别早年退市证券缺失的概况字段。
+2. **跨模块内存预归并驱动（`security -> market`）**：`fetch` 严格按 `calendar -> security -> index -> market` 拓扑顺序推进。进入 `market` 抓取前，`fetch` 直接调用 `security` 模块无副作用的纯内存解析与多源表决函数，从最新的 `raw/security_info/` 中即时算出全市场 `(security_id, list_date, delist_date)` 种子清单，据此：
+   - 确定全市场需抓取的在市/退市 A 股与 ETF 集合（包括刚上市的新股，不依赖旧版 `security_info.parquet`，保证空库直接执行 `qdata fetch && qdata build` 一次跑通）；
+   - 按每只证券的 `[list_date, delist_date)` 裁剪按年分段的请求年份范围，并对本地 `raw/` 已归档完整的退市证券直接跳过网络请求。
+   - 若用户单独执行 `qdata fetch --only market` 而本地尚无 `raw/security_info/`，则直接报错提示先执行 `qdata fetch --only security`。
+
+## 4. 原始数据层（`raw/`）、审计日志（`logs/`）与原子发布
+
+### 4.1 `<data_root>/raw/` 布局与缓存策略
+
+原始响应与伴随元数据成对保存，元数据文件（`*.meta.json`）记录请求 URL、抓取时间戳（UTC）、HTTP 状态码与原始响应字节的 `SHA-256` 校验和：
+
+```text
+<data_root>/raw/
+  calendar/
+    sina_klc_td_sh.{txt,meta.json}
+    eastmoney_000001_sh.{json,meta.json}
+    tencent_000001_sh/{1990..2026}.{json,meta.json}
+    szse_month/{YYYY-MM}.{json,meta.json}
+  security_info/
+    sse/{stock_active,stock_delisted,etf_active,etf_delisted}.{json,meta.json}
+    szse/{stock_active,stock_delisted,etf_active,etf_delisted}.{json,meta.json}
+    eastmoney/...
+    sina/...
+  index/
+    000300.SH/{daily_bar,constituent}/...
+  market/
+    daily_bar/<source>/<security_id>/...
+    corporate_action/<source>/<security_id>/...
+    risk_history/<source>/<security_id>/...
+```
+
+- **历史分段冻结**：按历史年份或月份切分的接口（如腾讯分年日线、深交所往年月度日历），只要所属自然年/月已早于当前日期且校验完整，日常增量 `fetch` 自动跳过，仅拉取当年或滚动全量文件，最大限度降低对外部公开源的请求频次。
+- **断点续抓与温和限流**：全市场数千只证券拉取时按单源独立令牌桶限速，单只证券写盘采用临时文件原子落盘；中途中断后再次执行 `qdata fetch` 自动跳过已完成项。
+
+### 4.2 `<data_root>/logs/` 审计日志
+
+每次运行 `fetch`、`build` 或 `verify` 均在 `logs/` 下生成独立 JSON Lines 审计文件（如 `20261205T010000Z_build.jsonl`），结构化记录：
+
+- 运行参数、`cutoff_date` 与耗时统计；
+- `2:1` 多数表决消歧记录（标明主键、多数派取值、偏离源及其原始值）；
+- 长尾历史数据的单源兜底记录（标明主键、兜底源与原因）；
+- 历史特殊制度日（如股改复牌、早年深市收市均价涨跌停微调）核实留痕；
+- 校验失败或表决失败的阻断错误详情。
+
+### 4.3 `manifest.json` 与原子发布协议
+
+`manifest.json` 记录当前数据集快照的一致性摘要：
+
+- `schema_version`：整数版本号（初始为 `1`）。
+- `generated_at`：发布完成 UTC 时间戳。
+- `calendar_start_date`：固定 `"1990-12-19"`。
+- `latest_trade_date`：当前已发布数据的最新交易日（`"YYYY-MM-DD"`）。
+- `tables`：各业务表文件路径（`daily_bar` 记录年份分区文件列表）、行数、起止日期及文件 `SHA-256`。
+
+`build` 发布时先将待更新 Parquet 写入同盘 `<data_root>/.staging/<run_id>/` 并 `fsync`，结合未变动的既有历史年份分区完成全套数据不变量校验后，逐个 `rename` 原子替换目标 Parquet 文件，**最后原子替换 `manifest.json`** 并清理 `.staging/`。任何一步出错均保留旧版数据集完整可用。
+
+## 5. 多源表决规则与各表数据源设计
+
+### 5.1 分级表决准则
+
+针对不同业务实体与历史时期的数据可得性，采用三级表决规则：
+
+1. **常规三源多数表决（`2/3 Quorum`）**：标准路径下每项数据接入 **3 个独立公开源**。只要其中 **至少 2 个来源取值一致**，即采信该多数值；若第 3 源偏离或缺失，采信多数派并写入审计日志；若 3 源两两不同且无法通过制度公式证伪，立即报错阻断。
+2. **双源一致校验（`2/2 Consensus`）**：某历史区间仅 2 个公开源覆盖时，两源一致直接放行；若两源冲突，优先用跨字段物理约束（如除权参考价勾稽、四价高低关系）判定正误，仍无法自动裁决则阻断待查。
+3. **长尾单源兜底（`1/1 Fallback`）**：针对早年退市老股、早期历史 ST 变迁、早期指数调样等客观上不足多源覆盖的长尾历史记录，允许回退至预设的高可信单源（如交易所官方历史档案或保留完整老股行情的单源），通过物理不变量校验后放行，并**强制逐条写入 `logs/` 审计日志**。
+
+### 5.2 各业务表数据源与清洗细则
+
+#### 1. `TradingCalendar`（交易日历）
+
+- **主表决三源（全量覆盖 `1990-12-19` 至 `cutoff_date`）**：
+  1. **新浪财经**：`klc_td_sh.txt` 全量 A 股历史交易日序列（Rust 原生实现其位压缩字符串解码）。
+  2. **东方财富**：上证综指（`secid=1.000001`）自 `1990-12-19` 起的全历史不复权日 K 线交易日期集合。
+  3. **腾讯证券**：上证综指（`sh000001`）自 `1990` 年起按自然年分段拉取的日 K 线交易日期集合。
+- **官方辅助核验源**：**深交所官网月度日历接口**（`szse.cn/api/report/exchange/onepersistenthour/monthList`），用于对近年（如 2005 年起）月度开休市安排做权威交叉抽检。
+- **表决规则**：对 `[1990-12-19, cutoff_date]` 区间内每一自然日执行严格的 **3 源 2 一致（`2/3 Quorum`）** 表决；任何单源多日或少日均在审计日志留痕，有效源不足 2 个时拒绝构建。
+
+#### 2. `SecurityInfo`（证券基础档案）
+
+- **数据源组合**：
+  1. **上交所官网**（`query.sse.com.cn`）：主板、科创板在市股票列表、终止上市股票列表，以及场内 ETF 在市与终止上市列表。
+  2. **深交所官网**（`szse.cn/api/report`）：主板、创业板在市股票列表、终止上市股票列表，以及场内 ETF 在市与终止上市列表。
+  3. **东方财富 & 新浪财经**：全市场股票/ETF 基础档案、上市日期、摘牌日期及 ETF 跟踪标的分类（用于识别 `T+0` 跨境/债券/商品/货币 ETF 及创业板/科创板 20% 涨跌幅 ETF）。
+- **表决与清洗规则**：
+  - 证券池取沪深交易所官方在市与终止上市名录并集，并与门户退市板块交叉核对防止遗漏早年退市/吸收合并证券；手工或常量注册 `000300.SH` 指数基础档案。
+  - `list_date` 与 `delist_date` 优先在交易所官方记录、东财、新浪间执行 `2/3` 表决；早年退市股若门户缺失，以交易所官方记录兜底并记审计日志。
+  - `tick_size`、`min_order_qty`、`order_qty_step`、`settlement_cycle`、`fee_type` 根据 `security_type`、`board` 与核实后的 ETF 资产类别确定性生成。
+
+#### 3. `IndexDailyBar` 与 `IndexConstituent`（`000300.SH` 沪深300）
+
+- **`IndexDailyBar` 三源**：东方财富（`1.000300`）、新浪财经（`sh000300`）、腾讯证券（`sh000300`）历史日线，按交易日对 `pre_close`、四价、成交量、成交额执行 `2/3` 表决（若某源早期缺 `pre_close`，可结合前一日收盘价对齐校验）。
+- **`IndexConstituent` 数据源**：中证指数官网（`csindex.com.cn` 公开成分与调样数据）、新浪财经指数历史成分股档案、东方财富指数成分接口。近期样本变动执行多源比对；早期历年调样记录若仅单源完整保留，按长尾单源兜底规则采信并记入审计日志，同时校验所有成分股 `security_id` 均存在于 `SecurityInfo` 且日期满足左闭右开约束。
+
+#### 4. `DailyBar` 与 `CorporateAction`（可交易证券日线与除权事件）
+
+- **日线三源**：
+  1. **东方财富**：个股/ETF 全历史不复权日 K（含官方 `pre_close`、四价、成交量、成交额）。
+  2. **腾讯证券**：个股/ETF 按年分段不复权日 K（四价、成交量、成交额）。
+  3. **新浪财经 / 搜狐证券历史行情**：个股/ETF 历史不复权日线（提供第 3 源四价、成交量额及历史前收盘对照）。
+- **除权与份额变动三源**：东方财富历史分红送配/基金拆分接口、新浪财经分红配股历史表、同花顺/交易所公开权息记录。
+- **历史风险状态（`risk_status`）还原**：联合东方财富与新浪财经等证券曾用名变更时间线（识别 `ST`、`*ST`、退市整理期简称如 `退市XX`/`XX退` 生效区间）及证券 `delist_date` 倒推规则，还原每日 `Normal` / `ST` / `Delisting` 状态；单源长尾记录按兜底规则记审计日志。
+- **联合清洗与制度固化**：
+  1. 对每只证券在 `[max(list_date, 1990-12-19), min(delist_date, cutoff_date + 1))` 内的每个开市日对齐三源日线执行 `2/3` 表决（成交量统一折算为股/份，价格与金额精确解析为 `DECIMAL(18, 4)` 定点整数）。
+  2. 交易日历开市但无成交的日期显式生成全天停牌记录（`trade_status = Suspended`，`volume = 0`，`amount = 0`，`open = high = low = close = pre_close`）。
+  3. 结合日线 `close(t-1)` 与 `pre_close(t)` 双向勾稽核验 `CorporateAction`，以 `i128` 中间精度递推 10 位小数累计复权因子 `cum_adj_factor`。
+  4. 按历史日期、板块、`risk_status`、无涨跌幅限制期规则及 `tick_size` 执行十进制 `ROUND_HALF_UP` 计算 `limit_up` 与 `limit_down`，通过全部不变量校验后按自然年切分写入 `daily_bar/YYYY.parquet`。

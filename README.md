@@ -14,3 +14,4 @@ QSuite 是使用 Rust 开发的量化研究与交易软件。
 ## 设计文档
 
 - [回测历史数据结构设计](docs/design/backtest-data.md)
+- [历史数据工具 qdata 设计](docs/design/qdata.md)
