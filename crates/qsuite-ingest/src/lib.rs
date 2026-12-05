@@ -6,6 +6,7 @@ mod error;
 mod http;
 mod quorum;
 mod raw_cache;
+pub mod security;
 
 pub use audit::{AuditEvent, AuditLog, AuditRecord};
 pub use calendar::{
@@ -18,3 +19,4 @@ pub use error::IngestError;
 pub use http::{HttpClient, HttpConfig, HttpResponse, HttpTransport};
 pub use quorum::{QuorumOutcome, QuorumPolicy, SourceVote, resolve_quorum};
 pub use raw_cache::{RawCache, RawMeta};
+pub use security::*;
