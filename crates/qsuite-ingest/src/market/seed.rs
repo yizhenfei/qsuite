@@ -68,3 +68,13 @@ pub fn build_security_seeds_from_raw(
         })
         .collect())
 }
+
+impl SecuritySeed {
+    pub fn tick_size(&self) -> Decimal {
+        if self.security_type == SecurityType::Etf {
+            etf_tick_size()
+        } else {
+            stock_tick_size()
+        }
+    }
+}

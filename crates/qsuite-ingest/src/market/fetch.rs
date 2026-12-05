@@ -98,21 +98,23 @@ fn validate(kind: &str, id: SecurityId, body: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+fn cached(cache: &RawCache, cutoff: TradeDate, force: bool, t: &BatchTask<Dataset>) -> bool {
+    let d = &t.payload;
+    let rel = &t.key;
+
+    !force
+        && (d
+            .end
+            .is_some_and(|e| cache.should_skip_frozen(rel, e, cutoff, false))
+            || cache.is_fresh_on(rel, cutoff, false))
+        && cache.read_meta(rel).is_ok_and(|m| m.url == d.url)
+}
 fn execute(ctx: &MarketFetchContext<'_>, tasks: Vec<BatchTask<Dataset>>) -> BatchOutcome {
     super::scheduler::run_batch_cached(
         ctx.config,
         tasks,
         ctx.cancel_flag.clone(),
-        |t| {
-            let d = &t.payload;
-            let rel = &t.key;
-            !ctx.force
-                && (d
-                    .end
-                    .is_some_and(|e| ctx.cache.should_skip_frozen(rel, e, ctx.cutoff_date, false))
-                    || ctx.cache.is_fresh_on(rel, ctx.cutoff_date, false))
-                && ctx.cache.read_meta(rel).is_ok_and(|m| m.url == d.url)
-        },
+        |t| cached(ctx.cache, ctx.cutoff_date, ctx.force, t),
         |t| {
             let d = &t.payload;
             let rel = &t.key;
@@ -147,9 +149,12 @@ pub fn fetch_market_daily_bar_raw(
     ctx: &MarketFetchContext<'_>,
     seeds: &[SecuritySeed],
 ) -> BatchOutcome {
+    execute(ctx, daily_bar_tasks(ctx.cutoff_date, seeds))
+}
+fn daily_bar_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<Dataset>> {
     let mut tasks = vec![];
     for sec in seeds {
-        let Some((start, end)) = sec.effective_bounds(ctx.cutoff_date) else {
+        let Some((start, end)) = sec.effective_bounds(cutoff) else {
             continue;
         };
         let id = sec.security_id;
@@ -206,15 +211,18 @@ pub fn fetch_market_daily_bar_raw(
             }
         }
     }
-    execute(ctx, tasks)
+    tasks
 }
 pub fn fetch_market_corporate_action_raw(
     ctx: &MarketFetchContext<'_>,
     seeds: &[SecuritySeed],
 ) -> BatchOutcome {
+    execute(ctx, corporate_action_tasks(ctx.cutoff_date, seeds))
+}
+fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<Dataset>> {
     let mut tasks = vec![];
     for sec in seeds {
-        let Some((start, end)) = sec.effective_bounds(ctx.cutoff_date) else {
+        let Some((start, end)) = sec.effective_bounds(cutoff) else {
             continue;
         };
         let id = sec.security_id;
@@ -297,7 +305,7 @@ pub fn fetch_market_corporate_action_raw(
             _ => {}
         }
     }
-    execute(ctx, tasks)
+    tasks
 }
 /// Notice URLs point to the exchange or CNInfo announcement title/body for that security.
 pub fn fetch_market_risk_history_raw(
@@ -341,4 +349,20 @@ pub fn fetch_market_risk_history_raw(
         }
     }
     execute(ctx, tasks)
+}
+
+pub fn market_needs_baostock(
+    cache: &RawCache,
+    seeds: &[SecuritySeed],
+    cutoff: TradeDate,
+    force: bool,
+) -> bool {
+    let needs = |task: &BatchTask<Dataset>| {
+        !matches!(task.payload.request, Request::Http) && !cached(cache, cutoff, force, task)
+    };
+    seeds.iter().any(|seed| {
+        let one = std::slice::from_ref(seed);
+        daily_bar_tasks(cutoff, one).iter().any(needs)
+            || corporate_action_tasks(cutoff, one).iter().any(needs)
+    })
 }

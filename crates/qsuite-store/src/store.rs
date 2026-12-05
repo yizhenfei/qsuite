@@ -574,3 +574,242 @@ impl Drop for PublishSession<'_> {
         }
     }
 }
+
+use crate::{DailyBarManifest, YearPartition, market::*};
+use qsuite_core::{CorporateAction, DailyBar};
+use std::collections::BTreeMap;
+
+fn daily_manifest(manifest: &Manifest) -> Result<&DailyBarManifest, StoreError> {
+    let daily = manifest
+        .tables
+        .daily_bar
+        .as_ref()
+        .ok_or_else(|| missing_table(DAILY_BAR_TABLE_STEM))?;
+    if !daily
+        .partitions
+        .iter()
+        .map(|p| p.year)
+        .is_sorted_by(|a, b| a < b)
+        || daily
+            .partitions
+            .iter()
+            .try_fold(0u64, |sum, p| sum.checked_add(p.row_count))
+            != Some(daily.row_count)
+    {
+        return Err(StoreError::InvariantViolation(
+            "invalid daily_bar partition metadata".into(),
+        ));
+    }
+    Ok(daily)
+}
+impl DataStore {
+    index_table_methods!(
+        corporate_action,
+        CorporateAction,
+        CORPORATE_ACTION_TABLE_STEM,
+        read_corporate_action,
+        verify_corporate_action,
+        publish_corporate_action,
+        read_corporate_action_parquet,
+        write_corporate_action_parquet,
+        validate_corporate_actions_against_refs,
+        stage_actions
+    );
+
+    fn read_partition(&self, p: &YearPartition) -> Result<Vec<DailyBar>, StoreError> {
+        verify_file_integrity(&self.root, &p.path, p.byte_size, &p.sha256)?;
+        let rows = read_daily_bar_parquet(&self.root.join(&p.path))?;
+        validate_daily_bar_partition(p.year, &rows)?;
+        if rows.len() as u64 != p.row_count {
+            return Err(StoreError::InvariantViolation(format!(
+                "daily_bar row count mismatch for {}",
+                p.year
+            )));
+        }
+        Ok(rows)
+    }
+    pub fn read_daily_bar_year(&self, year: i32) -> Result<Vec<DailyBar>, StoreError> {
+        self.read_daily_bar_range(year, year)
+    }
+    pub fn read_daily_bar_range(
+        &self,
+        start_year: i32,
+        end_year: i32,
+    ) -> Result<Vec<DailyBar>, StoreError> {
+        let manifest = self.read_manifest()?;
+        let mut rows = Vec::new();
+        for p in &daily_manifest(&manifest)?.partitions {
+            if (start_year..=end_year).contains(&p.year) {
+                rows.extend(self.read_partition(p)?);
+            }
+        }
+        Ok(rows)
+    }
+    pub fn verify_daily_bar(&self) -> Result<Vec<DailyBar>, StoreError> {
+        let manifest = self.read_manifest()?;
+        let (calendar, securities) = self.index_references(&manifest)?;
+        let mut rows = Vec::new();
+        for p in &daily_manifest(&manifest)?.partitions {
+            let partition = self.read_partition(p)?;
+            validate_daily_bars_against_refs(&partition, &calendar, &securities)?;
+            rows.extend(partition);
+        }
+        Ok(rows)
+    }
+    pub fn publish_market_tables(
+        &self,
+        actions: &[CorporateAction],
+        bars_by_year: &BTreeMap<i32, Vec<DailyBar>>,
+        force_full_rebuild: bool,
+    ) -> Result<Manifest, StoreError> {
+        self.publish_market_tables_from_snapshot(
+            &self.read_manifest()?,
+            actions,
+            bars_by_year,
+            force_full_rebuild,
+        )
+    }
+
+    pub fn publish_market_tables_from_snapshot(
+        &self,
+        previous: &Manifest,
+        actions: &[CorporateAction],
+        bars_by_year: &BTreeMap<i32, Vec<DailyBar>>,
+        force_full_rebuild: bool,
+    ) -> Result<Manifest, StoreError> {
+        self.publish_with_refs(|session, manifest, calendar, securities| {
+            if manifest != previous {
+                return Err(StoreError::InvariantViolation(
+                    "snapshot changed during market build".into(),
+                ));
+            }
+            Self::stage_actions(session, manifest, calendar, securities, actions)?;
+            self.stage_partitions(
+                session,
+                manifest,
+                calendar,
+                securities,
+                bars_by_year,
+                force_full_rebuild,
+            )
+        })
+    }
+
+    fn stage_partitions(
+        &self,
+        session: &mut PublishSession<'_>,
+        manifest: &mut Manifest,
+        calendar: &TradingCalendar,
+        securities: &[SecurityInfo],
+        bars_by_year: &BTreeMap<i32, Vec<DailyBar>>,
+        force_full_rebuild: bool,
+    ) -> Result<(), StoreError> {
+        let mut parts = BTreeMap::new();
+        let prev_year = manifest.latest_trade_date()?.year();
+        let stage = |session: &mut PublishSession<'_>,
+                     year,
+                     rows: &[DailyBar]|
+         -> Result<YearPartition, StoreError> {
+            validate_daily_bars_against_refs(rows, calendar, securities)?;
+            let e = session.stage_file(
+                DAILY_BAR_DIR,
+                &format!("{year:04}"),
+                rows.len() as u64,
+                |p| write_daily_bar_parquet(p, year, rows),
+            )?;
+            Ok(YearPartition {
+                year,
+                path: e.path,
+                byte_size: e.byte_size,
+                sha256: e.sha256,
+                row_count: e.row_count,
+            })
+        };
+        if !force_full_rebuild && manifest.tables.daily_bar.is_some() {
+            for p in &daily_manifest(manifest)?.partitions {
+                if bars_by_year.contains_key(&p.year) {
+                    continue;
+                }
+                let part = if p.year < prev_year {
+                    verify_file_integrity(&self.root, &p.path, p.byte_size, &p.sha256)?;
+                    p.clone()
+                } else {
+                    stage(session, p.year, &self.read_partition(p)?)?
+                };
+                parts.insert(p.year, part);
+            }
+        }
+        for (&year, rows) in bars_by_year {
+            parts.insert(year, stage(session, year, rows)?);
+        }
+        manifest.tables.daily_bar = Some(DailyBarManifest {
+            row_count: parts.values().map(|p| p.row_count).sum(),
+            partitions: parts.into_values().collect(),
+        });
+        Ok(())
+    }
+
+    /// Advance the shared watermark only after every dependent table has been staged.
+    pub fn publish_snapshot(
+        &self,
+        previous: &Manifest,
+        rows: SnapshotTables<'_>,
+        force: bool,
+    ) -> Result<Manifest, StoreError> {
+        let mut session = self.begin_publish()?;
+        let mut manifest = self.read_manifest()?;
+        if manifest != *previous {
+            return Err(StoreError::InvariantViolation(
+                "snapshot changed during build".into(),
+            ));
+        }
+        let calendar = rows.calendar;
+        let securities = rows.securities;
+        validate_security_info_table(securities)?;
+        manifest.tables.trading_calendar = Some(session.stage_file(
+            DATA_DIR,
+            CALENDAR_TABLE_STEM,
+            calendar.len() as u64,
+            |p| write_trading_calendar_parquet(p, calendar),
+        )?);
+        manifest.tables.security_info = Some(session.stage_file(
+            DATA_DIR,
+            SECURITY_INFO_TABLE_STEM,
+            securities.len() as u64,
+            |p| write_security_info_parquet(p, securities),
+        )?);
+        if let Some((bars, members)) = rows.index {
+            Self::stage_bars(&mut session, &mut manifest, calendar, securities, bars)?;
+            Self::stage_constituents(&mut session, &mut manifest, calendar, securities, members)?;
+        } else {
+            manifest.tables.index_daily_bar = None;
+            manifest.tables.index_constituent = None;
+        }
+        Self::stage_actions(
+            &mut session,
+            &mut manifest,
+            calendar,
+            securities,
+            rows.actions,
+        )?;
+        self.stage_partitions(
+            &mut session,
+            &mut manifest,
+            calendar,
+            securities,
+            rows.bars_by_year,
+            force,
+        )?;
+        manifest.latest_trade_date = calendar.last().to_string();
+        manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        session.commit(manifest)
+    }
+}
+
+pub struct SnapshotTables<'a> {
+    pub calendar: &'a TradingCalendar,
+    pub securities: &'a [SecurityInfo],
+    pub index: Option<(&'a [IndexDailyBar], &'a [IndexConstituent])>,
+    pub actions: &'a [CorporateAction],
+    pub bars_by_year: &'a BTreeMap<i32, Vec<DailyBar>>,
+}

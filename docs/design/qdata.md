@@ -1,6 +1,6 @@
 # 历史数据工具 `qdata` 设计
 
-本文档定义 QSuite 历史数据工具 `qdata` 的职责边界、Cargo workspace 模块划分、命令行交互语义、`<data_root>/raw/` 原始数据层、多源表决机制及 6 张业务表的数据源与清洗规范。落盘业务模型与 Parquet 物理格式遵循[回测历史数据结构设计](backtest-data.md)。
+本文档定义 QSuite 历史数据工具 `qdata` 的职责边界、Cargo workspace 模块划分、命令行交互语义、`<data_root>/raw/` 原始数据层、多源表决机制及 7 张业务表的数据源与清洗规范。落盘业务模型与 Parquet 物理格式遵循[回测历史数据结构设计](backtest-data.md)。
 
 ## 设计状态与变更约定
 
@@ -56,22 +56,23 @@
 | `qdata gc` | 否 | 持有写锁清理 `data/` 下不再被当前 `manifest.json` 引用的过期不可变 Parquet 文件与残留 `.staging/` 目录。 |
 | `qdata sync` | 是 | 按依赖顺序一键串联 `fetch -> build -> verify`，支持透传 `--only <dataset>`、`--include-today`、`--until <DATE>`、`--force`。 |
 
-其中 `--only <dataset>` 用于限定本次操作的数据集分组（省略时按序执行全部 4 组）：
+其中 `--only <dataset>` 用于限定本次操作的数据集分组（省略时按序执行全部 5 组）：
 
 - `calendar`：交易日历（对应 `TradingCalendar`）
 - `security`：证券基础档案（对应 `SecurityInfo`）
 - `index`：宽基指数日线与历史成分股（对应 `IndexDailyBar`、`IndexConstituent`）
 - `market`：可交易证券日线与除权事件（对应 `DailyBar`、`CorporateAction`）
+- `industry`：证券申万行业分类（对应 `SecurityIndustry`）
 
 ### 3.4 采集阶段（`fetch`）内部依赖与内存预归并衔接
 
 虽然 `fetch` 只写 `raw/`、不读写落盘 Parquet，但后续数据集的抓取目标客观依赖前置数据集的列表信息：
 
 1. **模块内两步抓取（`security`）**：先拉取沪深交易所与门户的全市场在市/终止上市列表落盘 `raw/security_info/`；再从列表响应中提取候选代码，补抓 ETF 细分资产类别/跟踪指数或个别早年退市证券缺失的概况字段。
-2. **跨模块内存预归并驱动（`security -> market`）**：`fetch` 严格按 `calendar -> security -> index -> market` 拓扑顺序推进。进入 `market` 抓取前，`fetch` 直接调用 `security` 模块无副作用的纯内存解析与多源表决函数，从最新的 `raw/security_info/` 中即时算出全市场 `(security_id, list_date, delist_date)` 种子清单，据此：
+2. **跨模块内存预归并驱动（`security -> market / industry`）**：`fetch` 严格按 `calendar -> security -> index -> market -> industry` 拓扑顺序推进。进入 `market` 或 `industry` 抓取前，`fetch` 直接调用 `security` 模块无副作用的纯内存解析与多源表决函数，从最新的 `raw/security_info/` 中即时算出全市场 `(security_id, list_date, delist_date)` 种子清单，据此：
    - 确定全市场需抓取的在市/退市 A 股与 ETF 集合（包括刚上市的新股，不依赖旧版 `security_info.parquet`，保证空库直接执行 `qdata fetch && qdata build` 一次跑通）；
    - 按每只证券的 `[list_date, delist_date)` 裁剪按年分段的请求年份范围，并对本地 `raw/` 已归档完整的退市证券直接跳过网络请求。
-   - 若用户单独执行 `qdata fetch --only market` 而本地尚无 `raw/security_info/`，则直接报错提示先执行 `qdata fetch --only security`。
+   - 若用户单独执行 `qdata fetch --only market` 或 `--only industry` 而本地尚无 `raw/security_info/`，则直接报错提示先执行 `qdata fetch --only security`。
 
 ## 4. 原始数据层（`raw/`）、审计日志（`logs/`）与原子发布
 
@@ -97,6 +98,10 @@
     daily_bar/<source>/<security_id>/...
     corporate_action/<source>/<security_id>/...
     risk_history/<source>/<security_id>/...
+  industry/
+    swsresearch/...
+    baostock/...
+    eastmoney/...
 ```
 
 - **历史分段冻结**：按历史年份或月份切分的接口（如腾讯分年日线、深交所往年月度日历），只要所属自然年/月已早于当前日期且校验完整，日常增量 `fetch` 自动跳过，仅拉取当年或滚动全量文件，最大限度降低对外部公开源的请求频次。
@@ -150,7 +155,7 @@
   - `generated_at`：本次发布的 UTC 时间戳（RFC 3339 秒级）。
   - `calendar_start_date`：固定 `"1990-12-19"`。
   - `latest_trade_date`：全库统一的最新已收盘交易日（`"YYYY-MM-DD"`）。
-  - `tables`：固定包含 6 张业务表槽位（`trading_calendar`、`security_info`、`corporate_action`、`index_daily_bar`、`index_constituent` 与按年分区的 `daily_bar`）；尚未构建的表省略/为 `null`。单表记录 `{ path, row_count, byte_size, sha256 }`，`daily_bar` 记录总行数与按 `year` 升序排列的分区清单。
+  - `tables`：固定包含 7 张业务表槽位（`trading_calendar`、`security_info`、`security_industry`、`corporate_action`、`index_daily_bar`、`index_constituent` 与按年分区的 `daily_bar`）；尚未构建的表省略/为 `null`。单表记录 `{ path, row_count, byte_size, sha256 }`，`daily_bar` 记录总行数与按 `year` 升序排列的分区清单。
 - **Route B 单指针原子发布与并发控制**：
   1. **单写者排他锁**：`build` 与 `gc` 启动前须对 `<data_root>/.lock` 获取非阻塞排他文件锁，防止多写者并发踩踏。
   2. **不可变文件与单次原子切换**：`build` 将待发布 Parquet 写入同盘 `<data_root>/.staging/<run_id>/`，`sync_all()` 并计算 `byte_size` 与 `sha256`；结合既有冻结文件通过全部不变量校验后，移入 `data/<stem>.<sha256_16>.parquet`（或 `data/daily_bar/<year>.<sha256_16>.parquet`）并刷盘父目录——**永不覆盖既有文件**。随后将新清单写入 `manifest.json.tmp` 并 `sync_all()`，执行**单次原子 `rename` 替换 `<data_root>/manifest.json`** 完成提交，再清理 `.staging/<run_id>/`。
@@ -199,18 +204,37 @@
   - `pre_close` 常规交易日取前一日已表决 `close(t-1)`，首发日（`2005-04-08`）回溯中证 `2005-04-07` 收盘价并交叉核验官方涨跌额。
   - `volume`（折算为股）执行 `2/3` 表决；若无精确多数但中证与至少另一源同落在相对中证 `0.1%`（最低 `1,000` 股）容差内，以中证为准并记审计日志。
   - `amount`（折算为元）以中证（亿元）校验搜狐（万元）：当搜狐收盘价与成交量均与已表决结果一致且成交额差值不超过 `0.01 亿元` 时优先采信高精度搜狐成交额；若搜狐当天行情停滞（收盘价或成交量偏离已表决结果）或差值在 `1%` 以内，以中证为准并记 `DiscrepancyResolved`，单源缺失时兜底记录 `SingleSourceFallback`。
-- **`IndexConstituent` 数据源**：中证指数官网（`csindex.com.cn` 公开成分与调样数据）、新浪财经指数历史成分股档案、东方财富指数成分接口。近期样本变动执行多源比对；早期历年调样记录若仅单源完整保留，按长尾单源兜底规则采信并记入审计日志，同时校验所有成分股 `security_id` 均存在于 `SecurityInfo` 且日期满足左闭右开约束。
+- **`IndexConstituent` 数据源**：
+  - **BaoStock**（`public-api.baostock.com:10030` 匿名 TCP `query_hs300_stocks`）：覆盖 `2006-01-02` 至 `cutoff_date` 每周一 300 只历史成分快照（按年采用“月首锚点 + 差异区间二分查找”抓取并冻结往年原始快照，去噪停牌期单周抖动，2010 年起单源长尾记录写 `SingleSourceFallback` 审计日志）。
+  - **中证指数官网**（`oss-ch.csindex.com.cn` `000300cons.xls` 与 2005 年两次官方调样公告 `id=87` / `id=1593`）：用于最新交易日 300 只官方成分交叉核验与仲裁，以及结合 BaoStock `2006-01-02` 首期快照回推 `2005-04-08..=2006-01-03` 历史成分。
+  - **新浪财经**（`vip.stock.finance.sina.com.cn` `vII_HistoryComponent.php`）：用于 `2005-04-08..=2009-12-31` 历史调出记录交叉核验并记录审计差异；弃用提前一周切换未生效名单且无历史接口的东方财富 `RPT_INDEX_COMPONENT`。
+  - **退市与换股吸收合并校准**：结合 `SecurityInfo`（`list_date` / `delist_date`）与 `TradingCalendar` 对齐生效日与失效日，将退市/换股吸收合并剔除成分的 `out_date` 校准至 `delist_date`（保留 `N - 1` 过渡期并写 `SpecialRuleApplied` 审计日志），校验全部成分股属于 `SecurityInfo`（`Stock`）且满足左闭右开不重叠约束。
 
 #### 4. `DailyBar` 与 `CorporateAction`（可交易证券日线与除权事件）
 
-- **日线三源**：
-  1. **东方财富**：个股/ETF 全历史不复权日 K（含官方 `pre_close`、四价、成交量、成交额）。
-  2. **腾讯证券**：个股/ETF 按年分段不复权日 K（四价、成交量、成交额）。
-  3. **新浪财经 / 搜狐证券历史行情**：个股/ETF 历史不复权日线（提供第 3 源四价、成交量额及历史前收盘对照）。
-- **除权与份额变动三源**：东方财富历史分红送配/基金拆分接口、新浪财经分红配股历史表、同花顺/交易所公开权息记录。
-- **历史风险状态（`risk_status`）还原**：联合东方财富与新浪财经等证券曾用名变更时间线（识别 `ST`、`*ST`、退市整理期简称如 `退市XX`/`XX退` 生效区间）及证券 `delist_date` 倒推规则，还原每日 `Normal` / `ST` / `Delisting` 状态；单源长尾记录按兜底规则记审计日志。
+- **日线三源（替代失效的东财 `push2his`）**：
+  1. **BaoStock**（`public-api.baostock.com:10030` 匿名 TCP `query_history_k_data_plus`，`adjustflag=3`）：全市场 A 股（含 1991 年起老股与退市股）及在市/清盘场内 ETF 全历史不复权日 K（提供官方 `pre_close`、四价、精确股/份成交量、元级成交额、交易状态与日度 `isST` 标志，保留 ETF `0.001` 元 3 位小数精度）。
+  2. **腾讯证券**（`proxy.finance.qq.com` `fqkline/get`）：个股（含退市股）与在市 ETF 按年分段不复权日 K（四价保留 3 位小数与手级成交量，`qfq` 响应附带历史除权事件核验信息；按 `2000ms` 限流并配合连接重连）。
+  3. **搜狐证券**（`q.stock.sohu.com/hisHq`，`cn_{code}`）：全市场历史不复权日线（提供第 3 源四价、手级成交量与万元级成交额，保留 ETF 3 位小数；按 `>= 600ms` 限流避免 `503`）。对清盘/退市 ETF 在腾讯或搜狐缺失的历史区间，补充接入**新浪财经 `klc_kl.js`**（全历史含清盘 ETF 3 位小数 OHLCV，成交量受 32 位浮点微舍入）与**上交所官方行情 `yunhq.sse.com.cn`**（沪市全历史精确成交量额与 3 位小数 OHLC）交叉核验或按长尾兜底规则记审计日志。
+- **除权与份额变动多源**：
+  - **A 股分红送转与配股**：**新浪财经** `vISSUE_ShareBonus`（同页覆盖在市/退市全历史分红送转与配股表）、**同花顺** `basic.10jqka.com.cn/{code}/bonus.html`（在市/退市全历史分红送转）与**东方财富**（在市全历史 `RPT_SHAREBONUS_DET` / `RPT_IPO_ALLOTMENT`，及覆盖退市股与 `pgmx` 配股但分红限近 10 条的 `PC_HSF10/BonusFinancing/PageAjax`），辅以 BaoStock `query_dividend_data` 与腾讯 `fqkline` 除权事件交叉核对；早年退市股配股仅余单源时结合次日 `pre_close` 双向勾稽后按兜底规则审计放行。
+  - **场内 ETF 分红与份额拆分/合并**：**东方财富基金 F10**（`fundf10.eastmoney.com/fhsp_{code}.html` 与覆盖清盘 ETF 的 `fund.eastmoney.com/pingzhongdata/{code}.js`）主采，结合日线 `close(t-1)` / `pre_close(t)` 除权参考价双向勾稽及上交所/巨潮基金公告核验，单源记录写入 `SingleSourceFallback` 审计日志。
+- **历史风险状态（`risk_status`）还原**：
+  - **`ST` / `*ST`**：因东财 `CompanySurvey.FORMERNAME` 与新浪 `vCI_CorpInfo` 均仅提供无生效日期的曾用名链，改以 **BaoStock 日线 `isST` 序列**为主采时间线，联合东财/新浪曾用名序列交叉校验历史摘戴帽存在性。
+  - **`Delisting`（退市整理期）**：实测进入退市整理期当日 `BaoStock isST` 会翻回 `0`，严禁依赖 `isST` 判定退市整理期，须结合 `SecurityInfo.delist_date`、退市整理期法定交易日上限（`2021-07-01` 前 30 个交易日、起 15 个交易日）倒推规则及**上交所/巨潮资讯公开公告接口**核实整理期起始日；单源长尾与制度倒推记录均写入 `logs/` 审计日志。
 - **联合清洗与制度固化**：
   1. 对每只证券在 `[max(list_date, 1990-12-19), min(delist_date, cutoff_date + 1))` 内的每个开市日对齐三源日线执行 `2/3` 表决（成交量统一折算为股/份，价格与金额精确解析为 `DECIMAL(18, 4)` 定点整数）。
   2. 交易日历开市但无成交的日期显式生成全天停牌记录（`trade_status = Suspended`，`volume = 0`，`amount = 0`，`open = high = low = close = pre_close`）。
   3. 结合日线 `close(t-1)` 与 `pre_close(t)` 双向勾稽核验 `CorporateAction`，以 `i128` 中间精度递推 10 位小数累计复权因子 `cum_adj_factor`。
   4. 按历史日期、板块、`risk_status`、无涨跌幅限制期规则及 `tick_size` 执行十进制 `ROUND_HALF_UP` 计算 `limit_up` 与 `limit_down`，通过全部不变量校验后按自然年切分写入 `daily_bar/YYYY.parquet`。
+
+#### 5. `SecurityIndustry`（证券申万行业分类）
+
+- **数据源组合**：
+  1. **申万宏源研究官网**（`swsresearch.com`）：申万行业分类标准表、行业指数成分与历史行业归属记录（主源，提供申万一级 `sector` 与二级 `industry` 名称及生效日期）。
+  2. **BaoStock**（匿名 TCP `query_stock_industry`）：全市场 A 股申万一级行业归属快照，用于对在市股票的一级行业执行交叉核验。
+  3. **东方财富 & 新浪财经**：申万行业板块成分列表及东财 F10 基础资料（`RPT_F10_BASIC_ORGINFO` 内的行业字段），提供二级行业交叉核验及早年退市老股的行业映射兜底。
+- **表决与清洗规则**：
+  - 仅针对 `SecurityInfo` 中 `security_type = Stock` 的在市与已退市沪深 A 股构建行业记录；场内 ETF 与指数不入表。
+  - 在市股票优先在申万官方记录、BaoStock 与门户申万板块列表间执行 `2/3`（一级行业）或 `2/2`（二级行业）核验；出现分歧时以申万宏源研究官方发布为准并记 `DiscrepancyResolved` 审计日志。
+  - 对具备申万历史调入调出记录的股票按实际生效日生成左闭右开区间 `(in_date, out_date)`；仅具备静态行业归属的股票填 `in_date = list_date`、`out_date = null`；早年退市老股若申万当前列表缺失，通过申万历史记录或东财 F10 行业确定性映射至申万一级/二级行业（无法细分至二级时填同名一级行业），按 `1/1 Fallback` 放行并逐条写入 `SingleSourceFallback` 审计日志；若所有来源均无可靠行业归属（或新股上市初期尚未分配行业），允许对应时段不写入记录并记录 `IndustryUnassigned` 审计日志，不构造 `"未分类"` 等伪行业分组。

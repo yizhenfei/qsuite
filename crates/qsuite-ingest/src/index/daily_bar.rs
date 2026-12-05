@@ -159,10 +159,23 @@ pub fn reconcile_index_daily_bars(
 pub fn prepare_index_daily_bars(
     store: &DataStore,
     cutoff_date: TradeDate,
+    audit: Option<&mut AuditLog>,
+) -> Result<Vec<IndexDailyBar>, IngestError> {
+    prepare_index_daily_bars_with_refs(
+        store,
+        cutoff_date,
+        &store.read_trading_calendar()?,
+        &store.read_security_info()?,
+        audit,
+    )
+}
+pub fn prepare_index_daily_bars_with_refs(
+    store: &DataStore,
+    cutoff_date: TradeDate,
+    calendar: &TradingCalendar,
+    securities: &[qsuite_core::SecurityInfo],
     mut audit: Option<&mut AuditLog>,
 ) -> Result<Vec<IndexDailyBar>, IngestError> {
-    let calendar = store.read_trading_calendar()?;
-    let securities = store.read_security_info()?;
     let cache = RawCache::new(store.raw_dir());
     let read = |rel: String| cache.read_verified(&rel).map(|(bytes, _)| bytes);
     let mut indices = securities
@@ -188,7 +201,7 @@ pub fn prepare_index_daily_bars(
             id,
             sec.list_date,
             sec.delist_date,
-            &calendar,
+            calendar,
             &cs,
             &sohu,
             &tencent,

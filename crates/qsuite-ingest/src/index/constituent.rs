@@ -433,10 +433,23 @@ fn membership_intervals(
 pub fn prepare_index_constituents(
     store: &DataStore,
     cutoff: TradeDate,
+    audit: Option<&mut AuditLog>,
+) -> Result<Vec<IndexConstituent>, IngestError> {
+    prepare_index_constituents_with_refs(
+        store,
+        cutoff,
+        &store.read_trading_calendar()?,
+        &store.read_security_info()?,
+        audit,
+    )
+}
+pub fn prepare_index_constituents_with_refs(
+    store: &DataStore,
+    cutoff: TradeDate,
+    calendar: &TradingCalendar,
+    securities: &[qsuite_core::SecurityInfo],
     mut audit: Option<&mut AuditLog>,
 ) -> Result<Vec<IndexConstituent>, IngestError> {
-    let securities = store.read_security_info()?;
-    let calendar = store.read_trading_calendar()?;
     let cache = RawCache::new(store.raw_dir());
     let read = |rel: String| cache.read_verified(&rel).map(|r| r.0);
     let mut rows = Vec::new();
@@ -486,8 +499,8 @@ pub fn prepare_index_constituents(
         rows.extend(reconcile_index_constituents(
             id,
             sec.list_date,
-            &calendar,
-            &securities,
+            calendar,
+            securities,
             &snapshots,
             &notices,
             Some(&current),

@@ -24,7 +24,7 @@
 
 ## 业务数据结构
 
-清洗后的数据由 6 个业务实体组成。沪深A股和场内 ETF 作为可交易证券，共用基础档案、日度行情与权益事件结构；宽基指数使用指数行情与历史成分股结构。
+清洗后的数据由 7 个业务实体组成。沪深A股和场内 ETF 作为可交易证券，共用基础档案、日度行情与权益事件结构；沪深A股额外维护申万行业分类；宽基指数使用指数行情与历史成分股结构。
 
 ### 1. `TradingCalendar`（交易日历）
 
@@ -109,6 +109,19 @@
 - **字段**：`index_id`、`security_id`、`in_date`（纳入生效日）、`out_date`（剔除生效日，仍在成分内为空）。交易日 $t$ 的有效成分满足左闭右开条件：`in_date <= t` 且（`out_date` 为空或 `t < out_date`）。
 - **换股吸收合并过渡期口径**：当原成分股因被换股吸收合并先行终止上市、合并方新股稍后挂牌上市时，空窗期内二级市场客观上仅有 `N - 1` 只在市成分股，保留真实的在市样本集合，自合并方新股上市日起补入恢复额定样本数。
 
+### 7. `SecurityIndustry`（证券申万行业分类）
+
+记录沪深 A 股（`security_type = Stock`，含已退市股票）所属的申万行业两级分类及生效区间，用于因子评测与组合构建中的行业中性化。场内 ETF 与宽基指数不写入本表。
+
+- **主键**：`(security_id, in_date)`
+- **字段**：
+  - `security_id`：对应 `SecurityInfo` 中 `security_type = Stock` 的证券标识；
+  - `in_date`：行业归属生效日（允许为上市日等非交易自然日）；
+  - `out_date`：行业归属失效日（当前未变更或直至退市未变更为空 `null`）；交易日 $t$ 的有效行业满足左闭右开条件 `in_date <= t` 且（`out_date` 为空或 `t < out_date`），同一证券的多段区间互不重叠。仅获取到静态行业快照的证券填 `in_date = list_date`、`out_date = null`；
+  - `sector`：申万一级行业名称（31 类，非空字符串，如 `"银行"`、`"电子"`、`"医药生物"`）；
+  - `industry`：申万二级行业名称（134 类，非空字符串，如 `"股份制银行"`、`"半导体"`、`"化学制药"`；早年退市老股若源端仅能映射至一级行业，回退填同名一级行业并记审计日志）。
+- **缺失行业边界**：对刚上市尚未分配申万行业的新股空窗期，或所有公开源均无可靠行业记录的极早期退市老股/特殊品种，对应时段在 `SecurityIndustry` 中不写入记录（由构建审计日志留痕），禁止设置 `"未分类"` 或 `"其他"` 等兜底伪行业将无关联股票混入同一分组。
+
 ## 涨跌停制度与清洗校验约束
 
 ### 1. 涨跌停历史制度与定点舍入规则
@@ -131,7 +144,7 @@
 
 清洗后的数据在落盘发布前必须满足以下不变量：
 
-1. **引用与日历完备性**：所有记录引用的证券均存在于 `SecurityInfo`，日期均属于 `TradingCalendar`（`delist_date` 作为摘牌生效上界除外）；可交易证券在 `[list_date, delist_date)` 内（受日历起止裁剪）的每个交易日有且仅有一条 `DailyBar`。
+1. **引用与日历完备性**：所有记录引用的证券均存在于 `SecurityInfo`，日期均属于 `TradingCalendar`（`list_date`、`delist_date` 及 `SecurityIndustry` 的 `in_date`、`out_date` 允许为非交易自然日）；可交易证券在 `[list_date, delist_date)` 内（受日历起止裁剪）的每个交易日有且仅有一条 `DailyBar`；`SecurityIndustry` 仅包含 `Stock` 证券且同一证券各生效区间左闭右开互不重叠。
 2. **价格与成交合法性**：正常交易日（`Trading`）价格均为正且满足 `low <= open <= high`、`low <= close <= high`；`has_price_limit` 为 `true` 时，四价落在 `[limit_down, limit_up]` 内（2002 年前深市采用收市均价计算涨跌停基准导致 ±2% 以内边界偏差的历史交易日，须经多源核实四价一致后调整当日 `limit_up` / `limit_down`）。全天停牌日（`Suspended`）`volume = 0`、`amount = 0`。
 3. **除权参考价勾稽**：发生 `CorporateAction` 的交易日 $t$，官方 `pre_close(t)` 应与前一交易日收盘价 `close(t-1)` 满足：
    $$\text{pre\_close}(t) \approx \frac{\text{close}(t-1) - \text{cash\_dividend\_per\_unit}}{\text{share\_multiplier}}$$
@@ -151,6 +164,7 @@
   data/
     trading_calendar.<sha256_16>.parquet
     security_info.<sha256_16>.parquet
+    security_industry.<sha256_16>.parquet
     corporate_action.<sha256_16>.parquet
     index_daily_bar.<sha256_16>.parquet
     index_constituent.<sha256_16>.parquet
@@ -177,7 +191,7 @@
 | 成交量 | `volume` | `INT64` | 股或份，容纳百亿份级单日 ETF 成交量。 |
 | 申报数量参数 | `min_order_qty`、`order_qty_step` | `INT32` | 买入最小申报量与步长；指数存为 `null`。 |
 | 布尔标志 | `has_price_limit` | `BOOLEAN` | 当日是否设涨跌幅限制。 |
-| 标识与枚举 | `security_id`、`index_id`、`display_name` 及各类状态/分类枚举 | `STRING`（字典编码） | Rust 加载时校验受控取值并映射为强类型 `enum` 与连续整数内部 ID。 |
+| 标识、分类与枚举 | `security_id`、`index_id`、`display_name`、`sector`、`industry` 及各类状态/分类枚举 | `STRING`（字典编码） | Rust 加载时校验受控取值并映射为强类型 `enum` 或字典字符串与连续整数内部 ID。 |
 
 枚举列的 Parquet 字符串字面量固定如下：
 

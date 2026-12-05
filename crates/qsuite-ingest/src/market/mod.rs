@@ -19,4 +19,48 @@ type Result<T> = std::result::Result<T, IngestError>;
 mod klc;
 
 mod fetch;
-pub use fetch::MarketFetchContext;
+pub use fetch::{MarketFetchContext, market_needs_baostock};
+
+pub mod build;
+pub mod corporate_action;
+pub mod price_limit;
+pub mod reconcile_bars;
+pub use build::*;
+pub use corporate_action::*;
+pub use price_limit::*;
+pub use reconcile_bars::*;
+
+use crate::{AuditEvent, AuditLog};
+fn special(
+    audit: Option<&mut AuditLog>,
+    entity: &str,
+    key: &str,
+    rule: &str,
+    detail: impl ToString,
+) -> Result<()> {
+    if let Some(log) = audit {
+        log.record(AuditEvent::SpecialRuleApplied {
+            entity: entity.into(),
+            key: key.into(),
+            rule: rule.into(),
+            detail: detail.to_string(),
+        })?;
+    }
+    Ok(())
+}
+fn failed(audit: Option<&mut AuditLog>, entity: &str, key: &str, detail: &str) -> IngestError {
+    if let Some(log) = audit
+        && let Err(e) = log.record(AuditEvent::QuorumError {
+            entity: entity.into(),
+            key: key.into(),
+            detail: detail.into(),
+        })
+    {
+        return e;
+    }
+    IngestError::QuorumFailed {
+        entity: entity.into(),
+        key: key.into(),
+        detail: detail.into(),
+    }
+}

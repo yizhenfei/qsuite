@@ -14,7 +14,7 @@ pub use calendar::{
     CalendarFetchProgress, CalendarFetchReport, SINA_CALENDAR_REL, SINA_CALENDAR_URL, SOHU_HOST,
     SOHU_MIN_INTERVAL_MS, SZSE_CALENDAR_START_YEAR, TENCENT_HOST, TENCENT_MIN_INTERVAL_MS,
     build_calendar, decode_sina_calendar, fetch_calendar_raw, fetch_calendar_raw_with_progress,
-    parse_sohu_dates, parse_szse_month, parse_tencent_dates, reconcile_calendar,
+    parse_sohu_dates, parse_szse_month, parse_tencent_dates, prepare_calendar, reconcile_calendar,
 };
 pub use error::IngestError;
 pub use http::{DownloadProgress, HttpClient, HttpConfig, HttpResponse, HttpTransport};

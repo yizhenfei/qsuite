@@ -1,0 +1,82 @@
+use qsuite_core::*;
+use qsuite_ingest::*;
+
+pub struct MarketBao;
+impl BaoStockTransport for MarketBao {
+    fn query_hs300(&mut self, _: TradeDate) -> Result<BaoStockSnapshot, IngestError> {
+        unreachable!()
+    }
+    fn query_dividend(
+        &mut self,
+        _: SecurityId,
+        _: i32,
+    ) -> Result<Vec<BaoStockDividendRow>, IngestError> {
+        Ok(vec![])
+    }
+    fn query_daily_k(
+        &mut self,
+        _: SecurityId,
+        start: TradeDate,
+        end: TradeDate,
+    ) -> Result<Vec<BaoStockDailyBar>, IngestError> {
+        Ok(["1990-12-19", "1990-12-20", "1991-01-02"]
+            .into_iter()
+            .map(|s| s.parse::<TradeDate>().unwrap())
+            .filter(|d| start <= *d && *d <= end)
+            .map(|trade_date| {
+                let p = if trade_date == CALENDAR_START_DATE {
+                    10.into()
+                } else {
+                    9.into()
+                };
+                BaoStockDailyBar {
+                    trade_date,
+                    pre_close: p,
+                    open: p,
+                    high: p,
+                    low: p,
+                    close: p,
+                    volume: 100,
+                    amount: p * Decimal::from(100),
+                    trade_status: TradeStatus::Trading,
+                    is_st: false,
+                }
+            })
+            .collect())
+    }
+}
+
+pub struct MarketSources;
+impl HttpTransport for MarketSources {
+    fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+        let body = if url.contains("param=sh600000") {
+            let rows = if url.contains("1990-01-01") {
+                r#"["1990-12-19",10,10,10,10,1],["1990-12-20",9,9,9,9,1]"#
+            } else {
+                r#"["1991-01-02",9,9,9,9,1]"#
+            };
+            format!(r#"{{"code":0,"data":{{"sh600000":{{"day":[{rows}]}}}}}}"#)
+        } else if url.contains("code=cn_600000") {
+            r#"[{"status":0,"hq":[]}]"#.into()
+        } else if url.contains("vISSUE_ShareBonus") {
+            r#"<table id="sharebonus_1"><tr><td>A</td><td>0</td><td>0</td><td>10</td><td>实施</td><td>1990-12-20</td></tr></table><table id="sharebonus_2"></table>"#.into()
+        } else if url.contains("bonus.html") {
+            r#"<table id="bonus_table"></table>"#.into()
+        } else if url.contains("RPT_SHAREBONUS") || url.contains("RPT_IPO_ALLOTMENT") {
+            r#"{"result":{"data":[]}}"#.into()
+        } else if url.contains("BonusFinancing") {
+            r#"{"fhyx":[],"pgmx":[]}"#.into()
+        } else if url.contains("CompanySurvey") {
+            r#"{"jbzl":[{}]}"#.into()
+        } else if url == sina_corp_info_url("600000") {
+            String::new()
+        } else {
+            return Err(IngestError::InvalidUrl(url.into()));
+        };
+        Ok(HttpResponse {
+            url: url.into(),
+            status: 200,
+            body: body.into_bytes(),
+        })
+    }
+}

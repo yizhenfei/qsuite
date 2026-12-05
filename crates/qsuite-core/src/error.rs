@@ -13,8 +13,13 @@ pub enum CoreError {
     InvalidIndexDailyBar(String),
     /// Invalid index membership or effective interval.
     InvalidIndexConstituent(String),
+    InvalidCorporateAction(String),
+    InvalidDailyBar(String),
     /// Unrecognized controlled enum Parquet literal.
-    InvalidEnumValue { kind: &'static str, value: String },
+    InvalidEnumValue {
+        kind: &'static str,
+        value: String,
+    },
     /// Malformed decimal text or invalid scale constraint.
     InvalidDecimal(String),
     /// Fixed-point value exceeded `DECIMAL(18, S)` or `i128` bounds.
@@ -28,6 +33,8 @@ pub enum CoreError {
 impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidCorporateAction(m) => write!(f, "invalid corporate action: {m}"),
+            Self::InvalidDailyBar(m) => write!(f, "invalid daily bar: {m}"),
             Self::InvalidDate(m) => write!(f, "invalid date: {m}"),
             Self::InvalidSecurityId(m) => write!(f, "invalid security id: {m}"),
             Self::InvalidSecurityInfo(m) => write!(f, "invalid security info: {m}"),

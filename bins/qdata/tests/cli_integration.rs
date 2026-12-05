@@ -190,12 +190,18 @@ fn binary_cli_invocations() {
         "manifest: not initialized\nraw_cache: payloads=0 meta=0 total_bytes=0\n"
     );
     assert!(!root.exists());
-    let unsupported = run(&["fetch", "--only", "market"]);
+    let unsupported = run(&[
+        "fetch",
+        "--only",
+        "market",
+        "--data-root",
+        tmp.path().join("missing-security").to_str().unwrap(),
+    ]);
     assert!(!unsupported.status.success());
     assert!(
         String::from_utf8(unsupported.stderr)
             .unwrap()
-            .contains("dataset 'market' is not yet implemented")
+            .contains("security_info/")
     );
     assert!(
         !run(&["build", "--include-today", "--until", "2099-01-01"])
@@ -237,11 +243,18 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
             min_domain_interval: Duration::ZERO,
             ..Default::default()
         },
-        Arc::new(CalendarSources),
+        Arc::new(CalendarSecurityMarket),
     );
     let run = |args: &[&str]| {
         let mut out = Vec::new();
-        run_with_client(cli(root.path(), args), now(), &client, &mut out).unwrap();
+        qdata::run_with_transports(
+            cli(root.path(), args),
+            now(),
+            &client,
+            &mut || Ok(Box::new(market::MarketBao)),
+            &mut out,
+        )
+        .unwrap();
         String::from_utf8(out).unwrap()
     };
     let sync = run(&["sync", "--until", "1990-12-21"]);
@@ -328,7 +341,19 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
     let until = "2025-09-08";
     assert!(run(&["fetch", "--only", "index", "--until", until]).contains("[fetch] index done"));
     assert_eq!(calls.get(), 1);
-    let full = run(&["sync", "--until", until]);
+    let mut output = Vec::new();
+    // The index fixtures end at the index boundary. Fail the following market
+    // connection explicitly and verify the completed stages of default sync.
+    let err = qdata::run_with_transports(
+        cli(tmp.path(), &["sync", "--until", until]),
+        now(),
+        &http,
+        &mut || Err(IngestError::InvalidUrl("market fixture boundary".into())),
+        &mut output,
+    )
+    .unwrap_err();
+    assert!(err.contains("market fixture boundary"));
+    let full = String::from_utf8(output).unwrap();
     assert!(
         full.find("[verify] calendar ok").unwrap() < full.find("[verify] security ok").unwrap()
     );
@@ -343,4 +368,113 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
     assert_eq!(calls.get(), 1);
     let status = run(&["status"]);
     assert!(status.contains("index_daily_bar:") && status.contains("index_constituent:"));
+}
+
+#[path = "../../../crates/qsuite-ingest/tests/support/market.rs"]
+mod market;
+struct CalendarSecurityMarket;
+impl HttpTransport for CalendarSecurityMarket {
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+        if url.contains("1991")
+            && (url.contains("code=zs_000001") || url.contains("param=sh000001"))
+        {
+            let body = if url.contains("sohu") {
+                r#"[{"status":0,"hq":[["1991-01-02","1"]]}]"#
+            } else {
+                r#"{"code":0,"data":{"sh000001":{"day":[["1991-01-02","1"]]}}}"#
+            };
+            return Ok(HttpResponse {
+                url: url.into(),
+                status: 200,
+                body: body.as_bytes().into(),
+            });
+        }
+        market::MarketSources
+            .get(url, headers)
+            .or_else(|_| CalendarSources.get(url, headers))
+    }
+}
+#[test]
+fn offline_market_cli_fetch_build_verify_status_and_sync() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let tmp = tempfile::Builder::new()
+        .prefix(&format!(
+            "qdata-market-{}-",
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ))
+        .tempdir()
+        .unwrap();
+    let client = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(CalendarSecurityMarket),
+    );
+    let connections = std::cell::Cell::new(0);
+    let run = |args: &[&str]| {
+        let mut out = vec![];
+        qdata::run_with_transports(
+            cli(tmp.path(), args),
+            now(),
+            &client,
+            &mut || {
+                connections.set(connections.get() + 1);
+                Ok(Box::new(market::MarketBao))
+            },
+            &mut out,
+        )
+        .map(|()| String::from_utf8(out).unwrap())
+    };
+    let until = "1990-12-21";
+    assert!(
+        run(&["fetch", "--only", "market", "--until", until])
+            .unwrap_err()
+            .contains("security_info/")
+    );
+    let full = run(&["sync", "--until", until]).unwrap();
+    assert!(
+        full.find("[verify] calendar ok").unwrap() < full.find("[verify] security ok").unwrap()
+    );
+    assert!(full.find("[index] skipped").unwrap() < full.find("[fetch] market").unwrap());
+    assert!(full.contains("[verify] market ok (actions=1, bars=3)"));
+    assert!(
+        run(&["fetch", "--only", "market", "--until", until])
+            .unwrap()
+            .contains("skipped=3")
+    );
+    assert!(
+        run(&["build", "--only", "market", "--force", "--until", until])
+            .unwrap()
+            .contains("[build] market done (actions=1, partitions=1)")
+    );
+    assert!(
+        run(&["verify", "--only", "market"])
+            .unwrap()
+            .contains("actions=1, bars=3")
+    );
+    assert!(
+        run(&["sync", "--only", "market", "--until", until])
+            .unwrap()
+            .contains("[verify] market ok")
+    );
+    let status = run(&["status"]).unwrap();
+    assert!(
+        status.contains("corporate_action:")
+            && status.contains("daily_bar: partitions=1")
+            && status.contains("year=1990")
+    );
+    assert_eq!(connections.get(), 1);
+    let store = DataStore::new(tmp.path());
+    let before = store.read_manifest().unwrap();
+    assert!(run(&["build", "--until", "1991-01-02"]).is_err());
+    assert_eq!(before, store.read_manifest().unwrap());
+    let advanced = run(&["sync", "--until", "1991-01-02"]).unwrap();
+    assert!(advanced.contains("[verify] market ok (actions=1, bars=4)"));
+    assert_eq!(
+        store.read_manifest().unwrap().latest_trade_date,
+        "1991-01-02"
+    );
+    assert!(run(&["status"]).unwrap().contains("year=1991"));
 }

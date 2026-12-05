@@ -105,6 +105,21 @@ pub fn write_security_info_parquet(path: &Path, rows: &[SecurityInfo]) -> Result
     write_columns(path, schema(), columns)
 }
 
+pub(crate) fn parquet_writer(
+    path: &Path,
+    schema: Arc<Schema>,
+) -> Result<ArrowWriter<File>, StoreError> {
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_dictionary_enabled(true)
+        .build();
+    Ok(ArrowWriter::try_new(
+        File::create(path)?,
+        schema,
+        Some(props),
+    )?)
+}
+
 pub(crate) fn write_columns(
     path: &Path,
     schema: Schema,
@@ -112,11 +127,7 @@ pub(crate) fn write_columns(
 ) -> Result<(), StoreError> {
     let schema = Arc::new(schema);
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
-    let props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(ZstdLevel::default()))
-        .set_dictionary_enabled(true)
-        .build();
-    let mut writer = ArrowWriter::try_new(File::create(path)?, schema, Some(props))?;
+    let mut writer = parquet_writer(path, schema)?;
     writer.write(&batch)?;
     writer.into_inner()?.sync_all()?;
     Ok(())

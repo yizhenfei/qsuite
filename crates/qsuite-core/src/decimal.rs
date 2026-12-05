@@ -81,6 +81,26 @@ pub fn mul_div_round_half_up(
     if div.is_zero() {
         return Err(CoreError::DivisionByZero);
     }
+    // Market factors already fit the output scale. Align the two price legs so their
+    // scales cancel, then round the integer ratio once, including exact ties.
+    let price_scale = mul.normalize().scale().max(div.normalize().scale());
+    if let (Ok(base), Ok(numerator), Ok(denominator)) = (
+        to_scaled_i64(lhs, scale),
+        to_scaled_i64(mul, price_scale),
+        to_scaled_i64(div, price_scale),
+    ) {
+        let product = i128::from(base) * i128::from(numerator);
+        let denominator = i128::from(denominator);
+        let quotient = product / denominator;
+        let remainder = product % denominator;
+        let rounded = if remainder.abs() * 2 >= denominator.abs() {
+            quotient + product.signum() * denominator.signum()
+        } else {
+            quotient
+        };
+        return Decimal::try_from_i128_with_scale(rounded, scale)
+            .map_err(|_| CoreError::DecimalOverflow);
+    }
     let quotient = lhs
         .checked_mul(mul)
         .and_then(|p| p.checked_div(div))

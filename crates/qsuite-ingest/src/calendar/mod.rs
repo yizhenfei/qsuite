@@ -297,6 +297,16 @@ pub fn build_calendar(
     cutoff_date: TradeDate,
     audit: Option<&mut AuditLog>,
 ) -> Result<(TradingCalendar, Manifest), IngestError> {
+    let calendar = prepare_calendar(store, cutoff_date, audit)?;
+    let manifest = store.publish_trading_calendar(&calendar)?;
+    Ok((calendar, manifest))
+}
+
+pub fn prepare_calendar(
+    store: &DataStore,
+    cutoff_date: TradeDate,
+    audit: Option<&mut AuditLog>,
+) -> Result<TradingCalendar, IngestError> {
     ensure_valid_cutoff(cutoff_date)?;
     let cache = RawCache::new(store.raw_dir());
     let (sina_bytes, _) = cache.read_verified(SINA_CALENDAR_REL)?;
@@ -318,14 +328,12 @@ pub fn build_calendar(
     }
     let szse_opt = (!szse_map.is_empty()).then_some(&szse_map);
 
-    let calendar = reconcile_calendar(
+    reconcile_calendar(
         &sina_dates,
         &sohu_dates,
         &tencent_dates,
         szse_opt,
         cutoff_date,
         audit,
-    )?;
-    let manifest = store.publish_trading_calendar(&calendar)?;
-    Ok((calendar, manifest))
+    )
 }
