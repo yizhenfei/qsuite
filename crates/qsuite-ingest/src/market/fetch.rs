@@ -109,8 +109,12 @@ fn cached(cache: &RawCache, cutoff: TradeDate, force: bool, t: &BatchTask<Datase
             || cache.is_fresh_on(rel, cutoff, false))
         && cache.read_meta(rel).is_ok_and(|m| m.url == d.url)
 }
-fn execute(ctx: &MarketFetchContext<'_>, tasks: Vec<BatchTask<Dataset>>) -> BatchOutcome {
-    super::scheduler::run_batch_cached(
+fn execute(
+    ctx: &MarketFetchContext<'_>,
+    tasks: Vec<BatchTask<Dataset>>,
+    on_progress: impl Fn(BatchProgress<'_>) + Sync,
+) -> BatchOutcome {
+    super::scheduler::run_batch_cached_with_progress(
         ctx.config,
         tasks,
         ctx.cancel_flag.clone(),
@@ -143,13 +147,21 @@ fn execute(ctx: &MarketFetchContext<'_>, tasks: Vec<BatchTask<Dataset>>) -> Batc
             ctx.cache.write(rel, &d.url, status, &body)?;
             Ok(TaskResult::Fetched)
         },
+        on_progress,
     )
 }
 pub fn fetch_market_daily_bar_raw(
     ctx: &MarketFetchContext<'_>,
     seeds: &[SecuritySeed],
 ) -> BatchOutcome {
-    execute(ctx, daily_bar_tasks(ctx.cutoff_date, seeds))
+    fetch_market_daily_bar_raw_with_progress(ctx, seeds, |_| {})
+}
+pub fn fetch_market_daily_bar_raw_with_progress(
+    ctx: &MarketFetchContext<'_>,
+    seeds: &[SecuritySeed],
+    on_progress: impl Fn(BatchProgress<'_>) + Sync,
+) -> BatchOutcome {
+    execute(ctx, daily_bar_tasks(ctx.cutoff_date, seeds), on_progress)
 }
 fn daily_bar_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<Dataset>> {
     let mut tasks = vec![];
@@ -217,7 +229,18 @@ pub fn fetch_market_corporate_action_raw(
     ctx: &MarketFetchContext<'_>,
     seeds: &[SecuritySeed],
 ) -> BatchOutcome {
-    execute(ctx, corporate_action_tasks(ctx.cutoff_date, seeds))
+    fetch_market_corporate_action_raw_with_progress(ctx, seeds, |_| {})
+}
+pub fn fetch_market_corporate_action_raw_with_progress(
+    ctx: &MarketFetchContext<'_>,
+    seeds: &[SecuritySeed],
+    on_progress: impl Fn(BatchProgress<'_>) + Sync,
+) -> BatchOutcome {
+    execute(
+        ctx,
+        corporate_action_tasks(ctx.cutoff_date, seeds),
+        on_progress,
+    )
 }
 fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<Dataset>> {
     let mut tasks = vec![];
@@ -313,6 +336,14 @@ pub fn fetch_market_risk_history_raw(
     seeds: &[SecuritySeed],
     notice_urls: &std::collections::BTreeMap<SecurityId, String>,
 ) -> BatchOutcome {
+    fetch_market_risk_history_raw_with_progress(ctx, seeds, notice_urls, |_| {})
+}
+pub fn fetch_market_risk_history_raw_with_progress(
+    ctx: &MarketFetchContext<'_>,
+    seeds: &[SecuritySeed],
+    notice_urls: &std::collections::BTreeMap<SecurityId, String>,
+    on_progress: impl Fn(BatchProgress<'_>) + Sync,
+) -> BatchOutcome {
     let mut tasks = vec![];
     for sec in seeds
         .iter()
@@ -348,7 +379,7 @@ pub fn fetch_market_risk_history_raw(
             }
         }
     }
-    execute(ctx, tasks)
+    execute(ctx, tasks, on_progress)
 }
 
 pub fn market_needs_baostock(

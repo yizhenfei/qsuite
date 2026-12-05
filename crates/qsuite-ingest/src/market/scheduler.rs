@@ -1,6 +1,6 @@
 use super::Result;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -110,10 +110,27 @@ pub struct BatchOutcome {
     pub failed: Vec<BatchFailure>,
     pub cancelled: bool,
 }
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum TaskResult {
     Fetched,
     Skipped,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum BatchProgressStatus<'a> {
+    Fetched,
+    Skipped,
+    Failed(&'a str),
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct BatchProgress<'a> {
+    pub done: usize,
+    pub total: usize,
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub source: &'a str,
+    pub key: &'a str,
+    pub status: BatchProgressStatus<'a>,
 }
 pub fn run_batch<T: Send>(
     config: &BatchConfig,
@@ -121,15 +138,80 @@ pub fn run_batch<T: Send>(
     cancel: Arc<AtomicBool>,
     run: impl Fn(&BatchTask<T>) -> Result<TaskResult> + Sync,
 ) -> BatchOutcome {
-    run_batch_cached(config, tasks, cancel, |_| false, run)
+    run_batch_cached_with_progress(config, tasks, cancel, |_| false, run, |_| {})
 }
-pub(super) fn run_batch_cached<T: Send>(
+pub fn run_batch_with_progress<T: Send>(
+    config: &BatchConfig,
+    tasks: Vec<BatchTask<T>>,
+    cancel: Arc<AtomicBool>,
+    run: impl Fn(&BatchTask<T>) -> Result<TaskResult> + Sync,
+    on_progress: impl Fn(BatchProgress<'_>) + Sync,
+) -> BatchOutcome {
+    run_batch_cached_with_progress(config, tasks, cancel, |_| false, run, on_progress)
+}
+
+struct TaskQueue<T> {
+    queues: Vec<(String, VecDeque<BatchTask<T>>)>,
+    busy: BTreeSet<String>,
+    cursor: usize,
+}
+
+impl<T> TaskQueue<T> {
+    fn new(tasks: Vec<BatchTask<T>>) -> Self {
+        let mut by_source: BTreeMap<String, usize> = BTreeMap::new();
+        let mut queues: Vec<(String, VecDeque<BatchTask<T>>)> = Vec::new();
+        for task in tasks {
+            if let Some(&idx) = by_source.get(&task.source) {
+                queues[idx].1.push_back(task);
+            } else {
+                let idx = queues.len();
+                by_source.insert(task.source.clone(), idx);
+                queues.push((task.source.clone(), VecDeque::from([task])));
+            }
+        }
+        Self {
+            queues,
+            busy: BTreeSet::new(),
+            cursor: 0,
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<BatchTask<T>> {
+        let n = self.queues.len();
+        if n == 0 {
+            return None;
+        }
+        // Prefer a source with no active worker so slow hosts never head-of-line block fast hosts.
+        for idle_only in [true, false] {
+            for offset in 0..n {
+                let idx = (self.cursor + offset) % n;
+                let (source, queue) = &mut self.queues[idx];
+                if queue.is_empty() || (idle_only && self.busy.contains(source)) {
+                    continue;
+                }
+                let task = queue.pop_front().unwrap();
+                self.busy.insert(source.clone());
+                self.cursor = (idx + 1) % n;
+                return Some(task);
+            }
+        }
+        None
+    }
+
+    fn finish_source(&mut self, source: &str) {
+        self.busy.remove(source);
+    }
+}
+
+pub(super) fn run_batch_cached_with_progress<T: Send>(
     config: &BatchConfig,
     tasks: Vec<BatchTask<T>>,
     cancel: Arc<AtomicBool>,
     cached: impl Fn(&BatchTask<T>) -> bool + Sync,
     run: impl Fn(&BatchTask<T>) -> Result<TaskResult> + Sync,
+    on_progress: impl Fn(BatchProgress<'_>) + Sync,
 ) -> BatchOutcome {
+    let total = tasks.len();
     let mut limits = BTreeMap::new();
     for task in &tasks {
         limits.entry(task.source.clone()).or_insert_with(|| {
@@ -143,40 +225,88 @@ pub(super) fn run_batch_cached<T: Send>(
             )
         });
     }
-    let tasks = Mutex::new(tasks.into_iter());
+    let queue = Mutex::new(TaskQueue::new(tasks));
+    let worker_count = if config.workers <= 1 {
+        1
+    } else {
+        config.workers.max(limits.len()).min(16)
+    };
     let outcome = Mutex::new(BatchOutcome::default());
+    let emit = |result: std::result::Result<TaskResult, String>, task: &BatchTask<T>| {
+        let (done, succeeded, skipped, failed) = {
+            let mut out = outcome.lock().unwrap();
+            match &result {
+                Ok(TaskResult::Skipped) => out.skipped += 1,
+                Ok(TaskResult::Fetched) => out.succeeded += 1,
+                Err(detail) => out.failed.push(BatchFailure {
+                    source: task.source.clone(),
+                    key: task.key.clone(),
+                    detail: detail.clone(),
+                }),
+            }
+            (
+                out.succeeded + out.skipped + out.failed.len(),
+                out.succeeded,
+                out.skipped,
+                out.failed.len(),
+            )
+        };
+        let status = match &result {
+            Ok(TaskResult::Fetched) => BatchProgressStatus::Fetched,
+            Ok(TaskResult::Skipped) => BatchProgressStatus::Skipped,
+            Err(detail) => BatchProgressStatus::Failed(detail.as_str()),
+        };
+        on_progress(BatchProgress {
+            done,
+            total,
+            succeeded,
+            skipped,
+            failed,
+            source: &task.source,
+            key: &task.key,
+            status,
+        });
+    };
     thread::scope(|scope| {
-        for _ in 0..config.workers.max(1) {
+        for _ in 0..worker_count {
             scope.spawn(|| {
                 while !cancel.load(Ordering::Acquire) {
-                    let Some(task) = tasks.lock().unwrap().next() else {
+                    let Some(task) = queue.lock().unwrap().pop_next() else {
                         break;
                     };
                     if cached(&task) {
-                        outcome.lock().unwrap().skipped += 1;
+                        queue.lock().unwrap().finish_source(&task.source);
+                        emit(Ok(TaskResult::Skipped), &task);
                         continue;
                     }
+                    let mut final_result = None;
                     for n in 0..=config.max_retries {
                         let Some(permit) = limits[&task.source].acquire_until(&cancel) else {
+                            queue.lock().unwrap().finish_source(&task.source);
                             return;
                         };
                         if cancel.load(Ordering::Acquire) {
+                            drop(permit);
+                            queue.lock().unwrap().finish_source(&task.source);
                             return;
                         }
                         let result = run(&task);
                         drop(permit);
-                        let mut out = outcome.lock().unwrap();
                         match result {
-                            Ok(TaskResult::Skipped) => out.skipped += 1,
-                            Ok(TaskResult::Fetched) => out.succeeded += 1,
+                            Ok(r) => {
+                                final_result = Some(Ok(r));
+                                break;
+                            }
                             Err(_) if n < config.max_retries => continue,
-                            Err(e) => out.failed.push(BatchFailure {
-                                source: task.source.clone(),
-                                key: task.key.clone(),
-                                detail: e.to_string(),
-                            }),
+                            Err(e) => {
+                                final_result = Some(Err(e.to_string()));
+                                break;
+                            }
                         }
-                        break;
+                    }
+                    queue.lock().unwrap().finish_source(&task.source);
+                    if let Some(res) = final_result {
+                        emit(res, &task);
                     }
                 }
             });

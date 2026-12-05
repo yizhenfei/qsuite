@@ -469,8 +469,13 @@ fn market_fetch(
 ) -> RunResult {
     let cache = RawCache::new(store.raw_dir());
     let seeds = build_security_seeds_from_raw(cache.root(), date)?;
+    log_progress(
+        out,
+        format_args!("[fetch] market cutoff={date} securities={}", seeds.len()),
+    )?;
     let mut bao: Box<dyn BaoStockTransport> = if market_needs_baostock(&cache, &seeds, date, force)
     {
+        log_progress(out, format_args!("[fetch] market connecting baostock"))?;
         factory()?
     } else {
         Box::new(CachedBao)
@@ -484,12 +489,57 @@ fn market_fetch(
         config: &BatchConfig::default(),
         cancel_flag: Default::default(),
     };
+    let (ctx_ref, seeds_ref) = (&ctx, seeds.as_slice());
     for stage in ["daily_bar", "corporate_action", "risk_history"] {
-        let outcome = match stage {
-            "daily_bar" => fetch_market_daily_bar_raw(&ctx, &seeds),
-            "corporate_action" => fetch_market_corporate_action_raw(&ctx, &seeds),
-            _ => fetch_market_risk_history_raw(&ctx, &seeds, &Default::default()),
-        };
+        log_progress(out, format_args!("[fetch] market {stage} start"))?;
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let tx = Mutex::new(tx);
+        let outcome = std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let report = |p: BatchProgress<'_>| {
+                    let line = match p.status {
+                        BatchProgressStatus::Fetched => Some(format!(
+                            "[fetch] market {stage} [{}/{}] (ok={}, skip={}, fail={}) {}",
+                            p.done, p.total, p.succeeded, p.skipped, p.failed, p.key
+                        )),
+                        BatchProgressStatus::Failed(detail) => Some(format!(
+                            "[fetch] market {stage} FAIL [{}/{}] {}: {detail}",
+                            p.done, p.total, p.key
+                        )),
+                        BatchProgressStatus::Skipped
+                            if p.skipped.is_multiple_of(2000) || p.done == p.total =>
+                        {
+                            Some(format!(
+                                "[fetch] market {stage} cached [{}/{}] (ok={}, skip={}, fail={})",
+                                p.done, p.total, p.succeeded, p.skipped, p.failed
+                            ))
+                        }
+                        BatchProgressStatus::Skipped => None,
+                    };
+                    if let Some(line) = line {
+                        let _ = tx.lock().unwrap().send(line);
+                    }
+                };
+                match stage {
+                    "daily_bar" => {
+                        fetch_market_daily_bar_raw_with_progress(ctx_ref, seeds_ref, report)
+                    }
+                    "corporate_action" => {
+                        fetch_market_corporate_action_raw_with_progress(ctx_ref, seeds_ref, report)
+                    }
+                    _ => fetch_market_risk_history_raw_with_progress(
+                        ctx_ref,
+                        seeds_ref,
+                        &Default::default(),
+                        report,
+                    ),
+                }
+            });
+            for line in rx {
+                let _ = log_progress(out, format_args!("{line}"));
+            }
+            worker.join().unwrap()
+        });
         let summary = format!(
             "[fetch] market {stage} (succeeded={}, skipped={}, failed={}, cancelled={})",
             outcome.succeeded,
@@ -497,7 +547,7 @@ fn market_fetch(
             outcome.failed.len(),
             outcome.cancelled
         );
-        writeln!(out, "{summary}")?;
+        log_progress(out, format_args!("{summary}"))?;
         if outcome.cancelled || !outcome.failed.is_empty() {
             return Err(format!("{summary} {:?}", outcome.failed).into());
         }
@@ -511,12 +561,15 @@ fn market_build(
     audit: &mut AuditLog,
     out: &mut impl Write,
 ) -> RunResult {
+    log_progress(out, format_args!("[build] market cutoff={date}"))?;
     let (actions, _, manifest) = build_market_tables(store, date, force, Some(audit))?;
-    writeln!(
+    log_progress(
         out,
-        "[build] market done (actions={}, partitions={})",
-        actions.len(),
-        manifest.tables.daily_bar.as_ref().unwrap().partitions.len()
+        format_args!(
+            "[build] market done (actions={}, partitions={})",
+            actions.len(),
+            manifest.tables.daily_bar.as_ref().unwrap().partitions.len()
+        ),
     )?;
     Ok(())
 }
@@ -532,6 +585,35 @@ fn market_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     Ok(())
 }
 
+fn industry_fetch_with_securities(
+    http: &HttpClient,
+    factory: &mut BaoStockFactory<'_>,
+    store: &DataStore,
+    securities: &[qsuite_core::SecurityInfo],
+    date: TradeDate,
+    force: bool,
+    out: &mut impl Write,
+) -> RunResult {
+    log_progress(out, format_args!("[fetch] industry cutoff={date}"))?;
+    fetch_industry_raw_with_progress(
+        http,
+        factory,
+        &RawCache::new(store.raw_dir()),
+        securities,
+        date,
+        force,
+        |p| {
+            if !p.skipped {
+                let _ = log_progress(
+                    out,
+                    format_args!("[fetch] industry {} [{}] {}", p.stage, p.index, p.rel_path),
+                );
+            }
+        },
+    )?;
+    log_progress(out, format_args!("[fetch] industry done"))?;
+    Ok(())
+}
 fn industry_fetch(
     http: &HttpClient,
     factory: &mut BaoStockFactory<'_>,
@@ -547,16 +629,7 @@ fn industry_fetch(
         }
         Err(e) => return Err(e.into()),
     };
-    fetch_industry_raw(
-        http,
-        factory,
-        &RawCache::new(store.raw_dir()),
-        &securities,
-        date,
-        force,
-    )?;
-    writeln!(out, "[fetch] industry done")?;
-    Ok(())
+    industry_fetch_with_securities(http, factory, store, &securities, date, force, out)
 }
 fn industry_build(
     store: &DataStore,
@@ -564,6 +637,7 @@ fn industry_build(
     audit: &mut AuditLog,
     out: &mut impl Write,
 ) -> RunResult {
+    log_progress(out, format_args!("[build] industry cutoff={date}"))?;
     let securities = store.read_security_info()?;
     let rows = prepare_security_industry(
         &RawCache::new(store.raw_dir()),
@@ -572,7 +646,10 @@ fn industry_build(
         Some(audit),
     )?;
     store.publish_security_industry(&rows)?;
-    writeln!(out, "[build] industry done (rows={})", rows.len())?;
+    log_progress(
+        out,
+        format_args!("[build] industry done (rows={})", rows.len()),
+    )?;
     Ok(())
 }
 fn industry_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
@@ -781,16 +858,15 @@ fn dispatch<'a>(
         if let Command::Fetch { force, .. } = cli.command {
             return with_audit(&store, "fetch", &date.to_string(), |_| {
                 let securities = prepare_security_info_from_raw(&store.raw_dir(), date, None)?;
-                fetch_industry_raw(
+                industry_fetch_with_securities(
                     client(),
                     factory,
-                    &RawCache::new(store.raw_dir()),
+                    &store,
                     &securities,
                     date,
                     force,
-                )?;
-                writeln!(out, "[fetch] industry done")?;
-                Ok(())
+                    out,
+                )
             });
         }
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Industry);

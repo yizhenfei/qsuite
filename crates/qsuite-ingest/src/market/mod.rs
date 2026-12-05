@@ -19,7 +19,11 @@ type Result<T> = std::result::Result<T, IngestError>;
 mod klc;
 
 mod fetch;
-pub use fetch::{MarketFetchContext, market_needs_baostock};
+pub use fetch::{
+    MarketFetchContext, fetch_market_corporate_action_raw_with_progress,
+    fetch_market_daily_bar_raw_with_progress, fetch_market_risk_history_raw_with_progress,
+    market_needs_baostock,
+};
 
 pub mod build;
 pub mod corporate_action;

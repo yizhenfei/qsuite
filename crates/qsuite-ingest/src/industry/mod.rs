@@ -88,13 +88,30 @@ impl Request {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndustryFetchProgress<'a> {
+    pub stage: &'static str,
+    pub index: usize,
+    pub rel_path: &'a str,
+    pub skipped: bool,
+}
+
 struct Pages<'a> {
     cache: &'a RawCache,
     fetch: Option<(&'a HttpClient, TradeDate, bool)>,
+    index: std::cell::Cell<usize>,
+    on_progress: &'a mut dyn FnMut(IndustryFetchProgress<'_>),
 }
 
 impl Pages<'_> {
-    fn read<T>(&self, req: Request, parse: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    fn read<T>(
+        &mut self,
+        stage: &'static str,
+        req: Request,
+        parse: impl FnOnce(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        let idx = self.index.get() + 1;
+        self.index.set(idx);
         if let Some((http, today, force)) = self.fetch
             && !self.cache.is_fresh_on(&req.path, today, force)
         {
@@ -102,8 +119,20 @@ impl Pages<'_> {
             let value = parse(&resp.body)?;
             self.cache
                 .write(&req.path, &req.url, resp.status, &resp.body)?;
+            (self.on_progress)(IndustryFetchProgress {
+                stage,
+                index: idx,
+                rel_path: &req.path,
+                skipped: false,
+            });
             return Ok(value);
         }
+        (self.on_progress)(IndustryFetchProgress {
+            stage,
+            index: idx,
+            rel_path: &req.path,
+            skipped: true,
+        });
         let (bytes, _) = self.cache.read_verified(&req.path)?;
         parse(&bytes)
     }
@@ -111,7 +140,7 @@ impl Pages<'_> {
 fn collect(
     securities: &[SecurityInfo],
     cutoff: TradeDate,
-    pages: Pages<'_>,
+    mut pages: Pages<'_>,
 ) -> Result<IndustryInputs> {
     let mut inputs = IndustryInputs::default();
     for (level, key, size) in [
@@ -120,6 +149,7 @@ fn collect(
     ] {
         for page in 1.. {
             let (count, nodes) = pages.read(
+                "swsresearch",
                 Request::new(
                     format!("sw/{key}_{page}.json"),
                     sw_list_url(level, page),
@@ -133,6 +163,7 @@ fn collect(
             for node in nodes {
                 for page in 1.. {
                     let (count, rows) = pages.read(
+                        "swsresearch",
                         Request::new(
                             format!("sw/{}_{page}.json", node.code),
                             sw_components_url(&node.code, page),
@@ -152,6 +183,7 @@ fn collect(
         }
     }
     let nodes = pages.read(
+        "sina",
         Request::new(
             "sina/nodes.json".into(),
             format!("{SINA_BASE}.getHQNodes"),
@@ -162,6 +194,7 @@ fn collect(
     for node in nodes {
         for page in 1.. {
             let (count, rows) = pages.read(
+                "sina",
                 Request::new(
                     format!("sina/{}_{page}.json", node.code),
                     sina_components_url(&node.code, page),
@@ -179,6 +212,7 @@ fn collect(
         }
     }
     let nodes = pages.read(
+        "legulegu",
         Request::new(
             "legu/overview.html".into(),
             format!("{LEGU_BASE}/sw-industry-overview"),
@@ -188,6 +222,7 @@ fn collect(
     )?;
     for node in nodes {
         let rows = pages.read(
+            "legulegu",
             Request::new(
                 format!("legu/{}.html", node.code),
                 format!("{LEGU_BASE}/index-composition?industryCode={}", node.code),
@@ -210,6 +245,7 @@ fn collect(
     }) {
         let id = s.security_id;
         let fields = pages.read(
+            "eastmoney_f10",
             Request::new(
                 format!("f10/{id}.json"),
                 f10_industry_url(id),
@@ -230,17 +266,28 @@ pub fn fetch_industry_raw(
     date: TradeDate,
     force: bool,
 ) -> Result<()> {
+    fetch_industry_raw_with_progress(http, factory, cache, securities, date, force, |_| {})
+}
+pub fn fetch_industry_raw_with_progress(
+    http: &HttpClient,
+    factory: &mut BaoStockFactory<'_>,
+    cache: &RawCache,
+    securities: &[SecurityInfo],
+    date: TradeDate,
+    force: bool,
+    mut on_progress: impl FnMut(IndustryFetchProgress<'_>),
+) -> Result<()> {
     let beijing = chrono::Utc::now() + chrono::Duration::hours(8);
     let today = TradeDate::from_days_since_epoch(beijing.date_naive().to_epoch_days())?;
-    collect(
-        securities,
-        date,
-        Pages {
-            cache,
-            fetch: Some((http, today, force)),
-        },
-    )?;
-    if !cache.is_fresh_on(BAO_REL, today, force) {
+    let pages = Pages {
+        cache,
+        fetch: Some((http, today, force)),
+        index: std::cell::Cell::new(0),
+        on_progress: &mut on_progress,
+    };
+    collect(securities, date, pages)?;
+    let fresh = cache.is_fresh_on(BAO_REL, today, force);
+    if !fresh {
         let rows = factory()?.query_stock_industry(None)?;
         cache.write(
             BAO_REL,
@@ -249,6 +296,12 @@ pub fn fetch_industry_raw(
             &serde_json::to_vec(&rows)?,
         )?;
     }
+    on_progress(IndustryFetchProgress {
+        stage: "baostock",
+        index: 0,
+        rel_path: BAO_REL,
+        skipped: fresh,
+    });
     Ok(())
 }
 pub fn prepare_security_industry(
@@ -257,7 +310,17 @@ pub fn prepare_security_industry(
     cutoff: TradeDate,
     audit: Option<&mut crate::AuditLog>,
 ) -> Result<Vec<qsuite_core::SecurityIndustry>> {
-    let mut inputs = collect(securities, cutoff, Pages { cache, fetch: None })?;
+    let mut noop = |_: IndustryFetchProgress<'_>| {};
+    let mut inputs = collect(
+        securities,
+        cutoff,
+        Pages {
+            cache,
+            fetch: None,
+            index: std::cell::Cell::new(0),
+            on_progress: &mut noop,
+        },
+    )?;
     inputs.baostock = serde_json::from_slice(&cache.read_verified(BAO_REL)?.0)?;
     reconcile_security_industry(securities, &inputs, cutoff, audit)
 }

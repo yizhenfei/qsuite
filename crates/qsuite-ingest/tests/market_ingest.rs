@@ -527,3 +527,74 @@ fn delisted_etf_backup_integrity_and_force() {
     ctx.force = true;
     assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).succeeded, 5);
 }
+
+#[test]
+fn scheduler_prevents_head_of_line_blocking_and_reports_progress() {
+    let mut tasks = Vec::new();
+    for i in 0..3 {
+        tasks.push(BatchTask {
+            source: "slow".into(),
+            key: format!("slow/{i}"),
+            payload: i,
+        });
+    }
+    for i in 0..4 {
+        tasks.push(BatchTask {
+            source: "fast".into(),
+            key: format!("fast/{i}"),
+            payload: i,
+        });
+    }
+    let order = Mutex::new(Vec::new());
+    let events = Mutex::new(Vec::new());
+    let cfg = BatchConfig {
+        workers: 2,
+        source_intervals: BTreeMap::new(),
+        max_retries: 0,
+    };
+    let outcome = run_batch_with_progress(
+        &cfg,
+        tasks,
+        Arc::default(),
+        |t| {
+            if t.source == "slow" {
+                thread::sleep(Duration::from_millis(60));
+                order.lock().unwrap().push(t.key.clone());
+                Ok(TaskResult::Fetched)
+            } else {
+                order.lock().unwrap().push(t.key.clone());
+                if t.payload == 3 {
+                    Ok(TaskResult::Skipped)
+                } else {
+                    Ok(TaskResult::Fetched)
+                }
+            }
+        },
+        |p| {
+            events
+                .lock()
+                .unwrap()
+                .push((p.done, p.total, p.succeeded, p.skipped, p.failed));
+        },
+    );
+    assert_eq!(
+        (outcome.succeeded, outcome.skipped, outcome.failed.len()),
+        (6, 1, 0)
+    );
+    let order = order.into_inner().unwrap();
+    let fast_positions: Vec<_> = order
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| k.starts_with("fast/"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(fast_positions.len(), 4);
+    assert!(
+        fast_positions.iter().all(|&pos| pos < 5),
+        "fast source should not wait behind slow source queue: {order:?}"
+    );
+    let mut events = events.into_inner().unwrap();
+    events.sort();
+    assert_eq!(events.len(), 7);
+    assert_eq!(events.last().copied(), Some((7, 7, 6, 1, 0)));
+}
