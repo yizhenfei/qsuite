@@ -2,7 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use arrow_array::{Date32Array, RecordBatch};
@@ -19,7 +19,7 @@ struct TempRoot {
 
 impl TempRoot {
     fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "qsuite_store_test_{tag}_{}_{id}",

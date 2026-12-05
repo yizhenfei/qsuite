@@ -176,8 +176,8 @@ fn mock_transport_portal_fetch_and_cached_profile_skip() {
         },
         mock.clone(),
     );
-    let path = std::env::temp_dir().join(format!("qsuite-portal-{}", std::process::id()));
-    let cache = RawCache::new(&path);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = RawCache::new(dir.path());
     let read = |rel: &str| cache.read_verified(rel).unwrap().0;
     let pages = [
         json!({"result":{"pages":2,"data":[]}}),
@@ -279,7 +279,6 @@ fn mock_transport_portal_fetch_and_cached_profile_skip() {
         assert_eq!(read(&sina_fund_profile_rel(etf)), version.as_bytes());
     }
     assert!(mock.0.lock().unwrap().is_empty());
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]

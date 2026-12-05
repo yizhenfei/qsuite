@@ -207,8 +207,12 @@ pub fn prepare_market_tables_with_calendar(
     let seeds = build_security_seeds_from_raw(cache.root(), cutoff_date)?;
     let mut frozen = BTreeSet::new();
     if !force_full_rebuild && let Some(daily) = &manifest.tables.daily_bar {
+        let previous_end = manifest.latest_trade_date()?;
+        let next_open = calendar.next_trade_date(previous_end);
         for p in &daily.partitions {
-            if p.year >= manifest.latest_trade_date()?.year() {
+            // A watermark in December may already cover the entire previous year.
+            // A cutoff earlier in the year still needs the remaining trading days.
+            if p.year >= calendar.last().year() || next_open.is_some_and(|d| d.year() <= p.year) {
                 continue;
             }
             let known: BTreeSet<_> = store

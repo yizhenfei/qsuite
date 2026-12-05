@@ -59,6 +59,7 @@ pub fn read_trading_calendar_parquet(path: &Path) -> Result<TradingCalendar, Sto
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let schema = builder.schema();
     if schema.fields().len() != 1
+        || schema.field(0).is_nullable()
         || schema.field(0).name() != CALENDAR_COLUMN_NAME
         || schema.field(0).data_type() != &DataType::Date32
     {

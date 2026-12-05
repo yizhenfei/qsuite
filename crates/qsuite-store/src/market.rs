@@ -83,23 +83,28 @@ pub fn validate_daily_bars_against_refs(
             .tick_size
             .filter(|v| *v > Decimal::ZERO)
             .ok_or_else(|| invariant("missing tick size"))?;
-        if [
-            r.open,
-            r.high,
-            r.low,
-            r.close,
-            r.pre_close,
-            r.limit_up,
-            r.limit_down,
-        ]
-        .iter()
-        .any(|p| !(*p % tick).is_zero())
-        {
-            return Err(invariant(format!(
-                "off-tick price for {} {}",
-                r.security_id, r.trade_date
-            )));
-        }
+        validate_tick_alignment(r, tick)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_tick_alignment(r: &DailyBar, tick: Decimal) -> Result<(), StoreError> {
+    if [
+        r.open,
+        r.high,
+        r.low,
+        r.close,
+        r.pre_close,
+        r.limit_up,
+        r.limit_down,
+    ]
+    .iter()
+    .any(|p| !(*p % tick).is_zero())
+    {
+        return Err(invariant(format!(
+            "off-tick price for {} {}",
+            r.security_id, r.trade_date
+        )));
     }
     Ok(())
 }

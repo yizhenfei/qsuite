@@ -20,8 +20,13 @@ fn launch() -> TradeDate {
 struct Temp(DataStore);
 impl Temp {
     fn new(tag: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("qsuite-index-ingest-{}-{tag}", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "qsuite-index-ingest-{}-{tag}-{seq}",
+            std::process::id()
+        ));
         fs::create_dir(&root).unwrap();
         Self(DataStore::new(root))
     }

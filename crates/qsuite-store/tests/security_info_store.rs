@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parquet::basic::{LogicalType, Type as PhysicalType};
@@ -17,7 +17,7 @@ use qsuite_store::{
 struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "qsuite_security_info_{}_{}",
             std::process::id(),

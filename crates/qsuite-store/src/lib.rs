@@ -30,3 +30,6 @@ pub use market::*;
 
 pub mod industry;
 pub use industry::*;
+
+pub mod verify;
+pub use verify::{TableSummary, VerifyIssue, VerifyReport};

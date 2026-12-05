@@ -578,7 +578,15 @@ impl<'a> PublishSession<'a> {
     }
 
     /// Moves immutable Parquet files into `data/` without overwriting, then atomically switches `manifest.json`.
-    pub fn commit(mut self, manifest: Manifest) -> Result<Manifest, StoreError> {
+    pub fn commit(self, manifest: Manifest) -> Result<Manifest, StoreError> {
+        self.commit_checked(manifest, |_| Ok(()))
+    }
+
+    fn commit_checked(
+        mut self,
+        manifest: Manifest,
+        validate: impl FnOnce(&Manifest) -> Result<(), StoreError>,
+    ) -> Result<Manifest, StoreError> {
         manifest.validate_header()?;
         for (staged_path, target_path, sha256) in &self.staged {
             if let Some(parent) = target_path.parent() {
@@ -593,6 +601,7 @@ impl<'a> PublishSession<'a> {
                 }
             }
         }
+        validate(&manifest)?;
         let manifest_tmp = self.staging_dir.join("manifest.json.tmp");
         let mut json = serde_json::to_vec_pretty(&manifest)?;
         json.push(b'\n');
@@ -621,7 +630,7 @@ use crate::{DailyBarManifest, YearPartition, market::*};
 use qsuite_core::{CorporateAction, DailyBar};
 use std::collections::BTreeMap;
 
-fn daily_manifest(manifest: &Manifest) -> Result<&DailyBarManifest, StoreError> {
+pub(crate) fn daily_manifest(manifest: &Manifest) -> Result<&DailyBarManifest, StoreError> {
     let daily = manifest
         .tables
         .daily_bar
@@ -747,7 +756,6 @@ impl DataStore {
         force_full_rebuild: bool,
     ) -> Result<(), StoreError> {
         let mut parts = BTreeMap::new();
-        let prev_year = manifest.latest_trade_date()?.year();
         let stage = |session: &mut PublishSession<'_>,
                      year,
                      rows: &[DailyBar]|
@@ -772,7 +780,7 @@ impl DataStore {
                 if bars_by_year.contains_key(&p.year) {
                     continue;
                 }
-                let part = if p.year < prev_year {
+                let part = if p.year < calendar.last().year() {
                     verify_file_integrity(&self.root, &p.path, p.byte_size, &p.sha256)?;
                     p.clone()
                 } else {
@@ -849,7 +857,12 @@ impl DataStore {
         )?;
         manifest.latest_trade_date = calendar.last().to_string();
         manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        session.commit(manifest)
+        session.commit_checked(manifest, |candidate| {
+            if candidate.tables.security_industry.is_some() {
+                self.inspect_snapshot(candidate)?.into_checked()?;
+            }
+            Ok(())
+        })
     }
 }
 

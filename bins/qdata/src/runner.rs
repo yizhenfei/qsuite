@@ -280,6 +280,28 @@ fn stage_verify(
     Ok(cal)
 }
 
+fn full_verify(store: &DataStore, audit: &mut AuditLog, out: &mut impl Write) -> RunResult {
+    let result = store.verify_all();
+    let record = match &result {
+        Ok(report) => serde_json::to_value(report)?,
+        Err(error) => {
+            let details = match error {
+                qsuite_store::StoreError::InvariantViolation(message) => {
+                    serde_json::from_str(message).ok()
+                }
+                _ => None,
+            };
+            details.unwrap_or_else(|| serde_json::json!({
+                "issues": [{"rule":"snapshot", "table":"manifest", "key":"manifest.json", "detail":error.to_string()}]
+            }))
+        }
+    };
+    writeln!(out, "{record}")?;
+    audit.record(AuditEvent::SnapshotVerified { report: record })?;
+    result?;
+    Ok(())
+}
+
 fn security_fetch(
     client: &HttpClient,
     store: &DataStore,
@@ -494,7 +516,7 @@ fn market_build(
         out,
         "[build] market done (actions={}, partitions={})",
         actions.len(),
-        manifest.tables.daily_bar.unwrap().partitions.len()
+        manifest.tables.daily_bar.as_ref().unwrap().partitions.len()
     )?;
     Ok(())
 }
@@ -661,18 +683,35 @@ fn advance_snapshot(
             out,
             "[build] market done (actions={}, partitions={})",
             actions.len(),
-            manifest.tables.daily_bar.unwrap().partitions.len()
+            manifest.tables.daily_bar.as_ref().unwrap().partitions.len()
         )?;
         writeln!(out, "[build] industry done (rows={})", industry.len())?;
         drop(years);
         if sync {
-            stage_verify(store, out)?;
-            security_verify(store, out)?;
-            if index.is_some() {
-                index_verify(store, out)?;
+            full_verify(store, audit, out)?;
+            writeln!(
+                out,
+                "[verify] calendar ok (rows={}, {}..={})",
+                calendar.len(),
+                calendar.first(),
+                calendar.last()
+            )?;
+            writeln!(out, "[verify] security ok (rows={})", securities.len())?;
+            if let Some((bars, members)) = index {
+                writeln!(
+                    out,
+                    "[verify] index ok (bars={}, constituents={})",
+                    bars.len(),
+                    members.len()
+                )?;
             }
-            market_verify(store, out)?;
-            industry_verify(store, out)?;
+            writeln!(
+                out,
+                "[verify] market ok (actions={}, bars={})",
+                actions.len(),
+                manifest.tables.daily_bar.as_ref().unwrap().row_count
+            )?;
+            writeln!(out, "[verify] industry ok (rows={})", industry.len())?;
         }
         Ok(())
     })
@@ -688,7 +727,6 @@ fn dispatch<'a>(
         match command {
             Command::Fetch { only, .. }
             | Command::Build { only, .. }
-            | Command::Verify { only }
             | Command::Sync { only, .. } => Some(only),
             _ => None,
         }
@@ -730,7 +768,6 @@ fn dispatch<'a>(
             | Command::Sync { cutoff, .. } => {
                 resolve_cutoff_date(now, cutoff.include_today, cutoff.until)?
             }
-            Command::Verify { .. } => store.read_manifest()?.latest_trade_date.parse()?,
             _ => unreachable!(),
         };
         if listed_indices(&store, date)?.is_empty() {
@@ -757,6 +794,12 @@ fn dispatch<'a>(
             });
         }
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Industry);
+        if matches!(cli.command, Command::Sync { .. }) {
+            dispatch(cli, now, client, factory, out)?;
+            return with_audit(&store, "sync", &date.to_string(), |audit| {
+                full_verify(&store, audit, out)
+            });
+        }
     }
     let store = DataStore::new(cli.data_root);
     let resolve = |args: CutoffArgs| resolve_cutoff_date(now, args.include_today, args.until);
@@ -824,7 +867,10 @@ fn dispatch<'a>(
                 .read_manifest()
                 .map(|m| m.latest_trade_date)
                 .unwrap_or_default();
-            with_audit(&store, "verify", &label, |_| {
+            with_audit(&store, "verify", &label, |audit| {
+                if only.is_none() {
+                    return full_verify(&store, audit, out);
+                }
                 if only == Some(Dataset::Industry) {
                     return industry_verify(&store, out);
                 }

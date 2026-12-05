@@ -1169,11 +1169,14 @@ dependencies = [
 name = "qdata"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
  "chrono",
  "clap",
+ "parquet",
  "qsuite-core",
  "qsuite-ingest",
  "qsuite-store",
+ "serde_json",
  "tempfile",
  "zip",
 ]
@@ -1200,6 +1203,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "ureq",
  "zip",
 ]
@@ -1216,6 +1220,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]

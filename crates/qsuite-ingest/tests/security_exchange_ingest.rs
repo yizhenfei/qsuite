@@ -208,9 +208,8 @@ fn fetch_and_parse_exchange_round_trip_with_mock_transport() {
         (szse_xlsx_url("1105", "tab2", ""), szse_funds(&["158011"])),
     ]);
     let (client, mock) = client(routes);
-    let path =
-        std::env::temp_dir().join(format!("qsuite-security-round-trip-{}", std::process::id()));
-    let cache = RawCache::new(&path);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = RawCache::new(dir.path());
     assert_eq!(
         fetch_exchange_security_raw(&client, &cache).unwrap(),
         ExchangeSecurityFetchReport {
@@ -242,13 +241,12 @@ fn fetch_and_parse_exchange_round_trip_with_mock_transport() {
         parse_exchange_security_raw(&cache),
         Err(IngestError::RawIntegrityMismatch { .. })
     ));
-    fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
 fn pagination_rejects_excessive_counts_before_fetching_another_page() {
-    let path = std::env::temp_dir().join(format!("qsuite-security-cap-{}", std::process::id()));
-    let cache = RawCache::new(&path);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = RawCache::new(dir.path());
     let (sse, _) = client(BTreeMap::from([
         (SSE_STOCK_MAIN_URL.into(), bytes(main_stocks())),
         (SSE_STOCK_STAR_URL.into(), bytes(star_stocks())),
@@ -261,5 +259,4 @@ fn pagination_rejects_excessive_counts_before_fetching_another_page() {
         fetch_sse_security_raw(&sse, &cache),
         Err(IngestError::Parse { .. })
     ));
-    fs::remove_dir_all(path).unwrap();
 }

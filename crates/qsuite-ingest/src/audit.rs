@@ -48,6 +48,9 @@ pub enum AuditEvent {
         rule: String,
         detail: String,
     },
+    SnapshotVerified {
+        report: serde_json::Value,
+    },
     RunFinished {
         command: String,
         elapsed_ms: u64,

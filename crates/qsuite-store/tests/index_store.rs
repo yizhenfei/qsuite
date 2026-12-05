@@ -13,8 +13,8 @@ use std::{
 struct TestStore(DataStore);
 impl TestStore {
     fn new() -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "qsuite-index-{}-{}",
             std::process::id(),

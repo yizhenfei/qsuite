@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "qsuite_ingest_test_{tag}_{}_{id}",
@@ -431,7 +431,7 @@ fn http_client_retries_status_and_rate_limit() {
 fn http_client_reports_completion_for_default_mock_transport() {
     let url = "https://example.test/body";
     let mock = Arc::new(MockTransport::new(vec![resp(url, 200, b"abc")]));
-    let count = Arc::new(AtomicU64::new(0));
+    let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let observed = count.clone();
     let client = HttpClient::with_transport(HttpConfig::default(), mock).with_download_progress(
         Arc::new(move |p| {

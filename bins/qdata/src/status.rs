@@ -44,6 +44,8 @@ fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
                 "{name}: path={} row_count={} byte_size={} sha256={:.HASH_PREFIX_LEN$}",
                 e.path, e.row_count, e.byte_size, e.sha256
             )?;
+        } else {
+            writeln!(out, "{name}: absent")?;
         }
     }
     if let Some(d) = t.daily_bar {
@@ -61,6 +63,8 @@ fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
                 p.year, p.path, p.row_count, p.byte_size, p.sha256
             )?;
         }
+    } else {
+        writeln!(out, "daily_bar: absent")?;
     }
     Ok(())
 }
