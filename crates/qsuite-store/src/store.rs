@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
-use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
+use qsuite_core::{CALENDAR_START_DATE, SecurityInfo, TradingCalendar};
 
 use crate::calendar::{
     CALENDAR_TABLE_STEM, read_trading_calendar_parquet, validate_trading_calendar,
@@ -17,6 +17,19 @@ use crate::manifest::{
     CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, TableEntry, hash_and_size_file,
     immutable_rel_path,
 };
+
+use crate::security_info::{
+    SECURITY_INFO_TABLE_STEM, read_security_info_parquet, validate_security_info_table,
+    write_security_info_parquet,
+};
+
+fn security_info_entry(manifest: &Manifest) -> Result<&TableEntry, StoreError> {
+    manifest
+        .tables
+        .security_info
+        .as_ref()
+        .ok_or_else(|| StoreError::InvariantViolation("security_info missing from manifest".into()))
+}
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const LOCK_FILE: &str = ".lock";
@@ -290,6 +303,46 @@ impl DataStore {
             latest_trade_date: calendar.last().to_string(),
             tables,
         };
+        session.commit(manifest)
+    }
+
+    pub fn read_security_info(&self) -> Result<Vec<SecurityInfo>, StoreError> {
+        let manifest = self.read_manifest()?;
+        let entry = security_info_entry(&manifest)?;
+        verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+        read_security_info_parquet(&self.root.join(&entry.path))
+    }
+
+    pub fn verify_security_info(&self) -> Result<Vec<SecurityInfo>, StoreError> {
+        let manifest = self.verify_manifest_files()?;
+        let entry = security_info_entry(&manifest)?;
+        let rows = read_security_info_parquet(&self.root.join(&entry.path))?;
+        if entry.row_count != rows.len() as u64 {
+            return Err(StoreError::InvariantViolation(format!(
+                "security_info row_count {} != manifest {}",
+                rows.len(),
+                entry.row_count
+            )));
+        }
+        Ok(rows)
+    }
+
+    pub fn publish_security_info(&self, rows: &[SecurityInfo]) -> Result<Manifest, StoreError> {
+        validate_security_info_table(rows)?;
+        let mut session = self.begin_publish()?;
+        let mut manifest = self.read_manifest()?;
+        if manifest.tables.trading_calendar.is_none() {
+            return Err(StoreError::InvariantViolation(
+                "trading_calendar missing from manifest".into(),
+            ));
+        }
+        manifest.tables.security_info = Some(session.stage_file(
+            DATA_DIR,
+            SECURITY_INFO_TABLE_STEM,
+            rows.len() as u64,
+            |path| write_security_info_parquet(path, rows),
+        )?);
+        manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         session.commit(manifest)
     }
 

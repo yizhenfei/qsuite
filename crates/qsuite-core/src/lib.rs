@@ -17,3 +17,6 @@ pub use decimal::{
 pub use enums::{Board, Exchange, FeeType, RiskStatus, SecurityType, SettlementCycle, TradeStatus};
 pub use error::CoreError;
 pub use security::{SECURITY_CODE_LEN, SecurityId};
+
+pub mod security_info;
+pub use security_info::*;

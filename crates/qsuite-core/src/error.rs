@@ -7,6 +7,8 @@ pub enum CoreError {
     InvalidDate(String),
     /// Invalid security identifier format or exchange suffix.
     InvalidSecurityId(String),
+    /// Security metadata or trading rules are inconsistent.
+    InvalidSecurityInfo(String),
     /// Unrecognized controlled enum Parquet literal.
     InvalidEnumValue { kind: &'static str, value: String },
     /// Malformed decimal text or invalid scale constraint.
@@ -24,6 +26,7 @@ impl fmt::Display for CoreError {
         match self {
             Self::InvalidDate(m) => write!(f, "invalid date: {m}"),
             Self::InvalidSecurityId(m) => write!(f, "invalid security id: {m}"),
+            Self::InvalidSecurityInfo(m) => write!(f, "invalid security info: {m}"),
             Self::InvalidEnumValue { kind, value } => write!(f, "invalid {kind} value: {value:?}"),
             Self::InvalidDecimal(m) => write!(f, "invalid decimal: {m}"),
             Self::DecimalOverflow => f.write_str("decimal arithmetic overflow"),

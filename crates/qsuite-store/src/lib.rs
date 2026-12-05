@@ -18,3 +18,6 @@ pub use store::{
     DAILY_BAR_DIR, DATA_DIR, DataStore, GcReport, LOCK_FILE, LOGS_DIR, MANIFEST_FILE,
     PublishSession, RAW_DIR, STAGING_DIR,
 };
+
+mod security_info;
+pub use security_info::*;
