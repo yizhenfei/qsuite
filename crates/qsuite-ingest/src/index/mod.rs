@@ -1,3 +1,9 @@
+mod baostock;
+mod constituent;
+mod constituent_sources;
+pub use baostock::*;
+pub use constituent::*;
+pub use constituent_sources::*;
 mod daily_bar;
 mod parsers;
 pub use daily_bar::*;
@@ -47,7 +53,7 @@ fn tencent_symbol(id: SecurityId) -> String {
 pub fn tencent_index_year_url(index_id: SecurityId, year: i32, end_date: TradeDate) -> String {
     let symbol = tencent_symbol(index_id);
     format!(
-        "https://{TENCENT_HOST}/appstock/app/fqkline/get?param={symbol},day,{year:04}-01-01,{end_date},320,"
+        "https://{TENCENT_HOST}/ifzqgtimg/appstock/app/fqkline/get?param={symbol},day,{year:04}-01-01,{end_date},320,"
     )
 }
 

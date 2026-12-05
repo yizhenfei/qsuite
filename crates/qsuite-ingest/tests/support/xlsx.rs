@@ -3,13 +3,25 @@ use std::io::{Cursor, Write as _};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 pub fn build_xlsx(rows: &[&[&str]]) -> Vec<u8> {
+    workbook(rows, None)
+}
+
+#[allow(dead_code)] // Shared by integration test binaries with different fixture needs.
+pub fn build_xlsx_numeric(rows: &[&[&str]], row: usize, column: usize) -> Vec<u8> {
+    workbook(rows, Some((row, column)))
+}
+fn workbook(rows: &[&[&str]], numeric: Option<(usize, usize)>) -> Vec<u8> {
     const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     const PKG: &str = "http://schemas.openxmlformats.org/package/2006";
     let mut sheet = format!(r#"<worksheet xmlns="{MAIN}"><sheetData>"#);
-    for row in rows {
+    for (r, row) in rows.iter().enumerate() {
         sheet.push_str("<row>");
-        for text in *row {
+        for (c, text) in row.iter().enumerate() {
+            if numeric == Some((r, c)) {
+                write!(sheet, "<c><v>{text}</v></c>").unwrap();
+                continue;
+            }
             let escaped = text
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")

@@ -218,8 +218,8 @@ fn end_to_end_calendar_fetch_reconcile_cutoff_and_frozen_skip() {
     let sina_url = "https://finance.sina.com.cn/realstock/company/klc_td_sh.txt";
     let sohu_90_url = "https://q.stock.sohu.com/hisHq?code=zs_000001&start=19900101&end=19901231";
     let sohu_91_url = "https://q.stock.sohu.com/hisHq?code=zs_000001&start=19910101&end=19911231";
-    let tx_90_url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,1990-01-01,1990-12-31,320,";
-    let tx_91_url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,1991-01-01,1991-12-31,320,";
+    let tx_90_url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param=sh000001,day,1990-01-01,1990-12-31,320,";
+    let tx_91_url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param=sh000001,day,1991-01-01,1991-12-31,320,";
 
     let mut routes = BTreeMap::new();
     for (u, body) in [
@@ -338,4 +338,66 @@ fn szse_cross_check_accepts_match_and_rejects_mismatch() {
     assert!(matches!(err, Err(IngestError::QuorumFailed { .. })));
     let text = fs::read_to_string(audit.path()).unwrap();
     assert!(text.contains("quorum_error"));
+}
+
+#[test]
+fn szse_current_month_reuses_same_day_cache_unless_forced() {
+    let tmp = TempDir::new("szse_same_day");
+    let cache = RawCache::new(tmp.path().join("raw"));
+    let cutoff = d("2005-01-05");
+
+    let mut routes = BTreeMap::new();
+    let mut add = |u: String, body: Vec<u8>| {
+        routes.insert(
+            u.clone(),
+            VecDeque::from([
+                ok_resp(&u, body.clone()),
+                ok_resp(&u, body.clone()),
+                ok_resp(&u, body),
+            ]),
+        );
+    };
+    add(
+        "https://finance.sina.com.cn/realstock/company/klc_td_sh.txt".into(),
+        b"var datelist=\"\";".to_vec(),
+    );
+    for year in 1990..=2005 {
+        add(
+            format!(
+                "https://q.stock.sohu.com/hisHq?code=zs_000001&start={year:04}0101&end={year:04}1231"
+            ),
+            br#"[{"status":0,"hq":[]}]"#.to_vec(),
+        );
+        add(
+            format!(
+                "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param=sh000001,day,{year:04}-01-01,{year:04}-12-31,320,"
+            ),
+            br#"{"code":0,"data":{"sh000001":{"day":[]}}}"#.to_vec(),
+        );
+    }
+    add(
+        "http://www.szse.cn/api/report/exchange/onepersistenthour/monthList?month=2005-01".into(),
+        br#"{"data":[{"jyrq":"2005-01-05","jybz":"1"}]}"#.to_vec(),
+    );
+    let client = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(MockTransport::new(routes)),
+    );
+
+    let first = fetch_calendar_raw(&client, &cache, cutoff, false).unwrap();
+    assert_eq!(first.fetched, 34);
+    assert_eq!(first.skipped_frozen, 0);
+
+    // Repeat without --force: Sina, 15 frozen years (1990..=2004), and same-day 2005-01 SZSE skip.
+    let second = fetch_calendar_raw(&client, &cache, cutoff, false).unwrap();
+    assert_eq!(second.skipped_frozen, 32);
+    assert_eq!(second.fetched, 2);
+
+    // Explicitly forcing still refetches everything including SZSE 2005-01.
+    let forced = fetch_calendar_raw(&client, &cache, cutoff, true).unwrap();
+    assert_eq!(forced.skipped_frozen, 0);
+    assert_eq!(forced.fetched, 34);
 }

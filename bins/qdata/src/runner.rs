@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use qsuite_core::{TradeDate, TradingCalendar};
-use qsuite_ingest::index::{CSINDEX_HOST, CSINDEX_MIN_INTERVAL_MS};
+use qsuite_core::{SecurityId, SecurityType, TradeDate, TradingCalendar};
+use qsuite_ingest::index::*;
 use qsuite_ingest::security::*;
 use qsuite_ingest::{
     AuditEvent, AuditLog, CalendarFetchReport, DownloadProgress, HttpClient, HttpConfig, RawCache,
@@ -22,6 +22,10 @@ type RunResult = Result<(), Box<dyn Error>>;
 
 pub fn default_http_client() -> HttpClient {
     HttpClient::new(HttpConfig::default())
+        .with_domain_interval(
+            CSINDEX_OSS_HOST,
+            Duration::from_millis(CSINDEX_MIN_INTERVAL_MS),
+        )
         .with_domain_interval(CSINDEX_HOST, Duration::from_millis(CSINDEX_MIN_INTERVAL_MS))
         .with_domain_interval(SOHU_HOST, Duration::from_millis(SOHU_MIN_INTERVAL_MS))
         .with_domain_interval(TENCENT_HOST, Duration::from_millis(TENCENT_MIN_INTERVAL_MS))
@@ -34,7 +38,14 @@ pub fn default_http_client() -> HttpClient {
 
 pub fn run_live<W: Write>(cli: Cli, now_utc: DateTime<Utc>, out: &mut W) -> Result<(), String> {
     let client = LazyCell::new(default_http_client);
-    dispatch(cli, now_utc, || &client, out).map_err(|e| e.to_string())
+    dispatch(
+        cli,
+        now_utc,
+        || &client,
+        &mut default_baostock_transport,
+        out,
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -127,7 +138,14 @@ pub fn run_live_tty(cli: Cli, now_utc: DateTime<Utc>) -> Result<(), String> {
             let _ = state.lock().unwrap().update(p, &mut io::stdout().lock());
         }))
     });
-    let result = dispatch(cli, now_utc, || &client, &mut writer).map_err(|e| e.to_string());
+    let result = dispatch(
+        cli,
+        now_utc,
+        || &client,
+        &mut default_baostock_transport,
+        &mut writer,
+    )
+    .map_err(|e| e.to_string());
     let cleanup = writer
         .state
         .lock()
@@ -142,7 +160,17 @@ pub fn run_with_client<W: Write>(
     client: &HttpClient,
     out: &mut W,
 ) -> Result<(), String> {
-    dispatch(cli, now_utc, || client, out).map_err(|e| e.to_string())
+    run_with_transports(cli, now_utc, client, &mut default_baostock_transport, out)
+}
+
+pub fn run_with_transports<W: Write>(
+    cli: Cli,
+    now_utc: DateTime<Utc>,
+    client: &HttpClient,
+    factory: &mut BaoStockFactory<'_>,
+    out: &mut W,
+) -> Result<(), String> {
+    dispatch(cli, now_utc, || client, factory, out).map_err(|e| e.to_string())
 }
 
 fn log_progress(out: &mut impl Write, args: fmt::Arguments<'_>) -> io::Result<()> {
@@ -153,7 +181,7 @@ fn log_progress(out: &mut impl Write, args: fmt::Arguments<'_>) -> io::Result<()
 
 fn check_dataset(only: Option<Dataset>) -> Result<(), String> {
     match only {
-        None | Some(Dataset::Calendar | Dataset::Security) => Ok(()),
+        None | Some(Dataset::Calendar | Dataset::Security | Dataset::Index) => Ok(()),
         Some(ds) => Err(format!("dataset '{}' is not yet implemented", ds.as_str())),
     }
 }
@@ -290,10 +318,104 @@ fn security_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     Ok(())
 }
 
+fn listed_indices(
+    store: &DataStore,
+    date: TradeDate,
+) -> Result<Vec<(SecurityId, TradeDate)>, Box<dyn Error>> {
+    let has_table = match store.read_manifest() {
+        Ok(m) => m.tables.security_info.is_some(),
+        Err(qsuite_store::StoreError::ManifestNotFound(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    if !has_table {
+        return Ok((csi300_list_date() <= date)
+            .then_some((CSI300_INDEX_ID.parse()?, csi300_list_date()))
+            .into_iter()
+            .collect());
+    }
+    Ok(store
+        .read_security_info()?
+        .into_iter()
+        .filter(|s| s.security_type == SecurityType::Index && s.list_date <= date)
+        .map(|s| (s.security_id, s.list_date))
+        .collect())
+}
+fn index_fetch(
+    http: &HttpClient,
+    factory: &mut BaoStockFactory<'_>,
+    store: &DataStore,
+    date: TradeDate,
+    force: bool,
+    out: &mut impl Write,
+) -> RunResult {
+    let cache = RawCache::new(store.raw_dir());
+    for (id, list) in listed_indices(store, date)? {
+        let mut progress = |p: IndexDailyBarFetchProgress<'_>| {
+            if !p.skipped {
+                let _ = log_progress(
+                    out,
+                    format_args!(
+                        "[fetch] index {id} [{} / {}] {}",
+                        p.index, p.total, p.rel_path
+                    ),
+                );
+            }
+        };
+        fetch_index_daily_bar_raw_with_progress(
+            http,
+            &cache,
+            id,
+            list,
+            date,
+            force,
+            &mut progress,
+        )?;
+        fetch_index_constituent_raw_with_progress(
+            http,
+            factory,
+            &cache,
+            id,
+            list,
+            date,
+            force,
+            &mut progress,
+        )?;
+    }
+    writeln!(out, "[fetch] index done")?;
+    Ok(())
+}
+fn index_build(
+    store: &DataStore,
+    date: TradeDate,
+    audit: &mut AuditLog,
+    out: &mut impl Write,
+) -> RunResult {
+    let (bars, rows, _) = build_index_tables(store, date, Some(audit))?;
+    writeln!(
+        out,
+        "[build] index done (bars={}, constituents={})",
+        bars.len(),
+        rows.len()
+    )?;
+    Ok(())
+}
+fn index_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
+    let bars = store.verify_index_daily_bar()?;
+    let rows = store.verify_index_constituent()?;
+    writeln!(
+        out,
+        "[verify] index ok (bars={}, constituents={})",
+        bars.len(),
+        rows.len()
+    )?;
+    Ok(())
+}
+
 fn dispatch<'a>(
     mut cli: Cli,
     now: DateTime<Utc>,
     client: impl Fn() -> &'a HttpClient + Copy,
+    factory: &mut BaoStockFactory<'_>,
     out: &mut impl Write,
 ) -> RunResult {
     fn selection(command: &mut Command) -> Option<&mut Option<Dataset>> {
@@ -307,8 +429,24 @@ fn dispatch<'a>(
     }
     if let Some(only @ None) = selection(&mut cli.command) {
         *only = Some(Dataset::Calendar);
-        dispatch(cli.clone(), now, client, out)?;
+        dispatch(cli.clone(), now, client, factory, out)?;
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Security);
+        dispatch(cli.clone(), now, client, factory, out)?;
+        let store = DataStore::new(&cli.data_root);
+        let date = match &cli.command {
+            Command::Build { cutoff, .. }
+            | Command::Fetch { cutoff, .. }
+            | Command::Sync { cutoff, .. } => {
+                resolve_cutoff_date(now, cutoff.include_today, cutoff.until)?
+            }
+            Command::Verify { .. } => store.read_manifest()?.latest_trade_date.parse()?,
+            _ => unreachable!(),
+        };
+        if listed_indices(&store, date)?.is_empty() {
+            writeln!(out, "[index] skipped (no listed index on/before cutoff)")?;
+            return Ok(());
+        }
+        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Index);
     }
     let store = DataStore::new(cli.data_root);
     let resolve = |only, args: CutoffArgs| {
@@ -323,6 +461,9 @@ fn dispatch<'a>(
         } => {
             let date = resolve(only, cutoff)?;
             with_audit(&store, "fetch", &date.to_string(), |_| {
+                if only == Some(Dataset::Index) {
+                    return index_fetch(client(), factory, &store, date, force, out);
+                }
                 if only == Some(Dataset::Security) {
                     return security_fetch(client(), &store, date, force, out);
                 }
@@ -342,6 +483,9 @@ fn dispatch<'a>(
         } => {
             let date = resolve(only, cutoff)?;
             with_audit(&store, "build", &date.to_string(), |audit| {
+                if only == Some(Dataset::Index) {
+                    return index_build(&store, date, audit, out);
+                }
                 if only == Some(Dataset::Security) {
                     return security_build(&store, date, audit, out);
                 }
@@ -363,6 +507,9 @@ fn dispatch<'a>(
                 .map(|m| m.latest_trade_date)
                 .unwrap_or_default();
             with_audit(&store, "verify", &label, |_| {
+                if only == Some(Dataset::Index) {
+                    return index_verify(&store, out);
+                }
                 if only == Some(Dataset::Security) {
                     return security_verify(&store, out);
                 }
@@ -384,6 +531,11 @@ fn dispatch<'a>(
         } => {
             let date = resolve(only, cutoff)?;
             with_audit(&store, "sync", &date.to_string(), |audit| {
+                if only == Some(Dataset::Index) {
+                    index_fetch(client(), factory, &store, date, force, out)?;
+                    index_build(&store, date, audit, out)?;
+                    return index_verify(&store, out);
+                }
                 if only == Some(Dataset::Security) {
                     security_fetch(client(), &store, date, force, out)?;
                     security_build(&store, date, audit, out)?;

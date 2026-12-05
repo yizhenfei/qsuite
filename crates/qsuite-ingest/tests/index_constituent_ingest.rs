@@ -1,0 +1,563 @@
+#[path = "support/index.rs"]
+mod index;
+#[path = "support/xlsx.rs"]
+mod xlsx;
+use qsuite_core::*;
+use qsuite_ingest::*;
+use qsuite_store::DataStore;
+use std::{collections::BTreeSet, fs, sync::Arc, time::Duration};
+fn d(s: &str) -> TradeDate {
+    s.parse().unwrap()
+}
+fn id() -> SecurityId {
+    CSI300_INDEX_ID.parse().unwrap()
+}
+fn codes(ids: &[&str]) -> BTreeSet<SecurityId> {
+    ids.iter().map(|s| s.parse().unwrap()).collect()
+}
+const A: &str = "600000.SH";
+const B: &str = "600001.SH";
+const C: &str = "000001.SZ";
+fn snap(date: &str, ids: &[&str]) -> BaoStockSnapshot {
+    BaoStockSnapshot {
+        query_date: d(date),
+        update_date: Some(d(date)),
+        codes: codes(ids),
+    }
+}
+struct Temp(DataStore);
+impl Temp {
+    fn new(tag: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("qsuite-members-{}-{tag}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        Self(DataStore::new(root))
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0.root());
+    }
+}
+fn calendar(dates: &[&str]) -> TradingCalendar {
+    TradingCalendar::new(
+        std::iter::once(CALENDAR_START_DATE)
+            .chain(dates.iter().map(|s| d(s)))
+            .collect(),
+    )
+    .unwrap()
+}
+fn refs(ids: impl IntoIterator<Item = SecurityId>) -> Vec<SecurityInfo> {
+    let mut refs = vec![SecurityInfo::index(id(), "沪深300", csi300_list_date(), None).unwrap()];
+    for stock in ids {
+        refs.push(
+            SecurityInfo::stock(
+                stock,
+                infer_stock_board(stock).unwrap(),
+                stock.to_string(),
+                CALENDAR_START_DATE,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    refs.sort_by_key(|s| s.security_id);
+    refs
+}
+#[test]
+fn wire_and_snapshots() {
+    assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+    let request = baostock_request("61", "测试");
+    assert!(request.starts_with("00.9.30\x0161\x010000000002测试\x01"));
+    let rows =
+        r#"{"record":[["2006-01-02","sh.600000","浦发"],["2006-01-02","sz.000001","平安"]]}"#;
+    let frame = |s: &str| {
+        baostock_request(
+            "62",
+            &format!("0\x01success\x01query\x01anonymous\x011\x012000\x01{s}"),
+        )
+        .trim_end()
+        .to_string()
+            + "<![CDATA[]]>\n"
+    };
+    let date = d("2006-01-03");
+    let result = parse_baostock_response(date, &frame(rows)).unwrap();
+    assert_eq!(
+        (result.codes, result.update_date),
+        (codes(&[A, C]), Some(d("2006-01-02")))
+    );
+    let empty = parse_baostock_response(date, &frame(r#"{"record":[]}"#)).unwrap();
+    assert!(empty.codes.is_empty() && empty.update_date.is_none());
+    assert!(parse_baostock_response(date, frame(rows).trim_end()).is_err());
+}
+#[test]
+fn adaptive_queries_locate_week_and_cutoff() {
+    struct Mock(BTreeSet<TradeDate>);
+    impl BaoStockTransport for Mock {
+        fn query_hs300(&mut self, date: TradeDate) -> Result<BaoStockSnapshot, IngestError> {
+            assert!(self.0.insert(date), "duplicate query {date}");
+            let ids = if date < d("2025-02-17") { &[A] } else { &[B] };
+            Ok(snap(&date.to_string(), ids))
+        }
+    }
+    let mut mock = Mock(Default::default());
+    let frames =
+        fetch_baostock_year_snapshots(&mut mock, 2025, d("2025-01-01"), d("2025-03-12")).unwrap();
+    for s in [
+        "2025-01-06",
+        "2025-02-03",
+        "2025-02-10",
+        "2025-02-17",
+        "2025-03-03",
+        "2025-03-12",
+    ] {
+        assert!(mock.0.contains(&d(s)))
+    }
+    assert!(frames.windows(2).all(|p| p[0].query_date < p[1].query_date));
+}
+#[test]
+fn source_formats() {
+    let bytes = xlsx::build_xlsx_numeric(
+        &[
+            &["Exchange", "Constituent Code", "Date"],
+            &["Shenzhen", "1", "20250908"],
+            &["上海", "600000", "2025-09-08"],
+        ],
+        1,
+        1,
+    );
+    let cs = parse_csindex_cons_xls(&bytes).unwrap();
+    assert_eq!(
+        (cs.effective_date, cs.codes),
+        (d("2025-09-08"), codes(&[A, C]))
+    );
+    for (l, r, a, b) in [
+        ("调入", "调出", "000001", "600000"),
+        ("调出", "调入", "600000", "000001"),
+    ] {
+        let notice =
+            parse_csindex_adjustment_notice(&index::notice("2005年7月1日", l, r, a, b)).unwrap();
+        assert_eq!(notice.effective_date, d("2005-07-01"));
+        assert_eq!(notice.added, ["000001".into()].into());
+        assert_eq!(notice.removed, ["600000".into()].into());
+    }
+    let html = "<TR><TD><div>600000</div></TD><TD>浦发银行</TD><TD>&nbsp;2005-04-08</TD><TD>2009-12-31</TD></TR>";
+    let rows = parse_sina_history_component_page(&encoding_rs::GB18030.encode(html).0).unwrap();
+    assert_eq!(
+        rows,
+        vec![SinaHistoryRecord {
+            code: "600000".into(),
+            in_date: csi300_list_date(),
+            out_date: d("2009-12-31")
+        }]
+    );
+}
+
+#[test]
+fn intervals_denoise_merger_gap_and_readmission() {
+    let tmp = Temp::new("intervals");
+    let mut audit = AuditLog::create(&tmp.0.logs_dir(), "test").unwrap();
+    let dates = [
+        "2025-08-04",
+        "2025-08-11",
+        "2025-08-18",
+        "2025-08-25",
+        "2025-09-01",
+        "2025-09-08",
+        "2025-10-06",
+        "2025-11-03",
+    ];
+    let cal = calendar(&dates);
+    let mut sec = refs(codes(&[A, B, C]));
+    let delist = d("2025-09-03");
+    sec.iter_mut()
+        .find(|s| s.security_id == A.parse().unwrap())
+        .unwrap()
+        .delist_date = Some(delist);
+    let sets: [&[&str]; 8] = [
+        &[A, C],
+        &[A, B],
+        &[A, C],
+        &[A, C],
+        &[A, C],
+        &[B, C],
+        &[C],
+        &[B, C],
+    ];
+    let frames = dates
+        .into_iter()
+        .zip(sets)
+        .map(|(date, ids)| snap(date, ids))
+        .collect::<Vec<_>>();
+    let rows = reconcile_index_constituents(
+        id(),
+        csi300_list_date(),
+        &cal,
+        &sec,
+        &frames,
+        &[],
+        None,
+        &[],
+        d(dates[7]),
+        Some(&mut audit),
+    )
+    .unwrap();
+    let active = |date| {
+        rows.iter()
+            .filter(|r| r.is_active_on(date))
+            .map(|r| r.security_id)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(active(d(dates[1])), codes(&[A, C]));
+    assert_eq!(active(delist), codes(&[C]));
+    assert_eq!(active(d("2025-09-07")), codes(&[C]));
+    assert_eq!(active(d(dates[5])), codes(&[B, C]));
+    assert_eq!(active(d(dates[6])), codes(&[C]));
+    assert_eq!(active(d(dates[7])), codes(&[B, C]));
+    assert_eq!(rows.len(), 4);
+    let log = fs::read_to_string(audit.path()).unwrap();
+    for rule in [
+        "baostock_single_week_glitch_denoised",
+        "delist_date_transition_calibration",
+    ] {
+        assert!(log.contains(rule))
+    }
+    assert_eq!(log.matches("single_source_fallback").count(), 3);
+}
+#[test]
+fn cache_backfill_official_override_and_atomic_publish() {
+    let tmp = Temp::new("publish");
+    let store = &tmp.0;
+    let until = d("2025-09-08");
+    let cache = RawCache::new(store.raw_dir());
+    let http = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(index::IndexSources),
+    );
+    let mut calls = 0;
+    let mut fetch = |cutoff| {
+        let mut years = vec![];
+        fetch_index_constituent_raw_with_progress(
+            &http,
+            &mut || {
+                calls += 1;
+                Ok(Box::new(index::FixedBaoStock))
+            },
+            &cache,
+            id(),
+            csi300_list_date(),
+            cutoff,
+            false,
+            |p| {
+                if p.stage == "baostock" && !p.skipped {
+                    years.push(p.rel_path.to_string())
+                }
+            },
+        )
+        .unwrap();
+        years
+    };
+    assert_eq!(fetch(d("2024-03-04")).len(), 19);
+    assert_eq!(
+        fetch(until),
+        [
+            index_baostock_year_rel(id(), 2024),
+            index_baostock_year_rel(id(), 2025)
+        ]
+    );
+    assert!(fetch(until).is_empty());
+    assert_eq!(calls, 2);
+    fetch_index_daily_bar_raw(&http, &cache, id(), csi300_list_date(), until, false).unwrap();
+    store
+        .publish_trading_calendar(&calendar(&index::BAR_DATES))
+        .unwrap();
+    store
+        .publish_security_info(&refs(codes(&[A, B, C])))
+        .unwrap();
+    let official = xlsx::build_xlsx(&[&["日期", "证券代码"], &["20250908", "1"]]);
+    cache
+        .write(&index_cons_xls_rel(id()), "official", 200, &official)
+        .unwrap();
+    let mut log = AuditLog::create(&store.logs_dir(), "test").unwrap();
+    let (bars, rows, manifest) = build_index_tables(store, until, Some(&mut log)).unwrap();
+    assert!(
+        manifest.tables.index_constituent.is_some() && manifest.tables.index_daily_bar.is_some()
+    );
+    assert_eq!(bars, store.verify_index_daily_bar().unwrap());
+    assert_eq!(rows, store.verify_index_constituent().unwrap());
+    for (day, ids) in index::BAR_DATES.into_iter().zip([[A], [B], [A], [C]]) {
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.is_active_on(d(day)))
+                .map(|r| r.security_id)
+                .collect::<BTreeSet<_>>(),
+            codes(&ids)
+        );
+    }
+    let events = fs::read_to_string(log.path()).unwrap();
+    assert!(events.contains("sina_removal_aligned") && events.contains("discrepancy_resolved"));
+    let early = prepare_index_constituents(store, d("2005-06-30"), None).unwrap();
+    assert_eq!(
+        early,
+        vec![IndexConstituent::new(id(), A.parse().unwrap(), csi300_list_date(), None).unwrap()]
+    );
+    let before = fs::read(store.manifest_path()).unwrap();
+    let bad = xlsx::build_xlsx(&[&["日期", "证券代码"], &["20250908", "600123"]]);
+    cache
+        .write(&index_cons_xls_rel(id()), "official", 200, &bad)
+        .unwrap();
+    assert!(
+        build_index_tables(store, until, None)
+            .unwrap_err()
+            .to_string()
+            .contains("missing stock 600123.SH")
+    );
+    assert_eq!(fs::read(store.manifest_path()).unwrap(), before);
+}
+
+#[test]
+#[ignore = "fetches live CSIndex cons xls, notices, Sina history, and BaoStock snapshots"]
+fn live_csi300_constituent_fetch_build_and_verify() {
+    let tmp = Temp::new("live");
+    let http = HttpClient::new(HttpConfig::default())
+        .with_domain_interval(CSINDEX_HOST, Duration::from_millis(CSINDEX_MIN_INTERVAL_MS));
+    let get =
+        |url: String, referer: &str| http.get_bytes(&url, &[("Referer", referer)]).unwrap().body;
+    let current =
+        parse_csindex_cons_xls(&get(csindex_cons_xls_url("000300"), CSINDEX_REFERER)).unwrap();
+    assert_eq!(current.codes.len(), 300);
+    let notices = [87, 1593].map(|n| {
+        parse_csindex_adjustment_notice(&get(csindex_notice_url(n), CSINDEX_REFERER)).unwrap()
+    });
+    assert_eq!(
+        notices
+            .each_ref()
+            .map(|n| (n.effective_date, n.added.len(), n.removed.len())),
+        [(d("2005-07-01"), 14, 14), (d("2006-01-01"), 14, 14)]
+    );
+    let mut sina = Vec::new();
+    for page in 1..=20 {
+        let rows = parse_sina_history_component_page(&get(
+            sina_history_component_url("000300", page),
+            "https://vip.stock.finance.sina.com.cn/",
+        ))
+        .unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        sina.extend(rows);
+    }
+    let cutoff = current.effective_date;
+    let bars = parse_csindex_daily_bars(&get(
+        csindex_daily_url(
+            "000300",
+            "20050408",
+            &cutoff.as_naive_date().format("%Y%m%d").to_string(),
+        ),
+        CSINDEX_REFERER,
+    ))
+    .unwrap();
+    let calendar = TradingCalendar::new(
+        std::iter::once(CALENDAR_START_DATE)
+            .chain(
+                bars.iter()
+                    .map(|b| b.trade_date)
+                    .filter(|d| *d >= csi300_list_date()),
+            )
+            .collect(),
+    )
+    .unwrap();
+    let mut bs = TcpBaoStockClient::connect_default().unwrap();
+    let mut snapshots = Vec::new();
+    for year in [2006, 2025, 2026, cutoff.year()]
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+    {
+        snapshots.extend(
+            fetch_baostock_year_snapshots(&mut bs, year, d(BAOSTOCK_START_DATE), cutoff).unwrap(),
+        );
+    }
+    let affected: SecurityId = "601989.SH".parse().unwrap();
+    let glitch_day = d("2025-08-18");
+    for date in ["2025-08-11", "2025-08-18", "2025-08-25"] {
+        snapshots.push(bs.query_hs300(d(date)).unwrap());
+    }
+    let reported_glitch = !snapshots.last_chunk::<3>().unwrap()[1]
+        .codes
+        .contains(&affected);
+    let latest = bs.query_hs300(cutoff).unwrap();
+    if !latest.codes.is_empty() {
+        snapshots.push(latest);
+    }
+    assert_eq!(snapshots[0].codes.len(), 300);
+    let mut ids = current.codes.clone();
+    for s in &snapshots {
+        ids.extend(&s.codes);
+    }
+    for n in &notices {
+        for code in n.added.union(&n.removed) {
+            ids.insert(
+                SecurityId::new(
+                    code,
+                    if code.starts_with('6') {
+                        Exchange::Sse
+                    } else {
+                        Exchange::Szse
+                    },
+                )
+                .unwrap(),
+            );
+        }
+    }
+    // Build a reference fixture for the sampled years from the observed stock IDs.
+    let securities = refs(ids);
+    let mut log = AuditLog::create(&tmp.0.logs_dir(), "live").unwrap();
+    let rows = reconcile_index_constituents(
+        id(),
+        csi300_list_date(),
+        &calendar,
+        &securities,
+        &snapshots,
+        &notices,
+        Some(&current),
+        &sina,
+        cutoff,
+        Some(&mut log),
+    )
+    .unwrap();
+    let active = |date| {
+        rows.iter()
+            .filter(|r| r.is_active_on(date))
+            .map(|r| r.security_id)
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(active(cutoff), current.codes);
+    for n in &notices {
+        let before = active(calendar.prev_trade_date(n.effective_date).unwrap());
+        let after = active(
+            calendar
+                .next_trade_date(n.effective_date.prev_day().unwrap())
+                .unwrap(),
+        );
+        assert_eq!((before.len(), after.len()), (300, 300));
+        assert_eq!(
+            before
+                .difference(&after)
+                .map(|id| id.code().to_string())
+                .collect::<BTreeSet<_>>(),
+            n.removed
+        );
+        assert_eq!(
+            after
+                .difference(&before)
+                .map(|id| id.code().to_string())
+                .collect::<BTreeSet<_>>(),
+            n.added
+        );
+    }
+    let audit = fs::read_to_string(log.path()).unwrap();
+    assert!(audit.contains("sina_removal_aligned"));
+    assert!(active(glitch_day).contains(&affected));
+    if reported_glitch {
+        assert!(
+            audit
+                .lines()
+                .any(|line| line.contains("2025-08-18/601989.SH")
+                    && line.contains("baostock_single_week_glitch_denoised"))
+        );
+    }
+    tmp.0.publish_trading_calendar(&calendar).unwrap();
+    tmp.0.publish_security_info(&securities).unwrap();
+    tmp.0.publish_index_constituent(&rows).unwrap();
+    assert_eq!(tmp.0.verify_index_constituent().unwrap(), rows);
+}
+
+#[test]
+fn january_announcement_precedes_weekly_observation() {
+    let adjust = |date, add: &str, remove: &str| CsIndexNoticeAdjustment {
+        effective_date: d(date),
+        added: [add.into()].into(),
+        removed: [remove.into()].into(),
+    };
+    let notices = [
+        adjust("2005-07-01", "600001", "000001"),
+        adjust("2006-01-01", "600000", "600001"),
+    ];
+    let cal = calendar(&["2005-04-08", "2005-07-01", "2006-01-04", "2006-01-09"]);
+    let frames = [snap("2006-01-02", &[B]), snap("2006-01-09", &[A])];
+    let result = reconcile_index_constituents(
+        id(),
+        csi300_list_date(),
+        &cal,
+        &refs(codes(&[A, B, C])),
+        &frames,
+        &notices,
+        None,
+        &[],
+        cal.last(),
+        None,
+    )
+    .unwrap();
+    for (day, expected) in [
+        ("2005-04-08", C),
+        ("2005-07-01", B),
+        ("2006-01-04", A),
+        ("2006-01-09", A),
+    ] {
+        assert_eq!(
+            result
+                .iter()
+                .filter(|r| r.is_active_on(d(day)))
+                .map(|r| r.security_id)
+                .collect::<BTreeSet<_>>(),
+            codes(&[expected])
+        );
+    }
+}
+
+#[test]
+fn nontrading_pulses_merge_and_terminal_delisting() {
+    let tmp = Temp::new("pulses");
+    let mut log = AuditLog::create(&tmp.0.logs_dir(), "test").unwrap();
+    let cal = calendar(&["2025-03-03", "2025-03-10", "2025-03-17"]);
+    let mut refs = refs(codes(&[A, B, C]));
+    let delist = d("2025-03-12");
+    refs.iter_mut()
+        .find(|s| s.security_id == A.parse().unwrap())
+        .unwrap()
+        .delist_date = Some(delist);
+    // Both weekend changes fall on the following trading day.
+    let frames = [snap("2025-03-03", &[A, B]), snap("2025-03-08", &[A, C])];
+    let cs = CsIndexCurrentSnapshot {
+        effective_date: d("2025-03-09"),
+        codes: codes(&[A, B]),
+    };
+    let rows = reconcile_index_constituents(
+        id(),
+        csi300_list_date(),
+        &cal,
+        &refs,
+        &frames,
+        &[],
+        Some(&cs),
+        &[],
+        cal.last(),
+        Some(&mut log),
+    )
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            IndexConstituent::new(id(), A.parse().unwrap(), d("2025-03-03"), Some(delist)).unwrap(),
+            IndexConstituent::new(id(), B.parse().unwrap(), d("2025-03-03"), None).unwrap()
+        ]
+    );
+    let audit = fs::read_to_string(log.path()).unwrap();
+    assert!(
+        audit.contains("invalid_short_pulse")
+            && audit.contains("delist_date_transition_calibration")
+    );
+}

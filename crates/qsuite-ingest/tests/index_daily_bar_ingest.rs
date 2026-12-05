@@ -90,13 +90,13 @@ impl HttpTransport for Sources {
                 CS
             }
             "https://q.stock.sohu.com/hisHq?code=zs_000300&start=20050101&end=20051231" => SOHU,
-            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000300,day,2005-01-01,2005-12-31,320," => {
+            "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param=sh000300,day,2005-01-01,2005-12-31,320," => {
                 TX
             }
             "https://q.stock.sohu.com/hisHq?code=zs_000300&start=20060101&end=20060105" => {
                 br#"[{"status":0,"hq":[]}]"#
             }
-            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000300,day,2006-01-01,2006-01-05,320," => {
+            "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param=sh000300,day,2006-01-01,2006-01-05,320," => {
                 br#"{"code":0,"data":{"sh000300":{"day":[]}}}"#
             }
             _ => panic!("unexpected request {url}"),

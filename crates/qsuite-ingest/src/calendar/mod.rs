@@ -20,7 +20,7 @@ pub const SINA_CALENDAR_REL: &str = "calendar/sina_klc_td_sh.txt";
 pub const SZSE_CALENDAR_START_YEAR: i32 = 2005;
 pub const SOHU_HOST: &str = "q.stock.sohu.com";
 pub const SOHU_MIN_INTERVAL_MS: u64 = 600;
-pub const TENCENT_HOST: &str = "web.ifzq.gtimg.cn";
+pub const TENCENT_HOST: &str = "proxy.finance.qq.com";
 pub const TENCENT_MIN_INTERVAL_MS: u64 = 2000;
 const SINA_SEGMENT_COUNT: usize = 1;
 const YEARLY_SOURCE_COUNT: usize = 2;
@@ -107,11 +107,13 @@ impl<F: FnMut(CalendarFetchProgress<'_>)> FetchContext<'_, F> {
         url: &str,
         segment_end: TradeDate,
         cutoff_date: TradeDate,
+        reuse_same_day: bool,
     ) -> Result<(), IngestError> {
         self.index += 1;
         let skipped_frozen =
             self.cache
-                .should_skip_frozen(rel, segment_end, cutoff_date, self.force);
+                .should_skip_frozen(rel, segment_end, cutoff_date, self.force)
+                || (reuse_same_day && self.cache.is_fresh_on(rel, cutoff_date, self.force));
         (self.on_progress)(CalendarFetchProgress {
             index: self.index,
             total: self.total,
@@ -167,6 +169,7 @@ where
         SINA_CALENDAR_URL,
         cutoff_date,
         cutoff_date.next_day()?,
+        false,
     )?;
 
     for year in CALENDAR_START_DATE.year()..=cutoff_date.year() {
@@ -174,22 +177,35 @@ where
         let sohu_url = format!(
             "https://q.stock.sohu.com/hisHq?code=zs_000001&start={year:04}0101&end={year:04}1231"
         );
-        ctx.fetch_segment(&sohu_year_rel(year), &sohu_url, year_end, cutoff_date)?;
+        ctx.fetch_segment(
+            &sohu_year_rel(year),
+            &sohu_url,
+            year_end,
+            cutoff_date,
+            false,
+        )?;
         let tx_url = format!(
-            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,{year:04}-01-01,{year:04}-12-31,{TENCENT_MAX_BARS_PER_YEAR},"
+            "https://{TENCENT_HOST}/ifzqgtimg/appstock/app/fqkline/get?param=sh000001,day,{year:04}-01-01,{year:04}-12-31,{TENCENT_MAX_BARS_PER_YEAR},"
         );
-        ctx.fetch_segment(&tencent_year_rel(year), &tx_url, year_end, cutoff_date)?;
+        ctx.fetch_segment(
+            &tencent_year_rel(year),
+            &tx_url,
+            year_end,
+            cutoff_date,
+            false,
+        )?;
     }
 
     for (year, month) in szse_months(cutoff_date) {
         let url = format!(
-            "https://www.szse.cn/api/report/exchange/onepersistenthour/monthList?month={year:04}-{month:02}"
+            "http://www.szse.cn/api/report/exchange/onepersistenthour/monthList?month={year:04}-{month:02}"
         );
         ctx.fetch_segment(
             &szse_month_rel(year, month),
             &url,
             month_end_date(year, month)?,
             cutoff_date,
+            true,
         )?;
     }
     Ok(ctx.report)

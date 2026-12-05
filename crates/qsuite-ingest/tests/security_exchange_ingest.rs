@@ -160,7 +160,7 @@ impl HttpTransport for Mock {
         let referer = if url.starts_with("https://query.sse.com.cn/") {
             "https://www.sse.com.cn/"
         } else {
-            "https://www.szse.cn/"
+            "http://www.szse.cn/"
         };
         assert!(headers.contains(&("Referer", referer)));
         let body = self

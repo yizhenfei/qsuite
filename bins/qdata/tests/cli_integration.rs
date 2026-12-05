@@ -2,6 +2,7 @@ use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 
 #[path = "../../../crates/qsuite-ingest/tests/support/security.rs"]
 mod security;
+use security::xlsx;
 
 use chrono::{DateTime, Utc};
 use clap::Parser;
@@ -57,7 +58,7 @@ impl HttpTransport for CalendarSources {
             SINA_CALENDAR_URL => br#"var datelist="LC/AAACAAb";"#,
             "https://q.stock.sohu.com/hisHq?code=zs_000001&start=19900101&end=19901231" =>
                 br#"[{"status":0,"hq":[["1990-12-21","1"],["1990-12-20","1"],["1990-12-19","1"]]}]"#,
-            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,1990-01-01,1990-12-31,320," =>
+            "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param=sh000001,day,1990-01-01,1990-12-31,320," =>
                 br#"{"code":0,"data":{"sh000001":{"day":[["1990-12-19","1"],["1990-12-20","1"],["1990-12-21","1"]]}}}"#,
             _ => return security::SecuritySources.get(url,&[]),
         };
@@ -189,12 +190,12 @@ fn binary_cli_invocations() {
         "manifest: not initialized\nraw_cache: payloads=0 meta=0 total_bytes=0\n"
     );
     assert!(!root.exists());
-    let unsupported = run(&["fetch", "--only", "index"]);
+    let unsupported = run(&["fetch", "--only", "market"]);
     assert!(!unsupported.status.success());
     assert!(
         String::from_utf8(unsupported.stderr)
             .unwrap()
-            .contains("dataset 'index' is not yet implemented")
+            .contains("dataset 'market' is not yet implemented")
     );
     assert!(
         !run(&["build", "--include-today", "--until", "2099-01-01"])
@@ -253,4 +254,93 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
     }
     assert!(run(&["verify", "--only", "security"]).contains("security ok (rows=4)"));
     assert!(run(&["status"]).contains("security_info: path="));
+}
+
+#[path = "../../../crates/qsuite-ingest/tests/support/index.rs"]
+mod index;
+struct AllSources;
+impl HttpTransport for AllSources {
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+        use qsuite_ingest::{SSE_STOCK_MAIN_URL, em_orginfo_page_url};
+        let body = if url.contains("000300") || url.contains("queryAnnouncementById") {
+            return index::IndexSources.get(url, headers);
+        } else if url == SSE_STOCK_MAIN_URL {
+            r#"{"result":[{"A_STOCK_CODE":"600000","SEC_NAME_CN":"A","LIST_DATE":"19901219"},{"A_STOCK_CODE":"600001","SEC_NAME_CN":"B","LIST_DATE":"19901219"}]}"#.to_owned()
+        } else if url == em_orginfo_page_url(1) {
+            r#"{"result":{"pages":1,"data":[{"SECUCODE":"600000.SH","LISTING_DATE":"1990-12-19"},{"SECUCODE":"600001.SH","LISTING_DATE":"1990-12-19"}]}}"#.into()
+        } else if url.contains("code=zs_000001") || url.contains("param=sh000001") {
+            let rows = ["1990-12-19", "1990-12-20", "1990-12-21"]
+                .into_iter()
+                .chain(index::BAR_DATES)
+                .filter(|d| url.contains(&d[..4]))
+                .map(|d| format!(r#"["{d}","1"]"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            if url.contains("sohu") {
+                format!(r#"[{{"status":0,"hq":[{rows}]}}]"#)
+            } else {
+                format!(r#"{{"code":0,"data":{{"sh000001":{{"day":[{rows}]}}}}}}"#)
+            }
+        } else if url.contains("monthList?month=") {
+            let rows = index::BAR_DATES
+                .iter()
+                .filter(|d| url.ends_with(&d[..7]))
+                .map(|d| format!(r#"{{"jyrq":"{d}","jybz":"1"}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"data":[{rows}]}}"#)
+        } else {
+            return CalendarSources.get(url, headers);
+        };
+        Ok(HttpResponse {
+            url: url.into(),
+            status: 200,
+            body: body.into_bytes(),
+        })
+    }
+}
+#[test]
+fn offline_index_cli_fetch_build_verify_status_and_sync() {
+    let tmp = tempdir().unwrap();
+    let http = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(AllSources),
+    );
+    let calls = std::cell::Cell::new(0);
+    let run = |args: &[&str]| {
+        let mut buf = Vec::new();
+        qdata::run_with_transports(
+            cli(tmp.path(), args),
+            now(),
+            &http,
+            &mut || {
+                calls.set(calls.get() + 1);
+                Ok(Box::new(index::FixedBaoStock))
+            },
+            &mut buf,
+        )
+        .unwrap();
+        String::from_utf8(buf).unwrap()
+    };
+    let until = "2025-09-08";
+    assert!(run(&["fetch", "--only", "index", "--until", until]).contains("[fetch] index done"));
+    assert_eq!(calls.get(), 1);
+    let full = run(&["sync", "--until", until]);
+    assert!(
+        full.find("[verify] calendar ok").unwrap() < full.find("[verify] security ok").unwrap()
+    );
+    assert!(full.find("[verify] security ok").unwrap() < full.find("[verify] index ok").unwrap());
+    for stage in ["build", "verify", "sync"] {
+        let mut args = vec![stage, "--only", "index"];
+        if stage != "verify" {
+            args.extend(["--until", until]);
+        }
+        assert!(run(&args).contains("bars=4, constituents=3"));
+    }
+    assert_eq!(calls.get(), 1);
+    let status = run(&["status"]);
+    assert!(status.contains("index_daily_bar:") && status.contains("index_constituent:"));
 }

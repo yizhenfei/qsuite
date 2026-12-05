@@ -4,7 +4,7 @@ use qsuite_core::infer_stock_board;
 use std::{collections::BTreeSet, io::Cursor};
 
 pub const SZSE_HOST: &str = "www.szse.cn";
-pub const SZSE_REFERER: &str = "https://www.szse.cn/";
+pub const SZSE_REFERER: &str = "http://www.szse.cn/";
 pub const SZSE_MIN_INTERVAL_MS: u64 = 1000;
 pub const SZSE_STOCK_ACTIVE_REL: &str = "security_info/szse/stock_active.xlsx";
 pub const SZSE_STOCK_DELISTED_REL: &str = "security_info/szse/stock_delisted.xlsx";
@@ -19,7 +19,7 @@ pub(crate) const SZSE_DATASETS: [(&str, &str, &str, &str); 4] = [
 
 pub fn szse_xlsx_url(catalog_id: &str, tab_key: &str, extra_query: &str) -> String {
     format!(
-        "https://www.szse.cn/api/report/ShowReport?SHOWTYPE=xlsx&CATALOGID={catalog_id}&TABKEY={tab_key}{extra_query}"
+        "http://www.szse.cn/api/report/ShowReport?SHOWTYPE=xlsx&CATALOGID={catalog_id}&TABKEY={tab_key}{extra_query}"
     )
 }
 

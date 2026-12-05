@@ -156,11 +156,11 @@ pub fn reconcile_index_daily_bars(
     }
     Ok(bars)
 }
-pub fn build_index_daily_bars(
+pub fn prepare_index_daily_bars(
     store: &DataStore,
     cutoff_date: TradeDate,
     mut audit: Option<&mut AuditLog>,
-) -> Result<(Vec<IndexDailyBar>, Manifest), IngestError> {
+) -> Result<Vec<IndexDailyBar>, IngestError> {
     let calendar = store.read_trading_calendar()?;
     let securities = store.read_security_info()?;
     let cache = RawCache::new(store.raw_dir());
@@ -173,7 +173,7 @@ pub fn build_index_daily_bars(
         return Err(invalid("no index in SecurityInfo"));
     }
     let mut bars = Vec::new();
-    for sec in indices {
+    for sec in indices.filter(|s| s.list_date <= cutoff_date) {
         let id = sec.security_id;
         let cs = parse_csindex_daily_bars(&read(index_csindex_rel(id))?)?;
         let mut sohu = Vec::new();
@@ -197,6 +197,14 @@ pub fn build_index_daily_bars(
         )?);
     }
     bars.sort_by_key(|b| (b.index_id, b.trade_date));
+    Ok(bars)
+}
+pub fn build_index_daily_bars(
+    store: &DataStore,
+    cutoff_date: TradeDate,
+    audit: Option<&mut AuditLog>,
+) -> Result<(Vec<IndexDailyBar>, Manifest), IngestError> {
+    let bars = prepare_index_daily_bars(store, cutoff_date, audit)?;
     let manifest = store.publish_index_daily_bar(&bars)?;
     Ok((bars, manifest))
 }

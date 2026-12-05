@@ -1,5 +1,5 @@
 #[path = "xlsx.rs"]
-mod xlsx;
+pub(super) mod xlsx;
 use qsuite_ingest::*;
 
 pub struct SecuritySources;
