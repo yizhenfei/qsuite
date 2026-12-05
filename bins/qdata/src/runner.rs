@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
+use qsuite_ingest::index::{CSINDEX_HOST, CSINDEX_MIN_INTERVAL_MS};
 use qsuite_ingest::security::*;
 use qsuite_ingest::{
     AuditEvent, AuditLog, CalendarFetchReport, DownloadProgress, HttpClient, HttpConfig, RawCache,
@@ -21,6 +22,7 @@ type RunResult = Result<(), Box<dyn Error>>;
 
 pub fn default_http_client() -> HttpClient {
     HttpClient::new(HttpConfig::default())
+        .with_domain_interval(CSINDEX_HOST, Duration::from_millis(CSINDEX_MIN_INTERVAL_MS))
         .with_domain_interval(SOHU_HOST, Duration::from_millis(SOHU_MIN_INTERVAL_MS))
         .with_domain_interval(TENCENT_HOST, Duration::from_millis(TENCENT_MIN_INTERVAL_MS))
         .with_domain_interval(SSE_HOST, Duration::from_millis(SSE_MIN_INTERVAL_MS))

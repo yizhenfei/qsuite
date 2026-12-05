@@ -12,7 +12,7 @@ chrono.workspace = true
 qsuite-core.workspace = true
 qsuite-store.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2.workspace = true
 ureq.workspace = true
 
