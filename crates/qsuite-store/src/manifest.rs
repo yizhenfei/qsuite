@@ -33,6 +33,8 @@ pub struct ManifestTables {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_info: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_industry: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corporate_action: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_daily_bar: Option<TableEntry>,
@@ -103,6 +105,7 @@ impl Manifest {
         for entry in [
             self.tables.trading_calendar.as_ref(),
             self.tables.security_info.as_ref(),
+            self.tables.security_industry.as_ref(),
             self.tables.corporate_action.as_ref(),
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
@@ -126,6 +129,7 @@ impl Manifest {
         for entry in [
             self.tables.trading_calendar.as_ref(),
             self.tables.security_info.as_ref(),
+            self.tables.security_industry.as_ref(),
             self.tables.corporate_action.as_ref(),
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
@@ -148,6 +152,7 @@ impl ManifestTables {
     /// Returns `true` if any table other than `trading_calendar` is already populated.
     pub fn has_other_tables_besides_calendar(&self) -> bool {
         self.security_info.is_some()
+            || self.security_industry.is_some()
             || self.corporate_action.is_some()
             || self.index_daily_bar.is_some()
             || self.index_constituent.is_some()

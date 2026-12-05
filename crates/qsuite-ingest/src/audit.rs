@@ -33,6 +33,10 @@ pub enum AuditEvent {
         value: String,
         reason: String,
     },
+    IndustryUnassigned {
+        security_id: String,
+        reason: String,
+    },
     QuorumError {
         entity: String,
         key: String,

@@ -33,6 +33,7 @@ fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
     for (name, table) in [
         ("trading_calendar", t.trading_calendar),
         ("security_info", t.security_info),
+        ("security_industry", t.security_industry),
         ("corporate_action", t.corporate_action),
         ("index_daily_bar", t.index_daily_bar),
         ("index_constituent", t.index_constituent),

@@ -475,7 +475,7 @@ impl BaoStockTransport for TcpBaoStockClient {
         &mut self,
         code: Option<SecurityId>,
     ) -> Result<Vec<BaoStockIndustryRow>, IngestError> {
-        self.pages(
+        let rows = self.pages(
             ("59", "60", "query_stock_industry", 2000),
             &format!("{}\x01", code.map(bs_code).unwrap_or_default()),
             |r, _| {
@@ -483,15 +483,19 @@ impl BaoStockTransport for TcpBaoStockClient {
                     return Err(invalid("invalid industry row"));
                 };
                 let (ex, c) = symbol.split_once('.').ok_or_else(|| invalid(symbol))?;
-                Ok(BaoStockIndustryRow {
+                if ex.eq_ignore_ascii_case("bj") {
+                    return Ok(None);
+                }
+                Ok(Some(BaoStockIndustryRow {
                     update_date: crate::parse_date_opt(date)?,
                     security_id: format!("{c}.{}", ex.to_uppercase()).parse()?,
                     code_name: name.clone(),
                     industry: industry.clone(),
                     classification: classification.clone(),
-                })
+                }))
             },
-        )
+        )?;
+        Ok(rows.into_iter().flatten().collect())
     }
 }
 pub(crate) fn bs_code(id: SecurityId) -> String {

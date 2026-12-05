@@ -28,7 +28,7 @@ rust_decimal = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-ureq = { version = "3", features = ["gzip"] }
+ureq = { version = "3", features = ["gzip","platform-verifier"] }
 qsuite-core = { path = "crates/qsuite-core" }
 qsuite-store = { path = "crates/qsuite-store" }
 qsuite-ingest = { path = "crates/qsuite-ingest" }

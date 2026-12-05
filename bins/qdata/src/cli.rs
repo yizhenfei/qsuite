@@ -12,6 +12,7 @@ pub enum Dataset {
     Security,
     Index,
     Market,
+    Industry,
 }
 
 impl Dataset {
@@ -21,6 +22,7 @@ impl Dataset {
             Self::Security => "security",
             Self::Index => "index",
             Self::Market => "market",
+            Self::Industry => "industry",
         }
     }
 }

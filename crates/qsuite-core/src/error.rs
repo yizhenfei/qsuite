@@ -9,6 +9,7 @@ pub enum CoreError {
     InvalidSecurityId(String),
     /// Security metadata or trading rules are inconsistent.
     InvalidSecurityInfo(String),
+    InvalidSecurityIndustry(String),
     /// Index daily bar violates a price or turnover invariant.
     InvalidIndexDailyBar(String),
     /// Invalid index membership or effective interval.
@@ -37,6 +38,7 @@ impl fmt::Display for CoreError {
             Self::InvalidDailyBar(m) => write!(f, "invalid daily bar: {m}"),
             Self::InvalidDate(m) => write!(f, "invalid date: {m}"),
             Self::InvalidSecurityId(m) => write!(f, "invalid security id: {m}"),
+            Self::InvalidSecurityIndustry(m) => write!(f, "invalid security industry: {m}"),
             Self::InvalidSecurityInfo(m) => write!(f, "invalid security info: {m}"),
             Self::InvalidIndexDailyBar(m) => write!(f, "invalid index daily bar: {m}"),
             Self::InvalidIndexConstituent(m) => write!(f, "invalid index constituent: {m}"),

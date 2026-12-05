@@ -246,6 +246,11 @@ impl HttpClient {
     /// Creates an `HttpClient` backed by `ureq`.
     pub fn new(config: HttpConfig) -> Self {
         let agent: Agent = Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .timeout_connect(Some(config.timeout))
             .timeout_recv_response(Some(config.timeout))
             .timeout_per_read(Some(config.timeout))

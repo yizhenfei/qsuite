@@ -370,8 +370,11 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
     assert!(status.contains("index_daily_bar:") && status.contains("index_constituent:"));
 }
 
+#[path = "../../../crates/qsuite-ingest/tests/support/industry.rs"]
+mod industry;
 #[path = "../../../crates/qsuite-ingest/tests/support/market.rs"]
 mod market;
+
 struct CalendarSecurityMarket;
 impl HttpTransport for CalendarSecurityMarket {
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
@@ -389,8 +392,9 @@ impl HttpTransport for CalendarSecurityMarket {
                 body: body.as_bytes().into(),
             });
         }
-        market::MarketSources
+        industry::IndustrySources
             .get(url, headers)
+            .or_else(|_| market::MarketSources.get(url, headers))
             .or_else(|_| CalendarSources.get(url, headers))
     }
 }
@@ -465,7 +469,15 @@ fn offline_market_cli_fetch_build_verify_status_and_sync() {
             && status.contains("daily_bar: partitions=1")
             && status.contains("year=1990")
     );
-    assert_eq!(connections.get(), 1);
+    assert!(status.contains("security_industry:"));
+    for stage in ["fetch", "build", "sync", "verify"] {
+        let mut args = vec![stage, "--only", "industry"];
+        if stage != "verify" {
+            args.extend(["--until", until]);
+        }
+        assert!(run(&args).unwrap().contains("industry"));
+    }
+    assert_eq!(connections.get(), 2);
     let store = DataStore::new(tmp.path());
     let before = store.read_manifest().unwrap();
     assert!(run(&["build", "--until", "1991-01-02"]).is_err());
@@ -477,4 +489,158 @@ fn offline_market_cli_fetch_build_verify_status_and_sync() {
         "1991-01-02"
     );
     assert!(run(&["status"]).unwrap().contains("year=1991"));
+    assert_eq!(
+        store.verify_security_industry().unwrap()[0].industry,
+        "股份制银行"
+    );
+    let before = store.read_manifest().unwrap();
+    fs::write(
+        store.raw_dir().join("industry/legu/overview.html"),
+        b"truncated",
+    )
+    .unwrap();
+    let err = run(&["build", "--until", until]).unwrap_err();
+    assert!(err.contains("industry/legu/overview.html"), "{err}");
+    assert_eq!(store.read_manifest().unwrap(), before);
+}
+
+#[test]
+fn offline_default_sync_publishes_seven_tables() {
+    use qsuite_ingest::{
+        BaoStockTransport, SSE_STOCK_MAIN_URL, em_orginfo_page_url, sina_corp_info_url,
+    };
+    struct Sources;
+    impl HttpTransport for Sources {
+        fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+            if let Ok(response) = industry::IndustrySources.get(url, headers) {
+                return Ok(response);
+            }
+            let text = if url == SSE_STOCK_MAIN_URL || url == em_orginfo_page_url(1) {
+                String::from_utf8(AllSources.get(url, headers)?.body)
+                    .unwrap()
+                    .replace("19901219", "20050408")
+                    .replace("1990-12-19", "2005-04-08")
+            } else if url.contains("param=sh60000") {
+                let symbol = if url.contains("sh600001") {
+                    "sh600001"
+                } else {
+                    "sh600000"
+                };
+                let data = index::BAR_DATES
+                    .iter()
+                    .filter(|d| url.contains(&format!("day,{}-01-01", &d[..4])))
+                    .map(|d| format!(r#"["{d}",10,10,10,10,1]"#))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(r#"{{"code":0,"data":{{"{symbol}":{{"day":[{data}]}}}}}}"#)
+            } else if url.contains("code=cn_60000") {
+                r#"[{"status":0,"hq":[]}]"#.into()
+            } else if url.contains("vISSUE_ShareBonus") {
+                r#"<table id="sharebonus_1"></table><table id="sharebonus_2"></table>"#.into()
+            } else if url == sina_corp_info_url("600001") {
+                String::new()
+            } else if let Ok(response) = market::MarketSources.get(url, headers) {
+                return Ok(response);
+            } else {
+                return AllSources.get(url, headers);
+            };
+            Ok(HttpResponse {
+                url: url.into(),
+                status: 200,
+                body: text.into_bytes(),
+            })
+        }
+    }
+    struct Bao;
+    impl BaoStockTransport for Bao {
+        fn query_hs300(
+            &mut self,
+            date: TradeDate,
+        ) -> Result<qsuite_ingest::BaoStockSnapshot, IngestError> {
+            index::FixedBaoStock.query_hs300(date)
+        }
+        fn query_stock_industry(
+            &mut self,
+            code: Option<qsuite_core::SecurityId>,
+        ) -> Result<Vec<qsuite_ingest::BaoStockIndustryRow>, IngestError> {
+            market::MarketBao.query_stock_industry(code)
+        }
+        fn query_dividend(
+            &mut self,
+            _: qsuite_core::SecurityId,
+            _: i32,
+        ) -> Result<Vec<qsuite_ingest::BaoStockDividendRow>, IngestError> {
+            Ok(vec![])
+        }
+        fn query_daily_k(
+            &mut self,
+            _: qsuite_core::SecurityId,
+            start: TradeDate,
+            end: TradeDate,
+        ) -> Result<Vec<qsuite_ingest::BaoStockDailyBar>, IngestError> {
+            Ok(index::BAR_DATES
+                .map(date)
+                .into_iter()
+                .filter(|d| start <= *d && *d <= end)
+                .map(|trade_date| qsuite_ingest::BaoStockDailyBar {
+                    trade_date,
+                    pre_close: 10.into(),
+                    open: 10.into(),
+                    high: 10.into(),
+                    low: 10.into(),
+                    close: 10.into(),
+                    volume: 100,
+                    amount: 1000.into(),
+                    trade_status: qsuite_core::TradeStatus::Trading,
+                    is_st: false,
+                })
+                .collect())
+        }
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let tmp = tempfile::Builder::new()
+        .prefix(&format!(
+            "qs-seven-{}-",
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ))
+        .tempdir()
+        .unwrap();
+    let http = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        },
+        Arc::new(Sources),
+    );
+    let mut out = vec![];
+    qdata::run_with_transports(
+        cli(tmp.path(), &["sync", "--until", "2006-01-04"]),
+        now(),
+        &http,
+        &mut || Ok(Box::new(Bao)),
+        &mut out,
+    )
+    .unwrap();
+    let output = String::from_utf8(out).unwrap();
+    let mut stages = output.as_str();
+    for label in ["calendar", "security", "index", "market", "industry"] {
+        stages = stages
+            .split_once(&format!("[verify] {label} ok"))
+            .unwrap()
+            .1;
+    }
+    let store = DataStore::new(tmp.path());
+    let t = store.read_manifest().unwrap().tables;
+    assert!(
+        t.trading_calendar.is_some()
+            && t.security_info.is_some()
+            && t.index_daily_bar.is_some()
+            && t.index_constituent.is_some()
+            && t.daily_bar.is_some()
+            && t.corporate_action.is_some()
+            && t.security_industry.is_some()
+    );
+    assert_eq!(store.verify_security_industry().unwrap().len(), 2);
 }

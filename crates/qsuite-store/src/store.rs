@@ -14,10 +14,12 @@ use crate::calendar::{
 };
 use crate::error::StoreError;
 use crate::index::*;
+use crate::industry::*;
 use crate::manifest::{
     CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, TableEntry, hash_and_size_file,
     immutable_rel_path,
 };
+use qsuite_core::SecurityIndustry;
 use qsuite_core::{IndexConstituent, IndexDailyBar};
 
 use crate::security_info::{
@@ -130,7 +132,15 @@ fn sweep_unreferenced_parquet(
     Ok(())
 }
 
-macro_rules! index_table_methods {
+fn industry_refs(
+    rows: &[SecurityIndustry],
+    _: &TradingCalendar,
+    securities: &[SecurityInfo],
+) -> Result<(), StoreError> {
+    validate_security_industry_against_refs(rows, securities)
+}
+
+macro_rules! referenced_table_methods {
     ($field:ident, $row:ty, $stem:ident, $read:ident, $verify:ident, $publish:ident,
      $decode:ident, $write:ident, $validate:ident, $stage:ident) => {
         pub fn $read(&self) -> Result<Vec<$row>, StoreError> {
@@ -149,7 +159,7 @@ macro_rules! index_table_methods {
                 let message = format!("{} row_count {} != {}", $stem, rows.len(), entry.row_count);
                 return Err(StoreError::InvariantViolation(message));
             }
-            let (calendar, securities) = self.index_references(&manifest)?;
+            let (calendar, securities) = self.table_references(&manifest)?;
             $validate(&rows, &calendar, &securities)?;
             Ok(rows)
         }
@@ -383,6 +393,24 @@ impl DataStore {
         Ok(rows)
     }
 
+    fn validate_retained_industry(
+        &self,
+        manifest: &Manifest,
+        securities: &[SecurityInfo],
+    ) -> Result<(), StoreError> {
+        if let Some(industry) = &manifest.tables.security_industry {
+            verify_file_integrity(
+                &self.root,
+                &industry.path,
+                industry.byte_size,
+                &industry.sha256,
+            )?;
+            let existing = read_security_industry_parquet(&self.root.join(&industry.path))?;
+            validate_security_industry_against_refs(&existing, securities)?;
+        }
+        Ok(())
+    }
+
     pub fn publish_security_info(&self, rows: &[SecurityInfo]) -> Result<Manifest, StoreError> {
         validate_security_info_table(rows)?;
         let mut session = self.begin_publish()?;
@@ -392,6 +420,7 @@ impl DataStore {
                 "trading_calendar missing from manifest".into(),
             ));
         }
+        self.validate_retained_industry(&manifest, rows)?;
         manifest.tables.security_info = Some(session.stage_file(
             DATA_DIR,
             SECURITY_INFO_TABLE_STEM,
@@ -402,7 +431,20 @@ impl DataStore {
         session.commit(manifest)
     }
 
-    fn index_references(
+    referenced_table_methods!(
+        security_industry,
+        SecurityIndustry,
+        SECURITY_INDUSTRY_TABLE_STEM,
+        read_security_industry,
+        verify_security_industry,
+        publish_security_industry,
+        read_security_industry_parquet,
+        write_security_industry_parquet,
+        industry_refs,
+        stage_industry
+    );
+
+    fn table_references(
         &self,
         manifest: &Manifest,
     ) -> Result<(TradingCalendar, Vec<SecurityInfo>), StoreError> {
@@ -423,13 +465,13 @@ impl DataStore {
     ) -> Result<Manifest, StoreError> {
         let mut session = self.begin_publish()?;
         let mut manifest = self.read_manifest()?;
-        let (calendar, securities) = self.index_references(&manifest)?;
+        let (calendar, securities) = self.table_references(&manifest)?;
         stage(&mut session, &mut manifest, &calendar, &securities)?;
         manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         session.commit(manifest)
     }
 
-    index_table_methods!(
+    referenced_table_methods!(
         index_daily_bar,
         IndexDailyBar,
         INDEX_DAILY_BAR_TABLE_STEM,
@@ -441,7 +483,7 @@ impl DataStore {
         validate_index_daily_bars_against_refs,
         stage_bars
     );
-    index_table_methods!(
+    referenced_table_methods!(
         index_constituent,
         IndexConstituent,
         INDEX_CONSTITUENT_TABLE_STEM,
@@ -603,7 +645,7 @@ fn daily_manifest(manifest: &Manifest) -> Result<&DailyBarManifest, StoreError> 
     Ok(daily)
 }
 impl DataStore {
-    index_table_methods!(
+    referenced_table_methods!(
         corporate_action,
         CorporateAction,
         CORPORATE_ACTION_TABLE_STEM,
@@ -647,7 +689,7 @@ impl DataStore {
     }
     pub fn verify_daily_bar(&self) -> Result<Vec<DailyBar>, StoreError> {
         let manifest = self.read_manifest()?;
-        let (calendar, securities) = self.index_references(&manifest)?;
+        let (calendar, securities) = self.table_references(&manifest)?;
         let mut rows = Vec::new();
         for p in &daily_manifest(&manifest)?.partitions {
             let partition = self.read_partition(p)?;
@@ -778,6 +820,11 @@ impl DataStore {
             securities.len() as u64,
             |p| write_security_info_parquet(p, securities),
         )?);
+        if let Some(industry) = rows.industry {
+            Self::stage_industry(&mut session, &mut manifest, calendar, securities, industry)?;
+        } else {
+            self.validate_retained_industry(&manifest, securities)?;
+        }
         if let Some((bars, members)) = rows.index {
             Self::stage_bars(&mut session, &mut manifest, calendar, securities, bars)?;
             Self::stage_constituents(&mut session, &mut manifest, calendar, securities, members)?;
@@ -810,6 +857,7 @@ pub struct SnapshotTables<'a> {
     pub calendar: &'a TradingCalendar,
     pub securities: &'a [SecurityInfo],
     pub index: Option<(&'a [IndexDailyBar], &'a [IndexConstituent])>,
+    pub industry: Option<&'a [SecurityIndustry]>,
     pub actions: &'a [CorporateAction],
     pub bars_by_year: &'a BTreeMap<i32, Vec<DailyBar>>,
 }

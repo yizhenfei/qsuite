@@ -24,3 +24,6 @@ pub use raw_cache::{RawCache, RawMeta};
 pub use security::*;
 pub mod market;
 pub use market::*;
+
+pub mod industry;
+pub use industry::*;

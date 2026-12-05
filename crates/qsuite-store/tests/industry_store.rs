@@ -1,0 +1,145 @@
+use parquet::{
+    basic::{Compression, LogicalType, Type},
+    file::reader::{FileReader, SerializedFileReader},
+};
+use qsuite_core::*;
+use qsuite_store::*;
+use std::{
+    fs::{self, File},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+fn date(s: &str) -> TradeDate {
+    s.parse().unwrap()
+}
+fn row(start: &str, end: Option<&str>) -> SecurityIndustry {
+    SecurityIndustry {
+        security_id: "600000.SH".parse().unwrap(),
+        in_date: date(start),
+        out_date: end.map(date),
+        sector: "银行".into(),
+        industry: "股份制银行".into(),
+    }
+}
+fn refs() -> Vec<SecurityInfo> {
+    vec![
+        SecurityInfo::index(
+            "000300.SH".parse().unwrap(),
+            "Index",
+            CALENDAR_START_DATE,
+            None,
+        )
+        .unwrap(),
+        SecurityInfo::etf(
+            "510300.SH".parse().unwrap(),
+            "ETF",
+            CALENDAR_START_DATE,
+            None,
+            SettlementCycle::TPlus0,
+        )
+        .unwrap(),
+        SecurityInfo::stock(
+            "600000.SH".parse().unwrap(),
+            Board::Main,
+            "A",
+            CALENDAR_START_DATE,
+            None,
+        )
+        .unwrap(),
+    ]
+}
+#[test]
+fn rejects_invalid_intervals_names_and_references() {
+    let a = row("2000-01-01", Some("2001-01-01"));
+    let b = row("2001-01-01", None);
+    let refs = refs();
+    for id in ["000300.SH", "510300.SH", "600001.SH"] {
+        let mut r = a.clone();
+        r.security_id = id.parse().unwrap();
+        assert!(validate_security_industry_against_refs(&[r], &refs).is_err());
+    }
+    for (s, i) in [
+        ("", "银行"),
+        ("银行", ""),
+        (" 银行", "银行"),
+        ("银行", "银行 "),
+        ("未分类", "其他"),
+    ] {
+        let mut r = a.clone();
+        r.sector = s.into();
+        r.industry = i.into();
+        assert!(r.validate().is_err());
+    }
+    assert!(row("2000-01-01", Some("2000-01-01")).validate().is_err());
+    for rows in [
+        vec![b.clone(), a.clone()],
+        vec![a.clone(), a.clone()],
+        vec![row("2000-01-01", None), b.clone()],
+        vec![row("2000-01-01", Some("2001-01-02")), b.clone()],
+    ] {
+        assert!(validate_security_industry_table(&rows).is_err());
+    }
+    validate_security_industry_against_refs(&[a, b], &refs).unwrap();
+}
+#[test]
+fn physical_schema_publish_verify_tamper_gc() {
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "qs-industry-store-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let store = DataStore::new(&root);
+    store
+        .publish_trading_calendar(
+            &TradingCalendar::new(vec![CALENDAR_START_DATE, date("2024-01-02")]).unwrap(),
+        )
+        .unwrap();
+    let rows = [
+        row("2000-01-01", Some("2001-01-01")),
+        row("2001-01-01", None),
+    ];
+    assert!(store.publish_security_industry(&rows).is_err());
+    store.publish_security_info(&refs()).unwrap();
+    let manifest = store.publish_security_industry(&rows).unwrap();
+    assert_eq!(store.read_security_industry().unwrap(), rows);
+    assert_eq!(store.verify_security_industry().unwrap(), rows);
+    let path = root.join(manifest.tables.security_industry.unwrap().path);
+    let file = SerializedFileReader::new(File::open(&path).unwrap()).unwrap();
+    let meta = file.metadata();
+    let schema = meta.file_metadata().schema_descr();
+    assert_eq!(schema.num_columns(), 5);
+    for (n, (name, physical, logical, nullable)) in [
+        ("security_id", Type::BYTE_ARRAY, LogicalType::String, false),
+        ("in_date", Type::INT32, LogicalType::Date, false),
+        ("out_date", Type::INT32, LogicalType::Date, true),
+        ("sector", Type::BYTE_ARRAY, LogicalType::String, false),
+        ("industry", Type::BYTE_ARRAY, LogicalType::String, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let col = schema.column(n);
+        assert_eq!(
+            (
+                col.name(),
+                col.physical_type(),
+                col.logical_type_ref(),
+                col.max_def_level()
+            ),
+            (name, physical, Some(&logical), i16::from(nullable))
+        );
+        let chunk = meta.row_group(0).column(n);
+        assert!(matches!(chunk.compression(), Compression::ZSTD(_)));
+        assert!(chunk.dictionary_page_offset().is_some());
+    }
+    fs::write(&path, b"tamper").unwrap();
+    assert!(store.verify_security_industry().is_err());
+    assert_eq!(store.gc(Duration::ZERO).unwrap().removed_files, 0);
+    store.publish_security_industry(&[]).unwrap();
+    assert!(store.verify_security_industry().unwrap().is_empty());
+    assert_eq!(store.gc(Duration::ZERO).unwrap().removed_files, 1);
+    assert!(!path.exists());
+    fs::remove_dir_all(root).unwrap();
+}

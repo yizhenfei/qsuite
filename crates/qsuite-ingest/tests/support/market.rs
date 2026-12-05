@@ -1,8 +1,16 @@
 use qsuite_core::*;
 use qsuite_ingest::*;
 
+#[path = "industry_stream.rs"]
+mod industry_stream;
 pub struct MarketBao;
 impl BaoStockTransport for MarketBao {
+    fn query_stock_industry(
+        &mut self,
+        code: Option<SecurityId>,
+    ) -> Result<Vec<BaoStockIndustryRow>, IngestError> {
+        industry_stream::industry_stream().query_stock_industry(code)
+    }
     fn query_hs300(&mut self, _: TradeDate) -> Result<BaoStockSnapshot, IngestError> {
         unreachable!()
     }

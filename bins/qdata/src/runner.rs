@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use qsuite_core::{SecurityId, SecurityType, TradeDate, TradingCalendar};
 use qsuite_ingest::index::*;
+use qsuite_ingest::industry::*;
 use qsuite_ingest::market::*;
 use qsuite_ingest::security::*;
 use qsuite_ingest::{
@@ -509,6 +510,54 @@ fn market_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     Ok(())
 }
 
+fn industry_fetch(
+    http: &HttpClient,
+    factory: &mut BaoStockFactory<'_>,
+    store: &DataStore,
+    date: TradeDate,
+    force: bool,
+    out: &mut impl Write,
+) -> RunResult {
+    let securities = match store.read_manifest() {
+        Ok(m) if m.tables.security_info.is_some() => store.read_security_info()?,
+        Ok(_) | Err(qsuite_store::StoreError::ManifestNotFound(_)) => {
+            prepare_security_info_from_raw(&store.raw_dir(), date, None)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    fetch_industry_raw(
+        http,
+        factory,
+        &RawCache::new(store.raw_dir()),
+        &securities,
+        date,
+        force,
+    )?;
+    writeln!(out, "[fetch] industry done")?;
+    Ok(())
+}
+fn industry_build(
+    store: &DataStore,
+    date: TradeDate,
+    audit: &mut AuditLog,
+    out: &mut impl Write,
+) -> RunResult {
+    let securities = store.read_security_info()?;
+    let rows = prepare_security_industry(
+        &RawCache::new(store.raw_dir()),
+        &securities,
+        date,
+        Some(audit),
+    )?;
+    store.publish_security_industry(&rows)?;
+    writeln!(out, "[build] industry done (rows={})", rows.len())?;
+    Ok(())
+}
+fn industry_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
+    let rows = store.verify_security_industry()?;
+    writeln!(out, "[verify] industry ok (rows={})", rows.len())?;
+    Ok(())
+}
 /// Prepare against the new calendar without exposing its watermark to readers
 /// until the matching index, corporate actions and yearly partitions are ready.
 fn advance_snapshot(
@@ -568,12 +617,17 @@ fn advance_snapshot(
             ))
         };
         let sync = fetch.is_some();
-        if let Some((http, factory)) = fetch {
+        if let Some((http, factory)) = &mut fetch {
             market_fetch(http, factory, store, date, force, out)?;
         }
         let rebuild = force || calendar.last() < previous.latest_trade_date()?;
         let (actions, years) =
             prepare_market_tables_with_calendar(store, date, rebuild, &calendar, Some(audit))?;
+        let cache = RawCache::new(store.raw_dir());
+        if let Some((http, factory)) = fetch {
+            fetch_industry_raw(http, factory, &cache, &securities, date, force)?;
+        }
+        let industry = prepare_security_industry(&cache, &securities, date, Some(audit))?;
         let manifest = store.publish_snapshot(
             previous,
             qsuite_store::SnapshotTables {
@@ -584,6 +638,7 @@ fn advance_snapshot(
                     .map(|(bars, members)| (bars.as_slice(), members.as_slice())),
                 actions: &actions,
                 bars_by_year: &years,
+                industry: Some(&industry),
             },
             rebuild,
         )?;
@@ -608,6 +663,7 @@ fn advance_snapshot(
             actions.len(),
             manifest.tables.daily_bar.unwrap().partitions.len()
         )?;
+        writeln!(out, "[build] industry done (rows={})", industry.len())?;
         drop(years);
         if sync {
             stage_verify(store, out)?;
@@ -616,6 +672,7 @@ fn advance_snapshot(
                 index_verify(store, out)?;
             }
             market_verify(store, out)?;
+            industry_verify(store, out)?;
         }
         Ok(())
     })
@@ -651,8 +708,9 @@ fn dispatch<'a>(
         let date = resolve_cutoff_date(now, cutoff.include_today, cutoff.until)?;
         if store.manifest_path().is_file() {
             let previous = store.read_manifest()?;
-            if previous.tables.has_other_tables_besides_calendar()
-                && date != previous.latest_trade_date()?
+            if previous.tables.security_industry.is_some()
+                || (previous.tables.has_other_tables_besides_calendar()
+                    && date != previous.latest_trade_date()?)
             {
                 let fetch =
                     matches!(cli.command, Command::Sync { .. }).then(|| (client(), factory));
@@ -682,6 +740,23 @@ fn dispatch<'a>(
             dispatch(cli.clone(), now, client, factory, out)?;
         }
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Market);
+        dispatch(cli.clone(), now, client, factory, out)?;
+        if let Command::Fetch { force, .. } = cli.command {
+            return with_audit(&store, "fetch", &date.to_string(), |_| {
+                let securities = prepare_security_info_from_raw(&store.raw_dir(), date, None)?;
+                fetch_industry_raw(
+                    client(),
+                    factory,
+                    &RawCache::new(store.raw_dir()),
+                    &securities,
+                    date,
+                    force,
+                )?;
+                writeln!(out, "[fetch] industry done")?;
+                Ok(())
+            });
+        }
+        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Industry);
     }
     let store = DataStore::new(cli.data_root);
     let resolve = |args: CutoffArgs| resolve_cutoff_date(now, args.include_today, args.until);
@@ -693,6 +768,9 @@ fn dispatch<'a>(
         } => {
             let date = resolve(cutoff)?;
             with_audit(&store, "fetch", &date.to_string(), |_| {
+                if only == Some(Dataset::Industry) {
+                    return industry_fetch(client(), factory, &store, date, force, out);
+                }
                 if only == Some(Dataset::Market) {
                     return market_fetch(client(), factory, &store, date, force, out);
                 }
@@ -718,6 +796,9 @@ fn dispatch<'a>(
         } => {
             let date = resolve(cutoff)?;
             with_audit(&store, "build", &date.to_string(), |audit| {
+                if only == Some(Dataset::Industry) {
+                    return industry_build(&store, date, audit, out);
+                }
                 if only == Some(Dataset::Market) {
                     return market_build(&store, date, force, audit, out);
                 }
@@ -744,6 +825,9 @@ fn dispatch<'a>(
                 .map(|m| m.latest_trade_date)
                 .unwrap_or_default();
             with_audit(&store, "verify", &label, |_| {
+                if only == Some(Dataset::Industry) {
+                    return industry_verify(&store, out);
+                }
                 if only == Some(Dataset::Market) {
                     return market_verify(&store, out);
                 }
@@ -771,6 +855,11 @@ fn dispatch<'a>(
         } => {
             let date = resolve(cutoff)?;
             with_audit(&store, "sync", &date.to_string(), |audit| {
+                if only == Some(Dataset::Industry) {
+                    industry_fetch(client(), factory, &store, date, force, out)?;
+                    industry_build(&store, date, audit, out)?;
+                    return industry_verify(&store, out);
+                }
                 if only == Some(Dataset::Market) {
                     market_fetch(client(), factory, &store, date, force, out)?;
                     market_build(&store, date, force, audit, out)?;
