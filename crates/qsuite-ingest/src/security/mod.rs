@@ -6,8 +6,14 @@ use serde_json::Value;
 
 use crate::{HttpClient, IngestError, RawCache};
 
+pub mod eastmoney;
+pub mod etf_classify;
+pub mod sina;
 pub mod sse;
 pub mod szse;
+pub use eastmoney::*;
+pub use etf_classify::*;
+pub use sina::*;
 pub use sse::*;
 pub use szse::*;
 
@@ -63,7 +69,7 @@ pub struct ExchangeSecurityFetchReport {
 }
 
 pub fn parse_date_opt(raw: &str) -> Result<Option<TradeDate>, IngestError> {
-    let raw = raw.trim();
+    let raw = raw.split_whitespace().next().unwrap_or("");
     if raw.is_empty() || raw == "-" {
         return Ok(None);
     }

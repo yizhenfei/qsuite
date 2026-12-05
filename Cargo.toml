@@ -16,6 +16,7 @@ rust-version = "1.89"
 [workspace.dependencies]
 arrow-array = "60"
 arrow-schema = "60"
+encoding_rs = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4", features = ["derive", "env"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }

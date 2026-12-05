@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+encoding_rs.workspace = true
 chrono.workspace = true
 qsuite-core.workspace = true
 qsuite-store.workspace = true

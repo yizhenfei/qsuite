@@ -181,9 +181,9 @@
 #### 2. `SecurityInfo`（证券基础档案）
 
 - **数据源组合**：
-  1. **上交所官网**（`query.sse.com.cn`）：主板、科创板在市股票列表、终止上市股票列表，以及场内 ETF 在市与终止上市列表。
-  2. **深交所官网**（`szse.cn/api/report`）：主板、创业板在市股票列表、终止上市股票列表，以及场内 ETF 在市与终止上市列表。
-  3. **东方财富 & 新浪财经**：全市场股票/ETF 基础档案、上市日期、摘牌日期及 ETF 跟踪标的分类（用于识别 `T+0` 跨境/债券/商品/货币 ETF 及创业板/科创板 20% 涨跌幅 ETF）。
+  1. **上交所官网**（`query.sse.com.cn`）：`COMMON_SSE_CP_GPJCTPZ_GPLB_GP_L`（主板/科创板在市与终止上市 A 股列表）及 `FUND_LIST`（`fundType=00` 场内 ETF 列表）。
+  2. **深交所官网**（`szse.cn/api/report/ShowReport/data`）：`1110`（在市 A 股）、`1793_ssgs`（终止上市 A 股）、`1105 tab1`（在市 ETF）与 `1105 tab2`（20% 涨跌幅限制基金）。
+  3. **东方财富 & 新浪财经**：东财数据中心 `RPT_F10_BASIC_ORGINFO`（A 股全市场基础档案与上市日期）及天天基金 `fundcode_search.js`（含历史/清盘 ETF 目录）；新浪 `Market_Center.getHQNodeData`（在市股票与 ETF 列表）、逐只股票 `vCI_CorpInfo` 概况页（补齐第三源上市日期）与按需补抓的 `CaihuiFundInfoService.getFundInfo`（识别分类不明 ETF 的 `T+0` 跨境/债券/黄金商品/货币属性及双创 20% 涨跌幅属性）。
 - **表决与清洗规则**：
   - 证券池取沪深交易所官方在市与终止上市名录并集，并与门户退市板块交叉核对防止遗漏早年退市/吸收合并证券；手工或常量注册 `000300.SH` 指数基础档案。
   - `list_date` 与 `delist_date` 优先在交易所官方记录、东财、新浪间执行 `2/3` 表决；早年退市股若门户缺失，以交易所官方记录兜底并记审计日志。
