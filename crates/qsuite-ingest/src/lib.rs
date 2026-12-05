@@ -22,3 +22,5 @@ pub use index::*;
 pub use quorum::{QuorumOutcome, QuorumPolicy, SourceVote, resolve_quorum};
 pub use raw_cache::{RawCache, RawMeta};
 pub use security::*;
+pub mod market;
+pub use market::*;

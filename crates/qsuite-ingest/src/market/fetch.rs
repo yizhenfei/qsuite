@@ -1,0 +1,344 @@
+use super::*;
+use crate::*;
+use qsuite_core::{Exchange, SecurityId, SecurityType, TradeDate};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+pub struct MarketFetchContext<'a> {
+    pub http: &'a HttpClient,
+    pub baostock: Mutex<&'a mut dyn BaoStockTransport>,
+    pub cache: &'a RawCache,
+    pub cutoff_date: TradeDate,
+    pub force: bool,
+    pub config: &'a BatchConfig,
+    pub cancel_flag: Arc<AtomicBool>,
+}
+enum Request {
+    Http,
+    Daily(TradeDate, TradeDate),
+    Dividend(i32, i32),
+}
+struct Dataset {
+    kind: &'static str,
+    id: SecurityId,
+    url: String,
+    end: Option<TradeDate>,
+    request: Request,
+}
+fn task(
+    section: &str,
+    kind: &'static str,
+    id: SecurityId,
+    file: String,
+    url: String,
+    end: Option<TradeDate>,
+    request: Request,
+) -> BatchTask<Dataset> {
+    let source = url
+        .split_once("://")
+        .and_then(|p| p.1.split('/').next())
+        .unwrap_or(BAOSTOCK_HOST)
+        .split(':')
+        .next()
+        .unwrap();
+    BatchTask {
+        source: source.into(),
+        key: format!("market/{section}/{kind}/{file}"),
+        payload: Dataset {
+            kind,
+            id,
+            url,
+            end,
+            request,
+        },
+    }
+}
+fn validate(kind: &str, id: SecurityId, body: &[u8]) -> Result<()> {
+    match kind {
+        "baostock" => {
+            parse_baostock_market_bars(body)?;
+        }
+        "tencent" => {
+            parse_tencent_market_bars(id, body)?;
+        }
+        "sohu" => {
+            parse_sohu_market_bars(body)?;
+        }
+        "sina_klc" => {
+            decode_sina_klc_bars(body)?;
+        }
+        "sse_yunhq" => {
+            parse_sse_yunhq_bars(body)?;
+        }
+        "baostock_div" => {
+            parse_baostock_corporate_actions(body)?;
+        }
+        "sina" => {
+            parse_sina_corporate_actions(id, body)?;
+        }
+        "jqka" => {
+            parse_jqka_corporate_actions(id, body)?;
+        }
+        "fundf10" => {
+            parse_fundf10_corporate_actions(id, body)?;
+        }
+        "pingzhongdata" => {
+            parse_pingzhongdata_corporate_actions(id, body)?;
+        }
+        "former_names_em" => {
+            parse_former_names_eastmoney(body)?;
+        }
+        "former_names_sina" => {
+            parse_former_names_sina(body)?;
+        }
+        "notice" => {
+            parse_delisting_notice_start(body)?;
+        }
+        _ => {
+            parse_eastmoney_corporate_actions(id, kind, body)?;
+        }
+    }
+    Ok(())
+}
+fn execute(ctx: &MarketFetchContext<'_>, tasks: Vec<BatchTask<Dataset>>) -> BatchOutcome {
+    super::scheduler::run_batch_cached(
+        ctx.config,
+        tasks,
+        ctx.cancel_flag.clone(),
+        |t| {
+            let d = &t.payload;
+            let rel = &t.key;
+            !ctx.force
+                && (d
+                    .end
+                    .is_some_and(|e| ctx.cache.should_skip_frozen(rel, e, ctx.cutoff_date, false))
+                    || ctx.cache.is_fresh_on(rel, ctx.cutoff_date, false))
+                && ctx.cache.read_meta(rel).is_ok_and(|m| m.url == d.url)
+        },
+        |t| {
+            let d = &t.payload;
+            let rel = &t.key;
+            let (body, status) = match d.request {
+                Request::Http => {
+                    let r = ctx.http.get_bytes(&d.url, &[("Referer", &d.url)])?;
+                    (r.body, r.status)
+                }
+                Request::Daily(start, end) => {
+                    let rows = ctx
+                        .baostock
+                        .lock()
+                        .unwrap()
+                        .query_daily_k(d.id, start, end)?;
+                    (serde_json::to_vec(&rows)?, 200)
+                }
+                Request::Dividend(start, end) => {
+                    let mut rows = vec![];
+                    for year in start..=end {
+                        rows.extend(ctx.baostock.lock().unwrap().query_dividend(d.id, year)?)
+                    }
+                    (serde_json::to_vec(&rows)?, 200)
+                }
+            };
+            validate(d.kind, d.id, &body)?;
+            ctx.cache.write(rel, &d.url, status, &body)?;
+            Ok(TaskResult::Fetched)
+        },
+    )
+}
+pub fn fetch_market_daily_bar_raw(
+    ctx: &MarketFetchContext<'_>,
+    seeds: &[SecuritySeed],
+) -> BatchOutcome {
+    let mut tasks = vec![];
+    for sec in seeds {
+        let Some((start, end)) = sec.effective_bounds(ctx.cutoff_date) else {
+            continue;
+        };
+        let id = sec.security_id;
+        let code = id.code();
+        let archive = sec.delist_date.and_then(|d| d.prev_day().ok());
+        let sym = crate::index::tencent_symbol(id);
+        let mut add = |kind, file, url, end, request| {
+            tasks.push(task("daily_bar", kind, id, file, url, end, request))
+        };
+        add(
+            "baostock",
+            format!("{id}.json"),
+            format!("baostock://{BAOSTOCK_HOST}/daily/{id}/{start}/{end}"),
+            archive,
+            Request::Daily(start, end),
+        );
+        for year in start.year()..=end.year() {
+            let dec = TradeDate::from_ymd(year, 12, 31).unwrap();
+            let through = end.min(dec);
+            let date = through.as_naive_date().format("%Y%m%d");
+            let file = format!("{id}/{year:04}.json");
+            let freeze = Some(archive.unwrap_or(dec).min(dec));
+            add(
+                "tencent",
+                file.clone(),
+                tencent_index_year_url(id, year, through),
+                freeze,
+                Request::Http,
+            );
+            add(
+                "sohu",
+                file,
+                format!("https://{SOHU_HOST}/hisHq?code=cn_{code}&start={year:04}0101&end={date}"),
+                freeze,
+                Request::Http,
+            );
+        }
+        if sec.security_type == SecurityType::Etf && archive.is_some() {
+            add(
+                "sina_klc",
+                format!("{id}.js"),
+                format!("https://finance.sina.com.cn/realstock/company/{sym}/hisdata/klc_kl.js"),
+                archive,
+                Request::Http,
+            );
+            if id.exchange() == Exchange::Sse {
+                add(
+                    "sse_yunhq",
+                    format!("{id}.json"),
+                    format!("http://{YUNHQ_HOST}:32041/v1/sh1/dayk/{code}?begin=0&end=-1"),
+                    archive,
+                    Request::Http,
+                )
+            }
+        }
+    }
+    execute(ctx, tasks)
+}
+pub fn fetch_market_corporate_action_raw(
+    ctx: &MarketFetchContext<'_>,
+    seeds: &[SecuritySeed],
+) -> BatchOutcome {
+    let mut tasks = vec![];
+    for sec in seeds {
+        let Some((start, end)) = sec.effective_bounds(ctx.cutoff_date) else {
+            continue;
+        };
+        let id = sec.security_id;
+        let code = id.code();
+        let archive = sec.delist_date;
+        let mut add = |kind, ext, url, req| {
+            tasks.push(task(
+                "corporate_action",
+                kind,
+                id,
+                format!("{id}.{ext}"),
+                url,
+                archive,
+                req,
+            ))
+        };
+        match sec.security_type {
+            SecurityType::Stock => {
+                add(
+                    "sina",
+                    "html",
+                    format!(
+                        "https://{SINA_VIP_HOST}/corp/go.php/vISSUE_ShareBonus/stockid/{code}.phtml"
+                    ),
+                    Request::Http,
+                );
+                add(
+                    "jqka",
+                    "html",
+                    format!("https://{JQKA_HOST}/{code}/bonus.html"),
+                    Request::Http,
+                );
+                for (kind, report) in [
+                    ("eastmoney_det", "RPT_SHAREBONUS_DET"),
+                    ("eastmoney_allot", "RPT_IPO_ALLOTMENT"),
+                ] {
+                    add(
+                        kind,
+                        "json",
+                        format!(
+                            "https://{EM_DC_HOST}/api/data/v1/get?reportName={report}&columns=ALL&pageSize=500&pageNumber=1&filter=(SECURITY_CODE%3D%22{code}%22)"
+                        ),
+                        Request::Http,
+                    )
+                }
+                let em = crate::index::tencent_symbol(id).to_uppercase();
+                add(
+                    "eastmoney_bf",
+                    "json",
+                    format!("https://{EM_WEB_HOST}/PC_HSF10/BonusFinancing/PageAjax?code={em}"),
+                    Request::Http,
+                );
+                add(
+                    "baostock_div",
+                    "json",
+                    format!(
+                        "baostock://{BAOSTOCK_HOST}/dividend/{id}/{}/{}",
+                        start.year(),
+                        end.year()
+                    ),
+                    Request::Dividend(start.year(), end.year()),
+                )
+            }
+            SecurityType::Etf => {
+                add(
+                    "fundf10",
+                    "html",
+                    format!("https://{EM_FUND_F10_HOST}/fhsp_{code}.html"),
+                    Request::Http,
+                );
+                if archive.is_some() {
+                    add(
+                        "pingzhongdata",
+                        "js",
+                        format!("https://{EM_FUND_HOST}/pingzhongdata/{code}.js"),
+                        Request::Http,
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+    execute(ctx, tasks)
+}
+/// Notice URLs point to the exchange or CNInfo announcement title/body for that security.
+pub fn fetch_market_risk_history_raw(
+    ctx: &MarketFetchContext<'_>,
+    seeds: &[SecuritySeed],
+    notice_urls: &std::collections::BTreeMap<SecurityId, String>,
+) -> BatchOutcome {
+    let mut tasks = vec![];
+    for sec in seeds
+        .iter()
+        .filter(|s| s.security_type == SecurityType::Stock)
+    {
+        let id = sec.security_id;
+        let em = crate::index::tencent_symbol(id).to_uppercase();
+        for (kind, ext, url) in [
+            (
+                "former_names_em",
+                "json",
+                Some(format!(
+                    "https://{EM_WEB_HOST}/PC_HSF10/CompanySurvey/PageAjax?code={em}"
+                )),
+            ),
+            (
+                "former_names_sina",
+                "html",
+                Some(sina_corp_info_url(id.code())),
+            ),
+            ("notice", "html", notice_urls.get(&id).cloned()),
+        ] {
+            if let Some(url) = url {
+                tasks.push(task(
+                    "risk_history",
+                    kind,
+                    id,
+                    format!("{id}.{ext}"),
+                    url,
+                    sec.delist_date,
+                    Request::Http,
+                ))
+            }
+        }
+    }
+    execute(ctx, tasks)
+}

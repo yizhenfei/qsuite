@@ -5,7 +5,7 @@ pub use baostock::*;
 pub use constituent::*;
 pub use constituent_sources::*;
 mod daily_bar;
-mod parsers;
+pub(crate) mod parsers;
 pub use daily_bar::*;
 pub use parsers::*;
 
@@ -42,7 +42,7 @@ pub fn csindex_daily_url(code: &str, start_yyyymmdd: &str, end_yyyymmdd: &str) -
 pub fn sohu_index_year_url(code: &str, year: i32, end_yyyymmdd: &str) -> String {
     format!("https://{SOHU_HOST}/hisHq?code=zs_{code}&start={year:04}0101&end={end_yyyymmdd}")
 }
-fn tencent_symbol(id: SecurityId) -> String {
+pub(crate) fn tencent_symbol(id: SecurityId) -> String {
     let prefix = if id.exchange() == Exchange::Sse {
         "sh"
     } else {

@@ -1,0 +1,126 @@
+pub use super::fetch::fetch_market_risk_history_raw;
+use super::{
+    RawMarketBar, Result, SecuritySeed,
+    corporate_action_sources::{cells, html},
+    invalid,
+};
+use qsuite_core::{RiskStatus, SecurityType, TradeDate, TradingCalendar};
+use std::collections::{BTreeMap, BTreeSet};
+pub fn parse_former_names_eastmoney(bytes: &[u8]) -> Result<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_slice(bytes)?;
+    let row = v["jbzl"]
+        .get(0)
+        .ok_or_else(|| invalid("missing company profile"))?;
+    Ok(names(row["FORMERNAME"].as_str().unwrap_or_default()))
+}
+fn names(s: &str) -> Vec<String> {
+    s.split([',', '，', ';', '；', '、', '→', '>', '|'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "--")
+        .map(str::to_owned)
+        .collect()
+}
+pub fn parse_former_names_sina(bytes: &[u8]) -> Result<Vec<String>> {
+    for row in html(bytes)
+        .replace("<br>", "|")
+        .replace("<br/>", "|")
+        .replace("<br />", "|")
+        .split("<tr")
+    {
+        let fields = cells(row, "td");
+        for p in fields.windows(2) {
+            if p[0].contains("曾用") || p[0].contains("历史简称") || p[0].contains("简称更名历史")
+            {
+                return Ok(names(&p[1]));
+            }
+        }
+    }
+    Ok(vec![])
+}
+pub fn has_historical_risk_name(names: &[String]) -> bool {
+    names.iter().any(|name| {
+        let n = name.to_uppercase();
+        n.contains("ST") || n.starts_with("PT") || n.contains('退')
+    })
+}
+pub fn extract_st_dates_from_baostock(bars: &[RawMarketBar]) -> BTreeSet<TradeDate> {
+    bars.iter()
+        .filter(|b| b.is_st == Some(true))
+        .map(|b| b.trade_date)
+        .collect()
+}
+pub fn compute_delisting_arrangement_dates(
+    sec: &SecuritySeed,
+    calendar: &TradingCalendar,
+    notice_start: Option<TradeDate>,
+) -> BTreeSet<TradeDate> {
+    let Some(end) = sec
+        .delist_date
+        .filter(|_| sec.security_type == SecurityType::Stock)
+    else {
+        return BTreeSet::new();
+    };
+    let count = if notice_start.is_some() {
+        usize::MAX
+    } else if end.to_ymd() < (2021, 7, 1) {
+        30
+    } else {
+        15
+    };
+    calendar
+        .dates()
+        .iter()
+        .rev()
+        .copied()
+        .filter(|d| *d < end && *d >= sec.list_date && notice_start.is_none_or(|s| *d >= s))
+        .take(count)
+        .collect()
+}
+pub fn resolve_daily_risk_status_map(
+    sec: &SecuritySeed,
+    calendar: &TradingCalendar,
+    st_dates: &BTreeSet<TradeDate>,
+    delisting_dates: &BTreeSet<TradeDate>,
+) -> BTreeMap<TradeDate, RiskStatus> {
+    calendar
+        .dates()
+        .iter()
+        .copied()
+        .filter(|d| *d >= sec.list_date && sec.delist_date.is_none_or(|e| *d < e))
+        .map(|d| {
+            (
+                d,
+                if sec.security_type == SecurityType::Etf {
+                    RiskStatus::Normal
+                } else if delisting_dates.contains(&d) {
+                    RiskStatus::Delisting
+                } else if st_dates.contains(&d) {
+                    RiskStatus::St
+                } else {
+                    RiskStatus::Normal
+                },
+            )
+        })
+        .collect()
+}
+pub fn parse_delisting_notice_start(bytes: &[u8]) -> Result<Option<TradeDate>> {
+    let s = crate::strip_html_tags(&html(bytes)).replace(char::is_whitespace, "");
+    for (prefix, suffix) in [
+        ("进入退市整理期交易起始日为", ""),
+        ("退市整理期的起始日为", ""),
+        ("自", "起进入退市整理期"),
+    ] {
+        for (_, tail) in s.match_indices(prefix).map(|(i, p)| (i, &s[i + p.len()..])) {
+            if let Some((y, t)) = tail.split_once('年')
+                && y.len() == 4
+                && let Some((m, t)) = t.split_once('月')
+                && let Some((d, t)) = t.split_once('日')
+                && t.starts_with(suffix)
+                && let (Ok(y), Ok(m), Ok(d)) = (y.parse(), m.parse(), d.parse())
+            {
+                return Ok(Some(TradeDate::from_ymd(y, m, d)?));
+            }
+        }
+    }
+    Ok(None)
+}

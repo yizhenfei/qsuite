@@ -1,7 +1,7 @@
 use super::constituent_sources::invalid;
 use crate::IngestError;
 use chrono::{Datelike, Weekday};
-use qsuite_core::{SecurityId, TradeDate};
+use qsuite_core::{Decimal, SecurityId, TradeDate, TradeStatus, parse_decimal_exact};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,7 +59,114 @@ pub struct BaoStockYearFile {
     pub year: i32,
     pub snapshots: Vec<BaoStockSnapshot>,
 }
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BaoStockDailyBar {
+    #[serde(with = "display_field")]
+    pub trade_date: TradeDate,
+    #[serde(with = "display_field")]
+    pub pre_close: Decimal,
+    #[serde(with = "display_field")]
+    pub open: Decimal,
+    #[serde(with = "display_field")]
+    pub high: Decimal,
+    #[serde(with = "display_field")]
+    pub low: Decimal,
+    #[serde(with = "display_field")]
+    pub close: Decimal,
+    pub volume: i64,
+    #[serde(with = "display_field")]
+    pub amount: Decimal,
+    #[serde(with = "display_field")]
+    pub trade_status: TradeStatus,
+    pub is_st: bool,
+}
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BaoStockDividendRow {
+    #[serde(with = "display_field")]
+    pub security_id: SecurityId,
+    #[serde(with = "optional_date")]
+    pub pre_notice_date: Option<TradeDate>,
+    #[serde(with = "optional_date")]
+    pub agm_date: Option<TradeDate>,
+    #[serde(with = "optional_date")]
+    pub plan_announce_date: Option<TradeDate>,
+    #[serde(with = "optional_date")]
+    pub plan_date: Option<TradeDate>,
+    #[serde(with = "optional_date")]
+    pub regist_date: Option<TradeDate>,
+    #[serde(with = "optional_date")]
+    pub operate_date: Option<TradeDate>,
+    #[serde(with = "optional_date")]
+    pub pay_date: Option<TradeDate>,
+    #[serde(with = "optional_date")]
+    pub stock_market_date: Option<TradeDate>,
+    #[serde(with = "display_field")]
+    pub cash_div_per_share_pre_tax: Decimal,
+    pub cash_div_note: String,
+    pub bonus_note: String,
+    #[serde(with = "display_field")]
+    pub reserve_to_stock_per_share: Decimal,
+}
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BaoStockIndustryRow {
+    #[serde(with = "optional_date")]
+    pub update_date: Option<TradeDate>,
+    #[serde(with = "display_field")]
+    pub security_id: SecurityId,
+    pub code_name: String,
+    pub industry: String,
+    pub classification: String,
+}
+mod display_field {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<T: std::fmt::Display, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(v)
+    }
+    pub fn deserialize<'de, T: std::str::FromStr, D: Deserializer<'de>>(d: D) -> Result<T, D::Error>
+    where
+        T::Err: std::fmt::Display,
+    {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+mod optional_date {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(v: &Option<TradeDate>, s: S) -> Result<S::Ok, S::Error> {
+        v.map(|d| d.to_string()).serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<TradeDate>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(serde::de::Error::custom)
+    }
+}
 pub trait BaoStockTransport: Send {
+    fn query_stock_industry(
+        &mut self,
+        _code: Option<SecurityId>,
+    ) -> Result<Vec<BaoStockIndustryRow>, IngestError> {
+        Err(invalid("unsupported query_stock_industry"))
+    }
+    fn query_dividend(
+        &mut self,
+        _code: SecurityId,
+        _year: i32,
+    ) -> Result<Vec<BaoStockDividendRow>, IngestError> {
+        Err(invalid("unsupported query_dividend"))
+    }
+    fn query_daily_k(
+        &mut self,
+        _code: SecurityId,
+        _start: TradeDate,
+        _end: TradeDate,
+    ) -> Result<Vec<BaoStockDailyBar>, IngestError> {
+        Err(invalid("unsupported query_daily_k"))
+    }
     fn query_hs300(&mut self, date: TradeDate) -> Result<BaoStockSnapshot, IngestError>;
 }
 
@@ -78,6 +185,22 @@ pub fn baostock_request(kind: &str, body: &str) -> String {
     let crc = crc32_ieee(packet.as_bytes());
     format!("{packet}\x01{crc}\n")
 }
+fn frame_length(header: &str, kind: &str) -> Result<usize, IngestError> {
+    let bytes = header.as_bytes();
+    if bytes.len() != 21
+        || !bytes.starts_with(b"00.9.")
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || bytes[7] != 1
+        || &bytes[8..10] != kind.as_bytes()
+        || bytes[10] != 1
+        || !bytes[11..].iter().all(u8::is_ascii_digit)
+    {
+        return Err(invalid("invalid BaoStock header"));
+    }
+    header[11..]
+        .parse()
+        .map_err(|_| invalid("invalid BaoStock length"))
+}
 fn response_fields<'a>(frame: &'a str, kind: &str) -> Result<Vec<&'a str>, IngestError> {
     let frame = frame
         .strip_suffix(END)
@@ -93,11 +216,8 @@ fn response_fields<'a>(frame: &'a str, kind: &str) -> Result<Vec<&'a str>, Inges
     let header = packet
         .get(..21)
         .ok_or_else(|| invalid("short BaoStock header"))?;
-    if header.split('\x01').nth(1) != Some(kind) {
-        return Err(invalid(format!("unexpected BaoStock header {header:?}")));
-    }
     let body = &packet[21..];
-    if header.get(11..).and_then(|n| n.parse::<usize>().ok()) != Some(body.chars().count()) {
+    if frame_length(header, kind)? != body.chars().count() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "BaoStock body length mismatch",
@@ -146,15 +266,20 @@ pub fn parse_baostock_response(
         codes,
     })
 }
+trait ReadWrite: Read + Write + Send {}
+impl<T: Read + Write + Send> ReadWrite for T {}
+
 pub struct TcpBaoStockClient {
-    stream: TcpStream,
+    stream: Box<dyn ReadWrite>,
+    reconnect_enabled: bool,
     last_query: Option<Instant>,
 }
-fn exchange(stream: &mut TcpStream, kind: &str, body: &str) -> Result<String, IngestError> {
+fn exchange(stream: &mut dyn ReadWrite, kind: &str, body: &str) -> Result<Vec<u8>, IngestError> {
     stream.write_all(baostock_request(kind, body).as_bytes())?;
     let mut bytes = Vec::new();
     let mut buf = [0; 8192];
-    while !bytes.ends_with(END.as_bytes()) {
+    let mut min_size = None;
+    while !bytes.ends_with(END.as_bytes()) || bytes.len() < min_size.unwrap_or(0) {
         let n = stream.read(&mut buf)?;
         if n == 0 {
             return Err(io::Error::new(
@@ -164,11 +289,16 @@ fn exchange(stream: &mut TcpStream, kind: &str, body: &str) -> Result<String, In
             .into());
         }
         bytes.extend_from_slice(&buf[..n]);
+        if min_size.is_none() && bytes.len() >= 21 {
+            let header = std::str::from_utf8(&bytes[..21]).map_err(|e| invalid(e.to_string()))?;
+            let kind = header.get(8..10).ok_or_else(|| invalid("invalid header"))?;
+            min_size = Some(21 + frame_length(header, kind)? + END.len());
+        }
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(invalid("oversized BaoStock response"));
         }
     }
-    String::from_utf8(bytes).map_err(|e| invalid(e.to_string()))
+    Ok(bytes)
 }
 fn retry<T>(mut op: impl FnMut() -> Result<T, IngestError>) -> Result<T, IngestError> {
     for n in 1..=3 {
@@ -187,7 +317,7 @@ impl TcpBaoStockClient {
                 Ok(mut stream) => {
                     stream.set_read_timeout(Some(TIMEOUT))?;
                     stream.set_write_timeout(Some(TIMEOUT))?;
-                    response_fields(
+                    decode_baostock_frame(
                         &exchange(&mut stream, "00", "login\x01anonymous\x01123456\x010")?,
                         "01",
                     )?;
@@ -198,9 +328,18 @@ impl TcpBaoStockClient {
         }
         Err(error.into())
     }
+    /// Wraps a connected stream after the anonymous login handshake.
+    pub fn from_authenticated_stream(stream: impl Read + Write + Send + 'static) -> Self {
+        Self {
+            stream: Box::new(stream),
+            reconnect_enabled: false,
+            last_query: None,
+        }
+    }
     pub fn connect_default() -> Result<Self, IngestError> {
         Ok(Self {
-            stream: retry(Self::login)?,
+            stream: Box::new(retry(Self::login)?),
+            reconnect_enabled: true,
             last_query: None,
         })
     }
@@ -210,8 +349,8 @@ impl BaoStockTransport for TcpBaoStockClient {
         let body = format!("query_hs300_stocks\x01anonymous\x011\x012000\x01{date}");
         let mut reconnect = false;
         retry(|| {
-            if reconnect {
-                self.stream = Self::login()?;
+            if reconnect && self.reconnect_enabled {
+                self.stream = Box::new(Self::login()?);
             }
             reconnect = true;
             if let Some(last) = self.last_query {
@@ -220,8 +359,230 @@ impl BaoStockTransport for TcpBaoStockClient {
                 );
             }
             self.last_query = Some(Instant::now());
-            parse_baostock_response(date, &exchange(&mut self.stream, "61", &body)?)
+            parse_baostock_response(
+                date,
+                std::str::from_utf8(&exchange(&mut *self.stream, "61", &body)?)
+                    .map_err(|e| invalid(e.to_string()))?,
+            )
         })
+    }
+
+    fn query_daily_k(
+        &mut self,
+        code: SecurityId,
+        start: TradeDate,
+        end: TradeDate,
+    ) -> Result<Vec<BaoStockDailyBar>, IngestError> {
+        let args = format!(
+            "{}\x01date,code,open,high,low,close,preclose,volume,amount,adjustflag,tradestatus,isST\x01{start}\x01{end}\x01d\x013",
+            bs_code(code)
+        );
+        self.pages(
+            ("95", "96", "query_history_k_data_plus", 2000),
+            &args,
+            |r, _| {
+                let [
+                    date,
+                    symbol,
+                    open,
+                    high,
+                    low,
+                    close,
+                    pre,
+                    vol,
+                    amount,
+                    adjust,
+                    status,
+                    st,
+                ] = r
+                else {
+                    return Err(invalid("invalid daily row"));
+                };
+                if symbol != &bs_code(code) || adjust != "3" {
+                    return Err(invalid("unexpected daily series"));
+                }
+                let flag = |v: &str| match v {
+                    "0" => Ok(false),
+                    "1" => Ok(true),
+                    _ => Err(invalid("invalid status flag")),
+                };
+                Ok(BaoStockDailyBar {
+                    trade_date: date.parse()?,
+                    pre_close: parse_decimal_exact(pre)?,
+                    open: parse_decimal_exact(open)?,
+                    high: parse_decimal_exact(high)?,
+                    low: parse_decimal_exact(low)?,
+                    close: parse_decimal_exact(close)?,
+                    volume: vol.parse().map_err(|_| invalid("invalid volume"))?,
+                    amount: parse_decimal_exact(amount)?,
+                    trade_status: if flag(status)? {
+                        TradeStatus::Trading
+                    } else {
+                        TradeStatus::Suspended
+                    },
+                    is_st: flag(st)?,
+                })
+            },
+        )
+    }
+    fn query_dividend(
+        &mut self,
+        code: SecurityId,
+        year: i32,
+    ) -> Result<Vec<BaoStockDividendRow>, IngestError> {
+        self.pages(
+            ("13", "14", "query_dividend_data", 200),
+            &format!("{}\x01{year}\x01report", bs_code(code)),
+            |r, cols| {
+                let field = |key: &str| {
+                    cols.iter()
+                        .position(|s| s.eq_ignore_ascii_case(key))
+                        .and_then(|i| r.get(i))
+                        .map(String::as_str)
+                        .ok_or_else(|| invalid(format!("missing dividend column {key}")))
+                };
+                let date = |key| crate::parse_date_opt(field(key)?);
+                let dec = |key| -> Result<Decimal, IngestError> {
+                    let v = field(key)?;
+                    Ok(if v.is_empty() {
+                        Decimal::ZERO
+                    } else {
+                        parse_decimal_exact(v)?
+                    })
+                };
+                if field("code")? != bs_code(code) {
+                    return Err(invalid("dividend security mismatch"));
+                }
+                Ok(BaoStockDividendRow {
+                    security_id: code,
+                    pre_notice_date: date("dividPreNoticeDate")?,
+                    agm_date: date("dividAgmPumDate")?,
+                    plan_announce_date: date("dividPlanAnnounceDate")?,
+                    plan_date: date("dividPlanDate")?,
+                    regist_date: date("dividRegistDate")?,
+                    operate_date: date("dividOperateDate")?,
+                    pay_date: date("dividPayDate")?,
+                    stock_market_date: date("dividStockMarketDate")?,
+                    cash_div_per_share_pre_tax: dec("dividCashPsBeforeTax")?,
+                    cash_div_note: field("dividCashStock")?.into(),
+                    bonus_note: field("dividStocksPs")?.into(),
+                    reserve_to_stock_per_share: dec("dividReserveToStockPs")?,
+                })
+            },
+        )
+    }
+    fn query_stock_industry(
+        &mut self,
+        code: Option<SecurityId>,
+    ) -> Result<Vec<BaoStockIndustryRow>, IngestError> {
+        self.pages(
+            ("59", "60", "query_stock_industry", 2000),
+            &format!("{}\x01", code.map(bs_code).unwrap_or_default()),
+            |r, _| {
+                let [date, symbol, name, industry, classification] = r else {
+                    return Err(invalid("invalid industry row"));
+                };
+                let (ex, c) = symbol.split_once('.').ok_or_else(|| invalid(symbol))?;
+                Ok(BaoStockIndustryRow {
+                    update_date: crate::parse_date_opt(date)?,
+                    security_id: format!("{c}.{}", ex.to_uppercase()).parse()?,
+                    code_name: name.clone(),
+                    industry: industry.clone(),
+                    classification: classification.clone(),
+                })
+            },
+        )
+    }
+}
+pub(crate) fn bs_code(id: SecurityId) -> String {
+    let (code, ex) = id
+        .to_string()
+        .split_once('.')
+        .map(|(a, b)| (a.to_owned(), b.to_lowercase()))
+        .unwrap();
+    format!("{ex}.{code}")
+}
+pub fn decode_baostock_frame(bytes: &[u8], kind: &str) -> Result<Vec<String>, IngestError> {
+    if !matches!(kind, "96" | "99" | "9B" | "9D") {
+        return Ok(response_fields(
+            std::str::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?,
+            kind,
+        )?
+        .into_iter()
+        .map(str::to_owned)
+        .collect());
+    }
+    let frame = bytes
+        .strip_suffix(END.as_bytes())
+        .ok_or_else(|| invalid("missing terminator"))?;
+    let header = frame
+        .get(..21)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .ok_or_else(|| invalid("short frame"))?;
+    let len = frame_length(header, kind)?;
+    let body = frame[21..]
+        .get(..len)
+        .ok_or_else(|| invalid("truncated zlib data"))?;
+    let mut plain = String::new();
+    flate2::read::ZlibDecoder::new(body)
+        .take(32 * 1024 * 1024 + 1)
+        .read_to_string(&mut plain)?;
+    if plain.len() > 32 * 1024 * 1024 {
+        return Err(invalid("oversized inflated response"));
+    }
+    let fields: Vec<_> = plain.split('\x01').map(str::to_owned).collect();
+    if fields[0] != "0" {
+        return Err(invalid(format!("BaoStock error {:?}", fields.get(1))));
+    }
+    Ok(fields)
+}
+impl TcpBaoStockClient {
+    fn pages<T>(
+        &mut self,
+        (req, resp, method, size): (&str, &str, &str, usize),
+        args: &str,
+        mut parse: impl FnMut(&[String], &[&str]) -> Result<T, IngestError>,
+    ) -> Result<Vec<T>, IngestError> {
+        #[derive(Deserialize)]
+        struct Records {
+            record: Vec<Vec<String>>,
+        }
+        let mut rows = Vec::new();
+        for page in 1usize.. {
+            let body = format!("{method}\x01anonymous\x01{page}\x01{size}\x01{args}");
+            let mut reconnect = false;
+            let f = retry(|| {
+                if reconnect && self.reconnect_enabled {
+                    self.stream = Box::new(Self::login()?);
+                }
+                reconnect = true;
+                if let Some(last) = self.last_query {
+                    thread::sleep(
+                        Duration::from_millis(BAOSTOCK_MIN_INTERVAL_MS)
+                            .saturating_sub(last.elapsed()),
+                    )
+                }
+                self.last_query = Some(Instant::now());
+                decode_baostock_frame(&exchange(&mut *self.stream, req, &body)?, resp)
+            })?;
+            if f.get(4).and_then(|s| s.parse().ok()) != Some(page) {
+                return Err(invalid("unexpected page number"));
+            }
+            let records = f.get(6).ok_or_else(|| invalid("missing records"))?;
+            if records.trim().is_empty() {
+                break;
+            }
+            let records: Records = serde_json::from_str(records)?;
+            let count = records.record.len();
+            let cols: Vec<_> = f.last().unwrap().split(',').map(str::trim).collect();
+            for r in records.record {
+                rows.push(parse(&r, &cols)?)
+            }
+            if count < size {
+                break;
+            }
+        }
+        Ok(rows)
     }
 }
 impl Drop for TcpBaoStockClient {

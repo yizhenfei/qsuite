@@ -414,16 +414,48 @@ pub fn build_security_info(
     cutoff_date: TradeDate,
     audit: Option<&mut AuditLog>,
 ) -> Result<(Vec<SecurityInfo>, Manifest)> {
-    let cache = RawCache::new(store.raw_dir());
+    let rows = prepare_security_info_from_raw(&store.raw_dir(), cutoff_date, audit)?;
+    let manifest = store.publish_security_info(&rows)?;
+    Ok((rows, manifest))
+}
+pub fn prepare_limit_20_etf_ids_from_raw(
+    raw_dir: &std::path::Path,
+) -> Result<std::collections::BTreeSet<SecurityId>> {
+    with_raw_security(raw_dir, |inputs| {
+        Ok(inputs
+            .grouped()
+            .into_iter()
+            .filter_map(|(id, sources)| {
+                sources
+                    .values()
+                    .any(|r| {
+                        r.security_type == SecurityType::Etf
+                            && etf_class(r, display_name(&sources)).is_limit_20
+                    })
+                    .then_some(id)
+            })
+            .collect())
+    })
+}
+pub fn prepare_security_info_from_raw(
+    raw_dir: &std::path::Path,
+    cutoff_date: TradeDate,
+    audit: Option<&mut AuditLog>,
+) -> Result<Vec<SecurityInfo>> {
+    with_raw_security(raw_dir, |inputs| {
+        reconcile_security_info(&inputs, cutoff_date, audit)
+    })
+}
+fn with_raw_security<T>(
+    raw_dir: &std::path::Path,
+    run: impl FnOnce(SecurityReconcileInputs<'_>) -> Result<T>,
+) -> Result<T> {
+    let cache = RawCache::new(raw_dir);
     let parse_stock = |id, bytes: &[u8]| parse_sina_corp_info(id, bytes).map(Some);
     let parse_etf = |id, bytes: &[u8]| parse_sina_fund_profile(id, bytes).map(Some);
     let stocks = cached_records(&cache, SINA_CORP_DIR, ".html", parse_stock)?;
     let etfs = cached_records(&cache, SINA_FUND_DIR, ".json", parse_etf)?;
     let parse_bounds = |_, bytes: &[u8]| parse_sohu_etf_bounds(bytes);
     let bounds = cached_records(&cache, SOHU_ETF_DIR, ".json", parse_bounds)?;
-    let rows = with_lists(&cache, &stocks, &etfs, &bounds, |inputs| {
-        reconcile_security_info(&inputs, cutoff_date, audit)
-    })?;
-    let manifest = store.publish_security_info(&rows)?;
-    Ok((rows, manifest))
+    with_lists(&cache, &stocks, &etfs, &bounds, run)
 }

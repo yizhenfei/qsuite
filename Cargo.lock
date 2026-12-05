@@ -899,6 +899,7 @@ dependencies = [
  "calamine",
  "chrono",
  "encoding_rs",
+ "flate2",
  "qsuite-core",
  "qsuite-store",
  "serde",

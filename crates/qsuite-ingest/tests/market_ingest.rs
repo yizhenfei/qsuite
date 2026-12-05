@@ -1,0 +1,529 @@
+use qsuite_core::*;
+use qsuite_ingest::*;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::{self, Read, Write},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+type StreamResponder = Box<dyn FnOnce(&str) -> Vec<u8> + Send>;
+
+struct ScriptedStream {
+    incoming: VecDeque<u8>,
+    responses: VecDeque<StreamResponder>,
+}
+impl ScriptedStream {
+    fn new(responses: Vec<StreamResponder>) -> Self {
+        Self {
+            incoming: VecDeque::new(),
+            responses: responses.into(),
+        }
+    }
+}
+impl Write for ScriptedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let req = std::str::from_utf8(buf).unwrap_or_default();
+        if !req.contains("logout")
+            && let Some(reply) = self.responses.pop_front()
+        {
+            self.incoming.extend(reply(req));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Read for ScriptedStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.incoming.read(buf)
+    }
+}
+#[path = "support/security.rs"]
+mod support;
+fn d(v: &str) -> TradeDate {
+    v.parse().unwrap()
+}
+fn n(v: &str) -> Decimal {
+    parse_decimal_exact(v).unwrap()
+}
+fn stock() -> SecuritySeed {
+    SecuritySeed {
+        security_id: "600000.SH".parse().unwrap(),
+        security_type: SecurityType::Stock,
+        board: infer_stock_board("600000.SH".parse().unwrap()).unwrap(),
+        list_date: d("2024-01-01"),
+        delist_date: None,
+        is_limit_20_etf: false,
+    }
+}
+fn config() -> BatchConfig {
+    BatchConfig {
+        workers: 2,
+        source_intervals: BTreeMap::new(),
+        max_retries: 1,
+    }
+}
+#[test]
+fn limiter_and_retry() {
+    let limit = SourceLimiter::new(2, Duration::from_millis(3));
+    let first = Instant::now();
+    let a = limit.acquire();
+    let b = limit.acquire();
+    assert!(first.elapsed() >= Duration::from_millis(3));
+    drop((a, b));
+    let active = AtomicUsize::new(0);
+    thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                let _permit = limit.acquire();
+                assert!(active.fetch_add(1, Ordering::SeqCst) < 2);
+                thread::sleep(Duration::from_millis(12));
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    let calls = AtomicUsize::new(0);
+    let tasks = (0..3)
+        .map(|i| BatchTask {
+            source: "mock".into(),
+            key: i.to_string(),
+            payload: i,
+        })
+        .collect();
+    let r = run_batch(&config(), tasks, Arc::default(), |t| match t.payload {
+        0 if calls.fetch_add(1, Ordering::SeqCst) > 0 => Ok(TaskResult::Fetched),
+        1 => Ok(TaskResult::Skipped),
+        _ => Err(IngestError::InvalidUrl(t.key.clone())),
+    });
+    assert_eq!((r.succeeded, r.skipped, r.failed.len()), (1, 1, 1));
+    assert_eq!(r.failed[0].key, "2")
+}
+struct Temp(std::path::PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        Self(std::env::temp_dir().join(format!(
+            "n4-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )))
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn http(t: impl HttpTransport + 'static) -> HttpClient {
+    HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        },
+        Arc::new(t),
+    )
+}
+#[test]
+fn raw_seeds() {
+    let tmp = Temp::new();
+    let cutoff = d("2020-01-01");
+    assert!(
+        build_security_seeds_from_raw(&tmp.0, cutoff)
+            .unwrap_err()
+            .to_string()
+            .contains("--only security")
+    );
+    fetch_security_raw(
+        &http(support::SecuritySources),
+        &RawCache::new(&tmp.0),
+        cutoff,
+        false,
+    )
+    .unwrap();
+    let seeds = build_security_seeds_from_raw(&tmp.0, cutoff).unwrap();
+    assert_eq!(seeds.len(), 3);
+    let old = seeds
+        .iter()
+        .find(|s| s.security_id.code() == "510110")
+        .unwrap();
+    assert_eq!(old.effective_year_range(cutoff), Some(2019..=2019));
+    assert!(old.is_delisted_complete_by(cutoff));
+    assert_eq!(old.effective_year_range(d("2018-12-31")), None)
+}
+const KLC: &[u8] = br#"var KLC_KL_sh510300="HX/DX6BY4/s3nAH4AoGAwxKhJY+/fHAAQFAAvvz7";"#;
+#[test]
+fn market_prices_units_and_hints() {
+    let v = decode_sina_klc_bars(KLC).unwrap();
+    assert_eq!(v.len(), 2);
+    assert_eq!(
+        (v[0].trade_date, v[0].open, v[0].close, v[0].volume),
+        (d("2012-05-28"), n("2.551"), n("2.604"), 1277518720)
+    );
+    assert_eq!(v[1].volume, 714948992);
+    let tx=br#"{"code":0,"data":{"sh688001":{"qfqday":[["2024-01-02","1.234","1.235","1.236","1.233","1.235",{"fh":"hint"}]]}}}"#;
+    let id = "688001.SH".parse().unwrap();
+    assert_eq!(parse_tencent_market_bars(id, tx).unwrap()[0].volume, 124);
+    assert_eq!(parse_tencent_qfq_hints(id, tx).unwrap().len(), 1);
+    let sohu=br#"[{"status":0,"hq":[["2024-01-02","1.234","1.235","0.001","","1.233","1.236","1.23","2.3456"]]}]"#;
+    let r = &parse_sohu_market_bars(sohu).unwrap()[0];
+    assert_eq!((r.volume, r.amount), (123, Some(n("23456"))));
+    let r = &parse_sse_yunhq_bars(br#"{"kline":[[20240102,1.234,1.236,1.233,1.235,123,456.1]]}"#)
+        .unwrap()[0];
+    assert_eq!((r.open, r.volume), (n("1.234"), 123))
+}
+fn zipped(body: &str) -> Vec<u8> {
+    let mut enc = flate2::write::ZlibEncoder::new(vec![], Default::default());
+    enc.write_all(body.as_bytes()).unwrap();
+    let payload = enc.finish().unwrap();
+    let mut frame = format!("00.9.10\x0196\x01{:010}", payload.len()).into_bytes();
+    frame.extend(payload);
+    frame.extend(b"\x0199<![CDATA[]]>\n");
+    frame
+}
+#[test]
+fn compressed_pagination() {
+    let row = r#"["2024-01-02","sh.600000","1","2","1","2","1","100","200","3","0","1"]"#;
+    let replies: Vec<StreamResponder> = (1..=2usize)
+        .map(|page| -> StreamResponder {
+            Box::new(move |req| {
+                assert!(req.contains(&format!("anonymous\x01{page}\x012000")));
+                let rows = vec![row; if page == 1 { 2000 } else { 1 }].join(",");
+                let body = format!(
+                    "0\x01success\x01query_history_k_data_plus\x01anonymous\x01{page}\x012000\x01{{\"record\":[{rows}]}}"
+                );
+                zipped(&body)
+            })
+        })
+        .collect();
+    let mut client = TcpBaoStockClient::from_authenticated_stream(ScriptedStream::new(replies));
+    let rows = client
+        .query_daily_k(stock().security_id, d("2010-01-01"), d("2024-01-02"))
+        .unwrap();
+    assert_eq!(rows.len(), 2001);
+    let bars = parse_baostock_market_bars(&serde_json::to_vec(&rows).unwrap()).unwrap();
+    assert_eq!(bars[0].trade_status, Some(TradeStatus::Suspended));
+    assert_eq!(
+        extract_st_dates_from_baostock(&bars),
+        [d("2024-01-02")].into()
+    );
+    assert!(decode_baostock_frame(&zipped("1\x01error"), "96").is_err());
+}
+#[test]
+fn risk_precedence_and_date_cutover() {
+    for (end, count) in [("2021-06-30", 30), ("2021-07-01", 15)] {
+        let mut s = stock();
+        let end = d(end);
+        s.delist_date = Some(end);
+        s.list_date = d("2020-01-01");
+        let dates: Vec<_> = (1..=45)
+            .rev()
+            .map(|n| TradeDate::from_days_since_epoch(end.days_since_epoch() - n).unwrap())
+            .collect();
+        let cal = TradingCalendar::new(dates.clone()).unwrap();
+        let del = compute_delisting_arrangement_dates(&s, &cal, None);
+        assert_eq!(del.len(), count);
+        let st = BTreeSet::from([dates[0], dates[2], dates[44]]);
+        let risk = resolve_daily_risk_status_map(&s, &cal, &st, &del);
+        assert_eq!(risk[&dates[43]], RiskStatus::Delisting);
+        assert_eq!(risk[&dates[44]], RiskStatus::Delisting);
+        assert_eq!(risk[&dates[1]], RiskStatus::Normal);
+        assert_eq!(risk[&dates[2]], RiskStatus::St);
+        assert_eq!(
+            compute_delisting_arrangement_dates(&s, &cal, Some(dates[43])).len(),
+            2
+        );
+        s.security_type = SecurityType::Etf;
+        assert!(
+            resolve_daily_risk_status_map(&s, &cal, &st, &del)
+                .values()
+                .all(|s| *s == RiskStatus::Normal)
+        )
+    }
+    for text in [
+        "进入退市整理期交易起始日为2024年5月2日",
+        "自2024年5月2日起进入退市整理期",
+    ] {
+        assert_eq!(
+            parse_delisting_notice_start(text.as_bytes()).unwrap(),
+            Some(d("2024-05-02"))
+        )
+    }
+}
+
+const SINA: &str = r#"<table id="sharebonus_1"><tr><td>2024-01-01</td><td>5</td><td>10</td><td>1.2345678</td><td>实施</td><td>2024-02-02</td></tr><tr><td>2024-01-01</td><td>0</td><td>1</td><td>1</td><td>预案</td><td>2024-03-02</td></tr></table><table id="sharebonus_2"><tr><td>2024-01-01</td><td>3</td><td>4.2</td><td>100</td><td>2024-03-05</td></tr></table>"#;
+const F10: &str = r#"<table><tr><th>除息日</th></tr><tr><td>2024年</td><td>2024-01-15</td><td>2024-01-16</td><td>每10份派现金1.2345678元</td></tr></table><table><tr><th>拆分折算日</th></tr><tr><td>2023年</td><td>2023-01-05</td><td>折算</td><td>1:0.3709</td></tr><tr><td>2024年</td><td>2024-02-02</td><td>拆分</td><td>1:2</td></tr></table>"#;
+#[test]
+fn actions_precision_and_effective_date() {
+    let id = stock().security_id;
+    let gb = encoding_rs::GB18030.encode(SINA).0;
+    let r = parse_sina_corporate_actions(id, &gb).unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(
+        (r[0].cash_dividend_per_unit, r[0].bonus_ratio),
+        (n("0.12345678"), n("1.5"))
+    );
+    assert_eq!(
+        (r[1].rights_price, r[1].rights_ratio),
+        (Some(n("4.2")), n("0.3"))
+    );
+    let q = r#"<table id="bonus_table"><tr><th>方案</th><th>A股除权除息日</th></tr><tr><td>10送5股转增10股派1.2345678元</td><td>2024-02-02</td></tr><tr><td>每股派0.12345678元</td><td>2024-03-02</td></tr></table>"#;
+    let r = parse_jqka_corporate_actions(id, &encoding_rs::GBK.encode(q).0).unwrap();
+    assert_eq!(r[0].bonus_ratio, n("1.5"));
+    assert_eq!(r[1].cash_dividend_per_unit, n("0.12345678"));
+    let r = parse_fundf10_corporate_actions(id, F10.as_bytes()).unwrap();
+    assert_eq!(r[0].ex_date, d("2024-01-16"));
+    assert_eq!(r[0].cash_dividend_per_unit, n("0.12345678"));
+    assert_eq!(r[1].split_multiplier, Some(n("0.3709")));
+    assert_eq!(r[2].split_multiplier, Some(n("2")));
+    let r=parse_eastmoney_corporate_actions(id,"eastmoney_allot",br#"{"result":{"data":[{"EX_DIVIDEND_DATE":"2024-02-02","ISSUE_PRICE":2.5,"PLACING_RATIO":3}]}}"#).unwrap();
+    assert_eq!(r[0].rights_ratio, n("0.3"));
+    let r=parse_eastmoney_corporate_actions(id,"eastmoney_det",br#"{"result":{"data":[{"EX_DIVIDEND_DATE":"2024-02-02","BONUS_IT_RATIO":15,"BONUS_RATIO":5,"IT_RATIO":10,"PRETAX_BONUS_RMB":1.2345678}]}}"#).unwrap();
+    assert_eq!(r[0].bonus_ratio, n("1.5"));
+    assert_eq!(r[0].cash_dividend_per_unit, n("0.12345678"));
+    let r=parse_pingzhongdata_corporate_actions(id,r#"var Data_netWorthTrend=[{"x":1704038400000,"unitMoney":"分红：每10份派现金1.2345678元"},{"x":1704038400000,"unitMoney":"拆分 1:2"}];"#.as_bytes()).unwrap();
+    assert_eq!(r[0].ex_date, d("2024-01-01"));
+    assert_eq!(r[1].split_multiplier, Some(n("2")));
+}
+struct MockBao {
+    cancel: Arc<AtomicBool>,
+    calls: usize,
+}
+impl BaoStockTransport for MockBao {
+    fn query_hs300(&mut self, _: TradeDate) -> Result<BaoStockSnapshot, IngestError> {
+        unreachable!()
+    }
+    fn query_daily_k(
+        &mut self,
+        _: SecurityId,
+        _: TradeDate,
+        _: TradeDate,
+    ) -> Result<Vec<BaoStockDailyBar>, IngestError> {
+        self.calls += 1;
+        self.cancel.store(true, Ordering::SeqCst);
+        Ok(vec![])
+    }
+}
+struct MockMarket;
+impl HttpTransport for MockMarket {
+    fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+        let body = if url.contains(TENCENT_HOST) {
+            r#"{"code":0,"data":{"sh600000":{"day":[]}}}"#
+        } else if url.contains(SOHU_HOST) {
+            r#"[{"status":0,"hq":[]}]"#
+        } else if url.contains(EM_FUND_F10_HOST) {
+            F10
+        } else if url.contains("CompanySurvey") {
+            r#"{"jbzl":[{"FORMERNAME":"ST历史→正常"}]}"#
+        } else if url.contains("CorpInfo") {
+            "<tr><td>证券简称更名历史</td><td>ST历史</td></tr>"
+        } else {
+            "自2024年1月1日起进入退市整理期"
+        };
+        Ok(HttpResponse {
+            url: url.into(),
+            status: 200,
+            body: body.as_bytes().into(),
+        })
+    }
+}
+#[test]
+fn interrupted_cache_resume_and_risk_archives() {
+    let tmp = Temp::new();
+    let cache = RawCache::new(&tmp.0);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut bao = MockBao {
+        cancel: cancel.clone(),
+        calls: 0,
+    };
+    let http = http(MockMarket);
+    let mut config = config();
+    config.workers = 1;
+    let ctx = MarketFetchContext {
+        http: &http,
+        cache: &cache,
+        baostock: Mutex::new(&mut bao),
+        cutoff_date: d("2024-12-31"),
+        force: false,
+        config: &config,
+        cancel_flag: cancel.clone(),
+    };
+    let s = stock();
+    let first = fetch_market_daily_bar_raw(&ctx, &[s]);
+    assert!(first.cancelled);
+    assert_eq!(first.succeeded, 1);
+    cancel.store(false, Ordering::SeqCst);
+    let second = fetch_market_daily_bar_raw(&ctx, &[s]);
+    assert_eq!((second.skipped, second.succeeded), (1, 2));
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[s]).skipped, 3);
+    let etf = SecuritySeed {
+        security_id: "510300.SH".parse().unwrap(),
+        security_type: SecurityType::Etf,
+        ..s
+    };
+    assert_eq!(fetch_market_corporate_action_raw(&ctx, &[etf]).succeeded, 1);
+    assert_eq!(fetch_market_corporate_action_raw(&ctx, &[etf]).skipped, 1);
+    let urls = BTreeMap::from([(s.security_id, "https://www.cninfo.com.cn/notice".into())]);
+    assert_eq!(
+        fetch_market_risk_history_raw(&ctx, &[s], &urls).succeeded,
+        3
+    );
+    assert_eq!(fetch_market_risk_history_raw(&ctx, &[s], &urls).skipped, 3);
+    assert!(cache.is_valid("market/risk_history/notice/600000.SH.html"))
+}
+#[test]
+#[ignore = "uses public BaoStock, Tencent, Sohu and Eastmoney services"]
+fn live_market_2024() -> Result<(), IngestError> {
+    let start = d("2024-01-01");
+    let end = d("2024-12-31");
+    let mut bao = TcpBaoStockClient::connect_default()?;
+    let client = HttpClient::new(Default::default());
+    for symbol in ["600000.SH", "510300.SH"] {
+        let id: SecurityId = symbol.parse()?;
+        let bars = bao.query_daily_k(id, start, end)?;
+        assert!(bars.len() > 200);
+        let tx = client.get_bytes(&tencent_index_year_url(id, 2024, end), &[])?;
+        assert!(parse_tencent_market_bars(id, &tx.body)?.len() > 200);
+        let sohu = format!(
+            "https://{SOHU_HOST}/hisHq?code=cn_{}&start=20240101&end=20241231",
+            id.code()
+        );
+        assert!(parse_sohu_market_bars(&client.get_bytes(&sohu, &[])?.body)?.len() > 200);
+        if symbol == "600000.SH" {
+            let rows = bao.query_dividend(id, 2024)?;
+            assert!(!parse_baostock_corporate_actions(&serde_json::to_vec(&rows)?)?.is_empty())
+        } else {
+            let url = format!("https://{EM_FUND_F10_HOST}/fhsp_{}.html", id.code());
+            let response = client.get_bytes(&url, &[])?;
+            let r = parse_fundf10_corporate_actions(id, &response.body)?;
+            assert!(r.iter().any(|e| e.ex_date.year() == 2024));
+            assert!(r.iter().any(|e| e.split_multiplier.is_some()))
+        }
+    }
+    Ok(())
+}
+#[test]
+fn dividend_and_industry_protocol_columns() {
+    let replies = [
+        (
+            "query_dividend_data",
+            "14",
+            r#"["sh.600000","","","2024-01-01","","2024-01-18","2024-01-19","","","0.12345678","说明","0.5","10送5转10","1"]"#,
+            "code, dividPreNoticeDate, dividAgmPumDate, dividPlanAnnounceDate, dividPlanDate, dividRegistDate, dividOperateDate, dividPayDate, dividStockMarketDate, dividCashPsBeforeTax, dividCashPsAfterTax, dividStocksPs, dividCashStock, dividReserveToStockPs",
+        ),
+        (
+            "query_stock_industry",
+            "60",
+            r#"["2024-01-01","sh.600000","浦发银行","银行","证监会"]"#,
+            "updateDate,code,code_name,industry,industryClassification",
+        ),
+    ]
+    .into_iter()
+    .map(|(method, kind, record, cols)| -> StreamResponder {
+        Box::new(move |req| {
+            assert!(req.contains(method));
+            let body = format!(
+                "0\x01ok\x01{method}\x01anonymous\x011\x01200\x01{{\"record\":[{record}]}}\x01{cols}"
+            );
+            format!("{}<![CDATA[]]>\n", baostock_request(kind, &body).trim_end()).into_bytes()
+        })
+    })
+    .collect();
+    let mut client = TcpBaoStockClient::from_authenticated_stream(ScriptedStream::new(replies));
+    let rows = client.query_dividend(stock().security_id, 2024).unwrap();
+    assert_eq!(rows[0].pre_notice_date, None);
+    let ev = parse_baostock_corporate_actions(&serde_json::to_vec(&rows).unwrap()).unwrap();
+    assert_eq!(
+        (ev[0].bonus_ratio, ev[0].cash_dividend_per_unit),
+        (n("1.5"), n("0.12345678"))
+    );
+    assert_eq!(
+        client.query_stock_industry(None).unwrap()[0].industry,
+        "银行"
+    );
+}
+#[test]
+fn former_names_and_net_worth_events() {
+    let v = parse_former_names_sina(
+        "<tr><td>证券简称更名历史：</td><td>原名<br>*ST新名<br>退市股票</td></tr>".as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(v, ["原名", "*ST新名", "退市股票"]);
+    assert!(has_historical_risk_name(&v));
+    assert!(has_historical_risk_name(
+        &parse_former_names_eastmoney(r#"{"jbzl":[{"FORMERNAME":"PT老股→新名"}]}"#.as_bytes())
+            .unwrap()
+    ));
+    let r=parse_pingzhongdata_corporate_actions(stock().security_id,r#"var Data_netWorthTrend=[{"x":1704038400000,"unitMoney":"拆分：每份基金份额折算0.3709份"},{"x":1704038400000,"unitMoney":"拆分：每份基金份额折算份"}];"#.as_bytes()).unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].split_multiplier, Some(n("0.3709")))
+}
+
+struct ArchiveSources;
+impl HttpTransport for ArchiveSources {
+    fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+        let body: &[u8] = if url.contains("/klc_kl.js") {
+            KLC
+        } else if url.contains(YUNHQ_HOST) {
+            br#"{"kline":[[20120103,1.101,1.201,1.001,1.111,1001,1112.111]]}"#
+        } else if url.contains(TENCENT_HOST) {
+            br#"{"code":0,"data":{"sh510110":{"day":[]}}}"#
+        } else if url.contains(SOHU_HOST) {
+            br#"[{"status":1}]"#
+        } else {
+            panic!("unexpected URL {url}")
+        };
+        Ok(HttpResponse {
+            url: url.into(),
+            status: 200,
+            body: body.into(),
+        })
+    }
+}
+#[test]
+fn delisted_etf_backup_integrity_and_force() {
+    let tmp = Temp::new();
+    let cache = RawCache::new(&tmp.0);
+    let mut bao = MockBao {
+        cancel: Arc::default(),
+        calls: 0,
+    };
+    let http = http(ArchiveSources);
+    let config = config();
+    let mut ctx = MarketFetchContext {
+        http: &http,
+        cache: &cache,
+        baostock: Mutex::new(&mut bao),
+        cutoff_date: d("2024-01-01"),
+        force: false,
+        config: &config,
+        cancel_flag: Arc::default(),
+    };
+    let etf = SecuritySeed {
+        security_id: "510110.SH".parse().unwrap(),
+        list_date: d("2012-01-01"),
+        delist_date: Some(d("2013-01-01")),
+        security_type: SecurityType::Etf,
+        board: Board::Etf,
+        is_limit_20_etf: false,
+    };
+    let r = fetch_market_daily_bar_raw(&ctx, &[etf]);
+    assert_eq!(r.succeeded, 5, "{:?}", r.failed);
+    ctx.cutoff_date = d("2025-01-01");
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).skipped, 5);
+    std::fs::write(
+        cache.data_path("market/daily_bar/sina_klc/510110.SH.js"),
+        "corrupt",
+    )
+    .unwrap();
+    let r = fetch_market_daily_bar_raw(&ctx, &[etf]);
+    assert_eq!((r.succeeded, r.skipped), (1, 4));
+    ctx.force = true;
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).succeeded, 5);
+}

@@ -17,7 +17,7 @@ pub struct RawIndexBar {
     pub amount: Option<Decimal>,
 }
 
-fn decimal(value: &Value) -> Result<Decimal, IngestError> {
+pub(crate) fn decimal(value: &Value) -> Result<Decimal, IngestError> {
     let s = match value {
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.trim().to_owned(),
