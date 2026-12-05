@@ -1,0 +1,36 @@
+use std::fmt;
+
+/// Errors returned by core value types, fixed-point arithmetic, and domain invariants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreError {
+    /// Invalid calendar date string or out-of-range components.
+    InvalidDate(String),
+    /// Invalid security identifier format or exchange suffix.
+    InvalidSecurityId(String),
+    /// Unrecognized controlled enum Parquet literal.
+    InvalidEnumValue { kind: &'static str, value: String },
+    /// Malformed decimal text or invalid scale constraint.
+    InvalidDecimal(String),
+    /// Fixed-point value exceeded `DECIMAL(18, S)` or `i128` bounds.
+    DecimalOverflow,
+    /// Attempted division by zero in fixed-point arithmetic.
+    DivisionByZero,
+    /// Trading calendar failed emptiness or strict ordering checks.
+    InvalidCalendar(String),
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDate(m) => write!(f, "invalid date: {m}"),
+            Self::InvalidSecurityId(m) => write!(f, "invalid security id: {m}"),
+            Self::InvalidEnumValue { kind, value } => write!(f, "invalid {kind} value: {value:?}"),
+            Self::InvalidDecimal(m) => write!(f, "invalid decimal: {m}"),
+            Self::DecimalOverflow => f.write_str("decimal arithmetic overflow"),
+            Self::DivisionByZero => f.write_str("decimal division by zero"),
+            Self::InvalidCalendar(m) => write!(f, "invalid trading calendar: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}

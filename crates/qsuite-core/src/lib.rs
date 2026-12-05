@@ -1,0 +1,19 @@
+//! Core domain types, date utilities, and exact fixed-point arithmetic for QSuite.
+
+mod calendar;
+mod date;
+mod decimal;
+mod enums;
+mod error;
+mod security;
+
+pub use calendar::TradingCalendar;
+pub use date::{CALENDAR_START_DATE, TradeDate};
+pub use decimal::{
+    ADJ_FACTOR_SCALE, DECIMAL_PRECISION, DIVIDEND_SCALE, Decimal, MAX_ABS_RAW, PRICE_SCALE,
+    from_scaled_i64, mul_div_round_half_up, parse_decimal_exact, round_half_up,
+    round_to_tick_half_up, to_scaled_i64,
+};
+pub use enums::{Board, Exchange, FeeType, RiskStatus, SecurityType, SettlementCycle, TradeStatus};
+pub use error::CoreError;
+pub use security::{SECURITY_CODE_LEN, SecurityId};

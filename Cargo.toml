@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qsuite-core",
+    "crates/qsuite-store",
+    "crates/qsuite-ingest",
+    "bins/qdata",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+qsuite-core = { path = "crates/qsuite-core" }
+qsuite-store = { path = "crates/qsuite-store" }
+qsuite-ingest = { path = "crates/qsuite-ingest" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+float_arithmetic = "deny"
+float_cmp = "deny"
+float_cmp_const = "deny"

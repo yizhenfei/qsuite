@@ -1,0 +1,12 @@
+[package]
+name = "qsuite-store"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-core.workspace = true
+
+[lints]
+workspace = true
