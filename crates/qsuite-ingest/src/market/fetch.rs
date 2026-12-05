@@ -183,44 +183,33 @@ fn daily_bar_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<D
             archive,
             Request::Daily(start, end),
         );
-        for year in start.year()..=end.year() {
-            let dec = TradeDate::from_ymd(year, 12, 31).unwrap();
-            let through = end.min(dec);
-            let date = through.as_naive_date().format("%Y%m%d");
-            let file = format!("{id}/{year:04}.json");
-            let freeze = Some(archive.unwrap_or(dec).min(dec));
+        let start_str = start.as_naive_date().format("%Y%m%d");
+        let end_str = end.as_naive_date().format("%Y%m%d");
+        add(
+            "sohu",
+            format!("{id}.json"),
+            format!("https://{SOHU_HOST}/hisHq?code=cn_{code}&start={start_str}&end={end_str}"),
+            archive,
+            Request::Http,
+        );
+        add(
+            "sina_klc",
+            format!("{id}.js"),
+            format!("https://{SINA_KLC_HOST}/realstock/company/{sym}/hisdata/klc_kl.js"),
+            archive,
+            Request::Http,
+        );
+        if sec.security_type == SecurityType::Etf
+            && archive.is_some()
+            && id.exchange() == Exchange::Sse
+        {
             add(
-                "tencent",
-                file.clone(),
-                tencent_index_year_url(id, year, through),
-                freeze,
-                Request::Http,
-            );
-            add(
-                "sohu",
-                file,
-                format!("https://{SOHU_HOST}/hisHq?code=cn_{code}&start={year:04}0101&end={date}"),
-                freeze,
-                Request::Http,
-            );
-        }
-        if sec.security_type == SecurityType::Etf && archive.is_some() {
-            add(
-                "sina_klc",
-                format!("{id}.js"),
-                format!("https://finance.sina.com.cn/realstock/company/{sym}/hisdata/klc_kl.js"),
+                "sse_yunhq",
+                format!("{id}.json"),
+                format!("http://{YUNHQ_HOST}:32041/v1/sh1/dayk/{code}?begin=0&end=-1"),
                 archive,
                 Request::Http,
-            );
-            if id.exchange() == Exchange::Sse {
-                add(
-                    "sse_yunhq",
-                    format!("{id}.json"),
-                    format!("http://{YUNHQ_HOST}:32041/v1/sh1/dayk/{code}?begin=0&end=-1"),
-                    archive,
-                    Request::Http,
-                )
-            }
+            )
         }
     }
     tasks

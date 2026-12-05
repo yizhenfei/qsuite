@@ -313,8 +313,8 @@ impl BaoStockTransport for MockBao {
 struct MockMarket;
 impl HttpTransport for MockMarket {
     fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
-        let body = if url.contains(TENCENT_HOST) {
-            r#"{"code":0,"data":{"sh600000":{"day":[]}}}"#
+        let body = if url.contains("/hisdata/klc_kl.js") {
+            r#"var KLC_KL_sh600000="";"#
         } else if url.contains(SOHU_HOST) {
             r#"[{"status":0,"hq":[]}]"#
         } else if url.contains(EM_FUND_F10_HOST) {
@@ -378,7 +378,7 @@ fn interrupted_cache_resume_and_risk_archives() {
     assert!(cache.is_valid("market/risk_history/notice/600000.SH.html"))
 }
 #[test]
-#[ignore = "uses public BaoStock, Tencent, Sohu and Eastmoney services"]
+#[ignore = "uses public BaoStock, Sohu and Sina services"]
 fn live_market_2024() -> Result<(), IngestError> {
     let start = d("2024-01-01");
     let end = d("2024-12-31");
@@ -388,8 +388,15 @@ fn live_market_2024() -> Result<(), IngestError> {
         let id: SecurityId = symbol.parse()?;
         let bars = bao.query_daily_k(id, start, end)?;
         assert!(bars.len() > 200);
-        let tx = client.get_bytes(&tencent_index_year_url(id, 2024, end), &[])?;
-        assert!(parse_tencent_market_bars(id, &tx.body)?.len() > 200);
+        let prefix = if id.exchange() == Exchange::Sse {
+            "sh"
+        } else {
+            "sz"
+        };
+        let sym = format!("{prefix}{}", id.code());
+        let klc_url = format!("https://{SINA_KLC_HOST}/realstock/company/{sym}/hisdata/klc_kl.js");
+        let klc = client.get_bytes(&klc_url, &[])?;
+        assert!(decode_sina_klc_bars(&klc.body)?.len() > 200);
         let sohu = format!(
             "https://{SOHU_HOST}/hisHq?code=cn_{}&start=20240101&end=20241231",
             id.code()
@@ -406,7 +413,30 @@ fn live_market_2024() -> Result<(), IngestError> {
             assert!(r.iter().any(|e| e.split_multiplier.is_some()))
         }
     }
+    let st_suspended = bao.query_daily_k("000010.SZ".parse()?, d("2026-04-28"), d("2026-04-30"))?;
+    assert!(!st_suspended.is_empty());
     Ok(())
+}
+#[test]
+fn baostock_suspended_empty_volume_and_amount() {
+    let row = r#"["2026-04-29","sz.000010","3.0400","3.0400","3.0400","3.0400","3.0400","","","3","0","0"]"#;
+    let body = format!(
+        "0\x01success\x01query_history_k_data_plus\x01anonymous\x011\x012000\x01{{\"record\":[{row}]}}"
+    );
+    let replies: Vec<StreamResponder> = vec![Box::new(move |_| zipped(&body))];
+    let mut client = TcpBaoStockClient::from_authenticated_stream(ScriptedStream::new(replies));
+    let bars = client
+        .query_daily_k(
+            "000010.SZ".parse().unwrap(),
+            d("2026-04-29"),
+            d("2026-04-29"),
+        )
+        .unwrap();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].trade_status, TradeStatus::Suspended);
+    assert_eq!(bars[0].volume, 0);
+    assert_eq!(bars[0].amount, Decimal::ZERO);
+    assert_eq!(bars[0].close, n("3.0400"));
 }
 #[test]
 fn dividend_and_industry_protocol_columns() {
@@ -472,8 +502,6 @@ impl HttpTransport for ArchiveSources {
             KLC
         } else if url.contains(YUNHQ_HOST) {
             br#"{"kline":[[20120103,1.101,1.201,1.001,1.111,1001,1112.111]]}"#
-        } else if url.contains(TENCENT_HOST) {
-            br#"{"code":0,"data":{"sh510110":{"day":[]}}}"#
         } else if url.contains(SOHU_HOST) {
             br#"[{"status":1}]"#
         } else {
@@ -514,18 +542,18 @@ fn delisted_etf_backup_integrity_and_force() {
         is_limit_20_etf: false,
     };
     let r = fetch_market_daily_bar_raw(&ctx, &[etf]);
-    assert_eq!(r.succeeded, 5, "{:?}", r.failed);
+    assert_eq!(r.succeeded, 4, "{:?}", r.failed);
     ctx.cutoff_date = d("2025-01-01");
-    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).skipped, 5);
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).skipped, 4);
     std::fs::write(
         cache.data_path("market/daily_bar/sina_klc/510110.SH.js"),
         "corrupt",
     )
     .unwrap();
     let r = fetch_market_daily_bar_raw(&ctx, &[etf]);
-    assert_eq!((r.succeeded, r.skipped), (1, 4));
+    assert_eq!((r.succeeded, r.skipped), (1, 3));
     ctx.force = true;
-    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).succeeded, 5);
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).succeeded, 4);
 }
 
 #[test]

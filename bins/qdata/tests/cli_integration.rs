@@ -520,21 +520,15 @@ fn offline_default_sync_publishes_seven_tables() {
                     .unwrap()
                     .replace("19901219", "20050408")
                     .replace("1990-12-19", "2005-04-08")
-            } else if url.contains("param=sh60000") {
-                let symbol = if url.contains("sh600001") {
-                    "sh600001"
-                } else {
-                    "sh600000"
-                };
-                let data = index::BAR_DATES
+            } else if url.contains("/hisdata/klc_kl.js") {
+                r#"var KLC_KL_sh600000="";"#.into()
+            } else if url.contains("code=cn_60000") {
+                let rows = index::BAR_DATES
                     .iter()
-                    .filter(|d| url.contains(&format!("day,{}-01-01", &d[..4])))
-                    .map(|d| format!(r#"["{d}",10,10,10,10,1]"#))
+                    .map(|d| format!(r#"["{d}","10","10","0","0%","10","10","1","0.1"]"#))
                     .collect::<Vec<_>>()
                     .join(",");
-                format!(r#"{{"code":0,"data":{{"{symbol}":{{"day":[{data}]}}}}}}"#)
-            } else if url.contains("code=cn_60000") {
-                r#"[{"status":0,"hq":[]}]"#.into()
+                format!(r#"[{{"status":0,"hq":[{rows}]}}]"#)
             } else if url.contains("vISSUE_ShareBonus") {
                 r#"<table id="sharebonus_1"></table><table id="sharebonus_2"></table>"#.into()
             } else if url == sina_corp_info_url("600001") {

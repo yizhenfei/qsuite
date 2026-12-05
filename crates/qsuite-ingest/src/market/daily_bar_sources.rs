@@ -11,6 +11,8 @@ use qsuite_core::{
 use serde_json::Value;
 pub const YUNHQ_HOST: &str = "yunhq.sse.com.cn";
 pub const YUNHQ_MIN_INTERVAL_MS: u64 = 500;
+pub const SINA_KLC_HOST: &str = "finance.sina.com.cn";
+pub const SINA_KLC_MIN_INTERVAL_MS: u64 = 300;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawMarketBar {
     pub trade_date: TradeDate,

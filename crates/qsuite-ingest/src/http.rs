@@ -342,7 +342,7 @@ impl HttpClient {
             } else {
                 self.transport.get(url, &all_headers)
             };
-            match result {
+            let extra_waf_backoff = match result {
                 Ok(resp) if (HTTP_OK_MIN..=HTTP_OK_MAX).contains(&resp.status) => {
                     return Ok(resp);
                 }
@@ -354,6 +354,7 @@ impl HttpClient {
                             status: resp.status,
                         });
                     }
+                    if resp.status == 429 { 4 } else { 1 }
                 }
                 Err(IngestError::Http {
                     url: err_url,
@@ -365,10 +366,12 @@ impl HttpClient {
                             detail,
                         });
                     }
+                    1
                 }
                 Err(other) => return Err(other),
-            }
-            let factor = 1_u32 << attempt.min(MAX_BACKOFF_SHIFT);
+            };
+            let factor =
+                (1_u32 << attempt.min(MAX_BACKOFF_SHIFT)).saturating_mul(extra_waf_backoff);
             std::thread::sleep(self.config.base_backoff * factor);
         }
         unreachable!("retry loop always returns on final attempt")

@@ -37,6 +37,9 @@ pub fn decode_sina_klc_bars(bytes: &[u8]) -> Result<Vec<RawMarketBar>> {
         })
         .ok_or_else(|| invalid("missing KLC payload"))?;
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if data.is_empty() {
+        return Ok(vec![]);
+    }
     let symbols = data
         .bytes()
         .map(|b| {

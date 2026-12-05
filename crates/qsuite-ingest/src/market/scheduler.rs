@@ -82,7 +82,7 @@ impl Default for BatchConfig {
                 (crate::TENCENT_HOST, crate::TENCENT_MIN_INTERVAL_MS),
                 (crate::SOHU_HOST, crate::SOHU_MIN_INTERVAL_MS),
                 (crate::SINA_VIP_HOST, 1000),
-                ("finance.sina.com.cn", 1000),
+                (crate::SINA_KLC_HOST, crate::SINA_KLC_MIN_INTERVAL_MS),
                 (crate::BAOSTOCK_HOST, 100),
             ]
             .into_iter()

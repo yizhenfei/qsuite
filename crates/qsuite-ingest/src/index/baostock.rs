@@ -406,20 +406,40 @@ impl BaoStockTransport for TcpBaoStockClient {
                     "1" => Ok(true),
                     _ => Err(invalid("invalid status flag")),
                 };
+                let trade_status = if flag(status)? {
+                    TradeStatus::Trading
+                } else {
+                    TradeStatus::Suspended
+                };
+                let pre_close = parse_decimal_exact(pre)?;
+                let suspended = trade_status == TradeStatus::Suspended;
+                let price = |v: &str| {
+                    if suspended && v.trim().is_empty() {
+                        Ok(pre_close)
+                    } else {
+                        parse_decimal_exact(v)
+                    }
+                };
+                let volume = if suspended && vol.trim().is_empty() {
+                    0
+                } else {
+                    vol.parse().map_err(|_| invalid("invalid volume"))?
+                };
+                let amount = if suspended && amount.trim().is_empty() {
+                    Decimal::ZERO
+                } else {
+                    parse_decimal_exact(amount)?
+                };
                 Ok(BaoStockDailyBar {
                     trade_date: date.parse()?,
-                    pre_close: parse_decimal_exact(pre)?,
-                    open: parse_decimal_exact(open)?,
-                    high: parse_decimal_exact(high)?,
-                    low: parse_decimal_exact(low)?,
-                    close: parse_decimal_exact(close)?,
-                    volume: vol.parse().map_err(|_| invalid("invalid volume"))?,
-                    amount: parse_decimal_exact(amount)?,
-                    trade_status: if flag(status)? {
-                        TradeStatus::Trading
-                    } else {
-                        TradeStatus::Suspended
-                    },
+                    pre_close,
+                    open: price(open)?,
+                    high: price(high)?,
+                    low: price(low)?,
+                    close: price(close)?,
+                    volume,
+                    amount,
+                    trade_status,
                     is_st: flag(st)?,
                 })
             },

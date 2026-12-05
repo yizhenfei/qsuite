@@ -100,24 +100,30 @@ impl SecurityRaw<'_> {
             )));
         }
         let bao = parse_baostock_market_bars(&bytes)?;
-        let mut tencent = Vec::new();
-        let mut sohu = Vec::new();
-        for year in sec.effective_year_range(cutoff).into_iter().flatten() {
-            let read = |s| {
-                self.cache
-                    .read_verified(&format!("market/daily_bar/{s}/{id}/{year:04}.json"))
-                    .map(|v| v.0)
-            };
-            tencent.extend(parse_tencent_market_bars(id, &read("tencent")?)?);
-            sohu.extend(parse_sohu_market_bars(&read("sohu")?)?);
-        }
-        let mut yun = Vec::new();
-        let mut sina = Vec::new();
-        if sec.security_type == SecurityType::Etf && sec.delist_date.is_some() {
-            sina = decode_sina_klc_bars(&self.read("daily_bar", "sina_klc", "js")?)?;
-            if id.exchange() == Exchange::Sse {
-                yun = parse_sse_yunhq_bars(&self.read("daily_bar", "sse_yunhq", "json")?)?;
+        let sohu_path = format!("market/daily_bar/sohu/{id}.json");
+        let (sohu_bytes, sohu_meta) = self
+            .cache
+            .read_verified(&sohu_path)
+            .map_err(|e| invalid(format!("{sohu_path}: {e}")))?;
+        if let Some((_, ymd)) = sohu_meta.url.rsplit_once("&end=")
+            && let Some((_, required)) = sec.effective_bounds(cutoff)
+            && ymd.len() == 8
+        {
+            let formatted = format!("{}-{}-{}", &ymd[..4], &ymd[4..6], &ymd[6..8]);
+            if formatted.parse::<TradeDate>()? < required {
+                return Err(invalid(format!(
+                    "{sohu_path} ends {formatted}, requested {required}"
+                )));
             }
+        }
+        let sohu = parse_sohu_market_bars(&sohu_bytes)?;
+        let sina = decode_sina_klc_bars(&self.read("daily_bar", "sina_klc", "js")?)?;
+        let mut yun = Vec::new();
+        if sec.security_type == SecurityType::Etf
+            && sec.delist_date.is_some()
+            && id.exchange() == Exchange::Sse
+        {
+            yun = parse_sse_yunhq_bars(&self.read("daily_bar", "sse_yunhq", "json")?)?;
         }
         let mut notice = None;
         if sec.security_type == SecurityType::Stock {
@@ -172,7 +178,6 @@ impl SecurityRaw<'_> {
                 ("baostock", &bao),
                 ("sse_yunhq", &yun),
                 ("sohu", &sohu),
-                ("tencent", &tencent),
                 ("sina_klc", &sina),
             ],
             &risk,

@@ -57,15 +57,17 @@ impl BaoStockTransport for MarketBao {
 pub struct MarketSources;
 impl HttpTransport for MarketSources {
     fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
-        let body = if url.contains("param=sh600000") {
-            let rows = if url.contains("1990-01-01") {
-                r#"["1990-12-19",10,10,10,10,1],["1990-12-20",9,9,9,9,1]"#
-            } else {
-                r#"["1991-01-02",9,9,9,9,1]"#
-            };
-            format!(r#"{{"code":0,"data":{{"sh600000":{{"day":[{rows}]}}}}}}"#)
+        let body = if url.contains("/hisdata/klc_kl.js") {
+            r#"var KLC_KL_sh600000="";"#.to_owned()
         } else if url.contains("code=cn_600000") {
-            r#"[{"status":0,"hq":[]}]"#.into()
+            let mut rows = vec![
+                r#"["1990-12-19","10","10","0","0%","10","10","1","0.1"]"#,
+                r#"["1990-12-20","9","9","0","0%","9","9","1","0.09"]"#,
+            ];
+            if url.ends_with("19910102") {
+                rows.push(r#"["1991-01-02","9","9","0","0%","9","9","1","0.09"]"#);
+            }
+            format!(r#"[{{"status":0,"hq":[{}]}}]"#, rows.join(","))
         } else if url.contains("vISSUE_ShareBonus") {
             r#"<table id="sharebonus_1"><tr><td>A</td><td>0</td><td>0</td><td>10</td><td>实施</td><td>1990-12-20</td></tr></table><table id="sharebonus_2"></table>"#.into()
         } else if url.contains("bonus.html") {

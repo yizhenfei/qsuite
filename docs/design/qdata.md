@@ -212,10 +212,10 @@
 
 #### 4. `DailyBar` 与 `CorporateAction`（可交易证券日线与除权事件）
 
-- **日线三源（替代失效的东财 `push2his`）**：
+- **日线三源（替代失效的东财 `push2his` 与触发 501 滑窗限流的腾讯证券个股年包）**：
   1. **BaoStock**（`public-api.baostock.com:10030` 匿名 TCP `query_history_k_data_plus`，`adjustflag=3`）：全市场 A 股（含 1991 年起老股与退市股）及在市/清盘场内 ETF 全历史不复权日 K（提供官方 `pre_close`、四价、精确股/份成交量、元级成交额、交易状态与日度 `isST` 标志，保留 ETF `0.001` 元 3 位小数精度）。
-  2. **腾讯证券**（`proxy.finance.qq.com` `fqkline/get`）：个股（含退市股）与在市 ETF 按年分段不复权日 K（四价保留 3 位小数与手级成交量，`qfq` 响应附带历史除权事件核验信息；按 `2000ms` 限流并配合连接重连）。
-  3. **搜狐证券**（`q.stock.sohu.com/hisHq`，`cn_{code}`）：全市场历史不复权日线（提供第 3 源四价、手级成交量与万元级成交额，保留 ETF 3 位小数；按 `>= 600ms` 限流避免 `503`）。对清盘/退市 ETF 在腾讯或搜狐缺失的历史区间，补充接入**新浪财经 `klc_kl.js`**（全历史含清盘 ETF 3 位小数 OHLCV，成交量受 32 位浮点微舍入）与**上交所官方行情 `yunhq.sse.com.cn`**（沪市全历史精确成交量额与 3 位小数 OHLC）交叉核验或按长尾兜底规则记审计日志。
+  2. **搜狐证券**（`q.stock.sohu.com/hisHq`，`cn_{code}`）：全市场单股全历史不复权日线（单次请求返回全量历史日 K，提供四价、手级成交量与万元级成交额，保留 ETF 3 位小数；按 `>= 600ms` 限流避免 `503`）。
+  3. **新浪财经 `klc_kl.js`**（`finance.sina.com.cn/realstock/company/{sym}/hisdata/klc_kl.js`）：全市场 A 股与场内 ETF（含早年退市股及清盘 ETF）单文件静态全历史不复权 OHLCV（保留 3 位小数，成交量受编码微舍入；按 `300ms` 限流）。对清盘/退市沪市 ETF 额外补充**上交所官方行情 `yunhq.sse.com.cn`**（沪市全历史精确成交量额与 3 位小数 OHLC）交叉核验或按长尾兜底规则记审计日志；腾讯 `proxy.finance.qq.com` 仅保留给低频次的 `calendar` 与 `index` 数据集并配备 501 退避重试。
 - **除权与份额变动多源**：
   - **A 股分红送转与配股**：**新浪财经** `vISSUE_ShareBonus`（同页覆盖在市/退市全历史分红送转与配股表）、**同花顺** `basic.10jqka.com.cn/{code}/bonus.html`（在市/退市全历史分红送转）与**东方财富**（在市全历史 `RPT_SHAREBONUS_DET` / `RPT_IPO_ALLOTMENT`，及覆盖退市股与 `pgmx` 配股但分红限近 10 条的 `PC_HSF10/BonusFinancing/PageAjax`），辅以 BaoStock `query_dividend_data` 与腾讯 `fqkline` 除权事件交叉核对；早年退市股配股仅余单源时结合次日 `pre_close` 双向勾稽后按兜底规则审计放行。
   - **场内 ETF 分红与份额拆分/合并**：**东方财富基金 F10**（`fundf10.eastmoney.com/fhsp_{code}.html` 与覆盖清盘 ETF 的 `fund.eastmoney.com/pingzhongdata/{code}.js`）主采，结合日线 `close(t-1)` / `pre_close(t)` 除权参考价双向勾稽及上交所/巨潮基金公告核验，单源记录写入 `SingleSourceFallback` 审计日志。

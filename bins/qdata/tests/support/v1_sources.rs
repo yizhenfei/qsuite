@@ -183,18 +183,31 @@ impl HttpTransport for Sources {
             json!({"code":"200","data":DAYS.iter().filter(|d|**d>="2005-04-08").map(|d|json!({"tradeDate":d.replace('-',""),"open":100,"high":100,"low":100,"close":100,"change":0,"tradingVol":100,"tradingValue":"0.0001"})).collect::<Vec<_>>()}).to_string()
         } else if url.contains("000300") || url.contains("queryAnnouncementById") {
             return index::IndexSources.get(url, headers);
-        } else if let Some((_, query)) = url.split_once("param=") {
-            let symbol = query.split(',').next().unwrap();
-            let rows: Vec<_> = year_days()
-                .filter(|d| symbol != "sh600000" || *d != "2026-06-29")
+        } else if let Some(rest) =
+            url.strip_prefix("https://finance.sina.com.cn/realstock/company/")
+        {
+            let sym = rest.split('/').next().unwrap();
+            format!(r#"var KLC_KL_{sym}="";"#)
+        } else if url.contains("code=cn_") {
+            let code = url
+                .split("code=cn_")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap();
+            let end_ymd = url.rsplit_once("&end=").map(|p| p.1).unwrap_or("99999999");
+            let end_iso = format!("{}-{}-{}", &end_ymd[..4], &end_ymd[4..6], &end_ymd[6..8]);
+            let rows: Vec<_> = DAYS
+                .iter()
+                .copied()
+                .filter(|d| *d <= end_iso.as_str() && (code != "600000" || *d != "2026-06-29"))
                 .map(|d| {
-                    let p = price(&symbol[2..], d);
-                    json!([d, p, p, p, p, "1"])
+                    let p = price(code, d);
+                    json!([d, p, p, "0", "0%", p, p, "1", "0.1"])
                 })
                 .collect();
-            json!({"code":0,"data":{symbol:{"day":rows}}}).to_string()
-        } else if url.contains("code=cn_") {
-            r#"[{"status":0,"hq":[]}]"#.into()
+            json!([{"status": 0, "hq": rows}]).to_string()
         } else if url.contains("vISSUE_ShareBonus") {
             if url.contains("600000") {
                 r#"<table id="sharebonus_1">

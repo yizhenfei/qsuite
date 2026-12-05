@@ -43,6 +43,10 @@ pub fn default_http_client() -> HttpClient {
         .with_domain_interval(SZSE_HOST, Duration::from_millis(SZSE_MIN_INTERVAL_MS))
         .with_domain_interval(EM_DC_HOST, Duration::from_millis(EM_DC_MIN_INTERVAL_MS))
         .with_domain_interval(SINA_VIP_HOST, Duration::from_millis(SINA_MIN_INTERVAL_MS))
+        .with_domain_interval(
+            SINA_KLC_HOST,
+            Duration::from_millis(SINA_KLC_MIN_INTERVAL_MS),
+        )
         .with_domain_interval(SINA_FUND_HOST, Duration::from_millis(SINA_MIN_INTERVAL_MS))
 }
 
