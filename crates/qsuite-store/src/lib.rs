@@ -1,1 +1,20 @@
-//! Local Parquet storage, manifest management, and invariant validation for QSuite.
+//! Local Parquet storage, manifest management, and atomic snapshot publishing for QSuite.
+
+mod calendar;
+mod error;
+mod manifest;
+mod store;
+
+pub use calendar::{
+    CALENDAR_COLUMN_NAME, CALENDAR_TABLE_STEM, read_trading_calendar_parquet,
+    validate_trading_calendar, write_trading_calendar_parquet,
+};
+pub use error::StoreError;
+pub use manifest::{
+    CURRENT_SCHEMA_VERSION, DailyBarManifest, HASH_PREFIX_LEN, Manifest, ManifestTables,
+    TableEntry, YearPartition, hash_and_size_file, immutable_rel_path,
+};
+pub use store::{
+    DAILY_BAR_DIR, DATA_DIR, DataStore, GcReport, LOCK_FILE, LOGS_DIR, MANIFEST_FILE,
+    PublishSession, RAW_DIR, STAGING_DIR,
+};

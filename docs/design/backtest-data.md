@@ -145,23 +145,24 @@
 
 ```text
 <data_root>/
-  manifest.json                  # 格式版本、最新更新交易日、各表行数与校验摘要
-  raw/                           # 外部数据源原始响应与元数据缓存（供离线重算清洗使用）
-  logs/                          # 每次采集清洗的审计与异常日志
-  trading_calendar.parquet
-  security_info.parquet
-  corporate_action.parquet
-  index_daily_bar.parquet
-  index_constituent.parquet
-  daily_bar/
-    1990.parquet                 # 内部按 (security_id, trade_date) 升序排列
-    ...
-    2026.parquet
+  manifest.json                                    # 唯一原子快照指针（版本、最新交易日、各表路径与校验摘要）
+  raw/                                             # 外部数据源原始响应与元数据缓存（供离线重算清洗使用）
+  logs/                                            # 每次采集清洗的审计与异常日志
+  data/
+    trading_calendar.<sha256_16>.parquet
+    security_info.<sha256_16>.parquet
+    corporate_action.<sha256_16>.parquet
+    index_daily_bar.<sha256_16>.parquet
+    index_constituent.<sha256_16>.parquet
+    daily_bar/
+      1990.<sha256_16>.parquet                     # 内部按 (security_id, trade_date) 升序排列
+      ...
+      2026.<sha256_16>.parquet
 ```
 
-- **原始缓存隔离**：`raw/` 仅由数据采集与清洗阶段读写，用于避免重复请求外部接口并支持清洗规则变更后全量离线重跑；回测引擎只读取 `manifest.json` 与各 Parquet 数据文件。
-- **读取裁剪**：指定回测起止日期时，仅打开覆盖该年份区间的 `daily_bar/YYYY.parquet` 文件。
-- **原子发布与增量更新**：产物先写入同盘临时文件并刷盘，全部通过不变量校验且无未决错误后，逐个原子替换目标 Parquet 文件，最后原子更新 `manifest.json`。往年日线分区冻结，日常增量更新仅重写当年分区。
+- **原始缓存隔离**：`raw/` 仅由数据采集与清洗阶段读写，用于避免重复请求外部接口并支持清洗规则变更后全量离线重跑；回测引擎只通过 `manifest.json` 定位并读取 `data/` 下的不可变 Parquet 文件。
+- **读取裁剪**：指定回测起止日期时，从 `manifest.json` 筛选覆盖该年份区间的 `daily_bar` 分区文件路径并打开读取。
+- **原子发布与增量更新**：产物先在同盘 `.staging/` 写入并校验，刷盘后移入 `data/` 下带内容哈希的不可变文件（绝不原地覆盖既有文件）；最后通过**单次原子 `rename` 切换 `manifest.json`** 完成全局发布，读端全程无锁且不受中间状态影响。往年日线分区冻结复用原有不可变路径，过期无引用文件由 GC 清理。
 
 ### 2. Parquet 列类型与定点精度
 

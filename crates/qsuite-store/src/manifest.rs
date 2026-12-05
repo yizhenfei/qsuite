@@ -1,0 +1,184 @@
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use qsuite_core::{CALENDAR_START_DATE, TradeDate};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::StoreError;
+
+/// Active dataset and manifest protocol version.
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// Length of the content-hash prefix embedded in immutable Parquet filenames.
+pub const HASH_PREFIX_LEN: usize = 16;
+const HASH_BUF_SIZE: usize = 64 * 1024;
+
+/// Top-level atomic snapshot pointer persisted at `<data_root>/manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub generated_at: String,
+    pub calendar_start_date: String,
+    pub latest_trade_date: String,
+    pub tables: ManifestTables,
+}
+
+/// Collection of dataset table entries referenced by a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ManifestTables {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trading_calendar: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_info: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corporate_action: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_daily_bar: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_constituent: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_bar: Option<DailyBarManifest>,
+}
+
+/// Integrity metadata for a single-file Parquet table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableEntry {
+    pub path: String,
+    pub row_count: u64,
+    pub byte_size: u64,
+    pub sha256: String,
+}
+
+/// Integrity metadata for year-partitioned `DailyBar` Parquet files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyBarManifest {
+    pub row_count: u64,
+    pub partitions: Vec<YearPartition>,
+}
+
+/// Metadata for a single calendar-year partition of `DailyBar`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YearPartition {
+    pub year: i32,
+    pub path: String,
+    pub row_count: u64,
+    pub byte_size: u64,
+    pub sha256: String,
+}
+
+impl Manifest {
+    /// Validates `schema_version`, `calendar_start_date`, and `latest_trade_date`.
+    pub fn validate_header(&self) -> Result<(), StoreError> {
+        if self.schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::UnsupportedSchemaVersion {
+                found: self.schema_version,
+                expected: CURRENT_SCHEMA_VERSION,
+            });
+        }
+        let start: TradeDate = self.calendar_start_date.parse()?;
+        if start != CALENDAR_START_DATE {
+            return Err(StoreError::InvariantViolation(format!(
+                "calendar_start_date must be {CALENDAR_START_DATE}, got {start}"
+            )));
+        }
+        let latest = self.latest_trade_date()?;
+        if latest < CALENDAR_START_DATE {
+            return Err(StoreError::InvariantViolation(format!(
+                "latest_trade_date {latest} precedes {CALENDAR_START_DATE}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Parses `latest_trade_date` into a `TradeDate`.
+    pub fn latest_trade_date(&self) -> Result<TradeDate, StoreError> {
+        Ok(self.latest_trade_date.parse()?)
+    }
+
+    /// Returns all relative file paths referenced by this snapshot.
+    pub fn referenced_paths(&self) -> Vec<&str> {
+        let mut paths = Vec::new();
+        for entry in [
+            self.tables.trading_calendar.as_ref(),
+            self.tables.security_info.as_ref(),
+            self.tables.corporate_action.as_ref(),
+            self.tables.index_daily_bar.as_ref(),
+            self.tables.index_constituent.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.push(entry.path.as_str());
+        }
+        if let Some(daily) = &self.tables.daily_bar {
+            for part in &daily.partitions {
+                paths.push(part.path.as_str());
+            }
+        }
+        paths
+    }
+
+    /// Returns metadata tuples `(path, byte_size, sha256)` for every referenced file.
+    pub(crate) fn referenced_files(&self) -> Vec<(&str, u64, &str)> {
+        let mut files = Vec::new();
+        for entry in [
+            self.tables.trading_calendar.as_ref(),
+            self.tables.security_info.as_ref(),
+            self.tables.corporate_action.as_ref(),
+            self.tables.index_daily_bar.as_ref(),
+            self.tables.index_constituent.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            files.push((entry.path.as_str(), entry.byte_size, entry.sha256.as_str()));
+        }
+        if let Some(daily) = &self.tables.daily_bar {
+            for part in &daily.partitions {
+                files.push((part.path.as_str(), part.byte_size, part.sha256.as_str()));
+            }
+        }
+        files
+    }
+}
+
+impl ManifestTables {
+    /// Returns `true` if any table other than `trading_calendar` is already populated.
+    pub fn has_other_tables_besides_calendar(&self) -> bool {
+        self.security_info.is_some()
+            || self.corporate_action.is_some()
+            || self.index_daily_bar.is_some()
+            || self.index_constituent.is_some()
+            || self.daily_bar.is_some()
+    }
+}
+
+/// Computes exact byte size and lowercase hex SHA-256 digest by streaming `path`.
+pub fn hash_and_size_file(path: &Path) -> Result<(u64, String), StoreError> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; HASH_BUF_SIZE];
+    let mut size = 0_u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok((size, hex))
+}
+
+/// Formats an immutable relative Parquet path such as `data/trading_calendar.<hash16>.parquet`.
+pub fn immutable_rel_path(dir: &str, stem: &str, sha256: &str) -> String {
+    let prefix = &sha256[..HASH_PREFIX_LEN.min(sha256.len())];
+    format!("{dir}/{stem}.{prefix}.parquet")
+}

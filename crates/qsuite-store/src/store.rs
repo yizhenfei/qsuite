@@ -1,0 +1,404 @@
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use chrono::Utc;
+use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
+
+use crate::calendar::{
+    CALENDAR_TABLE_STEM, read_trading_calendar_parquet, validate_trading_calendar,
+    write_trading_calendar_parquet,
+};
+use crate::error::StoreError;
+use crate::manifest::{
+    CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, TableEntry, hash_and_size_file,
+    immutable_rel_path,
+};
+
+pub const MANIFEST_FILE: &str = "manifest.json";
+pub const LOCK_FILE: &str = ".lock";
+pub const DATA_DIR: &str = "data";
+pub const DAILY_BAR_DIR: &str = "data/daily_bar";
+pub const RAW_DIR: &str = "raw";
+pub const LOGS_DIR: &str = "logs";
+pub const STAGING_DIR: &str = ".staging";
+const PARQUET_EXT: &str = "parquet";
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Summary of files reclaimed by [`DataStore::gc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GcReport {
+    pub removed_files: usize,
+    pub reclaimed_bytes: u64,
+}
+
+/// Handle to a `<data_root>` directory managing atomic snapshot reads, writes, and GC.
+#[derive(Debug, Clone)]
+pub struct DataStore {
+    root: PathBuf,
+}
+
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn verify_file_integrity(
+    root: &Path,
+    rel_path: &str,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), StoreError> {
+    let abs = root.join(rel_path);
+    if !abs.is_file() {
+        return Err(StoreError::IntegrityMismatch {
+            path: rel_path.to_owned(),
+            detail: "file missing".into(),
+        });
+    }
+    let (actual_size, actual_sha256) = hash_and_size_file(&abs)?;
+    if actual_size != expected_size {
+        return Err(StoreError::IntegrityMismatch {
+            path: rel_path.to_owned(),
+            detail: format!("byte_size {actual_size} != expected {expected_size}"),
+        });
+    }
+    if actual_sha256 != expected_sha256 {
+        return Err(StoreError::IntegrityMismatch {
+            path: rel_path.to_owned(),
+            detail: format!("sha256 {actual_sha256} != expected {expected_sha256}"),
+        });
+    }
+    Ok(())
+}
+
+fn is_older_than(
+    meta: &fs::Metadata,
+    min_age: Duration,
+    now: SystemTime,
+) -> Result<bool, StoreError> {
+    if min_age.is_zero() {
+        return Ok(true);
+    }
+    let modified = meta.modified()?;
+    Ok(now.duration_since(modified).unwrap_or(Duration::ZERO) >= min_age)
+}
+
+fn sweep_unreferenced_parquet(
+    dir: &Path,
+    referenced: &HashSet<PathBuf>,
+    min_age: Duration,
+    now: SystemTime,
+    report: &mut GcReport,
+) -> Result<(), StoreError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some(PARQUET_EXT) {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        if !meta.is_file() || referenced.contains(&path) || !is_older_than(&meta, min_age, now)? {
+            continue;
+        }
+        fs::remove_file(&path)?;
+        report.removed_files += 1;
+        report.reclaimed_bytes += meta.len();
+    }
+    Ok(())
+}
+
+impl DataStore {
+    /// Creates a `DataStore` handle rooted at `root`.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn manifest_path(&self) -> PathBuf {
+        self.root.join(MANIFEST_FILE)
+    }
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.join(DATA_DIR)
+    }
+    pub fn daily_bar_dir(&self) -> PathBuf {
+        self.root.join(DAILY_BAR_DIR)
+    }
+    pub fn raw_dir(&self) -> PathBuf {
+        self.root.join(RAW_DIR)
+    }
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join(LOGS_DIR)
+    }
+    pub fn staging_dir(&self) -> PathBuf {
+        self.root.join(STAGING_DIR)
+    }
+
+    /// Creates the required `<data_root>` directory tree if missing.
+    pub fn ensure_layout(&self) -> Result<(), StoreError> {
+        for dir in [
+            &self.root,
+            &self.data_dir(),
+            &self.daily_bar_dir(),
+            &self.raw_dir(),
+            &self.logs_dir(),
+            &self.staging_dir(),
+        ] {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    fn acquire_write_lock(&self) -> Result<File, StoreError> {
+        let lock_path = self.root.join(LOCK_FILE);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(StoreError::LockBusy(lock_path)),
+            Err(TryLockError::Error(e)) => Err(StoreError::Io(e)),
+        }
+    }
+
+    /// Lock-free read and header validation of `manifest.json`.
+    pub fn read_manifest(&self) -> Result<Manifest, StoreError> {
+        let path = self.manifest_path();
+        if !path.is_file() {
+            return Err(StoreError::ManifestNotFound(path));
+        }
+        let bytes = fs::read(&path)?;
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        manifest.validate_header()?;
+        Ok(manifest)
+    }
+
+    /// Lock-free verification of `manifest.json` and every referenced Parquet file's size & SHA-256.
+    pub fn verify_manifest_files(&self) -> Result<Manifest, StoreError> {
+        let manifest = self.read_manifest()?;
+        for (rel_path, byte_size, sha256) in manifest.referenced_files() {
+            verify_file_integrity(&self.root, rel_path, byte_size, sha256)?;
+        }
+        Ok(manifest)
+    }
+
+    /// Lock-free read of `trading_calendar` from the active snapshot after integrity verification.
+    pub fn read_trading_calendar(&self) -> Result<TradingCalendar, StoreError> {
+        let manifest = self.read_manifest()?;
+        self.read_calendar_from_manifest(&manifest)
+    }
+
+    /// Lock-free verification of manifest files and `TradingCalendar` invariants.
+    pub fn verify_trading_calendar(&self) -> Result<TradingCalendar, StoreError> {
+        let manifest = self.verify_manifest_files()?;
+        let calendar = self.read_calendar_from_manifest(&manifest)?;
+        let entry = manifest.tables.trading_calendar.as_ref().ok_or_else(|| {
+            StoreError::InvariantViolation("trading_calendar missing from manifest".into())
+        })?;
+        if entry.row_count != calendar.len() as u64 {
+            return Err(StoreError::InvariantViolation(format!(
+                "trading_calendar row_count {} != manifest {}",
+                calendar.len(),
+                entry.row_count
+            )));
+        }
+        let latest = manifest.latest_trade_date()?;
+        if calendar.last() != latest {
+            return Err(StoreError::InvariantViolation(format!(
+                "trading_calendar last date {} != manifest latest_trade_date {latest}",
+                calendar.last()
+            )));
+        }
+        Ok(calendar)
+    }
+
+    fn read_calendar_from_manifest(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<TradingCalendar, StoreError> {
+        let entry = manifest.tables.trading_calendar.as_ref().ok_or_else(|| {
+            StoreError::InvariantViolation("trading_calendar missing from manifest".into())
+        })?;
+        verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+        read_trading_calendar_parquet(&self.root.join(&entry.path))
+    }
+
+    /// Acquires the exclusive `.lock` and opens a staged Route B publishing session.
+    pub fn begin_publish(&self) -> Result<PublishSession<'_>, StoreError> {
+        self.ensure_layout()?;
+        let lock = self.acquire_write_lock()?;
+        let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_id = format!(
+            "{}_{}_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0),
+            std::process::id(),
+            seq
+        );
+        let staging_dir = self.staging_dir().join(run_id);
+        fs::create_dir_all(&staging_dir)?;
+        Ok(PublishSession {
+            store: self,
+            _lock: lock,
+            staging_dir,
+            staged: Vec::new(),
+            committed: false,
+        })
+    }
+
+    /// Atomically publishes `calendar` using an immutable Parquet file and single `manifest.json` switch.
+    pub fn publish_trading_calendar(
+        &self,
+        calendar: &TradingCalendar,
+    ) -> Result<Manifest, StoreError> {
+        validate_trading_calendar(calendar)?;
+        let mut session = self.begin_publish()?;
+        let tables = if self.manifest_path().is_file() {
+            let existing = self.read_manifest()?;
+            if existing.tables.has_other_tables_besides_calendar()
+                && calendar.last() != existing.latest_trade_date()?
+            {
+                return Err(StoreError::InvariantViolation(
+                    "cannot advance latest_trade_date via calendar-only publish while downstream tables exist".into(),
+                ));
+            }
+            existing.tables
+        } else {
+            ManifestTables::default()
+        };
+        let entry =
+            session.stage_file(DATA_DIR, CALENDAR_TABLE_STEM, calendar.len() as u64, |p| {
+                write_trading_calendar_parquet(p, calendar)
+            })?;
+        let mut tables = tables;
+        tables.trading_calendar = Some(entry);
+        let manifest = Manifest {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            generated_at: Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            calendar_start_date: CALENDAR_START_DATE.to_string(),
+            latest_trade_date: calendar.last().to_string(),
+            tables,
+        };
+        session.commit(manifest)
+    }
+
+    /// Reclaims unreferenced immutable Parquet files and stale `.staging/` runs older than `min_age`.
+    pub fn gc(&self, min_age: Duration) -> Result<GcReport, StoreError> {
+        self.ensure_layout()?;
+        let _lock = self.acquire_write_lock()?;
+        let manifest = self.read_manifest()?;
+        let referenced: HashSet<PathBuf> = manifest
+            .referenced_paths()
+            .into_iter()
+            .map(|rel| self.root.join(rel))
+            .collect();
+        let now = SystemTime::now();
+        let mut report = GcReport {
+            removed_files: 0,
+            reclaimed_bytes: 0,
+        };
+        sweep_unreferenced_parquet(&self.data_dir(), &referenced, min_age, now, &mut report)?;
+        sweep_unreferenced_parquet(
+            &self.daily_bar_dir(),
+            &referenced,
+            min_age,
+            now,
+            &mut report,
+        )?;
+        if self.staging_dir().exists() {
+            for entry in fs::read_dir(self.staging_dir())? {
+                let entry = entry?;
+                let meta = entry.metadata()?;
+                if meta.is_dir() && is_older_than(&meta, min_age, now)? {
+                    fs::remove_dir_all(entry.path())?;
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Staged write transaction that commits by single atomic `rename` of `manifest.json`.
+pub struct PublishSession<'a> {
+    store: &'a DataStore,
+    _lock: File,
+    staging_dir: PathBuf,
+    staged: Vec<(PathBuf, PathBuf, String)>,
+    committed: bool,
+}
+
+impl<'a> PublishSession<'a> {
+    /// Writes a candidate Parquet artifact into `.staging/`, hashes it, and prepares its immutable target.
+    pub fn stage_file(
+        &mut self,
+        rel_dir: &str,
+        stem: &str,
+        row_count: u64,
+        writer: impl FnOnce(&Path) -> Result<(), StoreError>,
+    ) -> Result<TableEntry, StoreError> {
+        let staged_path = self
+            .staging_dir
+            .join(format!("{stem}.{}.parquet", self.staged.len()));
+        writer(&staged_path)?;
+        let (byte_size, sha256) = hash_and_size_file(&staged_path)?;
+        let rel_path = immutable_rel_path(rel_dir, stem, &sha256);
+        let target_path = self.store.root.join(&rel_path);
+        self.staged.push((staged_path, target_path, sha256.clone()));
+        Ok(TableEntry {
+            path: rel_path,
+            row_count,
+            byte_size,
+            sha256,
+        })
+    }
+
+    /// Moves immutable Parquet files into `data/` without overwriting, then atomically switches `manifest.json`.
+    pub fn commit(mut self, manifest: Manifest) -> Result<Manifest, StoreError> {
+        manifest.validate_header()?;
+        for (staged_path, target_path, sha256) in &self.staged {
+            if let Some(parent) = target_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if target_path.is_file() && hash_and_size_file(target_path)?.1 == *sha256 {
+                fs::remove_file(staged_path)?;
+            } else {
+                fs::rename(staged_path, target_path)?;
+                if let Some(parent) = target_path.parent() {
+                    sync_dir(parent)?;
+                }
+            }
+        }
+        let manifest_tmp = self.staging_dir.join("manifest.json.tmp");
+        let mut json = serde_json::to_vec_pretty(&manifest)?;
+        json.push(b'\n');
+        {
+            let mut file = File::create(&manifest_tmp)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+        }
+        fs::rename(&manifest_tmp, self.store.manifest_path())?;
+        sync_dir(self.store.root())?;
+        self.committed = true;
+        let _ = fs::remove_dir_all(&self.staging_dir);
+        Ok(manifest)
+    }
+}
+
+impl Drop for PublishSession<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.staging_dir);
+        }
+    }
+}

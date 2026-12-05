@@ -11,11 +11,17 @@ members = [
 edition = "2024"
 version = "0.1.0"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.dependencies]
+arrow-array = "60"
+arrow-schema = "60"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 qsuite-core = { path = "crates/qsuite-core" }
 qsuite-store = { path = "crates/qsuite-store" }
 qsuite-ingest = { path = "crates/qsuite-ingest" }

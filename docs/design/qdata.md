@@ -50,9 +50,10 @@
 | 子命令 | 联网 | 说明与常用选项 |
 | --- | --- | --- |
 | `qdata fetch` | 是 | 拉取外部公开源数据并写入 `<data_root>/raw/`。支持 `--only <dataset>`、`--include-today`、`--until <DATE>`、`--force`（忽略已冻结历史缓存强制重抓）。 |
-| `qdata build` | 否 | 读取 `<data_root>/raw/`，执行多源表决、数据清洗（含停牌补齐、复权递推与涨跌停等交易规则字段计算）及不变量校验，原子发布 Parquet 与 `manifest.json`。默认增量重写当年日线分区，`--force` 强制全量重算所有年份分区。 |
-| `qdata verify` | 否 | 离线加载 `<data_root>` 下已发布的 `manifest.json` 与全部 Parquet 文件，执行完整引用、价格边界及除权勾稽不变量检查。 |
-| `qdata status` | 否 | 读取并打印 `manifest.json` 摘要（格式版本、最新更新交易日、各表行数与分区范围）及 `raw/` 缓存概况。 |
+| `qdata build` | 否 | 读取 `<data_root>/raw/`，执行多源表决、数据清洗（含停牌补齐、复权递推与涨跌停等交易规则字段计算）及不变量校验，通过不可变文件与单指针原子发布更新数据集。默认按旧快照边界增量更新，仅 `--only <dataset>` 允许在**不改变既有 `latest_trade_date`**（或尚无其他表时）局部重算单表；`--force` 强制全量重算所有年份分区。 |
+| `qdata verify` | 否 | 离线加载 `<data_root>` 下已发布的 `manifest.json` 与对应 Parquet 文件，执行文件哈希、引用、价格边界及除权勾稽不变量检查。 |
+| `qdata status` | 否 | 读取并打印 `manifest.json` 摘要（协议版本、最新交易日、各表行数与分区清单）及 `raw/` 缓存概况。 |
+| `qdata gc` | 否 | 持有写锁清理 `data/` 下不再被当前 `manifest.json` 引用的过期不可变 Parquet 文件与残留 `.staging/` 目录。 |
 | `qdata sync` | 是 | 按依赖顺序一键串联 `fetch -> build -> verify`，支持透传 `--only <dataset>`、`--include-today`、`--until <DATE>`、`--force`。 |
 
 其中 `--only <dataset>` 用于限定本次操作的数据集分组（省略时按序执行全部 4 组）：
@@ -111,17 +112,50 @@
 - 历史特殊制度日（如股改复牌、早年深市收市均价涨跌停微调）核实留痕；
 - 校验失败或表决失败的阻断错误详情。
 
-### 4.3 `manifest.json` 与原子发布协议
+### 4.3 `manifest.json` 与不可变原子发布协议
 
-`manifest.json` 记录当前数据集快照的一致性摘要：
+同一份 `manifest.json` 下的所有已发布表严格对齐到同一个全局水位线 **`latest_trade_date`**（不允许跨表日期撕裂），因此表级与分区级不再保存冗余日期字段，只保留纯完整性元数据：
 
-- `schema_version`：整数版本号（初始为 `1`）。
-- `generated_at`：发布完成 UTC 时间戳。
-- `calendar_start_date`：固定 `"1990-12-19"`。
-- `latest_trade_date`：当前已发布数据的最新交易日（`"YYYY-MM-DD"`）。
-- `tables`：各业务表文件路径（`daily_bar` 记录年份分区文件列表）、行数、起止日期及文件 `SHA-256`。
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-05T03:30:00Z",
+  "calendar_start_date": "1990-12-19",
+  "latest_trade_date": "2026-12-04",
+  "tables": {
+    "trading_calendar": {
+      "path": "data/trading_calendar.a3f19c04e8b2104d.parquet",
+      "row_count": 8762,
+      "byte_size": 24180,
+      "sha256": "a3f19c04e8b2104d..."
+    },
+    "daily_bar": {
+      "row_count": 18420310,
+      "partitions": [
+        {
+          "year": 1990,
+          "path": "data/daily_bar/1990.8e026f11c3a40912.parquet",
+          "row_count": 72,
+          "byte_size": 4120,
+          "sha256": "8e026f11c3a40912..."
+        }
+      ]
+    }
+  }
+}
+```
 
-`build` 发布时先将待更新 Parquet 写入同盘 `<data_root>/.staging/<run_id>/` 并 `fsync`，结合未变动的既有历史年份分区完成全套数据不变量校验后，逐个 `rename` 原子替换目标 Parquet 文件，**最后原子替换 `manifest.json`** 并清理 `.staging/`。任何一步出错均保留旧版数据集完整可用。
+- **字段约束**：
+  - `schema_version`：底层数据集与清单协议主版本号（初始为 `1`，格式不兼容变更时递增；读取时版本不匹配立即报错拒绝）。
+  - `generated_at`：本次发布的 UTC 时间戳（RFC 3339 秒级）。
+  - `calendar_start_date`：固定 `"1990-12-19"`。
+  - `latest_trade_date`：全库统一的最新已收盘交易日（`"YYYY-MM-DD"`）。
+  - `tables`：固定包含 6 张业务表槽位（`trading_calendar`、`security_info`、`corporate_action`、`index_daily_bar`、`index_constituent` 与按年分区的 `daily_bar`）；尚未构建的表省略/为 `null`。单表记录 `{ path, row_count, byte_size, sha256 }`，`daily_bar` 记录总行数与按 `year` 升序排列的分区清单。
+- **Route B 单指针原子发布与并发控制**：
+  1. **单写者排他锁**：`build` 与 `gc` 启动前须对 `<data_root>/.lock` 获取非阻塞排他文件锁，防止多写者并发踩踏。
+  2. **不可变文件与单次原子切换**：`build` 将待发布 Parquet 写入同盘 `<data_root>/.staging/<run_id>/`，`sync_all()` 并计算 `byte_size` 与 `sha256`；结合既有冻结文件通过全部不变量校验后，移入 `data/<stem>.<sha256_16>.parquet`（或 `data/daily_bar/<year>.<sha256_16>.parquet`）并刷盘父目录——**永不覆盖既有文件**。随后将新清单写入 `manifest.json.tmp` 并 `sync_all()`，执行**单次原子 `rename` 替换 `<data_root>/manifest.json`** 完成提交，再清理 `.staging/<run_id>/`。
+  3. **无锁只读与跨年冻结**：读端（`verify`、`status` 与回测引擎）先读 `manifest.json` 再打开其中引用的不可变文件，全程无锁且绝不读到新旧混杂快照。默认增量 `build` 根据旧 `manifest.json` 的 `latest_trade_date.year()` 判断冻结边界：`year < prev_year` 且哈希一致的历史分区直接复用原路径，`prev_year..=target_year` 分区重新生成（确保跨年首日同步自动补齐上年尾部交易日）。
+  4. **过期文件回收（GC）**：不再被当前 `manifest.json` 引用的旧不可变 Parquet 与意外残留 `.staging/` 目录由 `qdata gc`（支持按修改时间保护窗，避免误删仍在运行中的长耗时读任务已打开文件）在写锁保护下安全清理。
 
 ## 5. 多源表决规则与各表数据源设计
 
