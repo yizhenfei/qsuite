@@ -20,6 +20,10 @@ pub const SINA_CALENDAR_REL: &str = "calendar/sina_klc_td_sh.txt";
 pub const SZSE_CALENDAR_START_YEAR: i32 = 2005;
 pub const SOHU_HOST: &str = "q.stock.sohu.com";
 pub const SOHU_MIN_INTERVAL_MS: u64 = 600;
+pub const TENCENT_HOST: &str = "web.ifzq.gtimg.cn";
+pub const TENCENT_MIN_INTERVAL_MS: u64 = 1000;
+const SINA_SEGMENT_COUNT: usize = 1;
+const YEARLY_SOURCE_COUNT: usize = 2;
 const TENCENT_MAX_BARS_PER_YEAR: u32 = 320;
 const MONTHS_PER_YEAR: u8 = 12;
 const DEC_LAST_DAY: u8 = 31;
@@ -27,6 +31,15 @@ const SRC_SINA: &str = "sina";
 const SRC_SOHU: &str = "sohu";
 const SRC_TENCENT: &str = "tencent";
 const ENTITY_CALENDAR: &str = "TradingCalendar";
+
+/// Progress update emitted for each segment processed during calendar fetching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarFetchProgress<'a> {
+    pub index: usize,
+    pub total: usize,
+    pub rel_path: &'a str,
+    pub skipped_frozen: bool,
+}
 
 /// Summary of `TradingCalendar` raw source fetches and skipped frozen segments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,14 +90,17 @@ fn month_end_date(year: i32, month: u8) -> Result<TradeDate, IngestError> {
     Ok(next_start.prev_day()?)
 }
 
-struct FetchContext<'a> {
+struct FetchContext<'a, F> {
     client: &'a HttpClient,
     cache: &'a RawCache,
     force: bool,
+    index: usize,
+    total: usize,
     report: CalendarFetchReport,
+    on_progress: F,
 }
 
-impl FetchContext<'_> {
+impl<F: FnMut(CalendarFetchProgress<'_>)> FetchContext<'_, F> {
     fn fetch_segment(
         &mut self,
         rel: &str,
@@ -92,10 +108,17 @@ impl FetchContext<'_> {
         segment_end: TradeDate,
         cutoff_date: TradeDate,
     ) -> Result<(), IngestError> {
-        if self
-            .cache
-            .should_skip_frozen(rel, segment_end, cutoff_date, self.force)
-        {
+        self.index += 1;
+        let skipped_frozen =
+            self.cache
+                .should_skip_frozen(rel, segment_end, cutoff_date, self.force);
+        (self.on_progress)(CalendarFetchProgress {
+            index: self.index,
+            total: self.total,
+            rel_path: rel,
+            skipped_frozen,
+        });
+        if skipped_frozen {
             self.report.skipped_frozen += 1;
             return Ok(());
         }
@@ -113,12 +136,31 @@ pub fn fetch_calendar_raw(
     cutoff_date: TradeDate,
     force: bool,
 ) -> Result<CalendarFetchReport, IngestError> {
+    fetch_calendar_raw_with_progress(client, cache, cutoff_date, force, |_| {})
+}
+
+/// Fetches raw `TradingCalendar` payloads while reporting per-segment progress.
+pub fn fetch_calendar_raw_with_progress<F>(
+    client: &HttpClient,
+    cache: &RawCache,
+    cutoff_date: TradeDate,
+    force: bool,
+    on_progress: F,
+) -> Result<CalendarFetchReport, IngestError>
+where
+    F: FnMut(CalendarFetchProgress<'_>),
+{
     ensure_valid_cutoff(cutoff_date)?;
+    let years = (cutoff_date.year() - CALENDAR_START_DATE.year() + 1) as usize;
+    let total = SINA_SEGMENT_COUNT + YEARLY_SOURCE_COUNT * years + szse_months(cutoff_date).count();
     let mut ctx = FetchContext {
         client,
         cache,
         force,
+        index: 0,
+        total,
         report: CalendarFetchReport::default(),
+        on_progress,
     };
     ctx.fetch_segment(
         SINA_CALENDAR_REL,

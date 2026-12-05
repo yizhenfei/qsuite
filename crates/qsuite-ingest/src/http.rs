@@ -14,8 +14,7 @@ const DEFAULT_MAX_BODY_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (compatible; QSuite/0.1)";
 const HTTP_OK_MIN: u16 = 200;
 const HTTP_OK_MAX: u16 = 299;
-const HTTP_TOO_MANY_REQUESTS: u16 = 429;
-const HTTP_SERVER_ERROR_MIN: u16 = 500;
+const RETRYABLE_HTTP_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
 const MAX_BACKOFF_SHIFT: u32 = 10;
 
 /// Configuration for [`HttpClient`] timeouts, retries, and per-domain rate limits.
@@ -180,8 +179,7 @@ impl HttpClient {
                     return Ok(resp);
                 }
                 Ok(resp) => {
-                    let retryable = resp.status == HTTP_TOO_MANY_REQUESTS
-                        || resp.status >= HTTP_SERVER_ERROR_MIN;
+                    let retryable = RETRYABLE_HTTP_STATUSES.contains(&resp.status);
                     if !retryable || attempt == self.config.max_retries {
                         return Err(IngestError::HttpStatus {
                             url: url.to_owned(),

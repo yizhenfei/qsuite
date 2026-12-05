@@ -369,6 +369,7 @@ fn resp(url: &str, status: u16, body: &[u8]) -> Result<HttpResponse, IngestError
 fn http_client_retries_status_and_rate_limit() {
     let retry_url = "https://example.test/retry";
     let missing_url = "https://example.test/missing";
+    let unimpl_url = "https://example.test/unimplemented";
     let transport = Arc::new(MockTransport::new(vec![
         Err(IngestError::Http {
             url: retry_url.into(),
@@ -378,6 +379,7 @@ fn http_client_retries_status_and_rate_limit() {
         resp(retry_url, 429, b"slow"),
         resp(retry_url, 200, b"ok"),
         resp(missing_url, 404, b"miss"),
+        resp(unimpl_url, 501, b"blocked"),
     ]));
 
     let client = HttpClient::with_transport(
@@ -401,11 +403,16 @@ fn http_client_retries_status_and_rate_limit() {
         err_404,
         Err(IngestError::HttpStatus { status: 404, .. })
     ));
-    // 5 calls to example.test => at least 4 domain-pacing intervals (~120ms).
-    assert!(t0.elapsed() >= Duration::from_millis(100));
+    let err_501 = client.get_bytes(unimpl_url, &[]);
+    assert!(matches!(
+        err_501,
+        Err(IngestError::HttpStatus { status: 501, .. })
+    ));
+    // 6 calls to example.test => at least 5 domain-pacing intervals (~150ms).
+    assert!(t0.elapsed() >= Duration::from_millis(120));
 
     let calls = transport.calls.lock().unwrap();
-    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.len(), 6);
     assert!(
         calls[0]
             .1

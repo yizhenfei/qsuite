@@ -1,0 +1,86 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use qsuite_core::TradeDate;
+
+pub const DEFAULT_DATA_ROOT: &str = "./data";
+pub const DEFAULT_GC_MIN_AGE_SECS: u64 = 3600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Dataset {
+    Calendar,
+    Security,
+    Index,
+    Market,
+}
+
+impl Dataset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Calendar => "calendar",
+            Self::Security => "security",
+            Self::Index => "index",
+            Self::Market => "market",
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "qdata", version, about = "QSuite historical market data CLI")]
+pub struct Cli {
+    #[arg(long, global = true, env = "QSUITE_DATA_ROOT", default_value = DEFAULT_DATA_ROOT)]
+    pub data_root: PathBuf,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CutoffArgs {
+    #[arg(long)]
+    pub include_today: bool,
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub until: Option<TradeDate>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Download raw source data.
+    Fetch {
+        #[arg(long, value_enum)]
+        only: Option<Dataset>,
+        #[command(flatten)]
+        cutoff: CutoffArgs,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Build a snapshot from cached sources.
+    Build {
+        #[arg(long, value_enum)]
+        only: Option<Dataset>,
+        #[command(flatten)]
+        cutoff: CutoffArgs,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Check the published snapshot.
+    Verify {
+        #[arg(long, value_enum)]
+        only: Option<Dataset>,
+    },
+    /// Show the current manifest and raw cache usage.
+    Status,
+    /// Remove unreferenced snapshot files.
+    Gc {
+        #[arg(long, default_value_t = DEFAULT_GC_MIN_AGE_SECS)]
+        min_age_secs: u64,
+    },
+    /// Fetch, build and verify a snapshot.
+    Sync {
+        #[arg(long, value_enum)]
+        only: Option<Dataset>,
+        #[command(flatten)]
+        cutoff: CutoffArgs,
+        #[arg(long)]
+        force: bool,
+    },
+}

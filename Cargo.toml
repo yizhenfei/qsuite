@@ -17,6 +17,7 @@ rust-version = "1.89"
 arrow-array = "60"
 arrow-schema = "60"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive", "env"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
