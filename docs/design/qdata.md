@@ -83,7 +83,7 @@
 <data_root>/raw/
   calendar/
     sina_klc_td_sh.{txt,meta.json}
-    eastmoney_000001_sh.{json,meta.json}
+    sohu_000001_sh/{1990..2026}.{json,meta.json}
     tencent_000001_sh/{1990..2026}.{json,meta.json}
     szse_month/{YYYY-MM}.{json,meta.json}
   security_info/
@@ -173,7 +173,7 @@
 
 - **主表决三源（全量覆盖 `1990-12-19` 至 `cutoff_date`）**：
   1. **新浪财经**：`klc_td_sh.txt` 全量 A 股历史交易日序列（Rust 原生实现其位压缩字符串解码）。
-  2. **东方财富**：上证综指（`secid=1.000001`）自 `1990-12-19` 起的全历史不复权日 K 线交易日期集合。
+  2. **搜狐证券**：上证综指（`code=zs_000001`）自 `1990` 年起按自然年分段拉取的历史日线交易日期集合。
   3. **腾讯证券**：上证综指（`sh000001`）自 `1990` 年起按自然年分段拉取的日 K 线交易日期集合。
 - **官方辅助核验源**：**深交所官网月度日历接口**（`szse.cn/api/report/exchange/onepersistenthour/monthList`），用于对近年（如 2005 年起）月度开休市安排做权威交叉抽检。
 - **表决规则**：对 `[1990-12-19, cutoff_date]` 区间内每一自然日执行严格的 **3 源 2 一致（`2/3 Quorum`）** 表决；任何单源多日或少日均在审计日志留痕，有效源不足 2 个时拒绝构建。

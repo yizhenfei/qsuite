@@ -23,6 +23,10 @@ pub enum IngestError {
         path: String,
         detail: String,
     },
+    Parse {
+        source: String,
+        detail: String,
+    },
     QuorumFailed {
         entity: String,
         key: String,
@@ -42,6 +46,9 @@ impl fmt::Display for IngestError {
             Self::HttpStatus { url, status } => write!(f, "http status {status} for {url}"),
             Self::RawIntegrityMismatch { path, detail } => {
                 write!(f, "raw integrity mismatch for {path}: {detail}")
+            }
+            Self::Parse { source, detail } => {
+                write!(f, "parse error from {source}: {detail}")
             }
             Self::QuorumFailed {
                 entity,
