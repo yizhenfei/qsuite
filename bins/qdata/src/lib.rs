@@ -5,4 +5,7 @@ mod status;
 
 pub use cli::{Cli, Command, CutoffArgs, Dataset};
 pub use cutoff::resolve_cutoff_date;
-pub use runner::{default_http_client, run_live, run_with_client};
+pub use runner::{
+    default_http_client, format_bytes, format_download_line, run_live, run_live_tty,
+    run_with_client,
+};

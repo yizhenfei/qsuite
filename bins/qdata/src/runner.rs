@@ -1,14 +1,16 @@
 use std::cell::LazyCell;
 use std::error::Error;
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
+use qsuite_ingest::security::*;
 use qsuite_ingest::{
-    AuditEvent, AuditLog, CalendarFetchReport, HttpClient, HttpConfig, RawCache, SOHU_HOST,
-    SOHU_MIN_INTERVAL_MS, TENCENT_HOST, TENCENT_MIN_INTERVAL_MS, build_calendar,
+    AuditEvent, AuditLog, CalendarFetchReport, DownloadProgress, HttpClient, HttpConfig, RawCache,
+    SOHU_HOST, SOHU_MIN_INTERVAL_MS, TENCENT_HOST, TENCENT_MIN_INTERVAL_MS, build_calendar,
     fetch_calendar_raw_with_progress,
 };
 use qsuite_store::{DataStore, Manifest};
@@ -21,11 +23,115 @@ pub fn default_http_client() -> HttpClient {
     HttpClient::new(HttpConfig::default())
         .with_domain_interval(SOHU_HOST, Duration::from_millis(SOHU_MIN_INTERVAL_MS))
         .with_domain_interval(TENCENT_HOST, Duration::from_millis(TENCENT_MIN_INTERVAL_MS))
+        .with_domain_interval(SSE_HOST, Duration::from_millis(SSE_MIN_INTERVAL_MS))
+        .with_domain_interval(SZSE_HOST, Duration::from_millis(SZSE_MIN_INTERVAL_MS))
+        .with_domain_interval(EM_DC_HOST, Duration::from_millis(EM_DC_MIN_INTERVAL_MS))
+        .with_domain_interval(SINA_VIP_HOST, Duration::from_millis(SINA_MIN_INTERVAL_MS))
+        .with_domain_interval(SINA_FUND_HOST, Duration::from_millis(SINA_MIN_INTERVAL_MS))
 }
 
 pub fn run_live<W: Write>(cli: Cli, now_utc: DateTime<Utc>, out: &mut W) -> Result<(), String> {
     let client = LazyCell::new(default_http_client);
     dispatch(cli, now_utc, || &client, out).map_err(|e| e.to_string())
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    let (unit, divisor, precision, scale) = match bytes {
+        0..1024 => return format!("{bytes} B"),
+        1024..1_048_576 => ("KiB", 1_u128 << 10, 1, 10),
+        1_048_576..1_073_741_824 => ("MiB", 1 << 20, 2, 100),
+        _ => ("GiB", 1 << 30, 2, 100),
+    };
+    let rounded = (u128::from(bytes) * scale + divisor / 2) / divisor;
+    format!("{}.{:0precision$} {unit}", rounded / scale, rounded % scale)
+}
+
+pub fn format_download_line(progress: DownloadProgress<'_>, session_bytes: u64) -> String {
+    let total = match progress.total {
+        Some(t) if t > 0 && progress.downloaded <= t => {
+            let pct = u128::from(progress.downloaded) * 100 / u128::from(t);
+            format!("{} ({pct}%)", format_bytes(t))
+        }
+        _ => "?".into(),
+    };
+    format!(
+        "[download] {} / {total}  {}/s  session={}",
+        format_bytes(progress.downloaded),
+        format_bytes(progress.bytes_per_sec),
+        format_bytes(session_bytes)
+    )
+}
+
+const CLEAR_LINE: &str = "\r\x1b[2K";
+
+#[derive(Default)]
+struct TtyState {
+    line_active: bool,
+    session_bytes: u64,
+}
+
+impl TtyState {
+    fn clear(&mut self, out: &mut impl Write) -> io::Result<()> {
+        if self.line_active {
+            out.write_all(CLEAR_LINE.as_bytes())?;
+            out.flush()?;
+            self.line_active = false;
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, p: DownloadProgress<'_>, out: &mut impl Write) -> io::Result<()> {
+        let bytes = self.session_bytes.saturating_add(p.downloaded);
+        if p.finished {
+            self.session_bytes = bytes;
+            return self.clear(out);
+        }
+        self.line_active = true;
+        write!(out, "{CLEAR_LINE}{}", format_download_line(p, bytes))?;
+        out.flush()
+    }
+}
+
+struct ClearBeforeWrite {
+    stdout: io::Stdout,
+    state: Arc<Mutex<TtyState>>,
+}
+
+impl Write for ClearBeforeWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut state = self.state.lock().unwrap();
+        let mut out = self.stdout.lock();
+        state.clear(&mut out)?;
+        out.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdout.flush()
+    }
+}
+
+pub fn run_live_tty(cli: Cli, now_utc: DateTime<Utc>) -> Result<(), String> {
+    let stdout = io::stdout();
+    if !stdout.is_terminal() {
+        return run_live(cli, now_utc, &mut stdout.lock());
+    }
+    let state = Arc::new(Mutex::new(TtyState::default()));
+    let mut writer = ClearBeforeWrite {
+        stdout,
+        state: state.clone(),
+    };
+    let client = LazyCell::new(|| {
+        default_http_client().with_download_progress(Arc::new(move |p| {
+            let _ = state.lock().unwrap().update(p, &mut io::stdout().lock());
+        }))
+    });
+    let result = dispatch(cli, now_utc, || &client, &mut writer).map_err(|e| e.to_string());
+    let cleanup = writer
+        .state
+        .lock()
+        .unwrap()
+        .clear(&mut writer.stdout.lock());
+    result.and(cleanup.map_err(|e| e.to_string()))
 }
 
 pub fn run_with_client<W: Write>(
@@ -45,11 +151,8 @@ fn log_progress(out: &mut impl Write, args: fmt::Arguments<'_>) -> io::Result<()
 
 fn check_dataset(only: Option<Dataset>) -> Result<(), String> {
     match only {
-        None | Some(Dataset::Calendar) => Ok(()),
-        Some(ds) => Err(format!(
-            "dataset '{}' is not yet implemented in N1.5",
-            ds.as_str()
-        )),
+        None | Some(Dataset::Calendar | Dataset::Security) => Ok(()),
+        Some(ds) => Err(format!("dataset '{}' is not yet implemented", ds.as_str())),
     }
 }
 
@@ -144,12 +247,67 @@ fn stage_verify(
     Ok(cal)
 }
 
-fn dispatch<'a>(
-    cli: Cli,
-    now: DateTime<Utc>,
-    client: impl FnOnce() -> &'a HttpClient,
+fn security_fetch(
+    client: &HttpClient,
+    store: &DataStore,
+    cutoff: TradeDate,
+    force: bool,
     out: &mut impl Write,
 ) -> RunResult {
+    log_progress(out, format_args!("[fetch] security cutoff={cutoff}"))?;
+    let cache = RawCache::new(store.raw_dir());
+    let report = fetch_security_raw_with_progress(client, &cache, cutoff, force, |p| {
+        if !p.skipped {
+            let _ = log_progress(
+                out,
+                format_args!("[fetch] {} [{}/{}] {}", p.stage, p.index, p.total, p.detail),
+            );
+        }
+    })?;
+    let fetched = report.pages_fetched + report.profiles_fetched + report.delisted_etfs_fetched;
+    let skipped = report.datasets_skipped + report.profiles_skipped + report.delisted_etfs_skipped;
+    let summary = format_args!("[fetch] security done (fetched={fetched}, skipped={skipped})");
+    log_progress(out, summary)?;
+    Ok(())
+}
+fn security_build(
+    store: &DataStore,
+    cutoff: TradeDate,
+    audit: &mut AuditLog,
+    out: &mut impl Write,
+) -> RunResult {
+    log_progress(out, format_args!("[build] security cutoff={cutoff}"))?;
+    let (rows, _) = build_security_info(store, cutoff, Some(audit))?;
+    writeln!(out, "[build] security done (rows={})", rows.len())?;
+    Ok(())
+}
+fn security_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
+    log_progress(out, format_args!("[verify] security"))?;
+    let rows = store.verify_security_info()?;
+    writeln!(out, "[verify] security ok (rows={})", rows.len())?;
+    Ok(())
+}
+
+fn dispatch<'a>(
+    mut cli: Cli,
+    now: DateTime<Utc>,
+    client: impl Fn() -> &'a HttpClient + Copy,
+    out: &mut impl Write,
+) -> RunResult {
+    fn selection(command: &mut Command) -> Option<&mut Option<Dataset>> {
+        match command {
+            Command::Fetch { only, .. }
+            | Command::Build { only, .. }
+            | Command::Verify { only }
+            | Command::Sync { only, .. } => Some(only),
+            _ => None,
+        }
+    }
+    if let Some(only @ None) = selection(&mut cli.command) {
+        *only = Some(Dataset::Calendar);
+        dispatch(cli.clone(), now, client, out)?;
+        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Security);
+    }
     let store = DataStore::new(cli.data_root);
     let resolve = |only, args: CutoffArgs| {
         check_dataset(only)?;
@@ -163,6 +321,9 @@ fn dispatch<'a>(
         } => {
             let date = resolve(only, cutoff)?;
             with_audit(&store, "fetch", &date.to_string(), |_| {
+                if only == Some(Dataset::Security) {
+                    return security_fetch(client(), &store, date, force, out);
+                }
                 let r = stage_fetch(client(), &store, date, force, out)?;
                 writeln!(
                     out,
@@ -179,6 +340,9 @@ fn dispatch<'a>(
         } => {
             let date = resolve(only, cutoff)?;
             with_audit(&store, "build", &date.to_string(), |audit| {
+                if only == Some(Dataset::Security) {
+                    return security_build(&store, date, audit, out);
+                }
                 let (cal, manifest) = stage_build(&store, date, audit, out)?;
                 writeln!(
                     out,
@@ -197,6 +361,9 @@ fn dispatch<'a>(
                 .map(|m| m.latest_trade_date)
                 .unwrap_or_default();
             with_audit(&store, "verify", &label, |_| {
+                if only == Some(Dataset::Security) {
+                    return security_verify(&store, out);
+                }
                 let cal = stage_verify(&store, out)?;
                 writeln!(
                     out,
@@ -215,6 +382,11 @@ fn dispatch<'a>(
         } => {
             let date = resolve(only, cutoff)?;
             with_audit(&store, "sync", &date.to_string(), |audit| {
+                if only == Some(Dataset::Security) {
+                    security_fetch(client(), &store, date, force, out)?;
+                    security_build(&store, date, audit, out)?;
+                    return security_verify(&store, out);
+                }
                 let r = stage_fetch(client(), &store, date, force, out)?;
                 stage_build(&store, date, audit, out)?;
                 let cal = stage_verify(&store, out)?;
@@ -238,6 +410,49 @@ fn dispatch<'a>(
                 r.removed_files, r.reclaimed_bytes
             )?;
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_units_and_rounding() {
+        for (bytes, expected) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (1535, "1.5 KiB"),
+            (1 << 20, "1.00 MiB"),
+            (1_568_000, "1.50 MiB"),
+            (1 << 30, "1.00 GiB"),
+            (u64::MAX, "17179869184.00 GiB"),
+        ] {
+            assert_eq!(format_bytes(bytes), expected);
+        }
+    }
+
+    #[test]
+    fn download_line_displays_only_valid_percentages() {
+        for (total, expected) in [
+            (Some(3), "3 B (66%)"),
+            (None, "?"),
+            (Some(1), "?"),
+            (Some(0), "?"),
+        ] {
+            let p = DownloadProgress {
+                url: "test",
+                downloaded: 2,
+                total,
+                bytes_per_sec: 1024,
+                finished: false,
+            };
+            assert_eq!(
+                format_download_line(p, 12),
+                format!("[download] 2 B / {expected}  1.0 KiB/s  session=12 B")
+            );
         }
     }
 }

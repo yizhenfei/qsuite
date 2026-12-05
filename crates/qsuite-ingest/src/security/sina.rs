@@ -12,11 +12,14 @@ pub const SINA_STOCK_SH_REL: &str = "security_info/sina/stock_sh.json";
 pub const SINA_STOCK_SZ_REL: &str = "security_info/sina/stock_sz.json";
 pub const SINA_ETF_LIST_REL: &str = "security_info/sina/etf_list.json";
 
+pub(super) const SINA_CORP_DIR: &str = "security_info/sina/corp_info";
+pub(super) const SINA_FUND_DIR: &str = "security_info/sina/fund_profile";
+
 pub fn sina_corp_info_rel(id: SecurityId) -> String {
-    format!("security_info/sina/corp_info/{id}.html")
+    format!("{SINA_CORP_DIR}/{id}.html")
 }
 pub fn sina_fund_profile_rel(id: SecurityId) -> String {
-    format!("security_info/sina/fund_profile/{id}.json")
+    format!("{SINA_FUND_DIR}/{id}.json")
 }
 pub fn sina_hq_count_url(node: &str) -> String {
     format!(
@@ -190,8 +193,12 @@ pub fn parse_sina_corp_info(
         .skip(1)
         .filter_map(|cell| {
             let (_, content) = cell.split_once('>')?;
-            let (value, _) = content.split_once("</td>")?;
-            Some(strip_html_tags(&value.replace("&nbsp;", " ")))
+            let end = ["</td>", "</TD>", "</tr>", "</TR>"]
+                .into_iter()
+                .filter_map(|tag| content.find(tag))
+                .min()
+                .unwrap_or(content.len());
+            Some(strip_html_tags(&content[..end].replace("&nbsp;", " ")))
         })
         .collect();
     let lookup = |label| {
@@ -223,7 +230,17 @@ pub fn parse_sina_fund_profile(
     }
     let name = optional(field(data, "jjjc")).unwrap_or_else(|| field(data, "jjqc").into());
     let mut record = RawSecurityRecord::new(id, Board::Etf, name, field(data, "clrq"))?;
-    let category = [field(data, "fxsytz"), field(data, "tzfw")].join(" ");
+    const SCOPE_T0_HINTS: &[&str] = &["境外", "港股通", "黄金", "商品", "原油", "白银", "豆粕"];
+    let head = field(data, "fxsytz")
+        .split(['。', '，', ',', ';', '；'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let scope = field(data, "tzfw");
+    let mut hints = vec![head];
+    let in_scope = |hint: &&str| scope.contains(*hint);
+    hints.extend(SCOPE_T0_HINTS.iter().copied().filter(in_scope));
+    let category = hints.join(" ");
     record.category_hint = optional(category.trim());
     record.index_hint = optional(field(data, "tzmb"));
     Ok(record)

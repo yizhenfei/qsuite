@@ -19,25 +19,33 @@ pub fn em_orginfo_page_url(page_no: usize) -> String {
     )
 }
 
+pub(crate) fn fetch_eastmoney_stocks_with_progress(
+    client: &HttpClient,
+    cache: &RawCache,
+    on_page: impl FnMut(usize, usize),
+) -> Result<usize, IngestError> {
+    fetch_pages_with_progress(
+        client,
+        cache,
+        (EM_STOCK_ORGINFO_REL, EM_DC_REFERER),
+        EM_DC_MAX_PAGES,
+        em_orginfo_page_url,
+        |page| count(&page["result"]["pages"], "result.pages"),
+        on_page,
+    )
+}
+
 pub fn fetch_eastmoney_security_raw(
     client: &HttpClient,
     cache: &RawCache,
 ) -> Result<ExchangeSecurityFetchReport, IngestError> {
-    let org_pages = fetch_pages(
+    let org_pages = fetch_eastmoney_stocks_with_progress(client, cache, |_, _| {})?;
+    fetch_list(
         client,
         cache,
-        EM_STOCK_ORGINFO_REL,
-        EM_DC_REFERER,
-        EM_DC_MAX_PAGES,
-        em_orginfo_page_url,
-        |page| count(&page["result"]["pages"], "result.pages"),
-    )?;
-    let response = client.get_bytes(EM_FUND_SEARCH_URL, &[("Referer", EM_FUND_REFERER)])?;
-    cache.write(
         EM_FUND_SEARCH_REL,
         EM_FUND_SEARCH_URL,
-        response.status,
-        &response.body,
+        EM_FUND_REFERER,
     )?;
     Ok(ExchangeSecurityFetchReport {
         datasets_fetched: DATASET_COUNT,

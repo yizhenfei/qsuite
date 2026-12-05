@@ -6,6 +6,8 @@ use serde_json::Value;
 
 use crate::{HttpClient, IngestError, RawCache};
 
+mod build;
+pub use build::*;
 pub mod eastmoney;
 pub mod etf_classify;
 pub mod sina;
@@ -70,7 +72,7 @@ pub struct ExchangeSecurityFetchReport {
 
 pub fn parse_date_opt(raw: &str) -> Result<Option<TradeDate>, IngestError> {
     let raw = raw.split_whitespace().next().unwrap_or("");
-    if raw.is_empty() || raw == "-" {
+    if raw.is_empty() || raw.bytes().all(|b| b == b'-') {
         return Ok(None);
     }
     const COMPACT_DATE_LEN: usize = 8;
@@ -128,6 +130,18 @@ fn count(value: &Value, key: &str) -> Result<usize, IngestError> {
         .ok_or_else(|| parse_error(key, format!("invalid count {value}")))
 }
 
+fn fetch_list(
+    client: &HttpClient,
+    cache: &RawCache,
+    rel: &str,
+    url: &str,
+    referer: &str,
+) -> Result<usize, IngestError> {
+    let response = client.get_bytes(url, &[("Referer", referer)])?;
+    cache.write(rel, url, response.status, &response.body)?;
+    Ok(1)
+}
+
 fn fetch_pages(
     client: &HttpClient,
     cache: &RawCache,
@@ -136,6 +150,26 @@ fn fetch_pages(
     max: usize,
     page_url: impl Fn(usize) -> String,
     page_count: impl FnOnce(&Value) -> Result<usize, IngestError>,
+) -> Result<usize, IngestError> {
+    fetch_pages_with_progress(
+        client,
+        cache,
+        (rel, referer),
+        max,
+        page_url,
+        page_count,
+        |_, _| {},
+    )
+}
+
+pub(super) fn fetch_pages_with_progress(
+    client: &HttpClient,
+    cache: &RawCache,
+    (rel, referer): (&str, &str),
+    max: usize,
+    page_url: impl Fn(usize) -> String,
+    page_count: impl FnOnce(&Value) -> Result<usize, IngestError>,
+    mut on_page: impl FnMut(usize, usize),
 ) -> Result<usize, IngestError> {
     let get = |url: &str| -> Result<(Value, u16), IngestError> {
         let response = client.get_bytes(url, &[("Referer", referer)])?;
@@ -147,11 +181,13 @@ fn fetch_pages(
     if n > max {
         return Err(parse_error(rel, format!("page count {n} exceeds {max}")));
     }
+    on_page(1, n);
     let mut pages = vec![first];
     for page in 2..=n {
         let (value, next_status) = get(&page_url(page))?;
         pages.push(value);
         status = next_status;
+        on_page(page, n);
     }
     cache.write(rel, &url, status, &serde_json::to_vec(&pages)?)?;
     Ok(n)

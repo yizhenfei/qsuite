@@ -86,6 +86,11 @@ fn sina_market_lists_corp_info_gb18030_and_fund_profile_parsing() {
             delisted
         );
     }
+    let html = r#"<tr><td class="ct">上市日期：</td><td class="cc">--<br></tr><tr><td class="ct">发行价格：</td><td class="cc">16.88</td></tr>"#;
+    let encoded = encoding_rs::GB18030.encode(html).0;
+    let record = parse_sina_corp_info(id("000991.SZ"), &encoded).unwrap();
+    assert_eq!(record.list_date, None);
+
     for (short, expected) in [("商品ETF", "商品ETF"), ("", "基金全称")] {
         let profile = json!({"result":{"data":{"jjjc":short,"jjqc":"基金全称","clrq":"20200102","fxsytz":"高风险","tzfw":"商品","tzmb":"跟踪豆粕指数"}}});
         let record = parse_sina_fund_profile(id("159985.SZ"), &bytes(profile)).unwrap();
@@ -93,6 +98,41 @@ fn sina_market_lists_corp_info_gb18030_and_fund_profile_parsing() {
         assert_eq!(record.list_date.unwrap().to_string(), "2020-01-02");
         assert_eq!(record.category_hint.as_deref(), Some("高风险 商品"));
         assert_eq!(record.index_hint.as_deref(), Some("跟踪豆粕指数"));
+    }
+}
+
+#[test]
+fn sina_fund_profile_category_and_settlement_cycle() {
+    for (code, risk, scope, hint, cycle) in [
+        (
+            "510300.SH",
+            "本基金属于股票型基金，预期风险与收益高于混合型基金、债券基金与货币市场基金。",
+            "主要投资于标的指数成份股，可少量投资于债券、货币市场工具。",
+            "本基金属于股票型基金",
+            TPlus1,
+        ),
+        (
+            "511010.SH",
+            "本基金属于债券基金，其预期收益低于股票基金。",
+            "",
+            "本基金属于债券基金",
+            TPlus0,
+        ),
+        ("513100.SH", "", "投资于境外市场", "境外", TPlus0),
+        ("518880.SH", "", "投资于黄金现货合约", "黄金", TPlus0),
+        ("511880.SH", "货币市场基金", "", "货币市场基金", TPlus0),
+    ] {
+        let profile = json!({"result":{"data":{"fxsytz":risk,"tzfw":scope}}});
+        let record = parse_sina_fund_profile(id(code), &bytes(profile)).unwrap();
+        assert_eq!(record.category_hint.as_deref(), Some(hint), "{code}");
+        let class = classify_etf(
+            record.security_id,
+            &record.display_name,
+            record.category_hint.as_deref(),
+            record.index_hint.as_deref(),
+            record.is_limit_20_etf,
+        );
+        assert_eq!(class.settlement_cycle, cycle, "{code}");
     }
 }
 

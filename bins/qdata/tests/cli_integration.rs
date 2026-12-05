@@ -1,5 +1,8 @@
 use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 
+#[path = "../../../crates/qsuite-ingest/tests/support/security.rs"]
+mod security;
+
 use chrono::{DateTime, Utc};
 use clap::Parser;
 use qdata::{Cli, resolve_cutoff_date, run_live, run_with_client};
@@ -56,7 +59,7 @@ impl HttpTransport for CalendarSources {
                 br#"[{"status":0,"hq":[["1990-12-21","1"],["1990-12-20","1"],["1990-12-19","1"]]}]"#,
             "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,1990-01-01,1990-12-31,320," =>
                 br#"{"code":0,"data":{"sh000001":{"day":[["1990-12-19","1"],["1990-12-20","1"],["1990-12-21","1"]]}}}"#,
-            _ => panic!("unexpected request {url}"),
+            _ => return security::SecuritySources.get(url,&[]),
         };
         Ok(HttpResponse {
             url: url.into(),
@@ -93,7 +96,7 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
     let store = DataStore::new(root.path());
     assert!(
         run_with_client(
-            cli(root.path(), &["verify"]),
+            cli(root.path(), &["verify", "--only", "calendar"]),
             now(),
             &client,
             &mut Vec::new()
@@ -101,23 +104,31 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
         .unwrap_err()
         .contains("manifest not found")
     );
-    assert!(run(&["fetch", "--until", "1990-12-21"]).contains("fetched=3 skipped_frozen=0"));
     assert!(
-        run(&["build", "--until", "1990-12-21"]).contains("latest_trade_date=1990-12-21 rows=3")
+        run(&["fetch", "--only", "calendar", "--until", "1990-12-21"])
+            .contains("fetched=3 skipped_frozen=0")
     );
-    assert!(run(&["verify"]).contains("rows=3 start=1990-12-19 latest=1990-12-21"));
+    assert!(
+        run(&["build", "--only", "calendar", "--until", "1990-12-21"])
+            .contains("latest_trade_date=1990-12-21 rows=3")
+    );
+    assert!(
+        run(&["verify", "--only", "calendar"])
+            .contains("rows=3 start=1990-12-19 latest=1990-12-21")
+    );
     let status = run(&["status"]);
     assert!(status.contains("trading_calendar: path="));
     assert!(status.contains("raw_cache: payloads=3 meta=3 total_bytes="));
     assert!(
-        run(&["build", "--until", "1990-12-20"]).contains("latest_trade_date=1990-12-20 rows=2")
+        run(&["build", "--only", "calendar", "--until", "1990-12-20"])
+            .contains("latest_trade_date=1990-12-20 rows=2")
     );
     assert!(
         run(&["gc", "--min-age-secs", "0"])
             .split_whitespace()
             .any(|s| s == "removed_files=1")
     );
-    let sync_out = run(&["sync", "--until", "1990-12-21"]);
+    let sync_out = run(&["sync", "--only", "calendar", "--until", "1990-12-21"]);
     assert!(sync_out.contains("fetched=2 skipped_frozen=1 rows=3 latest_trade_date=1990-12-21"));
     assert!(!sync_out.contains("calendar/sina_klc_td_sh.txt"));
     assert!(sync_out.contains("[fetch] [2/3] calendar/sohu_000001_sh/1990.json"));
@@ -178,12 +189,12 @@ fn binary_cli_invocations() {
         "manifest: not initialized\nraw_cache: payloads=0 meta=0 total_bytes=0\n"
     );
     assert!(!root.exists());
-    let unsupported = run(&["fetch", "--only", "security"]);
+    let unsupported = run(&["fetch", "--only", "index"]);
     assert!(!unsupported.status.success());
     assert!(
         String::from_utf8(unsupported.stderr)
             .unwrap()
-            .contains("dataset 'security'")
+            .contains("dataset 'index' is not yet implemented")
     );
     assert!(
         !run(&["build", "--include-today", "--until", "2099-01-01"])
@@ -215,4 +226,31 @@ fn live_calendar_sync_and_verify() {
         .unwrap();
     assert_eq!(cal.first(), CALENDAR_START_DATE);
     assert!(cal.len() > MIN_CALENDAR_ROWS);
+}
+
+#[test]
+fn offline_security_cli_fetch_build_verify_status_and_sync() {
+    let root = tempdir().unwrap();
+    let client = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(CalendarSources),
+    );
+    let run = |args: &[&str]| {
+        let mut out = Vec::new();
+        run_with_client(cli(root.path(), args), now(), &client, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    let sync = run(&["sync", "--until", "1990-12-21"]);
+    assert!(sync.find("[verify] calendar ok").unwrap() < sync.find("[fetch] security").unwrap());
+    assert!(sync.contains("[verify] security ok (rows=1)"));
+    for stage in ["fetch", "build", "sync"] {
+        let output = run(&[stage, "--only", "security", "--until", "2020-01-01"]);
+        assert!(!output.contains("calendar"));
+        assert!(output.contains("security done"));
+    }
+    assert!(run(&["verify", "--only", "security"]).contains("security ok (rows=4)"));
+    assert!(run(&["status"]).contains("security_info: path="));
 }

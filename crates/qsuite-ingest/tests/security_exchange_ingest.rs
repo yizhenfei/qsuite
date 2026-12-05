@@ -1,7 +1,10 @@
+#[path = "support/xlsx.rs"]
+mod xlsx;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use xlsx::build_xlsx;
 
 use qsuite_core::{Board, Exchange, SecurityId, SecurityType};
 use qsuite_ingest::*;
@@ -68,75 +71,89 @@ fn sse_parsers_cover_active_delisted_b_share_exclusion_and_paginated_etfs() {
     );
     assert!(parse_date_opt("20230229").is_err());
     assert_eq!(parse_date_opt("  ").unwrap(), None);
+    assert_eq!(parse_date_opt("--").unwrap(), None);
 }
 
-fn report(key: &str, rows: Value) -> Value {
-    json!([
-        {"metadata":{"tabkey":"unused","pagecount":999},"data":[{"jjlb":"ETF","sys_key":"159999"}]},
-        {"metadata":{"tabkey":key,"pagecount":2},"data":rows}
+fn szse_active() -> Vec<u8> {
+    build_xlsx(&[
+        &["板块", "A股<br>代码", "A股简称", "A股\n上市日期"],
+        &["主板", "<a>000001</a>", "<u>平安银行</u>", "1991-04-03"],
+        &["创业板", "300001", "特锐德", ""],
+        &["主板", "000003", "", "-"],
+        &["主板", "200002", "", ""],
+        &["主板", "830799", "", ""],
     ])
 }
 
-fn szse_active() -> Value {
-    report(
-        "tab1",
-        json!([
-            {"agdm":"000001","agjc":"<a><u>平安银行</u></a>","bk":"主板","agssrq":"1991-04-03"},
-            {"agdm":"300001","agjc":"特锐德","bk":"创业板"},
-            {"agdm":"200002","bk":"主板"},{"agdm":"830799","bk":"主板"}
-        ]),
-    )
+fn szse_delisted() -> Vec<u8> {
+    build_xlsx(&[
+        &["证券代码", "证券简称", "上市日期", "终止上市日期"],
+        &["000003", "<u>PT金田Ａ</u>", "1991-01-14", "2002-06-14"],
+        &["200003", "PT金田Ｂ", "", ""],
+    ])
 }
 
-fn szse_delisted() -> Value {
-    report(
-        "tab2",
-        json!([
-            {"zqdm":"000003","zqjc":"<u>PT金田Ａ</u>","ssrq":"1991-01-14","zzrq":"2002-06-14"},
-            {"zqdm":"200003","zqjc":"PT金田Ｂ"}
-        ]),
-    )
+fn szse_funds(codes: &[&str]) -> Vec<u8> {
+    let names = codes
+        .iter()
+        .map(|code| format!("<a><u>{code}</u></a>"))
+        .collect::<Vec<_>>();
+    let mut rows = vec![["基金代码", "基金简称", "基金类别", "上市日期", "投资类别"]];
+    rows.extend(names.iter().map(|s| {
+        [
+            s.as_str(),
+            "<a> 科创  ETF </a>",
+            " ETF ",
+            "20250102",
+            " 股票型 ",
+        ]
+    }));
+    rows.push(["160001", "", "LOF", "", ""]);
+    build_xlsx(&rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>())
 }
 
-fn szse_funds(key: &str, code: &str) -> Value {
-    report(
-        key,
-        json!([
-            {"sys_key":format!("<a><u>{code}</u></a>"),"jjjcurl":"<a> 科创  ETF </a>","jjlb":" ETF ","ssrq":"20250102","tzlb":" 股票型 "},
-            {"sys_key":"160001","jjlb":"LOF"}
-        ]),
-    )
+#[test]
+fn header_only_exports_validate_required_columns() {
+    assert!(
+        parse_szse_limit20_etf_ids(&build_xlsx(&[&["基金代码", "基金类别"]]))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        matches!(parse_szse_limit20_etf_ids(&build_xlsx(&[&["基金代码"]])),
+        Err(IngestError::Parse {detail, ..}) if detail.contains("基金类别"))
+    );
 }
 
 #[test]
 fn szse_parsers_cover_html_stripping_active_delisted_and_limit20_etfs() {
-    let active = parse_szse_active_stocks(&bytes(szse_active())).unwrap();
-    assert_eq!(active.len(), 2);
+    let active = parse_szse_active_stocks(&szse_active()).unwrap();
+    assert_eq!(active.len(), 3);
     assert_eq!(active[0].security_id.to_string(), "000001.SZ");
     assert_eq!(active[0].display_name, "平安银行");
     assert_eq!(active[0].board, Board::Main);
     assert_eq!(active[1].security_id.code(), "300001");
     assert_eq!(active[1].board, Board::ChiNext);
-    let delisted = parse_szse_delisted_stocks(&bytes(szse_delisted())).unwrap();
+    let delisted = parse_szse_delisted_stocks(&szse_delisted()).unwrap();
     assert_eq!(delisted.len(), 1);
     assert_eq!(delisted[0].security_id.code(), "000003");
     assert_eq!(delisted[0].display_name, "PT金田Ａ");
     assert_eq!(delisted[0].delist_date.unwrap().to_string(), "2002-06-14");
-    let funds = parse_szse_etfs(&bytes(szse_funds("tab1", "158000"))).unwrap();
+    let funds = parse_szse_etfs(&szse_funds(&["158000"])).unwrap();
     assert_eq!(funds.len(), 1);
     assert_eq!(funds[0].security_id.code(), "158000");
     assert_eq!(funds[0].display_name, "科创 ETF");
     assert_eq!(funds[0].board, Board::Etf);
     assert_eq!(funds[0].category_hint.as_deref(), Some("股票型"));
     assert_eq!(funds[0].list_date.unwrap().to_string(), "2025-01-02");
-    let ids = parse_szse_limit20_etf_ids(&bytes(szse_funds("tab2", "158011"))).unwrap();
+    let ids = parse_szse_limit20_etf_ids(&szse_funds(&["158011"])).unwrap();
     assert_eq!(
         ids,
         BTreeSet::from([SecurityId::parse("158011.SZ").unwrap()])
     );
 }
 
-struct Mock(Mutex<BTreeMap<String, Value>>);
+struct Mock(Mutex<BTreeMap<String, Vec<u8>>>);
 
 impl HttpTransport for Mock {
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
@@ -155,12 +172,12 @@ impl HttpTransport for Mock {
         Ok(HttpResponse {
             url: url.into(),
             status: if url.ends_with("=2") { 201 } else { 200 },
-            body: bytes(body),
+            body,
         })
     }
 }
 
-fn client(routes: BTreeMap<String, Value>) -> (HttpClient, Arc<Mock>) {
+fn client(routes: BTreeMap<String, Vec<u8>>) -> (HttpClient, Arc<Mock>) {
     let mock = Arc::new(Mock(Mutex::new(routes)));
     (
         HttpClient::with_transport(
@@ -177,44 +194,19 @@ fn client(routes: BTreeMap<String, Value>) -> (HttpClient, Arc<Mock>) {
 #[test]
 fn fetch_and_parse_exchange_round_trip_with_mock_transport() {
     let [first, second] = sse_etf_pages();
-    let mut routes = BTreeMap::from([
-        (SSE_STOCK_MAIN_URL.into(), main_stocks()),
-        (SSE_STOCK_STAR_URL.into(), star_stocks()),
-        (sse_etf_page_url(1), first),
-        (sse_etf_page_url(2), second),
+    let routes = BTreeMap::from([
+        (SSE_STOCK_MAIN_URL.into(), bytes(main_stocks())),
+        (SSE_STOCK_STAR_URL.into(), bytes(star_stocks())),
+        (sse_etf_page_url(1), bytes(first)),
+        (sse_etf_page_url(2), bytes(second)),
+        (szse_xlsx_url("1110", "tab1", ""), szse_active()),
+        (szse_xlsx_url("1793_ssgs", "tab2", ""), szse_delisted()),
+        (
+            szse_xlsx_url("1105", "tab1", "&selectJjlb=ETF"),
+            szse_funds(&["158000", "158011"]),
+        ),
+        (szse_xlsx_url("1105", "tab2", ""), szse_funds(&["158011"])),
     ]);
-    for (query, pages) in [
-        (
-            "1110&TABKEY=tab1",
-            [
-                szse_active(),
-                report("tab1", json!([{"agdm":"000003","agjc":"","agssrq":"-"}])),
-            ],
-        ),
-        (
-            "1793_ssgs&TABKEY=tab2",
-            [report("tab2", json!([])), szse_delisted()],
-        ),
-        (
-            "1105&TABKEY=tab1&selectJjlb=ETF",
-            [szse_funds("tab1", "158000"), szse_funds("tab1", "158011")],
-        ),
-        (
-            "1105&TABKEY=tab2",
-            [
-                json!([{"metadata":{"pagecount":"2"},"data":[]}]),
-                szse_funds("tab2", "158011"),
-            ],
-        ),
-    ] {
-        for (i, page) in pages.into_iter().enumerate() {
-            let url = format!(
-                "https://www.szse.cn/api/report/ShowReport/data?SHOWTYPE=JSON&CATALOGID={query}&PAGENO={}",
-                i + 1
-            );
-            routes.insert(url, page);
-        }
-    }
     let (client, mock) = client(routes);
     let path =
         std::env::temp_dir().join(format!("qsuite-security-round-trip-{}", std::process::id()));
@@ -223,7 +215,7 @@ fn fetch_and_parse_exchange_round_trip_with_mock_transport() {
         fetch_exchange_security_raw(&client, &cache).unwrap(),
         ExchangeSecurityFetchReport {
             datasets_fetched: 7,
-            pages_fetched: 12
+            pages_fetched: 8
         }
     );
     assert!(mock.0.lock().unwrap().is_empty());
@@ -258,23 +250,15 @@ fn pagination_rejects_excessive_counts_before_fetching_another_page() {
     let path = std::env::temp_dir().join(format!("qsuite-security-cap-{}", std::process::id()));
     let cache = RawCache::new(&path);
     let (sse, _) = client(BTreeMap::from([
-        (SSE_STOCK_MAIN_URL.into(), main_stocks()),
-        (SSE_STOCK_STAR_URL.into(), star_stocks()),
+        (SSE_STOCK_MAIN_URL.into(), bytes(main_stocks())),
+        (SSE_STOCK_STAR_URL.into(), bytes(star_stocks())),
         (
             sse_etf_page_url(1),
-            json!({"pageHelp":{"pageCount":0,"total":SSE_MAX_PAGES*SSE_ETF_PAGE_SIZE+1}}),
+            bytes(json!({"pageHelp":{"pageCount":0,"total":SSE_MAX_PAGES*SSE_ETF_PAGE_SIZE+1}})),
         ),
     ]));
     assert!(matches!(
         fetch_sse_security_raw(&sse, &cache),
-        Err(IngestError::Parse { .. })
-    ));
-    let (szse, _) = client(BTreeMap::from([(
-        szse_page_url("1110", "tab1", "", 1),
-        json!([{"metadata":{"pagecount":SZSE_MAX_PAGES+1}}]),
-    )]));
-    assert!(matches!(
-        fetch_szse_security_raw(&szse, &cache),
         Err(IngestError::Parse { .. })
     ));
     fs::remove_dir_all(path).unwrap();

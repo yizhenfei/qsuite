@@ -18,23 +18,15 @@ pub fn sse_etf_page_url(page_no: usize) -> String {
     )
 }
 
-pub fn fetch_sse_security_raw(
+pub(crate) fn fetch_sse_etfs_with_progress(
     client: &HttpClient,
     cache: &RawCache,
-) -> Result<ExchangeSecurityFetchReport, IngestError> {
-    let stocks = [
-        (SSE_STOCK_MAIN_URL, SSE_STOCK_MAIN_REL),
-        (SSE_STOCK_STAR_URL, SSE_STOCK_STAR_REL),
-    ];
-    for (url, rel) in stocks {
-        let response = client.get_bytes(url, &[("Referer", SSE_REFERER)])?;
-        cache.write(rel, url, response.status, &response.body)?;
-    }
-    let pages = fetch_pages(
+    on_page: impl FnMut(usize, usize),
+) -> Result<usize, IngestError> {
+    fetch_pages_with_progress(
         client,
         cache,
-        SSE_ETF_ACTIVE_REL,
-        SSE_REFERER,
+        (SSE_ETF_ACTIVE_REL, SSE_REFERER),
         SSE_MAX_PAGES,
         sse_etf_page_url,
         |page| {
@@ -49,7 +41,22 @@ pub fn fetch_sse_security_raw(
             }
             Ok(count(&help["total"], "total")?.div_ceil(SSE_ETF_PAGE_SIZE))
         },
-    )?;
+        on_page,
+    )
+}
+
+pub fn fetch_sse_security_raw(
+    client: &HttpClient,
+    cache: &RawCache,
+) -> Result<ExchangeSecurityFetchReport, IngestError> {
+    let stocks = [
+        (SSE_STOCK_MAIN_URL, SSE_STOCK_MAIN_REL),
+        (SSE_STOCK_STAR_URL, SSE_STOCK_STAR_REL),
+    ];
+    for (url, rel) in stocks {
+        fetch_list(client, cache, rel, url, SSE_REFERER)?;
+    }
+    let pages = fetch_sse_etfs_with_progress(client, cache, |_, _| {})?;
     Ok(ExchangeSecurityFetchReport {
         datasets_fetched: stocks.len() + 1,
         pages_fetched: stocks.len() + pages,

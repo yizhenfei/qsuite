@@ -14,6 +14,9 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
+# calamine 0.26 uses the ZipFile API from zip 2.4.
+zip = { version = "~2.4.2", default-features = false }
+calamine = { version = "0.26", features = ["dates"] }
 arrow-array = "60"
 arrow-schema = "60"
 encoding_rs = "0.8"

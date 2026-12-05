@@ -150,21 +150,23 @@ impl RawCache {
         if force || segment_end >= cutoff_date {
             return false;
         }
-        let Ok(meta) = self.read_meta(rel_path) else {
-            return false;
-        };
-        let Ok(dt) = DateTime::parse_from_rfc3339(&meta.fetched_at) else {
-            return false;
-        };
-        let Some(beijing) = FixedOffset::east_opt(BEIJING_OFFSET_SECS) else {
-            return false;
-        };
-        let local = dt.with_timezone(&beijing);
-        let Ok(fetched_date) =
-            TradeDate::from_ymd(local.year(), local.month() as u8, local.day() as u8)
-        else {
-            return false;
-        };
-        fetched_date > segment_end && self.is_valid(rel_path)
+        self.fetched_beijing_date(rel_path)
+            .is_some_and(|date| date > segment_end)
+            && self.is_valid(rel_path)
+    }
+
+    pub fn is_fresh_on(&self, rel_path: &str, min_date: TradeDate, force: bool) -> bool {
+        !force
+            && self
+                .fetched_beijing_date(rel_path)
+                .is_some_and(|date| date >= min_date)
+            && self.is_valid(rel_path)
+    }
+
+    fn fetched_beijing_date(&self, rel_path: &str) -> Option<TradeDate> {
+        let meta = self.read_meta(rel_path).ok()?;
+        let dt = DateTime::parse_from_rfc3339(&meta.fetched_at).ok()?;
+        let local = dt.with_timezone(&FixedOffset::east_opt(BEIJING_OFFSET_SECS)?);
+        TradeDate::from_ymd(local.year(), local.month() as u8, local.day() as u8).ok()
     }
 }

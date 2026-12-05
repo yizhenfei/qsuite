@@ -308,7 +308,11 @@ fn raw_cache_integrity_and_frozen_skip_logic() {
     };
 
     // Fetched after segment_end (2026-01-02 > 2025-12-31) -> frozen skip = true.
-    write_fetched_at("2026-01-02T00:00:00Z");
+    write_fetched_at("2026-01-01T16:00:00Z");
+    assert!(cache.is_fresh_on(rel_1990, d("2026-01-01"), false));
+    assert!(cache.is_fresh_on(rel_1990, d("2026-01-02"), false));
+    assert!(!cache.is_fresh_on(rel_1990, d("2026-01-03"), false));
+    assert!(!cache.is_fresh_on(rel_1990, d("2026-01-02"), true));
     assert!(cache.should_skip_frozen(rel_1990, d("2025-12-31"), d("2026-12-04"), false));
     assert!(!cache.should_skip_frozen(rel_1990, d("2025-12-31"), d("2026-12-04"), true));
     assert!(!cache.should_skip_frozen(rel_1990, d("2026-12-31"), d("2026-12-04"), false));
@@ -324,6 +328,7 @@ fn raw_cache_integrity_and_frozen_skip_logic() {
         .unwrap();
     f.write_all(b"x").unwrap();
     assert!(!cache.is_valid(rel_1990));
+    assert!(!cache.is_fresh_on(rel_1990, d("2025-06-10"), false));
     assert!(matches!(
         cache.read_verified(rel_1990),
         Err(IngestError::RawIntegrityMismatch { .. })
@@ -417,7 +422,32 @@ fn http_client_retries_status_and_rate_limit() {
         calls[0]
             .1
             .iter()
-            .any(|(k, v)| k == "User-Agent" && v.contains("QSuite"))
+            .any(|(k, v)| k == "User-Agent" && v.contains("Mozilla/5.0"))
     );
     assert!(calls[0].1.iter().any(|(k, v)| k == "X-Test" && v == "1"));
+}
+
+#[test]
+fn http_client_reports_completion_for_default_mock_transport() {
+    let url = "https://example.test/body";
+    let mock = Arc::new(MockTransport::new(vec![resp(url, 200, b"abc")]));
+    let count = Arc::new(AtomicU64::new(0));
+    let observed = count.clone();
+    let client = HttpClient::with_transport(HttpConfig::default(), mock).with_download_progress(
+        Arc::new(move |p| {
+            assert_eq!(
+                p,
+                qsuite_ingest::DownloadProgress {
+                    url,
+                    downloaded: 3,
+                    total: Some(3),
+                    bytes_per_sec: 0,
+                    finished: true,
+                }
+            );
+            observed.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    assert_eq!(client.get_bytes(url, &[]).unwrap().body, b"abc");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
 }

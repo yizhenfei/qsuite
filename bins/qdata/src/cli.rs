@@ -25,7 +25,7 @@ impl Dataset {
     }
 }
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(name = "qdata", version, about = "QSuite historical market data CLI")]
 pub struct Cli {
     #[arg(long, global = true, env = "QSUITE_DATA_ROOT", default_value = DEFAULT_DATA_ROOT)]
@@ -42,7 +42,7 @@ pub struct CutoffArgs {
     pub until: Option<TradeDate>,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub enum Command {
     /// Download raw source data.
     Fetch {

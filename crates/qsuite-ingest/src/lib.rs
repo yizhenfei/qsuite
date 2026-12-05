@@ -16,7 +16,7 @@ pub use calendar::{
     parse_sohu_dates, parse_szse_month, parse_tencent_dates, reconcile_calendar,
 };
 pub use error::IngestError;
-pub use http::{HttpClient, HttpConfig, HttpResponse, HttpTransport};
+pub use http::{DownloadProgress, HttpClient, HttpConfig, HttpResponse, HttpTransport};
 pub use quorum::{QuorumOutcome, QuorumPolicy, SourceVote, resolve_quorum};
 pub use raw_cache::{RawCache, RawMeta};
 pub use security::*;

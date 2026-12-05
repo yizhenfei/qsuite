@@ -182,11 +182,13 @@
 
 - **数据源组合**：
   1. **上交所官网**（`query.sse.com.cn`）：`COMMON_SSE_CP_GPJCTPZ_GPLB_GP_L`（主板/科创板在市与终止上市 A 股列表）及 `FUND_LIST`（`fundType=00` 场内 ETF 列表）。
-  2. **深交所官网**（`szse.cn/api/report/ShowReport/data`）：`1110`（在市 A 股）、`1793_ssgs`（终止上市 A 股）、`1105 tab1`（在市 ETF）与 `1105 tab2`（20% 涨跌幅限制基金）。
-  3. **东方财富 & 新浪财经**：东财数据中心 `RPT_F10_BASIC_ORGINFO`（A 股全市场基础档案与上市日期）及天天基金 `fundcode_search.js`（含历史/清盘 ETF 目录）；新浪 `Market_Center.getHQNodeData`（在市股票与 ETF 列表）、逐只股票 `vCI_CorpInfo` 概况页（补齐第三源上市日期）与按需补抓的 `CaihuiFundInfoService.getFundInfo`（识别分类不明 ETF 的 `T+0` 跨境/债券/黄金商品/货币属性及双创 20% 涨跌幅属性）。
-- **表决与清洗规则**：
-  - 证券池取沪深交易所官方在市与终止上市名录并集，并与门户退市板块交叉核对防止遗漏早年退市/吸收合并证券；手工或常量注册 `000300.SH` 指数基础档案。
-  - `list_date` 与 `delist_date` 优先在交易所官方记录、东财、新浪间执行 `2/3` 表决；早年退市股若门户缺失，以交易所官方记录兜底并记审计日志。
+  2. **深交所官网**（`szse.cn/api/report/ShowReport?SHOWTYPE=xlsx`）：单次全量导出 `1110 tab1`（在市 A 股）、`1793_ssgs tab2`（终止上市 A 股）、`1105 tab1`（在市 ETF）与 `1105 tab2`（20% 涨跌幅限制基金），共 4 次请求并设置 `1000ms` 限流。
+  3. **东方财富 & 新浪财经**：东财数据中心 `RPT_F10_BASIC_ORGINFO`（A 股全市场基础档案与上市日期）及天天基金 `fundcode_search.js`（含历史/清盘 ETF 目录）；新浪财经个股概况页 `vCI_CorpInfo` 改为按需补抓（仅当交易所与东财 `list_date` 冲突、任一源缺失或退市股需核验 `delist_date` 时抓取，主同步链路不再拉取不含上市日期的 `Market_Center.getHQNodeData` 列表）及按需补抓的 `CaihuiFundInfoService.getFundInfo`（提取 `fxsytz` 首句与 `tzfw` 显式跨境/商品关键词，识别分类不明 ETF 的 `T+0` 属性与双创 20% 涨跌幅属性）。
+  4. **搜狐股票历史行情**（`q.stock.sohu.com/hisHq`）：对“天天基金历史目录存在但沪深交易所当前在市列表缺失”的清盘/退市 ETF 候选逐只按需补抓一次全生命周期日线（命中 `RawCache` 后跳过），提取首尾交易日推断 `(list_date, delist_date = last_trade.next_day())`；从未成交的无效候选记录 `SpecialRuleApplied` 后跳过。
+- **表决、缓存与清洗规则**：
+  - 9 份交易所与东财列表在 `fetch` 阶段启用同日缓存复用（`RawCache::is_fresh_on`：北京时间抓取日期 `>= cutoff_date` 且通过 SHA-256 校验，除非指定 `--force`），同时按数据集（`list`）与分页（`list_page`）实时向标准输出汇报进度。
+  - 证券池取沪深交易所官方在市与终止上市名录并集，并与门户退市板块及清盘 ETF 目录交叉核对；内置常量注册 `000300.SH` 沪深 300 指数基础档案（`list_date = 2005-04-08`）。
+  - `list_date` 与 `delist_date` 优先在交易所官方记录、东财、新浪间执行 `2/3` 表决；仅获两票且交易所官方记录与东财/新浪冲突时，以交易所官方记录仲裁并写入 `DiscrepancyResolved` 审计日志；早年退市股若门户缺失以交易所官方记录单源兜底，清盘 ETF 以搜狐历史行情推断日期单源兜底并记录 `SingleSourceFallback`。
   - `tick_size`、`min_order_qty`、`order_qty_step`、`settlement_cycle`、`fee_type` 根据 `security_type`、`board` 与核实后的 ETF 资产类别确定性生成。
 
 #### 3. `IndexDailyBar` 与 `IndexConstituent`（`000300.SH` 沪深300）

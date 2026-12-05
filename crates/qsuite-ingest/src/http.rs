@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -6,12 +7,12 @@ use ureq::Agent;
 
 use crate::error::IngestError;
 
-const DEFAULT_TIMEOUT_SECS: u64 = 15;
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MAX_RETRIES: u32 = 3;
-const DEFAULT_BASE_BACKOFF_MS: u64 = 300;
+const DEFAULT_BASE_BACKOFF_MS: u64 = 1000;
 const DEFAULT_MIN_DOMAIN_INTERVAL_MS: u64 = 200;
 const DEFAULT_MAX_BODY_BYTES: u64 = 32 * 1024 * 1024;
-const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (compatible; QSuite/0.1)";
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const HTTP_OK_MIN: u16 = 200;
 const HTTP_OK_MAX: u16 = 299;
 const RETRYABLE_HTTP_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
@@ -49,9 +50,107 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+/// Transfer statistics for the response body, measured in decoded bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress<'a> {
+    pub url: &'a str,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub bytes_per_sec: u64,
+    pub finished: bool,
+}
+
 /// Low-level HTTP GET transport abstraction enabling deterministic offline tests.
 pub trait HttpTransport: Send + Sync {
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError>;
+
+    fn get_with_progress(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        on_progress: &mut dyn FnMut(DownloadProgress<'_>),
+    ) -> Result<HttpResponse, IngestError> {
+        let resp = self.get(url, headers)?;
+        let len = resp.body.len() as u64;
+        on_progress(DownloadProgress {
+            url,
+            downloaded: len,
+            total: Some(len),
+            bytes_per_sec: 0,
+            finished: true,
+        });
+        Ok(resp)
+    }
+}
+
+fn read_body_with_progress(
+    url: &str,
+    mut reader: impl Read,
+    mut total: Option<u64>,
+    max_body_bytes: u64,
+    emit_interval: Duration,
+    on_progress: &mut dyn FnMut(DownloadProgress<'_>),
+) -> Result<Vec<u8>, IngestError> {
+    let error = |detail| IngestError::Http {
+        url: url.to_owned(),
+        detail,
+    };
+    if let Some(t) = total.filter(|&t| t > max_body_bytes) {
+        return Err(error(format!(
+            "content length {t} exceeds limit {max_body_bytes}"
+        )));
+    }
+    let started = Instant::now();
+    let mut last_emit = started;
+    let mut window_start = started;
+    let mut window_bytes = 0_u64;
+    let mut downloaded = 0_u64;
+    let mut buf = [0_u8; 16 * 1024];
+    let mut body = Vec::new();
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(error(e.to_string())),
+        };
+        downloaded += n as u64;
+        if downloaded > max_body_bytes {
+            return Err(error(format!(
+                "downloaded {downloaded} bytes exceeds limit {max_body_bytes}"
+            )));
+        }
+        body.extend_from_slice(&buf[..n]);
+        if total.is_some_and(|t| downloaded > t) {
+            total = None;
+        }
+        window_bytes += n as u64;
+        let now = Instant::now();
+        if now.duration_since(last_emit) >= emit_interval {
+            let elapsed_ms = now.duration_since(window_start).as_millis().max(1);
+            on_progress(DownloadProgress {
+                url,
+                downloaded,
+                total,
+                bytes_per_sec: (u128::from(window_bytes) * 1000 / elapsed_ms) as u64,
+                finished: false,
+            });
+            last_emit = now;
+            if elapsed_ms >= 500 {
+                window_start = now;
+                window_bytes = 0;
+            }
+        }
+    }
+    let total_ms = started.elapsed().as_millis().max(1);
+    on_progress(DownloadProgress {
+        url,
+        downloaded,
+        total,
+        bytes_per_sec: (u128::from(downloaded) * 1000 / total_ms) as u64,
+        finished: true,
+    });
+    Ok(body)
 }
 
 struct UreqTransport {
@@ -59,16 +158,26 @@ struct UreqTransport {
     max_body_bytes: u64,
 }
 
-impl HttpTransport for UreqTransport {
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+impl UreqTransport {
+    fn request(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<ureq::http::Response<ureq::Body>, IngestError> {
         let mut req = self.agent.get(url);
         for &(k, v) in headers {
             req = req.header(k, v);
         }
-        let mut resp = req.call().map_err(|e| IngestError::Http {
+        req.call().map_err(|e| IngestError::Http {
             url: url.to_owned(),
             detail: e.to_string(),
-        })?;
+        })
+    }
+}
+
+impl HttpTransport for UreqTransport {
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+        let mut resp = self.request(url, headers)?;
         let status = resp.status().as_u16();
         let body = resp
             .body_mut()
@@ -85,12 +194,50 @@ impl HttpTransport for UreqTransport {
             body,
         })
     }
+
+    fn get_with_progress(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        on_progress: &mut dyn FnMut(DownloadProgress<'_>),
+    ) -> Result<HttpResponse, IngestError> {
+        let mut resp = self.request(url, headers)?;
+        let encoded = resp
+            .headers()
+            .get("Content-Encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|enc| !enc.is_empty() && !enc.eq_ignore_ascii_case("identity"));
+        let total = if encoded {
+            None
+        } else {
+            resp.headers()
+                .get("Content-Length")
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+        };
+        let body = read_body_with_progress(
+            url,
+            resp.body_mut().as_reader(),
+            total,
+            self.max_body_bytes,
+            Duration::from_millis(150),
+            on_progress,
+        )?;
+        Ok(HttpResponse {
+            url: url.to_owned(),
+            status: resp.status().as_u16(),
+            body,
+        })
+    }
 }
+
+type ProgressCallback = Arc<dyn Fn(DownloadProgress<'_>) + Send + Sync>;
 
 /// Blocking HTTP client with exponential backoff retries and per-host pacing.
 pub struct HttpClient {
     transport: Arc<dyn HttpTransport>,
     config: HttpConfig,
+    download_progress: Option<ProgressCallback>,
     domain_intervals: HashMap<String, Duration>,
     next_allowed: Mutex<HashMap<String, Instant>>,
 }
@@ -99,7 +246,10 @@ impl HttpClient {
     /// Creates an `HttpClient` backed by `ureq`.
     pub fn new(config: HttpConfig) -> Self {
         let agent: Agent = Agent::config_builder()
-            .timeout_global(Some(config.timeout))
+            .timeout_connect(Some(config.timeout))
+            .timeout_recv_response(Some(config.timeout))
+            .timeout_per_read(Some(config.timeout))
+            .timeout_per_write(Some(config.timeout))
             .http_status_as_error(false)
             .build()
             .into();
@@ -115,9 +265,16 @@ impl HttpClient {
         Self {
             transport,
             config,
+            download_progress: None,
             domain_intervals: HashMap::new(),
             next_allowed: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Registers a callback for download progress on each request attempt.
+    pub fn with_download_progress(mut self, callback: ProgressCallback) -> Self {
+        self.download_progress = Some(callback);
+        self
     }
 
     /// Overrides the minimum interval between requests to a specific lowercase `host`.
@@ -174,7 +331,13 @@ impl HttpClient {
 
         for attempt in 0..=self.config.max_retries {
             self.wait_for_domain_slot(&host);
-            match self.transport.get(url, &all_headers) {
+            let result = if let Some(cb) = &self.download_progress {
+                self.transport
+                    .get_with_progress(url, &all_headers, &mut |p| cb(p))
+            } else {
+                self.transport.get(url, &all_headers)
+            };
+            match result {
                 Ok(resp) if (HTTP_OK_MIN..=HTTP_OK_MAX).contains(&resp.status) => {
                     return Ok(resp);
                 }
@@ -204,5 +367,59 @@ impl HttpClient {
             std::thread::sleep(self.config.base_backoff * factor);
         }
         unreachable!("retry loop always returns on final attempt")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_progress_tracks_chunks_and_downgrades_short_totals() {
+        let input = vec![5; 16385];
+        for (initial, final_total) in [
+            (Some(16385), Some(16385)),
+            (None, None),
+            (Some(16384), None),
+        ] {
+            let mut events = Vec::new();
+            let body = read_body_with_progress(
+                "test",
+                input.as_slice(),
+                initial,
+                16385,
+                Duration::ZERO,
+                &mut |p| {
+                    assert_eq!(p.url, "test");
+                    events.push((p.downloaded, p.total, p.finished));
+                },
+            )
+            .unwrap();
+            assert_eq!(body, input);
+            assert_eq!(
+                events,
+                [
+                    (16384, initial, false),
+                    (16385, final_total, false),
+                    (16385, final_total, true)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_lengths_and_chunks_are_rejected() {
+        for (total, detail) in [
+            (Some(3), "content length 3 exceeds limit 2"),
+            (None, "downloaded 3 bytes exceeds limit 2"),
+        ] {
+            let result =
+                read_body_with_progress("test", &b"abc"[..], total, 2, Duration::ZERO, &mut |_| {
+                    panic!("unexpected progress")
+                });
+            assert!(
+                matches!(result, Err(IngestError::Http { url, detail: msg }) if url == "test" && msg == detail)
+            );
+        }
     }
 }
