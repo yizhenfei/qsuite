@@ -13,10 +13,12 @@ use crate::calendar::{
     write_trading_calendar_parquet,
 };
 use crate::error::StoreError;
+use crate::index::*;
 use crate::manifest::{
     CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, TableEntry, hash_and_size_file,
     immutable_rel_path,
 };
+use qsuite_core::{IndexConstituent, IndexDailyBar};
 
 use crate::security_info::{
     SECURITY_INFO_TABLE_STEM, read_security_info_parquet, validate_security_info_table,
@@ -126,6 +128,53 @@ fn sweep_unreferenced_parquet(
         report.reclaimed_bytes += meta.len();
     }
     Ok(())
+}
+
+macro_rules! index_table_methods {
+    ($field:ident, $row:ty, $stem:ident, $read:ident, $verify:ident, $publish:ident,
+     $decode:ident, $write:ident, $validate:ident, $stage:ident) => {
+        pub fn $read(&self) -> Result<Vec<$row>, StoreError> {
+            let manifest = self.read_manifest()?;
+            let entry = manifest.tables.$field.ok_or_else(|| missing_table($stem))?;
+            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            $decode(&self.root.join(entry.path))
+        }
+
+        pub fn $verify(&self) -> Result<Vec<$row>, StoreError> {
+            let manifest = self.verify_manifest_files()?;
+            let entry = manifest.tables.$field.as_ref();
+            let entry = entry.ok_or_else(|| missing_table($stem))?;
+            let rows = $decode(&self.root.join(&entry.path))?;
+            if rows.len() as u64 != entry.row_count {
+                let message = format!("{} row_count {} != {}", $stem, rows.len(), entry.row_count);
+                return Err(StoreError::InvariantViolation(message));
+            }
+            let (calendar, securities) = self.index_references(&manifest)?;
+            $validate(&rows, &calendar, &securities)?;
+            Ok(rows)
+        }
+
+        fn $stage(
+            session: &mut PublishSession<'_>,
+            manifest: &mut Manifest,
+            calendar: &TradingCalendar,
+            securities: &[SecurityInfo],
+            rows: &[$row],
+        ) -> Result<(), StoreError> {
+            $validate(rows, calendar, securities)?;
+            manifest.tables.$field =
+                Some(session.stage_file(DATA_DIR, $stem, rows.len() as u64, |p| $write(p, rows))?);
+            Ok(())
+        }
+
+        pub fn $publish(&self, rows: &[$row]) -> Result<Manifest, StoreError> {
+            self.publish_with_refs(|s, m, c, refs| Self::$stage(s, m, c, refs, rows))
+        }
+    };
+}
+
+fn missing_table(name: &str) -> StoreError {
+    StoreError::InvariantViolation(format!("{name} missing from manifest"))
 }
 
 impl DataStore {
@@ -308,7 +357,14 @@ impl DataStore {
 
     pub fn read_security_info(&self) -> Result<Vec<SecurityInfo>, StoreError> {
         let manifest = self.read_manifest()?;
-        let entry = security_info_entry(&manifest)?;
+        self.read_security_from_manifest(&manifest)
+    }
+
+    fn read_security_from_manifest(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<Vec<SecurityInfo>, StoreError> {
+        let entry = security_info_entry(manifest)?;
         verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
         read_security_info_parquet(&self.root.join(&entry.path))
     }
@@ -344,6 +400,69 @@ impl DataStore {
         )?);
         manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         session.commit(manifest)
+    }
+
+    fn index_references(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<(TradingCalendar, Vec<SecurityInfo>), StoreError> {
+        Ok((
+            self.read_calendar_from_manifest(manifest)?,
+            self.read_security_from_manifest(manifest)?,
+        ))
+    }
+
+    fn publish_with_refs(
+        &self,
+        stage: impl FnOnce(
+            &mut PublishSession<'_>,
+            &mut Manifest,
+            &TradingCalendar,
+            &[SecurityInfo],
+        ) -> Result<(), StoreError>,
+    ) -> Result<Manifest, StoreError> {
+        let mut session = self.begin_publish()?;
+        let mut manifest = self.read_manifest()?;
+        let (calendar, securities) = self.index_references(&manifest)?;
+        stage(&mut session, &mut manifest, &calendar, &securities)?;
+        manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        session.commit(manifest)
+    }
+
+    index_table_methods!(
+        index_daily_bar,
+        IndexDailyBar,
+        INDEX_DAILY_BAR_TABLE_STEM,
+        read_index_daily_bar,
+        verify_index_daily_bar,
+        publish_index_daily_bar,
+        read_index_daily_bar_parquet,
+        write_index_daily_bar_parquet,
+        validate_index_daily_bars_against_refs,
+        stage_bars
+    );
+    index_table_methods!(
+        index_constituent,
+        IndexConstituent,
+        INDEX_CONSTITUENT_TABLE_STEM,
+        read_index_constituent,
+        verify_index_constituent,
+        publish_index_constituent,
+        read_index_constituent_parquet,
+        write_index_constituent_parquet,
+        validate_index_constituents_against_refs,
+        stage_constituents
+    );
+
+    pub fn publish_index_tables(
+        &self,
+        bars: &[IndexDailyBar],
+        constituents: &[IndexConstituent],
+    ) -> Result<Manifest, StoreError> {
+        self.publish_with_refs(|session, manifest, calendar, securities| {
+            Self::stage_bars(session, manifest, calendar, securities, bars)?;
+            Self::stage_constituents(session, manifest, calendar, securities, constituents)
+        })
     }
 
     /// Reclaims unreferenced immutable Parquet files and stale `.staging/` runs older than `min_age`.

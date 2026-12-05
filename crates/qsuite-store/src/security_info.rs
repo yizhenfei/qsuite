@@ -102,7 +102,15 @@ pub fn write_security_info_parquet(path: &Path, rows: &[SecurityInfo]) -> Result
         strings(|r| SettlementCycle::option_to_parquet_str(r.settlement_cycle)),
         strings(|r| FeeType::option_to_parquet_str(r.fee_type)),
     ];
-    let schema = Arc::new(schema());
+    write_columns(path, schema(), columns)
+}
+
+pub(crate) fn write_columns(
+    path: &Path,
+    schema: Schema,
+    columns: Vec<ArrayRef>,
+) -> Result<(), StoreError> {
+    let schema = Arc::new(schema);
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
@@ -114,18 +122,21 @@ pub fn write_security_info_parquet(path: &Path, rows: &[SecurityInfo]) -> Result
     Ok(())
 }
 
-fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T, StoreError> {
+pub(crate) fn column<'a, T: Array + 'static>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> Result<&'a T, StoreError> {
     batch
         .column_by_name(name)
         .and_then(|a| a.as_any().downcast_ref())
         .ok_or_else(|| StoreError::InvariantViolation(format!("invalid column {name}")))
 }
 
-fn optional<A: ArrayAccessor>(array: A, index: usize) -> Option<A::Item> {
+pub(crate) fn optional<A: ArrayAccessor>(array: A, index: usize) -> Option<A::Item> {
     array.is_valid(index).then(|| array.value(index))
 }
 
-fn decode(batch: &RecordBatch, rows: &mut Vec<SecurityInfo>) -> Result<(), StoreError> {
+fn check_required_columns(batch: &RecordBatch) -> Result<(), StoreError> {
     for (field, array) in batch.schema().fields().iter().zip(batch.columns()) {
         if !field.is_nullable() && array.null_count() != 0 {
             return Err(StoreError::InvariantViolation(format!(
@@ -134,6 +145,10 @@ fn decode(batch: &RecordBatch, rows: &mut Vec<SecurityInfo>) -> Result<(), Store
             )));
         }
     }
+    Ok(())
+}
+
+fn decode(batch: &RecordBatch, rows: &mut Vec<SecurityInfo>) -> Result<(), StoreError> {
     let ids = column::<StringArray>(batch, COL_SECURITY_ID)?;
     let types = column::<StringArray>(batch, COL_SECURITY_TYPE)?;
     let exchanges = column::<StringArray>(batch, COL_EXCHANGE)?;
@@ -171,17 +186,28 @@ fn decode(batch: &RecordBatch, rows: &mut Vec<SecurityInfo>) -> Result<(), Store
 }
 
 pub fn read_security_info_parquet(path: &Path) -> Result<Vec<SecurityInfo>, StoreError> {
+    read_rows(path, schema(), decode, validate_security_info_table)
+}
+
+pub(crate) fn read_rows<T>(
+    path: &Path,
+    schema: Schema,
+    decode: impl Fn(&RecordBatch, &mut Vec<T>) -> Result<(), StoreError>,
+    validate: impl Fn(&[T]) -> Result<(), StoreError>,
+) -> Result<Vec<T>, StoreError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-    if builder.schema().fields() != schema().fields() {
+    if builder.schema().fields() != schema.fields() {
         return Err(StoreError::InvariantViolation(format!(
-            "unexpected security_info schema: {:?}",
+            "unexpected parquet schema: {:?}",
             builder.schema()
         )));
     }
     let mut rows = Vec::new();
     for batch in builder.build()? {
-        decode(&batch?, &mut rows)?;
+        let batch = batch?;
+        check_required_columns(&batch)?;
+        decode(&batch, &mut rows)?;
     }
-    validate_security_info_table(&rows)?;
+    validate(&rows)?;
     Ok(rows)
 }

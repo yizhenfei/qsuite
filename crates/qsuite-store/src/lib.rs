@@ -21,3 +21,6 @@ pub use store::{
 
 mod security_info;
 pub use security_info::*;
+
+mod index;
+pub use index::*;

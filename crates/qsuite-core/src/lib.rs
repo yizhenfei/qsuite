@@ -20,3 +20,6 @@ pub use security::{SECURITY_CODE_LEN, SecurityId};
 
 pub mod security_info;
 pub use security_info::*;
+
+pub mod index;
+pub use index::*;

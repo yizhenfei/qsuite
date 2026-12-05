@@ -9,6 +9,10 @@ pub enum CoreError {
     InvalidSecurityId(String),
     /// Security metadata or trading rules are inconsistent.
     InvalidSecurityInfo(String),
+    /// Index daily bar violates a price or turnover invariant.
+    InvalidIndexDailyBar(String),
+    /// Invalid index membership or effective interval.
+    InvalidIndexConstituent(String),
     /// Unrecognized controlled enum Parquet literal.
     InvalidEnumValue { kind: &'static str, value: String },
     /// Malformed decimal text or invalid scale constraint.
@@ -27,6 +31,8 @@ impl fmt::Display for CoreError {
             Self::InvalidDate(m) => write!(f, "invalid date: {m}"),
             Self::InvalidSecurityId(m) => write!(f, "invalid security id: {m}"),
             Self::InvalidSecurityInfo(m) => write!(f, "invalid security info: {m}"),
+            Self::InvalidIndexDailyBar(m) => write!(f, "invalid index daily bar: {m}"),
+            Self::InvalidIndexConstituent(m) => write!(f, "invalid index constituent: {m}"),
             Self::InvalidEnumValue { kind, value } => write!(f, "invalid {kind} value: {value:?}"),
             Self::InvalidDecimal(m) => write!(f, "invalid decimal: {m}"),
             Self::DecimalOverflow => f.write_str("decimal arithmetic overflow"),
