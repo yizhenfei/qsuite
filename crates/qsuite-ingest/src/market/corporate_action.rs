@@ -127,8 +127,17 @@ pub fn reconcile_and_check_corporate_actions(
         };
         if let Some(events) = by_date.remove(&date) {
             let events = consolidate(events);
-            let prev = previous
-                .ok_or_else(|| invalid(format!("missing previous close for event {key}")))?;
+            let Some(prev) = previous else {
+                special(
+                    audit.as_deref_mut(),
+                    "corporate_action",
+                    &key,
+                    "ignore_first_day_event",
+                    events.len(),
+                )?;
+                previous = Some(b.close);
+                continue;
+            };
             let mut matches = Vec::new();
             for e in &events {
                 let Some(standard) = e.reference(prev, Decimal::ONE) else {
@@ -157,6 +166,25 @@ pub fn reconcile_and_check_corporate_actions(
             }
             matches.sort_by_key(|(_, support, error)| (std::cmp::Reverse(support.len()), *error));
             let Some((chosen, sources, error)) = matches.first() else {
+                let distinct_sources = events
+                    .iter()
+                    .map(|e| e.source.as_str())
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                if b.trade_status == TradeStatus::Trading
+                    && (b.pre_close - prev).abs() < tolerance
+                    && distinct_sources == 1
+                {
+                    special(
+                        audit.as_deref_mut(),
+                        "corporate_action",
+                        &key,
+                        "discard_misdated_single_source_event",
+                        format!("{}: {:?}", events[0].source, events[0].terms()),
+                    )?;
+                    previous = Some(b.close);
+                    continue;
+                }
                 return Err(failed(
                     audit,
                     "corporate_action",

@@ -489,3 +489,48 @@ fn build_verify_and_incremental_freeze() {
     assert!(build_market_tables(&store, end, true, None).is_err());
     assert_eq!(store.verify_daily_bar().unwrap().len(), 4);
 }
+
+#[test]
+fn ignores_listing_day_and_falsified_single_source_misdated_events() {
+    let tmp = Temp::new();
+    let mut log = AuditLog::create(&tmp.0, "misdated").unwrap();
+    let d0 = d("1991-04-03");
+    let d1 = d("1991-04-04");
+    let d2 = d("1991-05-02");
+    let mut bars = [
+        clean(d0, 49.into()),
+        clean(d1, 49.into()),
+        CleanMarketBar {
+            pre_close: n("34.79"),
+            ..clean(d2, n("34.79"))
+        },
+    ];
+    let true_event = RawCorporateActionEvent {
+        source: "eastmoney_det".into(),
+        cash_dividend_per_unit: n("0.3"),
+        bonus_ratio: n("0.4"),
+        ..event(d2)
+    };
+    let first_day_misdated = RawCorporateActionEvent {
+        source: "sina".into(),
+        ex_date: d0,
+        ..true_event.clone()
+    };
+    let non_gap_misdated = RawCorporateActionEvent {
+        source: "sina".into(),
+        ex_date: d1,
+        ..true_event.clone()
+    };
+    let actions = reconcile_and_check_corporate_actions(
+        &stock(),
+        &mut bars,
+        &[first_day_misdated, non_gap_misdated, true_event],
+        Some(&mut log),
+    )
+    .unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].ex_date, d2);
+    let audit = fs::read_to_string(log.path()).unwrap();
+    assert!(audit.contains("ignore_first_day_event"));
+    assert!(audit.contains("discard_misdated_single_source_event"));
+}
