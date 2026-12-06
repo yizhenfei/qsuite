@@ -420,6 +420,22 @@ pub fn check_and_apply_corporate_actions(
         } else {
             sec.tick_size()
         };
+        if let Some(reset) = ExchangeReferencePriceReset::for_day(id, date) {
+            let has_action = events_by_date.remove(&date).is_some();
+            let prev = reset
+                .check(previous, b.pre_close, b.trade_status, has_action)
+                .map_err(|e| failed(audit.as_deref_mut(), "daily_bar", &key, &e.to_string()))?;
+            let (pre_close, announcement) = (b.pre_close, reset.announcement);
+            special(
+                audit.as_deref_mut(),
+                "daily_bar",
+                &key,
+                ExchangeReferencePriceReset::RULE,
+                format!("previous close {prev}, pre_close {pre_close} ({announcement})"),
+            )?;
+            previous = Some(b.close);
+            continue;
+        }
         if let Some(ev) = events_by_date.remove(&date) {
             let prev = previous
                 .ok_or_else(|| invalid(format!("missing previous close for event {key}")))?;

@@ -71,41 +71,14 @@ fn live_sina() {
 }
 #[test]
 #[ignore]
-fn live_legu() {
-    let nodes = parse_legu_overview(&live(
-        &format!("{LEGU_BASE}/sw-industry-overview"),
-        "https://legulegu.com/",
+fn live_f10() {
+    let (pages, rows) = parse_industry_f10_page(&live(
+        &f10_orginfo_page_url(1),
+        "https://data.eastmoney.com/",
     ))
     .unwrap();
-    assert_eq!(nodes.len(), 31);
-    let node = nodes.iter().find(|n| n.name == "银行").unwrap();
-    let rows = parse_legu_components(
-        &live(
-            &format!("{LEGU_BASE}/index-composition?industryCode={}", node.code),
-            "https://legulegu.com/",
-        ),
-        node,
-    )
-    .unwrap();
-    assert!(
-        rows.iter()
-            .any(|r| r.security_id.to_string() == "601166.SH" && r.effective_date.is_some())
-    );
-    println!("Legulegu 31 sectors, {} banks", rows.len());
-}
-#[test]
-#[ignore]
-fn live_f10() {
-    for (code, sector) in [("600001.SH", "钢铁"), ("000003.SZ", "房地产")] {
-        let id = code.parse().unwrap();
-        let (em, _) = parse_industry_f10(
-            &live(&f10_industry_url(id), "https://data.eastmoney.com/"),
-            id,
-        )
-        .unwrap();
-        assert!(em.starts_with(sector));
-        println!("F10 {code} {em}");
-    }
+    assert!(pages >= 10);
+    assert!(!rows.is_empty());
 }
 
 #[path = "support/industry.rs"]
@@ -192,7 +165,7 @@ fn vote_history_fallback_and_gaps() {
         (Some("1993-01-01"), Sector, Sw, "银行"),
         (Some("1993-01-01"), Industry, Sw, "股份制银行Ⅱ"),
         (None, Sector, Sina, " 银行Ⅰ "),
-        (None, Sector, Legu, "房地产"),
+        (None, Sector, Eastmoney, "房地产"),
         (None, Industry, Sina, "城商行Ⅱ"),
     ] {
         inputs.observations.push(Observation {
@@ -298,6 +271,64 @@ fn raw_fetch_build_cache_and_force() {
 }
 
 #[test]
+fn optional_baostock_session_error_preserves_strict_cache_validation() {
+    let path = "industry/baostock_industry.json";
+    let tmp = Temp::new();
+    let cache = RawCache::new(&tmp.0);
+    let http = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(fixtures::IndustrySources),
+    );
+    let refs = [stock("600000.SH"), stock("600001.SH")];
+    let day = d("2024-01-01");
+    let mut skipped = None;
+    fetch_industry_raw_with_progress(
+        &http,
+        &mut || {
+            Err(IngestError::Parse {
+                source: "baostock".into(),
+                detail: "10001011".into(),
+            })
+        },
+        &cache,
+        &refs,
+        day,
+        false,
+        |progress| {
+            if progress.rel_path == path {
+                skipped = Some(progress.skipped);
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(skipped, Some(true));
+    assert!(!cache.data_path(path).exists() && !cache.meta_path(path).exists());
+    let mut audit = AuditLog::create(&tmp.0, "build").unwrap();
+    let rows = prepare_security_industry(&cache, &refs, day, Some(&mut audit)).unwrap();
+    assert_eq!(rows.len(), refs.len());
+    let log = fs::read_to_string(audit.path()).unwrap();
+    assert!(log.contains(r#""rule":"optional_baostock_csrc_absent""#));
+
+    cache.write(path, "baostock://fixture", 200, b"[]").unwrap();
+    fs::write(cache.data_path(path), b"corrupt").unwrap();
+    let assert_integrity_error = || {
+        assert!(matches!(
+            prepare_security_industry(&cache, &refs, day, None),
+            Err(IngestError::RawIntegrityMismatch { path: actual, .. }) if actual == path
+        ));
+    };
+    assert_integrity_error();
+    fs::remove_file(cache.data_path(path)).unwrap();
+    assert_integrity_error();
+    fs::write(cache.data_path(path), b"[]").unwrap();
+    fs::remove_file(cache.meta_path(path)).unwrap();
+    assert_integrity_error();
+}
+
+#[test]
 fn catalog_sizes_and_paged_memberships() {
     use serde_json::json;
     for (count, level) in [
@@ -329,6 +360,10 @@ fn catalog_sizes_and_paged_memberships() {
                 )
             } else if url == sina_components_url("sw_yx", 2) {
                 json!([{"symbol":"sh600000"}])
+            } else if url == f10_orginfo_page_url(1) {
+                json!({"result":{"pages":2,"data":[{"SECUCODE":"600000.SH","EM2016":"钢铁-钢铁-普钢"}]}})
+            } else if url == f10_orginfo_page_url(2) {
+                json!({"result":{"pages":2,"data":[{"SECUCODE":"600001.SH","EM2016":"钢铁-钢铁-普钢"}]}})
             } else {
                 return fixtures::IndustrySources.get(url, h);
             };
@@ -349,7 +384,7 @@ fn catalog_sizes_and_paged_memberships() {
         },
         Arc::new(Paged),
     );
-    let refs = [stock("600000.SH")];
+    let refs = [stock("600000.SH"), stock("600001.SH")];
     let date = d("2024-01-01");
     fetch_industry_raw(
         &http,
@@ -363,8 +398,12 @@ fn catalog_sizes_and_paged_memberships() {
     assert!(
         cache.is_valid("industry/sina/sw_yx_2.json") && cache.is_valid("industry/sw/801780_2.json")
     );
-    assert_eq!(
-        prepare_security_industry(&cache, &refs, date, None).unwrap()[0].industry,
-        "股份制银行"
-    );
+    assert!(cache.is_valid("industry/f10/orginfo_2.json"));
+    let mut audit = AuditLog::create(&tmp.0, "build").unwrap();
+    let rows = prepare_security_industry(&cache, &refs, date, Some(&mut audit)).unwrap();
+    assert_eq!(rows[0].industry, "股份制银行");
+    assert_eq!(rows[1].industry, "普钢");
+    let log = fs::read_to_string(audit.path()).unwrap();
+    assert!(log.contains(r#""dissenting_source":"eastmoney""#));
+    assert!(log.contains(r#""source":"eastmoney.EM2016""#));
 }

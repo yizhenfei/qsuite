@@ -228,6 +228,117 @@ fn intervals_denoise_merger_gap_and_readmission() {
     assert_eq!(log.matches("single_source_fallback").count(), 3);
 }
 #[test]
+fn historical_replacements_use_their_effective_dates_through_each_cutoff() {
+    let april_old = ["000406.SZ", "000866.SZ", "000956.SZ"];
+    let april_new = ["000793.SZ", "600271.SH", "000869.SZ"];
+    let may_old = ["600832.SH", "601299.SH"];
+    let may_new = ["000738.SZ", "300003.SZ"];
+    let fourth_old = "600002.SH";
+    let fourth_new = "600627.SH";
+    let mut securities = refs(
+        [
+            april_old.as_slice(),
+            &april_new,
+            &may_old,
+            &may_new,
+            &[fourth_old, fourth_new, A],
+        ]
+        .concat()
+        .iter()
+        .map(|code| code.parse().unwrap()),
+    );
+    for (outgoing, date) in [
+        (april_old.as_slice(), "2006-04-21"),
+        (&[fourth_old], "2006-04-24"),
+        (may_old.as_slice(), "2015-05-20"),
+    ] {
+        let outgoing = codes(outgoing);
+        for sec in &mut securities {
+            if outgoing.contains(&sec.security_id) {
+                sec.delist_date = Some(d(date));
+            }
+        }
+    }
+    let dates = [
+        "2006-04-17",
+        "2006-04-20",
+        "2006-04-21",
+        "2006-04-24",
+        "2015-05-18",
+        "2015-05-19",
+        "2015-05-20",
+        "2015-05-21",
+        "2015-05-22",
+        "2015-05-25",
+    ];
+    let cal = calendar(&dates);
+    let frames = [
+        snap(dates[0], &[&april_old[..], &[fourth_old, A]].concat()),
+        snap(dates[3], &[&april_new[..], &[fourth_new, A]].concat()),
+        snap(dates[4], &[&may_old[..], &[A]].concat()),
+        snap(dates[8], &[&may_old[..], &[A]].concat()),
+        snap(dates[9], &[&may_new[..], &[A]].concat()),
+    ];
+    let reconcile = |securities: &[SecurityInfo], cutoff| {
+        reconcile_index_constituents(
+            id(),
+            csi300_list_date(),
+            &cal,
+            securities,
+            &frames,
+            &[],
+            None,
+            &[],
+            cutoff,
+            None,
+        )
+        .unwrap()
+    };
+    let expected = [
+        [&april_old[..], &[fourth_old, A]].concat(),
+        [&april_old[..], &[fourth_old, A]].concat(),
+        [&april_new[..], &[fourth_old, A]].concat(),
+        [&april_new[..], &[fourth_new, A]].concat(),
+        [&may_old[..], &[A]].concat(),
+        [&may_old[..], &[A]].concat(),
+        vec![A],
+        [&may_new[..], &[A]].concat(),
+        [&may_new[..], &[A]].concat(),
+        [&may_new[..], &[A]].concat(),
+    ];
+    let active = |rows: &[IndexConstituent], date| {
+        rows.iter()
+            .filter(|row| row.is_active_on(date))
+            .map(|row| row.security_id)
+            .collect::<BTreeSet<_>>()
+    };
+    let full = reconcile(&securities, d(dates[9]));
+    for (day, expected) in dates.into_iter().zip(expected) {
+        let day = d(day);
+        assert_eq!(active(&full, day), codes(&expected), "full build on {day}");
+        assert_eq!(
+            active(&reconcile(&securities, day), day),
+            codes(&expected),
+            "cutoff on {day}"
+        );
+    }
+    for (outgoing, day) in [
+        (april_old.as_slice(), dates[2]),
+        (may_old.as_slice(), dates[6]),
+    ] {
+        for stock in codes(outgoing) {
+            let row = full.iter().find(|row| row.security_id == stock).unwrap();
+            assert_eq!(row.out_date, Some(d(day)), "{stock}");
+        }
+    }
+    securities.retain(|sec| sec.security_id != april_new[0].parse().unwrap());
+    assert_eq!(
+        active(&reconcile(&securities, d(dates[2])), d(dates[2])),
+        codes(&[fourth_old, A])
+    );
+}
+
+#[test]
 fn cache_backfill_official_override_and_atomic_publish() {
     let tmp = Temp::new("publish");
     let store = &tmp.0;

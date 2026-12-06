@@ -15,12 +15,8 @@ impl HttpTransport for IndustrySources {
             || url == sina_components_url("sw2_480300", 1)
         {
             r#"[{"symbol":"sh600000"},{"symbol":"bj920001"}]"#
-        } else if url == format!("{LEGU_BASE}/sw-industry-overview") {
-            r#"<div class="lg-industries-item" id="801780.SI"><span class="lg-industries-item-number">银行(1)</span></div>"#
-        } else if url == format!("{LEGU_BASE}/index-composition?industryCode=801780.SI") {
-            r#"<table><tr data-stock-code="600000.SH" class="index-basic-composition-item"><td>1</td><td>600000.SH</td><td>A</td><td>1990-12-19</td><td> <a>银行</a> </td></tr></table>"#
-        } else if url == f10_industry_url("600001.SH".parse().unwrap()) {
-            r#"{"result":{"data":[{"SECUCODE":"600001.SH","EM2016":"钢铁-钢铁-普钢","INDUSTRYCSRC1":null}]}}"#
+        } else if url == f10_orginfo_page_url(1) {
+            r#"{"result":{"pages":1,"data":[{"SECUCODE":"600000.SH","EM2016":"金融-银行-股份制与城商行","INDUSTRYCSRC1":"金融业-货币金融服务"},{"SECUCODE":"600001.SH","EM2016":"钢铁-钢铁-普钢","INDUSTRYCSRC1":null},{"SECUCODE":"920001.BJ","EM2016":"机械-通用设备","INDUSTRYCSRC1":null}]}}"#
         } else {
             return Err(IngestError::InvalidUrl(url.into()));
         };

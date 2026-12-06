@@ -188,6 +188,46 @@ impl CorporateAction {
     }
 }
 
+pub struct ExchangeReferencePriceReset {
+    previous_close: Decimal,
+    pre_close: Decimal,
+    pub announcement: &'static str,
+}
+
+impl ExchangeReferencePriceReset {
+    pub const RULE: &str = "exchange_reference_price_reset";
+
+    pub fn for_day(security_id: SecurityId, date: TradeDate) -> Option<Self> {
+        let security = (security_id.exchange(), security_id.code());
+        (date.to_ymd() == (2014, 6, 16) && security == (Exchange::Sse, "600401"))
+            .then(|| Self {
+                previous_close: Decimal::new(735, 2),
+                pre_close: Decimal::new(795, 2),
+                announcement: "临2014-076 p. 1 https://static.cninfo.com.cn/finalpage/2014-06-14/64137120.PDF",
+            })
+    }
+
+    pub fn check(
+        &self,
+        previous_close: Option<Decimal>,
+        pre_close: Decimal,
+        trade_status: TradeStatus,
+        has_corporate_action: bool,
+    ) -> Result<Decimal, CoreError> {
+        let expected = (self.previous_close, self.pre_close, TradeStatus::Trading);
+        let detail = match (has_corporate_action, previous_close) {
+            (true, _) => "exchange reference price reset requires no corporate action".into(),
+            (_, None) => "missing previous close for exchange reference price reset".into(),
+            (_, Some(prev)) if (prev, pre_close, trade_status) == expected => return Ok(prev),
+            (_, Some(prev)) => format!(
+                "exchange reference price reset requires Trading, previous close {} and pre_close {}. Found {trade_status}, previous close {prev} and pre_close {pre_close}",
+                self.previous_close, self.pre_close,
+            ),
+        };
+        Err(CoreError::InvalidDailyBar(detail))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailyBar {
     pub security_id: SecurityId,
@@ -248,6 +288,35 @@ impl DailyBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_reference_price_reset_requires_exact_facts() {
+        let id = "600401.SH".parse().unwrap();
+        let day: TradeDate = "2014-06-16".parse().unwrap();
+        let reset = ExchangeReferencePriceReset::for_day(id, day).unwrap();
+        let prev = Decimal::new(735, 2);
+        let pre = Decimal::new(795, 2);
+        let trading = TradeStatus::Trading;
+        assert_eq!(reset.check(Some(prev), pre, trading, false), Ok(prev));
+        for (prev, pre, status, has_action) in [
+            (None, pre, trading, false),
+            (Some(Decimal::new(736, 2)), pre, trading, false),
+            (Some(prev), Decimal::new(794, 2), trading, false),
+            (Some(prev), prev, trading, false),
+            (Some(prev), pre, TradeStatus::Suspended, false),
+            (Some(prev), pre, trading, true),
+        ] {
+            assert!(reset.check(prev, pre, status, has_action).is_err());
+        }
+        for (id, date) in [
+            (id, day.prev_day().unwrap()),
+            (id, day.next_day().unwrap()),
+            ("600402.SH".parse().unwrap(), day),
+            ("600401.SZ".parse().unwrap(), day),
+        ] {
+            assert!(ExchangeReferencePriceReset::for_day(id, date).is_none());
+        }
+    }
 
     #[test]
     fn etf_split_accepts_nav_and_both_dividend_bases() {

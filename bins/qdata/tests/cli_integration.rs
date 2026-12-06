@@ -532,19 +532,20 @@ reason = "测试自定义补丁目录加载"
     );
     let before = store.read_manifest().unwrap();
     fs::write(
-        store.raw_dir().join("industry/legu/overview.html"),
+        store.raw_dir().join("industry/f10/orginfo_1.json"),
         b"truncated",
     )
     .unwrap();
     let err = run(&["build", "--until", until]).unwrap_err();
-    assert!(err.contains("industry/legu/overview.html"), "{err}");
+    assert!(err.contains("industry/f10/orginfo_1.json"), "{err}");
     assert_eq!(store.read_manifest().unwrap(), before);
 }
 
 #[test]
-fn offline_default_sync_publishes_seven_tables() {
+fn offline_default_sync_publishes_seven_tables_and_build_failure_is_atomic() {
     use qsuite_ingest::{
-        BaoStockTransport, SSE_STOCK_MAIN_URL, em_orginfo_page_url, sina_corp_info_url,
+        AuditEvent, AuditRecord, BaoStockTransport, RawCache, SSE_STOCK_MAIN_URL,
+        em_orginfo_page_url, sina_corp_info_url,
     };
     struct Sources;
     impl HttpTransport for Sources {
@@ -645,9 +646,10 @@ fn offline_default_sync_publishes_seven_tables() {
         },
         Arc::new(Sources),
     );
+    let until = "2006-01-04";
     let mut out = vec![];
     qdata::run_with_transports(
-        cli(tmp.path(), &["sync", "--until", "2006-01-04"]),
+        cli(tmp.path(), &["sync", "--until", until]),
         now(),
         &http,
         &mut || Ok(Box::new(Bao)),
@@ -667,7 +669,8 @@ fn offline_default_sync_publishes_seven_tables() {
             && output.contains("[verify] snapshot table daily_bar ok")
     );
     let store = DataStore::new(tmp.path());
-    let t = store.read_manifest().unwrap().tables;
+    let mut manifest = store.read_manifest().unwrap();
+    let t = &manifest.tables;
     assert!(
         t.trading_calendar.is_some()
             && t.security_info.is_some()
@@ -678,4 +681,62 @@ fn offline_default_sync_publishes_seven_tables() {
             && t.security_industry.is_some()
     );
     assert_eq!(store.verify_security_industry().unwrap().len(), 2);
+    assert_eq!(manifest.latest_trade_date, until);
+
+    let cache = RawCache::new(store.raw_dir());
+    let published_paths = || {
+        let mut paths = Vec::new();
+        for dir in [store.data_dir(), store.daily_bar_dir(), store.staging_dir()] {
+            paths.extend(
+                fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        }
+        paths.sort();
+        paths
+    };
+    for (with_industry, path) in [
+        (true, "industry/sina/nodes.json"),
+        (false, "industry/sw/sector_1.json"),
+    ] {
+        if !with_industry {
+            manifest.tables.security_industry = None;
+            fs::write(
+                store.manifest_path(),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+        fs::remove_file(cache.data_path(path)).unwrap();
+        fs::remove_file(cache.meta_path(path)).unwrap();
+        let before = fs::read(store.manifest_path()).unwrap();
+        let paths_before = published_paths();
+        let mut out = vec![];
+        let err = qdata::run_with_transports(
+            cli(tmp.path(), &["build", "--until", until]),
+            now(),
+            &http,
+            &mut || panic!("offline build should not open BaoStock"),
+            &mut out,
+        )
+        .unwrap_err();
+        assert!(err.contains(path), "{err}");
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("[build] index cutoff="), "{output}");
+        assert!(!output.contains("[build] market"), "{output}");
+        assert_eq!(fs::read(store.manifest_path()).unwrap(), before);
+        assert_eq!(published_paths(), paths_before);
+        assert!(fs::read_dir(store.logs_dir()).unwrap().any(|entry| {
+            fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<AuditRecord>(line).unwrap())
+                .any(|record| {
+                    matches!(record.event, AuditEvent::RunFinished {
+                        command, ok: false, error: Some(error), ..
+                    } if command == "build" && error == err)
+                })
+        }));
+    }
 }

@@ -37,6 +37,36 @@ trade_date = "2019-08-02"
 reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
 
 [[drop]]
+security_id = "000509.SZ"
+trade_date = "2014-01-09"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "000509.SZ"
+trade_date = "2014-01-10"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "000509.SZ"
+trade_date = "2014-01-13"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "000616.SZ"
+trade_date = "2007-11-12"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "000616.SZ"
+trade_date = "2007-11-13"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600097.SH"
+trade_date = "2000-05-09"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
 security_id = "600168.SH"
 trade_date = "2003-11-18"
 reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
@@ -49,6 +79,31 @@ reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行�
 [[drop]]
 security_id = "600273.SH"
 trade_date = "2003-11-18"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600401.SH"
+trade_date = "2007-04-23"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600401.SH"
+trade_date = "2007-04-24"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600401.SH"
+trade_date = "2007-04-25"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600401.SH"
+trade_date = "2007-04-26"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600401.SH"
+trade_date = "2007-04-27"
 reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
 
 [[drop]]
@@ -69,6 +124,86 @@ reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行�
 [[drop]]
 security_id = "600537.SH"
 trade_date = "2003-11-18"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600633.SH"
+trade_date = "1999-12-27"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600633.SH"
+trade_date = "1999-12-28"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600633.SH"
+trade_date = "1999-12-29"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600633.SH"
+trade_date = "1999-12-30"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600633.SH"
+trade_date = "2000-01-04"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600633.SH"
+trade_date = "2000-01-05"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600633.SH"
+trade_date = "2000-01-06"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600681.SH"
+trade_date = "2007-04-30"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600837.SH"
+trade_date = "1999-12-27"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600837.SH"
+trade_date = "1999-12-28"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600837.SH"
+trade_date = "1999-12-29"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600837.SH"
+trade_date = "1999-12-30"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600837.SH"
+trade_date = "2000-01-04"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600837.SH"
+trade_date = "2000-01-05"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600837.SH"
+trade_date = "2000-01-06"
+reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
+
+[[drop]]
+security_id = "600898.SH"
+trade_date = "2010-02-26"
 reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
 
 [[drop]]
@@ -497,6 +632,12 @@ pre_close = "2.71"
 reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
+security_id = "000509.SZ"
+trade_date = "2014-01-14"
+pre_close = "14.01"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
+
+[[override]]
 security_id = "000515.SZ"
 trade_date = "2000-02-25"
 open = "5.91"
@@ -504,6 +645,12 @@ high = "5.91"
 low = "5.91"
 close = "5.91"
 reason = "早期 PT 特别转让股周五集合竞价日 BaoStock 四价冻结失真，按新浪与搜狐一致记录修正真实成交价"
+
+[[override]]
+security_id = "000517.SZ"
+trade_date = "2002-06-28"
+pre_close = "18.6"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
 
 [[override]]
 security_id = "000518.SZ"
@@ -543,6 +690,15 @@ security_id = "000609.SZ"
 trade_date = "2007-01-29"
 pre_close = "11.4"
 reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
+
+[[override]]
+security_id = "000616.SZ"
+trade_date = "2007-11-09"
+pre_close = "20.31"
+volume = 0
+amount = "0"
+trade_status = "Suspended"
+reason = "全天零成交停牌日 BaoStock 误标为正常交易，经多源历史行情交叉核实修正为全天停牌"
 
 [[override]]
 security_id = "000629.SZ"
@@ -1302,6 +1458,18 @@ trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
 
 [[override]]
+security_id = "000748.SZ"
+trade_date = "2002-05-28"
+pre_close = "9.76"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
+
+[[override]]
+security_id = "000796.SZ"
+trade_date = "1998-01-05"
+pre_close = "16.96"
+reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
+
+[[override]]
 security_id = "000796.SZ"
 trade_date = "1998-12-01"
 pre_close = "25.02"
@@ -1317,6 +1485,18 @@ reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按
 security_id = "000796.SZ"
 trade_date = "1999-12-07"
 pre_close = "12.07"
+reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
+
+[[override]]
+security_id = "000796.SZ"
+trade_date = "2000-06-07"
+pre_close = "14.08"
+reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
+
+[[override]]
+security_id = "000796.SZ"
+trade_date = "2001-06-05"
+pre_close = "12.87"
 reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
 
 [[override]]
@@ -1344,10 +1524,46 @@ trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
 
 [[override]]
+security_id = "000979.SZ"
+trade_date = "2008-10-24"
+close = "3.39"
+volume = 187800
+amount = "637796"
+reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按新浪与搜狐一致记录补齐完整日线"
+
+[[override]]
+security_id = "001872.SZ"
+trade_date = "2012-09-10"
+pre_close = "9.07"
+open = "9.01"
+high = "9.17"
+low = "9.01"
+close = "9.1"
+volume = 1111509
+amount = "10118543.43"
+trade_status = "Trading"
+is_st = false
+reason = "换码继承原代码历史行情时尾盘数据截断，按原代码官方收盘价与成交量额补齐"
+
+[[override]]
 security_id = "001872.SZ"
 trade_date = "2017-10-24"
 close = "26.5"
 volume = 5788950
+reason = "换码继承原代码历史行情时尾盘数据截断，按原代码官方收盘价与成交量额补齐"
+
+[[override]]
+security_id = "001914.SZ"
+trade_date = "2012-09-10"
+pre_close = "3.97"
+open = "3.99"
+high = "4.06"
+low = "3.95"
+close = "4.01"
+volume = 6054740
+amount = "24279569.28"
+trade_status = "Trading"
+is_st = false
 reason = "换码继承原代码历史行情时尾盘数据截断，按原代码官方收盘价与成交量额补齐"
 
 [[override]]
@@ -1855,6 +2071,20 @@ amount = "198482900"
 reason = "BaoStock 当日成交额字段采集错乱，按新浪与搜狐一致行情修正真实成交量额"
 
 [[override]]
+security_id = "302132.SZ"
+trade_date = "2012-09-10"
+pre_close = "13.58"
+open = "13.41"
+high = "14.09"
+low = "13.4"
+close = "13.97"
+volume = 843787
+amount = "11717439.4"
+trade_status = "Trading"
+is_st = false
+reason = "换码继承原代码历史行情时尾盘数据截断，按原代码官方收盘价与成交量额补齐"
+
+[[override]]
 security_id = "510010.SH"
 trade_date = "2009-12-31"
 pre_close = "0.979"
@@ -2051,6 +2281,12 @@ volume = 149000
 amount = "3560755"
 trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
+
+[[override]]
+security_id = "600039.SH"
+trade_date = "2007-01-08"
+pre_close = "4.9"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
 security_id = "600052.SH"
@@ -2698,6 +2934,12 @@ trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
 
 [[override]]
+security_id = "600095.SH"
+trade_date = "2006-07-28"
+pre_close = "2.93"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
+
+[[override]]
 security_id = "600096.SH"
 trade_date = "1998-10-26"
 pre_close = "8.95"
@@ -2726,6 +2968,19 @@ volume = 91340
 amount = "803652"
 trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
+
+[[override]]
+security_id = "600097.SH"
+trade_date = "2000-05-08"
+pre_close = "16.16"
+open = "17"
+high = "17"
+low = "17"
+close = "17"
+volume = 15000
+amount = "255000"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
 
 [[override]]
 security_id = "600098.SH"
@@ -2936,6 +3191,12 @@ volume = 271388
 amount = "2346959"
 trade_status = "Trading"
 reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
+
+[[override]]
+security_id = "600167.SH"
+trade_date = "2007-03-26"
+pre_close = "8.27"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
 security_id = "600171.SH"
@@ -3358,6 +3619,12 @@ pre_close = "16.3"
 reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
+security_id = "600295.SH"
+trade_date = "2001-07-11"
+pre_close = "21.46"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
+
+[[override]]
 security_id = "600296.SH"
 trade_date = "2003-11-17"
 open = "8.84"
@@ -3592,6 +3859,18 @@ trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
 
 [[override]]
+security_id = "600333.SH"
+trade_date = "2006-12-22"
+pre_close = "5.43"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
+
+[[override]]
+security_id = "600335.SH"
+trade_date = "2006-12-08"
+pre_close = "6.05"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
+
+[[override]]
 security_id = "600337.SH"
 trade_date = "2003-11-17"
 open = "8.57"
@@ -3718,6 +3997,12 @@ trade_status = "Trading"
 reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
 
 [[override]]
+security_id = "600378.SH"
+trade_date = "2006-11-09"
+pre_close = "6.17"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
+
+[[override]]
 security_id = "600380.SH"
 trade_date = "2003-11-17"
 open = "9.78"
@@ -3788,6 +4073,19 @@ security_id = "600397.SH"
 trade_date = "2006-08-30"
 pre_close = "6.03"
 reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
+
+[[override]]
+security_id = "600401.SH"
+trade_date = "2007-04-20"
+pre_close = "8.16"
+open = "8.42"
+high = "8.98"
+low = "8.42"
+close = "8.98"
+volume = 27485189
+amount = "243473939"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
 
 [[override]]
 security_id = "600406.SH"
@@ -3920,6 +4218,12 @@ volume = 574717
 amount = "3345433"
 trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
+
+[[override]]
+security_id = "600467.SH"
+trade_date = "2006-06-06"
+pre_close = "9.56"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
 security_id = "600468.SH"
@@ -4267,6 +4571,12 @@ reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺�
 
 [[override]]
 security_id = "600515.SH"
+trade_date = "2002-09-05"
+pre_close = "13.39"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
+
+[[override]]
+security_id = "600515.SH"
 trade_date = "2003-11-17"
 open = "4.29"
 high = "4.5"
@@ -4366,6 +4676,12 @@ volume = 44700
 amount = "387693"
 trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
+
+[[override]]
+security_id = "600561.SH"
+trade_date = "2006-04-26"
+pre_close = "4.03"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
 security_id = "600565.SH"
@@ -4504,6 +4820,12 @@ volume = 59685989
 amount = "453999888"
 trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
+
+[[override]]
+security_id = "600596.SH"
+trade_date = "2006-04-11"
+pre_close = "13.21"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
 security_id = "600597.SH"
@@ -9521,9 +9843,10 @@ reason = "上交所早期历史日线成交量额面值口径或 BaoStock 千元
 [[override]]
 security_id = "600602.SH"
 trade_date = "1992-03-09"
+pre_close = "925"
 volume = 101
 amount = "93000"
-reason = "上交所 1990—1993 年股票按百元/五十元/十元面值挂牌交易但源端成交量按拆细后一元面值折算，还原为当日实际面值成交张数"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
 
 [[override]]
 security_id = "600602.SH"
@@ -16354,6 +16677,12 @@ reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按
 
 [[override]]
 security_id = "600607.SH"
+trade_date = "1995-08-18"
+pre_close = "8.15"
+reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
+
+[[override]]
+security_id = "600607.SH"
 trade_date = "1996-05-21"
 pre_close = "6.24"
 reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
@@ -16372,6 +16701,12 @@ reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按
 
 [[override]]
 security_id = "600607.SH"
+trade_date = "1998-05-04"
+pre_close = "16.58"
+reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
+
+[[override]]
+security_id = "600607.SH"
 trade_date = "1999-07-23"
 pre_close = "18.39"
 reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
@@ -16380,6 +16715,12 @@ reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按
 security_id = "600607.SH"
 trade_date = "2000-05-15"
 pre_close = "19.5"
+reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
+
+[[override]]
+security_id = "600607.SH"
+trade_date = "2001-05-16"
+pre_close = "14.9"
 reason = "除权除息日 BaoStock 对前收盘参考价发生重复扣减，按上交所官方日线、搜狐前收及实施公告还原真实除权参考价"
 
 [[override]]
@@ -17512,6 +17853,12 @@ reason = "上交所 1990—1993 年股票按百元/五十元/十元面值挂牌�
 
 [[override]]
 security_id = "600608.SH"
+trade_date = "1993-05-24"
+pre_close = "10.01"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
+
+[[override]]
+security_id = "600608.SH"
 trade_date = "1993-09-08"
 volume = 89900
 amount = "785000"
@@ -18195,6 +18542,12 @@ trade_date = "1992-12-09"
 volume = 449030
 amount = "45552000"
 reason = "上交所 1990—1993 年股票按百元/五十元/十元面值挂牌交易但源端成交量按拆细后一元面值折算，还原为当日实际面值成交张数"
+
+[[override]]
+security_id = "600609.SH"
+trade_date = "1992-12-28"
+pre_close = "7.56"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
 
 [[override]]
 security_id = "600610.SH"
@@ -21998,6 +22351,12 @@ amount = "33828"
 reason = "上交所早期历史日线成交量额面值口径或 BaoStock 千元单位转录偏差，按上交所官方日线及搜狐百元精度核实修正"
 
 [[override]]
+security_id = "600616.SH"
+trade_date = "1997-07-22"
+pre_close = "8.04"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
+
+[[override]]
 security_id = "600617.SH"
 trade_date = "1992-10-13"
 volume = 219940
@@ -24147,6 +24506,19 @@ reason = "早期 PT 特别转让股周五集合竞价日 BaoStock 四价冻结�
 
 [[override]]
 security_id = "600633.SH"
+trade_date = "1999-12-24"
+pre_close = "7.49"
+open = "7.12"
+high = "7.12"
+low = "7.12"
+close = "7.12"
+volume = 60600
+amount = "431472"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
+
+[[override]]
+security_id = "600633.SH"
 trade_date = "2000-01-07"
 open = "7.3"
 high = "7.3"
@@ -24810,6 +25182,12 @@ volume = 69000
 amount = "481026"
 trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
+
+[[override]]
+security_id = "600644.SH"
+trade_date = "2007-01-05"
+pre_close = "5.5"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
 security_id = "600645.SH"
@@ -41895,6 +42273,12 @@ trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
 
 [[override]]
+security_id = "600678.SH"
+trade_date = "1994-01-17"
+pre_close = "11.09"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
+
+[[override]]
 security_id = "600679.SH"
 trade_date = "2003-11-17"
 open = "18.98"
@@ -41921,6 +42305,7 @@ reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺�
 [[override]]
 security_id = "600681.SH"
 trade_date = "2007-04-20"
+pre_close = "6.12"
 open = "6.42"
 high = "6.43"
 low = "6.25"
@@ -41928,11 +42313,25 @@ close = "6.43"
 volume = 4410650
 amount = "28202045"
 trade_status = "Trading"
-reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
+
+[[override]]
+security_id = "600681.SH"
+trade_date = "2007-04-24"
+pre_close = "6.17"
+open = "6.08"
+high = "6.08"
+low = "5.86"
+close = "5.86"
+volume = 9704371
+amount = "57114524"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
 
 [[override]]
 security_id = "600681.SH"
 trade_date = "2007-04-25"
+pre_close = "5.86"
 open = "5.61"
 high = "6.15"
 low = "5.57"
@@ -41940,11 +42339,25 @@ close = "6.15"
 volume = 10881512
 amount = "64549713"
 trade_status = "Trading"
-reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
+
+[[override]]
+security_id = "600681.SH"
+trade_date = "2007-04-27"
+pre_close = "6.45"
+open = "6.5"
+high = "6.7"
+low = "6.22"
+close = "6.24"
+volume = 8134992
+amount = "52858152"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
 
 [[override]]
 security_id = "600681.SH"
 trade_date = "2007-05-09"
+pre_close = "6.2"
 open = "6.12"
 high = "6.49"
 low = "6.04"
@@ -41952,7 +42365,7 @@ close = "6.41"
 volume = 10687882
 amount = "67154819"
 trade_status = "Trading"
-reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
 
 [[override]]
 security_id = "600683.SH"
@@ -41977,6 +42390,12 @@ volume = 403080
 amount = "3705598"
 trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
+
+[[override]]
+security_id = "600688.SH"
+trade_date = "1994-04-04"
+pre_close = "2.63"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
 
 [[override]]
 security_id = "600689.SH"
@@ -42031,6 +42450,12 @@ security_id = "600697.SH"
 trade_date = "1998-10-26"
 pre_close = "8.95"
 reason = "非除权正常交易日 BaoStock 前收盘价单日错记，经多源历史行情核实还原为前一日真实收盘价"
+
+[[override]]
+security_id = "600697.SH"
+trade_date = "2006-10-27"
+pre_close = "9.34"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
 security_id = "600701.SH"
@@ -42367,6 +42792,12 @@ security_id = "600757.SH"
 trade_date = "2007-04-25"
 pre_close = "3.29"
 reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
+
+[[override]]
+security_id = "600758.SH"
+trade_date = "1996-12-26"
+pre_close = "13.48"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
 
 [[override]]
 security_id = "600759.SH"
@@ -43597,6 +44028,19 @@ reason = "早期 PT 特别转让股周五集合竞价日 BaoStock 四价冻结�
 
 [[override]]
 security_id = "600837.SH"
+trade_date = "1999-12-24"
+pre_close = "5.68"
+open = "5.4"
+high = "5.4"
+low = "5.4"
+close = "5.4"
+volume = 33700
+amount = "181980"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
+
+[[override]]
+security_id = "600837.SH"
 trade_date = "2000-01-07"
 open = "5.21"
 high = "5.21"
@@ -44722,6 +45166,12 @@ reason = "全天零成交停牌日 BaoStock 误标为正常交易，经多源历
 
 [[override]]
 security_id = "600849.SH"
+trade_date = "1998-09-09"
+pre_close = "12.3"
+reason = "除权除息日 BaoStock 未同步下调前收盘参考价，按权益分派实施公告与历史除权公式还原官方除权参考价"
+
+[[override]]
+security_id = "600849.SH"
 trade_date = "2007-04-20"
 open = "14.49"
 high = "15.5"
@@ -44793,6 +45243,12 @@ trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
 
 [[override]]
+security_id = "600853.SH"
+trade_date = "2006-10-13"
+pre_close = "3.57"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
+
+[[override]]
 security_id = "600855.SH"
 trade_date = "2000-06-02"
 open = "10.12"
@@ -44827,6 +45283,12 @@ volume = 178030
 amount = "1058570"
 trade_status = "Trading"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按上交所官方日线与多源一致记录补齐完整日线"
+
+[[override]]
+security_id = "600867.SH"
+trade_date = "2006-06-07"
+pre_close = "4.53"
+reason = "股权分置改革自然除权复牌日交易所不设除权参考价，修正 BaoStock 自行折算的 pre_close 为停牌前真实收盘价"
 
 [[override]]
 security_id = "600873.SH"
@@ -45070,6 +45532,45 @@ volume = 4735263
 amount = "50326772"
 trade_status = "Trading"
 reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
+
+[[override]]
+security_id = "600898.SH"
+trade_date = "2010-02-23"
+pre_close = "6.43"
+open = "6.4"
+high = "6.41"
+low = "6.17"
+close = "6.32"
+volume = 7529981
+amount = "47313698"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
+
+[[override]]
+security_id = "600898.SH"
+trade_date = "2010-02-24"
+pre_close = "6.32"
+open = "6.31"
+high = "6.46"
+low = "6.23"
+close = "6.41"
+volume = 4929105
+amount = "31371186"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
+
+[[override]]
+security_id = "600898.SH"
+trade_date = "2010-02-25"
+pre_close = "6.41"
+open = "6.41"
+high = "6.73"
+low = "6.38"
+close = "6.63"
+volume = 10440842
+amount = "69144547"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
 
 [[override]]
 security_id = "600995.SH"

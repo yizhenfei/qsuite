@@ -31,14 +31,14 @@ pub enum IndustryLevel {
 pub enum IndustrySource {
     Sw,
     Sina,
-    Legu,
+    Eastmoney,
 }
 impl IndustrySource {
     fn name(self) -> &'static str {
         match self {
             Self::Sw => "swsresearch",
             Self::Sina => "sina",
-            Self::Legu => "legulegu",
+            Self::Eastmoney => "eastmoney",
         }
     }
 }
@@ -74,6 +74,20 @@ pub struct IndustryInputs {
 }
 
 const BAO_REL: &str = "industry/baostock_industry.json";
+
+fn read_cached(cache: &RawCache, path: &str) -> Result<Vec<u8>> {
+    cache
+        .read_verified(path)
+        .map(|(bytes, _)| bytes)
+        .map_err(|error| match error {
+            IngestError::RawIntegrityMismatch { .. } => error,
+            _ => IngestError::RawIntegrityMismatch {
+                path: path.into(),
+                detail: error.to_string(),
+            },
+        })
+}
+
 struct Request {
     path: String,
     url: String,
@@ -133,15 +147,11 @@ impl Pages<'_> {
             rel_path: &req.path,
             skipped: true,
         });
-        let (bytes, _) = self.cache.read_verified(&req.path)?;
+        let bytes = read_cached(self.cache, &req.path)?;
         parse(&bytes)
     }
 }
-fn collect(
-    securities: &[SecurityInfo],
-    cutoff: TradeDate,
-    mut pages: Pages<'_>,
-) -> Result<IndustryInputs> {
+fn collect(mut pages: Pages<'_>) -> Result<IndustryInputs> {
     let mut inputs = IndustryInputs::default();
     for (level, key, size) in [
         (IndustryLevel::Sector, "sector", 50),
@@ -211,49 +221,39 @@ fn collect(
             }
         }
     }
-    let nodes = pages.read(
-        "legulegu",
-        Request::new(
-            "legu/overview.html".into(),
-            format!("{LEGU_BASE}/sw-industry-overview"),
-            "https://legulegu.com/",
-        ),
-        parse_legu_overview,
-    )?;
-    for node in nodes {
-        let rows = pages.read(
-            "legulegu",
-            Request::new(
-                format!("legu/{}.html", node.code),
-                format!("{LEGU_BASE}/index-composition?industryCode={}", node.code),
-                "https://legulegu.com/",
-            ),
-            |bytes| parse_legu_components(bytes, &node),
-        )?;
-        inputs.observations.extend(rows);
-    }
-    let covered: BTreeSet<_> = inputs
+    let covered: BTreeSet<SecurityId> = inputs
         .observations
         .iter()
         .filter(|r| r.level == IndustryLevel::Sector)
         .map(|r| r.security_id)
         .collect();
-    for s in securities.iter().filter(|s| {
-        s.security_type == SecurityType::Stock
-            && s.list_date <= cutoff
-            && !covered.contains(&s.security_id)
-    }) {
-        let id = s.security_id;
-        let fields = pages.read(
+    for page in 1.. {
+        let (total_pages, rows) = pages.read(
             "eastmoney_f10",
             Request::new(
-                format!("f10/{id}.json"),
-                f10_industry_url(id),
+                format!("f10/orginfo_{page}.json"),
+                f10_orginfo_page_url(page),
                 "https://data.eastmoney.com/",
             ),
-            |bytes| parse_industry_f10(bytes, id),
+            parse_industry_f10_page,
         )?;
-        inputs.f10.insert(id, fields);
+        for (id, em, csrc) in rows {
+            if covered.contains(&id)
+                && let Some((sector, _)) = build::em_mapping(&em)
+            {
+                inputs.observations.push(Observation {
+                    security_id: id,
+                    source: IndustrySource::Eastmoney,
+                    level: IndustryLevel::Sector,
+                    name: sector.into(),
+                    effective_date: None,
+                });
+            }
+            inputs.f10.insert(id, (em, csrc));
+        }
+        if page >= total_pages {
+            break;
+        }
     }
     Ok(inputs)
 }
@@ -272,8 +272,8 @@ pub fn fetch_industry_raw_with_progress(
     http: &HttpClient,
     factory: &mut BaoStockFactory<'_>,
     cache: &RawCache,
-    securities: &[SecurityInfo],
-    date: TradeDate,
+    _securities: &[SecurityInfo],
+    _date: TradeDate,
     force: bool,
     mut on_progress: impl FnMut(IndustryFetchProgress<'_>),
 ) -> Result<()> {
@@ -285,10 +285,13 @@ pub fn fetch_industry_raw_with_progress(
         index: std::cell::Cell::new(0),
         on_progress: &mut on_progress,
     };
-    collect(securities, date, pages)?;
+    collect(pages)?;
     let fresh = cache.is_fresh_on(BAO_REL, today, force);
-    if !fresh {
-        let rows = factory()?.query_stock_industry(None)?;
+    let fetched = match (!fresh).then(|| factory().and_then(|mut c| c.query_stock_industry(None))) {
+        Some(Err(e)) if e.to_string().contains("10001011") => None,
+        result => result.transpose()?,
+    };
+    if let Some(rows) = &fetched {
         cache.write(
             BAO_REL,
             "baostock://query_stock_industry",
@@ -300,7 +303,7 @@ pub fn fetch_industry_raw_with_progress(
         stage: "baostock",
         index: 0,
         rel_path: BAO_REL,
-        skipped: fresh,
+        skipped: fetched.is_none(),
     });
     Ok(())
 }
@@ -308,19 +311,24 @@ pub fn prepare_security_industry(
     cache: &RawCache,
     securities: &[SecurityInfo],
     cutoff: TradeDate,
-    audit: Option<&mut crate::AuditLog>,
+    mut audit: Option<&mut crate::AuditLog>,
 ) -> Result<Vec<qsuite_core::SecurityIndustry>> {
     let mut noop = |_: IndustryFetchProgress<'_>| {};
-    let mut inputs = collect(
-        securities,
-        cutoff,
-        Pages {
-            cache,
-            fetch: None,
-            index: std::cell::Cell::new(0),
-            on_progress: &mut noop,
-        },
-    )?;
-    inputs.baostock = serde_json::from_slice(&cache.read_verified(BAO_REL)?.0)?;
+    let mut inputs = collect(Pages {
+        cache,
+        fetch: None,
+        index: std::cell::Cell::new(0),
+        on_progress: &mut noop,
+    })?;
+    if cache.data_path(BAO_REL).exists() || cache.meta_path(BAO_REL).exists() {
+        inputs.baostock = serde_json::from_slice(&read_cached(cache, BAO_REL)?)?;
+    } else if let Some(log) = audit.as_deref_mut() {
+        log.record(crate::AuditEvent::SpecialRuleApplied {
+            entity: "SecurityIndustry".into(),
+            key: BAO_REL.into(),
+            rule: "optional_baostock_csrc_absent".into(),
+            detail: "proceeding without optional BaoStock CSRC snapshot".into(),
+        })?;
+    }
     reconcile_security_industry(securities, &inputs, cutoff, audit)
 }

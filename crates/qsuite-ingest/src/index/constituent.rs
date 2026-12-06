@@ -11,6 +11,26 @@ const ENTITY: &str = "IndexConstituent";
 type Codes = BTreeSet<SecurityId>;
 type Timeline = BTreeMap<TradeDate, Codes>;
 
+type HistoricalAdjustment = ([&'static str; 3], [&'static str; 2], &'static str);
+const CSI300_ADJUSTMENTS: &[HistoricalAdjustment] = &[
+    (
+        ["2006-04-21", "2006-04-21", "2006-04-24"],
+        [
+            "000406.SZ, 000866.SZ, 000956.SZ",
+            "000793.SZ, 600271.SH, 000869.SZ",
+        ],
+        "https://www.szse.cn/disclosure/notice/t20060414_499565.html, \
+         https://finance.sina.com.cn/futuremarket/yspzs/20060706/13372710736.shtml",
+    ),
+    (
+        ["2015-05-21", "2015-05-20", "2015-05-25"],
+        ["600832.SH, 601299.SH", "000738.SZ, 300003.SZ"],
+        "https://ycgr.fcsc.com/forum/post/p.5.117831680159482, \
+         https://vip.stock.finance.sina.com.cn/corp/go.php/vII_NewestComponent/indexid/399984.phtml, \
+         https://finance.people.com.cn/stock/n/2015/0520/c67815-27028827.html",
+    ),
+];
+
 fn rule(
     log: &mut Option<&mut AuditLog>,
     key: String,
@@ -290,15 +310,6 @@ pub fn reconcile_index_constituents(
         fallback,
         &by_code,
     )?;
-    // Only changes are effective events. Repeated observations must not undo an official correction.
-    let mut last = None;
-    timeline.retain(|_, codes| {
-        if last.as_ref() == Some(codes) {
-            return false;
-        }
-        last = Some(codes.clone());
-        true
-    });
     if let Some(log) = audit.as_deref_mut() {
         audit_changes(
             index_id,
@@ -309,6 +320,66 @@ pub fn reconcile_index_constituents(
             log,
         )?;
     }
+    if index_id == crate::CSI300_INDEX_ID.parse()? {
+        let parse =
+            |codes: &str| -> Result<Codes, _> { codes.split(", ").map(str::parse).collect() };
+        for &([effective, delist, weekly], [removed, added], sources) in CSI300_ADJUSTMENTS {
+            let effective = effective.parse()?;
+            let delist = delist.parse()?;
+            if effective <= list_date
+                || effective > cutoff_date
+                || !calendar.contains(effective)
+                || !calendar.contains(delist)
+            {
+                continue;
+            }
+            let Some((&prior_date, prior)) = timeline.range(list_date..effective).next_back()
+            else {
+                continue;
+            };
+            let (out, incoming) = (parse(removed)?, parse(added)?);
+            let delists = |id| {
+                by_id
+                    .get(id)
+                    .filter(|s| s.list_date <= prior_date)
+                    .and_then(|s| s.delist_date)
+            };
+            let active = |id| {
+                by_id.get(id).is_some_and(|s| {
+                    s.list_date <= effective && s.delist_date.is_none_or(|end| effective < end)
+                })
+            };
+            if !out.is_subset(prior)
+                || !incoming.is_disjoint(prior)
+                || !out.iter().all(|id| delists(id) == Some(delist))
+                || !incoming.iter().all(active)
+            {
+                continue;
+            }
+            let prior = prior.clone();
+            timeline.entry(effective).or_insert(prior);
+            let weekly: TradeDate = weekly.parse()?;
+            for (_, codes) in timeline.range_mut(effective..weekly) {
+                codes.retain(|stock| !out.contains(stock));
+                codes.extend(&incoming);
+            }
+            let detail = format!(
+                "removed {removed}; added {added}; BaoStock weekly date {weekly}; sources: {sources}"
+            );
+            let key = format!("{index_id}/{effective}");
+            let name = "historical_constituent_effective_date";
+            rule(&mut audit, key, name, detail)?;
+        }
+    }
+    // Only changes are effective events. Repeated observations must not undo an official correction.
+    let mut last = None;
+    timeline.retain(|_, codes| {
+        if last.as_ref() == Some(codes) {
+            return false;
+        }
+        last = Some(codes.clone());
+        true
+    });
     if let Some(cs) = csindex_current.filter(|s| s.effective_date <= cutoff_date) {
         apply_current(&mut timeline, index_id, cs, &mut audit)?;
     }

@@ -282,6 +282,25 @@ pub fn prepare_market_tables_with_calendar_and_progress(
     )
 }
 
+fn expected_partition_securities(
+    seeds: &[SecuritySeed],
+    calendar: &TradingCalendar,
+    year: i32,
+    cutoff_date: TradeDate,
+) -> BTreeSet<SecurityId> {
+    let dates = calendar.dates();
+    let year_dates = &dates
+        [dates.partition_point(|d| d.year() < year)..dates.partition_point(|d| d.year() <= year)];
+    seeds
+        .iter()
+        .filter_map(|seed| {
+            let (start, end) = seed.effective_bounds(cutoff_date)?;
+            let date = year_dates.get(year_dates.partition_point(|&date| date < start))?;
+            (*date <= end).then_some(seed.security_id)
+        })
+        .collect()
+}
+
 pub fn prepare_market_tables_with_patches(
     store: &DataStore,
     cutoff_date: TradeDate,
@@ -305,19 +324,14 @@ pub fn prepare_market_tables_with_patches(
             if p.year >= calendar.last().year() || next_open.is_some_and(|d| d.year() <= p.year) {
                 continue;
             }
+            let mut previous_id = None;
             let known: BTreeSet<_> = store
                 .read_daily_bar_year(p.year)?
                 .into_iter()
                 .map(|r| r.security_id)
+                .filter(|id| previous_id.replace(*id) != Some(*id))
                 .collect();
-            let desired: BTreeSet<_> = seeds
-                .iter()
-                .filter(|s| {
-                    s.effective_year_range(cutoff_date)
-                        .is_some_and(|years| years.contains(&p.year))
-                })
-                .map(|s| s.security_id)
-                .collect();
+            let desired = expected_partition_securities(&seeds, calendar, p.year, cutoff_date);
             let is_frozen = known == desired;
             if is_frozen {
                 frozen.insert(p.year);
@@ -448,4 +462,50 @@ pub fn build_market_tables_with_patches(
         on_stage,
     )?;
     Ok((actions, years, manifest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_partition_requires_a_session_inside_the_listing_window() {
+        let date = |s: &str| s.parse::<TradeDate>().unwrap();
+        let session = date("2006-01-04");
+        let cutoff = date("2007-01-04");
+        let calendar = TradingCalendar::new(vec![
+            CALENDAR_START_DATE,
+            date("2005-12-30"),
+            session,
+            date("2006-01-09"),
+            cutoff,
+        ])
+        .unwrap();
+        let seed = |code: &str, list_date, delist_date| SecuritySeed {
+            security_id: code.parse().unwrap(),
+            security_type: SecurityType::Stock,
+            board: Board::Main,
+            list_date,
+            delist_date,
+            is_limit_20_etf: false,
+        };
+        let seeds = [
+            seed("600001.SH", date("2005-12-30"), Some(session)),
+            seed("600002.SH", session, Some(date("2006-01-05"))),
+            seed("600003.SH", date("2006-01-05"), Some(date("2006-01-09"))),
+            seed("600004.SH", date("2006-01-09"), None),
+        ];
+        assert_eq!(
+            expected_partition_securities(&seeds, &calendar, 2006, cutoff),
+            [seeds[1].security_id, seeds[3].security_id].into()
+        );
+        assert_eq!(
+            expected_partition_securities(&seeds, &calendar, 2005, cutoff),
+            [seeds[0].security_id].into()
+        );
+        assert_eq!(
+            expected_partition_securities(&seeds, &calendar, 2006, session),
+            [seeds[1].security_id].into()
+        );
+    }
 }

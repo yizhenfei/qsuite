@@ -1,20 +1,4496 @@
-# QSuite market 主源除权修正补丁集（针对东方财富分红/配股与 ETF 拆分表）
+# QSuite market 主源除权除息修正补丁集（针对东方财富主除权序列）
 #
-# 支持两类确定性修正，所有条目必填非空 reason 说明核实依据，数值统一使用字符串精确表示：
-#
-# [[drop]]
-# security_id = "000001.SZ"
-# ex_date = "1991-05-02"
-# reason = "..."
-#
-# [[upsert]]
-# security_id = "002321.SZ"
-# ex_date = "2022-01-04"
-# action_kind = "Restructuring"  # 可选：Ordinary | EtfSplit | RightsIssue | Restructuring | ShareReform
-# cash_dividend_per_unit = "0"
-# share_multiplier = "1"         # 可选：显式指定原股东无偿实得份额乘数（缺省由 1 + bonus_ratio 或 split_multiplier 推导）
-# bonus_ratio = "0"
-# rights_ratio = "0"
-# # rights_price = "5.00"        # 精度对齐 PRICE_SCALE (DECIMAL(18, 4))
-# # split_multiplier = "2.0"
-# reason = "..."
+# 本文件记录经上市公司实施公告、巨潮资讯网、上交所/深交所历史档案、新浪财经与搜狐证券
+# 交叉核实的除权事件修正项，涵盖：
+# 1. 预案未实施/已取消分红、股权登记日错记为除权日、破产重整豁免除权且原股东零获配、
+#    以及场内基金跨品种串号脏记录剔除（[[drop]]）；
+# 2. 历史老股缺失分红送配补齐、同日特别分红合并、股权分置改革对价（自然除权标 ShareReform、
+#    转增除权标 Ordinary）、破产重整非对称除权（标 Restructuring 并按原公众股东实得核定乘数）
+#    及场内 ETF 份额拆分/分红补齐（[[upsert]]）。
+
+[[drop]]
+security_id = "000001.SZ"
+ex_date = "1991-05-02"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000001.SZ"
+ex_date = "1994-07-09"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000002.SZ"
+ex_date = "1991-06-01"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000002.SZ"
+ex_date = "1991-06-08"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000003.SZ"
+ex_date = "1996-07-27"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000013.SZ"
+ex_date = "1993-06-12"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000015.SZ"
+ex_date = "1993-07-10"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000018.SZ"
+ex_date = "1994-07-06"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000020.SZ"
+ex_date = "1994-07-06"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000024.SZ"
+ex_date = "1995-08-04"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000026.SZ"
+ex_date = "1994-07-06"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000409.SZ"
+ex_date = "1996-12-27"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000419.SZ"
+ex_date = "1996-12-27"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000430.SZ"
+ex_date = "1996-12-27"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000502.SZ"
+ex_date = "1993-06-19"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000503.SZ"
+ex_date = "1993-06-12"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000507.SZ"
+ex_date = "1993-06-05"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000554.SZ"
+ex_date = "1994-01-22"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000563.SZ"
+ex_date = "1994-07-06"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000567.SZ"
+ex_date = "1994-07-06"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000620.SZ"
+ex_date = "2023-12-26"
+reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
+
+[[drop]]
+security_id = "000656.SZ"
+ex_date = "2025-09-12"
+reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
+
+[[drop]]
+security_id = "000667.SZ"
+ex_date = "2006-02-20"
+reason = "主源误将股权登记日或停牌期错日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "000711.SZ"
+ex_date = "2023-12-18"
+reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
+
+[[drop]]
+security_id = "000931.SZ"
+ex_date = "2001-08-21"
+reason = "主源误将股权登记日或停牌期错日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "002086.SZ"
+ex_date = "2023-12-29"
+reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
+
+[[drop]]
+security_id = "002157.SZ"
+ex_date = "2023-12-08"
+reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
+
+[[drop]]
+security_id = "159800.SZ"
+ex_date = "2024-12-23"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "512960.SH"
+ex_date = "2025-11-18"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "512960.SH"
+ex_date = "2026-03-17"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "512960.SH"
+ex_date = "2026-08-18"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "512960.SH"
+ex_date = "2026-09-18"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "512960.SH"
+ex_date = "2026-10-23"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "512960.SH"
+ex_date = "2026-11-20"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "515260.SH"
+ex_date = "2020-09-17"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "515260.SH"
+ex_date = "2022-01-11"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "515260.SH"
+ex_date = "2023-01-16"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "515260.SH"
+ex_date = "2024-01-12"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "515260.SH"
+ex_date = "2025-01-10"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "515260.SH"
+ex_date = "2026-01-14"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "600225.SH"
+ex_date = "2021-12-22"
+reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
+
+[[drop]]
+security_id = "600307.SH"
+ex_date = "2001-05-19"
+reason = "主源误将股权登记日或非交易日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "600781.SH"
+ex_date = "2019-07-22"
+reason = "分红或送转方案未获实施或已公告取消，经交易所监管函及后续定期报告核实剔除"
+
+[[drop]]
+security_id = "600849.SH"
+ex_date = "1998-06-01"
+reason = "主源误将股权登记日或停牌期错日记为除权日，经实施公告与盘面价格核实剔除错日记录"
+
+[[drop]]
+security_id = "603555.SH"
+ex_date = "2021-06-09"
+reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
+
+[[drop]]
+security_id = "603603.SH"
+ex_date = "2022-12-23"
+reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
+
+[[upsert]]
+security_id = "000001.SZ"
+ex_date = "1994-07-11"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.5"
+bonus_ratio = "0.5"
+rights_ratio = "0.1"
+rights_price = "5"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000002.SZ"
+ex_date = "1991-06-03"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.5"
+rights_price = "4.4"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000002.SZ"
+ex_date = "1991-06-10"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0.5"
+rights_price = "4.4"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000003.SZ"
+ex_date = "1996-07-29"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000004.SZ"
+ex_date = "1991-06-28"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.15"
+rights_ratio = "0.8"
+rights_price = "2.9"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "000005.SZ"
+ex_date = "2006-07-31"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.55"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000010.SZ"
+ex_date = "2013-07-19"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "3"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000013.SZ"
+ex_date = "1993-06-14"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.057"
+bonus_ratio = "0.2"
+rights_ratio = "0.2"
+rights_price = "7"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000015.SZ"
+ex_date = "1993-07-12"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.04"
+bonus_ratio = "0.2"
+rights_ratio = "0.2"
+rights_price = "7.5"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000018.SZ"
+ex_date = "1994-07-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.05"
+bonus_ratio = "0.1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000020.SZ"
+ex_date = "1994-07-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.12"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000024.SZ"
+ex_date = "1995-08-07"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.12"
+bonus_ratio = "0.1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000026.SZ"
+ex_date = "1994-07-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000031.SZ"
+ex_date = "2006-02-14"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000033.SZ"
+ex_date = "2006-04-13"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.62"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000036.SZ"
+ex_date = "1998-08-04"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000036.SZ"
+ex_date = "2006-03-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1.875"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000058.SZ"
+ex_date = "2006-06-14"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.08077"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000065.SZ"
+ex_date = "2005-11-11"
+action_kind = "ShareReform"
+bonus_ratio = "0.36"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000409.SZ"
+ex_date = "1996-12-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.53"
+bonus_ratio = "0.4"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000409.SZ"
+ex_date = "2017-04-24"
+action_kind = "Restructuring"
+share_multiplier = "1.1129822"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "000415.SZ"
+ex_date = "2006-06-27"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6998494"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000416.SZ"
+ex_date = "2006-08-09"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.55"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000419.SZ"
+ex_date = "1996-12-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000421.SZ"
+ex_date = "1997-05-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.18"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000425.SZ"
+ex_date = "2011-03-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.12"
+bonus_ratio = "1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000430.SZ"
+ex_date = "1996-12-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.8"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000430.SZ"
+ex_date = "2025-12-29"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000501.SZ"
+ex_date = "1996-08-14"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.05"
+bonus_ratio = "0.15"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000502.SZ"
+ex_date = "1993-06-21"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.08"
+bonus_ratio = "0.4"
+rights_ratio = "0.3"
+rights_price = "10"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000502.SZ"
+ex_date = "2007-01-10"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.51"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000503.SZ"
+ex_date = "1993-06-14"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.5"
+rights_price = "4.7"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000505.SZ"
+ex_date = "2006-08-17"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2097319"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000507.SZ"
+ex_date = "1993-06-07"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0.5"
+rights_price = "8"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000509.SZ"
+ex_date = "2014-01-14"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "2.5"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000511.SZ"
+ex_date = "2006-06-15"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.38"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000514.SZ"
+ex_date = "1993-10-25"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1"
+rights_ratio = "0.3"
+rights_price = "3.5"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "000514.SZ"
+ex_date = "2005-11-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000517.SZ"
+ex_date = "1994-03-21"
+action_kind = "RightsIssue"
+bonus_ratio = "0.5"
+rights_ratio = "0.45"
+rights_price = "3.8"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "000522.SZ"
+ex_date = "2006-04-17"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.605"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000525.SZ"
+ex_date = "2024-11-18"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.494143"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "000531.SZ"
+ex_date = "2006-02-17"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.63"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000531.SZ"
+ex_date = "2006-02-20"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.9272799"
+bonus_ratio = "0.1"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000536.SZ"
+ex_date = "2014-09-25"
+action_kind = "Restructuring"
+share_multiplier = "1.45"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "000547.SZ"
+ex_date = "2006-06-06"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.25"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000547.SZ"
+ex_date = "2006-06-08"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1327914"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000550.SZ"
+ex_date = "2018-03-27"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "2.317"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000554.SZ"
+ex_date = "1994-01-24"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.16"
+bonus_ratio = "0.2"
+rights_ratio = "0.8"
+rights_price = "5"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000563.SZ"
+ex_date = "1994-07-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000564.SZ"
+ex_date = "2021-12-31"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000566.SZ"
+ex_date = "1994-08-16"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.2"
+reason = "大股东让渡转增股份或非对称定向送转由交易所按专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "000567.SZ"
+ex_date = "1994-07-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.13"
+bonus_ratio = "0.4"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000569.SZ"
+ex_date = "2006-08-15"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.4"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000582.SZ"
+ex_date = "2014-06-03"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.517322"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000587.SZ"
+ex_date = "2011-08-18"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "2"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000589.SZ"
+ex_date = "1999-12-22"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.159097"
+rights_price = "4.8"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000609.SZ"
+ex_date = "2007-01-29"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3956249"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000610.SZ"
+ex_date = "2007-07-09"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.01"
+bonus_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000611.SZ"
+ex_date = "2006-08-02"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.55"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000615.SZ"
+ex_date = "2025-12-29"
+action_kind = "Restructuring"
+share_multiplier = "1.1"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "000616.SZ"
+ex_date = "2006-07-18"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.21"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000618.SZ"
+ex_date = "2000-01-24"
+action_kind = "RightsIssue"
+rights_ratio = "2.55"
+rights_price = "3.3"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000620.SZ"
+ex_date = "2011-06-02"
+action_kind = "ShareReform"
+bonus_ratio = "0.4"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000620.SZ"
+ex_date = "2011-07-08"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000623.SZ"
+ex_date = "2005-08-04"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.214"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000629.SZ"
+ex_date = "1998-10-29"
+action_kind = "RightsIssue"
+rights_ratio = "1.5"
+rights_price = "4.8"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000629.SZ"
+ex_date = "2005-11-07"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1538461"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000673.SZ"
+ex_date = "2007-02-15"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.68"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000680.SZ"
+ex_date = "2006-05-29"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.123062"
+bonus_ratio = "0.1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000686.SZ"
+ex_date = "2009-06-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0.1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000691.SZ"
+ex_date = "2026-01-05"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000697.SZ"
+ex_date = "2025-11-28"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000722.SZ"
+ex_date = "2012-06-15"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000725.SZ"
+ex_date = "2005-06-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.02"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000756.SZ"
+ex_date = "2018-01-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.03"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000757.SZ"
+ex_date = "2011-09-22"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000760.SZ"
+ex_date = "2006-09-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.46"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000762.SZ"
+ex_date = "2006-02-09"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.25"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000762.SZ"
+ex_date = "2006-02-10"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.320805"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000776.SZ"
+ex_date = "2010-05-07"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "2"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000780.SZ"
+ex_date = "2006-04-06"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1.10216"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000787.SZ"
+ex_date = "2007-02-09"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.9"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000793.SZ"
+ex_date = "2000-03-13"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.3"
+rights_price = "11"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000793.SZ"
+ex_date = "2026-06-22"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000796.SZ"
+ex_date = "2023-12-20"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000818.SZ"
+ex_date = "2011-01-25"
+action_kind = "Restructuring"
+share_multiplier = "1.4"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "000821.SZ"
+ex_date = "2002-01-17"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.3"
+rights_price = "5.6"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000868.SZ"
+ex_date = "2006-06-01"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.34412"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000883.SZ"
+ex_date = "2011-01-25"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.23899"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000887.SZ"
+ex_date = "2006-12-21"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "2.2"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000887.SZ"
+ex_date = "2006-12-22"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000887.SZ"
+ex_date = "2007-03-30"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "0.32665"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "000895.SZ"
+ex_date = "2007-06-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.18"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000895.SZ"
+ex_date = "2007-06-29"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2357545"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000897.SZ"
+ex_date = "2005-11-10"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.21"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000897.SZ"
+ex_date = "2005-11-11"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3814367"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000900.SZ"
+ex_date = "2006-06-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.4095926"
+bonus_ratio = "0.22"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000905.SZ"
+ex_date = "2006-10-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.8"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000905.SZ"
+ex_date = "2006-10-17"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.747"
+bonus_ratio = "0.0505"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000908.SZ"
+ex_date = "2026-03-11"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000912.SZ"
+ex_date = "2006-02-10"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.256"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000912.SZ"
+ex_date = "2006-02-13"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.512"
+bonus_ratio = "0.22"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000931.SZ"
+ex_date = "1999-08-12"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "1"
+rights_price = "5.78"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000931.SZ"
+ex_date = "2001-08-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15"
+bonus_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000953.SZ"
+ex_date = "2000-04-27"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000963.SZ"
+ex_date = "2006-11-01"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.427845"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000975.SZ"
+ex_date = "2008-01-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.01515"
+bonus_ratio = "0.48485"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000976.SZ"
+ex_date = "2006-05-31"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.894436"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000979.SZ"
+ex_date = "2006-08-02"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.75"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000981.SZ"
+ex_date = "2011-05-30"
+action_kind = "ShareReform"
+bonus_ratio = "0.3"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000981.SZ"
+ex_date = "2011-08-26"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "000981.SZ"
+ex_date = "2022-02-25"
+action_kind = "Restructuring"
+share_multiplier = "2.2291177"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "000982.SZ"
+ex_date = "2008-01-28"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000985.SZ"
+ex_date = "2006-10-13"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1273"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000985.SZ"
+ex_date = "2006-10-16"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.31995328"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "000989.SZ"
+ex_date = "2006-05-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.42369"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "000998.SZ"
+ex_date = "2006-03-14"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.7"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "002015.SZ"
+ex_date = "2011-06-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.0167613"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "002015.SZ"
+ex_date = "2015-06-26"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002016.SZ"
+ex_date = "2005-10-28"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.33011"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "002021.SZ"
+ex_date = "2023-12-29"
+action_kind = "Restructuring"
+share_multiplier = "1.75252322"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "002041.SZ"
+ex_date = "2005-11-28"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.5"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "002047.SZ"
+ex_date = "2005-11-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.11331"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "002047.SZ"
+ex_date = "2005-11-30"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3000043"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "002048.SZ"
+ex_date = "2005-11-11"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.35"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "002076.SZ"
+ex_date = "2022-12-21"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002200.SZ"
+ex_date = "2025-12-12"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002202.SZ"
+ex_date = "2010-07-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.35"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "002219.SZ"
+ex_date = "2022-06-23"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002287.SZ"
+ex_date = "2025-01-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.22"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "002321.SZ"
+ex_date = "2022-01-04"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002323.SZ"
+ex_date = "2022-01-06"
+action_kind = "Restructuring"
+share_multiplier = "2.226058"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "002326.SZ"
+ex_date = "2019-09-30"
+action_kind = "Restructuring"
+share_multiplier = "1.1206188"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "002352.SZ"
+ex_date = "2024-11-07"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.4"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "002355.SZ"
+ex_date = "2012-02-15"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.25"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "002506.SZ"
+ex_date = "2014-12-22"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002508.SZ"
+ex_date = "2024-01-10"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.5"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "002566.SZ"
+ex_date = "2012-04-18"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.2"
+bonus_ratio = "1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "002592.SZ"
+ex_date = "2015-06-02"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.106311"
+reason = "公司因部分限售或业绩承诺应补偿股份不参与分派实施差异化权益分派，按实施公告核定流通股实得每股派现金额"
+
+[[upsert]]
+security_id = "002647.SZ"
+ex_date = "2025-03-13"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002709.SZ"
+ex_date = "2026-04-29"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.2987497"
+reason = "公司因回购专户股份不参与分派实施差异化权益分派，按实施公告披露的除权除息参考价口径核定分派参数"
+
+[[upsert]]
+security_id = "002713.SZ"
+ex_date = "2025-12-30"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002742.SZ"
+ex_date = "2025-12-10"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002822.SZ"
+ex_date = "2025-12-30"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "002911.SZ"
+ex_date = "2025-02-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.25"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "002955.SZ"
+ex_date = "2025-03-31"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.281"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "002969.SZ"
+ex_date = "2024-01-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.23"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300010.SZ"
+ex_date = "2023-12-27"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300091.SZ"
+ex_date = "2026-02-12"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300093.SZ"
+ex_date = "2025-11-20"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300110.SZ"
+ex_date = "2017-05-31"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.015"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300125.SZ"
+ex_date = "2025-12-29"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300133.SZ"
+ex_date = "2025-03-06"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.02"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300159.SZ"
+ex_date = "2025-12-24"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300174.SZ"
+ex_date = "2025-01-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300209.SZ"
+ex_date = "2024-12-20"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300228.SZ"
+ex_date = "2014-04-04"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300272.SZ"
+ex_date = "2024-01-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.055"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300278.SZ"
+ex_date = "2021-12-31"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300370.SZ"
+ex_date = "2022-12-20"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300506.SZ"
+ex_date = "2025-12-22"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "300664.SZ"
+ex_date = "2024-09-04"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.06"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300750.SZ"
+ex_date = "2024-04-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "5.028"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300750.SZ"
+ex_date = "2025-01-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.23"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300755.SZ"
+ex_date = "2024-09-12"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.392"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300760.SZ"
+ex_date = "2024-11-07"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.65"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300760.SZ"
+ex_date = "2025-09-05"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.31"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "300770.SZ"
+ex_date = "2024-11-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.31"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "301187.SZ"
+ex_date = "2025-04-18"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.42"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "301548.SZ"
+ex_date = "2025-01-17"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.28"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "512960.SH"
+ex_date = "2023-03-29"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.0388"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "场内 ETF 实施现金分红除息而主源缺失，经基金分红公告与官方日线核实补齐"
+
+[[upsert]]
+security_id = "515260.SH"
+ex_date = "2025-09-15"
+action_kind = "EtfSplit"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0"
+split_multiplier = "2"
+reason = "场内 ETF 实施基金份额拆分或合并而主源缺失，经基金份额折算公告与官方日线核实补齐"
+
+[[upsert]]
+security_id = "600007.SH"
+ex_date = "2024-06-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.3"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "600016.SH"
+ex_date = "2005-10-25"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.155"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600016.SH"
+ex_date = "2005-10-26"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.30079307"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600018.SH"
+ex_date = "2005-08-22"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "1"
+bonus_ratio = "0.22"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600018.SH"
+ex_date = "2006-10-26"
+action_kind = "Restructuring"
+share_multiplier = "4.5"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600025.SH"
+ex_date = "2019-07-05"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15022"
+reason = "公司因部分限售或业绩承诺应补偿股份不参与分派实施差异化权益分派，按实施公告核定流通股实得每股派现金额"
+
+[[upsert]]
+security_id = "600025.SH"
+ex_date = "2020-06-19"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15"
+reason = "公司因部分限售或业绩承诺应补偿股份不参与分派实施差异化权益分派，按实施公告核定流通股实得每股派现金额"
+
+[[upsert]]
+security_id = "600035.SH"
+ex_date = "2006-12-25"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.165"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600035.SH"
+ex_date = "2006-12-26"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.38401"
+bonus_ratio = "0.215"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600036.SH"
+ex_date = "2006-02-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.08589"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600036.SH"
+ex_date = "2006-02-27"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.16"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600036.SH"
+ex_date = "2006-09-21"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.18"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600039.SH"
+ex_date = "2007-01-08"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600056.SH"
+ex_date = "2006-06-13"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.491"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600061.SH"
+ex_date = "2006-07-18"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.15"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600061.SH"
+ex_date = "2006-07-24"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.37952620"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600064.SH"
+ex_date = "1997-10-07"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.18"
+bonus_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600070.SH"
+ex_date = "2006-05-17"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2997"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600075.SH"
+ex_date = "2006-05-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.18"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600075.SH"
+ex_date = "2006-05-12"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600076.SH"
+ex_date = "2006-08-08"
+action_kind = "Ordinary"
+bonus_ratio = "0.9"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600077.SH"
+ex_date = "2006-12-15"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.694"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600080.SH"
+ex_date = "2006-06-14"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.7458"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600089.SH"
+ex_date = "2006-04-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600089.SH"
+ex_date = "2006-05-08"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.18830148"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600094.SH"
+ex_date = "2007-03-19"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.72222"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600094.SH"
+ex_date = "2011-10-11"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "0.57"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600094.SH"
+ex_date = "2024-09-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.03"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600095.SH"
+ex_date = "2006-07-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.66"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600100.SH"
+ex_date = "2000-12-13"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.06"
+rights_price = "46"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600101.SH"
+ex_date = "2007-02-26"
+action_kind = "ShareReform"
+bonus_ratio = "0.5"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600103.SH"
+ex_date = "2006-12-27"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.4"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600103.SH"
+ex_date = "2007-01-18"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600108.SH"
+ex_date = "2006-06-13"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.0358"
+bonus_ratio = "1.02"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600116.SH"
+ex_date = "2006-12-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600127.SH"
+ex_date = "2001-01-10"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600127.SH"
+ex_date = "2006-11-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6135"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600127.SH"
+ex_date = "2006-11-24"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2897428"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600132.SH"
+ex_date = "2006-09-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.385455"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600139.SH"
+ex_date = "2007-02-15"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600143.SH"
+ex_date = "2005-08-08"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.05556"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600143.SH"
+ex_date = "2005-08-09"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.14446"
+bonus_ratio = "0.3"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600145.SH"
+ex_date = "2020-06-30"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600149.SH"
+ex_date = "2007-03-14"
+action_kind = "Ordinary"
+bonus_ratio = "0.6"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600162.SH"
+ex_date = "2006-10-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.16"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600165.SH"
+ex_date = "2025-12-11"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600166.SH"
+ex_date = "2006-05-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.54"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600167.SH"
+ex_date = "2007-03-26"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600167.SH"
+ex_date = "2024-12-27"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.12"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600179.SH"
+ex_date = "2006-06-23"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600179.SH"
+ex_date = "2020-12-07"
+action_kind = "Restructuring"
+share_multiplier = "1.3585165"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600185.SH"
+ex_date = "2006-03-15"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.56"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600186.SH"
+ex_date = "2001-01-11"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.15"
+rights_price = "9.45"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600186.SH"
+ex_date = "2006-11-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600186.SH"
+ex_date = "2020-01-21"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600188.SH"
+ex_date = "2001-01-09"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600188.SH"
+ex_date = "2021-07-23"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600188.SH"
+ex_date = "2022-07-14"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "2"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600188.SH"
+ex_date = "2023-07-17"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "4.3"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "600196.SH"
+ex_date = "2006-04-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.34"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600201.SH"
+ex_date = "2006-07-12"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.26"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600203.SH"
+ex_date = "2006-08-23"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.4"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600208.SH"
+ex_date = "2006-02-13"
+action_kind = "Ordinary"
+bonus_ratio = "0.6"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600211.SH"
+ex_date = "2007-09-11"
+action_kind = "Ordinary"
+bonus_ratio = "0.358"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600211.SH"
+ex_date = "2010-09-07"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.1"
+bonus_ratio = "0"
+reason = "大股东让渡转增股份或非对称定向送转由交易所按专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600212.SH"
+ex_date = "2006-06-26"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.25"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600219.SH"
+ex_date = "2006-03-30"
+action_kind = "Ordinary"
+bonus_ratio = "1"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600219.SH"
+ex_date = "2025-12-12"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.2584"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600222.SH"
+ex_date = "2006-08-28"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.46"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600225.SH"
+ex_date = "2009-10-28"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.1898879"
+reason = "大股东让渡转增股份或非对称定向送转由交易所按专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600225.SH"
+ex_date = "2010-07-16"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.0928136"
+reason = "大股东让渡转增股份或非对称定向送转由交易所按专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600234.SH"
+ex_date = "2007-02-09"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.377"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600239.SH"
+ex_date = "2007-11-30"
+action_kind = "ShareReform"
+bonus_ratio = "0.358427"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600243.SH"
+ex_date = "2006-12-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.55"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600248.SH"
+ex_date = "2007-02-15"
+action_kind = "ShareReform"
+bonus_ratio = "0.26838"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600257.SH"
+ex_date = "2006-04-19"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600257.SH"
+ex_date = "2006-04-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.08787179"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600265.SH"
+ex_date = "2006-09-21"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.62"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600275.SH"
+ex_date = "2006-11-07"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.312"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600289.SH"
+ex_date = "2006-06-26"
+action_kind = "ShareReform"
+bonus_ratio = "0.408054"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600293.SH"
+ex_date = "2006-06-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.65"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600305.SH"
+ex_date = "2008-05-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15596"
+bonus_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "600306.SH"
+ex_date = "2023-12-26"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600307.SH"
+ex_date = "2001-05-21"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.16"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600311.SH"
+ex_date = "2006-07-31"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.7"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600312.SH"
+ex_date = "2006-05-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5218"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600313.SH"
+ex_date = "2007-12-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.65"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600315.SH"
+ex_date = "2006-07-24"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.18"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600317.SH"
+ex_date = "2014-06-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.529"
+bonus_ratio = "2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600318.SH"
+ex_date = "2007-07-18"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.525"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600323.SH"
+ex_date = "2006-05-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600323.SH"
+ex_date = "2006-05-23"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.16"
+bonus_ratio = "0.13"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600332.SH"
+ex_date = "2014-01-23"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.06"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600332.SH"
+ex_date = "2016-11-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.3"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600333.SH"
+ex_date = "2006-12-22"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.34"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600335.SH"
+ex_date = "2006-12-08"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.61"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600353.SH"
+ex_date = "2006-10-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.43"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600363.SH"
+ex_date = "2006-05-31"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.33"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600369.SH"
+ex_date = "2006-07-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600375.SH"
+ex_date = "2024-12-26"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600378.SH"
+ex_date = "2006-11-09"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.658"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600379.SH"
+ex_date = "2007-11-05"
+action_kind = "Ordinary"
+bonus_ratio = "0.41361"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600381.SH"
+ex_date = "2006-11-27"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.224"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600381.SH"
+ex_date = "2014-06-27"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "0.16"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600397.SH"
+ex_date = "2006-08-30"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.32"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600418.SH"
+ex_date = "2005-12-13"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.604"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600418.SH"
+ex_date = "2005-12-14"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.30922693"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600423.SH"
+ex_date = "2018-12-18"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600448.SH"
+ex_date = "2006-06-29"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.8"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600449.SH"
+ex_date = "2006-08-15"
+action_kind = "ShareReform"
+bonus_ratio = "0.442"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600456.SH"
+ex_date = "2006-09-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.8"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600462.SH"
+ex_date = "2007-03-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.41"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600467.SH"
+ex_date = "2006-06-06"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600479.SH"
+ex_date = "2006-01-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600479.SH"
+ex_date = "2006-01-12"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "1.57925"
+bonus_ratio = "0.14"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600482.SH"
+ex_date = "2024-11-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.03138"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600483.SH"
+ex_date = "2006-05-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.2162"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600483.SH"
+ex_date = "2006-05-29"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.3"
+bonus_ratio = "0.2"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600483.SH"
+ex_date = "2019-07-29"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.21"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600490.SH"
+ex_date = "2006-06-15"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.4"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600503.SH"
+ex_date = "2008-07-15"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.35"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600505.SH"
+ex_date = "2007-03-08"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.344"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600512.SH"
+ex_date = "2006-03-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.4"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600515.SH"
+ex_date = "2007-04-13"
+action_kind = "ShareReform"
+bonus_ratio = "0.4"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600515.SH"
+ex_date = "2021-12-22"
+action_kind = "Restructuring"
+share_multiplier = "1.75"
+bonus_ratio = "0"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600516.SH"
+ex_date = "2007-01-25"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1.2096"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600518.SH"
+ex_date = "2021-12-15"
+action_kind = "Restructuring"
+share_multiplier = "1.5826"
+bonus_ratio = "0"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600519.SH"
+ex_date = "2006-05-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.591"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600519.SH"
+ex_date = "2006-05-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "1.475"
+bonus_ratio = "0.12"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600519.SH"
+ex_date = "2022-12-27"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "21.91"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "600519.SH"
+ex_date = "2023-12-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "19.106"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "600521.SH"
+ex_date = "2005-08-15"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.25"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600521.SH"
+ex_date = "2005-08-16"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.4643"
+bonus_ratio = "0.25"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600536.SH"
+ex_date = "2006-05-08"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.064681"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600536.SH"
+ex_date = "2006-05-15"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.250589"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600556.SH"
+ex_date = "2006-03-13"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.758"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600556.SH"
+ex_date = "2013-02-08"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600561.SH"
+ex_date = "2006-04-26"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.143773"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600568.SH"
+ex_date = "2006-08-09"
+action_kind = "Ordinary"
+bonus_ratio = "0.3"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600568.SH"
+ex_date = "2006-08-10"
+action_kind = "ShareReform"
+bonus_ratio = "0.04615385"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600576.SH"
+ex_date = "2007-01-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.24594"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600579.SH"
+ex_date = "2006-11-01"
+action_kind = "Ordinary"
+bonus_ratio = "0.55"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600589.SH"
+ex_date = "2023-12-29"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600596.SH"
+ex_date = "2006-04-11"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.57"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600600.SH"
+ex_date = "2001-02-21"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.3"
+rights_price = "7.87"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600600.SH"
+ex_date = "2023-07-14"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.8"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600601.SH"
+ex_date = "2022-12-23"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600608.SH"
+ex_date = "1993-05-24"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1"
+rights_ratio = "0.9"
+rights_price = "2.75"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "600609.SH"
+ex_date = "1992-12-28"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3"
+rights_ratio = "0.7"
+rights_price = "3.5"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "600609.SH"
+ex_date = "1994-05-23"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1"
+rights_ratio = "0.3"
+rights_price = "2"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600610.SH"
+ex_date = "2014-11-17"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600611.SH"
+ex_date = "1995-01-16"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "1.9"
+rights_price = "4.9684"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600615.SH"
+ex_date = "2007-02-13"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.25"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600615.SH"
+ex_date = "2007-03-01"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.377"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600624.SH"
+ex_date = "1995-07-10"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.4"
+rights_ratio = "0.6"
+rights_price = "4.275"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600624.SH"
+ex_date = "2006-05-17"
+action_kind = "Ordinary"
+bonus_ratio = "0.505"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600626.SH"
+ex_date = "1998-07-14"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.5"
+rights_price = "4.1"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600627.SH"
+ex_date = "2006-11-07"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "3.5"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600628.SH"
+ex_date = "1995-06-30"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.6"
+rights_price = "5.1000"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600629.SH"
+ex_date = "1994-05-23"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0.36"
+rights_price = "3"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "600630.SH"
+ex_date = "1998-07-06"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600635.SH"
+ex_date = "2006-04-17"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600637.SH"
+ex_date = "2001-01-10"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "1"
+rights_price = "17.49"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600639.SH"
+ex_date = "1994-05-16"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.51"
+bonus_ratio = "0"
+rights_ratio = "1.5"
+rights_price = "4.16"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600643.SH"
+ex_date = "2008-01-29"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600644.SH"
+ex_date = "2007-01-05"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.68912"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600645.SH"
+ex_date = "1995-04-25"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = ".3"
+bonus_ratio = "0"
+rights_ratio = "0.6"
+rights_price = "4.1333"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600645.SH"
+ex_date = "2007-01-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6983"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600647.SH"
+ex_date = "1994-06-27"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+rights_ratio = "2.25"
+rights_price = "1.5667"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600648.SH"
+ex_date = "1994-08-29"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "2"
+rights_price = "4.47"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600651.SH"
+ex_date = "1994-04-11"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "3"
+rights_ratio = "1.2"
+rights_price = "5"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "600652.SH"
+ex_date = "1993-03-15"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1"
+rights_ratio = "2"
+rights_price = "5.5"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "600652.SH"
+ex_date = "1994-04-11"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "3"
+rights_ratio = "1.2"
+rights_price = "7"
+reason = "早年送股与配股同日实施且主源缺失配股价或按送股前基数错记配股比，按历史批复文件与公告核实还原"
+
+[[upsert]]
+security_id = "600654.SH"
+ex_date = "2022-12-23"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600656.SH"
+ex_date = "1994-10-10"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0.65"
+rights_price = "2.1277"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600657.SH"
+ex_date = "1994-01-31"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0.8"
+rights_price = "2.7"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600657.SH"
+ex_date = "2006-08-03"
+action_kind = "Ordinary"
+bonus_ratio = "1.1"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600662.SH"
+ex_date = "1994-10-10"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.6"
+rights_price = "5"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600665.SH"
+ex_date = "1994-05-23"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.1"
+rights_ratio = "1"
+rights_price = "1.97"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600666.SH"
+ex_date = "2023-02-20"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600667.SH"
+ex_date = "1998-07-21"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.5"
+rights_price = "4.2"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600671.SH"
+ex_date = "1994-06-06"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "1"
+rights_price = "3.57"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600673.SH"
+ex_date = "2005-12-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.14386107"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600673.SH"
+ex_date = "2012-07-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.04"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600676.SH"
+ex_date = "2000-08-18"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "1.5"
+rights_price = "13.98"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600681.SH"
+ex_date = "1994-10-05"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.5"
+rights_price = "3.54"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600681.SH"
+ex_date = "2011-09-08"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.4"
+bonus_ratio = "0"
+reason = "大股东让渡转增股份或非对称定向送转由交易所按专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600682.SH"
+ex_date = "1994-09-26"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.7"
+rights_price = "3.3571"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600682.SH"
+ex_date = "2008-05-06"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.838"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600683.SH"
+ex_date = "1994-10-10"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.7"
+rights_price = "3.5571"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600683.SH"
+ex_date = "2006-07-04"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.4"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600687.SH"
+ex_date = "2006-04-27"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.4"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600689.SH"
+ex_date = "1998-08-04"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600690.SH"
+ex_date = "2001-01-15"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.2"
+rights_price = "18"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600691.SH"
+ex_date = "2007-05-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.8"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600691.SH"
+ex_date = "2015-07-09"
+action_kind = "Restructuring"
+share_multiplier = "1.32"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600697.SH"
+ex_date = "2006-10-27"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600701.SH"
+ex_date = "2007-02-13"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600703.SH"
+ex_date = "2008-07-08"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.2"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600705.SH"
+ex_date = "2012-08-30"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.11104"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600711.SH"
+ex_date = "2007-01-22"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600713.SH"
+ex_date = "2006-07-17"
+action_kind = "Ordinary"
+bonus_ratio = "0.68"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600715.SH"
+ex_date = "2024-12-16"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600719.SH"
+ex_date = "2015-11-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600724.SH"
+ex_date = "2006-12-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.61"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600725.SH"
+ex_date = "2016-12-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600726.SH"
+ex_date = "2000-12-15"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.2"
+rights_price = "15.3"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600728.SH"
+ex_date = "2010-06-09"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600733.SH"
+ex_date = "1996-11-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600733.SH"
+ex_date = "2018-09-19"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "2.5"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600734.SH"
+ex_date = "2022-02-15"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600738.SH"
+ex_date = "2006-06-08"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.289271"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600741.SH"
+ex_date = "2010-06-18"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.3241"
+bonus_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "600751.SH"
+ex_date = "2013-06-03"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "2.29162"
+reason = "大股东让渡转增股份或非对称定向送转由交易所按专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "600754.SH"
+ex_date = "2001-01-12"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.5"
+rights_price = "10.8"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600755.SH"
+ex_date = "2006-07-07"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.45"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600757.SH"
+ex_date = "2007-04-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.342"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600769.SH"
+ex_date = "2006-09-19"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.075"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600769.SH"
+ex_date = "2006-09-26"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.44880315"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600771.SH"
+ex_date = "2006-07-11"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.26"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600771.SH"
+ex_date = "2007-06-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.4"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600773.SH"
+ex_date = "2007-03-07"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.7"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600776.SH"
+ex_date = "2000-09-07"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.6"
+rights_price = "25.18"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600777.SH"
+ex_date = "2006-05-17"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600780.SH"
+ex_date = "2005-10-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.3"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600780.SH"
+ex_date = "2005-10-31"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.217"
+bonus_ratio = "0.22"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600785.SH"
+ex_date = "2006-08-28"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600789.SH"
+ex_date = "2006-10-31"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.7"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600790.SH"
+ex_date = "2006-12-19"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.28"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600790.SH"
+ex_date = "2006-12-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.0240167"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600800.SH"
+ex_date = "2009-03-04"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.349865"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600802.SH"
+ex_date = "2006-08-23"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600803.SH"
+ex_date = "1999-12-06"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.3"
+rights_price = "6.8"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600803.SH"
+ex_date = "2024-08-01"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.91"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600803.SH"
+ex_date = "2025-07-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.03"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600804.SH"
+ex_date = "2006-07-06"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.35"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600805.SH"
+ex_date = "1994-12-26"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.796"
+rights_price = "4.5731"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600805.SH"
+ex_date = "2000-02-25"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.4"
+rights_price = "6.6"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600811.SH"
+ex_date = "2006-08-14"
+action_kind = "Ordinary"
+bonus_ratio = "0.25"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600812.SH"
+ex_date = "2006-08-16"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.162"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600814.SH"
+ex_date = "2006-06-09"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.72"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600815.SH"
+ex_date = "2019-12-23"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600817.SH"
+ex_date = "2013-02-08"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "600821.SH"
+ex_date = "2006-08-25"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.85"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600825.SH"
+ex_date = "2006-10-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.23"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600825.SH"
+ex_date = "2006-10-17"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "1.32"
+bonus_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600830.SH"
+ex_date = "1995-07-03"
+action_kind = "RightsIssue"
+bonus_ratio = "0.3"
+rights_ratio = "0.88"
+rights_price = "3.6318"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600830.SH"
+ex_date = "2006-10-23"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.66"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600831.SH"
+ex_date = "2006-01-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.00488"
+bonus_ratio = "0.043913"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600831.SH"
+ex_date = "2006-01-17"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.20699713"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600832.SH"
+ex_date = "1994-07-11"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.11"
+bonus_ratio = "0"
+rights_ratio = "1"
+rights_price = "4.24"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600833.SH"
+ex_date = "1994-05-03"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0.3"
+rights_ratio = "0.7"
+rights_price = "3.7571"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600835.SH"
+ex_date = "1999-07-09"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "1"
+rights_price = "11.8"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600840.SH"
+ex_date = "1994-06-06"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0.1"
+rights_ratio = "1"
+rights_price = "2.57"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600849.SH"
+ex_date = "1998-08-20"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0.15"
+rights_ratio = "0.6"
+rights_price = "6.72"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600851.SH"
+ex_date = "2000-10-20"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "1"
+rights_price = "13.97"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600853.SH"
+ex_date = "2006-10-13"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600855.SH"
+ex_date = "2006-05-17"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.572"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600857.SH"
+ex_date = "1995-07-03"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.85"
+rights_price = "3.6294"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600857.SH"
+ex_date = "2006-08-11"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.35"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600862.SH"
+ex_date = "2000-05-22"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.7"
+rights_price = "13.88"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600865.SH"
+ex_date = "2008-04-29"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.395"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600865.SH"
+ex_date = "2008-05-14"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.991"
+bonus_ratio = "0.0333"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600867.SH"
+ex_date = "2006-06-07"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600868.SH"
+ex_date = "2006-08-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.49"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600868.SH"
+ex_date = "2006-08-28"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.10002483"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600872.SH"
+ex_date = "2006-05-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "1.1"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600877.SH"
+ex_date = "1999-12-22"
+action_kind = "RightsIssue"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0"
+rights_ratio = "0.8361"
+rights_price = "4.5"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600877.SH"
+ex_date = "2006-08-11"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.9718"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600879.SH"
+ex_date = "2006-02-10"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.68"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600881.SH"
+ex_date = "2006-08-10"
+action_kind = "Ordinary"
+bonus_ratio = "0.75"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600883.SH"
+ex_date = "2006-07-07"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.6"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600885.SH"
+ex_date = "2006-08-03"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.48"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600888.SH"
+ex_date = "2006-05-23"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.509"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600890.SH"
+ex_date = "2007-01-05"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.22"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600891.SH"
+ex_date = "2011-02-28"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600892.SH"
+ex_date = "2009-02-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.25"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600892.SH"
+ex_date = "2009-02-27"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.26471"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600893.SH"
+ex_date = "2009-06-12"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.101"
+bonus_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "600896.SH"
+ex_date = "2006-04-21"
+action_kind = "Ordinary"
+bonus_ratio = "0.83217"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600897.SH"
+ex_date = "2006-07-03"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.412"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600898.SH"
+ex_date = "2007-07-12"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.3"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600900.SH"
+ex_date = "2005-08-15"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.58768"
+bonus_ratio = "0.167155"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600900.SH"
+ex_date = "2016-07-19"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.4"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600930.SH"
+ex_date = "2026-02-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.03"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600938.SH"
+ex_date = "2022-07-15"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.00699"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600971.SH"
+ex_date = "2006-02-14"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1"
+bonus_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600971.SH"
+ex_date = "2006-02-15"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0.6"
+bonus_ratio = "0.22"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "600971.SH"
+ex_date = "2025-01-22"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.2"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600987.SH"
+ex_date = "2006-05-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.48"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600988.SH"
+ex_date = "2007-04-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.238"
+rights_ratio = "0"
+reason = "股权分置改革以资本公积转增或派现支付对价且交易所当日下调除权参考价，按股改实施公告核定参数"
+
+[[upsert]]
+security_id = "600989.SH"
+ex_date = "2021-05-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.32091"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600989.SH"
+ex_date = "2022-05-12"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.321"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600989.SH"
+ex_date = "2022-12-27"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.14"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "600995.SH"
+ex_date = "2006-09-22"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.64444"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
+
+[[upsert]]
+security_id = "601088.SH"
+ex_date = "2017-07-10"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "2.97"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "601258.SH"
+ex_date = "2019-12-30"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "601318.SH"
+ex_date = "2018-06-07"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.2"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "601336.SH"
+ex_date = "2012-08-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.32056"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601600.SH"
+ex_date = "2007-10-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15"
+bonus_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "601601.SH"
+ex_date = "2021-06-30"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.3"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "1997-06-09"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.12"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "1999-05-06"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2000-08-21"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2001-05-15"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.1"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2002-07-26"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.09"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2003-06-19"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.2"
+bonus_ratio = "0.5"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2004-08-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.09"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2005-08-19"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.08"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2006-08-21"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.025"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2007-08-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.2"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2008-08-25"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.05"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601607.SH"
+ex_date = "2009-06-11"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.045"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601808.SH"
+ex_date = "2022-06-17"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "601828.SH"
+ex_date = "2023-07-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.07998"
+reason = "公司因回购专户股份不参与分派实施差异化权益分派，按实施公告披露的除权除息参考价口径核定分派参数"
+
+[[upsert]]
+security_id = "601898.SH"
+ex_date = "2024-08-20"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.555"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "601918.SH"
+ex_date = "2026-02-06"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.05"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601966.SH"
+ex_date = "2025-10-23"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.11"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601966.SH"
+ex_date = "2026-06-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.042"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "601985.SH"
+ex_date = "2024-12-02"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.02"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "603007.SH"
+ex_date = "2024-12-26"
+action_kind = "Restructuring"
+share_multiplier = "1.155346"
+reason = "破产重整、缩股或换股吸收合并按交易所专项公式除权，依据实施公告核定原公众股东实际无偿份额变动乘数并标记 Restructuring"
+
+[[upsert]]
+security_id = "603030.SH"
+ex_date = "2023-12-26"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "603167.SH"
+ex_date = "2025-01-21"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.22"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "603259.SH"
+ex_date = "2025-05-21"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1.33169"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
+
+[[upsert]]
+security_id = "603285.SH"
+ex_date = "2024-09-05"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "1"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "603288.SH"
+ex_date = "2026-02-06"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.3"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "603559.SH"
+ex_date = "2024-12-26"
+action_kind = "Restructuring"
+share_multiplier = "1"
+reason = "破产重整或重大资本运作由交易所按专项公式重算除权参考价且原公众股东无偿获配为零，标记 Restructuring 并将份额乘数置 1"
+
+[[upsert]]
+security_id = "603727.SH"
+ex_date = "2026-02-05"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.05"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "603998.SH"
+ex_date = "2025-03-05"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.06"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "603998.SH"
+ex_date = "2026-01-16"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.15"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "688013.SH"
+ex_date = "2025-01-24"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.5"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "688101.SH"
+ex_date = "2026-05-12"
+action_kind = "Ordinary"
+cash_dividend_per_unit = "0.21"
+bonus_ratio = "0"
+rights_ratio = "0"
+reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"

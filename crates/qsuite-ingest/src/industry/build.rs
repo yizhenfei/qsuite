@@ -148,7 +148,7 @@ const TAXONOMY: &[(&str, &[&str])] = &[
     ("美容护理", &["医疗美容", "化妆品", "个护用品"]),
 ];
 
-fn em_mapping(path: &str) -> Option<(&'static str, &'static str)> {
+pub(super) fn em_mapping(path: &str) -> Option<(&'static str, &'static str)> {
     let mut parts = path.split('-').map(str::trim);
     let category = parts.next()?;
     let group = parts.clone().next().unwrap_or_default();

@@ -308,6 +308,25 @@ fn verify_constituent_counts(
     let mut count = 0;
     for date in calendar.dates().iter().filter(|d| **d >= first) {
         count += changes.get(date).copied().unwrap_or(0);
+        if let Some(sources) = match (stocks, date.to_ymd()) {
+            (300.., (2009, 12, 29..=31)) => Some(
+                "https://fund.sohu.com/20091222/n269111352.shtml https://www.szse.cn/disclosure/notice/general/t20100106_500337.html",
+            ),
+            (300.., (2015, 5, 20)) => Some(
+                "https://finance.people.com.cn/stock/n/2015/0520/c67815-27028827.html https://ycgr.fcsc.com/forum/post/p.5.117831680159482",
+            ),
+            _ => None,
+        } {
+            if count != 298 {
+                report.issue(
+                    "index_constituent",
+                    format_args!("{index} {date}"),
+                    "constituent_count",
+                    format_args!("expected exactly 298 active constituents, found {count}; sources: {sources}"),
+                );
+            }
+            continue;
+        }
         if count > 300 || (stocks >= 300 && count < 299) {
             report.issue(
                 "index_constituent",
@@ -485,6 +504,18 @@ fn verify_partitions(
                     );
                 }
             }
+            if let Some(reset) = ExchangeReferencePriceReset::for_day(id, date) {
+                let has_action = actions.remove(&(id, date)).is_some();
+                if actions_readable
+                    && !h.previous_unreadable
+                    && let Err(e) = reset.check(h.previous, b.pre_close, b.trade_status, has_action)
+                {
+                    report.issue("daily_bar", key, ExchangeReferencePriceReset::RULE, e);
+                }
+                h.previous = Some(b.close);
+                h.previous_unreadable = false;
+                continue;
+            }
             match (actions.remove(&(id, date)), h.previous) {
                 (Some(a), Some(prev)) => {
                     if b.trade_status == TradeStatus::Trading
@@ -624,6 +655,76 @@ fn limits_match(b: &DailyBar, sec: &SecurityInfo, tick: Decimal) -> Result<bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csi300_historical_gaps_require_exactly_298_members() {
+        let dates = [
+            "2006-04-21",
+            "2009-12-28",
+            "2009-12-29",
+            "2009-12-30",
+            "2009-12-31",
+            "2010-01-04",
+            "2015-05-19",
+            "2015-05-20",
+            "2015-05-21",
+            "2015-05-22",
+        ];
+        let index = "000300.SH".parse().unwrap();
+        for (position, day) in dates.into_iter().enumerate() {
+            let date: TradeDate = day.parse().unwrap();
+            let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, date]).unwrap();
+            let securities: Vec<_> = (600000..600301)
+                .map(|code| {
+                    SecurityInfo::stock(
+                        format!("{code}.SH").parse().unwrap(),
+                        Board::Main,
+                        "fixture",
+                        CALENDAR_START_DATE,
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            for (stock_count, count) in [
+                (301, 297),
+                (300, 298),
+                (301, 299),
+                (301, 300),
+                (301, 301),
+                (299, 297),
+            ] {
+                let members: Vec<_> = securities[..count]
+                    .iter()
+                    .map(|sec| IndexConstituent::new(index, sec.security_id, date, None).unwrap())
+                    .collect();
+                let mut report = VerifyReport {
+                    latest_trade_date: date,
+                    tables: Vec::new(),
+                    issues: Vec::new(),
+                };
+                verify_constituent_counts(
+                    &calendar,
+                    &securities[..stock_count],
+                    &members,
+                    &mut report,
+                )
+                .unwrap();
+                let expected = if stock_count < 300 {
+                    true
+                } else if matches!(position, 2..=4 | 7) {
+                    count == 298
+                } else {
+                    (299..=300).contains(&count)
+                };
+                assert_eq!(
+                    report.issues.is_empty(),
+                    expected,
+                    "{day}, {count}: {report:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn vwap_tolerates_integer_yuan_rounding() {

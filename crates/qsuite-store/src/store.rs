@@ -669,8 +669,7 @@ impl DataStore {
 
     fn read_partition(&self, p: &YearPartition) -> Result<Vec<DailyBar>, StoreError> {
         verify_file_integrity(&self.root, &p.path, p.byte_size, &p.sha256)?;
-        let rows = read_daily_bar_parquet(&self.root.join(&p.path))?;
-        validate_daily_bar_partition(p.year, &rows)?;
+        let rows = read_bar_partition(&self.root.join(&p.path), p.year)?;
         if rows.len() as u64 != p.row_count {
             return Err(StoreError::InvariantViolation(format!(
                 "daily_bar row count mismatch for {}",
@@ -680,7 +679,12 @@ impl DataStore {
         Ok(rows)
     }
     pub fn read_daily_bar_year(&self, year: i32) -> Result<Vec<DailyBar>, StoreError> {
-        self.read_daily_bar_range(year, year)
+        let manifest = self.read_manifest()?;
+        let partitions = &daily_manifest(&manifest)?.partitions;
+        partitions
+            .iter()
+            .find(|p| p.year == year)
+            .map_or_else(|| Ok(Vec::new()), |p| self.read_partition(p))
     }
     pub fn read_daily_bar_range(
         &self,

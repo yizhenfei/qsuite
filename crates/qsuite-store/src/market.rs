@@ -228,6 +228,17 @@ fn daily_bar_columns(rows: &[DailyBar]) -> Result<Vec<ArrayRef>, StoreError> {
     ])
 }
 pub fn read_daily_bar_parquet(path: &Path) -> Result<Vec<DailyBar>, StoreError> {
+    read_daily_bar_rows(path, validate_daily_bar_table)
+}
+
+pub(crate) fn read_bar_partition(path: &Path, year: i32) -> Result<Vec<DailyBar>, StoreError> {
+    read_daily_bar_rows(path, |rows| validate_daily_bar_partition(year, rows))
+}
+
+fn read_daily_bar_rows(
+    path: &Path,
+    validate: impl Fn(&[DailyBar]) -> Result<(), StoreError>,
+) -> Result<Vec<DailyBar>, StoreError> {
     read_rows(
         path,
         daily_bar_schema(),
@@ -266,7 +277,7 @@ pub fn read_daily_bar_parquet(path: &Path) -> Result<Vec<DailyBar>, StoreError> 
             }
             Ok(())
         },
-        validate_daily_bar_table,
+        validate,
     )
 }
 pub fn write_corporate_action_parquet(

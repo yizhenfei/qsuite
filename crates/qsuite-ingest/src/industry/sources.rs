@@ -1,14 +1,14 @@
 use super::{IndustryLevel, IndustrySource, Observation, Result, invalid, normalize};
-use qsuite_core::{Exchange, SecurityId, TradeDate, infer_stock_board};
-use scraper::{Html, Selector};
+use qsuite_core::{Exchange, SecurityId, infer_stock_board};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub const SW_HOST: &str = "www.swsresearch.com";
+pub const SW_MIN_INTERVAL_MS: u64 = 200;
 pub const SW_BASE: &str = "https://www.swsresearch.com/institute-sw/api/index_publish";
 pub const SINA_BASE: &str =
     "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center";
-pub const LEGU_BASE: &str = "https://legulegu.com/stockdata";
 
 #[derive(Debug, Clone)]
 pub struct IndustryNode {
@@ -31,10 +31,9 @@ pub fn sw_components_url(code: &str, page: usize) -> String {
 pub fn sina_components_url(node: &str, page: usize) -> String {
     format!("{SINA_BASE}.getHQNodeData?page={page}&num=100&sort=symbol&asc=1&node={node}")
 }
-pub fn f10_industry_url(id: SecurityId) -> String {
+pub fn f10_orginfo_page_url(page: usize) -> String {
     format!(
-        "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_F10_BASIC_ORGINFO&columns=SECUCODE,SECURITY_CODE,EM2016,INDUSTRYCSRC1&filter=(SECURITY_CODE%3D%22{}%22)&pageSize=5",
-        id.code()
+        "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_F10_BASIC_ORGINFO&columns=SECUCODE,SECURITY_CODE,EM2016,INDUSTRYCSRC1&filter=(SECURITY_TYPE_CODE=%22058001001%22)&sortColumns=SECUCODE&sortTypes=1&pageSize=500&pageNumber={page}"
     )
 }
 
@@ -187,98 +186,35 @@ pub fn parse_sina_components(
     Ok((count, observations))
 }
 
-fn selector(s: &str) -> Selector {
-    Selector::parse(s).expect("static CSS selector")
-}
-fn html(bytes: &[u8]) -> Result<Html> {
-    Ok(Html::parse_document(
-        std::str::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?,
-    ))
-}
-pub fn parse_legu_overview(bytes: &[u8]) -> Result<Vec<IndustryNode>> {
-    let doc = html(bytes)?;
-    let title = selector(".lg-industries-item-number");
-    let mut nodes = Vec::new();
-    for e in doc.select(&selector(".lg-industries-item[id]")) {
-        let code = e.attr("id").unwrap();
-        if !code.strip_suffix(".SI").is_some_and(valid_code) {
-            return Err(invalid("invalid Legulegu industry code"));
-        }
-        let name = e
-            .select(&title)
-            .next()
-            .ok_or_else(|| invalid("missing Legulegu title"))?
-            .text()
-            .collect::<String>();
-        nodes.push(IndustryNode {
-            code: code.into(),
-            name: normalize(name.split('(').next().unwrap())?,
-            level: IndustryLevel::Sector,
-        });
-    }
-    if nodes.is_empty() {
-        return Err(invalid("empty Legulegu directory"));
-    }
-    Ok(nodes)
-}
-pub fn parse_legu_components(bytes: &[u8], node: &IndustryNode) -> Result<Vec<Observation>> {
-    let doc = html(bytes)?;
-    let cells = selector("td");
-    let mut rows = Vec::new();
-    let mut found = false;
-    for tr in doc.select(&selector("tr.index-basic-composition-item")) {
-        found = true;
-        let code = tr
-            .attr("data-stock-code")
-            .ok_or_else(|| invalid("missing Legulegu stock code"))?;
-        if code.ends_with(".BJ") {
-            continue;
-        }
-        let id: SecurityId = code.parse()?;
-        if infer_stock_board(id).is_err() {
-            continue;
-        }
-        let mut fields = tr.select(&cells).skip(3);
-        let date = fields
-            .next()
-            .map(|e| e.text().collect::<String>())
-            .filter(|s| !matches!(s.trim(), "" | "--" | "-"))
-            .map(|s| s.trim().parse::<TradeDate>())
-            .transpose()?;
-        let name = fields
-            .next()
-            .map(|e| e.text().collect::<String>())
-            .filter(|s| !s.trim().is_empty());
-        let mut observation = Observation::new(id, IndustrySource::Legu, node, date);
-        if let Some(name) = name {
-            observation.name = normalize(&name)?;
-        }
-        rows.push(observation);
-    }
-    if !found {
-        return Err(invalid(format!(
-            "no Legulegu composition rows for {}",
-            node.code
-        )));
-    }
-    Ok(rows)
-}
-pub fn parse_industry_f10(bytes: &[u8], id: SecurityId) -> Result<(String, String)> {
+type F10Row = (SecurityId, String, String);
+
+pub fn parse_industry_f10_page(bytes: &[u8]) -> Result<(usize, Vec<F10Row>)> {
     let v: Value = serde_json::from_slice(bytes)?;
     if v["result"].is_null() && (v["code"] == 9201 || v["success"] == true) {
-        return Ok(Default::default());
+        return Ok((1, Vec::new()));
+    }
+    let pages = v
+        .pointer("/result/pages")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("missing F10 result.pages"))?;
+    if pages == 0 || pages > crate::EM_DC_MAX_PAGES as u64 {
+        return Err(invalid(format!("invalid F10 result.pages: {pages}")));
     }
     let rows = v
         .pointer("/result/data")
         .and_then(Value::as_array)
-        .ok_or_else(|| invalid(format!("missing F10 data for {id}: {}", v["message"])))?;
-    for r in rows {
-        if r["SECUCODE"].as_str() == Some(&id.to_string()) {
-            return Ok((
+        .ok_or_else(|| invalid("missing F10 result.data"))?;
+    let out = rows
+        .iter()
+        .filter_map(|r| {
+            let id = r["SECUCODE"].as_str()?.parse().ok()?;
+            infer_stock_board(id).ok()?;
+            Some((
+                id,
                 r["EM2016"].as_str().unwrap_or_default().into(),
                 r["INDUSTRYCSRC1"].as_str().unwrap_or_default().into(),
-            ));
-        }
-    }
-    Ok(Default::default())
+            ))
+        })
+        .collect();
+    Ok((pages as usize, out))
 }

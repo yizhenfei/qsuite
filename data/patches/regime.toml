@@ -2956,6 +2956,11 @@ dates = ["2006-12-26"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
 [[unlimited_dates]]
+security_id = "600036.SH"
+dates = ["2006-02-27"]
+reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
+
+[[unlimited_dates]]
 security_id = "600037.SH"
 dates = ["2006-03-03"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
@@ -3088,6 +3093,11 @@ reason = "股权分置改革方案实施复牌首日，按沪深交易所股改�
 [[unlimited_dates]]
 security_id = "600074.SH"
 dates = ["2006-06-26"]
+reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
+
+[[unlimited_dates]]
+security_id = "600075.SH"
+dates = ["2006-05-12"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
 [[unlimited_dates]]
@@ -4191,6 +4201,11 @@ dates = ["2006-07-06"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
 [[unlimited_dates]]
+security_id = "600323.SH"
+dates = ["2006-05-23"]
+reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
+
+[[unlimited_dates]]
 security_id = "600325.SH"
 dates = ["2005-08-23"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
@@ -5113,6 +5128,11 @@ reason = "股权分置改革方案实施复牌首日，按沪深交易所股改�
 [[unlimited_dates]]
 security_id = "600560.SH"
 dates = ["2006-05-12"]
+reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
+
+[[unlimited_dates]]
+security_id = "600561.SH"
+dates = ["2006-04-26"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
 [[unlimited_dates]]
@@ -6401,6 +6421,11 @@ dates = ["2005-12-01"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
 [[unlimited_dates]]
+security_id = "600825.SH"
+dates = ["2006-10-17"]
+reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
+
+[[unlimited_dates]]
 security_id = "600826.SH"
 dates = ["2006-01-19"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
@@ -6423,6 +6448,11 @@ reason = "股权分置改革方案实施复牌首日，按沪深交易所股改�
 [[unlimited_dates]]
 security_id = "600830.SH"
 dates = ["2006-10-24"]
+reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
+
+[[unlimited_dates]]
+security_id = "600831.SH"
+dates = ["2006-01-17"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
 [[unlimited_dates]]
@@ -6643,6 +6673,16 @@ reason = "股权分置改革方案实施复牌首日，按沪深交易所股改�
 [[unlimited_dates]]
 security_id = "600866.SH"
 dates = ["2005-11-28"]
+reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
+
+[[unlimited_dates]]
+security_id = "600867.SH"
+dates = ["2006-06-07"]
+reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
+
+[[unlimited_dates]]
+security_id = "600868.SH"
+dates = ["2006-08-28"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
 [[unlimited_dates]]

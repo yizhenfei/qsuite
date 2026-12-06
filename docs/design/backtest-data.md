@@ -113,7 +113,7 @@
 
 - **主键**：`(index_id, security_id, in_date)`
 - **字段**：`index_id`、`security_id`、`in_date`（纳入生效日）、`out_date`（剔除生效日，仍在成分内为空）。交易日 $t$ 的有效成分满足左闭右开条件：`in_date <= t` 且（`out_date` 为空或 `t < out_date`）。
-- **换股吸收合并过渡期口径**：当原成分股因被换股吸收合并先行终止上市、合并方新股稍后挂牌上市时，空窗期内二级市场客观上仅有 `N - 1` 只在市成分股，保留真实的在市样本集合，自合并方新股上市日起补入恢复额定样本数。
+- **换股吸收合并过渡期口径**：当原成分股因被换股吸收合并先行终止上市、合并方新股稍后挂牌上市时，空窗期内二级市场客观上仅有 `N - k`（单股合并为 `N - 1`，同批多股合并按实际先摘牌股数递减）只在市成分股，保留真实的在市样本集合，自合并方新股上市或调样生效日起补入恢复额定样本数。
 
 ### 7. `SecurityIndustry`（证券申万行业分类）
 
@@ -158,7 +158,7 @@
    - `RightsIssue`：兼容早年非流通股放弃配股及实际认购率差异，取有效配售比 $\beta \in (0, 1]$ 与分红送转系数 $\alpha_d, \alpha_m$（取值区间同 `Ordinary`），满足 $\text{pre\_close}(t)$ 落在 $\text{ref}(P_0, \alpha_d, \alpha_m, \beta) = (P_0 - d\alpha_d + r\beta \cdot P_{\text{sub}}) / (1 + (m - 1)\alpha_m + r\beta) \pm \text{tol}$ 的端点区间内；
    - `Restructuring`：豁免常规公式（交易所采用重整抵债/战投对价公式），但须满足 $|\text{pre\_close}(t) - \text{close}(t-1)| \ge \text{tick\_size}$；
    - `ShareReform`：满足交易所不设除权参考价约束 $|\text{pre\_close}(t) - \text{close}(t-1)| < \text{tol}$ 且 $\text{close}(t-1) > d$。
-   反向完备性要求：`1996-12-16` 起任何满足 $|\text{pre\_close}(t) - \text{close}(t-1)| \ge \text{tick\_size}$ 的正常交易日，必须存在 `action_kind != ShareReform` 的对应 `CorporateAction` 记录。
+   反向完备性要求：`1996-12-16` 起任何满足 $|\text{pre\_close}(t) - \text{close}(t-1)| \ge \text{tick\_size}$ 的正常交易日，除经公告核实的重大资产重组业绩补偿股份定向回购注销（流通股东持股数不变但交易所按缩股后每股权益上调开盘参考价，`cum_adj_factor` 保持不变）外，必须存在 `action_kind != ShareReform` 的对应 `CorporateAction` 记录。
 
 ## 本地物理存储规范
 

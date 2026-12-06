@@ -41,6 +41,7 @@ pub fn default_http_client() -> HttpClient {
         .with_domain_interval(EM_FUND_HOST, Duration::from_millis(500))
         .with_domain_interval(SSE_HOST, Duration::from_millis(SSE_MIN_INTERVAL_MS))
         .with_domain_interval(SZSE_HOST, Duration::from_millis(SZSE_MIN_INTERVAL_MS))
+        .with_domain_interval(SW_HOST, Duration::from_millis(SW_MIN_INTERVAL_MS))
         .with_domain_interval(EM_DC_HOST, Duration::from_millis(EM_DC_MIN_INTERVAL_MS))
         .with_domain_interval(SINA_VIP_HOST, Duration::from_millis(SINA_MIN_INTERVAL_MS))
         .with_domain_interval(
@@ -213,6 +214,7 @@ fn with_audit(
         command: command.into(),
         elapsed_ms: start.elapsed().as_millis() as u64,
         ok: result.is_ok(),
+        error: result.as_ref().err().map(ToString::to_string),
     })?;
     result
 }
@@ -943,6 +945,12 @@ fn advance_snapshot(
             ))
         };
         let sync = fetch.is_some();
+        let cache = RawCache::new(store.raw_dir());
+        let prepare_industry = |audit: &mut AuditLog, out: &mut _| {
+            log_progress(out, format_args!("[build] industry cutoff={date}"))?;
+            prepare_security_industry(&cache, &securities, date, Some(audit))
+        };
+        let industry = (!sync).then(|| prepare_industry(audit, out)).transpose()?;
         if let Some((http, factory)) = &mut fetch {
             market_fetch(http, factory, store, date, force, out)?;
         }
@@ -957,12 +965,10 @@ fn advance_snapshot(
             Some(audit),
             |ev| log_market_build_progress(out, ev),
         )?;
-        let cache = RawCache::new(store.raw_dir());
         if let Some((http, factory)) = fetch {
             industry_fetch_with_securities(http, factory, store, &securities, date, force, out)?;
         }
-        log_progress(out, format_args!("[build] industry cutoff={date}"))?;
-        let industry = prepare_security_industry(&cache, &securities, date, Some(audit))?;
+        let industry = industry.map_or_else(|| prepare_industry(audit, out), Ok)?;
         let manifest = store.publish_snapshot_with_progress(
             previous,
             qsuite_store::SnapshotTables {
@@ -1090,12 +1096,12 @@ fn dispatch<'a>(
         let date = resolve_cutoff_date(now, cutoff.include_today, cutoff.until)?;
         if store.manifest_path().is_file() {
             let previous = store.read_manifest()?;
+            let sync = matches!(cli.command, Command::Sync { .. });
             if previous.tables.security_industry.is_some()
                 || (previous.tables.has_other_tables_besides_calendar()
-                    && date != previous.latest_trade_date()?)
+                    && (!sync || date != previous.latest_trade_date()?))
             {
-                let fetch =
-                    matches!(cli.command, Command::Sync { .. }).then(|| (client(), factory));
+                let fetch = sync.then(|| (client(), factory));
                 return advance_snapshot(&store, &previous, date, *force, &patches, fetch, out);
             }
         }

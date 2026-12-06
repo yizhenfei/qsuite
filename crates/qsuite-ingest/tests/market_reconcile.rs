@@ -970,6 +970,155 @@ fn sub_yuan_2021_arrangement_preserves_all_thirty_sessions() {
 }
 
 #[test]
+fn exchange_reference_price_reset_preserves_bars_and_factor() {
+    let sec = SecuritySeed {
+        security_id: "600401.SH".parse().unwrap(),
+        ..stock()
+    };
+    let reset = d("2014-06-16");
+    let later = d("2014-06-17");
+    let original = [
+        CleanMarketBar {
+            pre_close: n("7.16"),
+            ..clean(d("2014-06-12"), n("7.35"))
+        },
+        CleanMarketBar {
+            trade_status: TradeStatus::Suspended,
+            amount: Decimal::ZERO,
+            volume: 0,
+            ..clean(d("2014-06-13"), n("7.35"))
+        },
+        CleanMarketBar {
+            pre_close: n("7.95"),
+            ..clean(reset, n("8.10"))
+        },
+        clean(later, n("7.60")),
+    ];
+    let dividend = RawCorporateActionEvent {
+        security_id: sec.security_id,
+        cash_dividend_per_unit: n("0.50"),
+        ..event(later)
+    };
+    let temp = Temp::new();
+    let mut audit = AuditLog::create(&temp.0, "reference-reset").unwrap();
+    let mut bars = original.clone();
+    let actions =
+        check_and_apply_corporate_actions(&sec, &mut bars, &[dividend], None, Some(&mut audit))
+            .unwrap();
+    assert_eq!(bars, original);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].ex_date, later);
+    assert_eq!(actions[0].cum_adj_factor, n("1.0657894737"));
+    let daily = calculate_price_limits(&sec, &bars, &BTreeSet::new(), None).unwrap();
+    assert!(daily[2].has_price_limit);
+    assert_eq!(daily[2].limit_up, n("8.75"));
+    assert_eq!(daily[2].limit_down, n("7.16"));
+    let log = fs::read_to_string(audit.path()).unwrap();
+    let records: Vec<AuditRecord> = log
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let [
+        AuditRecord {
+            event:
+                AuditEvent::SpecialRuleApplied {
+                    entity,
+                    key,
+                    rule,
+                    detail,
+                },
+            ..
+        },
+    ] = records.as_slice()
+    else {
+        panic!("unexpected audit: {records:?}");
+    };
+    assert_eq!(entity, "daily_bar");
+    assert_eq!(key, "600401.SH 2014-06-16");
+    assert_eq!(rule, ExchangeReferencePriceReset::RULE);
+    assert!(detail.contains("previous close 7.35, pre_close 7.95"));
+    assert!(detail.contains(
+        "临2014-076 p. 1 https://static.cninfo.com.cn/finalpage/2014-06-14/64137120.PDF"
+    ));
+}
+
+#[test]
+fn exchange_reference_price_reset_rejects_candidates_and_other_gaps() {
+    let sec = SecuritySeed {
+        security_id: "600401.SH".parse().unwrap(),
+        ..stock()
+    };
+    let day = d("2014-06-16");
+    let prev = clean(d("2014-06-13"), n("7.35"));
+    let bar = clean(day, n("7.95"));
+    let patch = MarketPatchSet::from_toml_strs(
+        "",
+        r#"
+[[upsert]]
+security_id = "600401.SH"
+ex_date = "2014-06-16"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1"
+reason = "fixture"
+"#,
+        "",
+    )
+    .unwrap();
+    let candidate = RawCorporateActionEvent {
+        security_id: sec.security_id,
+        ..event(day)
+    };
+    let dropped = SecurityCorporateActionPatch {
+        drops: BTreeMap::from([(day, "fixture".into())]),
+        ..Default::default()
+    };
+    let actions = check_and_apply_corporate_actions(
+        &sec,
+        &mut [prev.clone(), bar.clone()],
+        std::slice::from_ref(&candidate),
+        Some(&dropped),
+        None,
+    )
+    .unwrap();
+    assert!(actions.is_empty());
+    for (events, patch) in [
+        (std::slice::from_ref(&candidate), None),
+        (&[][..], patch.corporate_action(sec.security_id)),
+    ] {
+        let err = check_and_apply_corporate_actions(
+            &sec,
+            &mut [prev.clone(), bar.clone()],
+            events,
+            patch,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exchange reference price reset"));
+    }
+    let err = check_and_apply_corporate_actions(
+        &sec,
+        &mut [prev.clone(), clean(day, n("7.94"))],
+        &[],
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exchange reference price reset requires Trading")
+    );
+    for (sec, bar) in [(&stock(), bar), (&sec, clean(d("2014-06-17"), n("7.95")))] {
+        let err = check_and_apply_corporate_actions(sec, &mut [prev.clone(), bar], &[], None, None)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("official reference gap without event")
+        );
+    }
+}
+
+#[test]
 fn suspended_ex_date_requires_matching_resumption() {
     let first = d("2024-06-03");
     let sec = SecuritySeed {

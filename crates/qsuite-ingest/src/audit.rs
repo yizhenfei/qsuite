@@ -55,6 +55,8 @@ pub enum AuditEvent {
         command: String,
         elapsed_ms: u64,
         ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 

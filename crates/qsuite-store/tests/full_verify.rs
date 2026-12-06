@@ -249,3 +249,128 @@ fn five_action_kinds_verify_reference_and_factor_invariants() {
         report.issues
     );
 }
+
+#[test]
+fn exchange_reference_price_reset_in_snapshot_verification() {
+    use qsuite_core::*;
+    use qsuite_store::{DataStore, SnapshotTables, hash_and_size_file};
+    use std::{collections::BTreeMap, fs};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let prior = "2014-06-12".parse().unwrap();
+    let suspended = "2014-06-13".parse().unwrap();
+    let reset = "2014-06-16".parse().unwrap();
+    let next = "2014-06-17".parse().unwrap();
+    let calendar =
+        TradingCalendar::new(vec![CALENDAR_START_DATE, prior, suspended, reset, next]).unwrap();
+    let id = "600401.SH".parse().unwrap();
+    let securities = [SecurityInfo::stock(id, Board::Main, "fixture", prior, None).unwrap()];
+    let industry = [SecurityIndustry {
+        security_id: id,
+        in_date: prior,
+        out_date: None,
+        sector: "工业".into(),
+        industry: "电气设备".into(),
+    }];
+    let bar = |trade_date, pre: i64, close: i64, trade_status| {
+        let pre_close = Decimal::new(pre, 2);
+        let close = Decimal::new(close, 2);
+        let volume = if trade_status == TradeStatus::Trading {
+            100
+        } else {
+            0
+        };
+        let tick = Decimal::new(1, 2);
+        DailyBar {
+            security_id: id,
+            trade_date,
+            pre_close,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume,
+            amount: close * Decimal::from(volume),
+            trade_status,
+            risk_status: RiskStatus::Normal,
+            has_price_limit: true,
+            limit_up: round_to_tick_half_up(pre_close * Decimal::new(110, 2), tick).unwrap(),
+            limit_down: round_to_tick_half_up(pre_close * Decimal::new(90, 2), tick).unwrap(),
+        }
+    };
+    let trading = TradeStatus::Trading;
+    let mut bars = BTreeMap::from([(
+        2014,
+        vec![
+            bar(prior, 716, 735, trading),
+            bar(suspended, 735, 735, TradeStatus::Suspended),
+            bar(reset, 795, 810, trading),
+            bar(next, 760, 760, trading),
+        ],
+    )]);
+    let action = CorporateAction {
+        security_id: id,
+        ex_date: next,
+        action_kind: ActionKind::Ordinary,
+        cash_dividend_per_unit: Decimal::new(50, 2),
+        share_multiplier: Decimal::ONE,
+        rights_ratio: Decimal::ZERO,
+        rights_price: Decimal::ZERO,
+        cum_adj_factor: Decimal::new(10657894737, 10),
+    };
+    let actions = std::slice::from_ref(&action);
+    let previous = store.publish_trading_calendar(&calendar).unwrap();
+    store
+        .publish_snapshot(
+            &previous,
+            SnapshotTables {
+                calendar: &calendar,
+                securities: &securities,
+                index: None,
+                industry: Some(&industry),
+                actions,
+                bars_by_year: &bars,
+            },
+            true,
+        )
+        .unwrap();
+    store.verify_all().unwrap();
+    assert_eq!(store.read_corporate_action().unwrap(), actions);
+
+    let restructuring = CorporateAction {
+        ex_date: reset,
+        action_kind: ActionKind::Restructuring,
+        cash_dividend_per_unit: Decimal::ZERO,
+        cum_adj_factor: Decimal::new(9245283019, 10),
+        ..action.clone()
+    };
+    store
+        .publish_market_tables(&[restructuring, action.clone()], &bars, true)
+        .unwrap();
+    let issues = store.verify_all_report().unwrap().issues;
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].rule, ExchangeReferencePriceReset::RULE);
+    assert!(issues[0].detail.contains("requires no corporate action"));
+
+    bars.get_mut(&2014).unwrap()[2] = bar(reset, 794, 810, trading);
+    let mut manifest = store.publish_market_tables(actions, &bars, true).unwrap();
+    let issues = store.verify_all_report().unwrap().issues;
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].rule, ExchangeReferencePriceReset::RULE);
+    assert!(issues[0].detail.contains("pre_close 7.94"));
+
+    let entry = manifest.tables.corporate_action.as_mut().unwrap();
+    let path = dir.path().join(&entry.path);
+    fs::write(&path, b"unreadable").unwrap();
+    (entry.byte_size, entry.sha256) = hash_and_size_file(&path).unwrap();
+    fs::write(
+        store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let issues = store.verify_all_report().unwrap().issues;
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].table, "corporate_action");
+    assert_eq!(issues[0].rule, "parquet");
+}
