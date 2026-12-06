@@ -1,0 +1,17 @@
+[package]
+name = "qsuite-eval"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-core.workspace = true
+qsuite-factor.workspace = true
+qsuite-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

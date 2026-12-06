@@ -1,0 +1,189 @@
+use crate::FactorStoreError;
+use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr};
+
+pub const CURRENT_DB_VERSION: i32 = 1;
+
+macro_rules! controlled_enum {
+    ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = $case)]
+        pub enum $name { $($variant),+ }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self { $(Self::$variant => $label),+ })
+            }
+        }
+        impl FromStr for $name {
+            type Err = FactorStoreError;
+            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+                match raw { $($label => Ok(Self::$variant),)+ _ => Err(FactorStoreError::InvalidInput(format!("invalid {}: {raw}", stringify!($name)))) }
+            }
+        }
+    };
+}
+controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
+controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm");
+controlled_enum!(FactorSortField, "snake_case", Id => "id", Ir => "ir", Fitness => "fitness", RankIcIr => "rank_ic_ir");
+
+pub fn validate_factor_name(name: &str) -> Result<(), FactorStoreError> {
+    let mut bytes = name.bytes();
+    if bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(FactorStoreError::InvalidInput(format!(
+            "invalid factor name {name:?}"
+        )))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetRef {
+    Id(i64),
+    Name(String),
+}
+impl TargetRef {
+    pub fn parse(raw: &str) -> Result<Self, FactorStoreError> {
+        let raw = raw.trim();
+        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            return raw
+                .parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Self::Id)
+                .ok_or_else(|| FactorStoreError::InvalidInput(format!("invalid factor id {raw}")));
+        }
+        validate_factor_name(raw)?;
+        Ok(Self::Name(raw.to_owned()))
+    }
+}
+
+pub struct CreateFactorInput<'a> {
+    pub expr_toml: &'a str,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub parents: &'a [String],
+    pub source: FactorSource,
+}
+pub struct UpdateStatusInput<'a> {
+    pub target: &'a str,
+    pub new_status: FactorStatus,
+    pub status_note: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorRecord {
+    pub id: i64,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub expr_toml: String,
+    pub expr_hash: String,
+    pub status: FactorStatus,
+    pub status_note: Option<String>,
+    pub source: FactorSource,
+    pub created_at: String,
+    pub updated_at: String,
+    pub parent_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListFactorsQuery {
+    pub status: Option<FactorStatus>,
+    pub universe: Option<String>,
+    pub sort: FactorSortField,
+    pub limit: usize,
+}
+impl Default for ListFactorsQuery {
+    fn default() -> Self {
+        Self {
+            status: None,
+            universe: None,
+            sort: FactorSortField::Id,
+            limit: 50,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredEvalDetail {
+    pub yearly_breakdown: Vec<qsuite_eval::YearlyMetrics>,
+    pub quantiles: Option<qsuite_eval::QuantileSummary>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorListItem {
+    pub factor: FactorRecord,
+    pub eval: Option<FactorEvalSummary>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedFactorSummary {
+    pub id: i64,
+    pub name: Option<String>,
+    pub status: FactorStatus,
+    pub universe: Option<String>,
+    pub ir: Option<f64>,
+    pub fitness: Option<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorDetail {
+    pub factor: FactorRecord,
+    pub parents: Vec<RelatedFactorSummary>,
+    pub children: Vec<RelatedFactorSummary>,
+    pub evals: Vec<FactorEvalSummary>,
+}
+
+macro_rules! eval_summary {
+    ($($field:ident : $ty:ty),+ $(,)?) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub struct FactorEvalSummary { $(pub $field: $ty),+ }
+        impl FactorEvalSummary {
+            pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+                Ok(Self { $($field: row.get(stringify!($field))?),+ })
+            }
+        }
+    }
+}
+eval_summary! {
+    id: i64,
+    eval_config_hash: String,
+    data_latest_date: String,
+    start_date: String,
+    end_date: String,
+    trading_days: i64,
+    universe: String,
+    min_list_days: i64,
+    neutralize: String,
+    exec_price: String,
+    truncation: f64,
+    decay: i64,
+    booksize: f64,
+    ic_horizon: i64,
+    param_overrides_json: String,
+    ic_periods: i64,
+    ic_mean: Option<f64>,
+    ic_ann_ir: Option<f64>,
+    rank_ic_mean: Option<f64>,
+    rank_ic_ir: Option<f64>,
+    rank_ic_ann_ir: Option<f64>,
+    excess_pnl: f64,
+    total_excess_return: f64,
+    ann_excess_return: f64,
+    ann_raw_return: f64,
+    ann_excess_vol: Option<f64>,
+    ir: Option<f64>,
+    max_drawdown: f64,
+    max_dd_days: i64,
+    calmar: Option<f64>,
+    win_days_ratio: f64,
+    fitness: Option<f64>,
+    avg_long_count: f64,
+    avg_pool_count: f64,
+    one_sided_turnover: Option<f64>,
+    two_sided_turnover: Option<f64>,
+    margin_bps: Option<f64>,
+    monotonicity_corr: Option<f64>,
+    top_bottom_spread_ann: Option<f64>,
+    evaluated_at: String,
+}

@@ -1,0 +1,249 @@
+use crate::FactorError;
+use qsuite_core::{RiskStatus, SecurityId, SecurityInfo, TradeDate, TradeStatus};
+use qsuite_store::DataStore;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolVal {
+    False = 0,
+    True = 1,
+    Missing = 2,
+}
+impl From<bool> for BoolVal {
+    fn from(value: bool) -> Self {
+        if value { Self::True } else { Self::False }
+    }
+}
+pub const DEFAULT_BENCHMARK_INDEX: &str = "000300.SH";
+
+#[derive(Debug, Clone)]
+pub struct UniverseMask {
+    rows: usize,
+    cols: usize,
+    mask: Vec<bool>,
+}
+impl UniverseMask {
+    pub fn new(rows: usize, cols: usize, mask: Vec<bool>) -> Result<Self, FactorError> {
+        if rows.checked_mul(cols) != Some(mask.len()) {
+            return Err(FactorError::DataError("invalid universe dimensions".into()));
+        }
+        Ok(Self { rows, cols, mask })
+    }
+    pub fn all_trading(panel: &MarketPanel) -> Self {
+        Self {
+            rows: panel.dates.len(),
+            cols: panel.securities.len(),
+            mask: panel
+                .trade_status
+                .iter()
+                .map(|s| *s == Some(TradeStatus::Trading))
+                .collect(),
+        }
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+    pub fn row(&self, t: usize) -> &[bool] {
+        &self.mask[t * self.cols..(t + 1) * self.cols]
+    }
+    pub fn get(&self, t: usize, i: usize) -> bool {
+        self.row(t)[i]
+    }
+}
+#[derive(Debug, Clone)]
+pub struct MarketPanel {
+    pub dates: Vec<TradeDate>,
+    pub eval_start_idx: usize,
+    pub latest_trade_date: TradeDate,
+    pub securities: Vec<SecurityInfo>,
+    pub adj_open: Vec<f64>,
+    pub adj_high: Vec<f64>,
+    pub adj_low: Vec<f64>,
+    pub adj_close: Vec<f64>,
+    pub adj_vwap: Vec<f64>,
+    pub adj_volume: Vec<f64>,
+    pub amount: Vec<f64>,
+    pub raw_open: Vec<f64>,
+    pub raw_high: Vec<f64>,
+    pub raw_low: Vec<f64>,
+    pub raw_close: Vec<f64>,
+    pub pre_close: Vec<f64>,
+    pub limit_up: Vec<f64>,
+    pub limit_down: Vec<f64>,
+    pub list_days: Vec<f64>,
+    pub last_adj_close: Vec<f64>,
+    pub volume: Vec<i64>,
+    pub trade_status: Vec<Option<TradeStatus>>,
+    pub risk_status: Vec<Option<RiskStatus>>,
+    pub has_price_limit: Vec<BoolVal>,
+    pub is_st: Vec<BoolVal>,
+    pub bench_close: Vec<f64>,
+    pub bench_amount: Vec<f64>,
+}
+impl MarketPanel {
+    pub fn load(
+        store: &DataStore,
+        eval_start: TradeDate,
+        eval_end: TradeDate,
+        warmup_days: usize,
+        benchmark_id: Option<SecurityId>,
+    ) -> Result<Self, FactorError> {
+        use qsuite_core::SecurityType;
+        if eval_start > eval_end {
+            return Err(FactorError::DataError(
+                "reversed evaluation interval".into(),
+            ));
+        }
+        let latest_trade_date = store.read_manifest()?.latest_trade_date()?;
+        if eval_end > latest_trade_date {
+            return Err(FactorError::DataError(
+                "interval extends past latest trade date".into(),
+            ));
+        }
+        let calendar = store.read_trading_calendar()?;
+        let start = calendar.dates().partition_point(|d| *d < eval_start);
+        let end = calendar.dates().partition_point(|d| *d <= eval_end);
+        if start >= end {
+            return Err(FactorError::DataError(
+                "no trading days in [eval_start, eval_end]".into(),
+            ));
+        }
+        let load = start.saturating_sub(warmup_days);
+        let dates = calendar.dates()[load..end].to_vec();
+        let mut securities = store.read_security_info()?;
+        securities.retain(|s| matches!(s.security_type, SecurityType::Stock | SecurityType::Etf));
+        securities.sort_by_key(|s| s.security_id);
+        let rows = dates.len();
+        let cells = rows
+            .checked_mul(securities.len())
+            .ok_or_else(|| FactorError::DataError("panel size overflow".into()))?;
+        let mut panel = Self {
+            dates,
+            securities,
+            eval_start_idx: start - load,
+            latest_trade_date,
+            adj_open: vec![f64::NAN; cells],
+            adj_high: vec![f64::NAN; cells],
+            adj_low: vec![f64::NAN; cells],
+            adj_close: vec![f64::NAN; cells],
+            adj_vwap: vec![f64::NAN; cells],
+            adj_volume: vec![f64::NAN; cells],
+            amount: vec![f64::NAN; cells],
+            raw_open: vec![f64::NAN; cells],
+            raw_high: vec![f64::NAN; cells],
+            raw_low: vec![f64::NAN; cells],
+            raw_close: vec![f64::NAN; cells],
+            pre_close: vec![f64::NAN; cells],
+            limit_up: vec![f64::NAN; cells],
+            limit_down: vec![f64::NAN; cells],
+            list_days: vec![f64::NAN; cells],
+            last_adj_close: vec![f64::NAN; cells],
+            volume: vec![0; cells],
+            trade_status: vec![None; cells],
+            risk_status: vec![None; cells],
+            has_price_limit: vec![BoolVal::Missing; cells],
+            is_st: vec![BoolVal::Missing; cells],
+            bench_close: vec![f64::NAN; rows],
+            bench_amount: vec![f64::NAN; rows],
+        };
+        math::populate(
+            &mut panel,
+            store,
+            benchmark_id.unwrap_or(DEFAULT_BENCHMARK_INDEX.parse()?),
+        )?;
+        Ok(panel)
+    }
+}
+
+mod math {
+    #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
+    use super::*;
+    use qsuite_core::{ADJ_FACTOR_SCALE, CorporateAction, Decimal, PRICE_SCALE, to_scaled_i64};
+    use std::collections::HashMap;
+
+    fn price(v: Decimal) -> Result<f64, FactorError> {
+        Ok(to_scaled_i64(v, PRICE_SCALE)? as f64 / 10_000.0)
+    }
+    pub(super) fn populate(
+        p: &mut MarketPanel,
+        store: &DataStore,
+        benchmark: SecurityId,
+    ) -> Result<(), FactorError> {
+        let mut actions: HashMap<SecurityId, Vec<CorporateAction>> = HashMap::new();
+        for a in store.read_corporate_action()? {
+            actions.entry(a.security_id).or_default().push(a);
+        }
+        let bars = store
+            .read_daily_bar_range(p.dates[0].year(), p.dates[p.dates.len() - 1].year())?
+            .into_iter()
+            .map(|b| ((b.security_id, b.trade_date), b))
+            .collect::<HashMap<_, _>>();
+        for b in store.read_index_daily_bar()? {
+            if b.index_id == benchmark
+                && let Ok(t) = p.dates.binary_search(&b.trade_date)
+            {
+                p.bench_close[t] = price(b.close)?;
+                p.bench_amount[t] = price(b.amount)?;
+            }
+        }
+        let cols = p.securities.len();
+        for (i, s) in p.securities.iter().enumerate() {
+            let mut history = actions.remove(&s.security_id).unwrap_or_default();
+            history.sort_by_key(|a| a.ex_date);
+            let mut history = history.into_iter().peekable();
+            let mut factor = 1.0;
+            let mut last = f64::NAN;
+            for (t, &date) in p.dates.iter().enumerate() {
+                let k = t * cols + i;
+                p.last_adj_close[k] = last;
+                while history.peek().is_some_and(|a| a.ex_date <= date) {
+                    factor =
+                        to_scaled_i64(history.next().unwrap().cum_adj_factor, ADJ_FACTOR_SCALE)?
+                            as f64
+                            / 10_000_000_000.0;
+                }
+                if date < s.list_date || s.delist_date.is_some_and(|d| date >= d) {
+                    continue;
+                }
+                p.list_days[k] =
+                    f64::from(date.days_since_epoch() - s.list_date.days_since_epoch());
+                let Some(b) = bars.get(&(s.security_id, date)) else {
+                    continue;
+                };
+                p.trade_status[k] = Some(b.trade_status);
+                p.risk_status[k] = Some(b.risk_status);
+                p.volume[k] = b.volume;
+                p.has_price_limit[k] = b.has_price_limit.into();
+                p.is_st[k] = (b.risk_status == RiskStatus::St).into();
+                if b.trade_status != TradeStatus::Trading {
+                    continue;
+                }
+                p.raw_open[k] = price(b.open)?;
+                p.adj_open[k] = p.raw_open[k] * factor;
+                p.raw_high[k] = price(b.high)?;
+                p.adj_high[k] = p.raw_high[k] * factor;
+                p.raw_low[k] = price(b.low)?;
+                p.adj_low[k] = p.raw_low[k] * factor;
+                p.raw_close[k] = price(b.close)?;
+                p.adj_close[k] = p.raw_close[k] * factor;
+                p.pre_close[k] = price(b.pre_close)?;
+                if b.has_price_limit {
+                    p.limit_up[k] = price(b.limit_up)?;
+                    p.limit_down[k] = price(b.limit_down)?;
+                }
+                p.amount[k] = price(b.amount)?;
+                p.adj_volume[k] = b.volume as f64 / factor;
+                if b.volume > 0 {
+                    p.adj_vwap[k] =
+                        (p.amount[k] / b.volume as f64).clamp(p.raw_low[k], p.raw_high[k]) * factor;
+                    last = p.adj_close[k];
+                    p.last_adj_close[k] = last;
+                }
+            }
+        }
+        Ok(())
+    }
+}

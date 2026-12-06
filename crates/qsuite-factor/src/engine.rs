@@ -1,0 +1,331 @@
+use crate::typecheck::{Instruction, Program};
+use crate::{
+    BoolVal, BuiltinField, CheckedFactor, FactorError, FactorSpec, MarketPanel, Op, Shape,
+    UniverseMask, ValueType, check_factor, ops, ts_ops,
+};
+use qsuite_core::{SecurityId, TradeDate};
+use qsuite_store::DataStore;
+use std::borrow::Cow;
+
+#[derive(Debug, Clone)]
+pub struct FactorOutput {
+    pub dates: Vec<TradeDate>,
+    pub securities: Vec<SecurityId>,
+    pub values: Vec<f64>,
+}
+
+enum Data<'a> {
+    Numeric(Cow<'a, [f64]>),
+    Boolean(Cow<'a, [BoolVal]>),
+}
+impl<'a> Data<'a> {
+    fn field(f: BuiltinField, p: &'a MarketPanel) -> Self {
+        use BuiltinField::*;
+        Self::Numeric(Cow::Borrowed(match f {
+            AdjOpen => &p.adj_open,
+            AdjHigh => &p.adj_high,
+            AdjLow => &p.adj_low,
+            AdjClose => &p.adj_close,
+            AdjVwap => &p.adj_vwap,
+            AdjVolume => &p.adj_volume,
+            Amount => &p.amount,
+            RawClose => &p.raw_close,
+            PreClose => &p.pre_close,
+            LimitUp => &p.limit_up,
+            LimitDown => &p.limit_down,
+            ListDays => &p.list_days,
+            BenchClose => &p.bench_close,
+            BenchAmount => &p.bench_amount,
+            IsSt => return Self::Boolean(Cow::Borrowed(&p.is_st)),
+            HasPriceLimit => return Self::Boolean(Cow::Borrowed(&p.has_price_limit)),
+        }))
+    }
+    fn numbers(&self) -> &[f64] {
+        match self {
+            Self::Numeric(v) => v,
+            _ => unreachable!(),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Numeric(v) => v.len(),
+            Self::Boolean(v) => v.len(),
+        }
+    }
+}
+struct Input<'a> {
+    shape: Shape,
+    data: &'a Data<'a>,
+    cols: usize,
+}
+impl Input<'_> {
+    fn index(&self, t: usize, i: usize) -> usize {
+        match self.shape {
+            Shape::Scalar => 0,
+            Shape::Series => t,
+            Shape::Panel => t * self.cols + i,
+        }
+    }
+    fn number(&self, t: usize, i: usize) -> f64 {
+        self.data.numbers()[self.index(t, i)]
+    }
+    fn boolean(&self, t: usize, i: usize) -> BoolVal {
+        match self.data {
+            Data::Boolean(v) => v[self.index(t, i)],
+            _ => unreachable!(),
+        }
+    }
+}
+#[derive(Default)]
+struct Pool {
+    numeric: Vec<Vec<f64>>,
+    boolean: Vec<Vec<BoolVal>>,
+}
+impl Pool {
+    fn recycle(&mut self, data: Data<'_>) {
+        match data {
+            Data::Numeric(Cow::Owned(mut v)) => {
+                v.clear();
+                self.numeric.push(v);
+            }
+            Data::Boolean(Cow::Owned(mut v)) => {
+                v.clear();
+                self.boolean.push(v);
+            }
+            _ => (),
+        }
+    }
+}
+fn execute_call(
+    op: Op,
+    args: &[Input<'_>],
+    ty: ValueType,
+    len: usize,
+    width: usize,
+    mask: &UniverseMask,
+    pool: &mut Pool,
+) -> Data<'static> {
+    use Op::*;
+    if ty == ValueType::Bool {
+        let mut out = pool.boolean.pop().unwrap_or_default();
+        out.extend((0..len).map(|k| {
+            let (t, i) = (k / width, k % width);
+            match op {
+                Not => ops::logic(op, args[0].boolean(t, i), BoolVal::False),
+                And | Or => ops::logic(op, args[0].boolean(t, i), args[1].boolean(t, i)),
+                _ => ops::compare(op, args[0].number(t, i), args[1].number(t, i)),
+            }
+        }));
+        return Data::Boolean(Cow::Owned(out));
+    }
+    let mut out = pool.numeric.pop().unwrap_or_default();
+    if matches!(op, CsRank | CsZscore | CsScale) {
+        out.resize(len, f64::NAN);
+        if width > 0 {
+            for (t, row) in out.chunks_exact_mut(width).enumerate() {
+                ops::cross(
+                    op,
+                    &args[0].data.numbers()[t * width..(t + 1) * width],
+                    mask.row(t),
+                    row,
+                );
+            }
+        }
+    } else {
+        out.extend((0..len).map(|k| {
+            let (t, i) = (k / width, k % width);
+            if op.rolling() {
+                let window = args.last().unwrap().number(0, 0) as usize;
+                return ts_ops::rolling(
+                    op,
+                    t,
+                    window,
+                    |day| args[0].number(day, i),
+                    |day| args[1].number(day, i),
+                );
+            }
+            if op == Where {
+                return match args[0].boolean(t, i) {
+                    BoolVal::Missing => f64::NAN,
+                    BoolVal::True => args[1].number(t, i),
+                    BoolVal::False => args[2].number(t, i),
+                };
+            }
+            ops::numeric(
+                op,
+                args[0].number(t, i),
+                args.get(1).map_or(0.0, |v| v.number(t, i)),
+                args.get(2).map_or(0.0, |v| v.number(t, i)),
+            )
+        }));
+    }
+    Data::Numeric(Cow::Owned(out))
+}
+
+pub fn evaluate_on_panel(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+) -> Result<FactorOutput, FactorError> {
+    let rows = panel.dates.len();
+    let cols = panel.securities.len();
+    if universe.rows() != rows || universe.cols() != cols || panel.eval_start_idx > rows {
+        return Err(FactorError::DataError(
+            "incompatible panel dimensions".into(),
+        ));
+    }
+    let p = Program::compile(&checked.spec, &checked.spec.effective_params)?;
+    let mut uses = vec![0usize; p.nodes.len()];
+    uses[p.output] = 1;
+    // Only dependencies reachable from output need storage or execution.
+    for (i, node) in p.nodes.iter().enumerate().rev() {
+        if uses[i] > 0
+            && let Instruction::Call(_, args) = &node.instruction
+        {
+            for &j in args {
+                uses[j] += 1;
+            }
+        }
+    }
+    let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
+    let mut pool = Pool::default();
+    for (id, node) in p.nodes.iter().enumerate() {
+        if uses[id] == 0 {
+            continue;
+        }
+        let (len, width) = match node.ty.shape {
+            Shape::Scalar => (1, 1),
+            Shape::Series => (rows, 1),
+            Shape::Panel => (rows * cols, cols),
+        };
+        let data = match &node.instruction {
+            Instruction::Constant(value) => {
+                let mut v = pool.numeric.pop().unwrap_or_default();
+                v.push(value.number());
+                Data::Numeric(Cow::Owned(v))
+            }
+            Instruction::Field(f) => Data::field(*f, panel),
+            Instruction::Call(op, ids) => {
+                let inputs: Vec<_> = ids
+                    .iter()
+                    .map(|&j| Input {
+                        data: slots[j].as_ref().unwrap(),
+                        shape: p.nodes[j].ty.shape,
+                        cols,
+                    })
+                    .collect();
+                let out = execute_call(
+                    *op,
+                    &inputs,
+                    node.ty.value_type,
+                    len,
+                    width,
+                    universe,
+                    &mut pool,
+                );
+                for &j in ids {
+                    uses[j] -= 1;
+                    if uses[j] == 0 {
+                        pool.recycle(slots[j].take().unwrap());
+                    }
+                }
+                out
+            }
+        };
+        if data.len() != len {
+            return Err(FactorError::DataError(
+                "incorrect market field length".into(),
+            ));
+        }
+        slots[id] = Some(data);
+    }
+    let data = slots[p.output].take().unwrap();
+    let start = panel.eval_start_idx;
+    let values = match data {
+        Data::Numeric(Cow::Owned(mut v)) => {
+            v.drain(..start * cols);
+            v
+        }
+        Data::Numeric(Cow::Borrowed(v)) => v[start * cols..].to_vec(),
+        _ => unreachable!(),
+    };
+    Ok(FactorOutput {
+        dates: panel.dates[start..].to_vec(),
+        securities: panel.securities.iter().map(|s| s.security_id).collect(),
+        values,
+    })
+}
+pub fn evaluate_factor(
+    store: &DataStore,
+    spec: &FactorSpec,
+    eval_start: TradeDate,
+    eval_end: TradeDate,
+    benchmark_id: Option<SecurityId>,
+) -> Result<FactorOutput, FactorError> {
+    let checked = check_factor(spec)?;
+    let panel = MarketPanel::load(
+        store,
+        eval_start,
+        eval_end,
+        checked.warmup_days,
+        benchmark_id,
+    )?;
+    evaluate_on_panel(&checked, &panel, &UniverseMask::all_trading(&panel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn released_numeric_and_boolean_buffers_are_reused() {
+        let data = Data::Numeric(Cow::Borrowed(&[1., 2.]));
+        let input = Input {
+            shape: Shape::Panel,
+            data: &data,
+            cols: 2,
+        };
+        let universe = UniverseMask::new(1, 2, vec![true, true]).unwrap();
+        let mut pool = Pool::default();
+        let args = [input];
+        let first = execute_call(
+            Op::Neg,
+            &args,
+            ValueType::Number,
+            2,
+            2,
+            &universe,
+            &mut pool,
+        );
+        let address = first.numbers().as_ptr();
+        pool.recycle(first);
+        let next = execute_call(
+            Op::Abs,
+            &args,
+            ValueType::Number,
+            2,
+            2,
+            &universe,
+            &mut pool,
+        );
+        assert_eq!(address, next.numbers().as_ptr());
+        let data = Data::Boolean(Cow::Borrowed(&[BoolVal::Missing, BoolVal::False]));
+        let args = [Input {
+            shape: Shape::Panel,
+            data: &data,
+            cols: 2,
+        }];
+        let first = execute_call(Op::Not, &args, ValueType::Bool, 2, 2, &universe, &mut pool);
+        let Data::Boolean(v) = &first else {
+            unreachable!()
+        };
+        let address = v.as_ptr();
+        pool.recycle(first);
+        let Data::Boolean(next) =
+            execute_call(Op::Not, &args, ValueType::Bool, 2, 2, &universe, &mut pool)
+        else {
+            unreachable!()
+        };
+        assert_eq!(address, next.as_ptr());
+        assert_eq!(next.as_ref(), [BoolVal::Missing, BoolVal::True]);
+    }
+}

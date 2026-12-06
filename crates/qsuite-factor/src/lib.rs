@@ -1,0 +1,21 @@
+//! Declarative factor specification, static type checking, and panel evaluation.
+
+mod ast;
+mod engine;
+mod error;
+mod ops;
+mod panel;
+mod parser;
+mod spec;
+#[cfg(test)]
+mod tests;
+mod ts_ops;
+mod typecheck;
+
+pub use ast::{BuiltinField, Expr, ExprKind, FloatBits, Op, ParamValue};
+pub use engine::{FactorOutput, evaluate_factor, evaluate_on_panel};
+pub use error::FactorError;
+pub use panel::{BoolVal, DEFAULT_BENCHMARK_INDEX, MarketPanel, UniverseMask};
+pub use parser::parse_expr;
+pub use spec::{FactorSpec, StepDef};
+pub use typecheck::{CheckedFactor, ExprType, Shape, ValueType, check_factor};

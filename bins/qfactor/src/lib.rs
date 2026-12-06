@@ -1,0 +1,321 @@
+mod report;
+use clap::{Args, Parser, Subcommand, error::ErrorKind};
+use qsuite_core::TradeDate;
+use qsuite_eval::{
+    EvalConfig, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec, evaluate_factor_report,
+};
+use qsuite_factor::{FactorError, FactorSpec, check_factor};
+use qsuite_factor_store::*;
+use qsuite_store::DataStore;
+use std::{
+    ffi::OsString,
+    fs,
+    io::{self, Read, Write},
+    path::PathBuf,
+};
+
+#[derive(Parser)]
+#[command(version, about = "Check, register and evaluate factors")]
+pub struct Cli {
+    #[arg(
+        long,
+        env = "QSUITE_DATA_ROOT",
+        default_value = "./data",
+        global = true
+    )]
+    pub data_root: PathBuf,
+    #[arg(long, env = "QSUITE_DB", default_value = "./qsuite.db", global = true)]
+    pub db: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    Check {
+        factor_file: Option<String>,
+        #[arg(long="param",value_name="KEY=VALUE",value_parser=parameter)]
+        params: Vec<(String, String)>,
+    },
+    Create {
+        factor_file: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        desc: Option<String>,
+        #[arg(long = "parent")]
+        parents: Vec<String>,
+        #[arg(long, default_value = "manual")]
+        source: FactorSource,
+    },
+    Eval(EvalArgs),
+    List {
+        #[arg(long)]
+        status: Option<FactorStatus>,
+        #[arg(long)]
+        universe: Option<String>,
+        #[arg(long, default_value = "id")]
+        sort: FactorSortField,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    Show {
+        target: String,
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        target: String,
+        new_status: FactorStatus,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        desc: Option<String>,
+    },
+}
+#[derive(Args)]
+struct EvalArgs {
+    target: Option<String>,
+    #[arg(long)]
+    start: TradeDate,
+    #[arg(long)]
+    end: Option<TradeDate>,
+    #[arg(long, default_value = "000300.SH")]
+    universe: UniverseSpec,
+    #[arg(long, default_value_t = 60)]
+    min_list_days: i32,
+    #[arg(long)]
+    neutralize: Option<NeutralizeMode>,
+    #[arg(long, default_value = "open")]
+    exec_price: ExecPriceMode,
+    #[arg(long, default_value_t = 0.08)]
+    truncation: f64,
+    #[arg(long, default_value_t = 0)]
+    decay: usize,
+    #[arg(long, default_value_t = 10_000_000.0)]
+    booksize: f64,
+    #[arg(long, default_value_t = 1)]
+    ic_horizon: usize,
+    #[arg(long="param",value_name="KEY=VALUE",value_parser=parameter)]
+    params: Vec<(String, String)>,
+    #[arg(long)]
+    no_quantiles: bool,
+    #[arg(long)]
+    json: Option<PathBuf>,
+    #[arg(long)]
+    daily_csv: Option<PathBuf>,
+    #[arg(long)]
+    ic_csv: Option<PathBuf>,
+}
+fn parameter(raw: &str) -> Result<(String, String), String> {
+    raw.split_once('=')
+        .map(|(k, v)| (k.into(), v.into()))
+        .ok_or_else(|| format!("expected KEY=VALUE, got {raw:?}"))
+}
+struct Failure(u8, String);
+impl From<EvalError> for Failure {
+    fn from(e: EvalError) -> Self {
+        Self(e.exit_code() as u8, e.to_string())
+    }
+}
+impl From<FactorError> for Failure {
+    fn from(e: FactorError) -> Self {
+        EvalError::Factor(e).into()
+    }
+}
+impl From<FactorStoreError> for Failure {
+    fn from(e: FactorStoreError) -> Self {
+        match e {
+            FactorStoreError::Factor(e) => e.into(),
+            other => Self(other.exit_code() as u8, other.to_string()),
+        }
+    }
+}
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Self(3, e.to_string())
+    }
+}
+fn read_factor_toml(
+    file_arg: Option<&str>,
+    stdin: &mut dyn Read,
+    stdin_is_tty: bool,
+) -> Result<String, Failure> {
+    if let Some(path) = file_arg.filter(|p| *p != "-") {
+        let s = fs::read_to_string(path).map_err(|e| Failure(2, format!("{path}: {e}")))?;
+        if s.trim().is_empty() {
+            return Err(Failure(2, format!("empty factor file: {path}")));
+        }
+        return Ok(s);
+    }
+    if stdin_is_tty {
+        return Err(Failure(
+            1,
+            "provide a factor file or pipe factor TOML to stdin".into(),
+        ));
+    }
+    let mut s = String::new();
+    stdin
+        .read_to_string(&mut s)
+        .map_err(|e| Failure(2, e.to_string()))?;
+    if s.trim().is_empty() {
+        return Err(Failure(1, "empty factor input from stdin".into()));
+    }
+    Ok(s)
+}
+
+pub fn run_with_io<R: Read, W: Write, E: Write>(
+    args: impl IntoIterator<Item = OsString>,
+    stdin: &mut R,
+    stdin_is_tty: bool,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> u8 {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
+            return if write!(stdout, "{e}").is_ok() { 0 } else { 3 };
+        }
+        Err(e) => {
+            let _ = write!(stderr, "{e}");
+            return 1;
+        }
+    };
+    match execute(cli, stdin, stdin_is_tty, stdout) {
+        Ok(()) => 0,
+        Err(Failure(code, message)) => {
+            let _ = writeln!(stderr, "{message}");
+            code
+        }
+    }
+}
+
+fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Result<(), Failure> {
+    let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
+    match cli.command {
+        Command::Check {
+            factor_file,
+            params,
+        } => {
+            let spec = FactorSpec::parse_toml(&read(factor_file.as_deref(), stdin)?)?;
+            let spec = spec
+                .with_param_overrides(&params)
+                .map_err(|e| Failure(1, e.to_string()))?;
+            let checked = check_factor(&spec)?;
+            writeln!(
+                out,
+                "expr_hash: {}\nwarmup_days: {}",
+                checked.expr_hash, checked.warmup_days
+            )?;
+            for (name, ty) in checked.step_types {
+                writeln!(out, "{name}: ({:?}, {:?})", ty.shape, ty.value_type)?;
+            }
+        }
+        Command::Create {
+            factor_file,
+            name,
+            desc,
+            parents,
+            source,
+        } => {
+            let toml = read(factor_file.as_deref(), stdin)?;
+            let factor = FactorStore::new(cli.db).create_factor(CreateFactorInput {
+                expr_toml: &toml,
+                name: name.as_deref(),
+                description: desc.as_deref(),
+                parents: &parents,
+                source,
+            })?;
+            report::record(out, &factor)?;
+        }
+        Command::Eval(a) => {
+            let registered = a
+                .target
+                .as_deref()
+                .filter(|t| *t != "-")
+                .map(|target| {
+                    let store = FactorStore::new(cli.db);
+                    let factor = store.get_factor(target)?;
+                    Ok::<_, FactorStoreError>((store, factor))
+                })
+                .transpose()?;
+            let (spec, label) = match &registered {
+                Some((_, f)) => (
+                    FactorSpec::parse_toml(&f.expr_toml)?,
+                    format!("#{} {}", f.id, f.name.as_deref().unwrap_or("-")),
+                ),
+                None => (FactorSpec::parse_toml(&read(None, stdin)?)?, "stdin".into()),
+            };
+            let config = EvalConfig {
+                start: a.start,
+                end: a.end,
+                universe: a.universe,
+                min_list_days: a.min_list_days,
+                neutralize: a.neutralize,
+                exec_price: a.exec_price,
+                truncation: a.truncation,
+                decay: a.decay,
+                booksize: a.booksize,
+                ic_horizon: a.ic_horizon,
+                quantiles: !a.no_quantiles,
+                param_overrides: a.params,
+            };
+            let r = evaluate_factor_report(&DataStore::new(cli.data_root), &spec, &config)?;
+            if let Some((store, f)) = registered {
+                store.save_factor_eval(&f.id.to_string(), &r)?;
+            }
+            report::exports(&r, a.json, a.daily_csv, a.ic_csv)?;
+            let effective = spec
+                .with_param_overrides(&config.param_overrides)
+                .map_err(|e| Failure(1, e.to_string()))?;
+            report::evaluation(out, &r, &label, &effective)?;
+        }
+        Command::List {
+            status,
+            universe,
+            sort,
+            limit,
+            json,
+        } => {
+            let items = FactorStore::new(cli.db).list_factors(&ListFactorsQuery {
+                status,
+                universe,
+                sort,
+                limit,
+            })?;
+            if json {
+                report::json(out, &items)?;
+            } else {
+                report::list(out, &items)?;
+            }
+        }
+        Command::Show { target, json } => {
+            let detail = FactorStore::new(cli.db).get_factor_detail(&target)?;
+            if json {
+                report::json(out, &detail)?;
+            } else {
+                report::detail(out, &detail)?;
+            }
+        }
+        Command::Status {
+            target,
+            new_status,
+            note,
+            name,
+            desc,
+        } => {
+            let factor = FactorStore::new(cli.db).update_factor_status(UpdateStatusInput {
+                target: &target,
+                new_status,
+                status_note: note.as_deref(),
+                name: name.as_deref(),
+                description: desc.as_deref(),
+            })?;
+            report::record(out, &factor)?;
+        }
+    }
+    Ok(())
+}

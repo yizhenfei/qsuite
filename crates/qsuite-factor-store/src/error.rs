@@ -1,0 +1,64 @@
+use qsuite_factor::FactorError;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FactorStoreError {
+    InvalidInput(String),
+    NotFound(String),
+    InvalidStatusTransition(String),
+    Factor(FactorError),
+    DuplicateExprHash { existing_id: i64, expr_hash: String },
+    DuplicateName { existing_id: i64, name: String },
+    UnsupportedVersion { found: i32, supported: i32 },
+    Storage(String),
+}
+
+impl FactorStoreError {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::InvalidInput(_) | Self::NotFound(_) | Self::InvalidStatusTransition(_) => 1,
+            Self::Factor(_) | Self::DuplicateExprHash { .. } | Self::DuplicateName { .. } => 2,
+            Self::UnsupportedVersion { .. } | Self::Storage(_) => 3,
+        }
+    }
+}
+
+impl fmt::Display for FactorStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(s) | Self::InvalidStatusTransition(s) | Self::Storage(s) => {
+                f.write_str(s)
+            }
+            Self::NotFound(s) => write!(f, "factor {s:?} not found"),
+            Self::Factor(e) => e.fmt(f),
+            Self::DuplicateExprHash {
+                existing_id,
+                expr_hash,
+            } => write!(
+                f,
+                "factor #{existing_id} already has expression hash {expr_hash}"
+            ),
+            Self::DuplicateName { existing_id, name } => {
+                write!(f, "factor #{existing_id} already has name {name}")
+            }
+            Self::UnsupportedVersion { found, supported } => write!(
+                f,
+                "unsupported database version {found} (supported {supported})"
+            ),
+        }
+    }
+}
+impl std::error::Error for FactorStoreError {}
+
+macro_rules! storage_error {
+    ($error:ty) => {
+        impl From<$error> for FactorStoreError {
+            fn from(error: $error) -> Self {
+                Self::Storage(error.to_string())
+            }
+        }
+    };
+}
+storage_error!(rusqlite::Error);
+storage_error!(serde_json::Error);
+storage_error!(std::io::Error);

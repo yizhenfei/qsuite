@@ -1,0 +1,258 @@
+use std::collections::HashSet;
+
+use crate::ast::{BuiltinField, Expr, ExprKind, FloatBits, ParamValue};
+use crate::error::FactorError;
+use crate::parser::parse_expr;
+
+/// Single named step in `[steps]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepDef {
+    pub name: String,
+    pub raw_expr: String,
+    pub expr: Expr,
+}
+
+/// Parsed pure-formula factor specification (`[params]` + ordered `[steps]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactorSpec {
+    pub default_params: Vec<(String, ParamValue)>,
+    pub effective_params: Vec<(String, ParamValue)>,
+    pub steps: Vec<StepDef>,
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn check_expr_refs(step: &str, expr: &Expr, defined: &HashSet<&str>) -> Result<(), FactorError> {
+    match &expr.kind {
+        ExprKind::IntLit(_) | ExprKind::FloatLit(_) => Ok(()),
+        ExprKind::Ident(name)
+            if BuiltinField::from_ident(name).is_some() || defined.contains(name.as_str()) =>
+        {
+            Ok(())
+        }
+        ExprKind::Ident(name) => Err(FactorError::spec(format!(
+            "step '{step}' at byte {} references undefined or forward identifier '{name}'",
+            expr.offset
+        ))),
+        ExprKind::Call { args, .. } => args
+            .iter()
+            .try_for_each(|a| check_expr_refs(step, a, defined)),
+    }
+}
+
+impl FactorSpec {
+    /// Parses a pure-formula UTF-8 TOML string into a [`FactorSpec`].
+    pub fn parse_toml(src: &str) -> Result<Self, FactorError> {
+        let root: toml::Table =
+            toml::from_str(src).map_err(|e| FactorError::TomlParse(e.to_string()))?;
+        for key in root.keys() {
+            if key != "params" && key != "steps" {
+                return Err(FactorError::spec(format!(
+                    "unknown top-level key '{key}'; only [params] and [steps] are allowed"
+                )));
+            }
+        }
+        let mut params = Vec::new();
+        let mut defined_names: HashSet<String> = HashSet::new();
+        if let Some(val) = root.get("params") {
+            let tbl = val
+                .as_table()
+                .ok_or_else(|| FactorError::spec("[params] must be a table"))?;
+            for (k, v) in tbl {
+                if !is_valid_ident(k) || BuiltinField::from_ident(k).is_some() {
+                    return Err(FactorError::spec(format!(
+                        "invalid or reserved parameter '{k}'"
+                    )));
+                }
+                let pv = match v {
+                    toml::Value::Integer(i) => ParamValue::Int(*i),
+                    toml::Value::Float(f) => ParamValue::Float(
+                        FloatBits::from_f64(*f)
+                            .ok_or_else(|| FactorError::spec(format!("non-finite param '{k}'")))?,
+                    ),
+                    _ => {
+                        return Err(FactorError::spec(format!(
+                            "param '{k}' must be int or float"
+                        )));
+                    }
+                };
+                defined_names.insert(k.clone());
+                params.push((k.clone(), pv));
+            }
+        }
+        let steps_tbl = root
+            .get("steps")
+            .and_then(toml::Value::as_table)
+            .ok_or_else(|| FactorError::spec("missing required [steps] table"))?;
+        if steps_tbl.is_empty() {
+            return Err(FactorError::spec("[steps] cannot be empty"));
+        }
+        let mut steps = Vec::with_capacity(steps_tbl.len());
+        for (name, val) in steps_tbl {
+            if !is_valid_ident(name) || BuiltinField::from_ident(name).is_some() {
+                return Err(FactorError::spec(format!(
+                    "invalid or reserved step name '{name}'"
+                )));
+            }
+            if defined_names.contains(name) {
+                return Err(FactorError::spec(format!(
+                    "step '{name}' shadows an existing name"
+                )));
+            }
+            let raw_expr = val
+                .as_str()
+                .ok_or_else(|| FactorError::spec(format!("step '{name}' must be a string")))?
+                .to_owned();
+            let expr = parse_expr(name, &raw_expr)?;
+            let borrowed: HashSet<&str> = defined_names.iter().map(String::as_str).collect();
+            check_expr_refs(name, &expr, &borrowed)?;
+            defined_names.insert(name.clone());
+            steps.push(StepDef {
+                name: name.clone(),
+                raw_expr,
+                expr,
+            });
+        }
+        if steps.last().map(|s| s.name.as_str()) != Some("output") {
+            return Err(FactorError::spec(
+                "the final step in [steps] must be named 'output'",
+            ));
+        }
+        Ok(Self {
+            effective_params: params.clone(),
+            default_params: params,
+            steps,
+        })
+    }
+
+    /// Returns a copy with matching `[params]` entries replaced after category validation.
+    pub fn with_param_overrides(
+        &self,
+        overrides: &[(String, String)],
+    ) -> Result<Self, FactorError> {
+        let mut next = self.effective_params.clone();
+        for (key, raw) in overrides {
+            let Some((_, slot)) = next.iter_mut().find(|(k, _)| k == key) else {
+                return Err(FactorError::spec(format!(
+                    "override unknown parameter '{key}'"
+                )));
+            };
+            *slot = match *slot {
+                ParamValue::Int(_) => ParamValue::Int(
+                    raw.parse::<i64>()
+                        .map_err(|_| FactorError::spec(format!("param '{key}' expects int")))?,
+                ),
+                ParamValue::Float(_) if raw.parse::<i64>().is_ok() => {
+                    return Err(FactorError::spec(format!(
+                        "param '{key}' expects float, got int"
+                    )));
+                }
+                ParamValue::Float(_) => ParamValue::Float(
+                    raw.parse::<f64>()
+                        .ok()
+                        .and_then(FloatBits::from_f64)
+                        .ok_or_else(|| FactorError::spec(format!("param '{key}' expects float")))?,
+                ),
+            };
+        }
+        Ok(Self {
+            default_params: self.default_params.clone(),
+            effective_params: next,
+            steps: self.steps.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Op;
+
+    #[test]
+    fn parse_valid_spec_and_operator_precedence() {
+        let toml = r#"
+[params]
+window = 20
+eps = 1e-4
+
+[steps]
+hl_spread = "adj_high - adj_low"
+cond      = "hl_spread > eps * adj_close && !is_st || has_price_limit"
+ratio     = "(adj_close - adj_open) / hl_spread"
+output    = "-cs_rank(ts_decay_linear(where(cond, ratio, 0.0), window))"
+"#;
+        let spec = FactorSpec::parse_toml(toml).unwrap();
+        assert_eq!(spec.steps.len(), 4);
+        assert_eq!(spec.steps[3].name, "output");
+
+        // Verify `/` compiled to `SafeDiv` and `*` binds tighter than `-` and `>`
+        let ExprKind::Call { op: Op::Or, args } = &spec.steps[1].expr.kind else {
+            panic!("expected top-level Or");
+        };
+        assert!(matches!(args[0].kind, ExprKind::Call { op: Op::And, .. }));
+        let ExprKind::Call {
+            op: Op::SafeDiv, ..
+        } = &spec.steps[2].expr.kind
+        else {
+            panic!("expected SafeDiv");
+        };
+
+        let overridden = spec
+            .with_param_overrides(&[
+                ("window".into(), "30".into()),
+                ("eps".into(), "0.002".into()),
+            ])
+            .unwrap();
+        assert_eq!(overridden.effective_params[0].1, ParamValue::Int(30));
+        assert_eq!(spec.default_params[0].1, ParamValue::Int(20));
+    }
+
+    #[test]
+    fn reject_invalid_specs_and_overrides() {
+        let bad_cases = [
+            // Legacy id/description top-level keys must be rejected
+            "id = 'x'\n[steps]\noutput = 'adj_close'",
+            // Missing output at end
+            "[steps]\na = 'adj_close'\noutput = 'a'\nb = 'output'",
+            // Forward reference / self-recursion
+            "[steps]\na = 'b + 1.0'\nb = 'adj_close'\noutput = 'a'",
+            "[steps]\noutput = 'output + 1.0'",
+            // Shadowing built-in field
+            "[steps]\nadj_close = 'amount'\noutput = 'adj_close'",
+            // Arity mismatch
+            "[steps]\noutput = 'ts_mean(adj_close)'",
+            // Non-finite identifier
+            "[steps]\noutput = 'NaN'",
+        ];
+        for case in bad_cases {
+            assert!(FactorSpec::parse_toml(case).is_err(), "should fail: {case}");
+        }
+
+        let spec =
+            FactorSpec::parse_toml("[params]\nw = 10\ne = 0.5\n[steps]\noutput = 'list_days'")
+                .unwrap();
+        assert!(
+            spec.with_param_overrides(&[("unknown".into(), "1".into())])
+                .is_err()
+        );
+        assert!(
+            spec.with_param_overrides(&[("w".into(), "10.5".into())])
+                .is_err()
+        );
+        assert!(
+            spec.with_param_overrides(&[("e".into(), "1".into())])
+                .is_err()
+        );
+        assert!(
+            spec.with_param_overrides(&[("e".into(), "inf".into())])
+                .is_err()
+        );
+    }
+}

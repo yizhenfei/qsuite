@@ -1,0 +1,15 @@
+[package]
+name = "qsuite-factor"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-core.workspace = true
+qsuite-store.workspace = true
+sha2.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

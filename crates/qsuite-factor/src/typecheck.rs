@@ -1,0 +1,341 @@
+use crate::{BuiltinField, Expr, ExprKind, FactorError, FactorSpec, Op, ParamValue};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Shape {
+    Scalar,
+    Series,
+    Panel,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueType {
+    Bool,
+    AdjPrice,
+    RawPrice,
+    AdjVolume,
+    Amount,
+    Number,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExprType {
+    pub shape: Shape,
+    pub value_type: ValueType,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedFactor {
+    pub spec: FactorSpec,
+    pub step_types: Vec<(String, ExprType)>,
+    pub output_type: ExprType,
+    pub warmup_days: usize,
+    pub expr_hash: String,
+}
+
+impl BuiltinField {
+    fn ty(self) -> ExprType {
+        use BuiltinField::*;
+        let shape = if matches!(self, BenchClose | BenchAmount) {
+            Shape::Series
+        } else {
+            Shape::Panel
+        };
+        let value_type = match self {
+            AdjOpen | AdjHigh | AdjLow | AdjClose | AdjVwap | BenchClose => ValueType::AdjPrice,
+            Amount | BenchAmount => ValueType::Amount,
+            RawClose | PreClose | LimitUp | LimitDown => ValueType::RawPrice,
+            HasPriceLimit | IsSt => ValueType::Bool,
+            ListDays => ValueType::Number,
+            AdjVolume => ValueType::AdjVolume,
+        };
+        ExprType { shape, value_type }
+    }
+}
+
+impl ParamValue {
+    pub(crate) fn number(self) -> f64 {
+        match self {
+            Self::Int(i) => i as f64,
+            Self::Float(f) => f.as_f64(),
+        }
+    }
+    fn negated(self) -> Option<Self> {
+        match self {
+            Self::Int(i) => i.checked_neg().map(Self::Int),
+            Self::Float(f) => Some(Self::Float(f.negated())),
+        }
+    }
+}
+
+pub(crate) enum Instruction {
+    Constant(ParamValue),
+    Field(BuiltinField),
+    Call(Op, Vec<usize>),
+}
+pub(crate) struct Node {
+    pub instruction: Instruction,
+    pub ty: ExprType,
+    warmup: usize,
+}
+#[derive(Default)]
+pub(crate) struct Program {
+    pub nodes: Vec<Node>,
+    pub output: usize,
+    steps: Vec<(String, ExprType)>,
+}
+
+fn zero(expr: &Expr) -> bool {
+    fn literal(e: &Expr) -> bool {
+        matches!(e.kind, ExprKind::IntLit(0))
+            || matches!(e.kind, ExprKind::FloatLit(f) if f.is_zero())
+    }
+    literal(expr)
+        || matches!(&expr.kind, ExprKind::Call { op: Op::Pos | Op::Neg, args } if args.len()==1 && literal(&args[0]))
+}
+
+impl Op {
+    pub(crate) fn rolling(self) -> bool {
+        use Op::*;
+        matches!(
+            self,
+            TsDelay
+                | TsDelta
+                | TsMean
+                | TsStd
+                | TsMax
+                | TsMin
+                | TsDecayLinear
+                | TsRet
+                | TsRank
+                | TsCorr
+        )
+    }
+}
+impl Program {
+    pub fn compile(
+        spec: &FactorSpec,
+        params: &[(String, ParamValue)],
+    ) -> Result<Self, FactorError> {
+        let mut p = Self::default();
+        let mut names = HashMap::new();
+        for (name, value) in params {
+            let id = p.constant(*value);
+            names.insert(name.as_str(), id);
+        }
+        for step in &spec.steps {
+            let id = p.expr(&step.expr, &step.name, &names, params)?;
+            names.insert(&step.name, id);
+            p.steps.push((step.name.clone(), p.nodes[id].ty));
+            p.output = id;
+        }
+        if !matches!(p.steps.last(), Some((name, ExprType {shape: Shape::Panel,value_type:ValueType::Number})) if name=="output")
+        {
+            return Err(FactorError::ty(
+                "output",
+                spec.steps.last().map_or(0, |s| s.expr.offset),
+                "expected final (Panel, Number) output",
+            ));
+        }
+        Ok(p)
+    }
+    fn push(&mut self, instruction: Instruction, ty: ExprType, warmup: usize) -> usize {
+        self.nodes.push(Node {
+            instruction,
+            ty,
+            warmup,
+        });
+        self.nodes.len() - 1
+    }
+    fn constant(&mut self, value: ParamValue) -> usize {
+        self.push(
+            Instruction::Constant(value),
+            ExprType {
+                shape: Shape::Scalar,
+                value_type: ValueType::Number,
+            },
+            0,
+        )
+    }
+    fn expr(
+        &mut self,
+        expr: &Expr,
+        step: &str,
+        names: &HashMap<&str, usize>,
+        params: &[(String, ParamValue)],
+    ) -> Result<usize, FactorError> {
+        use Op::*;
+        use ValueType::*;
+        let err = |msg| FactorError::ty(step, expr.offset, msg);
+        let (op, args) = match &expr.kind {
+            ExprKind::IntLit(i) => return Ok(self.constant(ParamValue::Int(*i))),
+            ExprKind::FloatLit(f) => return Ok(self.constant(ParamValue::Float(*f))),
+            ExprKind::Ident(name) => {
+                return if let Some(f) = BuiltinField::from_ident(name) {
+                    Ok(self.push(Instruction::Field(f), f.ty(), 0))
+                } else {
+                    names
+                        .get(name.as_str())
+                        .copied()
+                        .ok_or_else(|| err("unknown identifier"))
+                };
+            }
+            ExprKind::Call { op, args } => (*op, args),
+        };
+        if args.len() != op.arity() {
+            return Err(err("incorrect argument count"));
+        }
+        let ids = args
+            .iter()
+            .map(|a| self.expr(a, step, names, params))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ty = |i: usize| self.nodes[ids[i]].ty;
+        let vt = |i| ty(i).value_type;
+        let shape = ids.iter().map(|&i| self.nodes[i].ty.shape).max().unwrap();
+        let mut warmup = ids.iter().map(|&i| self.nodes[i].warmup).max().unwrap();
+        let aligned = |i, j| {
+            if vt(i) == Bool || vt(j) == Bool {
+                None
+            } else if vt(i) == vt(j) || zero(&args[j]) {
+                Some(vt(i))
+            } else if zero(&args[i]) {
+                Some(vt(j))
+            } else {
+                None
+            }
+        };
+        let first = vt(0);
+        let numeric = first != Bool;
+        let value_type = match op {
+            Pos | Neg | Abs if numeric => first,
+            Add | Sub | Max | Min if numeric && first == vt(1) => first,
+            Clip if numeric && first == vt(1) && first == vt(2) => {
+                if let (Instruction::Constant(lo), Instruction::Constant(hi)) = (
+                    &self.nodes[ids[1]].instruction,
+                    &self.nodes[ids[2]].instruction,
+                ) {
+                    let reversed = match (*lo, *hi) {
+                        (ParamValue::Int(a), ParamValue::Int(b)) => a > b,
+                        _ => lo.number() > hi.number(),
+                    };
+                    if reversed {
+                        return Err(err("clip lower bound exceeds upper bound"));
+                    }
+                }
+                first
+            }
+            Mul if numeric && vt(1) != Bool && (first == Number || vt(1) == Number) => {
+                if first == Number { vt(1) } else { first }
+            }
+            SafeDiv if numeric && first == vt(1) => Number,
+            SafeDiv if numeric && vt(1) == Number => first,
+            Sign | Log1p | Sqrt if first == Number => Number,
+            Power if first == Number && vt(1) == Number => Number,
+            Gt | Ge | Lt | Le if aligned(0, 1).is_some() => Bool,
+            And | Or if first == Bool && vt(1) == Bool => Bool,
+            Not if first == Bool => Bool,
+            Where if first == Bool => aligned(1, 2)
+                .ok_or_else(|| err("where branches require compatible numeric units"))?,
+            CsRank | CsZscore | CsScale
+                if shape == Shape::Panel && matches!(first, Number | Amount | RawPrice) =>
+            {
+                Number
+            }
+            op if op.rolling() => {
+                let window = args.last().unwrap();
+                let d = match &window.kind {
+                    ExprKind::IntLit(d) => Some(*d),
+                    ExprKind::Ident(s) => params.iter().find_map(|(k, v)| match v {
+                        ParamValue::Int(d) if k == s => Some(*d),
+                        _ => None,
+                    }),
+                    _ => None,
+                }
+                .filter(|d| (1..=252).contains(d))
+                .ok_or_else(|| {
+                    FactorError::ty(
+                        step,
+                        window.offset,
+                        "window requires an integer literal or parameter in 1..=252",
+                    )
+                })?;
+                if (0..ids.len() - 1).any(|i| vt(i) == Bool || ty(i).shape == Shape::Scalar) {
+                    return Err(err("rolling input requires a numeric series or panel"));
+                }
+                warmup += d as usize;
+                if matches!(op, TsRet | TsRank | TsCorr) {
+                    Number
+                } else {
+                    first
+                }
+            }
+            _ => {
+                return Err(FactorError::ty(
+                    step,
+                    expr.offset,
+                    format!(
+                        "incompatible argument types for {op:?}: {:?}",
+                        ids.iter().map(|&i| self.nodes[i].ty).collect::<Vec<_>>()
+                    ),
+                ));
+            }
+        };
+        if op == Pos {
+            return Ok(ids[0]);
+        }
+        if op == Neg
+            && let Instruction::Constant(v) = self.nodes[ids[0]].instruction
+            && let Some(v) = v.negated()
+        {
+            return Ok(self.constant(v));
+        }
+        Ok(self.push(
+            Instruction::Call(op, ids),
+            ExprType { shape, value_type },
+            warmup,
+        ))
+    }
+
+    fn hash(&self) -> String {
+        let mut hash = Sha256::new();
+        let mut stack = vec![self.output];
+        while let Some(i) = stack.pop() {
+            match &self.nodes[i].instruction {
+                Instruction::Constant(ParamValue::Int(v)) => {
+                    hash.update([1]);
+                    hash.update(v.to_le_bytes());
+                }
+                Instruction::Constant(ParamValue::Float(f)) => {
+                    hash.update([2]);
+                    hash.update(f.to_bits().to_le_bytes());
+                }
+                Instruction::Field(f) => hash.update([3, f.code()]),
+                Instruction::Call(op, args) => {
+                    hash.update([4, op.code(), args.len() as u8]);
+                    stack.extend(args.iter().rev());
+                }
+            }
+        }
+        use std::fmt::Write;
+        let mut hex = String::with_capacity(64);
+        for byte in hash.finalize() {
+            write!(hex, "{byte:02x}").unwrap();
+        }
+        hex
+    }
+}
+pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
+    let defaults = Program::compile(spec, &spec.default_params)?;
+    let expr_hash = defaults.hash();
+    let program = if spec.default_params == spec.effective_params {
+        defaults
+    } else {
+        Program::compile(spec, &spec.effective_params)?
+    };
+    let node = &program.nodes[program.output];
+    Ok(CheckedFactor {
+        spec: spec.clone(),
+        step_types: program.steps,
+        output_type: node.ty,
+        warmup_days: node.warmup,
+        expr_hash,
+    })
+}
