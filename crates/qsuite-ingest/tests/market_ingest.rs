@@ -316,6 +316,8 @@ impl HttpTransport for MockMarket {
     fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
         let body = if url.contains("/hisdata/klc_kl.js") {
             r#"var KLC_KL_sh600000="";"#
+        } else if url.contains("/fhsp.shtml") {
+            r#"<table class="tableO"><tr><th>分红记录</th></tr></table>"#
         } else if url.contains(SOHU_HOST) {
             r#"[{"status":0,"hq":[]}]"#
         } else if url.contains(EM_FUND_F10_HOST) {
@@ -761,6 +763,51 @@ fn baostock_concurrency_and_scheduler_waits_for_saturated_source() {
 }
 
 #[test]
+fn sohu_corporate_action_parser() {
+    let id: SecurityId = "600000.SH".parse().unwrap();
+    let html = r#"
+        <table class="tableO">
+            <tr><th class="bgGray1" colspan="3">分配预案</th></tr>
+            <tr><td class="bgGray3">预案公告日</td><td class="bgGray3">2026-08-18</td><td>不分配不转增</td></tr>
+        </table>
+        <table class="tableO">
+            <tr><th class="bgGray1" colspan="3">分红记录</th></tr>
+            <tr><td class="bgGray3">除权除息日</td><td class="bgGray3">2000-07-06</td><td rowspan="2">每10股派息1.5元</td></tr>
+            <tr><td>分红年度</td><td></td></tr>
+            <tr><td class="bgGray3">除权除息日</td><td class="bgGray3">2026-05-08</td><td rowspan="2">转增5股；每10股派息15.0元(税后15.0元)</td></tr>
+        </table>
+        <table class="tableO">
+            <tr><th class="bgGray1" colspan="3">配股记录</th></tr>
+            <tr><td class="bgGray3">除权日</td><td class="bgGray3"></td><td rowspan="2">每--股配1股；配股价3.56元</td></tr>
+            <tr><td class="bgGray3">除权日</td><td class="bgGray3">2024-02-02</td><td rowspan="2">每10股配3股；配股价4.2元</td></tr>
+        </table>
+    "#;
+    let events = parse_sohu_corporate_actions(id, html.as_bytes()).unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].source, "sohu_div");
+    assert_eq!(
+        (events[0].ex_date, events[0].cash_dividend_per_unit),
+        (d("2000-07-06"), n("0.15"))
+    );
+    assert_eq!(
+        (
+            events[1].ex_date,
+            events[1].bonus_ratio,
+            events[1].cash_dividend_per_unit
+        ),
+        (d("2026-05-08"), n("0.5"), n("1.5"))
+    );
+    assert_eq!(
+        (
+            events[2].ex_date,
+            events[2].rights_ratio,
+            events[2].rights_price
+        ),
+        (d("2024-02-02"), n("0.3"), Some(n("4.2")))
+    );
+}
+
+#[test]
 fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
     struct BulkMock(Arc<Mutex<Vec<String>>>);
     impl HttpTransport for BulkMock {
@@ -780,10 +827,12 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
                 } else {
                     r#"{"result":{"pages":2,"data":[{"SECUCODE":"600001.SH","FORMERNAME":"正常名称"}]}}"#
                 }
+            } else if url.contains("vISSUE_ShareBonus") && url.contains("600000") {
+                r#"<table id="sharebonus_1"><tr><td>A</td><td>0</td><td>0</td><td>2.0</td><td>实施</td><td>2024-06-01</td></tr></table><table id="sharebonus_2"><tr><td>A</td><td>2.0</td><td>8.5</td><td>0</td><td>2024-07-01</td></tr></table>"#
             } else if url.contains("vISSUE_ShareBonus") {
                 r#"<table id="sharebonus_1"></table><table id="sharebonus_2"></table>"#
-            } else if url.contains("bonus.html") {
-                r#"<table id="bonus_table"></table>"#
+            } else if url.contains("/fhsp.shtml") {
+                r#"<table class="tableO"><tr><th>分红记录</th></tr></table>"#
             } else if url.contains("BonusFinancing") {
                 r#"{"fhyx":[],"pgmx":[]}"#
             } else if url.contains("CorpInfo") {
@@ -801,6 +850,29 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
 
     let tmp = Temp::new();
     let cache = RawCache::new(&tmp.0);
+    let bao_bar = serde_json::to_vec(&vec![BaoStockDailyBar {
+        trade_date: d("2024-01-02"),
+        pre_close: n("10"),
+        open: n("10"),
+        high: n("10"),
+        low: n("10"),
+        close: n("10"),
+        volume: 100,
+        amount: n("1000"),
+        trade_status: TradeStatus::Trading,
+        is_st: false,
+    }])
+    .unwrap();
+    for sym in ["600000.SH", "600001.SH"] {
+        cache
+            .write(
+                &format!("market/daily_bar/baostock/{sym}.json"),
+                "fixture",
+                200,
+                &bao_bar,
+            )
+            .unwrap();
+    }
     let urls = Arc::new(Mutex::new(Vec::new()));
     let http = http(BulkMock(Arc::clone(&urls)));
     let mut bao = MockBao {
@@ -826,9 +898,9 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
     };
     let seeds = [active, delisted];
     let ca = fetch_market_corporate_action_raw(&ctx, &seeds);
-    assert_eq!((ca.succeeded, ca.failed.len()), (7, 0));
+    assert_eq!((ca.succeeded, ca.failed.len()), (6, 0));
     let rh = fetch_market_risk_history_raw(&ctx, &seeds, &BTreeMap::new());
-    assert_eq!((rh.succeeded, rh.failed.len()), (3, 0));
+    assert_eq!((rh.succeeded, rh.failed.len()), (2, 0));
 
     let det_map = parse_eastmoney_bulk_corporate_actions(
         "eastmoney_det",
@@ -870,5 +942,17 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
         seen.iter()
             .any(|u| u.contains("BonusFinancing") && u.contains("SH600001"))
     );
+    assert_eq!(seen.iter().filter(|u| u.contains("/fhsp.shtml")).count(), 1);
+    assert!(seen.iter().any(|u| u.contains("/600001/fhsp.shtml")));
+    assert!(!seen.iter().any(|u| u.contains("/600000/fhsp.shtml")));
+    assert_eq!(
+        seen.iter().filter(|u| u.contains("vCI_CorpInfo")).count(),
+        1
+    );
+    assert!(
+        seen.iter()
+            .any(|u| u.contains("vCI_CorpInfo") && u.contains("600000"))
+    );
+    assert!(!seen.iter().any(|u| u.contains("bonus.html")));
     assert!(!seen.iter().any(|u| u.contains("CompanySurvey")));
 }

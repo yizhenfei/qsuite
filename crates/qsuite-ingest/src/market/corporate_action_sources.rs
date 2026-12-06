@@ -56,8 +56,15 @@ impl RawCorporateActionEvent {
             }
             Ok(Decimal::ZERO)
         };
-        self.cash_dividend_per_unit =
-            part(&["派发现金红利", "派现金", "派发", "派现", "派", "分红"])?;
+        self.cash_dividend_per_unit = part(&[
+            "派发现金红利",
+            "派现金",
+            "派发",
+            "派现",
+            "派息",
+            "派",
+            "分红",
+        ])?;
         self.bonus_ratio = part(&["送红股", "送股", "送"])? + part(&["转增股本", "转增", "转"])?;
         Ok(())
     }
@@ -163,6 +170,79 @@ pub fn parse_jqka_corporate_actions(
                 }
             }
         }
+    }
+    Ok(events)
+}
+pub fn parse_sohu_corporate_actions(
+    id: SecurityId,
+    bytes: &[u8],
+) -> Result<Vec<RawCorporateActionEvent>> {
+    let doc = html(bytes);
+    let mut recognized = false;
+    let mut events = Vec::new();
+    for tbl in doc
+        .split("<table")
+        .skip(1)
+        .filter_map(|s| s.split_once("</table>").map(|p| p.0))
+    {
+        if tbl.contains("分红记录") {
+            recognized = true;
+            for row in tbl.split("<tr") {
+                let r = cells(row, "td");
+                if r.len() < 3 || r[0] != "除权除息日" {
+                    continue;
+                }
+                let Some(date) = parse_date_opt(&r[1])? else {
+                    continue;
+                };
+                if r[2].contains("不分配") || r[2].contains("预案") {
+                    continue;
+                }
+                let mut e = RawCorporateActionEvent::new("sohu_div", id, date);
+                e.plan(&r[2])?;
+                if e.active() {
+                    events.push(e);
+                }
+            }
+        } else if tbl.contains("配股记录") {
+            recognized = true;
+            for row in tbl.split("<tr") {
+                let r = cells(row, "td");
+                if r.len() < 3 || r[0] != "除权日" {
+                    continue;
+                }
+                let Some(date) = parse_date_opt(&r[1])? else {
+                    continue;
+                };
+                let s = r[2].replace(char::is_whitespace, "");
+                let unit = if s.contains("每股") { 1 } else { 10 };
+                let Some(ratio) = s
+                    .split_once("股配")
+                    .or_else(|| s.split_once('配'))
+                    .map(|p| p.1)
+                    .map(leading_number)
+                    .transpose()?
+                    .flatten()
+                else {
+                    continue;
+                };
+                let mut e = RawCorporateActionEvent::new("sohu_div", id, date);
+                e.rights_ratio = fixed(ratio / Decimal::from(unit), 8)?;
+                e.rights_price = s
+                    .split_once("配股价")
+                    .map(|(_, tail)| leading_number(tail))
+                    .transpose()?
+                    .flatten();
+                if e.active() {
+                    events.push(e);
+                }
+            }
+        } else if tbl.contains("分配预案") {
+            recognized = true;
+        }
+    }
+    if !recognized && !doc.contains("biz_Code") && !doc.contains("暂无") {
+        return Err(invalid("missing Sohu dividend table"));
     }
     Ok(events)
 }

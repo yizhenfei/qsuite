@@ -115,7 +115,23 @@ impl SecurityRaw<'_> {
             return Ok(events);
         }
         let mut events = parse_sina_corporate_actions(id, &read("sina", "html")?)?;
-        events.extend(parse_jqka_corporate_actions(id, &read("jqka", "html")?)?);
+        if self
+            .cache
+            .data_path(&format!("market/corporate_action/sohu_div/{id}.html"))
+            .try_exists()?
+        {
+            events.extend(parse_sohu_corporate_actions(
+                id,
+                &read("sohu_div", "html")?,
+            )?);
+        }
+        if self
+            .cache
+            .data_path(&format!("market/corporate_action/jqka/{id}.html"))
+            .try_exists()?
+        {
+            events.extend(parse_jqka_corporate_actions(id, &read("jqka", "html")?)?);
+        }
         if self
             .cache
             .data_path(&format!("market/corporate_action/baostock_div/{id}.json"))
@@ -221,19 +237,25 @@ impl SecurityRaw<'_> {
                     "json",
                 )?)?
             };
-            let names = parse_former_names_sina(&self.read(
-                "risk_history",
-                "former_names_sina",
-                "html",
-            )?)?;
-            if has_historical_risk_name(&em) != has_historical_risk_name(&names) {
-                special(
-                    audit.as_deref_mut(),
-                    "risk_status",
-                    &id.to_string(),
-                    "former_names_disagree",
-                    "use daily BaoStock isST",
-                )?
+            if self
+                .cache
+                .data_path(&format!("market/risk_history/former_names_sina/{id}.html"))
+                .try_exists()?
+            {
+                let names = parse_former_names_sina(&self.read(
+                    "risk_history",
+                    "former_names_sina",
+                    "html",
+                )?)?;
+                if has_historical_risk_name(&em) != has_historical_risk_name(&names) {
+                    special(
+                        audit.as_deref_mut(),
+                        "risk_status",
+                        &id.to_string(),
+                        "former_names_disagree",
+                        "use daily BaoStock isST",
+                    )?
+                }
             }
             if self
                 .cache

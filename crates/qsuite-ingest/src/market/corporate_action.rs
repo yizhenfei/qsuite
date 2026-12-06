@@ -3,7 +3,7 @@ use qsuite_core::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl RawCorporateActionEvent {
-    fn terms(&self) -> (Decimal, Decimal, Decimal, Option<Decimal>, Option<Decimal>) {
+    pub(super) fn terms(&self) -> (Decimal, Decimal, Decimal, Option<Decimal>, Option<Decimal>) {
         (
             self.cash_dividend_per_unit,
             self.bonus_ratio,
@@ -36,6 +36,42 @@ impl RawCorporateActionEvent {
 
 // F10 publishes dividend and split records in separate tables. A-share sources
 // likewise separate allotments from ordinary distributions on the same ex-date.
+pub(super) fn merge_provider_day(
+    records: &[&RawCorporateActionEvent],
+) -> Option<RawCorporateActionEvent> {
+    let mut combined = records[0].clone();
+    for other in records.iter().skip(1) {
+        if other.terms() == records[0].terms() {
+            continue;
+        }
+        for (current, additional) in [
+            (
+                &mut combined.cash_dividend_per_unit,
+                other.cash_dividend_per_unit,
+            ),
+            (&mut combined.bonus_ratio, other.bonus_ratio),
+            (&mut combined.rights_ratio, other.rights_ratio),
+        ] {
+            if current.is_zero() {
+                *current = additional;
+            } else if !additional.is_zero() && *current != additional {
+                return None;
+            }
+        }
+        for (current, additional) in [
+            (&mut combined.rights_price, other.rights_price),
+            (&mut combined.split_multiplier, other.split_multiplier),
+        ] {
+            if current.is_none() {
+                *current = additional;
+            } else if additional.is_some() && *current != additional {
+                return None;
+            }
+        }
+    }
+    Some(combined)
+}
+
 fn consolidate(events: Vec<&RawCorporateActionEvent>) -> Vec<RawCorporateActionEvent> {
     let mut by_source: BTreeMap<&str, Vec<&RawCorporateActionEvent>> = BTreeMap::new();
     for e in events {
@@ -46,35 +82,7 @@ fn consolidate(events: Vec<&RawCorporateActionEvent>) -> Vec<RawCorporateActionE
     }
     let mut candidates = Vec::new();
     for records in by_source.into_values() {
-        let mut combined = records[0].clone();
-        let mut compatible = true;
-        for other in records.iter().skip(1) {
-            for (current, additional) in [
-                (
-                    &mut combined.cash_dividend_per_unit,
-                    other.cash_dividend_per_unit,
-                ),
-                (&mut combined.bonus_ratio, other.bonus_ratio),
-                (&mut combined.rights_ratio, other.rights_ratio),
-            ] {
-                if current.is_zero() {
-                    *current = additional;
-                } else if !additional.is_zero() && *current != additional {
-                    compatible = false;
-                }
-            }
-            for (current, additional) in [
-                (&mut combined.rights_price, other.rights_price),
-                (&mut combined.split_multiplier, other.split_multiplier),
-            ] {
-                if current.is_none() {
-                    *current = additional;
-                } else if additional.is_some() && *current != additional {
-                    compatible = false;
-                }
-            }
-        }
-        if compatible {
+        if let Some(combined) = merge_provider_day(&records) {
             candidates.push(combined);
         } else {
             candidates.extend(records.into_iter().cloned());

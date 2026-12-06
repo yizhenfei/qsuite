@@ -133,6 +133,9 @@ fn validate(kind: &str, id: SecurityId, body: &[u8]) -> Result<()> {
         "sina" => {
             parse_sina_corporate_actions(id, body)?;
         }
+        "sohu_div" => {
+            parse_sohu_corporate_actions(id, body)?;
+        }
         "jqka" => {
             parse_jqka_corporate_actions(id, body)?;
         }
@@ -319,6 +322,42 @@ fn daily_bar_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<D
     }
     tasks
 }
+fn merge_outcomes(mut a: BatchOutcome, b: BatchOutcome) -> BatchOutcome {
+    a.succeeded += b.succeeded;
+    a.skipped += b.skipped;
+    a.failed.extend(b.failed);
+    a.cancelled |= b.cancelled;
+    a
+}
+
+type ActionTerms = (
+    qsuite_core::Decimal,
+    qsuite_core::Decimal,
+    qsuite_core::Decimal,
+    Option<qsuite_core::Decimal>,
+    Option<qsuite_core::Decimal>,
+);
+
+fn canonical_action_map(
+    events: &[RawCorporateActionEvent],
+    first: TradeDate,
+    last: TradeDate,
+) -> std::result::Result<std::collections::BTreeMap<TradeDate, ActionTerms>, ()> {
+    let mut by_date: std::collections::BTreeMap<TradeDate, Vec<&RawCorporateActionEvent>> =
+        std::collections::BTreeMap::new();
+    for event in events {
+        if (first..=last).contains(&event.ex_date) {
+            by_date.entry(event.ex_date).or_default().push(event);
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for (date, recs) in by_date {
+        let combined = super::corporate_action::merge_provider_day(&recs).ok_or(())?;
+        out.insert(date, combined.terms());
+    }
+    Ok(out)
+}
+
 pub fn fetch_market_corporate_action_raw(
     ctx: &MarketFetchContext<'_>,
     seeds: &[SecuritySeed],
@@ -330,11 +369,79 @@ pub fn fetch_market_corporate_action_raw_with_progress(
     seeds: &[SecuritySeed],
     on_progress: impl Fn(BatchProgress<'_>) + Sync,
 ) -> BatchOutcome {
-    execute(
+    let outcome = execute(
         ctx,
         corporate_action_tasks(ctx.cutoff_date, seeds),
-        on_progress,
-    )
+        &on_progress,
+    );
+    if outcome.cancelled || !outcome.failed.is_empty() {
+        return outcome;
+    }
+    let has_stock = seeds.iter().any(|s| {
+        s.security_type == SecurityType::Stock && s.effective_bounds(ctx.cutoff_date).is_some()
+    });
+    if !has_stock {
+        return outcome;
+    }
+    let det_map = ctx
+        .cache
+        .read_verified("market/corporate_action/eastmoney_det_bulk/all.json")
+        .ok()
+        .and_then(|(b, _)| parse_eastmoney_bulk_corporate_actions("eastmoney_det", &b).ok())
+        .unwrap_or_default();
+    let allot_map = ctx
+        .cache
+        .read_verified("market/corporate_action/eastmoney_allot_bulk/all.json")
+        .ok()
+        .and_then(|(b, _)| parse_eastmoney_bulk_corporate_actions("eastmoney_allot", &b).ok())
+        .unwrap_or_default();
+    let mut tiebreaker_tasks = Vec::new();
+    for sec in seeds
+        .iter()
+        .filter(|s| s.security_type == SecurityType::Stock)
+    {
+        let Some((first, last)) = sec.effective_bounds(ctx.cutoff_date) else {
+            continue;
+        };
+        let id = sec.security_id;
+        let sina_rel = format!("market/corporate_action/sina/{id}.html");
+        let needs_tiebreaker = (|| -> std::result::Result<bool, ()> {
+            let (sina_bytes, _) = ctx.cache.read_verified(&sina_rel).map_err(|_| ())?;
+            let sina_events = parse_sina_corporate_actions(id, &sina_bytes).map_err(|_| ())?;
+            let sina_map = canonical_action_map(&sina_events, first, last)?;
+            let mut em_events = det_map.get(&id).cloned().unwrap_or_default();
+            if let Some(rows) = allot_map.get(&id) {
+                em_events.extend(rows.iter().cloned());
+            }
+            let bf_rel = format!("market/corporate_action/eastmoney_bf/{id}.json");
+            if ctx.cache.data_path(&bf_rel).try_exists().unwrap_or(false) {
+                let (bf_bytes, _) = ctx.cache.read_verified(&bf_rel).map_err(|_| ())?;
+                em_events.extend(
+                    parse_eastmoney_corporate_actions(id, "eastmoney_bf", &bf_bytes)
+                        .map_err(|_| ())?,
+                );
+            }
+            let em_map = canonical_action_map(&em_events, first, last)?;
+            Ok(sina_map != em_map)
+        })()
+        .unwrap_or(true);
+        if needs_tiebreaker {
+            tiebreaker_tasks.push(task(
+                "corporate_action",
+                "sohu_div",
+                id,
+                format!("{id}.html"),
+                format!("https://{SOHU_HOST}/cn/{}/fhsp.shtml", id.code()),
+                sec.delist_date,
+                Request::Http,
+            ));
+        }
+    }
+    if tiebreaker_tasks.is_empty() {
+        outcome
+    } else {
+        merge_outcomes(outcome, execute(ctx, tiebreaker_tasks, &on_progress))
+    }
 }
 fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<Dataset>> {
     let mut tasks = vec![];
@@ -399,12 +506,6 @@ fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<Batc
                     ),
                     Request::Http,
                 );
-                add(
-                    "jqka",
-                    "html",
-                    format!("https://{JQKA_HOST}/{code}/bonus.html"),
-                    Request::Http,
-                );
                 if sec.delist_date.is_some() {
                     let em = crate::index::tencent_symbol(id).to_uppercase();
                     add(
@@ -450,7 +551,7 @@ pub fn fetch_market_risk_history_raw_with_progress(
     notice_urls: &std::collections::BTreeMap<SecurityId, String>,
     on_progress: impl Fn(BatchProgress<'_>) + Sync,
 ) -> BatchOutcome {
-    let mut tasks = vec![];
+    let mut primary_tasks = vec![];
     if let Some(first_stock) = seeds
         .iter()
         .find(|s| s.security_type == SecurityType::Stock)
@@ -459,7 +560,7 @@ pub fn fetch_market_risk_history_raw_with_progress(
             "https://{EM_DC_HOST}/api/data/v1/get?reportName=RPT_F10_BASIC_ORGINFO&columns=SECUCODE,SECURITY_CODE,FORMERNAME&filter=(SECURITY_TYPE_CODE=%22058001001%22)&pageSize=500"
         );
         let url = format!("{prefix}&pageNumber=1");
-        tasks.push(task(
+        primary_tasks.push(task(
             "risk_history",
             "former_names_em_bulk",
             first_stock.security_id,
@@ -477,28 +578,95 @@ pub fn fetch_market_risk_history_raw_with_progress(
         .filter(|s| s.security_type == SecurityType::Stock)
     {
         let id = sec.security_id;
-        for (kind, ext, url) in [
-            (
-                "former_names_sina",
-                "html",
-                Some(sina_corp_info_url(id.code())),
-            ),
-            ("notice", "html", notice_urls.get(&id).cloned()),
-        ] {
-            if let Some(url) = url {
-                tasks.push(task(
-                    "risk_history",
-                    kind,
-                    id,
-                    format!("{id}.{ext}"),
-                    url,
-                    sec.delist_date,
-                    Request::Http,
-                ))
-            }
+        if let Some(url) = notice_urls.get(&id).cloned() {
+            primary_tasks.push(task(
+                "risk_history",
+                "notice",
+                id,
+                format!("{id}.html"),
+                url,
+                sec.delist_date,
+                Request::Http,
+            ));
         }
     }
-    execute(ctx, tasks, on_progress)
+    let outcome = execute(ctx, primary_tasks, &on_progress);
+    if outcome.cancelled || !outcome.failed.is_empty() {
+        return outcome;
+    }
+    let stocks: Vec<_> = seeds
+        .iter()
+        .filter(|s| s.security_type == SecurityType::Stock)
+        .collect();
+    if stocks.is_empty() {
+        return outcome;
+    }
+    let em_map = ctx
+        .cache
+        .read_verified("market/risk_history/former_names_em_bulk/all.json")
+        .ok()
+        .and_then(|(b, _)| parse_former_names_eastmoney_bulk(&b).ok())
+        .unwrap_or_default();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::atomic::AtomicBool> = (0..stocks.len())
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
+    std::thread::scope(|scope| {
+        let (next_r, stocks_r, em_r, results_r, cache_r) =
+            (&next, &stocks, &em_map, &results, ctx.cache);
+        let workers = stocks.len().min(8);
+        for _ in 0..workers {
+            scope.spawn(move || {
+                loop {
+                    let i = next_r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= stocks_r.len() {
+                        break;
+                    }
+                    let id = stocks_r[i].security_id;
+                    let em_risk = em_r.get(&id).is_some_and(|v| has_historical_risk_name(v));
+                    let bao_rel = format!("market/daily_bar/baostock/{id}.json");
+                    let bao_risk = if cache_r.data_path(&bao_rel).try_exists().unwrap_or(false) {
+                        cache_r
+                            .read_verified(&bao_rel)
+                            .ok()
+                            .and_then(|(b, _)| parse_baostock_market_bars(&b).ok())
+                            .is_some_and(|bars| !extract_st_dates_from_baostock(&bars).is_empty())
+                    } else {
+                        false
+                    };
+                    if bao_risk != em_risk {
+                        results_r[i].store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    let needs_sina: Vec<bool> = results
+        .into_iter()
+        .map(std::sync::atomic::AtomicBool::into_inner)
+        .collect();
+    let sina_tasks: Vec<_> = stocks
+        .into_iter()
+        .zip(needs_sina)
+        .filter(|(_, needed)| *needed)
+        .map(|(sec, _)| {
+            let id = sec.security_id;
+            task(
+                "risk_history",
+                "former_names_sina",
+                id,
+                format!("{id}.html"),
+                sina_corp_info_url(id.code()),
+                sec.delist_date,
+                Request::Http,
+            )
+        })
+        .collect();
+    if sina_tasks.is_empty() {
+        outcome
+    } else {
+        merge_outcomes(outcome, execute(ctx, sina_tasks, &on_progress))
+    }
 }
 
 pub fn market_needs_baostock(

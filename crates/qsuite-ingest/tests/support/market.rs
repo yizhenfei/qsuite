@@ -68,6 +68,8 @@ impl HttpTransport for MarketSources {
                 rows.push(r#"["1991-01-02","9","9","0","0%","9","9","1","0.09"]"#);
             }
             format!(r#"[{{"status":0,"hq":[{}]}}]"#, rows.join(","))
+        } else if url.contains("/fhsp.shtml") {
+            r#"<table class="tableO"><tr><th>分红记录</th></tr></table>"#.into()
         } else if url.contains("vISSUE_ShareBonus") {
             r#"<table id="sharebonus_1"><tr><td>A</td><td>0</td><td>0</td><td>10</td><td>实施</td><td>1990-12-20</td></tr></table><table id="sharebonus_2"></table>"#.into()
         } else if url.contains("bonus.html") {
