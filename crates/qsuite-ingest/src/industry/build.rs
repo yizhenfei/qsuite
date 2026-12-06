@@ -483,8 +483,14 @@ pub fn reconcile_security_industry(
     let mut rows = Vec::new();
     for (id, s) in stocks {
         if let Some(e) = evidence.get(&id) {
-            let segments = intervals(id, s.list_date, cutoff, e, &mut audit)?;
+            let mut segments = intervals(id, s.list_date, cutoff, e, &mut audit)?;
             if !segments.is_empty() || e.values().any(has_changes) {
+                if let Some(end) = s.delist_date {
+                    segments.retain(|row| row.in_date < end);
+                    for row in &mut segments {
+                        row.out_date = Some(row.out_date.map_or(end, |date| date.min(end)));
+                    }
+                }
                 rows.extend(segments);
                 continue;
             }
@@ -506,7 +512,7 @@ pub fn reconcile_security_industry(
             rows.push(SecurityIndustry {
                 security_id: id,
                 in_date: s.list_date,
-                out_date: None,
+                out_date: s.delist_date,
                 sector: sector.into(),
                 industry: industry.into(),
             });

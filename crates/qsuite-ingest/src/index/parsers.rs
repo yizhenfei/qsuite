@@ -1,7 +1,8 @@
 use super::{invalid, tencent_symbol};
 use crate::{IngestError, parse_date_opt};
 use qsuite_core::{
-    Decimal, SecurityId, TradeDate, parse_decimal_exact, round_half_up, to_scaled_i64,
+    Decimal, PRICE_SCALE, SecurityId, TradeDate, etf_tick_size, parse_decimal_exact, round_half_up,
+    to_scaled_i64,
 };
 use serde_json::Value;
 
@@ -89,6 +90,17 @@ pub fn parse_csindex_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, Ingest
     })
 }
 pub fn parse_sohu_index_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, IngestError> {
+    parse_sohu_daily_bars(bytes, false)
+}
+
+pub(crate) fn parse_sohu_etf_archive_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, IngestError> {
+    parse_sohu_daily_bars(bytes, true)
+}
+
+fn parse_sohu_daily_bars(
+    bytes: &[u8],
+    reconcile_etf_rounding: bool,
+) -> Result<Vec<RawIndexBar>, IngestError> {
     let root: Value = serde_json::from_slice(bytes)?;
     let entry = &root[0];
     if entry["status"] != 0 {
@@ -100,7 +112,7 @@ pub fn parse_sohu_index_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, Ing
         .unwrap_or_default();
     parse_rows(rows, |r| {
         let close = decimal(&r[2])?;
-        Ok(RawIndexBar {
+        let mut bar = RawIndexBar {
             trade_date: date(&r[0])?,
             open: decimal(&r[1])?,
             close,
@@ -109,9 +121,59 @@ pub fn parse_sohu_index_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, Ing
             pre_close: decimal(&r[3]).ok().and_then(|v| previous(close, v)),
             volume: volume(&r[7], 100)?,
             amount: Some(scaled(&r[8], 10_000)?),
-        })
+        };
+        if reconcile_etf_rounding {
+            reconcile_sohu_etf_rounding(
+                &mut bar,
+                decimal(&r[7])?.scale(),
+                decimal(&r[8])?.scale(),
+            )?;
+        }
+        Ok(bar)
     })
 }
+
+fn reconcile_sohu_etf_rounding(
+    bar: &mut RawIndexBar,
+    lot_scale: u32,
+    amount_scale: u32,
+) -> Result<(), IngestError> {
+    let amount = bar.amount.unwrap_or_default();
+    let shares = Decimal::from(bar.volume);
+    let tick = etf_tick_size();
+    let low = bar.low * Decimal::new(995, 3) - tick;
+    let high = bar.high * Decimal::new(1005, 3) + tick;
+    if shares < Decimal::ZERO || amount < Decimal::ZERO || low <= Decimal::ZERO || high < low {
+        return Ok(());
+    }
+    if (low * shares..=high * shares).contains(&amount) {
+        return Ok(());
+    }
+
+    let half_volume_step = Decimal::new(50, lot_scale);
+    let half_amount_step = Decimal::new(5_000, amount_scale);
+    let min_reported_shares = (shares - half_volume_step).ceil().max(Decimal::ONE);
+    let max_reported_shares = (shares + half_volume_step).floor();
+    for (low, high) in [(bar.low, bar.high), (low, high)] {
+        let min_shares = ((amount - half_amount_step) / high)
+            .ceil()
+            .max(min_reported_shares);
+        let max_shares = ((amount + half_amount_step) / low)
+            .floor()
+            .min(max_reported_shares);
+        if min_shares <= max_shares {
+            let shares = shares.clamp(min_shares, max_shares);
+            bar.volume = to_scaled_i64(shares, 0)?;
+            bar.amount = Some(round_half_up(
+                amount.clamp(low * shares, high * shares),
+                PRICE_SCALE,
+            )?);
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_tencent_index_daily_bars(
     index_id: SecurityId,
     bytes: &[u8],
@@ -141,4 +203,29 @@ pub fn parse_tencent_index_daily_bars(
             amount: None,
         })
     })
+}
+
+#[cfg(test)]
+mod sohu_archive_tests {
+    use super::*;
+
+    #[test]
+    fn etf_archive_reconciles_within_reported_rounding_steps() {
+        let raw = br#"[{"status":0,"hq":[
+            ["2025-01-17","1.072","1.072","0.008","","1.072","1.072","1","0.011"],
+            ["2025-01-20","4.129","4.129","0.004","","4.129","4.129","0","0.019"],
+            ["2025-01-21","1.072","1.072","0","","1.072","1.072","1","0.123"]
+        ]}]"#;
+        let rows = parse_sohu_etf_archive_bars(raw).unwrap();
+        assert_eq!(
+            (rows[0].volume, rows[0].amount),
+            (100, Some(Decimal::new(1072, 1)))
+        );
+        assert_eq!(rows[1].volume, 45);
+        assert_eq!(rows[1].amount, Some(Decimal::new(185805, 3)));
+        assert_eq!(
+            (rows[2].volume, rows[2].amount),
+            (100, Some(Decimal::from(1230)))
+        );
+    }
 }

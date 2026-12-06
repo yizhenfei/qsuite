@@ -40,6 +40,14 @@ impl CandidateAction {
             cum_adj_factor: Decimal::ONE,
         }
     }
+
+    fn reference_price(&self, previous: Decimal, tick: Decimal) -> Result<Decimal> {
+        let proceeds = self.rights_ratio * self.rights_price;
+        let price = (previous - self.cash_dividend_per_unit + proceeds)
+            .checked_div(self.share_multiplier + self.rights_ratio)
+            .ok_or(CoreError::DecimalOverflow)?;
+        Ok(round_to_tick_half_up(price, tick)?)
+    }
 }
 
 fn align_etf_action_dates(
@@ -276,13 +284,7 @@ fn backfill_suspensions(
             let p = match (target, pending.peek()) {
                 (Some(p), None) => p,
                 (None, Some(_)) => break,
-                _ => {
-                    let proceeds = action.rights_ratio * action.rights_price;
-                    let theoretical = (cur - action.cash_dividend_per_unit + proceeds)
-                        .checked_div(action.share_multiplier + action.rights_ratio)
-                        .ok_or(CoreError::DecimalOverflow)?;
-                    round_to_tick_half_up(theoretical, tick)?
-                }
+                _ => event.reference_price(cur, tick)?,
             };
             if p <= Decimal::ZERO
                 || action
@@ -337,6 +339,17 @@ pub fn check_and_apply_corporate_actions(
     bars: &mut [CleanMarketBar],
     raw_events: &[RawCorporateActionEvent],
     ca_patch: Option<&SecurityCorporateActionPatch>,
+    audit: Option<&mut AuditLog>,
+) -> Result<Vec<CorporateAction>> {
+    check_and_apply_corporate_actions_with_reference(sec, bars, raw_events, ca_patch, false, audit)
+}
+
+pub(super) fn check_and_apply_corporate_actions_with_reference(
+    sec: &SecuritySeed,
+    bars: &mut [CleanMarketBar],
+    raw_events: &[RawCorporateActionEvent],
+    ca_patch: Option<&SecurityCorporateActionPatch>,
+    reference_from_actions: bool,
     mut audit: Option<&mut AuditLog>,
 ) -> Result<Vec<CorporateAction>> {
     if !bars.iter().map(|b| b.trade_date).is_sorted_by(|a, b| a < b) {
@@ -356,7 +369,11 @@ pub fn check_and_apply_corporate_actions(
         .filter(|e| e.security_id == id && (first..=last).contains(&e.ex_date))
         .cloned()
         .collect();
-    let aligned = align_etf_action_dates(sec, bars, in_window, audit.as_deref_mut())?;
+    let aligned = if reference_from_actions {
+        in_window
+    } else {
+        align_etf_action_dates(sec, bars, in_window, audit.as_deref_mut())?
+    };
 
     let mut grouped: BTreeMap<TradeDate, Vec<RawCorporateActionEvent>> = BTreeMap::new();
     for ev in aligned {
@@ -407,7 +424,9 @@ pub fn check_and_apply_corporate_actions(
         }
     }
 
-    backfill_suspensions(sec, bars, &events_by_date, audit.as_deref_mut())?;
+    if !reference_from_actions {
+        backfill_suspensions(sec, bars, &events_by_date, audit.as_deref_mut())?;
+    }
     let mut factor = Decimal::ONE;
     let mut previous: Option<Decimal> = None;
     let mut result = Vec::new();
@@ -420,6 +439,18 @@ pub fn check_and_apply_corporate_actions(
         } else {
             sec.tick_size()
         };
+        if reference_from_actions && let Some(prev) = previous {
+            b.pre_close = match events_by_date.get(&date) {
+                Some(event) => event.reference_price(prev, sec.tick_size())?,
+                None => prev,
+            };
+            if b.trade_status == TradeStatus::Suspended {
+                b.open = b.pre_close;
+                b.high = b.pre_close;
+                b.low = b.pre_close;
+                b.close = b.pre_close;
+            }
+        }
         if let Some(reset) = ExchangeReferencePriceReset::for_day(id, date) {
             let has_action = events_by_date.remove(&date).is_some();
             let prev = reset
@@ -525,4 +556,77 @@ pub fn check_and_apply_corporate_actions(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_reference_from_dividend_when_archived_quotes_omit_it() {
+        let listed: TradeDate = "2026-01-16".parse().unwrap();
+        let ex_date: TradeDate = "2026-01-19".parse().unwrap();
+        let next: TradeDate = "2026-01-20".parse().unwrap();
+        let id = "560890.SH".parse().unwrap();
+        let sec = SecuritySeed {
+            security_id: id,
+            security_type: SecurityType::Etf,
+            board: Board::Etf,
+            list_date: listed,
+            delist_date: Some(next.next_day().unwrap()),
+            is_limit_20_etf: false,
+            is_recode_continuation: false,
+        };
+        let quote = Decimal::new(1177, 3);
+        let trading = CleanMarketBar {
+            trade_date: listed,
+            pre_close: quote,
+            open: quote,
+            high: quote,
+            low: quote,
+            close: quote,
+            volume: 100,
+            amount: Decimal::new(1177, 1),
+            trade_status: TradeStatus::Trading,
+            risk_status: RiskStatus::Normal,
+            multi_source_confirmed: false,
+        };
+        let mut bars = [
+            trading.clone(),
+            CleanMarketBar {
+                trade_date: ex_date,
+                trade_status: TradeStatus::Suspended,
+                volume: 0,
+                amount: Decimal::ZERO,
+                ..trading.clone()
+            },
+            CleanMarketBar {
+                trade_date: next,
+                ..trading
+            },
+        ];
+        let event = RawCorporateActionEvent {
+            source: "fundf10".into(),
+            security_id: id,
+            ex_date,
+            cash_dividend_per_unit: Decimal::new(24, 3),
+            bonus_ratio: Decimal::ZERO,
+            rights_ratio: Decimal::ZERO,
+            rights_price: None,
+            split_multiplier: None,
+        };
+        let actions = check_and_apply_corporate_actions_with_reference(
+            &sec,
+            &mut bars,
+            &[event],
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(actions[0].ex_date, ex_date);
+        assert_eq!(actions[0].cash_dividend_per_unit, Decimal::new(24, 3));
+        assert_eq!(bars[1].close, Decimal::new(1153, 3));
+        assert_eq!(bars[2].pre_close, bars[1].close);
+    }
 }

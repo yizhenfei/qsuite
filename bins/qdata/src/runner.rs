@@ -364,7 +364,7 @@ fn full_verify(
             )?;
         }
     }
-    let record = match &result {
+    let mut record = match &result {
         Ok(report) => serde_json::to_value(report)?,
         Err(error) => {
             let details = match error {
@@ -378,6 +378,7 @@ fn full_verify(
             }))
         }
     };
+    record["ok"] = serde_json::Value::Bool(result.is_ok());
     writeln!(out, "{record}")?;
     out.flush()?;
     audit.record(AuditEvent::SnapshotVerified { report: record })?;

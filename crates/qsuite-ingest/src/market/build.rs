@@ -188,7 +188,7 @@ impl SecurityRaw<'_> {
         calendar: &TradingCalendar,
         cutoff: TradeDate,
         mut audit: Option<&mut AuditLog>,
-    ) -> Result<Vec<CleanMarketBar>> {
+    ) -> Result<(Vec<CleanMarketBar>, bool)> {
         let id = self.id;
         let path = format!("market/daily_bar/baostock/{id}.json");
         let primary = (!sec.is_delisted_etf() || self.cache.data_path(&path).try_exists()?)
@@ -206,10 +206,13 @@ impl SecurityRaw<'_> {
         }
         let parse = |(bytes, _): (Vec<u8>, _)| parse_baostock_market_bars(&bytes);
         let mut bao = primary.map(parse).transpose()?.unwrap_or_default();
+        let mut reference_from_actions = false;
         if sec.is_delisted_etf() && bao.is_empty() {
             let (source, rows) = etf_archive(self.cache, id, None)?
                 .ok_or_else(|| invalid("missing historical ETF bars"))?;
             fallback(audit.as_deref_mut(), "daily_bar", id, source)?;
+            reference_from_actions =
+                source == "sse_yunhq" && rows.iter().all(|r| r.pre_close.is_none());
             bao = rows;
         }
         let yun_path = format!("market/daily_bar/sse_yunhq/{id}.json");
@@ -237,7 +240,7 @@ impl SecurityRaw<'_> {
         {
             notice = parse_delisting_notice_start(&self.read("risk_history", "notice", "html")?)?;
         }
-        build_security_daily_bars(
+        let bars = build_security_daily_bars(
             sec,
             calendar,
             cutoff,
@@ -247,7 +250,8 @@ impl SecurityRaw<'_> {
             self.patches.regime(id),
             notice,
             audit,
-        )
+        )?;
+        Ok((bars, reference_from_actions))
     }
 }
 pub fn prepare_market_tables(
@@ -382,13 +386,15 @@ pub fn prepare_market_tables_with_patches(
             patches,
             id: sec.security_id,
         };
-        let mut bars = raw.bars(&sec, calendar, cutoff_date, audit.as_deref_mut())?;
+        let (mut bars, reference_from_actions) =
+            raw.bars(&sec, calendar, cutoff_date, audit.as_deref_mut())?;
         let raw_actions = raw.actions(&sec, audit.as_deref_mut())?;
-        let sec_actions = check_and_apply_corporate_actions(
+        let sec_actions = corporate_action::check_and_apply_corporate_actions_with_reference(
             &sec,
             &mut bars,
             &raw_actions,
             patches.corporate_action(sec.security_id),
+            reference_from_actions,
             audit.as_deref_mut(),
         )?;
         let bar_count = bars.len();
@@ -518,8 +524,10 @@ mod tests {
                 security_id: id, security_type: SecurityType::Etf, board: Board::Etf,
                 list_date: day, delist_date: Some(end), is_limit_20_etf: false, is_recode_continuation: false,
             };
-            let rows = raw.bars(&sec, &calendar, end, Some(&mut log)).unwrap();
+            let (rows, reference_from_actions) =
+                raw.bars(&sec, &calendar, end, Some(&mut log)).unwrap();
             assert_eq!(rows.len(), 1);
+            assert_eq!(reference_from_actions, id.exchange() == Exchange::Sse);
             assert_eq!((rows[0].trade_date, rows[0].close), (day, Decimal::new(1101, 3)));
             assert!(raw.actions(&sec, Some(&mut log)).unwrap().is_empty());
             cache.write(&format!("market/corporate_action/pingzhongdata/{id}.js"), "fixture", 200,
@@ -533,6 +541,31 @@ mod tests {
         for source in ["sse_yunhq", "sohu_hishq", "no_archive", "pingzhongdata"] {
             assert!(audit.contains(source));
         }
+        let id = "159503.SZ".parse().unwrap();
+        let official = [crate::BaoStockDailyBar {
+            trade_date: day,
+            pre_close: Decimal::new(1101, 3),
+            open: Decimal::new(1102, 3),
+            high: Decimal::new(1102, 3),
+            low: Decimal::new(1102, 3),
+            close: Decimal::new(1102, 3),
+            volume: 100,
+            amount: Decimal::new(1102, 1),
+            trade_status: TradeStatus::Trading,
+            is_st: false,
+        }];
+        cache
+            .write(
+                "market/daily_bar/szse_archive/159503.SZ.json",
+                "fixture",
+                200,
+                &serde_json::to_vec(&official).unwrap(),
+            )
+            .unwrap();
+        let (source, quotes) = etf_archive(&cache, id, None).unwrap().unwrap();
+        assert_eq!(source, "szse_archive");
+        assert_eq!(quotes.len(), 1);
+        assert_eq!(quotes[0].close, official[0].close);
         std::fs::remove_dir_all(root).unwrap();
     }
 

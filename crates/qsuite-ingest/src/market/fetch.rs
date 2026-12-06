@@ -171,6 +171,31 @@ fn validate(kind: &str, id: SecurityId, body: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+fn url_covers(cached_url: &str, required_url: &str) -> bool {
+    fn daily_range(url: &str) -> Option<(&str, &str, TradeDate, TradeDate)> {
+        let mut parts = url.strip_prefix("baostock://")?.split('/');
+        let host = parts.next()?;
+        if parts.next()? != "daily" {
+            return None;
+        }
+        let id = parts.next()?;
+        let start = parts.next()?.parse().ok()?;
+        let end = parts.next()?.parse().ok()?;
+        (!host.is_empty() && !id.is_empty() && start <= end && parts.next().is_none())
+            .then_some((host, id, start, end))
+    }
+
+    if cached_url == required_url {
+        return true;
+    }
+    if let (Some((host, id, start, end)), Some((req_host, req_id, req_start, req_end))) =
+        (daily_range(cached_url), daily_range(required_url))
+    {
+        return host == req_host && id == req_id && start <= req_start && end >= req_end;
+    }
+    false
+}
+
 fn cached(cache: &RawCache, cutoff: TradeDate, force: bool, t: &BatchTask<Dataset>) -> bool {
     let d = &t.payload;
     let rel = &t.key;
@@ -183,7 +208,9 @@ fn cached(cache: &RawCache, cutoff: TradeDate, force: bool, t: &BatchTask<Datase
             .end
             .is_some_and(|e| cache.should_skip_frozen(rel, e, cutoff, false))
             || cache.is_fresh_on(rel, cutoff, false))
-        && cache.read_meta(rel).is_ok_and(|m| m.url == d.url)
+        && cache
+            .read_meta(rel)
+            .is_ok_and(|m| url_covers(&m.url, &d.url))
 }
 fn execute(
     ctx: &MarketFetchContext<'_>,
@@ -204,6 +231,14 @@ fn execute(
                     let Some(r) = ctx.http.get_optional(&d.url, optional)? else {
                         return Ok(TaskResult::Skipped);
                     };
+                    if optional
+                        && d.kind == "pingzhongdata"
+                        && std::str::from_utf8(&r.body).is_ok_and(|html| {
+                            html.contains("<title>页面未找到 - 东方财富网</title>")
+                        })
+                    {
+                        return Ok(TaskResult::Skipped);
+                    }
                     (r.body, r.status)
                 }
                 Request::Archive => {
@@ -325,7 +360,7 @@ fn daily_bar_tasks(
             sec.security_type == SecurityType::Stock
                 && id.exchange() == Exchange::Sse
                 && cache.read_verified(&primary).is_ok_and(|(body, meta)| {
-                    meta.url == url
+                    url_covers(&meta.url, &url)
                         && parse_baostock_market_bars(&body).is_ok_and(|rows| {
                             rows.iter()
                                 .map(|row| row.trade_date)

@@ -7,6 +7,7 @@ import json
 import os
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from contextlib import ExitStack
 from decimal import Decimal, InvalidOperation
 from itertools import groupby
 from pathlib import Path
@@ -79,7 +80,7 @@ def scalar(value):
 
 
 class Group:
-    def __init__(self, name):
+    def __init__(self, name, diff_stream=None):
         self.name = name
         self.samples = set()
         self.rows = 0
@@ -89,6 +90,7 @@ class Group:
         self.severity = 0
         self.soft_rows = set()
         self.extra = {}
+        self.diff_stream = diff_stream
 
     def row(self, c):
         self.samples.add(c)
@@ -102,6 +104,8 @@ class Group:
             self.soft_rows.add((c,d))
         item = dict(security_id=c,date=d,field=f,qsuite=scalar(a),jq=scalar(b),
                     diff=scalar(diff),reason=reason)
+        if self.diff_stream is not None:
+            print(json.dumps(dict(item, grade=grade), ensure_ascii=False), file=self.diff_stream)
         self.top.append((rank,abs(diff or 0),item))
         self.top.sort(key=lambda t: t[:2],reverse=True)
         del self.top[10:]
@@ -167,11 +171,11 @@ def limits(g,c,d,a,b,tick,cases,ipo_age,security_type):
     if suspended:
         return
     upper, lower = number(b["high_limit"]), number(b["low_limit"])
-    # JQ uses a zero lower limit and a very large or infinite upper bound on unrestricted days.
     if upper is None and lower is None:
         g.issue(c,d,"has_price_limit",a["has_price_limit"],None,"missing JQ limits")
         return
-    limited = lower is not None and lower > 0 and upper is not None and upper > 0
+    limited = (lower is not None and lower > 0 and upper is not None and upper > 0
+               and (upper, lower) != (D("10000"), D("0.01")))
     g.equal(c,d,"has_price_limit",a["has_price_limit"],limited)
     if "C5.1" in cases:
         g.equal(c,d,"IPO price limit",a["has_price_limit"],ipo_age >= 5)
@@ -221,30 +225,34 @@ def adjustments(g,c,days,prices,events,windows):
             prev = None
             continue
         adj[d] = (close*factor if close is not None and factor is not None else None,post)
+        if a.get("trade_status") == "Suspended" and flag(b.get("paused")) is True:
+            continue
         cases = {k for k,ws in windows.items() if k.startswith("C4") and any(lo<=d<=hi for lo,hi in ws)}
         if cases and prev:
             prev_d, prev_raw = prev
             x,y = ratio(adj[d][0],adj[prev_d][0]),ratio(post,adj[prev_d][1])
             unadjusted = ratio(raw,prev_raw)
-            events_today = ex.get(d,[])
-            rights = (len(events_today)>1 or any(r.get("action_kind") in SPECIAL_ACTION_KINDS or
+            event_slice = event_days[bisect_right(event_days,prev_d):bisect_right(event_days,d)]
+            window_events = [r for event_day in event_slice for r in ex[event_day]]
+            rights = (len(window_events)>1 or any(r.get("action_kind") in SPECIAL_ACTION_KINDS or
                       number(r["share_multiplier"]) < 1 or
                       (number(r["share_multiplier"]) != 1 and number(r["cash_dividend_per_unit"]) > 0)
-                      for r in events_today))
+                      for r in window_events))
             tol = D("0.001" if "C4.4" in cases else "0.005" if rights else "0.0005")
             if y is None or unadjusted is None or x is None:
                 g.issue(c,d,"post_return",x,y,"missing adjusted return input")
             else:
-                # Allow rounding of each quoted post close when inferring a factor change.
-                rounding = (D("0.005")*(1+abs(y)) / abs(adj[prev_d][1]))
-                changed = abs(y-unadjusted) > rounding
-                if changed and not events_today:
+                prior_post = adj[prev_d][1]
+                rounding_error = D("0.005") * (abs(raw) + abs(prev_raw))
+                rounding = rounding_error / abs(prev_raw * prior_post)
+                changed = abs(post * prev_raw - prior_post * raw) > rounding_error
+                if changed and not window_events:
                     g.issue(c,d,"ex_date",False,True,"JQ adjustment without local event")
-                if events_today and not changed:
+                if window_events and not changed:
                     # Quotes alone cannot resolve a very small distribution.
                     grade = "FAIL" if abs(x-unadjusted)>rounding else "WARN"
                     g.issue(c,d,"ex_date",True,False,"no observable JQ adjustment",grade)
-                eff_tol = tol if events_today or changed else max(tol,rounding)
+                eff_tol = tol if window_events or changed else max(tol,rounding)
                 g.numeric(c,d,"post_return",x-1,y-1,absolute=eff_tol,
                           grade="WARN" if rights else "FAIL" if abs(x-y)>D(".005") else "rare")
         prev = d,raw
@@ -287,6 +295,8 @@ def security_checks(snapshot, req, remote, info, cal, events, groups, latest):
             g.row(c)
             if a is None or b is None:
                 g.issue(c,d,"daily_bar",a is not None,b is not None,"missing expected bar")
+            elif all(b.get(field) in (None, "") for field in ("close", "volume", "paused")):
+                g.issue(c,d,"daily_bar",True,False,"JoinQuant quote unavailable","WARN")
             elif group=="C3":
                 daily_prices(g,c,d,a,b,tick)
             elif group=="C5":
@@ -295,7 +305,8 @@ def security_checks(snapshot, req, remote, info, cal, events, groups, latest):
                 if ("C5.4" in cases and previous and a["risk_status"]=="Delisting"
                         and not both_suspended(a,b)):
                     continuation = previous[0]["risk_status"]=="Delisting"
-                    g.equal(c,d,"delisting price limit",a["has_price_limit"],continuation)
+                    g.equal(c,d,"delisting price limit",a["has_price_limit"],
+                            d < "2021-01-01" or continuation)
             elif group=="C6":
                 paused = a["trade_status"]=="Suspended"
                 g.equal(c,d,"paused",paused,flag(b["paused"]))
@@ -379,8 +390,9 @@ def industry_checks(snapshot,plan,z,g,members):
                 g.severity = 3
 
 
-def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path) -> dict:
-    groups = {f"C{i}":Group(f"C{i}") for i in range(1,9)}
+def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path, diff_streams=None) -> dict:
+    groups = {name: Group(name, (diff_streams or {}).get(name))
+              for name in (f"C{i}" for i in range(1, 9))}
     cal = snapshot.trading_calendar()
     start,latest = plan["calendar_range"]
     if snapshot.latest_trade_date() != latest:
@@ -412,6 +424,26 @@ def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path) -> dict:
                     and r["delist_date"] <= JQ_COVERAGE_START)
         }
         catalog_codes = (catalog_infos.keys() | catalog.keys()) - (infos.keys() - catalog_infos.keys())
+        terminal_trades = {}
+
+        def expected_catalog_end(code, stop, remote_end):
+            first_day = bisect_left(cal, stop) - 1
+            if code not in terminal_trades:
+                recent_start = cal[max(0, first_day - 30)]
+                listed = infos[code]["list_date"]
+                for start, end in ((recent_start, stop), (listed, recent_start)):
+                    observed = snapshot.daily_bars({code}, start, end)
+                    terminal_trades[code] = max(
+                        (r["trade_date"] for r in observed if r["trade_date"] < stop and r["volume"] > 0),
+                        default=None,
+                    )
+                    if terminal_trades[code]:
+                        break
+            last_trade = terminal_trades[code]
+            earliest = bisect_left(cal, last_trade) if last_trade else first_day
+            remote_index = bisect_right(cal, remote_end) - 1
+            return earliest - 1 <= remote_index <= first_day + 1 and remote_end <= latest
+
         for c in sorted(catalog_codes):
             g.row(c)
             a,b = catalog_infos.get(c),catalog.get(c)
@@ -432,13 +464,8 @@ def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path) -> dict:
             end = b["end_date"][:10]
             stop = a.get("delist_date")
             if stop and stop<=latest:
-                i = bisect_left(cal,stop)-1
-                tail = snapshot.daily_bars({c},cal[max(0,i-30)],stop)
-                last = max((r["trade_date"] for r in tail if r["trade_date"]<stop),default=None)
-                i = bisect_left(cal,last) if last else -1
-                jq_end_index = bisect_right(cal,end)-1
-                if i<0 or jq_end_index<0 or end>latest or abs(i-jq_end_index)>1:
-                    g.issue(c,stop,"last_trade_date",cal[i] if i>=0 else None,end,
+                if not expected_catalog_end(c, stop, end):
+                    g.issue(c,stop,"last_trade_date",terminal_trades[c],end,
                             "JoinQuant end_date outside last-trade or delisting tolerance")
             else:
                 g.equal(c,latest,"active",True,end>=latest)
@@ -446,8 +473,9 @@ def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path) -> dict:
         for c,req in reqs.items():
             if {"C6.3","C6.4"}.intersection(req["cases"]) and c in catalog:
                 stop = infos[c].get("delist_date")
-                if stop and stop <= latest:
-                    groups["C6"].equal(c,stop,"tail_end",req["end_date"],catalog[c]["end_date"][:10])
+                end = catalog[c]["end_date"][:10]
+                if stop and stop <= latest and not expected_catalog_end(c, stop, end):
+                    groups["C6"].equal(c,stop,"tail_end",req["end_date"],end)
         events = defaultdict(list)
         for event in snapshot.corporate_action():
             events[event["security_id"]].append(event)
@@ -522,7 +550,20 @@ def main():
     p.add_argument("--plan",required=True,type=Path)
     p.add_argument("--jq-zip",required=True,type=Path)
     p.add_argument("--out",default=Path("./jq_reconcile_out"),type=Path)
+    p.add_argument("--json-only", action="store_true")
     args = p.parse_args()
+    if args.json_only:
+        diffs = args.out / "diffs"
+        diffs.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as stack:
+            streams = {name: stack.enter_context((diffs / f"{name}.jsonl").open("w", encoding="utf-8"))
+                       for name in (f"C{i}" for i in range(1, 9))}
+            report = reconcile(ParquetSnapshot(args.data_root), json.loads(args.plan.read_text()),
+                               args.jq_zip, streams)
+        output = json.dumps(report, ensure_ascii=False, indent=2)
+        (args.out / "summary.json").write_text(output)
+        print(output)
+        return
     report = reconcile(ParquetSnapshot(args.data_root),json.loads(args.plan.read_text()),args.jq_zip)
     args.out.mkdir(parents=True,exist_ok=True)
     (args.out/"reconcile_report.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))

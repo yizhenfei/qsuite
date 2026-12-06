@@ -233,6 +233,16 @@ security_id = "603603.SH"
 ex_date = "2022-12-23"
 reason = "破产重整资本公积转增股份全部用于抵债及引入重整投资人、原股东零获配且交易所公告不调整除权参考价，按建模规范剔除"
 
+[[drop]]
+security_id = "560000.SH"
+ex_date = "2025-03-20"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
+[[drop]]
+security_id = "560000.SH"
+ex_date = "2026-03-19"
+reason = "东财基金分红源存在跨基金代码串号污染且当日盘面无除息缺口，经基金公告核实剔除"
+
 [[upsert]]
 security_id = "000001.SZ"
 ex_date = "1994-07-11"
@@ -1213,6 +1223,15 @@ cash_dividend_per_unit = "0"
 bonus_ratio = "0.8"
 rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
+
+[[upsert]]
+security_id = "000430.SZ"
+ex_date = "2009-06-08"
+action_kind = "ShareReform"
+cash_dividend_per_unit = "0"
+bonus_ratio = "0.49"
+rights_ratio = "0"
+reason = "股权分置改革方案实施对价（交易所当日不设除权参考价），按股改实施公告核定原流通股东实得对价并标记 ShareReform"
 
 [[upsert]]
 security_id = "000430.SZ"
@@ -7573,7 +7592,7 @@ reason = "同日叠加常规分红转增除权与股权分置改革自然除权�
 
 [[upsert]]
 security_id = "600211.SH"
-ex_date = "2010-09-07"
+ex_date = "2010-09-08"
 action_kind = "ShareReform"
 cash_dividend_per_unit = "0"
 bonus_ratio = "0.1"

@@ -139,6 +139,16 @@ pub(crate) fn etf_archive(
     id: SecurityId,
     fetch: Option<(&crate::HttpClient, TradeDate, bool)>,
 ) -> Result<Option<(&'static str, Vec<RawMarketBar>)>> {
+    let exchange = if id.exchange() == qsuite_core::Exchange::Szse {
+        let path = format!("market/daily_bar/szse_archive/{id}.json");
+        super::read_optional(cache, &path)?
+            .as_deref()
+            .map(parse_baostock_market_bars)
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     for source in ["sse_yunhq", "sohu", "sohu_hishq", "sina_klc"] {
         if source == "sse_yunhq" && id.exchange() != qsuite_core::Exchange::Sse {
             continue;
@@ -172,11 +182,22 @@ pub(crate) fn etf_archive(
         let rows = match source {
             "sse_yunhq" => parse_sse_yunhq_bars(&bytes),
             "sina_klc" => decode_sina_klc_bars(&bytes),
-            _ => parse_sohu_market_bars(&bytes),
+            _ => crate::index::parse_sohu_etf_archive_bars(&bytes)?
+                .into_iter()
+                .map(convert)
+                .collect(),
         }?;
+        if !rows.is_empty() && !exchange.is_empty() {
+            let merged: std::collections::BTreeMap<_, _> = rows
+                .into_iter()
+                .chain(exchange)
+                .map(|row| (row.trade_date, row))
+                .collect();
+            return Ok(Some(("szse_archive", merged.into_values().collect())));
+        }
         if !rows.is_empty() {
             return Ok(Some((source, rows)));
         }
     }
-    Ok(None)
+    Ok((!exchange.is_empty()).then_some(("szse_archive", exchange)))
 }

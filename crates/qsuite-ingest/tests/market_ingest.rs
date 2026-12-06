@@ -161,6 +161,38 @@ fn raw_seeds() {
 }
 const KLC: &[u8] = br#"var KLC_KL_sh510300="HX/DX6BY4/s3nAH4AoGAwxKhJY+/fHAAQFAAvvz7";"#;
 #[test]
+fn baostock_daily_cache_covers_narrowed_security_bounds() {
+    let tmp = Temp::new();
+    let cache = RawCache::new(&tmp.0);
+    let mut seed = stock();
+    seed.delist_date = Some(d("2024-07-01"));
+    let cutoff = d("2024-12-31");
+    let key = format!("market/daily_bar/baostock/{}.json", seed.security_id);
+    for (host, id, start, end, needs_fetch) in [
+        (
+            BAOSTOCK_HOST,
+            "600000.SH",
+            "2023-01-01",
+            "2024-12-31",
+            false,
+        ),
+        (BAOSTOCK_HOST, "600000.SH", "2023-01-01", "2024-06-29", true),
+        (BAOSTOCK_HOST, "600000.SH", "2024-01-02", "2024-12-31", true),
+        (BAOSTOCK_HOST, "600001.SH", "2023-01-01", "2024-12-31", true),
+        ("other", "600000.SH", "2023-01-01", "2024-12-31", true),
+        (BAOSTOCK_HOST, "600000.SH", "2023-02-29", "2024-12-31", true),
+    ] {
+        let url = format!("baostock://{host}/daily/{id}/{start}/{end}");
+        cache.write(&key, &url, 200, b"[]").unwrap();
+        assert_eq!(
+            market_needs_baostock(&cache, std::slice::from_ref(&seed), cutoff, false),
+            needs_fetch,
+            "{url}"
+        );
+    }
+}
+
+#[test]
 fn market_prices_units_and_hints() {
     let v = decode_sina_klc_bars(KLC).unwrap();
     assert_eq!(v.len(), 2);
@@ -180,6 +212,54 @@ fn market_prices_units_and_hints() {
         .unwrap()[0];
     assert_eq!((r.open, r.volume), (n("1.234"), 123))
 }
+
+#[test]
+fn delisted_etf_fetch_skips_pingzhongdata_not_found_page() {
+    struct CorporateActions;
+    impl HttpTransport for CorporateActions {
+        fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+            let (status, body) = if url.contains("/pingzhongdata/") {
+                (200, "<title>页面未找到 - 东方财富网</title>".as_bytes())
+            } else {
+                (404, &[][..])
+            };
+            Ok(HttpResponse {
+                url: url.into(),
+                status,
+                body: body.into(),
+            })
+        }
+    }
+
+    let tmp = Temp::new();
+    let cache = RawCache::new(&tmp.0);
+    let mut bao = MockBao {
+        cancel: Arc::default(),
+        calls: 0,
+    };
+    let ctx = MarketFetchContext {
+        http: &http(CorporateActions),
+        baostock: BaoStockPool::single(&mut bao),
+        cache: &cache,
+        cutoff_date: d("2024-12-31"),
+        force: false,
+        config: &config(),
+        cancel_flag: Arc::default(),
+    };
+    let mut seed = stock();
+    seed.security_id = "159917.SZ".parse().unwrap();
+    seed.security_type = SecurityType::Etf;
+    seed.delist_date = Some(d("2024-07-01"));
+    let outcome = fetch_market_corporate_action_raw(&ctx, &[seed]);
+    assert!(outcome.failed.is_empty());
+    assert_eq!(outcome.skipped, 2);
+    assert!(
+        !cache
+            .data_path("market/corporate_action/pingzhongdata/159917.SZ.js")
+            .exists()
+    );
+}
+
 fn zipped(body: &str) -> Vec<u8> {
     let mut enc = flate2::write::ZlibEncoder::new(vec![], Default::default());
     enc.write_all(body.as_bytes()).unwrap();

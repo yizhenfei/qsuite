@@ -222,7 +222,7 @@ fn vote_history_fallback_and_gaps() {
                 r.in_date,
                 r.out_date
             ),
-            (sector, industry, refs[s].list_date, None)
+            (sector, industry, refs[s].list_date, refs[s].delist_date)
         );
     }
     let log = fs::read_to_string(audit.path()).unwrap();

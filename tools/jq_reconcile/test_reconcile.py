@@ -258,6 +258,49 @@ class ReconciliationTest(unittest.TestCase):
         self.assertEqual(result["status"], "FAIL")
         self.assertTrue({"suspended_open", "suspended_volume"} <= {r["field"] for r in result["top_diffs"]})
 
+    def test_c5_delisting_first_day_keeps_limits_before_2021(self):
+        prior, first = "2017-05-23", "2017-05-24"
+        sample = self.snap.daily_bars({CASH}, "2021-12-10", "2021-12-10")[0]
+        local = [dict(sample, trade_date=prior, risk_status="Normal"),
+                 dict(sample, trade_date=first, risk_status="Delisting")]
+        snapshot = InMemorySnapshot(first, daily_bar=local)
+        remote = {r["trade_date"]: dict(r, paused="0", is_st="0", high_limit=r["limit_up"],
+                                       low_limit=r["limit_down"]) for r in local}
+        info = next(r for r in self.snap.security_info() if r["security_id"] == CASH)
+        req = dict(security_id=CASH, start_date=prior, end_date=first, windows={"C5.4": [[prior, first]]})
+        group = Group("C5")
+        security_checks(snapshot, req, remote, info, [prior, first], [], {"C5": group}, first)
+        self.assertEqual(group.count, 0)
+
+    def test_joinquant_unrestricted_price_sentinels(self):
+        day = "2021-12-10"
+        a = self.snap.daily_bars({CASH}, day, day)[0]
+        b = dict(a, paused="0", high_limit="10000.0", low_limit="0.01", is_st="0")
+        group = Group("C5")
+        limits(group, CASH, day, dict(a, has_price_limit=False), b, ".01", set(), 0, "Stock")
+        self.assertEqual(group.count, 0)
+
+    def test_c4_compares_suspended_dividend_at_next_trade(self):
+        prior, ex, resume = days = ["2016-07-06", "2016-07-07", "2016-09-02"]
+        prices = {
+            prior: (dict(close="20"), dict(close="20", post_close="20", paused="0")),
+            ex: (dict(close="19", trade_status="Suspended"), dict(close="20", post_close="20", paused="1")),
+            resume: (dict(close="19"), dict(close="19", post_close="20", paused="0")),
+        }
+        events = [dict(ex_date=ex, cum_adj_factor="1.0526315789", share_multiplier="1",
+                       cash_dividend_per_unit="1", action_kind="Ordinary")]
+        group = Group("C4")
+        adjustments(group, CASH, days, prices, events, {"C4.1": [[prior, resume]]})
+        self.assertEqual(group.count, 0)
+
+    def test_c4_does_not_infer_action_at_post_close_rounding_boundary(self):
+        prior, day = "2019-07-23", "2019-07-24"
+        prices = {prior: (dict(close="3.72"), dict(close="3.72", post_close="25.58")),
+                  day: (dict(close="3.80"), dict(close="3.80", post_close="26.12"))}
+        group = Group("C4")
+        adjustments(group, CASH, [prior, day], prices, [], {"C4.1": [[prior, day]]})
+        self.assertEqual(group.count, 0)
+
     def test_c4_missing_quotes_reset_previous_and_warn_once(self):
         days = ["2005-01-04", "2005-01-05", "2005-01-06", "2005-01-07"]
         prices = {
