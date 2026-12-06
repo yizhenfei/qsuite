@@ -36,6 +36,7 @@
 零配置文件起步，所有运行参数通过 CLI 选项或环境变量传递：
 
 - `--data-root <PATH>`（环境变量 `QSUITE_DATA_ROOT`，默认 `./data`）：指定本地数据根目录。
+- `--patch-dir <PATH>`（可选，`build` 与 `sync` 支持；省略时默认加载仓库内置 `data/patches/` 修正补丁集）：指定 `market` 主源修正补丁集目录。
 
 ### 3.2 同步截止日期（`cutoff_date`）判定规则
 
@@ -164,13 +165,18 @@
 
 ## 5. 多源表决规则与各表数据源设计
 
-### 5.1 分级表决准则
+### 5.1 表决与主源补丁准则
 
-针对不同业务实体与历史时期的数据可得性，采用三级表决规则：
+针对不同业务实体的源端独立性与数据特征，采用两类清洗策略：
 
-1. **常规三源多数表决（`2/3 Quorum`）**：标准路径下每项数据接入 **3 个独立公开源**。只要其中 **至少 2 个来源取值一致**，即采信该多数值；若第 3 源偏离或缺失，采信多数派并写入审计日志；若 3 源两两不同且无法通过制度公式证伪，立即报错阻断。
-2. **双源一致校验（`2/2 Consensus`）**：某历史区间仅 2 个公开源覆盖时，两源一致直接放行；若两源冲突，优先用跨字段物理约束（如除权参考价勾稽、四价高低关系）判定正误，仍无法自动裁决则阻断待查。
-3. **长尾单源兜底（`1/1 Fallback`）**：针对早年退市老股、早期历史 ST 变迁、早期指数调样等客观上不足多源覆盖的长尾历史记录，允许回退至预设的高可信单源（如交易所官方历史档案或保留完整老股行情的单源），通过物理不变量校验后放行，并**强制逐条写入 `logs/` 审计日志**。
+1. **多源表决（适用于 `calendar`、`security`、`index`、`industry`）**：
+   - **常规三源多数表决（`2/3 Quorum`）**：标准路径下接入 **3 个独立公开源**，至少 2 个来源取值一致即采信该多数值，第 3 源偏离或缺失写入审计日志；3 源两两不同且无法通过制度公式证伪时报错阻断。
+   - **双源一致校验（`2/2 Consensus`）**：某历史区间仅 2 个公开源覆盖时，两源一致直接放行；冲突时优先用跨字段物理约束裁决，仍无法自动裁决则阻断待查。
+   - **长尾单源兜底（`1/1 Fallback`）**：早年退市老股、早期指数调样等客观不足多源覆盖的长尾记录，回退至高可信单源并通过物理不变量校验后放行，强制逐条写入 `logs/` 审计日志。
+2. **单主源基线 + 确定性修正补丁集 + 强不变量校验门禁（适用于 `market`：`DailyBar` 与 `CorporateAction`）**：
+   - 因免费门户日线与除权表普遍存在同源互抄、量纲舍入与小数截断差异，机械 `2/3` 投票既防不住同源错误，又引入大量伪冲突与冗余抓取。
+   - `market` 改为以 **BaoStock 未复权日线**为唯一主源基线，以**东方财富除权/配股与 ETF 拆分表**做跨表参考价双向勾稽校验；对校验暴露的主源脏数据、日期错位或历史特殊制度日，经人工/多源核实后固化到受版本控制的修正补丁集 `data/patches/`（`daily_bar.toml`、`corporate_action.toml`、`regime.toml`，每条必填 `reason`）。
+   - `build` 阶段加载主源后，**先在内存中应用确定性补丁，再执行零模糊妥协的领域不变量校验**；任何未被补丁显式覆盖的新异常一律报错阻断。
 
 ### 5.2 各业务表数据源与清洗细则
 
@@ -212,21 +218,23 @@
 
 #### 4. `DailyBar` 与 `CorporateAction`（可交易证券日线与除权事件）
 
-- **日线三源（替代失效的东财 `push2his` 与触发 501 滑窗限流的腾讯证券个股年包）**：
-  1. **BaoStock**（`public-api.baostock.com:10030` 匿名 TCP `query_history_k_data_plus`，`adjustflag=3`）：全市场 A 股（含 1991 年起老股与退市股）及在市/清盘场内 ETF 全历史不复权日 K（提供官方 `pre_close`、四价、精确股/份成交量、元级成交额、交易状态与日度 `isST` 标志，保留 ETF `0.001` 元 3 位小数精度）。
-  2. **搜狐证券**（`q.stock.sohu.com/hisHq`，`cn_{code}`）：全市场单股全历史不复权日线（单次请求返回全量历史日 K，提供四价、手级成交量与万元级成交额，保留 ETF 3 位小数；按 `>= 600ms` 限流避免 `503`）。
-  3. **新浪财经 `klc_kl.js`**（`finance.sina.com.cn/realstock/company/{sym}/hisdata/klc_kl.js`）：全市场 A 股与场内 ETF（含早年退市股及清盘 ETF）单文件静态全历史不复权 OHLCV（保留 3 位小数，成交量受编码微舍入；按 `300ms` 限流）。对清盘/退市沪市 ETF 额外补充**上交所官方行情 `yunhq.sse.com.cn`**（沪市全历史精确成交量额与 3 位小数 OHLC）交叉核验或按长尾兜底规则记审计日志；腾讯 `proxy.finance.qq.com` 仅保留给低频次的 `calendar` 与 `index` 数据集并配备 501 退避重试。
-- **除权与份额变动多源**：
-  - **A 股分红送转与配股**：全量对账采用**新浪财经** `vISSUE_ShareBonus`（同页覆盖在市/退市全历史分红送转与配股表）与**东方财富**（全市场批量分页拉取 `RPT_SHAREBONUS_DET` / `RPT_IPO_ALLOTMENT`，并在退市股上补充覆盖历史与 `pgmx` 配股的 `PC_HSF10/BonusFinancing/PageAjax`）；当新浪与东财记录出现分歧时，按需补抓第 3 源**搜狐证券** `fhsp.shtml`（替代易触发反爬超时的同花顺全量抓取）执行 `2/3` 仲裁；早年退市股配股仅余单源时结合次日 `pre_close` 双向勾稽后按兜底规则审计放行。
-  - **场内 ETF 分红与份额拆分/合并**：**东方财富基金 F10**（`fundf10.eastmoney.com/fhsp_{code}.html` 与覆盖清盘 ETF 的 `fund.eastmoney.com/pingzhongdata/{code}.js`）主采，结合日线 `close(t-1)` / `pre_close(t)` 除权参考价双向勾稽及上交所/巨潮基金公告核验，单源记录写入 `SingleSourceFallback` 审计日志。
+- **主源基线（精简冗余门户抓取）**：
+  1. **日线主源 — BaoStock**（`public-api.baostock.com:10030` 匿名 TCP `query_history_k_data_plus`，`adjustflag=3`）：覆盖全市场 A 股（含 1990 年起老股与退市股）及场内 ETF 全历史不复权日 K（提供官方 `pre_close`、四价、精确股/份成交量、元级成交额、`trade_status` 与日度 `isST` 标志，保留 ETF `0.001` 元 3 位小数精度）。仅对 BaoStock 无记录的极少数清盘沪市 ETF 补充**上交所官方行情 `yunhq.sse.com.cn`** 兜底并记审计日志；不再全量抓取搜狐 `hisHq` 与新浪 `klc_kl.js`。
+  2. **除权核验主源 — 东方财富**：
+     - **A 股分红送转与配股**：全市场批量分页拉取 `RPT_SHAREBONUS_DET` 与 `RPT_IPO_ALLOTMENT`（退市股补充覆盖早年历史与 `pgmx` 配股的 `PC_HSF10/BonusFinancing/PageAjax`）；不再全市场抓取新浪 `vISSUE_ShareBonus`、搜狐 `fhsp.shtml`、同花顺或 `baostock_div` 做多源投票。
+     - **场内 ETF 分红与份额拆分/合并**：采集**东方财富基金 F10** `fundf10.eastmoney.com/fhsp_{code}.html`（清盘 ETF 补充 `fund.eastmoney.com/pingzhongdata/{code}.js`）；其中拆分表的「拆分折算日（T 基准日）」按交易日历映射至 `T+1` 交易日作为实际除权生效日 `ex_date`。
 - **历史风险状态（`risk_status`）还原**：
-  - **`ST` / `*ST`**：因东财 `RPT_F10_BASIC_ORGINFO.FORMERNAME`（全市场批量拉取）与新浪 `vCI_CorpInfo` 均仅提供无生效日期的曾用名链，改以 **BaoStock 日线 `isST` 序列**为主采时间线，优先与东财批量曾用名交叉比对，仅在历史摘戴帽结论分歧时按需补抓新浪 `vCI_CorpInfo` 核验并记录审计事件。
-  - **`Delisting`（退市整理期）**：实测进入退市整理期当日 `BaoStock isST` 会翻回 `0`，严禁依赖 `isST` 判定退市整理期，须结合 `SecurityInfo.delist_date`、退市整理期法定交易日上限（`2021-07-01` 前 30 个交易日、起 15 个交易日）倒推规则及**上交所/巨潮资讯公开公告接口**核实整理期起始日；单源长尾与制度倒推记录均写入 `logs/` 审计日志。
-- **联合清洗与制度固化**：
-  1. 对每只证券在 `[max(list_date, 1990-12-19), min(delist_date, cutoff_date + 1))` 内的每个开市日对齐三源日线执行 `2/3` 表决（成交量统一折算为股/份，价格与金额精确解析为 `DECIMAL(18, 4)` 定点整数）。
-  2. 交易日历开市但无成交的日期显式生成全天停牌记录（`trade_status = Suspended`，`volume = 0`，`amount = 0`，`open = high = low = close = pre_close`）。
-  3. 结合日线 `close(t-1)` 与 `pre_close(t)` 双向勾稽核验 `CorporateAction`，以 `i128` 中间精度递推 10 位小数累计复权因子 `cum_adj_factor`。
-  4. 按历史日期、板块、`risk_status`、无涨跌幅限制期规则及 `tick_size` 执行十进制 `ROUND_HALF_UP` 计算 `limit_up` 与 `limit_down`，通过全部不变量校验后按自然年切分写入 `daily_bar/YYYY.parquet`。
+  - **`ST` / `*ST`**：直接采用 **BaoStock 日线 `isST` 序列**（以及日线补丁覆盖值），不再拉取东财/新浪静态曾用名表。
+  - **`Delisting`（退市整理期）**：结合 `SecurityInfo.delist_date`，在剔除摘牌前连续停牌日后按实际有成交交易日倒推法定上限（`2021-07-01` 前 30 个交易日、起 15 个交易日）；换股吸收合并/主动退市无整理期或实际交易天数少于上限的证券，由 `regime.toml` 补丁精确指定起始日（或标记无退市整理期）。
+- **确定性修正补丁集（`data/patches/`）**：
+  - 仓库版本化维护三份结构化 TOML 补丁文件（每条记录必填非空 `reason` 说明核实依据，命中时逐条写入 `logs/` 审计日志）：
+    1. `daily_bar.toml`：修正主源个别脏行字段、补齐缺行，或裁剪代码变更继承导致的历史串号区间（如借壳/换码股票）；
+    2. `corporate_action.toml`：剔除源端错记日期、未实施或破产重整不除权的名义转增记录，新增或覆盖源端遗漏的分红、配股及已核实的特殊除权记录；
+    3. `regime.toml`：显式登记已核实的无涨跌幅限制交易日（2005–2008 股权分置改革复牌首日、暂停上市恢复上市首日、破产重整复牌首日等）与退市整理期起止特例。
+- **内存打补丁与严格不变量闭环**：
+  1. 在 `[max(list_date, 1990-12-19), min(delist_date, cutoff_date + 1))` 内加载主源日线并应用 `daily_bar.toml` 补丁；交易日历开市但无主源成交的日期生成 `Suspended` 记录，且停牌日优先保留主源合法官方 `pre_close`（缺失时继承前收），令四价等于 `pre_close`、`volume = 0`、`amount = 0`；正常开市但全天零成交（`Trading` 且 `volume = 0`）原样保留 `Trading`。
+  2. 加载主源除权记录（支持同源同日多笔不同分红累加与 ETF 拆分 `T -> T+1` 映射）并应用 `corporate_action.toml` 补丁，与日线 `close(t-1)` 及 `pre_close(t)` 执行严格双向勾稽（支持常规分红送转、股权分置/配股实际获配区间及补丁显式确认的特殊除权），以 `i128` 中间精度按 `F(t) = F(t-1) * close(t-1) / pre_close(t)` 递推 10 位小数 `cum_adj_factor`；任何未解释的价格跳空或无跳空残留除权直接报错阻断。
+  3. 结合历史制度规则与 `regime.toml` 补丁计算 `has_price_limit`、`limit_up` 与 `limit_down`（十进制 `ROUND_HALF_UP`），通过全部不变量校验后按自然年切分写入 `daily_bar/YYYY.parquet`。
 
 #### 5. `SecurityIndustry`（证券申万行业分类）
 
