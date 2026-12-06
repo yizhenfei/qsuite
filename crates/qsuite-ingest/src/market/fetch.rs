@@ -193,10 +193,19 @@ fn execute(
                     (serde_json::to_vec(&rows)?, 200)
                 }
                 Request::Dividend(start, end) => {
-                    let mut rows = vec![];
-                    for year in start..=end {
-                        rows.extend(ctx.baostock.with_client(|c| c.query_dividend(d.id, year))?)
-                    }
+                    let rows = ctx.baostock.with_client(|c| {
+                        let mut rows = vec![];
+                        for year in start..=end {
+                            if ctx.cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                return Err(IngestError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "cancelled",
+                                )));
+                            }
+                            rows.extend(c.query_dividend(d.id, year)?);
+                        }
+                        Ok::<_, IngestError>(rows)
+                    })?;
                     (serde_json::to_vec(&rows)?, 200)
                 }
             };

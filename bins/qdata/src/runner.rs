@@ -493,6 +493,13 @@ fn market_fetch(
             let Ok(client) = factory() else { break };
             clients.push(client);
         }
+        log_progress(
+            out,
+            format_args!(
+                "[fetch] market baostock pool ready (connections={}/{target})",
+                clients.len()
+            ),
+        )?;
     } else {
         clients.push(Box::new(CachedBao));
     }

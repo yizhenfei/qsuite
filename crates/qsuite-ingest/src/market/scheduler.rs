@@ -62,7 +62,7 @@ impl Drop for SourcePermit<'_> {
         self.0.wake.notify_all()
     }
 }
-pub const BAOSTOCK_MAX_CONCURRENCY: usize = 4;
+pub const BAOSTOCK_MAX_CONCURRENCY: usize = 8;
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
     pub workers: usize,
@@ -89,7 +89,7 @@ impl Default for BatchConfig {
                 (crate::SOHU_HOST, crate::SOHU_MIN_INTERVAL_MS),
                 (crate::SINA_VIP_HOST, 1000),
                 (crate::SINA_KLC_HOST, crate::SINA_KLC_MIN_INTERVAL_MS),
-                (crate::BAOSTOCK_HOST, 100),
+                (crate::BAOSTOCK_HOST, 0),
             ]
             .into_iter()
             .map(|(host, ms)| (host.into(), Duration::from_millis(ms)))
@@ -244,7 +244,7 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
                     .values()
                     .fold(0usize, |sum, l| sum.saturating_add(l.limit)),
             )
-            .min(16)
+            .min(32)
     };
     let outcome = Mutex::new(BatchOutcome::default());
     let emit = |result: std::result::Result<TaskResult, String>, task: &BatchTask<T>| {

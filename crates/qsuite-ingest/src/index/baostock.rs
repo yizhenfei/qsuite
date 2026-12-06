@@ -14,9 +14,10 @@ use std::{
 pub const BAOSTOCK_HOST: &str = "public-api.baostock.com";
 pub const BAOSTOCK_PORT: u16 = 10030;
 pub const BAOSTOCK_START_DATE: &str = "2006-01-02";
-pub const BAOSTOCK_MIN_INTERVAL_MS: u64 = 100;
+pub const BAOSTOCK_MIN_INTERVAL_MS: u64 = 25;
 const END: &str = "<![CDATA[]]>\n";
 const TIMEOUT: Duration = Duration::from_secs(15);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "SnapshotJson", into = "SnapshotJson")]
@@ -392,18 +393,34 @@ fn retry<T>(mut op: impl FnMut() -> Result<T, IngestError>) -> Result<T, IngestE
     }
     op()
 }
+struct ClosedStream;
+impl Read for ClosedStream {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+}
+impl Write for ClosedStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 impl TcpBaoStockClient {
     fn login() -> Result<TcpStream, IngestError> {
         let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, BAOSTOCK_HOST);
         for addr in (BAOSTOCK_HOST, BAOSTOCK_PORT).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, TIMEOUT) {
+            match TcpStream::connect_timeout(&addr, LOGIN_TIMEOUT) {
                 Ok(mut stream) => {
-                    stream.set_read_timeout(Some(TIMEOUT))?;
-                    stream.set_write_timeout(Some(TIMEOUT))?;
+                    stream.set_read_timeout(Some(LOGIN_TIMEOUT))?;
+                    stream.set_write_timeout(Some(LOGIN_TIMEOUT))?;
                     decode_baostock_frame(
                         &exchange(&mut stream, "00", "login\x01anonymous\x01123456\x010")?,
                         "01",
                     )?;
+                    stream.set_read_timeout(Some(TIMEOUT))?;
+                    stream.set_write_timeout(Some(TIMEOUT))?;
                     return Ok(stream);
                 }
                 Err(e) => error = e,
@@ -602,6 +619,8 @@ impl TcpBaoStockClient {
             let mut reconnect = false;
             let f = retry(|| {
                 if reconnect && self.reconnect_enabled {
+                    // Close the previous socket first so reconnect stays within the per-IP cap.
+                    self.stream = Box::new(ClosedStream);
                     self.stream = Box::new(Self::login()?);
                 }
                 reconnect = true;
