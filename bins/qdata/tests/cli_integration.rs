@@ -446,7 +446,7 @@ fn offline_market_cli_fetch_build_verify_status_and_sync() {
     assert!(
         run(&["fetch", "--only", "market", "--until", until])
             .unwrap()
-            .contains("skipped=3")
+            .contains("daily_bar (succeeded=0, skipped=1")
     );
     let rebuilt = run(&["build", "--only", "market", "--force", "--until", until]).unwrap();
     assert!(

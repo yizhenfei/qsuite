@@ -208,6 +208,28 @@ impl HttpTransport for Sources {
                 })
                 .collect();
             json!([{"status": 0, "hq": rows}]).to_string()
+        } else if url.contains("RPT_SHAREBONUS_DET") {
+            json!({
+                "result": {
+                    "pages": 1,
+                    "data": [
+                        {"SECUCODE": "600000.SH", "EX_DIVIDEND_DATE": "2026-06-30", "BONUS_IT_RATIO": 0, "BONUS_RATIO": 0, "IT_RATIO": 0, "PRETAX_BONUS_RMB": 10},
+                        {"SECUCODE": "600000.SH", "EX_DIVIDEND_DATE": "2026-07-01", "BONUS_IT_RATIO": 10, "BONUS_RATIO": 10, "IT_RATIO": 0, "PRETAX_BONUS_RMB": 0},
+                        {"SECUCODE": "600000.SH", "EX_DIVIDEND_DATE": "2026-07-03", "BONUS_IT_RATIO": 0, "BONUS_RATIO": 0, "IT_RATIO": 0, "PRETAX_BONUS_RMB": 3.4}
+                    ]
+                }
+            })
+            .to_string()
+        } else if url.contains("RPT_IPO_ALLOTMENT") {
+            json!({
+                "result": {
+                    "pages": 1,
+                    "data": [
+                        {"SECUCODE": "600000.SH", "EX_DIVIDEND_DATE": "2026-07-02", "ISSUE_PRICE": 6, "PLACING_RATIO": 2.5}
+                    ]
+                }
+            })
+            .to_string()
         } else if url.contains("vISSUE_ShareBonus") {
             if url.contains("600000") {
                 r#"<table id="sharebonus_1">

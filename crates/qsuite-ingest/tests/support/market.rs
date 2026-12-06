@@ -74,8 +74,10 @@ impl HttpTransport for MarketSources {
             r#"<table id="sharebonus_1"><tr><td>A</td><td>0</td><td>0</td><td>10</td><td>实施</td><td>1990-12-20</td></tr></table><table id="sharebonus_2"></table>"#.into()
         } else if url.contains("bonus.html") {
             r#"<table id="bonus_table"></table>"#.into()
-        } else if url.contains("RPT_SHAREBONUS") || url.contains("RPT_IPO_ALLOTMENT") {
-            r#"{"result":{"data":[]}}"#.into()
+        } else if url.contains("RPT_SHAREBONUS") {
+            r#"{"result":{"pages":1,"data":[{"SECUCODE":"600000.SH","EX_DIVIDEND_DATE":"1990-12-20","BONUS_IT_RATIO":0,"BONUS_RATIO":0,"IT_RATIO":0,"PRETAX_BONUS_RMB":10}]}}"#.into()
+        } else if url.contains("RPT_IPO_ALLOTMENT") {
+            r#"{"result":{"pages":1,"data":[]}}"#.into()
         } else if url.contains("BonusFinancing") {
             r#"{"fhyx":[],"pgmx":[]}"#.into()
         } else if url.contains("RPT_F10_BASIC_ORGINFO") {

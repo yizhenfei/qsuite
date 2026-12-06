@@ -99,75 +99,238 @@ fn event(date: TradeDate) -> RawCorporateActionEvent {
     }
 }
 #[test]
-fn calendar_suspensions_votes_and_risk() {
+fn single_primary_bars_suspended_pre_close_patches_and_delisting_countback() {
     let tmp = Temp::new();
     let mut audit = AuditLog::create(&tmp.0, "bars").unwrap();
-    let start = CALENDAR_START_DATE;
-    let next = start.next_day().unwrap();
-    let resumed = next.next_day().unwrap();
-    let end = resumed.next_day().unwrap();
-    let cal =
-        TradingCalendar::new(vec![start.prev_day().unwrap(), start, next, resumed, end]).unwrap();
+    let d0 = d("2020-06-01");
+    let d1 = d("2020-06-02");
+    let d2 = d("2020-06-03");
+    let d3 = d("2020-06-04");
+    let end = d("2020-06-05");
+    let cal = TradingCalendar::new(vec![d0.prev_day().unwrap(), d0, d1, d2, d3, end]).unwrap();
     let s = SecuritySeed {
-        list_date: start.prev_day().unwrap(),
-        delist_date: Some(end),
+        list_date: d0.prev_day().unwrap(),
+        delist_date: None,
         ..stock()
     };
+
+    // d1: Suspended bar with official ex-dividend pre_close = 4.00 (preserved, not overwritten with 10.00!)
+    // d2: Zero-volume Trading bar (preserved as Trading with volume = 0)
+    // d3: Resumption Trading bar at pre_close = 4.00
     let bao = [
-        raw(start),
+        raw(d0),
         RawMarketBar {
-            trade_date: next,
-            trade_status: Some(TradeStatus::Suspended),
+            trade_date: d1,
+            pre_close: Some(4.into()),
+            open: 4.into(),
+            high: 4.into(),
+            low: 4.into(),
+            close: 4.into(),
             volume: 0,
-            ..raw(next)
+            amount: Some(Decimal::ZERO),
+            trade_status: Some(TradeStatus::Suspended),
+            is_st: Some(true),
         },
         RawMarketBar {
-            pre_close: Some(n("9.90")),
-            ..raw(resumed)
+            trade_date: d2,
+            pre_close: Some(4.into()),
+            open: 4.into(),
+            high: 4.into(),
+            low: 4.into(),
+            close: 4.into(),
+            volume: 0,
+            amount: Some(Decimal::ZERO),
+            trade_status: Some(TradeStatus::Trading),
+            is_st: Some(false),
+        },
+        RawMarketBar {
+            trade_date: d3,
+            pre_close: Some(4.into()),
+            open: n("4.10"),
+            high: n("4.20"),
+            low: n("4.00"),
+            close: n("4.15"),
+            volume: 100,
+            amount: Some(412.into()),
+            trade_status: Some(TradeStatus::Trading),
+            is_st: Some(false),
         },
     ];
-    let disagree = RawMarketBar {
-        close: 11.into(),
-        volume: 200,
-        ..raw(start)
-    };
-    let risk = BTreeMap::from([(next, RiskStatus::St)]);
-    let run = |sec: &SecuritySeed, audit| {
-        reconcile_security_daily_bars(
-            sec,
-            &cal,
-            end,
-            &bao,
-            std::slice::from_ref(&disagree),
-            &[raw(start)],
-            &[],
-            &risk,
-            audit,
-        )
-        .unwrap()
-    };
-    let rows = run(&s, Some(&mut audit));
-    assert_eq!(rows.len(), 3);
+    let rows =
+        build_security_daily_bars(&s, &cal, d3, &bao, &[], None, None, None, Some(&mut audit))
+            .unwrap();
+    assert_eq!(rows.len(), 4);
     assert_eq!(rows[0].close, 10.into());
-    assert!(rows[0].multi_source_confirmed);
     assert_eq!(rows[1].trade_status, TradeStatus::Suspended);
-    assert_eq!(rows[1].amount, Decimal::ZERO);
+    assert_eq!(rows[1].pre_close, 4.into());
+    assert_eq!(rows[1].close, 4.into());
     assert_eq!(rows[1].risk_status, RiskStatus::St);
-    assert_eq!(rows[2].pre_close, n("9.90"));
-    assert!(!rows[2].multi_source_confirmed);
+    assert_eq!(rows[2].trade_status, TradeStatus::Trading);
+    assert_eq!(rows[2].volume, 0);
+    assert_eq!(rows[3].pre_close, 4.into());
+
+    // Patches: truncate, drop, override, and regime delisting overrides
+    let patch_set = MarketPatchSet::from_toml_strs(
+        r#"
+[[truncate]]
+security_id = "600000.SH"
+after = "2020-06-03"
+reason = "test tail truncate"
+
+[[drop]]
+security_id = "600000.SH"
+trade_date = "2020-06-02"
+reason = "drop raw d1 to become implicit suspension"
+
+[[override]]
+security_id = "600000.SH"
+trade_date = "2020-06-03"
+pre_close = "10.00"
+open = "10.00"
+high = "10.00"
+low = "10.00"
+close = "10.00"
+is_st = true
+reason = "align d2 after dropping d1"
+"#,
+        "",
+        "",
+    )
+    .unwrap();
+    let patched_rows = build_security_daily_bars(
+        &s,
+        &cal,
+        d3,
+        &bao,
+        &[],
+        patch_set.daily_bar(s.security_id),
+        None,
+        None,
+        Some(&mut audit),
+    )
+    .unwrap();
+    assert_eq!(patched_rows.len(), 4);
+    assert_eq!(patched_rows[1].trade_status, TradeStatus::Suspended);
+    assert_eq!(patched_rows[1].pre_close, 10.into());
+    assert_eq!(patched_rows[2].risk_status, RiskStatus::St);
+    assert_eq!(patched_rows[3].trade_status, TradeStatus::Suspended);
+
+    // Delisted SSE ETF fallback when primary BaoStock is empty
+    let delisted_etf = SecuritySeed {
+        delist_date: Some(end),
+        ..etf()
+    };
+    let yun_rows = build_security_daily_bars(
+        &delisted_etf,
+        &cal,
+        end,
+        &[],
+        &[raw(d0)],
+        None,
+        None,
+        None,
+        Some(&mut audit),
+    )
+    .unwrap();
+    assert_eq!(yun_rows.len(), 4);
+    assert!(yun_rows.iter().all(|b| b.risk_status == RiskStatus::Normal));
+
+    // Pre-delist trailing suspensions do NOT consume the 15 traded days of Delisting arrangement
+    let delist_day = d("2022-05-25");
+    let all_dates: Vec<_> = (1..=25)
+        .rev()
+        .map(|k| TradeDate::from_days_since_epoch(delist_day.days_since_epoch() - k).unwrap())
+        .collect();
+    let delist_cal = TradingCalendar::new(all_dates.clone()).unwrap();
+    let delist_sec = SecuritySeed {
+        list_date: all_dates[0],
+        delist_date: Some(delist_day),
+        ..stock()
+    };
+    let mut delist_bao = Vec::new();
+    // 5 normal traded days (indices 0..5), 15 delisting traded days (5..20), 5 trailing suspended days (20..25)
+    for (idx, &dt) in all_dates.iter().enumerate() {
+        if idx < 20 {
+            delist_bao.push(raw(dt));
+        } else {
+            delist_bao.push(RawMarketBar {
+                trade_date: dt,
+                volume: 0,
+                amount: Some(Decimal::ZERO),
+                trade_status: Some(TradeStatus::Suspended),
+                ..raw(dt)
+            });
+        }
+    }
+    let delist_built = build_security_daily_bars(
+        &delist_sec,
+        &delist_cal,
+        delist_day,
+        &delist_bao,
+        &[],
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     assert!(
-        run(
-            &SecuritySeed {
-                delist_date: Some(end),
-                ..etf()
-            },
-            None
-        )
-        .iter()
-        .all(|b| b.risk_status == RiskStatus::Normal)
+        delist_built[..5]
+            .iter()
+            .all(|b| b.risk_status == RiskStatus::Normal)
     );
+    assert!(
+        delist_built[5..]
+            .iter()
+            .all(|b| b.risk_status == RiskStatus::Delisting)
+    );
+
+    // Merger delisting with no_arrangement = true keeps Normal
+    let merger_patch = MarketPatchSet::from_toml_strs(
+        "",
+        "",
+        r#"
+[[delisting]]
+security_id = "600000.SH"
+no_arrangement = true
+reason = "换股吸收合并无退市整理期"
+"#,
+    )
+    .unwrap();
+    let merger_built = build_security_daily_bars(
+        &delist_sec,
+        &delist_cal,
+        delist_day,
+        &delist_bao,
+        &[],
+        None,
+        merger_patch.regime(delist_sec.security_id),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        merger_built
+            .iter()
+            .all(|b| b.risk_status == RiskStatus::Normal)
+    );
+
+    // Invalid VWAP is strictly rejected
+    let bad_vwap = RawMarketBar {
+        amount: Some(99_999.into()),
+        ..raw(d0)
+    };
+    assert!(
+        build_security_daily_bars(&s, &cal, d0, &[bad_vwap], &[], None, None, None, None).is_err()
+    );
+
     let log = fs::read_to_string(audit.path()).unwrap();
-    assert!(log.contains("discrepancy_resolved") && log.contains("single_source_fallback"));
+    assert!(
+        log.contains("patch_truncate")
+            && log.contains("patch_drop")
+            && log.contains("patch_override")
+            && log.contains("single_source_fallback")
+    );
 }
 #[test]
 fn corporate_action_reference_matching_and_reverse_check() {

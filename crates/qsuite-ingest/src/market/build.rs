@@ -28,7 +28,6 @@ pub enum MarketBuildProgress {
 struct MarketBulkCache {
     det: Option<BTreeMap<SecurityId, Vec<RawCorporateActionEvent>>>,
     allot: Option<BTreeMap<SecurityId, Vec<RawCorporateActionEvent>>>,
-    former_names: Option<BTreeMap<SecurityId, Vec<String>>>,
 }
 
 impl MarketBulkCache {
@@ -49,10 +48,6 @@ impl MarketBulkCache {
                 .as_deref()
                 .map(|b| parse_eastmoney_bulk_corporate_actions("eastmoney_allot", b))
                 .transpose()?,
-            former_names: load_raw("market/risk_history/former_names_em_bulk/all.json")?
-                .as_deref()
-                .map(parse_former_names_eastmoney_bulk)
-                .transpose()?,
         })
     }
 }
@@ -60,6 +55,7 @@ impl MarketBulkCache {
 struct SecurityRaw<'a> {
     cache: &'a RawCache,
     bulk: &'a MarketBulkCache,
+    patches: &'a MarketPatchSet,
     id: SecurityId,
 }
 impl SecurityRaw<'_> {
@@ -70,36 +66,53 @@ impl SecurityRaw<'_> {
             .map(|v| v.0)
             .map_err(|e| invalid(format!("{rel}: {e}")))
     }
-    /// Curated exchange exceptions carry the independent sources that verified each date.
-    fn unlimited_dates(&self) -> Result<BTreeSet<TradeDate>> {
+    /// Curated exchange exceptions carry the independent sources or regime patches that verified each date.
+    fn unlimited_dates(
+        &self,
+        cutoff: TradeDate,
+        mut audit: Option<&mut AuditLog>,
+    ) -> Result<BTreeSet<TradeDate>> {
+        let mut out = BTreeSet::new();
+        if let Some(regime) = self.patches.regime(self.id) {
+            for (&date, reason) in &regime.unlimited_dates {
+                if date <= cutoff {
+                    special(
+                        audit.as_deref_mut(),
+                        "daily_bar",
+                        &format!("{} {date}", self.id),
+                        "patch_unlimited_date",
+                        reason,
+                    )?;
+                    out.insert(date);
+                }
+            }
+        }
         let rel = format!(
             "market/price_limit/unlimited_special_dates/{}.json",
             self.id
         );
         if !self.cache.data_path(&rel).try_exists()? && !self.cache.meta_path(&rel).try_exists()? {
-            return Ok(BTreeSet::new());
+            return Ok(out);
         }
         let (body, _) = self.cache.read_verified(&rel)?;
         let records: BTreeMap<String, BTreeSet<String>> = serde_json::from_slice(&body)?;
-        records
-            .into_iter()
-            .map(|(date, sources)| {
-                if sources
-                    .iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    < 2
-                {
-                    return Err(invalid(format!(
-                        "unconfirmed price limit exception for {} {date}",
-                        self.id
-                    )));
-                }
-                Ok(date.parse()?)
-            })
-            .collect()
+        for (date, sources) in records {
+            if sources
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<BTreeSet<_>>()
+                .len()
+                < 2
+            {
+                return Err(invalid(format!(
+                    "unconfirmed price limit exception for {} {date}",
+                    self.id
+                )));
+            }
+            out.insert(date.parse()?);
+        }
+        Ok(out)
     }
     fn actions(
         &self,
@@ -119,38 +132,8 @@ impl SecurityRaw<'_> {
             }
             return Ok((events, providers));
         }
-        let mut providers = vec!["sina", "eastmoney"];
-        let mut events = parse_sina_corporate_actions(id, &read("sina", "html")?)?;
-        if self
-            .cache
-            .data_path(&format!("market/corporate_action/sohu_div/{id}.html"))
-            .try_exists()?
-        {
-            providers.push("sohu_div");
-            events.extend(parse_sohu_corporate_actions(
-                id,
-                &read("sohu_div", "html")?,
-            )?);
-        }
-        if self
-            .cache
-            .data_path(&format!("market/corporate_action/jqka/{id}.html"))
-            .try_exists()?
-        {
-            providers.push("jqka");
-            events.extend(parse_jqka_corporate_actions(id, &read("jqka", "html")?)?);
-        }
-        if self
-            .cache
-            .data_path(&format!("market/corporate_action/baostock_div/{id}.json"))
-            .try_exists()?
-        {
-            providers.push("baostock_div");
-            events.extend(parse_baostock_corporate_actions(&read(
-                "baostock_div",
-                "json",
-            )?)?);
-        }
+        let providers = vec!["eastmoney"];
+        let mut events = Vec::new();
         if let Some(map) = &self.bulk.det {
             if let Some(rows) = map.get(&id) {
                 events.extend(rows.iter().cloned());
@@ -192,7 +175,7 @@ impl SecurityRaw<'_> {
         sec: &SecuritySeed,
         calendar: &TradingCalendar,
         cutoff: TradeDate,
-        mut audit: Option<&mut AuditLog>,
+        audit: Option<&mut AuditLog>,
     ) -> Result<Vec<CleanMarketBar>> {
         let id = self.id;
         let path = format!("market/daily_bar/baostock/{id}.json");
@@ -210,24 +193,6 @@ impl SecurityRaw<'_> {
             )));
         }
         let bao = parse_baostock_market_bars(&bytes)?;
-        let sohu_path = format!("market/daily_bar/sohu/{id}.json");
-        let (sohu_bytes, sohu_meta) = self
-            .cache
-            .read_verified(&sohu_path)
-            .map_err(|e| invalid(format!("{sohu_path}: {e}")))?;
-        if let Some((_, ymd)) = sohu_meta.url.rsplit_once("&end=")
-            && let Some((_, required)) = sec.effective_bounds(cutoff)
-            && ymd.len() == 8
-        {
-            let formatted = format!("{}-{}-{}", &ymd[..4], &ymd[4..6], &ymd[6..8]);
-            if formatted.parse::<TradeDate>()? < required {
-                return Err(invalid(format!(
-                    "{sohu_path} ends {formatted}, requested {required}"
-                )));
-            }
-        }
-        let sohu = parse_sohu_market_bars(&sohu_bytes)?;
-        let sina = decode_sina_klc_bars(&self.read("daily_bar", "sina_klc", "js")?)?;
         let mut yun = Vec::new();
         if sec.security_type == SecurityType::Etf
             && sec.delist_date.is_some()
@@ -236,71 +201,23 @@ impl SecurityRaw<'_> {
             yun = parse_sse_yunhq_bars(&self.read("daily_bar", "sse_yunhq", "json")?)?;
         }
         let mut notice = None;
-        if sec.security_type == SecurityType::Stock {
-            let em = if let Some(map) = &self.bulk.former_names {
-                map.get(&id).cloned().unwrap_or_default()
-            } else {
-                parse_former_names_eastmoney(&self.read(
-                    "risk_history",
-                    "former_names_em",
-                    "json",
-                )?)?
-            };
-            if self
-                .cache
-                .data_path(&format!("market/risk_history/former_names_sina/{id}.html"))
-                .try_exists()?
-            {
-                let names = parse_former_names_sina(&self.read(
-                    "risk_history",
-                    "former_names_sina",
-                    "html",
-                )?)?;
-                if has_historical_risk_name(&em) != has_historical_risk_name(&names) {
-                    special(
-                        audit.as_deref_mut(),
-                        "risk_status",
-                        &id.to_string(),
-                        "former_names_disagree",
-                        "use daily BaoStock isST",
-                    )?
-                }
-            }
-            if self
+        if sec.security_type == SecurityType::Stock
+            && self
                 .cache
                 .data_path(&format!("market/risk_history/notice/{id}.html"))
                 .exists()
-            {
-                notice =
-                    parse_delisting_notice_start(&self.read("risk_history", "notice", "html")?)?;
-            }
-            if sec.delist_date.is_some_and(|d| d <= cutoff) && notice.is_none() {
-                special(
-                    audit.as_deref_mut(),
-                    "risk_status",
-                    &id.to_string(),
-                    "delisting_arrangement_countback",
-                    sec.delist_date.unwrap(),
-                )?;
-            }
+        {
+            notice = parse_delisting_notice_start(&self.read("risk_history", "notice", "html")?)?;
         }
-        let risk = resolve_daily_risk_status_map(
-            sec,
-            calendar,
-            &extract_st_dates_from_baostock(&bao),
-            &compute_delisting_arrangement_dates(sec, calendar, notice),
-        );
-        reconcile_sources(
+        build_security_daily_bars(
             sec,
             calendar,
             cutoff,
-            &[
-                ("baostock", &bao),
-                ("sse_yunhq", &yun),
-                ("sohu", &sohu),
-                ("sina_klc", &sina),
-            ],
-            &risk,
+            &bao,
+            &yun,
+            self.patches.daily_bar(id),
+            self.patches.regime(id),
+            notice,
             audit,
         )
     }
@@ -390,6 +307,7 @@ pub fn prepare_market_tables_with_calendar_and_progress(
         }
     }
     let bulk = MarketBulkCache::load(&cache)?;
+    let embedded = MarketPatchSet::embedded()?;
     let eligible: Vec<_> = seeds
         .into_iter()
         .filter(|sec| sec.effective_bounds(cutoff_date).is_some())
@@ -399,6 +317,7 @@ pub fn prepare_market_tables_with_calendar_and_progress(
         let raw = SecurityRaw {
             cache: &cache,
             bulk: &bulk,
+            patches: &embedded,
             id: sec.security_id,
         };
         let mut bars = raw.bars(&sec, calendar, cutoff_date, audit.as_deref_mut())?;
@@ -413,9 +332,8 @@ pub fn prepare_market_tables_with_calendar_and_progress(
         let bar_count = bars.len();
         let action_count = sec_actions.len();
         actions.extend(sec_actions);
-        for bar in
-            calculate_price_limits(&sec, &bars, &raw.unlimited_dates()?, audit.as_deref_mut())?
-        {
+        let unlim = raw.unlimited_dates(cutoff_date, audit.as_deref_mut())?;
+        for bar in calculate_price_limits(&sec, &bars, &unlim, audit.as_deref_mut())? {
             if !frozen.contains(&bar.trade_date.year()) {
                 years.entry(bar.trade_date.year()).or_default().push(bar);
             }

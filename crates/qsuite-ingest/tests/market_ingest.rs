@@ -360,13 +360,18 @@ fn interrupted_cache_resume_and_risk_archives() {
         cancel_flag: cancel.clone(),
     };
     let s = stock();
-    let first = fetch_market_daily_bar_raw(&ctx, &[s]);
+    let s2 = SecuritySeed {
+        security_id: "600001.SH".parse().unwrap(),
+        ..s
+    };
+    let first = fetch_market_daily_bar_raw(&ctx, &[s, s2]);
     assert!(first.cancelled);
     assert_eq!(first.succeeded, 1);
     cancel.store(false, Ordering::SeqCst);
-    let second = fetch_market_daily_bar_raw(&ctx, &[s]);
-    assert_eq!((second.skipped, second.succeeded), (1, 2));
-    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[s]).skipped, 3);
+    let second = fetch_market_daily_bar_raw(&ctx, &[s, s2]);
+    assert_eq!((second.skipped, second.succeeded), (1, 1));
+    cancel.store(false, Ordering::SeqCst);
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[s, s2]).skipped, 2);
     let etf = SecuritySeed {
         security_id: "510300.SH".parse().unwrap(),
         security_type: SecurityType::Etf,
@@ -377,9 +382,9 @@ fn interrupted_cache_resume_and_risk_archives() {
     let urls = BTreeMap::from([(s.security_id, "https://www.cninfo.com.cn/notice".into())]);
     assert_eq!(
         fetch_market_risk_history_raw(&ctx, &[s], &urls).succeeded,
-        3
+        1
     );
-    assert_eq!(fetch_market_risk_history_raw(&ctx, &[s], &urls).skipped, 3);
+    assert_eq!(fetch_market_risk_history_raw(&ctx, &[s], &urls).skipped, 1);
     assert!(cache.is_valid("market/risk_history/notice/600000.SH.html"))
 }
 #[test]
@@ -547,18 +552,18 @@ fn delisted_etf_backup_integrity_and_force() {
         is_limit_20_etf: false,
     };
     let r = fetch_market_daily_bar_raw(&ctx, &[etf]);
-    assert_eq!(r.succeeded, 4, "{:?}", r.failed);
+    assert_eq!(r.succeeded, 2, "{:?}", r.failed);
     ctx.cutoff_date = d("2025-01-01");
-    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).skipped, 4);
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).skipped, 2);
     std::fs::write(
-        cache.data_path("market/daily_bar/sina_klc/510110.SH.js"),
+        cache.data_path("market/daily_bar/sse_yunhq/510110.SH.json"),
         "corrupt",
     )
     .unwrap();
     let r = fetch_market_daily_bar_raw(&ctx, &[etf]);
-    assert_eq!((r.succeeded, r.skipped), (1, 3));
+    assert_eq!((r.succeeded, r.skipped), (1, 1));
     ctx.force = true;
-    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).succeeded, 4);
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).succeeded, 2);
 }
 
 #[test]
@@ -898,9 +903,9 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
     };
     let seeds = [active, delisted];
     let ca = fetch_market_corporate_action_raw(&ctx, &seeds);
-    assert_eq!((ca.succeeded, ca.failed.len()), (6, 0));
+    assert_eq!((ca.succeeded, ca.failed.len()), (3, 0));
     let rh = fetch_market_risk_history_raw(&ctx, &seeds, &BTreeMap::new());
-    assert_eq!((rh.succeeded, rh.failed.len()), (2, 0));
+    assert_eq!((rh.succeeded, rh.failed.len()), (0, 0));
 
     let det_map = parse_eastmoney_bulk_corporate_actions(
         "eastmoney_det",
@@ -923,16 +928,6 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
     .unwrap();
     assert_eq!(allot_map[&seeds[0].security_id][0].rights_ratio, n("0.2"));
 
-    let fn_map = parse_former_names_eastmoney_bulk(
-        &cache
-            .read_verified("market/risk_history/former_names_em_bulk/all.json")
-            .unwrap()
-            .0,
-    )
-    .unwrap();
-    assert!(has_historical_risk_name(&fn_map[&seeds[0].security_id]));
-    assert!(!has_historical_risk_name(&fn_map[&seeds[1].security_id]));
-
     let seen = urls.lock().unwrap();
     assert_eq!(
         seen.iter().filter(|u| u.contains("BonusFinancing")).count(),
@@ -942,17 +937,10 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
         seen.iter()
             .any(|u| u.contains("BonusFinancing") && u.contains("SH600001"))
     );
-    assert_eq!(seen.iter().filter(|u| u.contains("/fhsp.shtml")).count(), 1);
-    assert!(seen.iter().any(|u| u.contains("/600001/fhsp.shtml")));
-    assert!(!seen.iter().any(|u| u.contains("/600000/fhsp.shtml")));
-    assert_eq!(
-        seen.iter().filter(|u| u.contains("vCI_CorpInfo")).count(),
-        1
-    );
-    assert!(
-        seen.iter()
-            .any(|u| u.contains("vCI_CorpInfo") && u.contains("600000"))
-    );
+    assert!(!seen.iter().any(|u| u.contains("vISSUE_ShareBonus")));
+    assert!(!seen.iter().any(|u| u.contains("/fhsp.shtml")));
+    assert!(!seen.iter().any(|u| u.contains("vCI_CorpInfo")));
+    assert!(!seen.iter().any(|u| u.contains("RPT_F10_BASIC_ORGINFO")));
     assert!(!seen.iter().any(|u| u.contains("bonus.html")));
     assert!(!seen.iter().any(|u| u.contains("CompanySurvey")));
 }

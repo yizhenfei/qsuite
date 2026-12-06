@@ -1,10 +1,11 @@
 pub use super::fetch::fetch_market_risk_history_raw;
 use super::{
-    RawMarketBar, Result, SecuritySeed,
+    DelistingPatch, RawMarketBar, Result, SecurityRegimePatch, SecuritySeed,
     corporate_action_sources::{cells, html},
-    invalid,
+    invalid, special,
 };
-use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradingCalendar};
+use crate::AuditLog;
+use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradeStatus, TradingCalendar};
 use std::collections::{BTreeMap, BTreeSet};
 pub fn parse_former_names_eastmoney(bytes: &[u8]) -> Result<Vec<String>> {
     let v: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -97,6 +98,103 @@ pub fn compute_delisting_arrangement_dates(
         .filter(|d| *d < end && *d >= sec.list_date && notice_start.is_none_or(|s| *d >= s))
         .take(count)
         .collect()
+}
+
+pub fn resolve_delisting_arrangement_dates(
+    sec: &SecuritySeed,
+    calendar: &TradingCalendar,
+    cutoff: TradeDate,
+    bars: &BTreeMap<TradeDate, RawMarketBar>,
+    regime_patch: Option<&SecurityRegimePatch>,
+    notice_start: Option<TradeDate>,
+    mut audit: Option<&mut AuditLog>,
+) -> Result<BTreeSet<TradeDate>> {
+    let Some(end) = sec
+        .delist_date
+        .filter(|_| sec.security_type == SecurityType::Stock)
+    else {
+        return Ok(BTreeSet::new());
+    };
+    let id = sec.security_id.to_string();
+    if let Some(patch) = regime_patch.and_then(|p| p.delisting.as_ref()) {
+        return match patch {
+            DelistingPatch::NoArrangement { reason } => {
+                if sec.list_date <= cutoff {
+                    special(
+                        audit.as_deref_mut(),
+                        "risk_status",
+                        &id,
+                        "patch_delisting_none",
+                        reason,
+                    )?;
+                }
+                Ok(BTreeSet::new())
+            }
+            DelistingPatch::StartDate { start_date, reason } => {
+                if *start_date <= cutoff {
+                    special(
+                        audit.as_deref_mut(),
+                        "risk_status",
+                        &id,
+                        "patch_delisting_start",
+                        format!("{start_date}: {reason}"),
+                    )?;
+                }
+                Ok(calendar
+                    .dates()
+                    .iter()
+                    .copied()
+                    .filter(|d| *d >= (*start_date).max(sec.list_date) && *d < end)
+                    .collect())
+            }
+        };
+    }
+    if let Some(start) = notice_start {
+        return Ok(calendar
+            .dates()
+            .iter()
+            .copied()
+            .filter(|d| *d >= start.max(sec.list_date) && *d < end)
+            .collect());
+    }
+    if end <= cutoff {
+        special(
+            audit,
+            "risk_status",
+            &id,
+            "delisting_arrangement_countback",
+            end,
+        )?;
+    }
+    let limit = if end.to_ymd() < (2021, 7, 1) { 30 } else { 15 };
+    let mut traded = 0usize;
+    let mut start_date = None;
+    for &d in calendar
+        .dates()
+        .iter()
+        .rev()
+        .filter(|d| **d < end && **d >= sec.list_date)
+    {
+        let is_traded = bars
+            .get(&d)
+            .is_some_and(|r| r.trade_status != Some(TradeStatus::Suspended) && r.volume > 0);
+        if is_traded {
+            traded += 1;
+            start_date = Some(d);
+            if traded == limit {
+                break;
+            }
+        }
+    }
+    let Some(start) = start_date else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(calendar
+        .dates()
+        .iter()
+        .copied()
+        .filter(|d| *d >= start && *d < end)
+        .collect())
 }
 pub fn resolve_daily_risk_status_map(
     sec: &SecuritySeed,
