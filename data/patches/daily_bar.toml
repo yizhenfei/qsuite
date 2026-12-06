@@ -1,0 +1,20 @@
+# QSuite market 主源日线修正补丁集（针对 BaoStock 未复权日线）
+#
+# 支持三类确定性修正，所有条目必填非空 reason 说明核实依据，金额与价格统一使用字符串精确表示：
+#
+# [[truncate]]
+# security_id = "302132.SZ"
+# before = "2025-02-01"          # 可选：剔除早于该日期的主源记录
+# after = "2026-12-31"           # 可选：剔除晚于该日期的主源记录
+# reason = "..."
+#
+# [[drop]]
+# security_id = "600000.SH"
+# trade_date = "2001-05-08"
+# reason = "..."
+#
+# [[override]]
+# security_id = "600000.SH"
+# trade_date = "2001-05-08"
+# pre_close = "10.50"            # 可选字段：pre_close, open, high, low, close, volume, amount, trade_status, is_st
+# reason = "..."

@@ -27,10 +27,12 @@ pub use fetch::{
 
 pub mod build;
 pub mod corporate_action;
+pub mod patch;
 pub mod price_limit;
 pub mod reconcile_bars;
 pub use build::*;
 pub use corporate_action::*;
+pub use patch::*;
 pub use price_limit::*;
 pub use reconcile_bars::*;
 

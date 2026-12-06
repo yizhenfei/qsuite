@@ -1,0 +1,19 @@
+# QSuite market 主源除权修正补丁集（针对东方财富分红/配股与 ETF 拆分表）
+#
+# 支持两类确定性修正，所有条目必填非空 reason 说明核实依据，数值统一使用字符串精确表示：
+#
+# [[drop]]
+# security_id = "000001.SZ"
+# ex_date = "1991-05-02"
+# reason = "..."
+#
+# [[upsert]]
+# security_id = "000001.SZ"
+# ex_date = "1991-08-19"
+# cash_dividend_per_unit = "0.20"
+# bonus_ratio = "0.30"
+# rights_ratio = "0"
+# # rights_price = "5.00"
+# # split_multiplier = "2.0"
+# # custom_reference = false     # 已核实重整/股改/早期特殊除权按官方 pre_close 递推复权因子时置 true
+# reason = "..."

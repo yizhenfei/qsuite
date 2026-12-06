@@ -1,0 +1,13 @@
+# QSuite market 交易制度边界修正补丁集
+#
+# 支持两类确定性修正，所有条目必填非空 reason 说明核实依据：
+#
+# [[unlimited_dates]]
+# security_id = "000006.SZ"
+# dates = ["2006-01-12"]
+# reason = "..."
+#
+# [[delisting]]
+# security_id = "601299.SH"
+# no_arrangement = true          # 或指定 start_date = "2022-04-22"（二者必居其一）
+# reason = "..."
