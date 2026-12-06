@@ -182,7 +182,9 @@ impl CorporateAction {
                 ((pre_close - prev_close).abs() >= tick).then_some(Decimal::ZERO)
             }
             ActionKind::ShareReform => {
-                ((pre_close - prev_close).abs() < tol && prev_close > d).then_some(Decimal::ZERO)
+                let full = (prev_close - d).checked_div(m)?;
+                (prev_close > d && pre_close >= full - tol && pre_close <= prev_close + tol)
+                    .then_some((prev_close - pre_close).abs())
             }
         }
     }
@@ -315,6 +317,64 @@ mod tests {
             ("600401.SZ".parse().unwrap(), day),
         ] {
             assert!(ExchangeReferencePriceReset::for_day(id, date).is_none());
+        }
+    }
+
+    #[test]
+    fn share_reform_reference_prices_and_factors() {
+        let tick = Decimal::new(1, 2);
+        let outside = Decimal::new(101, 4);
+        for (id, date, prev, pre, multiplier, cash, gap, factor) in [
+            (
+                "000005.SZ",
+                "2006-07-31",
+                402,
+                402,
+                165,
+                0,
+                0,
+                16_500_000_000,
+            ),
+            (
+                "000031.SZ",
+                "2006-02-14",
+                733,
+                723,
+                126,
+                27,
+                10,
+                13_081_869_688,
+            ),
+        ] {
+            let prev = Decimal::new(prev, 2);
+            let pre = Decimal::new(pre, 2);
+            let expected_factor = Decimal::new(factor, 10);
+            let action = CorporateAction {
+                security_id: id.parse().unwrap(),
+                ex_date: date.parse().unwrap(),
+                action_kind: ActionKind::ShareReform,
+                cash_dividend_per_unit: Decimal::new(cash, 2),
+                share_multiplier: Decimal::new(multiplier, 2),
+                rights_ratio: Decimal::ZERO,
+                rights_price: Decimal::ZERO,
+                cum_adj_factor: expected_factor,
+            };
+            assert_eq!(
+                action.check_reference_price(prev, pre, SecurityType::Stock, tick),
+                Some(Decimal::new(gap, 2))
+            );
+            assert_eq!(
+                action.next_cum_adj_factor(Decimal::ONE, prev, pre).unwrap(),
+                expected_factor
+            );
+
+            let full = (prev - action.cash_dividend_per_unit) / action.share_multiplier;
+            for pre in [prev + outside, full - outside] {
+                assert_eq!(
+                    action.check_reference_price(prev, pre, SecurityType::Stock, tick),
+                    None
+                );
+            }
         }
     }
 

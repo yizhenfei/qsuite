@@ -34,6 +34,19 @@ fn cli(root: &Path, args: &[&str]) -> Cli {
 #[test]
 fn offline_v1_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
+    let patch_dir = tmp.path().join("patches");
+    std::fs::create_dir(&patch_dir).unwrap();
+    std::fs::write(
+        patch_dir.join("regime.toml"),
+        include_bytes!("../../../data/patches/regime.toml"),
+    )
+    .unwrap();
+    std::fs::write(
+        patch_dir.join("daily_bar.toml"),
+        include_bytes!("../../../data/patches/daily_bar.toml"),
+    )
+    .unwrap();
+    let patch_dir = patch_dir.to_str().unwrap();
     let store = DataStore::new(tmp.path());
     let http = HttpClient::with_transport(
         HttpConfig {
@@ -69,7 +82,7 @@ fn offline_v1_lifecycle() {
             "自2025年8月25日起进入退市整理期".as_bytes(),
         )
         .unwrap();
-    run(&["build", "--until", "2026-12-31"]);
+    run(&["build", "--until", "2026-12-31", "--patch-dir", patch_dir]);
     run(&["verify"]);
     let status = run(&["status"]);
     for name in [
@@ -271,7 +284,10 @@ fn offline_v1_lifecycle() {
     // The new year's raw data has not been fetched. A failed advance must preserve the complete watermark.
     assert!(
         qdata::run_with_transports(
-            cli(tmp.path(), &["build", "--until", "2027-01-04"]),
+            cli(
+                tmp.path(),
+                &["build", "--until", "2027-01-04", "--patch-dir", patch_dir],
+            ),
             "2027-01-05T08:00:00Z".parse().unwrap(),
             &http,
             &mut || Ok(Box::new(sources::Bao)),
@@ -280,7 +296,7 @@ fn offline_v1_lifecycle() {
         .is_err()
     );
     assert_eq!(store.read_manifest().unwrap(), before);
-    run(&["sync", "--until", "2027-01-04"]);
+    run(&["sync", "--until", "2027-01-04", "--patch-dir", patch_dir]);
     let after = store.read_manifest().unwrap();
     assert_eq!(after.latest_trade_date, "2027-01-04");
     let action = store

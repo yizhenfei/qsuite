@@ -382,6 +382,39 @@ fn corporate_action_reference_matching_and_reverse_check() {
     }
 }
 #[test]
+fn embedded_share_reform_overrides_raw_cash_dividend() {
+    let sec = SecuritySeed {
+        security_id: "000031.SZ".parse().unwrap(),
+        ..stock()
+    };
+    let ex_date = d("2006-02-14");
+    let bars = [clean(d("2006-02-13"), n("7.33")), clean(ex_date, n("7.23"))];
+    let events = [RawCorporateActionEvent {
+        security_id: sec.security_id,
+        cash_dividend_per_unit: n("0.10"),
+        ..event(ex_date)
+    }];
+    let ordinary =
+        check_and_apply_corporate_actions(&sec, &mut bars.clone(), &events, None, None).unwrap();
+    assert_eq!(ordinary.len(), 1);
+    assert_eq!(ordinary[0].action_kind, ActionKind::Ordinary);
+    assert_eq!(ordinary[0].cash_dividend_per_unit, n("0.10"));
+    assert_eq!(ordinary[0].share_multiplier, Decimal::ONE);
+
+    let patches = MarketPatchSet::embedded().unwrap();
+    let patch = patches.corporate_action(sec.security_id).unwrap();
+    let mut bars = bars;
+    let reform =
+        check_and_apply_corporate_actions(&sec, &mut bars, &events, Some(patch), None).unwrap();
+    assert_eq!(reform.len(), 1);
+    assert_eq!(reform[0].ex_date, ex_date);
+    assert_eq!(reform[0].action_kind, ActionKind::ShareReform);
+    assert_eq!(reform[0].cash_dividend_per_unit, n("0.27"));
+    assert_eq!(reform[0].share_multiplier, n("1.26"));
+    assert_eq!(reform[0].cum_adj_factor, n("1.3081869688"));
+}
+
+#[test]
 fn rights_etf_split_and_reverse_split() {
     let a = d("2021-03-01");
     let b = a.next_day().unwrap();
