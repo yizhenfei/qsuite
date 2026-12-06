@@ -74,20 +74,23 @@ impl Default for BatchConfig {
     fn default() -> Self {
         Self {
             workers: 4,
-            source_limits: BTreeMap::from([(
-                crate::BAOSTOCK_HOST.into(),
-                BAOSTOCK_MAX_CONCURRENCY,
-            )]),
+            source_limits: BTreeMap::from([
+                (crate::BAOSTOCK_HOST.into(), BAOSTOCK_MAX_CONCURRENCY),
+                (crate::SINA_VIP_HOST.into(), 3),
+                (crate::JQKA_HOST.into(), 3),
+                (crate::EM_WEB_HOST.into(), 2),
+                (crate::EM_FUND_F10_HOST.into(), 2),
+            ]),
             source_intervals: [
                 (crate::YUNHQ_HOST, crate::YUNHQ_MIN_INTERVAL_MS),
                 (crate::JQKA_HOST, crate::JQKA_MIN_INTERVAL_MS),
                 (crate::EM_WEB_HOST, crate::EM_WEB_MIN_INTERVAL_MS),
                 (crate::EM_FUND_F10_HOST, crate::EM_FUND_F10_MIN_INTERVAL_MS),
                 (crate::EM_FUND_HOST, 500),
-                (crate::EM_DC_HOST, 500),
+                (crate::EM_DC_HOST, crate::EM_DC_MIN_INTERVAL_MS),
                 (crate::TENCENT_HOST, crate::TENCENT_MIN_INTERVAL_MS),
                 (crate::SOHU_HOST, crate::SOHU_MIN_INTERVAL_MS),
-                (crate::SINA_VIP_HOST, 1000),
+                (crate::SINA_VIP_HOST, crate::SINA_MIN_INTERVAL_MS),
                 (crate::SINA_KLC_HOST, crate::SINA_KLC_MIN_INTERVAL_MS),
                 (crate::BAOSTOCK_HOST, 0),
             ]

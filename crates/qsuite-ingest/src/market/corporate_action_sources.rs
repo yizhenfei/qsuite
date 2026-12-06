@@ -4,9 +4,9 @@ use crate::{BaoStockDividendRow, parse_date_opt, strip_html_tags};
 use qsuite_core::{Decimal, SecurityId, TradeDate, parse_decimal_exact};
 use serde_json::Value;
 pub const JQKA_HOST: &str = "basic.10jqka.com.cn";
-pub const JQKA_MIN_INTERVAL_MS: u64 = 1000;
-pub const EM_WEB_MIN_INTERVAL_MS: u64 = 500;
-pub const EM_FUND_F10_MIN_INTERVAL_MS: u64 = 500;
+pub const JQKA_MIN_INTERVAL_MS: u64 = 250;
+pub const EM_WEB_MIN_INTERVAL_MS: u64 = 250;
+pub const EM_FUND_F10_MIN_INTERVAL_MS: u64 = 200;
 pub const EM_WEB_HOST: &str = "emweb.securities.eastmoney.com";
 pub const EM_FUND_F10_HOST: &str = "fundf10.eastmoney.com";
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +284,50 @@ fn json_amount(r: &Value, key: &str) -> Result<Decimal> {
         crate::index::parsers::decimal(&r[key])
     }
 }
+fn parse_eastmoney_action_row(
+    id: SecurityId,
+    source: &str,
+    rights: bool,
+    r: &Value,
+) -> Result<Option<RawCorporateActionEvent>> {
+    let key = if rights && source == "eastmoney_bf" {
+        "EX_DIVIDEND_DATEE"
+    } else {
+        "EX_DIVIDEND_DATE"
+    };
+    let Some(d) = parse_date_opt(r[key].as_str().unwrap_or_default())? else {
+        return Ok(None);
+    };
+    let mut e = RawCorporateActionEvent::new(source, id, d);
+    if rights {
+        e.rights_ratio = fixed(
+            (if source == "eastmoney_bf" {
+                let tail = r["EVENT_EXPLAIN"]
+                    .as_str()
+                    .and_then(|s| s.split_once('配'))
+                    .ok_or_else(|| invalid("missing rights plan"))?
+                    .1;
+                leading_number(tail)?.ok_or_else(|| invalid("missing rights ratio"))?
+            } else {
+                json_amount(r, "PLACING_RATIO")?
+            }) / Decimal::TEN,
+            8,
+        )?;
+        e.rights_price = Some(json_amount(r, "ISSUE_PRICE")?);
+    } else if source == "eastmoney_bf" {
+        e.plan(r["IMPL_PLAN_PROFILE"].as_str().unwrap_or_default())?;
+    } else {
+        let bonus = if r["BONUS_IT_RATIO"].is_null() {
+            json_amount(r, "BONUS_RATIO")? + json_amount(r, "IT_RATIO")?
+        } else {
+            json_amount(r, "BONUS_IT_RATIO")?
+        };
+        e.bonus_ratio = fixed(bonus / Decimal::TEN, 8)?;
+        e.cash_dividend_per_unit = fixed(json_amount(r, "PRETAX_BONUS_RMB")? / Decimal::TEN, 8)?;
+    }
+    Ok(e.active().then_some(e))
+}
+
 pub fn parse_eastmoney_corporate_actions(
     id: SecurityId,
     source: &str,
@@ -305,48 +349,45 @@ pub fn parse_eastmoney_corporate_actions(
         if !rows.is_array() && !(root["result"].is_null() && root["code"] == 9201) {
             return Err(invalid("missing Eastmoney action rows"));
         }
-
         for r in rows.as_array().into_iter().flatten() {
-            let key = if rights && source == "eastmoney_bf" {
-                "EX_DIVIDEND_DATEE"
-            } else {
-                "EX_DIVIDEND_DATE"
-            };
-            let Some(d) = parse_date_opt(r[key].as_str().unwrap_or_default())? else {
-                continue;
-            };
-            let mut e = RawCorporateActionEvent::new(source, id, d);
-            if rights {
-                e.rights_ratio = fixed(
-                    (if source == "eastmoney_bf" {
-                        let tail = r["EVENT_EXPLAIN"]
-                            .as_str()
-                            .and_then(|s| s.split_once('配'))
-                            .ok_or_else(|| invalid("missing rights plan"))?
-                            .1;
-                        leading_number(tail)?.ok_or_else(|| invalid("missing rights ratio"))?
-                    } else {
-                        json_amount(r, "PLACING_RATIO")?
-                    }) / Decimal::TEN,
-                    8,
-                )?;
-                e.rights_price = Some(json_amount(r, "ISSUE_PRICE")?)
-            } else if source == "eastmoney_bf" {
-                e.plan(r["IMPL_PLAN_PROFILE"].as_str().unwrap_or_default())?
-            } else {
-                let bonus = if r["BONUS_IT_RATIO"].is_null() {
-                    json_amount(r, "BONUS_RATIO")? + json_amount(r, "IT_RATIO")?
-                } else {
-                    json_amount(r, "BONUS_IT_RATIO")?
-                };
-                e.bonus_ratio = fixed(bonus / Decimal::TEN, 8)?;
-                e.cash_dividend_per_unit =
-                    fixed(json_amount(r, "PRETAX_BONUS_RMB")? / Decimal::TEN, 8)?
-            }
-            if e.active() {
-                events.push(e)
+            if let Some(event) = parse_eastmoney_action_row(id, source, rights, r)? {
+                events.push(event);
             }
         }
     }
     Ok(events)
+}
+
+pub fn parse_eastmoney_bulk_corporate_actions(
+    source: &str,
+    bytes: &[u8],
+) -> Result<std::collections::BTreeMap<SecurityId, Vec<RawCorporateActionEvent>>> {
+    if !matches!(source, "eastmoney_det" | "eastmoney_allot") {
+        return Err(invalid("unknown Eastmoney bulk dataset"));
+    }
+    let rights = source == "eastmoney_allot";
+    let root: Value = serde_json::from_slice(bytes)?;
+    let mut out: std::collections::BTreeMap<SecurityId, Vec<RawCorporateActionEvent>> =
+        std::collections::BTreeMap::new();
+    if root["result"].is_null() && root["code"] == 9201 {
+        return Ok(out);
+    }
+    let rows = root["result"]["data"]
+        .as_array()
+        .ok_or_else(|| invalid("missing Eastmoney action rows"))?;
+    for r in rows {
+        let Some(id) = r["SECUCODE"]
+            .as_str()
+            .and_then(|s| s.parse::<SecurityId>().ok())
+        else {
+            continue;
+        };
+        if qsuite_core::infer_stock_board(id).is_err() {
+            continue;
+        }
+        if let Some(event) = parse_eastmoney_action_row(id, source, rights, r)? {
+            out.entry(id).or_default().push(event);
+        }
+    }
+    Ok(out)
 }

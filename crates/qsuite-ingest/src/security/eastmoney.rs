@@ -3,7 +3,7 @@ use qsuite_core::infer_stock_board;
 
 pub const EM_DC_HOST: &str = "datacenter-web.eastmoney.com";
 pub const EM_DC_REFERER: &str = "https://data.eastmoney.com/";
-pub const EM_DC_MIN_INTERVAL_MS: u64 = 300;
+pub const EM_DC_MIN_INTERVAL_MS: u64 = 200;
 pub const EM_DC_PAGE_SIZE: usize = 500;
 pub const EM_DC_MAX_PAGES: usize = 100;
 pub const EM_FUND_HOST: &str = "fund.eastmoney.com";

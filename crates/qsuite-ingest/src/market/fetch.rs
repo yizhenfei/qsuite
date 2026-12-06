@@ -73,7 +73,7 @@ pub struct MarketFetchContext<'a> {
 enum Request {
     Http,
     Daily(TradeDate, TradeDate),
-    Dividend(i32, i32),
+    EmBulk { prefix: String, max_pages: usize },
 }
 struct Dataset {
     kind: &'static str,
@@ -142,8 +142,17 @@ fn validate(kind: &str, id: SecurityId, body: &[u8]) -> Result<()> {
         "pingzhongdata" => {
             parse_pingzhongdata_corporate_actions(id, body)?;
         }
+        "eastmoney_det_bulk" => {
+            parse_eastmoney_bulk_corporate_actions("eastmoney_det", body)?;
+        }
+        "eastmoney_allot_bulk" => {
+            parse_eastmoney_bulk_corporate_actions("eastmoney_allot", body)?;
+        }
         "former_names_em" => {
             parse_former_names_eastmoney(body)?;
+        }
+        "former_names_em_bulk" => {
+            parse_former_names_eastmoney_bulk(body)?;
         }
         "former_names_sina" => {
             parse_former_names_sina(body)?;
@@ -192,21 +201,51 @@ fn execute(
                         .with_client(|c| c.query_daily_k(d.id, start, end))?;
                     (serde_json::to_vec(&rows)?, 200)
                 }
-                Request::Dividend(start, end) => {
-                    let rows = ctx.baostock.with_client(|c| {
-                        let mut rows = vec![];
-                        for year in start..=end {
+                Request::EmBulk {
+                    ref prefix,
+                    max_pages,
+                } => {
+                    let headers = [("Referer", crate::EM_DC_REFERER)];
+                    let first_url = format!("{prefix}&pageNumber=1");
+                    let r = ctx.http.get_bytes(&first_url, &headers)?;
+                    let first: serde_json::Value = serde_json::from_slice(&r.body)?;
+                    let mut all_rows = Vec::new();
+                    if !(first["result"].is_null() && first["code"] == 9201) {
+                        let pages = usize::try_from(first["result"]["pages"].as_u64().unwrap_or(1))
+                            .map_err(|_| invalid("invalid Eastmoney bulk page count"))?;
+                        if pages > max_pages {
+                            return Err(invalid(format!(
+                                "Eastmoney bulk pages {pages} exceeds {max_pages}"
+                            )));
+                        }
+                        let rows = first["result"]["data"]
+                            .as_array()
+                            .ok_or_else(|| invalid("missing Eastmoney bulk rows"))?;
+                        all_rows.extend(rows.iter().cloned());
+                        for page in 2..=pages {
                             if ctx.cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
                                 return Err(IngestError::Io(std::io::Error::new(
                                     std::io::ErrorKind::Interrupted,
                                     "cancelled",
                                 )));
                             }
-                            rows.extend(c.query_dividend(d.id, year)?);
+                            let url = format!("{prefix}&pageNumber={page}");
+                            let resp = ctx.http.get_bytes(&url, &headers)?;
+                            let json: serde_json::Value = serde_json::from_slice(&resp.body)?;
+                            if !(json["result"].is_null() && json["code"] == 9201) {
+                                let page_rows = json["result"]["data"]
+                                    .as_array()
+                                    .ok_or_else(|| invalid("missing Eastmoney bulk rows"))?;
+                                all_rows.extend(page_rows.iter().cloned());
+                            }
                         }
-                        Ok::<_, IngestError>(rows)
-                    })?;
-                    (serde_json::to_vec(&rows)?, 200)
+                    }
+                    (
+                        serde_json::to_vec(&serde_json::json!({
+                            "result": { "data": all_rows }
+                        }))?,
+                        200,
+                    )
                 }
             };
             validate(d.kind, d.id, &body)?;
@@ -299,10 +338,43 @@ pub fn fetch_market_corporate_action_raw_with_progress(
 }
 fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<Dataset>> {
     let mut tasks = vec![];
+    if let Some(first_stock) = seeds
+        .iter()
+        .find(|s| s.security_type == SecurityType::Stock && s.effective_bounds(cutoff).is_some())
+    {
+        for (kind, report, columns, max_pages) in [
+            (
+                "eastmoney_det_bulk",
+                "RPT_SHAREBONUS_DET",
+                "SECUCODE,SECURITY_CODE,EX_DIVIDEND_DATE,BONUS_IT_RATIO,BONUS_RATIO,IT_RATIO,PRETAX_BONUS_RMB",
+                500,
+            ),
+            (
+                "eastmoney_allot_bulk",
+                "RPT_IPO_ALLOTMENT",
+                "SECUCODE,SECURITY_CODE,EX_DIVIDEND_DATE,ISSUE_PRICE,PLACING_RATIO",
+                100,
+            ),
+        ] {
+            let prefix = format!(
+                "https://{EM_DC_HOST}/api/data/v1/get?reportName={report}&columns={columns}&pageSize=500"
+            );
+            let url = format!("{prefix}&pageNumber=1");
+            tasks.push(task(
+                "corporate_action",
+                kind,
+                first_stock.security_id,
+                "all.json".into(),
+                url,
+                None,
+                Request::EmBulk { prefix, max_pages },
+            ));
+        }
+    }
     for sec in seeds {
-        let Some((start, end)) = sec.effective_bounds(cutoff) else {
+        if sec.effective_bounds(cutoff).is_none() {
             continue;
-        };
+        }
         let id = sec.security_id;
         let code = id.code();
         let archive = sec.delist_date;
@@ -333,36 +405,15 @@ fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<Batc
                     format!("https://{JQKA_HOST}/{code}/bonus.html"),
                     Request::Http,
                 );
-                for (kind, report) in [
-                    ("eastmoney_det", "RPT_SHAREBONUS_DET"),
-                    ("eastmoney_allot", "RPT_IPO_ALLOTMENT"),
-                ] {
+                if sec.delist_date.is_some() {
+                    let em = crate::index::tencent_symbol(id).to_uppercase();
                     add(
-                        kind,
+                        "eastmoney_bf",
                         "json",
-                        format!(
-                            "https://{EM_DC_HOST}/api/data/v1/get?reportName={report}&columns=ALL&pageSize=500&pageNumber=1&filter=(SECURITY_CODE%3D%22{code}%22)"
-                        ),
+                        format!("https://{EM_WEB_HOST}/PC_HSF10/BonusFinancing/PageAjax?code={em}"),
                         Request::Http,
-                    )
+                    );
                 }
-                let em = crate::index::tencent_symbol(id).to_uppercase();
-                add(
-                    "eastmoney_bf",
-                    "json",
-                    format!("https://{EM_WEB_HOST}/PC_HSF10/BonusFinancing/PageAjax?code={em}"),
-                    Request::Http,
-                );
-                add(
-                    "baostock_div",
-                    "json",
-                    format!(
-                        "baostock://{BAOSTOCK_HOST}/dividend/{id}/{}/{}",
-                        start.year(),
-                        end.year()
-                    ),
-                    Request::Dividend(start.year(), end.year()),
-                )
             }
             SecurityType::Etf => {
                 add(
@@ -400,20 +451,33 @@ pub fn fetch_market_risk_history_raw_with_progress(
     on_progress: impl Fn(BatchProgress<'_>) + Sync,
 ) -> BatchOutcome {
     let mut tasks = vec![];
+    if let Some(first_stock) = seeds
+        .iter()
+        .find(|s| s.security_type == SecurityType::Stock)
+    {
+        let prefix = format!(
+            "https://{EM_DC_HOST}/api/data/v1/get?reportName=RPT_F10_BASIC_ORGINFO&columns=SECUCODE,SECURITY_CODE,FORMERNAME&filter=(SECURITY_TYPE_CODE=%22058001001%22)&pageSize=500"
+        );
+        let url = format!("{prefix}&pageNumber=1");
+        tasks.push(task(
+            "risk_history",
+            "former_names_em_bulk",
+            first_stock.security_id,
+            "all.json".into(),
+            url,
+            None,
+            Request::EmBulk {
+                prefix,
+                max_pages: 100,
+            },
+        ));
+    }
     for sec in seeds
         .iter()
         .filter(|s| s.security_type == SecurityType::Stock)
     {
         let id = sec.security_id;
-        let em = crate::index::tencent_symbol(id).to_uppercase();
         for (kind, ext, url) in [
-            (
-                "former_names_em",
-                "json",
-                Some(format!(
-                    "https://{EM_WEB_HOST}/PC_HSF10/CompanySurvey/PageAjax?code={em}"
-                )),
-            ),
             (
                 "former_names_sina",
                 "html",
@@ -444,12 +508,11 @@ pub fn market_needs_baostock(
     force: bool,
 ) -> bool {
     let needs = |task: &BatchTask<Dataset>| {
-        !matches!(task.payload.request, Request::Http) && !cached(cache, cutoff, force, task)
+        matches!(task.payload.request, Request::Daily(..)) && !cached(cache, cutoff, force, task)
     };
     seeds.iter().any(|seed| {
         let one = std::slice::from_ref(seed);
         daily_bar_tasks(cutoff, one).iter().any(needs)
-            || corporate_action_tasks(cutoff, one).iter().any(needs)
     })
 }
 

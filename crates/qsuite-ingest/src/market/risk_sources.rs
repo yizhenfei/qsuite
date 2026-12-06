@@ -4,7 +4,7 @@ use super::{
     corporate_action_sources::{cells, html},
     invalid,
 };
-use qsuite_core::{RiskStatus, SecurityType, TradeDate, TradingCalendar};
+use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradingCalendar};
 use std::collections::{BTreeMap, BTreeSet};
 pub fn parse_former_names_eastmoney(bytes: &[u8]) -> Result<Vec<String>> {
     let v: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -12,6 +12,28 @@ pub fn parse_former_names_eastmoney(bytes: &[u8]) -> Result<Vec<String>> {
         .get(0)
         .ok_or_else(|| invalid("missing company profile"))?;
     Ok(names(row["FORMERNAME"].as_str().unwrap_or_default()))
+}
+pub fn parse_former_names_eastmoney_bulk(
+    bytes: &[u8],
+) -> Result<BTreeMap<SecurityId, Vec<String>>> {
+    let root: serde_json::Value = serde_json::from_slice(bytes)?;
+    let rows = root["result"]["data"]
+        .as_array()
+        .ok_or_else(|| invalid("missing Eastmoney orginfo rows"))?;
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let Some(id) = row["SECUCODE"]
+            .as_str()
+            .and_then(|s| s.parse::<SecurityId>().ok())
+        else {
+            continue;
+        };
+        if qsuite_core::infer_stock_board(id).is_err() {
+            continue;
+        }
+        out.insert(id, names(row["FORMERNAME"].as_str().unwrap_or_default()));
+    }
+    Ok(out)
 }
 fn names(s: &str) -> Vec<String> {
     s.split([',', '，', ';', '；', '、', '→', '>', '|'])

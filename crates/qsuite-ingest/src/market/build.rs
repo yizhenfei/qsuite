@@ -6,8 +6,41 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type DailyBarPartitions = BTreeMap<i32, Vec<DailyBar>>;
 
+struct MarketBulkCache {
+    det: Option<BTreeMap<SecurityId, Vec<RawCorporateActionEvent>>>,
+    allot: Option<BTreeMap<SecurityId, Vec<RawCorporateActionEvent>>>,
+    former_names: Option<BTreeMap<SecurityId, Vec<String>>>,
+}
+
+impl MarketBulkCache {
+    fn load(cache: &RawCache) -> Result<Self> {
+        let load_raw = |rel: &str| -> Result<Option<Vec<u8>>> {
+            if cache.data_path(rel).try_exists()? {
+                Ok(Some(cache.read_verified(rel)?.0))
+            } else {
+                Ok(None)
+            }
+        };
+        Ok(Self {
+            det: load_raw("market/corporate_action/eastmoney_det_bulk/all.json")?
+                .as_deref()
+                .map(|b| parse_eastmoney_bulk_corporate_actions("eastmoney_det", b))
+                .transpose()?,
+            allot: load_raw("market/corporate_action/eastmoney_allot_bulk/all.json")?
+                .as_deref()
+                .map(|b| parse_eastmoney_bulk_corporate_actions("eastmoney_allot", b))
+                .transpose()?,
+            former_names: load_raw("market/risk_history/former_names_em_bulk/all.json")?
+                .as_deref()
+                .map(parse_former_names_eastmoney_bulk)
+                .transpose()?,
+        })
+    }
+}
+
 struct SecurityRaw<'a> {
     cache: &'a RawCache,
+    bulk: &'a MarketBulkCache,
     id: SecurityId,
 }
 impl SecurityRaw<'_> {
@@ -64,15 +97,48 @@ impl SecurityRaw<'_> {
         }
         let mut events = parse_sina_corporate_actions(id, &read("sina", "html")?)?;
         events.extend(parse_jqka_corporate_actions(id, &read("jqka", "html")?)?);
-        events.extend(parse_baostock_corporate_actions(&read(
-            "baostock_div",
-            "json",
-        )?)?);
-        for kind in ["eastmoney_det", "eastmoney_allot", "eastmoney_bf"] {
+        if self
+            .cache
+            .data_path(&format!("market/corporate_action/baostock_div/{id}.json"))
+            .try_exists()?
+        {
+            events.extend(parse_baostock_corporate_actions(&read(
+                "baostock_div",
+                "json",
+            )?)?);
+        }
+        if let Some(map) = &self.bulk.det {
+            if let Some(rows) = map.get(&id) {
+                events.extend(rows.iter().cloned());
+            }
+        } else {
             events.extend(parse_eastmoney_corporate_actions(
                 id,
-                kind,
-                &read(kind, "json")?,
+                "eastmoney_det",
+                &read("eastmoney_det", "json")?,
+            )?);
+        }
+        if let Some(map) = &self.bulk.allot {
+            if let Some(rows) = map.get(&id) {
+                events.extend(rows.iter().cloned());
+            }
+        } else {
+            events.extend(parse_eastmoney_corporate_actions(
+                id,
+                "eastmoney_allot",
+                &read("eastmoney_allot", "json")?,
+            )?);
+        }
+        if sec.delist_date.is_some()
+            || self
+                .cache
+                .data_path(&format!("market/corporate_action/eastmoney_bf/{id}.json"))
+                .try_exists()?
+        {
+            events.extend(parse_eastmoney_corporate_actions(
+                id,
+                "eastmoney_bf",
+                &read("eastmoney_bf", "json")?,
             )?);
         }
         Ok(events)
@@ -127,11 +193,15 @@ impl SecurityRaw<'_> {
         }
         let mut notice = None;
         if sec.security_type == SecurityType::Stock {
-            let em = parse_former_names_eastmoney(&self.read(
-                "risk_history",
-                "former_names_em",
-                "json",
-            )?)?;
+            let em = if let Some(map) = &self.bulk.former_names {
+                map.get(&id).cloned().unwrap_or_default()
+            } else {
+                parse_former_names_eastmoney(&self.read(
+                    "risk_history",
+                    "former_names_em",
+                    "json",
+                )?)?
+            };
             let names = parse_former_names_sina(&self.read(
                 "risk_history",
                 "former_names_sina",
@@ -247,12 +317,14 @@ pub fn prepare_market_tables_with_calendar(
             }
         }
     }
+    let bulk = MarketBulkCache::load(&cache)?;
     for sec in seeds {
         if sec.effective_bounds(cutoff_date).is_none() {
             continue;
         }
         let raw = SecurityRaw {
             cache: &cache,
+            bulk: &bulk,
             id: sec.security_id,
         };
         let mut bars = raw.bars(&sec, calendar, cutoff_date, audit.as_deref_mut())?;

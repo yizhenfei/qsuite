@@ -76,6 +76,8 @@ impl HttpTransport for MarketSources {
             r#"{"result":{"data":[]}}"#.into()
         } else if url.contains("BonusFinancing") {
             r#"{"fhyx":[],"pgmx":[]}"#.into()
+        } else if url.contains("RPT_F10_BASIC_ORGINFO") {
+            r#"{"result":{"pages":1,"data":[{"SECUCODE":"600000.SH","FORMERNAME":""}]}}"#.into()
         } else if url.contains("CompanySurvey") {
             r#"{"jbzl":[{}]}"#.into()
         } else if url == sina_corp_info_url("600000") {

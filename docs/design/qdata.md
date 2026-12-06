@@ -217,10 +217,10 @@
   2. **搜狐证券**（`q.stock.sohu.com/hisHq`，`cn_{code}`）：全市场单股全历史不复权日线（单次请求返回全量历史日 K，提供四价、手级成交量与万元级成交额，保留 ETF 3 位小数；按 `>= 600ms` 限流避免 `503`）。
   3. **新浪财经 `klc_kl.js`**（`finance.sina.com.cn/realstock/company/{sym}/hisdata/klc_kl.js`）：全市场 A 股与场内 ETF（含早年退市股及清盘 ETF）单文件静态全历史不复权 OHLCV（保留 3 位小数，成交量受编码微舍入；按 `300ms` 限流）。对清盘/退市沪市 ETF 额外补充**上交所官方行情 `yunhq.sse.com.cn`**（沪市全历史精确成交量额与 3 位小数 OHLC）交叉核验或按长尾兜底规则记审计日志；腾讯 `proxy.finance.qq.com` 仅保留给低频次的 `calendar` 与 `index` 数据集并配备 501 退避重试。
 - **除权与份额变动多源**：
-  - **A 股分红送转与配股**：**新浪财经** `vISSUE_ShareBonus`（同页覆盖在市/退市全历史分红送转与配股表）、**同花顺** `basic.10jqka.com.cn/{code}/bonus.html`（在市/退市全历史分红送转）与**东方财富**（在市全历史 `RPT_SHAREBONUS_DET` / `RPT_IPO_ALLOTMENT`，及覆盖退市股与 `pgmx` 配股但分红限近 10 条的 `PC_HSF10/BonusFinancing/PageAjax`），辅以 BaoStock `query_dividend_data` 与腾讯 `fqkline` 除权事件交叉核对；早年退市股配股仅余单源时结合次日 `pre_close` 双向勾稽后按兜底规则审计放行。
+  - **A 股分红送转与配股**：**新浪财经** `vISSUE_ShareBonus`（同页覆盖在市/退市全历史分红送转与配股表）、**同花顺** `basic.10jqka.com.cn/{code}/bonus.html`（在市/退市全历史分红送转）与**东方财富**（全市场批量分页拉取 `RPT_SHAREBONUS_DET` / `RPT_IPO_ALLOTMENT`，并在退市股上按需补充覆盖历史与 `pgmx` 配股的 `PC_HSF10/BonusFinancing/PageAjax`）组成三源表决；早年退市股配股仅余单源时结合次日 `pre_close` 双向勾稽后按兜底规则审计放行。
   - **场内 ETF 分红与份额拆分/合并**：**东方财富基金 F10**（`fundf10.eastmoney.com/fhsp_{code}.html` 与覆盖清盘 ETF 的 `fund.eastmoney.com/pingzhongdata/{code}.js`）主采，结合日线 `close(t-1)` / `pre_close(t)` 除权参考价双向勾稽及上交所/巨潮基金公告核验，单源记录写入 `SingleSourceFallback` 审计日志。
 - **历史风险状态（`risk_status`）还原**：
-  - **`ST` / `*ST`**：因东财 `CompanySurvey.FORMERNAME` 与新浪 `vCI_CorpInfo` 均仅提供无生效日期的曾用名链，改以 **BaoStock 日线 `isST` 序列**为主采时间线，联合东财/新浪曾用名序列交叉校验历史摘戴帽存在性。
+  - **`ST` / `*ST`**：因东财 `RPT_F10_BASIC_ORGINFO.FORMERNAME`（全市场批量拉取）与新浪 `vCI_CorpInfo` 均仅提供无生效日期的曾用名链，改以 **BaoStock 日线 `isST` 序列**为主采时间线，联合东财/新浪曾用名序列交叉校验历史摘戴帽存在性。
   - **`Delisting`（退市整理期）**：实测进入退市整理期当日 `BaoStock isST` 会翻回 `0`，严禁依赖 `isST` 判定退市整理期，须结合 `SecurityInfo.delist_date`、退市整理期法定交易日上限（`2021-07-01` 前 30 个交易日、起 15 个交易日）倒推规则及**上交所/巨潮资讯公开公告接口**核实整理期起始日；单源长尾与制度倒推记录均写入 `logs/` 审计日志。
 - **联合清洗与制度固化**：
   1. 对每只证券在 `[max(list_date, 1990-12-19), min(delist_date, cutoff_date + 1))` 内的每个开市日对齐三源日线执行 `2/3` 表决（成交量统一折算为股/份，价格与金额精确解析为 `DECIMAL(18, 4)` 定点整数）。

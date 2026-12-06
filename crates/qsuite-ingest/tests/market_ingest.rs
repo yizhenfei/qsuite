@@ -320,6 +320,8 @@ impl HttpTransport for MockMarket {
             r#"[{"status":0,"hq":[]}]"#
         } else if url.contains(EM_FUND_F10_HOST) {
             F10
+        } else if url.contains("RPT_F10_BASIC_ORGINFO") {
+            r#"{"result":{"pages":1,"data":[{"SECUCODE":"600000.SH","FORMERNAME":"ST历史→正常"}]}}"#
         } else if url.contains("CompanySurvey") {
             r#"{"jbzl":[{"FORMERNAME":"ST历史→正常"}]}"#
         } else if url.contains("CorpInfo") {
@@ -756,4 +758,117 @@ fn baostock_concurrency_and_scheduler_waits_for_saturated_source() {
     });
     assert_eq!((outcome.succeeded, outcome.failed.len()), (6, 0));
     assert_eq!(peak.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
+    struct BulkMock(Arc<Mutex<Vec<String>>>);
+    impl HttpTransport for BulkMock {
+        fn get(&self, url: &str, _: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+            self.0.lock().unwrap().push(url.to_owned());
+            let body = if url.contains("RPT_SHAREBONUS_DET") {
+                if url.ends_with("pageNumber=1") {
+                    r#"{"result":{"pages":2,"data":[{"SECUCODE":"600000.SH","EX_DIVIDEND_DATE":"2024-06-01","BONUS_IT_RATIO":0,"BONUS_RATIO":0,"IT_RATIO":0,"PRETAX_BONUS_RMB":2.0}]}}"#
+                } else {
+                    r#"{"result":{"pages":2,"data":[{"SECUCODE":"600001.SH","EX_DIVIDEND_DATE":"2024-06-02","BONUS_IT_RATIO":5,"BONUS_RATIO":5,"IT_RATIO":0,"PRETAX_BONUS_RMB":1.0}]}}"#
+                }
+            } else if url.contains("RPT_IPO_ALLOTMENT") {
+                r#"{"result":{"pages":1,"data":[{"SECUCODE":"600000.SH","EX_DIVIDEND_DATE":"2024-07-01","ISSUE_PRICE":8.5,"PLACING_RATIO":2.0}]}}"#
+            } else if url.contains("RPT_F10_BASIC_ORGINFO") {
+                if url.ends_with("pageNumber=1") {
+                    r#"{"result":{"pages":2,"data":[{"SECUCODE":"600000.SH","FORMERNAME":"*ST浦发"}]}}"#
+                } else {
+                    r#"{"result":{"pages":2,"data":[{"SECUCODE":"600001.SH","FORMERNAME":"正常名称"}]}}"#
+                }
+            } else if url.contains("vISSUE_ShareBonus") {
+                r#"<table id="sharebonus_1"></table><table id="sharebonus_2"></table>"#
+            } else if url.contains("bonus.html") {
+                r#"<table id="bonus_table"></table>"#
+            } else if url.contains("BonusFinancing") {
+                r#"{"fhyx":[],"pgmx":[]}"#
+            } else if url.contains("CorpInfo") {
+                ""
+            } else {
+                return Err(IngestError::InvalidUrl(url.into()));
+            };
+            Ok(HttpResponse {
+                url: url.into(),
+                status: 200,
+                body: body.as_bytes().into(),
+            })
+        }
+    }
+
+    let tmp = Temp::new();
+    let cache = RawCache::new(&tmp.0);
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let http = http(BulkMock(Arc::clone(&urls)));
+    let mut bao = MockBao {
+        cancel: Arc::default(),
+        calls: 0,
+    };
+    let mut cfg = config();
+    cfg.workers = 2;
+    let ctx = MarketFetchContext {
+        http: &http,
+        cache: &cache,
+        baostock: qsuite_ingest::BaoStockPool::single(&mut bao),
+        cutoff_date: d("2024-12-31"),
+        force: false,
+        config: &cfg,
+        cancel_flag: Arc::default(),
+    };
+    let active = stock();
+    let delisted = SecuritySeed {
+        security_id: "600001.SH".parse().unwrap(),
+        delist_date: Some(d("2024-10-01")),
+        ..stock()
+    };
+    let seeds = [active, delisted];
+    let ca = fetch_market_corporate_action_raw(&ctx, &seeds);
+    assert_eq!((ca.succeeded, ca.failed.len()), (7, 0));
+    let rh = fetch_market_risk_history_raw(&ctx, &seeds, &BTreeMap::new());
+    assert_eq!((rh.succeeded, rh.failed.len()), (3, 0));
+
+    let det_map = parse_eastmoney_bulk_corporate_actions(
+        "eastmoney_det",
+        &cache
+            .read_verified("market/corporate_action/eastmoney_det_bulk/all.json")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(det_map[&seeds[0].security_id].len(), 1);
+    assert_eq!(det_map[&seeds[1].security_id].len(), 1);
+
+    let allot_map = parse_eastmoney_bulk_corporate_actions(
+        "eastmoney_allot",
+        &cache
+            .read_verified("market/corporate_action/eastmoney_allot_bulk/all.json")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(allot_map[&seeds[0].security_id][0].rights_ratio, n("0.2"));
+
+    let fn_map = parse_former_names_eastmoney_bulk(
+        &cache
+            .read_verified("market/risk_history/former_names_em_bulk/all.json")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert!(has_historical_risk_name(&fn_map[&seeds[0].security_id]));
+    assert!(!has_historical_risk_name(&fn_map[&seeds[1].security_id]));
+
+    let seen = urls.lock().unwrap();
+    assert_eq!(
+        seen.iter().filter(|u| u.contains("BonusFinancing")).count(),
+        1
+    );
+    assert!(
+        seen.iter()
+            .any(|u| u.contains("BonusFinancing") && u.contains("SH600001"))
+    );
+    assert!(!seen.iter().any(|u| u.contains("CompanySurvey")));
 }
