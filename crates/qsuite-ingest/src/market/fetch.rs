@@ -1,6 +1,7 @@
 use super::*;
 use crate::*;
 use qsuite_core::{Exchange, SecurityId, SecurityType, TradeDate};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
 enum BaoStockSlot<'a> {
     Borrowed(&'a mut dyn BaoStockTransport),
@@ -316,13 +317,44 @@ pub fn fetch_market_corporate_action_raw_with_progress(
     seeds: &[SecuritySeed],
     on_progress: impl Fn(BatchProgress<'_>) + Sync,
 ) -> BatchOutcome {
-    execute(
+    let mut outcome = execute(
         ctx,
-        corporate_action_tasks(ctx.cutoff_date, seeds),
+        corporate_action_bulk_tasks(ctx.cutoff_date, seeds),
         &on_progress,
-    )
+    );
+    if outcome.cancelled {
+        return outcome;
+    }
+    let det_present = ctx
+        .cache
+        .read_verified("market/corporate_action/eastmoney_det_bulk/all.json")
+        .ok()
+        .and_then(|(body, _)| parse_eastmoney_bulk_corporate_actions("eastmoney_det", &body).ok())
+        .map(|rows| rows.into_keys().collect())
+        .unwrap_or_default();
+    let tasks = corporate_action_tasks(ctx.cutoff_date, seeds, &det_present);
+    let bulk_failed = outcome.failed.len();
+    let bulk_done = outcome.succeeded + outcome.skipped + bulk_failed;
+    let rest = execute(ctx, tasks, |p| {
+        on_progress(BatchProgress {
+            done: bulk_done + p.done,
+            total: bulk_done + p.total,
+            succeeded: outcome.succeeded + p.succeeded,
+            skipped: outcome.skipped + p.skipped,
+            failed: bulk_failed + p.failed,
+            ..p
+        })
+    });
+    outcome.succeeded += rest.succeeded;
+    outcome.skipped += rest.skipped;
+    outcome.failed.extend(rest.failed);
+    outcome.cancelled = rest.cancelled;
+    outcome
 }
-fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<Dataset>> {
+fn corporate_action_bulk_tasks(
+    cutoff: TradeDate,
+    seeds: &[SecuritySeed],
+) -> Vec<BatchTask<Dataset>> {
     let mut tasks = vec![];
     if let Some(first_stock) = seeds
         .iter()
@@ -343,7 +375,7 @@ fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<Batc
             ),
         ] {
             let prefix = format!(
-                "https://{EM_DC_HOST}/api/data/v1/get?reportName={report}&columns={columns}&pageSize=500"
+                "https://{EM_DC_HOST}/api/data/v1/get?reportName={report}&columns={columns}&pageSize=500&sortColumns=SECURITY_CODE,EX_DIVIDEND_DATE&sortTypes=1,1"
             );
             let url = format!("{prefix}&pageNumber=1");
             tasks.push(task(
@@ -357,6 +389,15 @@ fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<Batc
             ));
         }
     }
+    tasks
+}
+
+fn corporate_action_tasks(
+    cutoff: TradeDate,
+    seeds: &[SecuritySeed],
+    det_present: &BTreeSet<SecurityId>,
+) -> Vec<BatchTask<Dataset>> {
+    let mut tasks = Vec::new();
     for sec in seeds {
         if sec.effective_bounds(cutoff).is_none() {
             continue;
@@ -377,7 +418,17 @@ fn corporate_action_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<Batc
         };
         match sec.security_type {
             SecurityType::Stock => {
-                if sec.delist_date.is_some() {
+                if archive.is_some() || !det_present.contains(&id) {
+                    add(
+                        "sina",
+                        "html",
+                        format!(
+                            "https://{SINA_VIP_HOST}/corp/go.php/vISSUE_ShareBonus/stockid/{code}.phtml"
+                        ),
+                        Request::Http,
+                    );
+                }
+                if archive.is_some() {
                     let em = crate::index::tencent_symbol(id).to_uppercase();
                     add(
                         "eastmoney_bf",

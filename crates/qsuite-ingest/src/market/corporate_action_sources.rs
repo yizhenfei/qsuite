@@ -258,8 +258,15 @@ pub fn parse_fundf10_corporate_actions(
         .skip(1)
         .filter_map(|s| s.split_once("</table>").map(|p| p.0))
     {
-        let split = tbl.contains("拆分折算日");
-        if !split && !tbl.contains("除息日") {
+        let Some((tag, contents)) = tbl.split_once('>') else {
+            continue;
+        };
+        let split = contents.contains("拆分折算日");
+        if !(tag.trim().is_empty()
+            || split && tag.contains("fhxq")
+            || !split && tag.contains("cfxq"))
+            || !split && !contents.contains("除息日")
+        {
             continue;
         }
         recognized = true;

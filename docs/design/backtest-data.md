@@ -151,10 +151,10 @@
 清洗后的数据在落盘发布前必须满足以下不变量：
 
 1. **引用与日历完备性**：所有记录引用的证券均存在于 `SecurityInfo`，日期均属于 `TradingCalendar`（`list_date`、`delist_date` 及 `SecurityIndustry` 的 `in_date`、`out_date` 允许为非交易自然日）；可交易证券在 `[list_date, delist_date)` 内（受日历起止裁剪）的每个交易日有且仅有一条 `DailyBar`；`SecurityIndustry` 仅包含 `Stock` 证券且同一证券各生效区间左闭右开互不重叠。
-2. **价格与成交合法性**：正常交易日（`Trading`）价格均为正且满足 `low <= open <= high`、`low <= close <= high`；`has_price_limit` 为 `true` 时，四价落在 `[limit_down, limit_up]` 内（2002 年前深市采用收市均价计算涨跌停基准导致 ±2% 以内边界偏差的历史交易日，须经多源核实四价一致后调整当日 `limit_up` / `limit_down`）。全天停牌日（`Suspended`）`volume = 0`、`amount = 0`。
+2. **价格与成交合法性**：正常交易日（`Trading`）价格均为正且满足 `low <= open <= high`、`low <= close <= high`；`volume > 0` 时，总成交额 `amount`（计入源端 `±1` 元整数元舍入误差）折算的成交均价须落在 `[0.995 * low - tick_size, 1.005 * high + tick_size]` 内；`has_price_limit` 为 `true` 时，四价落在 `[limit_down, limit_up]` 内（2002 年前深市采用收市均价计算涨跌停基准导致 ±2% 以内边界偏差的历史交易日，须经多源核实四价一致后调整当日 `limit_up` / `limit_down`）。全天停牌日（`Suspended`）`volume = 0`、`amount = 0`。
 3. **除权参考价双向勾稽**：设容差 $\text{tol}$ 在 `1995-01-01` 前为 `0.05` 元、起为证券 `tick_size`。在正常交易日（`Trading`）发生 `CorporateAction`（设 $d = \text{cash\_dividend\_per\_unit}$、$m = \text{share\_multiplier}$、$r = \text{rights\_ratio}$、$P_{\text{sub}} = \text{rights\_price}$）时，官方 `pre_close(t)` 与前收 `close(t-1)` 须按 `action_kind` 满足：
    - `Ordinary`：计入上市公司回购专户股份不参与分派导致的差异化除权区间（股票取 $\alpha \in [0.90, 1.00]$，ETF 取 $\alpha = 1.0$），满足 $\text{pre\_close}(t) \in [\min_\alpha \text{ref}(\alpha) - \text{tol},\ \max_\alpha \text{ref}(\alpha) + \text{tol}]$，其中 $\text{ref}(\alpha) = (\text{close}(t-1) - d\alpha) / (1 + (m - 1)\alpha)$；
-   - `EtfSplit`：满足 $|\text{pre\_close}(t) - (\text{close}(t-1) - d) / m| \le \text{tol}$；
+   - `EtfSplit`：交易所按折算后基金份额净值确定复牌官方 `pre_close`（且同日派现 $d$ 可能按折算前或折算后份额口径计息），兼容折算前二级市场折溢价及折算停牌日净值波动，满足存在 $\text{ref} \in \{(\text{close}(t-1) - d) / m,\ \text{close}(t-1) / m - d\}$ 使得 $\text{pre\_close}(t) \in [0.92 \cdot \text{ref} - \text{tol},\ 1.08 \cdot \text{ref} + \text{tol}]$；
    - `RightsIssue`：兼容早年非流通股放弃配股及实际认购率差异，取有效配售比 $\beta \in (0, 1]$ 与分红送转系数 $\alpha \in [0.90, 1.00]$，满足 $\text{pre\_close}(t)$ 落在 $\text{ref}(\alpha, \beta) = (\text{close}(t-1) - d\alpha + r\beta \cdot P_{\text{sub}}) / (1 + (m - 1)\alpha + r\beta) \pm \text{tol}$ 的端点区间内；
    - `Restructuring`：豁免常规公式（交易所采用重整抵债/战投对价公式），但须满足 $|\text{pre\_close}(t) - \text{close}(t-1)| \ge \text{tick\_size}$；
    - `ShareReform`：满足交易所不设除权参考价约束 $|\text{pre\_close}(t) - \text{close}(t-1)| < \text{tol}$ 且 $\text{close}(t-1) > d$。

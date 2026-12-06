@@ -5,7 +5,7 @@ use super::{
     invalid, special,
 };
 use crate::AuditLog;
-use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradeStatus, TradingCalendar};
+use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradingCalendar};
 use std::collections::{BTreeMap, BTreeSet};
 pub fn parse_former_names_eastmoney(bytes: &[u8]) -> Result<Vec<String>> {
     let v: serde_json::Value = serde_json::from_slice(bytes)?;
@@ -85,7 +85,7 @@ pub fn compute_delisting_arrangement_dates(
     };
     let count = if notice_start.is_some() {
         usize::MAX
-    } else if end.to_ymd() < (2021, 7, 1) {
+    } else if end.year() < 2022 {
         30
     } else {
         15
@@ -157,7 +157,45 @@ pub fn resolve_delisting_arrangement_dates(
             .filter(|d| *d >= start.max(sec.list_date) && *d < end)
             .collect());
     }
+    if end.to_ymd() < (2012, 7, 1) {
+        return Ok(BTreeSet::new());
+    }
+    let limit = if end.year() < 2022 { 30 } else { 15 };
+    let mut traded = 0usize;
+    let mut start_date = None;
+    let mut trailing = 0;
+    let mut last_close = None;
+    let mut pre_start_suspension = 0;
+    for &d in calendar
+        .dates()
+        .iter()
+        .rev()
+        .filter(|d| **d < end && **d >= sec.list_date)
+    {
+        if let Some(r) = bars.get(&d).filter(|r| !r.is_suspended() && r.volume > 0) {
+            if traded == limit {
+                break;
+            }
+            last_close.get_or_insert(r.close);
+            traded += 1;
+            start_date = Some(d);
+        } else if traded == 0 {
+            trailing += 1;
+        } else if traded == limit {
+            pre_start_suspension += 1;
+        }
+    }
+    let Some(start) = start_date else {
+        return Ok(BTreeSet::new());
+    };
     if end <= cutoff {
+        if trailing > 10
+            || (end.to_ymd() >= (2020, 1, 1)
+                && pre_start_suspension == 0
+                && last_close.is_some_and(|close| close < qsuite_core::Decimal::ONE))
+        {
+            return Ok(BTreeSet::new());
+        }
         special(
             audit,
             "risk_status",
@@ -166,29 +204,6 @@ pub fn resolve_delisting_arrangement_dates(
             end,
         )?;
     }
-    let limit = if end.to_ymd() < (2021, 7, 1) { 30 } else { 15 };
-    let mut traded = 0usize;
-    let mut start_date = None;
-    for &d in calendar
-        .dates()
-        .iter()
-        .rev()
-        .filter(|d| **d < end && **d >= sec.list_date)
-    {
-        let is_traded = bars
-            .get(&d)
-            .is_some_and(|r| r.trade_status != Some(TradeStatus::Suspended) && r.volume > 0);
-        if is_traded {
-            traded += 1;
-            start_date = Some(d);
-            if traded == limit {
-                break;
-            }
-        }
-    }
-    let Some(start) = start_date else {
-        return Ok(BTreeSet::new());
-    };
     Ok(calendar
         .dates()
         .iter()

@@ -139,6 +139,14 @@ impl SecurityRaw<'_> {
                 &read("eastmoney_det", "json")?,
             )?);
         }
+        if events.is_empty()
+            && self
+                .cache
+                .data_path(&format!("market/corporate_action/sina/{id}.html"))
+                .try_exists()?
+        {
+            events.extend(parse_sina_corporate_actions(id, &read("sina", "html")?)?);
+        }
         if let Some(map) = &self.bulk.allot {
             if let Some(rows) = map.get(&id) {
                 events.extend(rows.iter().cloned());

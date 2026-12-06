@@ -218,7 +218,7 @@ fn compressed_pagination() {
 }
 #[test]
 fn risk_precedence_and_date_cutover() {
-    for (end, count) in [("2021-06-30", 30), ("2021-07-01", 15)] {
+    for (end, count) in [("2021-12-31", 30), ("2022-01-01", 15)] {
         let mut s = stock();
         let end = d(end);
         s.delist_date = Some(end);
@@ -259,7 +259,7 @@ fn risk_precedence_and_date_cutover() {
 }
 
 const SINA: &str = r#"<table id="sharebonus_1"><tr><td>2024-01-01</td><td>5</td><td>10</td><td>1.2345678</td><td>实施</td><td>2024-02-02</td></tr><tr><td>2024-01-01</td><td>0</td><td>1</td><td>1</td><td>预案</td><td>2024-03-02</td></tr></table><table id="sharebonus_2"><tr><td>2024-01-01</td><td>3</td><td>4.2</td><td>100</td><td>2024-03-05</td></tr></table>"#;
-const F10: &str = r#"<table><tr><th>除息日</th></tr><tr><td>2024年</td><td>2024-01-15</td><td>2024-01-16</td><td>每10份派现金1.2345678元</td></tr></table><table><tr><th>拆分折算日</th></tr><tr><td>2023年</td><td>2023-01-05</td><td>折算</td><td>1:0.3709</td></tr><tr><td>2024年</td><td>2024-02-02</td><td>拆分</td><td>1:2</td></tr></table>"#;
+const F10: &str = r#"<table class="ranking"><tr><th>除息日</th></tr><tr><td>x</td><td>x</td><td>invalid</td><td>x</td></tr></table><table class="w782 comm cfxq"><tr><th>除息日</th></tr><tr><td>2024年</td><td>2024-01-15</td><td>2024-01-16</td><td>每10份派现金1.2345678元</td></tr></table><table class="w782 comm fhxq"><tr><th>拆分折算日</th></tr><tr><td>2023年</td><td>2023-01-05</td><td>折算</td><td>1:0.3709</td></tr><tr><td>2024年</td><td>2024-02-02</td><td>拆分</td><td>1:2</td></tr></table>"#;
 #[test]
 fn actions_precision_and_effective_date() {
     let id = stock().security_id;
@@ -901,9 +901,13 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
         delist_date: Some(d("2024-10-01")),
         ..stock()
     };
-    let seeds = [active, delisted];
+    let missing = SecuritySeed {
+        security_id: "600002.SH".parse().unwrap(),
+        ..active
+    };
+    let seeds = [active, delisted, missing];
     let ca = fetch_market_corporate_action_raw(&ctx, &seeds);
-    assert_eq!((ca.succeeded, ca.failed.len()), (3, 0));
+    assert_eq!((ca.succeeded, ca.failed.len()), (5, 0));
     let rh = fetch_market_risk_history_raw(&ctx, &seeds, &BTreeMap::new());
     assert_eq!((rh.succeeded, rh.failed.len()), (0, 0));
 
@@ -937,7 +941,18 @@ fn eastmoney_bulk_pagination_and_delisted_only_bf_tasks() {
         seen.iter()
             .any(|u| u.contains("BonusFinancing") && u.contains("SH600001"))
     );
-    assert!(!seen.iter().any(|u| u.contains("vISSUE_ShareBonus")));
+    let sina: Vec<_> = seen
+        .iter()
+        .filter(|u| u.contains("vISSUE_ShareBonus"))
+        .collect();
+    assert_eq!(sina.len(), 2);
+    assert!(sina.iter().any(|u| u.contains("600001")));
+    assert!(sina.iter().any(|u| u.contains("600002")));
+    assert!(
+        seen.iter()
+            .filter(|u| u.contains("RPT_SHAREBONUS_DET") || u.contains("RPT_IPO_ALLOTMENT"))
+            .all(|u| u.contains("&sortColumns=SECURITY_CODE,EX_DIVIDEND_DATE&sortTypes=1,1"))
+    );
     assert!(!seen.iter().any(|u| u.contains("/fhsp.shtml")));
     assert!(!seen.iter().any(|u| u.contains("vCI_CorpInfo")));
     assert!(!seen.iter().any(|u| u.contains("RPT_F10_BASIC_ORGINFO")));

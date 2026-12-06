@@ -139,13 +139,19 @@ impl CorporateAction {
                 let high = full.max(reduced) + tol;
                 (pre_close >= low && pre_close <= high).then_some((full - pre_close).abs())
             }
-            ActionKind::EtfSplit => {
-                let standard = (prev_close - d)
-                    .checked_div(m)
-                    .filter(|p| *p > Decimal::ZERO)?;
-                let err = (standard - pre_close).abs();
-                (err <= tol).then_some(err)
-            }
+            ActionKind::EtfSplit => [
+                (prev_close - d).checked_div(m),
+                prev_close.checked_div(m).map(|v| v - d),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&p| {
+                p > Decimal::ZERO
+                    && pre_close >= p * Decimal::new(92, 2) - tol
+                    && pre_close <= p * Decimal::new(108, 2) + tol
+            })
+            .map(|p| (p - pre_close).abs())
+            .min(),
             ActionKind::RightsIssue => {
                 let r = self.rights_ratio;
                 let p_sub = self.rights_price;
@@ -238,6 +244,34 @@ impl DailyBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn etf_split_accepts_nav_and_both_dividend_bases() {
+        let mut action = CorporateAction {
+            security_id: "510300.SH".parse().unwrap(),
+            ex_date: "2025-06-02".parse().unwrap(),
+            action_kind: ActionKind::EtfSplit,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: 2.into(),
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: Decimal::ONE,
+        };
+        let check = |a: &CorporateAction, prev, current| {
+            a.check_reference_price(prev, current, SecurityType::Etf, Decimal::new(1, 3))
+        };
+        assert_eq!(
+            check(&action, Decimal::new(2271, 3), Decimal::new(1084, 3)),
+            Some(Decimal::new(515, 4))
+        );
+        assert_eq!(check(&action, 2.into(), 2.into()), None);
+        action.share_multiplier = Decimal::new(25, 1);
+        action.cash_dividend_per_unit = Decimal::new(1292, 4);
+        assert_eq!(
+            check(&action, Decimal::new(6159, 3), Decimal::new(2334, 3)),
+            Some(Decimal::new(4, 4))
+        );
+    }
 
     #[test]
     fn corporate_action_five_kinds_validation_and_factor() {

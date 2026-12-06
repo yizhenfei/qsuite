@@ -28,13 +28,21 @@ impl CandidateAction {
             rights_price: fixed(rights_price, PRICE_SCALE)?,
         })
     }
+    fn action(&self, id: SecurityId, date: TradeDate) -> CorporateAction {
+        CorporateAction {
+            security_id: id,
+            ex_date: date,
+            action_kind: self.action_kind,
+            cash_dividend_per_unit: self.cash_dividend_per_unit,
+            share_multiplier: self.share_multiplier,
+            rights_ratio: self.rights_ratio,
+            rights_price: self.rights_price,
+            cum_adj_factor: Decimal::ONE,
+        }
+    }
 }
 
-fn is_supplement_source(source: &str) -> bool {
-    matches!(source, "eastmoney_bf" | "pingzhongdata")
-}
-
-fn align_etf_split_dates(
+fn align_etf_action_dates(
     sec: &SecuritySeed,
     bars: &[CleanMarketBar],
     events: Vec<RawCorporateActionEvent>,
@@ -44,8 +52,8 @@ fn align_etf_split_dates(
         return Ok(events);
     }
     let mut out = Vec::with_capacity(events.len());
-    for mut ev in events {
-        if ev.source != "fundf10" || ev.split_multiplier.is_none() {
+    for mut ev in events.iter().cloned() {
+        if ev.source != "fundf10" {
             out.push(ev);
             continue;
         }
@@ -56,42 +64,59 @@ fn align_etf_split_dates(
             sec.tick_size()
         };
         let idx = bars.partition_point(|b| b.trade_date < t);
-        if idx < bars.len() && bars[idx].trade_date == t {
-            let has_gap_on_t = idx > 0 && (bars[idx].pre_close - bars[idx - 1].close).abs() >= tol;
-            if has_gap_on_t {
-                out.push(ev);
-            } else if idx + 1 < bars.len() {
-                let next_date = bars[idx + 1].trade_date;
-                special(
-                    audit.as_deref_mut(),
-                    "corporate_action",
-                    &format!("{} {next_date}", sec.security_id),
-                    "etf_split_t_plus_1",
-                    format!("{t} -> {next_date}"),
-                )?;
-                ev.ex_date = next_date;
-                out.push(ev);
-            } else {
-                special(
-                    audit.as_deref_mut(),
-                    "corporate_action",
-                    &format!("{} {t}", sec.security_id),
-                    "etf_split_pending_next_trade_day",
-                    t,
-                )?;
-            }
-        } else if idx < bars.len() {
-            let next_date = bars[idx].trade_date;
+        let on_date = bars.get(idx).is_some_and(|b| b.trade_date == t);
+        let after = idx + usize::from(on_date);
+        if on_date
+            && bars[idx].trade_status == TradeStatus::Trading
+            && idx > 0
+            && (bars[idx].pre_close - bars[idx - 1].close).abs() >= tol
+        {
+            out.push(ev);
+            continue;
+        }
+        if after == bars.len() && ev.split_multiplier.is_some() {
             special(
                 audit.as_deref_mut(),
                 "corporate_action",
-                &format!("{} {next_date}", sec.security_id),
-                "etf_split_t_plus_1",
-                format!("{t} -> {next_date}"),
+                &format!("{} {t}", sec.security_id),
+                "etf_split_pending_next_trade_day",
+                t,
             )?;
-            ev.ex_date = next_date;
-            out.push(ev);
+            continue;
         }
+        if let Some(k) = (after..bars.len().min(after + 3))
+            .find(|&k| k > 0 && bars[k].trade_status == TradeStatus::Trading)
+        {
+            let next_date = bars[k].trade_date;
+            let prev = bars[k - 1].close;
+            let pre = bars[k].pre_close;
+            let key = format!("{} {next_date}", sec.security_id);
+            let explains = |e: CandidateAction| {
+                e.action(sec.security_id, next_date)
+                    .check_reference_price(prev, pre, sec.security_type, sec.tick_size())
+                    .is_some()
+            };
+            if (pre - prev).abs() >= tol
+                && merge_day_events(&key, std::slice::from_ref(&ev))?.is_some_and(explains)
+            {
+                let existing: Vec<_> = events
+                    .iter()
+                    .filter(|e| e.ex_date == next_date && e.source == ev.source)
+                    .cloned()
+                    .collect();
+                if !merge_day_events(&key, &existing)?.is_some_and(explains) {
+                    special(
+                        audit.as_deref_mut(),
+                        "corporate_action",
+                        &key,
+                        "etf_action_deferred_ex_date",
+                        format!("{t} -> {next_date}"),
+                    )?;
+                    ev.ex_date = next_date;
+                }
+            }
+        }
+        out.push(ev);
     }
     Ok(out)
 }
@@ -106,15 +131,37 @@ fn merge_day_events(
     let mut split = None;
     let mut has_dist = false;
 
-    for supplement in [false, true] {
-        let use_dist = !has_dist;
-        let use_rights = rights.is_none();
-        let use_split = split.is_none();
-        let source = if supplement { "supplement" } else { "primary" };
-        for r in records
+    type IsActive = fn(&RawCorporateActionEvent) -> bool;
+    let priorities: [(&[&str], IsActive); 3] = [
+        (
+            &[
+                "eastmoney_det",
+                "fundf10",
+                "sina",
+                "eastmoney_bf",
+                "pingzhongdata",
+            ],
+            |r| r.cash_dividend_per_unit > Decimal::ZERO || r.bonus_ratio > Decimal::ZERO,
+        ),
+        (&["eastmoney_allot", "sina", "eastmoney_bf"], |r| {
+            r.rights_ratio > Decimal::ZERO
+        }),
+        (&["fundf10", "pingzhongdata"], |r| {
+            r.split_multiplier.is_some()
+        }),
+    ];
+    for (kind, (priority, active)) in priorities.into_iter().enumerate() {
+        let Some(source) = priority
             .iter()
-            .filter(|r| is_supplement_source(&r.source) == supplement)
-        {
+            .copied()
+            .find(|&source| records.iter().any(|r| r.source == source && active(r)))
+        else {
+            continue;
+        };
+        let use_dist = kind == 0;
+        let use_rights = kind == 1;
+        let use_split = kind == 2;
+        for r in records.iter().filter(|r| r.source == source) {
             if use_dist
                 && (r.cash_dividend_per_unit > Decimal::ZERO || r.bonus_ratio > Decimal::ZERO)
             {
@@ -128,20 +175,26 @@ fn merge_day_events(
             }
             if use_rights && r.rights_ratio > Decimal::ZERO {
                 let terms = (r.rights_ratio, r.rights_price);
-                if rights.is_some_and(|previous| previous != terms) {
+                if rights.is_some_and(|(_, price)| price != terms.1) {
                     return Err(invalid(format!(
                         "conflicting {source} rights terms on {key}"
                     )));
                 }
-                rights = Some(terms);
+                rights = Some((
+                    rights
+                        .map_or(Decimal::ZERO, |(ratio, _)| ratio)
+                        .checked_add(terms.0)
+                        .ok_or(CoreError::DecimalOverflow)?,
+                    terms.1,
+                ));
             }
             if use_split && let Some(multiplier) = r.split_multiplier {
-                if split.is_some_and(|previous| previous != multiplier) {
-                    return Err(invalid(format!(
-                        "conflicting {source} split terms on {key}"
-                    )));
-                }
-                split = Some(multiplier);
+                split = Some(
+                    split
+                        .unwrap_or(Decimal::ONE)
+                        .checked_mul(multiplier)
+                        .ok_or(CoreError::DecimalOverflow)?,
+                );
             }
         }
     }
@@ -179,6 +232,97 @@ fn merge_day_events(
     CandidateAction::normalized(kind, cash, multiplier, rights_ratio, rights_price).map(Some)
 }
 
+fn backfill_suspensions(
+    sec: &SecuritySeed,
+    bars: &mut [CleanMarketBar],
+    events: &BTreeMap<TradeDate, CandidateAction>,
+    mut audit: Option<&mut AuditLog>,
+) -> Result<()> {
+    let tick = sec.tick_size();
+    for (&date, _) in events
+        .iter()
+        .filter(|(_, e)| e.action_kind != ActionKind::ShareReform)
+    {
+        let Ok(i @ 1..) = bars.binary_search_by_key(&date, |b| b.trade_date) else {
+            continue;
+        };
+        let previous = bars[i - 1].close;
+        let tol = if date.year() < 1995 {
+            Decimal::new(5, 2)
+        } else {
+            tick
+        };
+        if bars[i].trade_status != TradeStatus::Suspended
+            || (bars[i].pre_close - previous).abs() >= tol
+        {
+            continue;
+        }
+        let end = i + bars[i..]
+            .iter()
+            .take_while(|b| {
+                b.trade_status == TradeStatus::Suspended && (b.pre_close - previous).abs() < tol
+            })
+            .count();
+        let target = bars.get(end).map(|b| b.pre_close);
+        let mut prices = BTreeMap::new();
+        let mut cur = previous;
+        let pending = events
+            .range(date..=bars[end - 1].trade_date)
+            .filter(|(_, e)| e.action_kind != ActionKind::ShareReform);
+        let last_event = pending.clone().next_back().map(|(d, _)| d);
+        let mut pending = pending.peekable();
+        while let Some((&day, event)) = pending.next() {
+            let action = event.action(sec.security_id, day);
+            let p = match (target, pending.peek()) {
+                (Some(p), None) if (p - previous).abs() >= tol => p,
+                (Some(_), None) | (None, Some(_)) => break,
+                _ => {
+                    let proceeds = action.rights_ratio * action.rights_price;
+                    let theoretical = (cur - action.cash_dividend_per_unit + proceeds)
+                        .checked_div(action.share_multiplier + action.rights_ratio)
+                        .ok_or(CoreError::DecimalOverflow)?;
+                    round_to_tick_half_up(theoretical, tick)?
+                }
+            };
+            if p <= Decimal::ZERO
+                || action
+                    .check_reference_price(cur, p, sec.security_type, tick)
+                    .is_none()
+            {
+                break;
+            }
+            prices.insert(day, p);
+            cur = p;
+        }
+        if prices.last_key_value().map(|(d, _)| d) == last_event {
+            let mut p = previous;
+            for b in &mut bars[i..end] {
+                p = prices.get(&b.trade_date).copied().unwrap_or(p);
+                b.pre_close = p;
+                b.open = p;
+                b.high = p;
+                b.low = p;
+                b.close = p;
+            }
+            special(
+                audit.as_deref_mut(),
+                "corporate_action",
+                &format!("{} {date}", sec.security_id),
+                "suspended_ex_date_backfill",
+                cur,
+            )?;
+        } else {
+            return Err(failed(
+                audit,
+                "corporate_action",
+                &format!("{} {date}", sec.security_id),
+                "no event explains official reference price",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn reconcile_and_check_corporate_actions(
     sec: &SecuritySeed,
     bars: &mut [CleanMarketBar],
@@ -212,7 +356,7 @@ pub fn check_and_apply_corporate_actions(
         .filter(|e| e.security_id == id && (first..=last).contains(&e.ex_date))
         .cloned()
         .collect();
-    let aligned = align_etf_split_dates(sec, bars, in_window, audit.as_deref_mut())?;
+    let aligned = align_etf_action_dates(sec, bars, in_window, audit.as_deref_mut())?;
 
     let mut grouped: BTreeMap<TradeDate, Vec<RawCorporateActionEvent>> = BTreeMap::new();
     for ev in aligned {
@@ -263,6 +407,7 @@ pub fn check_and_apply_corporate_actions(
         }
     }
 
+    backfill_suspensions(sec, bars, &events_by_date, audit.as_deref_mut())?;
     let mut factor = Decimal::ONE;
     let mut previous: Option<Decimal> = None;
     let mut result = Vec::new();
@@ -278,19 +423,9 @@ pub fn check_and_apply_corporate_actions(
         if let Some(ev) = events_by_date.remove(&date) {
             let prev = previous
                 .ok_or_else(|| invalid(format!("missing previous close for event {key}")))?;
-            let mut action = CorporateAction {
-                security_id: id,
-                ex_date: date,
-                action_kind: ev.action_kind,
-                cash_dividend_per_unit: ev.cash_dividend_per_unit,
-                share_multiplier: ev.share_multiplier,
-                rights_ratio: ev.rights_ratio,
-                rights_price: ev.rights_price,
-                cum_adj_factor: Decimal::ONE,
-            };
-            let has_gap = (b.pre_close - prev).abs() >= tolerance;
+            let mut action = ev.action(id, date);
             let error = if b.trade_status == TradeStatus::Trading
-                || (has_gap && ev.action_kind != ActionKind::ShareReform)
+                || ev.action_kind != ActionKind::ShareReform
             {
                 let Some(err) = action.check_reference_price(
                     prev,

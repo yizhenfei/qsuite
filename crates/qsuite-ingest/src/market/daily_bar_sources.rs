@@ -26,6 +26,12 @@ pub struct RawMarketBar {
     pub trade_status: Option<TradeStatus>,
     pub is_st: Option<bool>,
 }
+impl RawMarketBar {
+    pub(super) fn is_suspended(&self) -> bool {
+        self.trade_status == Some(TradeStatus::Suspended)
+            && !(self.volume > 0 && self.amount.is_some_and(|a| a > Decimal::ZERO))
+    }
+}
 pub(super) fn fixed(v: Decimal, scale: u32) -> Result<Decimal> {
     Ok(from_scaled_i64(
         to_scaled_i64(round_half_up(v, scale)?, scale)?,

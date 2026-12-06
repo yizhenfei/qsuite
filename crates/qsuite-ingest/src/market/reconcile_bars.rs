@@ -48,9 +48,12 @@ fn vwap_consistent(
     let high = i128::from(high) * 1005;
     let tick = i128::from(tick) * 1000;
     let volume = i128::from(volume);
-    let floor = amount.div_euclid(volume);
-    let ceil = floor + i128::from(amount.rem_euclid(volume) != 0);
-    floor >= (low - tick).max(0) && ceil <= high + tick
+    let one_yuan = 10_000_000_i128;
+    let lo_amt = (amount - one_yuan).max(0);
+    let hi_amt = amount + one_yuan;
+    let floor_lo = lo_amt.div_euclid(volume);
+    let ceil_hi = hi_amt.div_euclid(volume) + i128::from(hi_amt.rem_euclid(volume) != 0);
+    ceil_hi >= (low - tick).max(0) && floor_lo <= high + tick
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,7 +239,7 @@ pub fn build_security_daily_bars(
             risk_map.get(&date).copied().unwrap_or(RiskStatus::Normal)
         };
         let raw_opt = bars_by_date.get(&date);
-        let is_suspended = raw_opt.is_none_or(|r| r.trade_status == Some(TradeStatus::Suspended));
+        let is_suspended = raw_opt.is_none_or(RawMarketBar::is_suspended);
 
         let bar = if is_suspended {
             if let Some(r) = raw_opt
@@ -356,6 +359,15 @@ pub fn build_security_daily_bars(
                     }
                 }
             };
+            if r.trade_status == Some(TradeStatus::Suspended) {
+                special(
+                    audit.as_deref_mut(),
+                    "daily_bar",
+                    &key,
+                    "intraday_suspension_traded",
+                    r.volume,
+                )?;
+            }
             CleanMarketBar {
                 trade_date: date,
                 pre_close,
@@ -377,4 +389,29 @@ pub fn build_security_daily_bars(
         return Err(invalid(format!("no valid trades for {id}")));
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vwap_tolerates_integer_yuan_rounding() {
+        let price = Decimal::new(949, 3);
+        assert!(vwap_consistent(
+            94.into(),
+            100,
+            price,
+            price,
+            Decimal::new(1, 3)
+        ));
+        let price = Decimal::new(591, 2);
+        assert!(!vwap_consistent(
+            1_242_582.into(),
+            221_100,
+            price,
+            price,
+            Decimal::new(1, 2)
+        ));
+    }
 }

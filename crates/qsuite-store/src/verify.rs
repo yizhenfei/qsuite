@@ -566,9 +566,12 @@ fn vwap_in_range(b: &DailyBar, tick: Decimal) -> Result<bool, StoreError> {
     let tick = i128::from(to_scaled_i64(tick, PRICE_SCALE)?) * 1000;
     let volume = i128::from(b.volume);
     // Divide the scaled amount so even the largest price and volume never multiply.
-    let floor = amount.div_euclid(volume);
-    let ceil = floor + i128::from(amount.rem_euclid(volume) != 0);
-    Ok(floor >= (low - tick).max(0) && ceil <= high + tick)
+    let one_yuan = 10_000_000_i128;
+    let lo_amt = (amount - one_yuan).max(0);
+    let hi_amt = amount + one_yuan;
+    let floor_lo = lo_amt.div_euclid(volume);
+    let ceil_hi = hi_amt.div_euclid(volume) + i128::from(hi_amt.rem_euclid(volume) != 0);
+    Ok(ceil_hi >= (low - tick).max(0) && floor_lo <= high + tick)
 }
 
 fn limits_match(b: &DailyBar, sec: &SecurityInfo, tick: Decimal) -> Result<bool, StoreError> {
@@ -599,4 +602,36 @@ fn limits_match(b: &DailyBar, sec: &SecurityInfo, tick: Decimal) -> Result<bool,
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vwap_tolerates_integer_yuan_rounding() {
+        let price = Decimal::new(949, 3);
+        let mut bar = DailyBar {
+            security_id: "510300.SH".parse().unwrap(),
+            trade_date: "2025-06-02".parse().unwrap(),
+            pre_close: price,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 100,
+            amount: 94.into(),
+            trade_status: TradeStatus::Trading,
+            risk_status: RiskStatus::Normal,
+            has_price_limit: false,
+            limit_up: Decimal::ZERO,
+            limit_down: Decimal::ZERO,
+        };
+        assert!(vwap_in_range(&bar, Decimal::new(1, 3)).unwrap());
+        bar.low = Decimal::new(591, 2);
+        bar.high = bar.low;
+        bar.volume = 221_100;
+        bar.amount = 1_242_582.into();
+        assert!(!vwap_in_range(&bar, Decimal::new(1, 2)).unwrap());
+    }
 }

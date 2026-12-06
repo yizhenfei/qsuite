@@ -220,20 +220,20 @@
 
 - **主源基线（精简冗余门户抓取）**：
   1. **日线主源 — BaoStock**（`public-api.baostock.com:10030` 匿名 TCP `query_history_k_data_plus`，`adjustflag=3`）：覆盖全市场 A 股（含 1990 年起老股与退市股）及场内 ETF 全历史不复权日 K（提供官方 `pre_close`、四价、精确股/份成交量、元级成交额、`trade_status` 与日度 `isST` 标志，保留 ETF `0.001` 元 3 位小数精度）。仅对 BaoStock 无记录的极少数清盘沪市 ETF 补充**上交所官方行情 `yunhq.sse.com.cn`** 兜底并记审计日志；不再全量抓取搜狐 `hisHq` 与新浪 `klc_kl.js`。
-  2. **除权核验主源 — 东方财富**：
-     - **A 股分红送转与配股**：全市场批量分页拉取 `RPT_SHAREBONUS_DET` 与 `RPT_IPO_ALLOTMENT`（退市股补充覆盖早年历史与 `pgmx` 配股的 `PC_HSF10/BonusFinancing/PageAjax`）；不再全市场抓取新浪 `vISSUE_ShareBonus`、搜狐 `fhsp.shtml`、同花顺或 `baostock_div` 做多源投票。
-     - **场内 ETF 分红与份额拆分/合并**：采集**东方财富基金 F10** `fundf10.eastmoney.com/fhsp_{code}.html`（清盘 ETF 补充 `fund.eastmoney.com/pingzhongdata/{code}.js`）；其中拆分表的「拆分折算日（T 基准日）」按交易日历映射至 `T+1` 交易日作为实际除权生效日 `ex_date`。
+  2. **除权核验主源 — 东方财富（辅以缺漏标的新浪补齐）**：
+     - **A 股分红送转与配股**：全市场带确定性排序参数（`sortColumns=SECURITY_CODE,EX_DIVIDEND_DATE`）批量分页拉取 `RPT_SHAREBONUS_DET` 与 `RPT_IPO_ALLOTMENT`；针对 `RPT_SHAREBONUS_DET` 未收录的已退市股、吸收合并换码旧代码及个别缺漏标的，按需补充新浪财经 `vISSUE_ShareBonus` 全历史分红配股页（及退市股 `PC_HSF10/BonusFinancing/PageAjax`），不再对全市场在市股无差别抓取多门户分红表。
+     - **场内 ETF 分红与份额拆分/合并**：采集**东方财富基金 F10** `fundf10.eastmoney.com/fhsp_{code}.html`（精确限定本基金分红与拆分明细表，清盘 ETF 补充 `fund.eastmoney.com/pingzhongdata/{code}.js`）；针对场外基准日 `T` 登记而二级市场于下一交易日生效的拆分与场内货基/债基分红，按交易日历与盘面跳空对齐至实际除权生效日 `ex_date`。
 - **历史风险状态（`risk_status`）还原**：
   - **`ST` / `*ST`**：直接采用 **BaoStock 日线 `isST` 序列**（以及日线补丁覆盖值），不再拉取东财/新浪静态曾用名表。
-  - **`Delisting`（退市整理期）**：结合 `SecurityInfo.delist_date`，在剔除摘牌前连续停牌日后按实际有成交交易日倒推法定上限（`2021-07-01` 前 30 个交易日、起 15 个交易日）；换股吸收合并/主动退市无整理期或实际交易天数少于上限的证券，由 `regime.toml` 补丁精确指定起始日（或标记无退市整理期）。
+  - **`Delisting`（退市整理期）**：结合 `SecurityInfo.delist_date` 与制度实施起点（`2012-07-01` 前无退市整理期制度），仅对具备整理期前置停牌且摘牌前无长期停牌空窗（排除连续低于 1 元面值交易类强制退市及长期停牌换股吸收合并/主动退市）的退市股，按实际有成交交易日倒推法定上限（`2021-07-01` 前 30 个交易日、起 15 个交易日）；其余特例由 `regime.toml` 补丁精确指定起始日或标记无退市整理期。
 - **确定性修正补丁集（`data/patches/`）**：
   - 仓库版本化维护三份结构化 TOML 补丁文件（每条记录必填非空 `reason` 说明核实依据，命中时逐条写入 `logs/` 审计日志）：
     1. `daily_bar.toml`：修正主源个别脏行字段、补齐缺行，或裁剪代码变更继承导致的历史串号区间（如借壳/换码股票）；
     2. `corporate_action.toml`：剔除源端错记日期、未实施或破产重整不除权的名义转增记录；新增或覆盖源端遗漏的分红与配股（保留原始 `rights_ratio` 与 `rights_price`）；显式标注破产重整非对称除权（`action_kind = "Restructuring"`，仅填原公众股东实际无偿获配乘数，零获配填 `1.0`）与股权分置改革自然除权对价（`action_kind = "ShareReform"`）；
-    3. `regime.toml`：显式登记已核实的无涨跌幅限制交易日（2005–2008 股权分置改革复牌首日、暂停上市恢复上市首日、破产重整复牌首日等）与退市整理期起止特例。
+    3. `regime.toml`：显式登记已核实的无涨跌幅限制交易日（2005–2008 股权分置改革复牌首日、暂停上市恢复上市首日、破产重整复牌首日、早期 PT 股交易日等）与退市整理期起止特例。
 - **内存打补丁与严格不变量闭环**：
-  1. 在 `[max(list_date, 1990-12-19), min(delist_date, cutoff_date + 1))` 内加载主源日线并应用 `daily_bar.toml` 补丁；交易日历开市但无主源成交的日期生成 `Suspended` 记录，且停牌日优先保留主源合法官方 `pre_close`（缺失时继承前收），令四价等于 `pre_close`、`volume = 0`、`amount = 0`；正常开市但全天零成交（`Trading` 且 `volume = 0`）原样保留 `Trading`。
-  2. 加载主源除权记录（支持同源同日多笔不同分红累加与 ETF 拆分 `T -> T+1` 映射）并应用 `corporate_action.toml` 补丁，输出含 `action_kind`、原股东无偿实得 `share_multiplier`（纯配股及零获配重整均为 `1.0`）、`rights_ratio` 与 `rights_price` 的 8 列 `CorporateAction`。按 `action_kind` 与日线 `close(t-1)` 及 `pre_close(t)` 执行严格双向勾稽（覆盖常规分红送转、ETF 拆合、配股有效配售比 $\beta \in (0, 1]$ 区间、补丁确认的 `Restructuring` 非对称除权及 `ShareReform` 自然除权），以 `i128` 中间精度递推 10 位小数 `cum_adj_factor`（`ShareReform` 自然除权日按对价理论除权参考价递推，其余按 `F(t) = F(t-1) * close(t-1) / pre_close(t)` 递推）；任何未解释的价格跳空或无跳空伪除权直接报错阻断。
+  1. 在 `[max(list_date, 1990-12-19), min(delist_date, cutoff_date + 1))` 内加载主源日线并应用 `daily_bar.toml` 补丁；主源因盘中临停将有真实成交（`volume > 0`、`amount > 0` 且量价自洽）的交易日标为停牌状态时，按实际成交还原为 `Trading` 并记审计日志；交易日历开市但无主源成交的日期生成 `Suspended` 记录，停牌日优先保留主源合法官方 `pre_close`（缺失时继承前收），令四价等于 `pre_close`、`volume = 0`、`amount = 0`；正常开市但全天零成交（`Trading` 且 `volume = 0`）原样保留 `Trading`。
+  2. 加载主源除权记录（支持同源同日多笔不同分红累加与 ETF 分红/拆分 `T -> T+1` 场内生效日映射）并应用 `corporate_action.toml` 补丁，输出含 `action_kind`、原股东无偿实得 `share_multiplier`（纯配股及零获配重整均为 `1.0`）、`rights_ratio` 与 `rights_price` 的 8 列 `CorporateAction`。若 `ex_date` 落在连续停牌期内且主源延迟至复牌首日才下调官方 `pre_close`，经与复牌日官方 `pre_close` 勾稽确认后将 `[ex_date, resume_date)` 停牌参考价与四价同步回填为除权参考价。按 `action_kind` 与日线 `close(t-1)` 及 `pre_close(t)` 执行严格双向勾稽（覆盖常规分红送转、ETF 净值基准折算、配股有效配售比 $\beta \in (0, 1]$ 区间、补丁确认的 `Restructuring` 非对称除权及 `ShareReform` 自然除权），以 `i128` 中间精度递推 10 位小数 `cum_adj_factor`（`ShareReform` 自然除权日按对价理论除权参考价递推，其余按 `F(t) = F(t-1) * close(t-1) / pre_close(t)` 递推）；任何未解释的价格跳空或无跳空伪除权直接报错阻断。
   3. 结合历史制度规则与 `regime.toml` 补丁计算 `has_price_limit`、`limit_up` 与 `limit_down`（十进制 `ROUND_HALF_UP`），通过全部不变量校验后按自然年切分写入 `daily_bar/YYYY.parquet`。
 
 #### 5. `SecurityIndustry`（证券申万行业分类）

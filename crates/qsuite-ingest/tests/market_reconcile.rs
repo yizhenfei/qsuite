@@ -414,7 +414,8 @@ fn rights_etf_split_and_reverse_split() {
         reconcile_and_check_corporate_actions(&stock(), &mut suspended_bars, &[event(b)], None)
             .unwrap();
     assert_eq!(rows[0].action_kind, ActionKind::Ordinary);
-    assert_eq!(rows[0].cum_adj_factor, Decimal::ONE);
+    assert_eq!(rows[0].cum_adj_factor, n("1.1111111111"));
+    assert_eq!(suspended_bars[1].close, 9.into());
 
     let mut simultaneous = [clean(a, 10.into()), clean(b, n("4.5"))];
     let cash = RawCorporateActionEvent {
@@ -424,6 +425,7 @@ fn rights_etf_split_and_reverse_split() {
     let split = RawCorporateActionEvent {
         cash_dividend_per_unit: Decimal::ZERO,
         split_multiplier: Some(2.into()),
+        source: "fundf10".into(),
         ..cash.clone()
     };
     let combined =
@@ -441,6 +443,7 @@ fn rights_etf_split_and_reverse_split() {
         security_id: etf().security_id,
         cash_dividend_per_unit: Decimal::ZERO,
         split_multiplier: Some(n(m)),
+        source: "fundf10".into(),
         ..event(day)
     });
     let rows = reconcile_and_check_corporate_actions(&etf(), &mut bars, &events, None).unwrap();
@@ -703,7 +706,7 @@ fn single_primary_corporate_action_patches_dual_dividends_and_etf_split_t_plus_1
     let dual_res = check_and_apply_corporate_actions(
         &stock(),
         &mut dual_bars,
-        &[div_a, div_b, bf_dup],
+        &[event(d1), div_a, div_b, bf_dup],
         None,
         Some(&mut log),
     )
@@ -861,8 +864,187 @@ reason = "股权分置改革送股"
 
     let audit = fs::read_to_string(log.path()).unwrap();
     assert!(
-        audit.contains("etf_split_t_plus_1")
+        audit.contains("etf_action_deferred_ex_date")
             && audit.contains("patch_drop")
             && audit.contains("patch_upsert")
     );
+}
+
+#[test]
+fn intraday_suspension_requires_positive_turnover_to_trade() {
+    let day = d("2024-06-03");
+    let cal = TradingCalendar::new(vec![day]).unwrap();
+    let mut row = raw(day);
+    row.trade_status = Some(TradeStatus::Suspended);
+    let temp = Temp::new();
+    let mut audit = AuditLog::create(&temp.0, "intraday").unwrap();
+    let bars = build_security_daily_bars(
+        &stock(),
+        &cal,
+        day,
+        std::slice::from_ref(&row),
+        &[],
+        None,
+        None,
+        None,
+        Some(&mut audit),
+    )
+    .unwrap();
+    assert_eq!(bars[0].trade_status, TradeStatus::Trading);
+    assert!(
+        fs::read_to_string(audit.path())
+            .unwrap()
+            .contains("intraday_suspension_traded")
+    );
+    row.amount = Some(Decimal::ZERO);
+    let err = build_security_daily_bars(&stock(), &cal, day, &[row], &[], None, None, None, None)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("suspended bar has non-zero turnover")
+    );
+}
+
+#[test]
+fn delistings_without_an_arrangement() {
+    for (start, end, close, trailing) in [
+        ("2012-06-01", "2012-06-22", Decimal::TEN, false),
+        ("2024-06-01", "2024-06-22", n("0.80"), false),
+        ("2024-06-01", "2024-06-22", Decimal::TEN, true),
+    ] {
+        let start = d(start);
+        let end = d(end);
+        let dates: Vec<_> = std::iter::successors(Some(start), |day| day.next_day().ok())
+            .take_while(|day| *day < end)
+            .collect();
+        let calendar = TradingCalendar::new(dates.clone()).unwrap();
+        let sec = SecuritySeed {
+            list_date: start,
+            delist_date: Some(end),
+            ..stock()
+        };
+        let rows = dates
+            .into_iter()
+            .take(if trailing { 5 } else { 21 })
+            .map(|day| (day, RawMarketBar { close, ..raw(day) }))
+            .collect();
+        assert!(
+            resolve_delisting_arrangement_dates(&sec, &calendar, end, &rows, None, None, None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn sub_yuan_2021_arrangement_preserves_all_thirty_sessions() {
+    let first = d("2021-06-01");
+    let end = d("2021-07-22");
+    let dates: Vec<_> = std::iter::successors(Some(first), |day| day.next_day().ok())
+        .take_while(|day| *day < end)
+        .collect();
+    let sec = SecuritySeed {
+        list_date: first,
+        delist_date: Some(end),
+        ..stock()
+    };
+    let rows = dates[..5]
+        .iter()
+        .chain(&dates[16..46])
+        .map(|&day| {
+            (
+                day,
+                RawMarketBar {
+                    close: n("0.27"),
+                    ..raw(day)
+                },
+            )
+        })
+        .collect();
+    let expected = dates[16..].iter().copied().collect();
+    let calendar = TradingCalendar::new(dates).unwrap();
+    assert_eq!(
+        resolve_delisting_arrangement_dates(&sec, &calendar, end, &rows, None, None, None).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn suspended_ex_date_requires_matching_resumption() {
+    let first = d("2024-06-03");
+    let sec = SecuritySeed {
+        list_date: first,
+        ..stock()
+    };
+    let ex = d("2024-06-04");
+    let resume = d("2024-06-06");
+    let suspended = |day| CleanMarketBar {
+        trade_status: TradeStatus::Suspended,
+        amount: Decimal::ZERO,
+        volume: 0,
+        multi_source_confirmed: false,
+        ..clean(day, 10.into())
+    };
+    let make_bars = |resume_price| {
+        [
+            clean(first, 10.into()),
+            suspended(ex),
+            suspended(d("2024-06-05")),
+            clean(resume, resume_price),
+        ]
+    };
+    let mut bars = make_bars(9.into());
+    let actions =
+        check_and_apply_corporate_actions(&sec, &mut bars, &[event(ex)], None, None).unwrap();
+    assert_eq!(actions[0].ex_date, ex);
+    assert!(actions[0].cum_adj_factor > Decimal::ONE);
+    for b in &bars[1..3] {
+        assert_eq!([b.pre_close, b.open, b.high, b.low, b.close], [9.into(); 5]);
+    }
+    bars[3].amount = 90.into();
+    let tmp = Temp::new();
+    let store = DataStore::new(&tmp.0);
+    let dates = std::iter::once(CALENDAR_START_DATE)
+        .chain(bars.iter().map(|b| b.trade_date))
+        .collect();
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates).unwrap())
+        .unwrap();
+    let security = SecurityInfo::stock(sec.security_id, sec.board, "fixture", first, None).unwrap();
+    store.publish_security_info(&[security]).unwrap();
+    let daily = calculate_price_limits(&sec, &bars, &BTreeSet::new(), None).unwrap();
+    store
+        .publish_market_tables(&actions, &BTreeMap::from([(2024, daily)]), true)
+        .unwrap();
+    let mut report = store.verify_all_report().unwrap();
+    report.issues.retain(|issue| issue.rule != "missing_table");
+    assert!(report.issues.is_empty(), "{:?}", report.issues);
+    let mut zero_gap = make_bars(10.into());
+    let err = check_and_apply_corporate_actions(&sec, &mut zero_gap, &[event(ex)], None, None)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("no event explains official reference price")
+    );
+    assert_eq!(zero_gap, make_bars(10.into()));
+}
+
+#[test]
+fn fundf10_dividend_defers_to_first_trading_bar_with_matching_gap() {
+    let sec = etf();
+    let ex = d("2024-06-04");
+    let next = d("2024-06-05");
+    let div = RawCorporateActionEvent {
+        security_id: sec.security_id,
+        source: "fundf10".into(),
+        cash_dividend_per_unit: n("0.005"),
+        ..event(ex)
+    };
+    let mut bars = [
+        clean(d("2024-06-03"), Decimal::ONE),
+        clean(ex, Decimal::ONE),
+        clean(next, n("0.995")),
+    ];
+    let actions = check_and_apply_corporate_actions(&sec, &mut bars, &[div], None, None).unwrap();
+    assert_eq!(actions[0].ex_date, next);
 }
