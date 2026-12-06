@@ -101,25 +101,32 @@ impl SecurityRaw<'_> {
             })
             .collect()
     }
-    fn actions(&self, sec: &SecuritySeed) -> Result<Vec<RawCorporateActionEvent>> {
+    fn actions(
+        &self,
+        sec: &SecuritySeed,
+    ) -> Result<(Vec<RawCorporateActionEvent>, Vec<&'static str>)> {
         let read = |s, e| self.read("corporate_action", s, e);
         let id = self.id;
         if sec.security_type == SecurityType::Etf {
+            let mut providers = vec!["fundf10"];
             let mut events = parse_fundf10_corporate_actions(id, &read("fundf10", "html")?)?;
             if sec.delist_date.is_some() {
+                providers.push("pingzhongdata");
                 events.extend(parse_pingzhongdata_corporate_actions(
                     id,
                     &read("pingzhongdata", "js")?,
                 )?);
             }
-            return Ok(events);
+            return Ok((events, providers));
         }
+        let mut providers = vec!["sina", "eastmoney"];
         let mut events = parse_sina_corporate_actions(id, &read("sina", "html")?)?;
         if self
             .cache
             .data_path(&format!("market/corporate_action/sohu_div/{id}.html"))
             .try_exists()?
         {
+            providers.push("sohu_div");
             events.extend(parse_sohu_corporate_actions(
                 id,
                 &read("sohu_div", "html")?,
@@ -130,6 +137,7 @@ impl SecurityRaw<'_> {
             .data_path(&format!("market/corporate_action/jqka/{id}.html"))
             .try_exists()?
         {
+            providers.push("jqka");
             events.extend(parse_jqka_corporate_actions(id, &read("jqka", "html")?)?);
         }
         if self
@@ -137,6 +145,7 @@ impl SecurityRaw<'_> {
             .data_path(&format!("market/corporate_action/baostock_div/{id}.json"))
             .try_exists()?
         {
+            providers.push("baostock_div");
             events.extend(parse_baostock_corporate_actions(&read(
                 "baostock_div",
                 "json",
@@ -176,7 +185,7 @@ impl SecurityRaw<'_> {
                 &read("eastmoney_bf", "json")?,
             )?);
         }
-        Ok(events)
+        Ok((events, providers))
     }
     fn bars(
         &self,
@@ -393,10 +402,12 @@ pub fn prepare_market_tables_with_calendar_and_progress(
             id: sec.security_id,
         };
         let mut bars = raw.bars(&sec, calendar, cutoff_date, audit.as_deref_mut())?;
-        let sec_actions = reconcile_and_check_corporate_actions(
+        let (raw_actions, providers) = raw.actions(&sec)?;
+        let sec_actions = reconcile_and_check_corporate_actions_with_providers(
             &sec,
             &mut bars,
-            &raw.actions(&sec)?,
+            &raw_actions,
+            &providers,
             audit.as_deref_mut(),
         )?;
         let bar_count = bars.len();
