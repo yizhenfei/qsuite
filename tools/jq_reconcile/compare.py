@@ -13,14 +13,48 @@ from pathlib import Path
 from zipfile import ZipFile
 
 if __package__:
-    from .make_plan import INDEX, CUT, active, eligible, years_back
+    from .make_plan import INDEX, CUT, SPECIAL_ACTION_KINDS, active, eligible, years_back
     from .parquet_io import LocalSnapshot, ParquetSnapshot, jq_to_qsuite
 else:
-    from make_plan import INDEX, CUT, active, eligible, years_back
+    from make_plan import INDEX, CUT, SPECIAL_ACTION_KINDS, active, eligible, years_back
     from parquet_io import LocalSnapshot, ParquetSnapshot, jq_to_qsuite
 
 D = Decimal
 OHLC = ("open","high","low","close")
+JQ_COVERAGE_START = "2005-01-04"
+INDUSTRY_ALIASES = {
+    "sw_l1": {
+        "化工": "基础化工", "电气设备": "电力设备", "纺织服装": "纺织服饰",
+        "商业贸易": "商贸零售", "休闲服务": "社会服务", "采掘": "煤炭",
+    },
+    "sw_l2": {
+        "黄金": "贵金属", "稀有金属": "小金属", "电子制造": "消费电子",
+        "畜禽养殖": "养殖业", "其他建材": "装修建材", "计算机应用": "IT服务",
+        "电源设备": "其他电源设备", "高低压设备": "电网设备", "通信运营": "通信服务",
+        "船舶制造": "航海装备", "玻璃制造": "玻璃玻纤", "水泥制造": "水泥",
+        "运输设备": "轨交设备", "家用轻工": "家居用品", "饮料制造": "白酒",
+        "汽车整车": "乘用车",
+    },
+}
+
+
+def money_market_etf(code):
+    return code.endswith(".SH") and code.startswith(("5116", "5117", "5118", "5119"))
+
+
+def both_suspended(a,b):
+    return a["trade_status"] == "Suspended" and flag(b.get("paused")) is True
+
+
+def industry_name(name,level):
+    if not name:
+        return name
+    name = name.strip()
+    for suffix in ("II", "I", "Ⅱ", "Ⅰ"):
+        if name.endswith(suffix):
+            name = name[:-len(suffix)].rstrip()
+            break
+    return INDUSTRY_ALIASES[level].get(name,name)
 
 
 def number(value):
@@ -114,16 +148,24 @@ def compare_sets(g,d,field,local,remote,grade="FAIL"):
 
 
 def daily_prices(g,c,d,a,b,tick):
-    for f in (*OHLC,"pre_close"):
-        g.numeric(c,d,f,a[f],b[f],absolute=tick,
-                  relative="0.001" if f=="close" else None,grade="FAIL" if f=="close" else "rare")
+    if not both_suspended(a,b):
+        for f in (*OHLC,"pre_close"):
+            g.numeric(c,d,f,a[f],b[f],absolute=tick,
+                      relative="0.001" if f=="close" else None,grade="FAIL" if f=="close" else "rare")
     for f,j,tol in [("volume","volume","0.001"),("amount","money","0.005")]:
         g.numeric(c,d,f,a[f],b[j],relative=tol,units=True,
                   grade="WARN" if f=="amount" and d<"2010" and
                   abs((number(a[f]) or 0)-(number(b[j]) or 0)) <= 1 else "rare")
 
 
-def limits(g,c,d,a,b,tick,cases,ipo_age):
+def limits(g,c,d,a,b,tick,cases,ipo_age,security_type):
+    suspended = both_suspended(a,b)
+    st = b.get("is_st")
+    if security_type.lower() != "etf" and a["risk_status"] != "Delisting":
+        if not suspended or st not in (None,""):
+            g.equal(c,d,"is_st",a["risk_status"]=="ST",flag(st))
+    if suspended:
+        return
     upper, lower = number(b["high_limit"]), number(b["low_limit"])
     # JQ uses a zero lower limit and a very large or infinite upper bound on unrestricted days.
     if upper is None and lower is None:
@@ -133,8 +175,6 @@ def limits(g,c,d,a,b,tick,cases,ipo_age):
     g.equal(c,d,"has_price_limit",a["has_price_limit"],limited)
     if "C5.1" in cases:
         g.equal(c,d,"IPO price limit",a["has_price_limit"],ipo_age >= 5)
-    if a["risk_status"] != "Delisting":
-        g.equal(c,d,"is_st",a["risk_status"]=="ST",flag(b["is_st"]))
     if a["has_price_limit"] and limited:
         for f,j,keys in [("limit_up","high_limit",("open","low")),("limit_down","low_limit",("open","high"))]:
             g.numeric(c,d,f,a[f],b[j],absolute=tick)
@@ -154,6 +194,7 @@ def ratio(a,b):
 def adjustments(g,c,days,prices,events,windows):
     factor = D(1)
     adj = {}
+    missing_jq_quotes = set()
     ex = defaultdict(list)
     for r in sorted(events,key=lambda r:r["ex_date"]):
         ex[r["ex_date"]].append(r)
@@ -172,7 +213,13 @@ def adjustments(g,c,days,prices,events,windows):
             prev = None
             continue
         a,b = prices[d]
-        close,raw,post = map(number,(a["close"],b["close"],b["post_close"]))
+        close,raw,post = map(number,(a["close"],b.get("close"),b.get("post_close")))
+        if raw is None or post is None:
+            if not missing_jq_quotes:
+                g.issue(c,d,"post_return",None,None,"missing JQ close or post_close","WARN")
+            missing_jq_quotes.add(d)
+            prev = None
+            continue
         adj[d] = (close*factor if close is not None and factor is not None else None,post)
         cases = {k for k,ws in windows.items() if k.startswith("C4") and any(lo<=d<=hi for lo,hi in ws)}
         if cases and prev:
@@ -180,7 +227,8 @@ def adjustments(g,c,days,prices,events,windows):
             x,y = ratio(adj[d][0],adj[prev_d][0]),ratio(post,adj[prev_d][1])
             unadjusted = ratio(raw,prev_raw)
             events_today = ex.get(d,[])
-            rights = (len(events_today)>1 or any(number(r["share_multiplier"]) < 1 or
+            rights = (len(events_today)>1 or any(r.get("action_kind") in SPECIAL_ACTION_KINDS or
+                      number(r["share_multiplier"]) < 1 or
                       (number(r["share_multiplier"]) != 1 and number(r["cash_dividend_per_unit"]) > 0)
                       for r in events_today))
             tol = D("0.001" if "C4.4" in cases else "0.005" if rights else "0.0005")
@@ -196,7 +244,8 @@ def adjustments(g,c,days,prices,events,windows):
                     # Quotes alone cannot resolve a very small distribution.
                     grade = "FAIL" if abs(x-unadjusted)>rounding else "WARN"
                     g.issue(c,d,"ex_date",True,False,"no observable JQ adjustment",grade)
-                g.numeric(c,d,"post_return",x-1,y-1,absolute=tol,
+                eff_tol = tol if events_today or changed else max(tol,rounding)
+                g.numeric(c,d,"post_return",x-1,y-1,absolute=eff_tol,
                           grade="WARN" if rights else "FAIL" if abs(x-y)>D(".005") else "rare")
         prev = d,raw
     if "C4.5" in windows and days:
@@ -208,6 +257,8 @@ def adjustments(g,c,days,prices,events,windows):
             if i >= len(days) or days[i] >= days[-1]:
                 continue
             start,end = days[i],days[-1]
+            if start in missing_jq_quotes or end in missing_jq_quotes:
+                continue
             x0,y0 = adj.get(start,(None,None))
             x1,y1 = adj.get(end,(None,None))
             x,y = ratio(x1,x0),ratio(y1,y0)
@@ -239,15 +290,26 @@ def security_checks(snapshot, req, remote, info, cal, events, groups, latest):
             elif group=="C3":
                 daily_prices(g,c,d,a,b,tick)
             elif group=="C5":
-                limits(g,c,d,a,b,tick,cases,bisect_left(cal,d)-bisect_left(cal,info["list_date"]))
-                if "C5.4" in cases and previous and a["risk_status"]=="Delisting":
+                ipo_age = bisect_left(cal,d)-bisect_left(cal,info["list_date"])
+                limits(g,c,d,a,b,tick,cases,ipo_age,info["security_type"])
+                if ("C5.4" in cases and previous and a["risk_status"]=="Delisting"
+                        and not both_suspended(a,b)):
                     continuation = previous[0]["risk_status"]=="Delisting"
                     g.equal(c,d,"delisting price limit",a["has_price_limit"],continuation)
             elif group=="C6":
                 paused = a["trade_status"]=="Suspended"
                 g.equal(c,d,"paused",paused,flag(b["paused"]))
-                for f in (*OHLC,"pre_close"):
-                    g.numeric(c,d,f,a[f],b[f],absolute=tick,grade="FAIL")
+                if not both_suspended(a,b):
+                    close, jq_close, jq_pre_close = map(number,(a["close"],b.get("close"),b.get("pre_close")))
+                    synthetic_pre_close = (
+                        not paused and flag(b["paused"]) is False and close is not None
+                        and jq_close is not None and abs(close-jq_close) <= D(tick)
+                        and jq_pre_close is not None
+                        and (jq_pre_close.normalize().as_tuple().exponent < -2 or a["has_price_limit"] is False)
+                    )
+                    for f in (*OHLC,"pre_close"):
+                        grade = "WARN" if f == "pre_close" and synthetic_pre_close else "FAIL"
+                        g.numeric(c,d,f,a[f],b.get(f),absolute=tick,grade=grade)
                 if paused:
                     for f in OHLC:
                         g.numeric(c,d,"suspended_"+f,a[f],a["pre_close"],absolute="0",grade="FAIL")
@@ -296,7 +358,8 @@ def industry_checks(snapshot,plan,z,g,members):
             a = local.get(f)
             values = (ref.get(level+"_name"),ref.get(level+"_code"))
             b = values[0] or values[1]
-            match = bool(a and str(a) in values)
+            match = bool(a and (str(a) == values[1] or
+                                industry_name(str(a),level) == industry_name(values[0],level)))
             if (d,c) in constituents:
                 tally = rates[era][f]
                 tally[0] += int(match)
@@ -339,16 +402,32 @@ def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path) -> dict:
             if not r["jq_code"].endswith((".XSHG",".XSHE")):
                 continue
             c = jq_to_qsuite(r["jq_code"])
-            if eligible(c,r["type"]) and r["start_date"][:10]<=latest:
+            kind = r["type"].lower()
+            if (eligible(c,kind) or (kind == "mmf" and money_market_etf(c))) and r["start_date"][:10]<=latest:
                 catalog[c] = r
         g = groups["C2"]
-        compare_sets(g,latest,"catalog",set(infos),set(catalog))
-        for c in plan["catalog_samples"]:
-            if c not in catalog:
-                continue
-            a,b = infos[c],catalog[c]
+        catalog_infos = {
+            c:r for c,r in infos.items()
+            if not (r["security_type"].lower() == "stock" and r.get("delist_date")
+                    and r["delist_date"] <= JQ_COVERAGE_START)
+        }
+        catalog_codes = (catalog_infos.keys() | catalog.keys()) - (infos.keys() - catalog_infos.keys())
+        for c in sorted(catalog_codes):
             g.row(c)
-            g.equal(c,latest,"type",a["security_type"].lower(),b["type"].lower())
+            a,b = catalog_infos.get(c),catalog.get(c)
+            if money_market_etf(c) and (b and b["type"].lower() == "mmf"
+                                      or b is None and a["security_type"].lower() == "etf"):
+                g.issue(c,latest,"catalog",a["security_type"] if a else None,
+                        b["type"] if b else None,"JoinQuant money-market fund scope","WARN")
+            else:
+                g.equal(c,latest,"catalog",a is not None,b is not None)
+        for c in plan["catalog_samples"]:
+            if c not in catalog_infos or c not in catalog:
+                continue
+            a,b = catalog_infos[c],catalog[c]
+            g.row(c)
+            if not (money_market_etf(c) and a["security_type"].lower() == "etf" and b["type"].lower() == "mmf"):
+                g.equal(c,latest,"type",a["security_type"].lower(),b["type"].lower())
             g.equal(c,latest,"list_date",a["list_date"],b["start_date"][:10])
             end = b["end_date"][:10]
             stop = a.get("delist_date")
@@ -357,9 +436,10 @@ def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path) -> dict:
                 tail = snapshot.daily_bars({c},cal[max(0,i-30)],stop)
                 last = max((r["trade_date"] for r in tail if r["trade_date"]<stop),default=None)
                 i = bisect_left(cal,last) if last else -1
-                j = bisect_right(cal,end)-1
-                if i<0 or j<0 or end>latest or abs(i-j)>1:
-                    g.issue(c,stop,"last_trade_date",cal[i] if i>=0 else None,end,"delisting boundary")
+                jq_end_index = bisect_right(cal,end)-1
+                if i<0 or jq_end_index<0 or end>latest or abs(i-jq_end_index)>1:
+                    g.issue(c,stop,"last_trade_date",cal[i] if i>=0 else None,end,
+                            "JoinQuant end_date outside last-trade or delisting tolerance")
             else:
                 g.equal(c,latest,"active",True,end>=latest)
         reqs = {r["security_id"]:r for r in plan["securities"]}
@@ -409,8 +489,12 @@ def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path) -> dict:
             grade = "WARN" if d<"2010" and len(expected ^ sets[d])<=2 else "FAIL"
             compare_sets(g,d,"constituent",expected,sets[d],grade)
         industry_checks(snapshot,plan,z,groups["C8"],members)
+        export_warnings = []
         for warning in meta["warnings"]:
             scope,c = warning["scope"],warning["jq_code"]
+            if scope == "is_st" and infos.get(jq_to_qsuite(c),{}).get("security_type","").lower() == "etf":
+                continue
+            export_warnings.append(warning)
             affected = {"index":{"C7"},"constituents":{"C7"},"industry":{"C8"}}.get(scope)
             if affected is None:
                 affected = {k.split(".")[0] for k in reqs[jq_to_qsuite(c)]["cases"]}
@@ -421,7 +505,7 @@ def reconcile(snapshot: LocalSnapshot, plan: dict, jq_zip_path: Path) -> dict:
             for name in affected:
                 groups[name].issue(c,warning["start_date"],scope,None,None,warning["message"],"WARN")
     return dict(plan_id=plan["plan_id"],latest_trade_date=latest,
-                case_groups=[g.result() for g in groups.values()],export_warnings=meta["warnings"])
+                case_groups=[g.result() for g in groups.values()],export_warnings=export_warnings)
 
 
 def render(report):

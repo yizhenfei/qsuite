@@ -11,7 +11,7 @@ from pathlib import Path
 from zipfile import ZipFile
 import json
 
-from compare import reconcile
+from compare import Group, adjustments, daily_prices, limits, reconcile, security_checks
 from jq_export import export_from_plan
 from make_plan import build_plan
 from parquet_io import InMemorySnapshot, jq_to_qsuite, qsuite_to_jq
@@ -36,9 +36,9 @@ def fixture():
     info,bars,industry,members = [],[],[],[]
     for c,board,listing,stop in [
         (CASH,"Main",days[0],None),(SPLIT,"ChiNext",days[0],None),
-        (STAR,"Star","2023-05-01",None),(ETF,"Etf",days[0],None),
+        (STAR,"STAR","2023-05-01",None),(ETF,"ETF",days[0],None),
         (DEAD,"Main",days[0],"2021-12-16")]:
-        asset = "Etf" if board=="Etf" else "Stock"
+        asset = "ETF" if board=="ETF" else "Stock"
         info.append(dict(security_id=c,security_type=asset,exchange=c[-2:],board=board,
                          display_name=c,list_date=listing,delist_date=stop,
                          tick_size=D(".001") if c==ETF else D(".01")))
@@ -58,7 +58,7 @@ def fixture():
                              "Delisting" if c==DEAD and d>="2021-12-01" else "Normal",
                              has_price_limit=limited,limit_up=(price if n==8 else price+1) if limited else None,
                              limit_down=price-1 if limited else None))
-    actions = [dict(security_id=c,ex_date=d,cash_dividend_per_unit=cash,
+    actions = [dict(security_id=c,ex_date=d,action_kind="Ordinary",cash_dividend_per_unit=cash,
                     share_multiplier=m,cum_adj_factor=D(f)) for c,d,cash,m,f in
                [(CASH,dividend,1,1,"1.1"),(SPLIT,split,0,2,"2")]]
     index = [dict(index_id=INDEX,trade_date=d,open=100,high=101,low=99,close=100,
@@ -151,8 +151,194 @@ class ReconciliationTest(unittest.TestCase):
         for era in ("pre","post"):
             self.assertEqual(groups["C8"]["match_rates"][era]["industry"]["rate"],"1")
 
+    def test_catalog_coverage_and_mmf_scope(self):
+        template = self.snap.tables["security_info"][0]
+        extra = (
+            ("000001.SZ", "Stock", "2005-01-04"),
+            ("000002.SZ", "Stock", "2005-01-05"),
+            ("511600.SH", "ETF", None),
+            ("511700.SH", "ETF", None),
+        )
+        for c,kind,stop in extra:
+            self.snap.tables["security_info"].append(
+                dict(template, security_id=c, security_type=kind,
+                     list_date="2000-01-01", delist_date=stop)
+            )
+        catalog = self.api.get_all_securities(["stock","etf"])
+        catalog["511600.XSHG"] = dict(
+            type="mmf", display_name="MMF", start_date="2013-01-01", end_date="2200-01-01"
+        )
+        catalog["510999.XSHG"] = dict(
+            type="etf", display_name="ETF", start_date="2013-01-01", end_date="2018-05-01"
+        )
+        self.plan["catalog_samples"].append("510999.SH")
+        self.api.get_all_securities = lambda types: catalog
+        group = self.run_comparison()["C2"]
+        diffs = {r["security_id"]:r for r in group["top_diffs"]}
+        self.assertEqual(group["status"], "FAIL")
+        self.assertEqual(set(diffs), {"000002.SZ", "511600.SH", "511700.SH", "510999.SH"})
+        for c in ("511600.SH", "511700.SH"):
+            self.assertEqual(diffs[c]["reason"], "JoinQuant money-market fund scope")
+
+    def test_delisting_date_tolerance(self):
+        catalog = self.api.get_all_securities(["stock","etf"])
+        self.api.get_all_securities = lambda types: catalog
+        dead = catalog[qsuite_to_jq(DEAD)]
+        dead["end_date"] = "2021-12-16"
+        self.assertEqual(self.run_comparison()["C2"]["status"], "PASS")
+        dead["end_date"] = "2021-12-10"
+        self.assertEqual(self.run_comparison()["C2"]["top_diffs"][0]["field"], "last_trade_date")
+
+    def test_export_fetches_st_only_for_stocks(self):
+        request = next(r for r in self.plan["securities"] if r["security_id"] == ETF)
+        fallback = dict(request, security_id="511600.SH", jq_code="511600.XSHG")
+        self.plan["securities"].append(fallback)
+        explicit = dict(request, security_id="510999.SH", jq_code="510999.XSHG", security_type="ETF")
+        self.plan["securities"].append(explicit)
+        get_extras = self.api.get_extras
+        called = []
+
+        def record(name,codes,start_date,end_date):
+            called.extend(codes)
+            return get_extras(name,codes,start_date,end_date)
+
+        self.api.get_extras = record
+        with contextlib.redirect_stdout(io.StringIO()):
+            export_from_plan(self.plan,self.api,self.path)
+        self.assertIn(qsuite_to_jq(CASH), called)
+        for c in (request["jq_code"], fallback["jq_code"], explicit["jq_code"]):
+            self.assertNotIn(c, called)
+
+    def test_mutual_suspension_keeps_st_and_volume_checks(self):
+        d = "2021-12-09"
+        a = self.snap.daily_bars({CASH},d,d)[0]
+        b = dict(a, paused="1", money=0, open=11, high=11, low=11, close=11,
+                 pre_close=11, high_limit="", low_limit="", is_st="")
+        prices = Group("C3")
+        daily_prices(prices,CASH,d,a,b,".01")
+        self.assertEqual(prices.count, 0)
+        daily_prices(prices,CASH,d,a,dict(b, volume=100),".01")
+        self.assertEqual(prices.top[0][2]["field"], "volume")
+        daily_prices(prices,CASH,d,a,dict(b, paused="0"),".01")
+        self.assertEqual(prices.result()["status"], "FAIL")
+
+        group = Group("C5")
+        limits(group,CASH,d,a,b,".01",set(),0,"Stock")
+        limits(group,ETF,d,a,dict(b, is_st="1"),".001",set(),0,"ETF")
+        self.assertEqual(group.count, 0)
+        limits(group,CASH,d,a,dict(b, is_st="1"),".01",set(),0,"Stock")
+        self.assertEqual(group.top[0][2]["field"], "is_st")
+        limits(group,CASH,d,a,dict(b, paused="0", is_st="0"),".01",set(),0,"Stock")
+        self.assertEqual(group.top[1][2]["field"], "has_price_limit")
+
+    def test_c6_checks_suspension_invariants_and_resumption_prices(self):
+        d, resume = "2021-12-09", "2021-12-10"
+        a, resumed = self.snap.daily_bars({CASH},d,resume)
+        b = dict(a, paused="1", open=11, high=11, low=11, close=11, pre_close=11, post_close=11)
+        ref = dict(resumed, paused="0", pre_close="9.1234", post_close=11)
+        info = next(r for r in self.snap.security_info() if r["security_id"] == CASH)
+        req = dict(security_id=CASH, start_date=d, end_date=resume, windows={"C6.2": [[d,resume]]})
+
+        def check(first, second):
+            group = Group("C6")
+            security_checks(self.snap,req,{d:first,resume:second},info,
+                            self.snap.trading_calendar(),[],{"C6":group},resume)
+            return group.result()
+
+        result = check(b,ref)
+        self.assertEqual(result["status"], "WARN", result)
+        self.assertEqual([r["field"] for r in result["top_diffs"]], ["pre_close"])
+        self.assertEqual(check(b,dict(ref, pre_close="9.12"))["status"], "FAIL")
+        self.assertEqual(check(b,dict(ref, close=9))["status"], "FAIL")
+        self.assertEqual(check(dict(b, paused="0"),ref)["status"], "FAIL")
+        local = next(r for r in self.snap.tables["daily_bar"]
+                     if r["security_id"] == CASH and r["trade_date"] == d)
+        local.update(open=11, volume=1)
+        result = check(b,ref)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertTrue({"suspended_open", "suspended_volume"} <= {r["field"] for r in result["top_diffs"]})
+
+    def test_c4_missing_quotes_reset_previous_and_warn_once(self):
+        days = ["2005-01-04", "2005-01-05", "2005-01-06", "2005-01-07"]
+        prices = {
+            days[0]: ({"close": "10"}, {"close": "10", "post_close": "10"}),
+            days[1]: ({"close": "10"}, {"close": "10", "post_close": ""}),
+            days[2]: ({"close": "10"}, {"post_close": "10"}),
+            days[3]: ({"close": "10"}, {"close": "10", "post_close": "20"}),
+        }
+        group = Group("C4")
+        group.row(CASH)
+        adjustments(group,CASH,days,prices,[],{"C4.1": [[days[0],days[-1]]]})
+        self.assertEqual(group.result()["status"], "WARN")
+        self.assertEqual(group.count, 1)
+
+    def test_c4_quote_rounding_keeps_missing_events_as_failures(self):
+        first, second = "2005-01-04", "2005-01-05"
+        for quote, expected in (("0.61", "PASS"), ("0.72", "FAIL")):
+            with self.subTest(quote=quote):
+                prices = {
+                    first: ({"close": "0.604"}, {"close": "0.604", "post_close": "0.60"}),
+                    second: ({"close": "0.606"}, {"close": "0.606", "post_close": quote}),
+                }
+                group = Group("C4")
+                group.row(CASH)
+                adjustments(group,CASH,[first,second],prices,[],{"C4.3": [[first,second]]})
+                self.assertEqual(group.result()["status"], expected)
+                if expected == "FAIL":
+                    self.assertIn("ex_date", [r["field"] for r in group.result()["top_diffs"]])
+
+    def test_industry_aliases_in_both_eras(self):
+        for row in self.snap.tables["security_industry"]:
+            row.update(sector="基础化工", industry="IT服务")
+
+        def old_labels(codes,date):
+            l1_suffix, l2_suffix = (" I", "Ⅱ") if date < "2021-12-13" else ("Ⅰ", " II")
+            return {c:dict(sw_l1=dict(industry_name="化工"+l1_suffix, industry_code="01"),
+                           sw_l2=dict(industry_name="计算机应用"+l2_suffix, industry_code="0101"))
+                    for c in codes}
+
+        self.api.get_industry = old_labels
+        group = self.run_comparison()["C8"]
+        self.assertEqual(group["status"], "PASS")
+        for era in ("pre", "post"):
+            for level in ("sector", "industry"):
+                self.assertEqual(group["match_rates"][era][level]["rate"], "1")
+
     def test_missing_day(self):
         self.assertEqual(self.run_comparison("calendar")["C1"]["status"],"FAIL")
+
+    def test_star_and_etf_sampling(self):
+        cases = {r["security_id"]: set(r["cases"]) for r in self.plan["securities"]}
+        self.assertTrue({"C3.1", "C5.1"} <= cases[STAR])
+        self.assertIn("C3.3", cases[ETF])
+
+    def test_special_action_sampling_and_tolerance(self):
+        dividend, split = self.snap.tables["corporate_action"]
+        ex_date = dividend["ex_date"]
+        prev_date = "2021-12-08"
+        windows = {"C4.3": [[prev_date, ex_date]]}
+        for kind in ("RightsIssue", "ShareReform", "Restructuring"):
+            with self.subTest(action_kind=kind):
+                dividend["action_kind"] = split["action_kind"] = kind
+                cases = {r["security_id"]: r["cases"] for r in build_plan(self.snap)["securities"]}
+                self.assertIn("C4.3", cases[CASH])
+                self.assertIn("C4.3", cases[SPLIT])
+                self.assertNotIn("C4.1", cases[CASH])
+                self.assertNotIn("C4.2", cases[SPLIT])
+
+                for post_close, expected in (("110.5", "PASS"), ("110.6", "WARN")):
+                    with self.subTest(post_close=post_close):
+                        prices = {
+                            prev_date: ({"close": "100"}, {"close": "100", "post_close": "100"}),
+                            ex_date: ({"close": "100"}, {"close": "100", "post_close": post_close}),
+                        }
+                        group = Group("C4")
+                        group.row(CASH)
+                        adjustments(group, CASH, [prev_date, ex_date], prices, [dividend], windows)
+                        result = group.result()
+                        self.assertEqual(result["status"], expected, result)
+                        if expected == "WARN":
+                            self.assertEqual([r["field"] for r in result["top_diffs"]], ["post_return"])
 
     def test_volume_units(self):
         g = self.run_comparison("volume")["C3"]

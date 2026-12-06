@@ -18,6 +18,7 @@ else:
 
 INDEX = "000300.SH"
 CUT = "2021-12-13"
+SPECIAL_ACTION_KINDS = ("RightsIssue", "Restructuring", "ShareReform")
 
 
 def years_back(day, years):
@@ -84,7 +85,7 @@ def build_plan(snapshot: LocalSnapshot, seed: int = 42) -> dict:
     current = snapshot.daily_bars(stock_ids, latest, latest)
     turnover = {r["security_id"]: r["amount"] or 0 for r in current}
     for pool in ([c for c in boards["Main"] if c.endswith(".SH")],
-                 [c for c in boards["Main"] if c.endswith(".SZ")], boards["ChiNext"], boards["Star"]):
+                 [c for c in boards["Main"] if c.endswith(".SZ")], boards["ChiNext"], boards["STAR"]):
         liquid = sorted(pool,key=lambda c: (-turnover.get(c,0),c))[:32]
         for c in sample(liquid, 8):
             prices(c, "C3.1")
@@ -100,6 +101,7 @@ def build_plan(snapshot: LocalSnapshot, seed: int = 42) -> dict:
         if row["security_id"] in infos and first <= row["ex_date"] <= latest:
             events[row["security_id"]].append(row)
     pools = defaultdict(set)
+    special_action_stocks = defaultdict(set)
     for c, rows in events.items():
         dates = [r["ex_date"] for r in rows]
         for r in rows:
@@ -107,22 +109,29 @@ def build_plan(snapshot: LocalSnapshot, seed: int = 42) -> dict:
             if c in etfs:
                 pools["C4.4"].add(c)
                 continue
-            if cash > 0 and mult == 1:
+            kind = r.get("action_kind", "Ordinary")
+            if kind in SPECIAL_ACTION_KINDS:
+                special_action_stocks[kind].add(c)
+            if kind == "Ordinary" and cash > 0 and mult == 1:
                 pools["C4.1"].add(c)
-            if mult >= Decimal("1.5"):
+            if kind == "Ordinary" and mult >= Decimal("1.5"):
                 pools["C4.2"].add(c)
-            if (cash > 0 and mult != 1) or mult < 1 or dates.count(r["ex_date"]) > 1:
+            if (kind in SPECIAL_ACTION_KINDS or (cash > 0 and mult != 1)
+                    or mult < 1 or dates.count(r["ex_date"]) > 1):
                 pools["C4.3"].add(c)
+    special_prefer = tuple(dict.fromkeys(
+        c for kind in SPECIAL_ACTION_KINDS for c in sorted(special_action_stocks[kind])[:2]
+    ))
     for case in sorted(pools):
-        for c in sample(pools[case], 5 if case == "C4.4" else 10,
-                        ("600519.SH","600036.SH","601088.SH","000651.SZ")):
+        prefer = special_prefer if case == "C4.3" else ("600519.SH","600036.SH","601088.SH","000651.SZ")
+        for c in sample(pools[case], 5 if case == "C4.4" else 10, prefer):
             window(c, case, first, latest)
             i = bisect_left(cal, infos[c].get("delist_date") or "9999")
             if i:
                 end = cal[i-1]
                 window(c, "C4.5", years_back(end, 10), end)
 
-    for board, since in [("Star","2019-01-01"),("ChiNext","2020-08-24"),("Main","2023-04-10")]:
+    for board, since in [("STAR","2019-01-01"),("ChiNext","2020-08-24"),("Main","2023-04-10")]:
         for c in sample([c for c in boards[board] if infos[c]["list_date"] >= since], 5):
             i = bisect_left(cal, infos[c]["list_date"])
             window(c, "C5.1", infos[c]["list_date"], cal[min(i+9, len(cal)-1)])
