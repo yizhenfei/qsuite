@@ -1,4 +1,3 @@
-use super::constituent_sources::invalid;
 use crate::IngestError;
 use chrono::{Datelike, Weekday};
 use qsuite_core::{Decimal, SecurityId, TradeDate, TradeStatus, parse_decimal_exact};
@@ -7,9 +6,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
+
+fn invalid(detail: impl Into<String>) -> IngestError {
+    parse_err("baostock", detail)
+}
 
 pub const BAOSTOCK_HOST: &str = "public-api.baostock.com";
 pub const BAOSTOCK_PORT: u16 = 10030;
@@ -186,39 +190,58 @@ pub fn baostock_request(kind: &str, body: &str) -> String {
     let crc = crc32_ieee(packet.as_bytes());
     format!("{packet}\x01{crc}\n")
 }
-fn frame_length(header: &str, kind: &str) -> Result<usize, IngestError> {
-    let bytes = header.as_bytes();
-    if bytes.len() != 21
-        || !bytes.starts_with(b"00.9.")
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
-        || bytes[7] != 1
-        || &bytes[8..10] != kind.as_bytes()
-        || bytes[10] != 1
-        || !bytes[11..].iter().all(u8::is_ascii_digit)
+static LOGIN_LOCK: Mutex<()> = Mutex::new(());
+
+fn parse_header(header: &[u8]) -> Result<(&str, usize), IngestError> {
+    if header.len() != 21
+        || !header.starts_with(b"00.9.")
+        || !header[5..7].iter().all(u8::is_ascii_digit)
+        || header[7] != 1
+        || !header[8..10].iter().all(u8::is_ascii_alphanumeric)
+        || header[10] != 1
+        || !header[11..].iter().all(u8::is_ascii_digit)
     {
-        return Err(invalid("invalid BaoStock header"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid BaoStock header").into());
     }
-    header[11..]
+    let header = std::str::from_utf8(header)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid BaoStock header"))?;
+    let kind = &header[8..10];
+    let len = header[11..]
         .parse()
-        .map_err(|_| invalid("invalid BaoStock length"))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid BaoStock length"))?;
+    Ok((kind, len))
 }
-fn response_fields<'a>(frame: &'a str, kind: &str) -> Result<Vec<&'a str>, IngestError> {
+
+fn classify_baostock_error(fields: &[&str]) -> IngestError {
+    let code = fields[0];
+    let detail = format!("BaoStock {code}: {}", fields.get(1).copied().unwrap_or(""));
+    if code.starts_with("10001") || code.starts_with("10002") {
+        io::Error::new(io::ErrorKind::ConnectionReset, detail).into()
+    } else {
+        invalid(detail)
+    }
+}
+
+fn response_fields<'a>(frame: &'a str, expected_kind: &str) -> Result<Vec<&'a str>, IngestError> {
     let frame = frame
         .strip_suffix(END)
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated BaoStock frame"))?;
+    let frame = frame.strip_suffix('\n').unwrap_or(frame);
     let (packet, checksum) = frame
         .rsplit_once('\x01')
-        .ok_or_else(|| invalid("missing BaoStock checksum"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing BaoStock checksum"))?;
     if checksum.parse::<u32>().ok() != Some(crc32_ieee(packet.as_bytes())) {
         return Err(
             io::Error::new(io::ErrorKind::InvalidData, "BaoStock checksum mismatch").into(),
         );
     }
     let header = packet
+        .as_bytes()
         .get(..21)
-        .ok_or_else(|| invalid("short BaoStock header"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short BaoStock header"))?;
+    let (actual_kind, declared_chars) = parse_header(header)?;
     let body = &packet[21..];
-    if frame_length(header, kind)? != body.chars().count() {
+    if declared_chars != body.chars().count() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "BaoStock body length mismatch",
@@ -227,11 +250,14 @@ fn response_fields<'a>(frame: &'a str, kind: &str) -> Result<Vec<&'a str>, Inges
     }
     let fields: Vec<_> = body.split('\x01').collect();
     if fields[0] != "0" {
-        return Err(invalid(format!(
-            "BaoStock {}: {:?}",
-            fields[0],
-            fields.get(1)
-        )));
+        return Err(classify_baostock_error(&fields));
+    }
+    if actual_kind != expected_kind {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected BaoStock frame kind {actual_kind}, expected {expected_kind}"),
+        )
+        .into());
     }
     Ok(fields)
 }
@@ -270,9 +296,12 @@ pub fn parse_baostock_response(
 trait ReadWrite: Read + Write + Send {}
 impl<T: Read + Write + Send> ReadWrite for T {}
 
+type ReconnectFn = Box<dyn FnMut() -> Result<Box<dyn ReadWrite>, IngestError> + Send>;
+
 pub struct TcpBaoStockClient {
     stream: Box<dyn ReadWrite>,
-    reconnect_enabled: bool,
+    reconnect: Option<ReconnectFn>,
+    connected: bool,
     last_query: Option<Instant>,
 }
 fn exchange(stream: &mut dyn ReadWrite, kind: &str, body: &str) -> Result<Vec<u8>, IngestError> {
@@ -291,12 +320,13 @@ fn exchange(stream: &mut dyn ReadWrite, kind: &str, body: &str) -> Result<Vec<u8
         }
         bytes.extend_from_slice(&buf[..n]);
         if min_size.is_none() && bytes.len() >= 21 {
-            let header = std::str::from_utf8(&bytes[..21]).map_err(|e| invalid(e.to_string()))?;
-            let kind = header.get(8..10).ok_or_else(|| invalid("invalid header"))?;
-            min_size = Some(21 + frame_length(header, kind)? + END.len());
+            let (_, len) = parse_header(&bytes[..21])?;
+            min_size = Some(21 + len + END.len());
         }
         if bytes.len() > 4 * 1024 * 1024 {
-            return Err(invalid("oversized BaoStock response"));
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "oversized BaoStock response").into(),
+            );
         }
     }
     Ok(bytes)
@@ -384,10 +414,13 @@ fn parse_daily_row(
         is_st: flag(st)?,
     }))
 }
-fn retry<T>(mut op: impl FnMut() -> Result<T, IngestError>) -> Result<T, IngestError> {
-    for n in 1..=3 {
+fn retry<T>(
+    max_retries: u32,
+    mut op: impl FnMut() -> Result<T, IngestError>,
+) -> Result<T, IngestError> {
+    for n in 1..=max_retries {
         match op() {
-            Err(IngestError::Io(_)) => thread::sleep(Duration::from_millis(100 * n)),
+            Err(IngestError::Io(_)) => thread::sleep(Duration::from_millis(200 * u64::from(n))),
             result => return result,
         }
     }
@@ -409,6 +442,9 @@ impl Write for ClosedStream {
 }
 impl TcpBaoStockClient {
     fn login() -> Result<TcpStream, IngestError> {
+        let _guard = LOGIN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, BAOSTOCK_HOST);
         for addr in (BAOSTOCK_HOST, BAOSTOCK_PORT).to_socket_addrs()? {
             match TcpStream::connect_timeout(&addr, LOGIN_TIMEOUT) {
@@ -432,38 +468,70 @@ impl TcpBaoStockClient {
     pub fn from_authenticated_stream(stream: impl Read + Write + Send + 'static) -> Self {
         Self {
             stream: Box::new(stream),
-            reconnect_enabled: false,
+            reconnect: None,
+            connected: true,
+            last_query: None,
+        }
+    }
+    /// Wraps an authenticated stream with a factory used to reconnect after wire errors.
+    pub fn with_reconnector<S, F>(stream: S, mut reconnect: F) -> Self
+    where
+        S: Read + Write + Send + 'static,
+        F: FnMut() -> Result<S, IngestError> + Send + 'static,
+    {
+        Self {
+            stream: Box::new(stream),
+            reconnect: Some(Box::new(move || Ok(Box::new(reconnect()?)))),
+            connected: true,
             last_query: None,
         }
     }
     pub fn connect_default() -> Result<Self, IngestError> {
         Ok(Self {
-            stream: Box::new(retry(Self::login)?),
-            reconnect_enabled: true,
+            stream: Box::new(retry(3, Self::login)?),
+            reconnect: Some(Box::new(|| Ok(Box::new(Self::login()?)))),
+            connected: true,
             last_query: None,
         })
     }
-}
-impl BaoStockTransport for TcpBaoStockClient {
-    fn query_hs300(&mut self, date: TradeDate) -> Result<BaoStockSnapshot, IngestError> {
-        let body = format!("query_hs300_stocks\x01anonymous\x011\x012000\x01{date}");
-        let mut reconnect = false;
-        retry(|| {
-            if reconnect && self.reconnect_enabled {
-                self.stream = Box::new(Self::login()?);
+    fn call<T>(
+        &mut self,
+        req: &str,
+        body: &str,
+        decode: impl Fn(&[u8]) -> Result<T, IngestError>,
+    ) -> Result<T, IngestError> {
+        let max_retries = if self.reconnect.is_some() { 4 } else { 0 };
+        retry(max_retries, || {
+            if !self.connected
+                && let Some(reconnect) = self.reconnect.as_mut()
+            {
+                self.stream = reconnect()?;
+                self.connected = true;
+                self.last_query = None;
             }
-            reconnect = true;
             if let Some(last) = self.last_query {
                 thread::sleep(
                     Duration::from_millis(BAOSTOCK_MIN_INTERVAL_MS).saturating_sub(last.elapsed()),
                 );
             }
             self.last_query = Some(Instant::now());
-            parse_baostock_response(
-                date,
-                std::str::from_utf8(&exchange(&mut *self.stream, "61", &body)?)
-                    .map_err(|e| invalid(e.to_string()))?,
-            )
+            let result = exchange(&mut *self.stream, req, body).and_then(|bytes| decode(&bytes));
+            if matches!(result, Err(IngestError::Io(_))) && self.reconnect.is_some() {
+                // Close broken sockets immediately so expired sessions or unread bytes never leak across calls.
+                self.stream = Box::new(ClosedStream);
+                self.connected = false;
+            }
+            result
+        })
+    }
+}
+impl BaoStockTransport for TcpBaoStockClient {
+    fn query_hs300(&mut self, date: TradeDate) -> Result<BaoStockSnapshot, IngestError> {
+        let body = format!("query_hs300_stocks\x01anonymous\x011\x012000\x01{date}");
+        self.call("61", &body, |bytes| {
+            let frame = std::str::from_utf8(bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            parse_baostock_response(date, frame)
         })
     }
 
@@ -568,37 +636,48 @@ pub(crate) fn bs_code(id: SecurityId) -> String {
         .unwrap();
     format!("{ex}.{code}")
 }
-pub fn decode_baostock_frame(bytes: &[u8], kind: &str) -> Result<Vec<String>, IngestError> {
-    if !matches!(kind, "96" | "99" | "9B" | "9D") {
-        return Ok(response_fields(
-            std::str::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?,
-            kind,
-        )?
-        .into_iter()
-        .map(str::to_owned)
-        .collect());
-    }
+pub fn decode_baostock_frame(
+    bytes: &[u8],
+    expected_kind: &str,
+) -> Result<Vec<String>, IngestError> {
     let frame = bytes
         .strip_suffix(END.as_bytes())
-        .ok_or_else(|| invalid("missing terminator"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "missing terminator"))?;
     let header = frame
         .get(..21)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .ok_or_else(|| invalid("short frame"))?;
-    let len = frame_length(header, kind)?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "short frame"))?;
+    let (actual_kind, len) = parse_header(header)?;
+    if !matches!(actual_kind, "96" | "99" | "9B" | "9D") {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        return Ok(response_fields(text, expected_kind)?
+            .into_iter()
+            .map(str::to_owned)
+            .collect());
+    }
+    if actual_kind != expected_kind {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected BaoStock frame kind {actual_kind}, expected {expected_kind}"),
+        )
+        .into());
+    }
     let body = frame[21..]
         .get(..len)
-        .ok_or_else(|| invalid("truncated zlib data"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated zlib data"))?;
     let mut plain = String::new();
     flate2::read::ZlibDecoder::new(body)
         .take(32 * 1024 * 1024 + 1)
         .read_to_string(&mut plain)?;
     if plain.len() > 32 * 1024 * 1024 {
-        return Err(invalid("oversized inflated response"));
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "oversized inflated response").into(),
+        );
     }
     let fields: Vec<_> = plain.split('\x01').map(str::to_owned).collect();
     if fields[0] != "0" {
-        return Err(invalid(format!("BaoStock error {:?}", fields.get(1))));
+        let refs: Vec<_> = fields.iter().map(String::as_str).collect();
+        return Err(classify_baostock_error(&refs));
     }
     Ok(fields)
 }
@@ -616,23 +695,7 @@ impl TcpBaoStockClient {
         let mut rows = Vec::new();
         for page in 1usize.. {
             let body = format!("{method}\x01anonymous\x01{page}\x01{size}\x01{args}");
-            let mut reconnect = false;
-            let f = retry(|| {
-                if reconnect && self.reconnect_enabled {
-                    // Close the previous socket first so reconnect stays within the per-IP cap.
-                    self.stream = Box::new(ClosedStream);
-                    self.stream = Box::new(Self::login()?);
-                }
-                reconnect = true;
-                if let Some(last) = self.last_query {
-                    thread::sleep(
-                        Duration::from_millis(BAOSTOCK_MIN_INTERVAL_MS)
-                            .saturating_sub(last.elapsed()),
-                    )
-                }
-                self.last_query = Some(Instant::now());
-                decode_baostock_frame(&exchange(&mut *self.stream, req, &body)?, resp)
-            })?;
+            let f = self.call(req, &body, |bytes| decode_baostock_frame(bytes, resp))?;
             if f.get(4).and_then(|s| s.parse().ok()) != Some(page) {
                 return Err(invalid("unexpected page number"));
             }
@@ -657,6 +720,9 @@ impl TcpBaoStockClient {
 }
 impl Drop for TcpBaoStockClient {
     fn drop(&mut self) {
+        if !self.connected {
+            return;
+        }
         let body = format!(
             "logout\x01anonymous\x01{}",
             chrono::Local::now().format("%Y%m%d%H%M%S%3f")

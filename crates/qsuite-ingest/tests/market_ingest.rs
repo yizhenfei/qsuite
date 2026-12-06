@@ -628,3 +628,71 @@ fn scheduler_prevents_head_of_line_blocking_and_reports_progress() {
     assert_eq!(events.len(), 7);
     assert_eq!(events.last().copied(), Some((7, 7, 6, 1, 0)));
 }
+
+#[test]
+fn baostock_session_expired_04_frame_reconnects() {
+    let expired = "00.9.10\x0104\x01000000001410001001\x01用户未登录\x014162113325<![CDATA[]]>\n"
+        .as_bytes()
+        .to_vec();
+    let initial = ScriptedStream::new(vec![Box::new(move |_| expired)]);
+    let reconnects = Arc::new(AtomicUsize::new(0));
+    let reconnects_cb = Arc::clone(&reconnects);
+    let mut client = TcpBaoStockClient::with_reconnector(initial, move || {
+        reconnects_cb.fetch_add(1, Ordering::SeqCst);
+        let row = r#"["2024-01-02","sh.600000","1","2","1","2","1","100","200","3","1","0"]"#;
+        let body = format!(
+            "0\x01success\x01query_history_k_data_plus\x01anonymous\x011\x012000\x01{{\"record\":[{row}]}}"
+        );
+        Ok(ScriptedStream::new(vec![Box::new(move |_| zipped(&body))]))
+    });
+    let bars = client
+        .query_daily_k(stock().security_id, d("2024-01-02"), d("2024-01-02"))
+        .unwrap();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(reconnects.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn baostock_corrupt_header_invalidates_stream_across_calls() {
+    let stale_initial = ScriptedStream::new(vec![
+        Box::new(|_| b"GARBAGE_DESYNC_STREAM".to_vec()),
+        Box::new(|_| panic!("broken stream must not be reused")),
+    ]);
+    let allow_reconnect = Arc::new(AtomicBool::new(false));
+    let allow_cb = Arc::clone(&allow_reconnect);
+    let mut client = TcpBaoStockClient::with_reconnector(stale_initial, move || {
+        if !allow_cb.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "busy").into());
+        }
+        let row = r#"["2024-01-02","sh.600000","1","2","1","2","1","100","200","3","1","0"]"#;
+        let body = format!(
+            "0\x01success\x01query_history_k_data_plus\x01anonymous\x011\x012000\x01{{\"record\":[{row}]}}"
+        );
+        Ok(ScriptedStream::new(vec![Box::new(move |_| zipped(&body))]))
+    });
+    assert!(matches!(
+        client.query_daily_k(stock().security_id, d("2024-01-02"), d("2024-01-02")),
+        Err(IngestError::Io(_))
+    ));
+    allow_reconnect.store(true, Ordering::SeqCst);
+    let bars = client
+        .query_daily_k(stock().security_id, d("2024-01-02"), d("2024-01-02"))
+        .unwrap();
+    assert_eq!(bars.len(), 1);
+}
+
+#[test]
+fn baostock_app_error_is_non_retryable_parse_error() {
+    let initial = ScriptedStream::new(vec![Box::new(|_| zipped("1\x01bad query"))]);
+    let reconnects = Arc::new(AtomicUsize::new(0));
+    let reconnects_cb = Arc::clone(&reconnects);
+    let mut client = TcpBaoStockClient::with_reconnector(initial, move || {
+        reconnects_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(ScriptedStream::new(vec![]))
+    });
+    let err = client
+        .query_daily_k(stock().security_id, d("2024-01-02"), d("2024-01-02"))
+        .unwrap_err();
+    assert!(matches!(err, IngestError::Parse { ref source, .. } if source == "baostock"));
+    assert_eq!(reconnects.load(Ordering::SeqCst), 0);
+}
