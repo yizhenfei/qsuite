@@ -67,6 +67,12 @@ fn refs(ids: impl IntoIterator<Item = SecurityId>) -> Vec<SecurityInfo> {
     refs.sort_by_key(|s| s.security_id);
     refs
 }
+fn active_codes(rows: &[IndexConstituent], day: &str) -> BTreeSet<SecurityId> {
+    rows.iter()
+        .filter(|row| row.is_active_on(d(day)))
+        .map(|row| row.security_id)
+        .collect()
+}
 #[test]
 fn wire_and_snapshots() {
     assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
@@ -335,6 +341,290 @@ fn historical_replacements_use_their_effective_dates_through_each_cutoff() {
     assert_eq!(
         active(&reconcile(&securities, d(dates[2])), d(dates[2])),
         codes(&[fourth_old, A])
+    );
+}
+
+#[test]
+fn baostock_stall_uses_future_observation_and_discards_stale_snapshots() {
+    let tmp = Temp::new("baostock-stall");
+    let mut audit = AuditLog::create(&tmp.0.logs_dir(), "test").unwrap();
+    let cal = calendar(&[
+        "2022-12-05",
+        "2022-12-12",
+        "2022-12-19",
+        "2022-12-30",
+        "2023-03-17",
+        "2023-03-20",
+    ]);
+    let frames = [
+        snap("2022-12-05", &[A, C]),
+        snap("2022-12-19", &[A, C, "600123.SH"]),
+        snap("2023-03-17", &[A, C]),
+        BaoStockSnapshot {
+            query_date: d("2023-03-21"),
+            ..snap("2023-03-20", &[B, C])
+        },
+    ];
+    for cutoff in ["2022-12-30", "2023-03-21"] {
+        let rows = reconcile_index_constituents(
+            id(),
+            csi300_list_date(),
+            &cal,
+            &refs(codes(&[A, B, C])),
+            &frames,
+            &[],
+            None,
+            &[],
+            d(cutoff),
+            Some(&mut audit),
+        )
+        .unwrap();
+        assert_eq!(active_codes(&rows, "2022-12-09"), codes(&[A, C]));
+        for day in ["2022-12-12", "2022-12-19", "2022-12-30", "2023-03-19"] {
+            if day <= cutoff {
+                assert_eq!(active_codes(&rows, day), codes(&[B, C]), "{cutoff}/{day}");
+            }
+        }
+        if cutoff == "2023-03-21" {
+            assert_eq!(active_codes(&rows, "2023-03-20"), codes(&[B, C]));
+        }
+    }
+    let events = fs::read_to_string(audit.path()).unwrap();
+    assert_eq!(
+        events.matches("baostock_effective_date_backdated").count(),
+        2
+    );
+    assert_eq!(
+        events
+            .matches(
+                "backdated BaoStock observation 2023-03-20 to official effective date 2022-12-12"
+            )
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn merger_replacement_keeps_300_members_through_year_end() {
+    let old = "000024.SZ".parse().unwrap();
+    let new = "001979.SZ".parse().unwrap();
+    let effective = d("2015-12-30");
+    let common: BTreeSet<SecurityId> = (600100..600399)
+        .map(|code| format!("{code}.SH").parse().unwrap())
+        .collect();
+    let mut securities = refs(common.iter().copied().chain([old, new]));
+    securities
+        .iter_mut()
+        .find(|s| s.security_id == old)
+        .unwrap()
+        .delist_date = Some(effective);
+    securities
+        .iter_mut()
+        .find(|s| s.security_id == new)
+        .unwrap()
+        .list_date = effective;
+    let cal = calendar(&[
+        "2015-12-28",
+        "2015-12-29",
+        "2015-12-30",
+        "2015-12-31",
+        "2016-01-04",
+    ]);
+    let outgoing: BTreeSet<_> = common.iter().copied().chain([old]).collect();
+    let incoming: BTreeSet<_> = common.iter().copied().chain([new]).collect();
+    let frames = [
+        BaoStockSnapshot {
+            codes: outgoing.clone(),
+            ..snap("2015-12-28", &[])
+        },
+        BaoStockSnapshot {
+            update_date: None,
+            codes: incoming.clone(),
+            ..snap("2016-01-04", &[])
+        },
+    ];
+    for cutoff in ["2015-12-31", "2016-01-04"] {
+        let rows = reconcile_index_constituents(
+            id(),
+            csi300_list_date(),
+            &cal,
+            &securities,
+            &frames,
+            &[],
+            None,
+            &[],
+            d(cutoff),
+            None,
+        )
+        .unwrap();
+        assert_eq!(active_codes(&rows, "2015-12-29"), outgoing);
+        assert_eq!(active_codes(&rows, "2015-12-30"), incoming);
+        assert_eq!(active_codes(&rows, "2015-12-31"), incoming);
+    }
+}
+
+#[test]
+fn weekly_observations_cover_fast_entries_and_consecutive_rebalances() {
+    let (old, new) = ("600849.SH", "601607.SH");
+    let fixtures: [(&str, &str, &[&str], &[&str]); 6] = [
+        (
+            "2007-05-29",
+            "2007-06-04",
+            &["601328.SH", "600472.SH", new],
+            &["601328.SH", "600472.SH", old],
+        ),
+        (
+            "2007-12-26",
+            "2008-01-02",
+            &["601328.SH", "600380.SH", new],
+            &["601328.SH", "600380.SH", old],
+        ),
+        (
+            "2008-01-02",
+            "2008-01-07",
+            &["600380.SH", B, new],
+            &["600380.SH", B, old],
+        ),
+        (
+            "2008-03-18",
+            "2008-03-24",
+            &["600380.SH", C, new],
+            &["600380.SH", C, old],
+        ),
+        (
+            "2025-03-04",
+            "2025-03-10",
+            &["601058.SH", new],
+            &["601058.SH", new],
+        ),
+        (
+            "2025-09-05",
+            "2025-09-08",
+            &["601298.SH", new],
+            &["601298.SH", new],
+        ),
+    ];
+    let prior = [A, "600472.SH", new];
+    let recode = d("2010-03-09");
+    let mut stock_codes = codes(&[A, old]);
+    let mut frames = vec![snap("2006-01-02", &prior)];
+    for (_, observed, observed_codes, _) in fixtures {
+        frames.push(snap(observed, observed_codes));
+        stock_codes.extend(codes(observed_codes));
+    }
+    let mut securities = refs(stock_codes);
+    for sec in &mut securities {
+        match sec.security_id.code() {
+            "600849" => sec.delist_date = Some(recode),
+            "601607" => sec.list_date = recode,
+            "601328" => sec.list_date = d("2007-05-15"),
+            "600380" => sec.list_date = d("2007-12-26"),
+            "600472" => sec.delist_date = Some(d("2007-12-26")),
+            "600001" => sec.delist_date = Some(d("2008-03-24")),
+            "601058" => sec.list_date = d("2025-03-04"),
+            "601298" => sec.list_date = d("2025-09-05"),
+            _ => {}
+        }
+    }
+    let cal = calendar(&[
+        "2005-04-08",
+        "2005-12-30",
+        "2006-01-04",
+        "2006-12-29",
+        "2007-05-28",
+        "2007-05-29",
+        "2007-06-01",
+        "2007-06-04",
+        "2007-12-25",
+        "2007-12-26",
+        "2007-12-31",
+        "2008-01-02",
+        "2008-01-07",
+        "2008-03-17",
+        "2008-03-18",
+        "2008-03-21",
+        "2008-03-24",
+        "2008-12-31",
+        "2010-03-08",
+        "2010-03-09",
+        "2025-03-03",
+        "2025-03-04",
+        "2025-03-10",
+        "2025-09-04",
+        "2025-09-05",
+        "2025-09-08",
+    ]);
+    let notices = [CsIndexNoticeAdjustment {
+        effective_date: d("2006-01-01"),
+        added: BTreeSet::new(),
+        removed: BTreeSet::new(),
+    }];
+    let reconcile = |cutoff, securities: &[SecurityInfo], frames: &[BaoStockSnapshot]| {
+        reconcile_index_constituents(
+            id(),
+            csi300_list_date(),
+            &cal,
+            securities,
+            frames,
+            &notices,
+            None,
+            &[],
+            d(cutoff),
+            None,
+        )
+        .unwrap()
+    };
+    let rows = reconcile("2025-09-08", &securities, &frames);
+    for (effective, _, _, expected) in fixtures {
+        assert_eq!(
+            active_codes(&rows, effective),
+            codes(expected),
+            "{effective}"
+        );
+        let early = reconcile(effective, &securities, &frames);
+        assert_eq!(
+            active_codes(&early, effective),
+            codes(expected),
+            "cutoff {effective}"
+        );
+    }
+    assert_eq!(active_codes(&rows, "2007-06-01"), codes(fixtures[0].3));
+    assert_eq!(active_codes(&rows, "2007-12-25"), codes(fixtures[0].3));
+    assert_eq!(active_codes(&rows, "2008-03-17"), codes(fixtures[2].3));
+    assert_eq!(active_codes(&rows, "2008-03-21"), codes(fixtures[3].3));
+    for day in [
+        "2005-12-30",
+        "2006-12-29",
+        "2007-12-26",
+        "2008-12-31",
+        "2010-03-08",
+    ] {
+        let active = active_codes(&rows, day);
+        assert!(active.contains(&old.parse().unwrap()), "{day}");
+        assert!(!active.contains(&new.parse().unwrap()), "{day}");
+    }
+    assert_eq!(
+        active_codes(&rows, "2010-03-09"),
+        codes(&["600380.SH", C, new])
+    );
+    frames[2].query_date = d("2008-01-01");
+    frames[2].update_date = Some(d("2007-12-31"));
+    for (day, expected) in [("2007-12-26", fixtures[1].3), ("2008-01-02", fixtures[2].3)] {
+        let early = reconcile(day, &securities, &frames);
+        assert_eq!(
+            active_codes(&early, day),
+            codes(expected),
+            "alternate observation on {day}"
+        );
+    }
+    securities
+        .iter_mut()
+        .find(|s| s.security_id.code() == "601298")
+        .unwrap()
+        .list_date = d("2025-09-08");
+    assert_eq!(
+        active_codes(&reconcile("2025-09-05", &securities, &frames), "2025-09-05"),
+        codes(fixtures[4].3)
     );
 }
 

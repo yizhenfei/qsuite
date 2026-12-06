@@ -30,6 +30,37 @@ const CSI300_ADJUSTMENTS: &[HistoricalAdjustment] = &[
          https://finance.people.com.cn/stock/n/2015/0520/c67815-27028827.html",
     ),
 ];
+const CSI300_BAOSTOCK_EFFECTIVE_SHIFTS: &[(&str, &str)] = &[
+    ("2006-07-24", "2006-07-19"),
+    ("2006-08-21", "2006-08-15"),
+    ("2006-11-13", "2006-11-10"),
+    ("2007-01-08", "2007-01-04"),
+    ("2007-01-29", "2007-01-23"),
+    ("2007-03-19", "2007-03-15"),
+    ("2007-05-21", "2007-05-18"),
+    ("2007-06-04", "2007-05-29"),
+    ("2007-10-29", "2007-10-23"),
+    ("2008-01-02", "2007-12-26"),
+    ("2008-01-07", "2008-01-02"),
+    ("2008-03-24", "2008-03-18"),
+    ("2008-07-07", "2008-07-01"),
+    ("2009-07-06", "2009-07-01"),
+    ("2010-07-05", "2010-07-01"),
+    ("2010-08-02", "2010-07-29"),
+    ("2011-01-10", "2011-01-04"),
+    ("2011-07-04", "2011-07-01"),
+    ("2011-08-29", "2011-08-23"),
+    ("2012-01-09", "2012-01-04"),
+    ("2013-01-07", "2013-01-04"),
+    ("2013-09-23", "2013-09-18"),
+    ("2016-01-04", "2015-12-30"),
+    ("2017-02-20", "2017-02-14"),
+    ("2021-07-19", "2021-06-15"),
+    ("2022-01-17", "2021-12-13"),
+    ("2023-03-20", "2022-12-12"),
+    ("2025-03-10", "2025-03-04"),
+    ("2025-09-08", "2025-09-05"),
+];
 
 fn rule(
     log: &mut Option<&mut AuditLog>,
@@ -320,6 +351,9 @@ pub fn reconcile_index_constituents(
             log,
         )?;
     }
+    let (old, new) = ("600849.SH".parse()?, "601607.SH".parse()?);
+    let recode = "2010-03-09".parse()?;
+    let mut shifted = BTreeSet::new();
     if index_id == crate::CSI300_INDEX_ID.parse()? {
         let parse =
             |codes: &str| -> Result<Codes, _> { codes.split(", ").map(str::parse).collect() };
@@ -370,9 +404,53 @@ pub fn reconcile_index_constituents(
             let name = "historical_constituent_effective_date";
             rule(&mut audit, key, name, detail)?;
         }
+        let mut frames: Vec<_> = baostock.iter().filter(|s| !s.codes.is_empty()).collect();
+        frames.sort_by_key(|s| s.query_date);
+        let observed: BTreeMap<_, _> = frames
+            .into_iter()
+            .map(|s| (s.update_date.unwrap_or(s.query_date), &s.codes))
+            .collect();
+        for &(mut observation, effective) in CSI300_BAOSTOCK_EFFECTIVE_SHIFTS {
+            if observation == "2008-01-02" && !observed.contains_key(&observation.parse()?) {
+                observation = "2007-12-31";
+            }
+            let (observation, effective) = (observation.parse()?, effective.parse()?);
+            let Some(&codes) = observed.get(&observation) else {
+                continue;
+            };
+            if effective <= list_date
+                || effective > cutoff_date
+                || !calendar.contains(effective)
+                || timeline.range(..effective).next_back().is_none()
+                || !codes.iter().all(|code| {
+                    by_id.get(code).is_some_and(|s| {
+                        s.list_date <= effective && s.delist_date.is_none_or(|end| effective < end)
+                    }) || (*code == new
+                        && effective < recode
+                        && by_id.get(&old).is_some_and(|s| s.list_date <= effective))
+                })
+            {
+                continue;
+            }
+            let stale: Vec<_> = timeline
+                .range(effective..=observation)
+                .map(|(&d, _)| d)
+                .collect();
+            for date in stale {
+                timeline.remove(&date);
+            }
+            timeline.insert(effective, codes.clone());
+            shifted.insert(effective);
+            rule(
+                &mut audit,
+                format!("{index_id}/{effective}"),
+                "baostock_effective_date_backdated",
+                format!(
+                    "backdated BaoStock observation {observation} to official effective date {effective}"
+                ),
+            )?;
+        }
     }
-    let (old, new) = ("600849.SH".parse()?, "601607.SH".parse()?);
-    let recode = "2010-03-09".parse()?;
     let prev = timeline.range(..recode).next_back();
     if let Some((_, ids)) = prev.filter(|_| recode <= cutoff_date) {
         let ids = ids.clone();
@@ -395,18 +473,8 @@ pub fn reconcile_index_constituents(
     if let Some(cs) = csindex_current.filter(|s| s.effective_date <= cutoff_date) {
         apply_current(&mut timeline, index_id, cs, &mut audit)?;
     }
-    for codes in timeline.values().chain(
-        baostock
-            .iter()
-            .filter(|s| s.query_date <= cutoff_date)
-            .map(|s| &s.codes),
-    ) {
-        if let Some(stock) = codes.iter().find(|s| {
-            !by_id.contains_key(s)
-                && !(**s == new && cutoff_date < recode && by_id.contains_key(&old))
-        }) {
-            return Err(invalid(format!("missing stock {stock} in SecurityInfo")));
-        }
+    if let Some(stock) = timeline.values().flatten().find(|s| !by_id.contains_key(s)) {
+        return Err(invalid(format!("missing stock {stock} in SecurityInfo")));
     }
     if timeline.is_empty() {
         return Err(invalid("no constituent snapshot through cutoff"));
@@ -418,7 +486,7 @@ pub fn reconcile_index_constituents(
         cutoff_date,
         calendar,
         &by_id,
-        timeline,
+        (timeline, shifted),
         &mut audit,
     )?;
     validate_index_constituents_against_refs(&rows, calendar, securities)?;
@@ -431,7 +499,7 @@ fn membership_intervals(
     cutoff_date: TradeDate,
     calendar: &TradingCalendar,
     by_id: &HashMap<SecurityId, &SecurityInfo>,
-    timeline: Timeline,
+    (timeline, shifted): (Timeline, BTreeSet<TradeDate>),
     audit: &mut Option<&mut AuditLog>,
 ) -> Result<Vec<IndexConstituent>, IngestError> {
     let on_or_after = |d| {
@@ -450,6 +518,7 @@ fn membership_intervals(
                 let delist = sec
                     .delist_date
                     .filter(|d| *d > start && d.days_since_epoch() <= date.days_since_epoch() + 10);
+                let delist = delist.filter(|d| *d <= date || !shifted.contains(&date));
                 let end = delist.or_else(|| on_or_after(date));
                 if let Some(d) = delist {
                     rule(
@@ -565,8 +634,22 @@ pub fn prepare_index_constituents_with_refs(
         let early_anchor =
             cutoff < first_bs && cache.data_path(&index_baostock_year_rel(id, 2006)).exists();
         if cutoff >= first_bs || early_anchor {
-            for year in sec.list_date.year().max(2006)..=cutoff.year().max(2006) {
-                let (bytes, meta) = cache.read_verified(&index_baostock_year_rel(id, year))?;
+            let cutoff_year = cutoff.year().max(2006);
+            let mut last_year = cutoff_year;
+            if id == crate::CSI300_INDEX_ID.parse()? {
+                for &(observed, effective) in CSI300_BAOSTOCK_EFFECTIVE_SHIFTS {
+                    let effective: TradeDate = effective.parse()?;
+                    if effective <= cutoff && calendar.contains(effective) {
+                        last_year = last_year.max(observed.parse::<TradeDate>()?.year());
+                    }
+                }
+            }
+            for year in sec.list_date.year().max(2006)..=last_year {
+                let rel = index_baostock_year_rel(id, year);
+                if year > cutoff_year && !cache.data_path(&rel).exists() {
+                    continue;
+                }
+                let (bytes, meta) = cache.read_verified(&rel)?;
                 let required_end = cutoff.min(TradeDate::from_ymd(year, 12, 31)?);
                 if let Some((_, end)) = meta.url.rsplit_once("&end=")
                     && end.parse::<TradeDate>()? < required_end
