@@ -188,6 +188,13 @@ pub fn resolve_delisting_arrangement_dates(
     let Some(start) = start_date else {
         return Ok(BTreeSet::new());
     };
+    if pre_start_suspension == 0
+        && bars.range(sec.list_date..start).rev().any(|(day, bar)| {
+            !bar.is_suspended() && bar.volume > 0 && calendar.dates().binary_search(day).is_ok()
+        })
+    {
+        return Ok(BTreeSet::new());
+    }
     if end <= cutoff {
         if trailing > 10
             || (end.to_ymd() >= (2020, 1, 1)

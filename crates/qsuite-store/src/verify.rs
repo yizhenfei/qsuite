@@ -630,6 +630,11 @@ fn limits_match(b: &DailyBar, sec: &SecurityInfo, tick: Decimal) -> Result<bool,
         Board::Main | Board::ChiNext if b.risk_status == RiskStatus::St && date < (2026, 7, 6) => {
             &[5]
         }
+        Board::Main | Board::ChiNext
+            if b.risk_status == RiskStatus::Normal && date >= (2007, 1, 8) =>
+        {
+            &[10, 5]
+        }
         Board::Main | Board::ChiNext => &[10],
         Board::Etf => &[10, 20],
         Board::Index => &[],

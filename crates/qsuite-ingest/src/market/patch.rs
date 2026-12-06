@@ -97,6 +97,14 @@ pub enum DelistingPatch {
 pub struct SecurityRegimePatch {
     pub unlimited_dates: BTreeMap<TradeDate, String>,
     pub delisting: Option<DelistingPatch>,
+    pub s_stock_5pct: Vec<SStock5Pct>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SStock5Pct {
+    pub start_date: TradeDate,
+    pub end_date: TradeDate,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -505,6 +513,8 @@ struct RawRegimePatchFile {
     #[serde(default)]
     delisting: Vec<RawDelistingPatch>,
     #[serde(default)]
+    s_stock_5pct: Vec<RawSStock5Pct>,
+    #[serde(default)]
     lifecycle: Vec<LifecyclePatch>,
     #[serde(default)]
     delisted_etf: Vec<RawDelistedEtf>,
@@ -526,6 +536,15 @@ struct RawDelistingPatch {
     #[serde(default)]
     no_arrangement: bool,
     entered: Option<bool>,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSStock5Pct {
+    security_id: String,
+    start_date: String,
+    end_date: String,
     reason: String,
 }
 
@@ -595,6 +614,25 @@ fn parse_regime_patches(src: &str) -> Result<MarketPatchSet> {
             return Err(invalid(format!("duplicate {ctx}")));
         }
         entry.delisting = Some(patch);
+    }
+
+    for item in parsed.s_stock_5pct {
+        let id: SecurityId = item.security_id.parse()?;
+        infer_stock_board(id)?;
+        let ctx = format!("regime.s_stock_5pct[{id}]");
+        let reason = require_reason(&ctx, &item.reason)?;
+        let start_date: TradeDate = item.start_date.parse()?;
+        let end_date: TradeDate = item.end_date.parse()?;
+        if start_date > end_date || start_date.to_ymd() < (2007, 1, 8) {
+            return Err(invalid(format!(
+                "{ctx} has invalid interval {start_date}..{end_date}"
+            )));
+        }
+        out.entry(id).or_default().s_stock_5pct.push(SStock5Pct {
+            start_date,
+            end_date,
+            reason,
+        });
     }
 
     for patch in parsed.lifecycle {

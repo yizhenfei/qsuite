@@ -45499,7 +45499,21 @@ reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交�
 
 [[override]]
 security_id = "600898.SH"
+trade_date = "2007-04-24"
+pre_close = "9.33"
+open = "9.37"
+high = "9.37"
+low = "9.03"
+close = "9.03"
+volume = 4368416
+amount = "39827926"
+trade_status = "Trading"
+reason = "当日实际正常交易但 BaoStock 误记为停牌冻结空行，按上交所官方日线与搜狐历史行情还原真实四价与成交量额"
+
+[[override]]
+security_id = "600898.SH"
 trade_date = "2007-04-25"
+pre_close = "9.03"
 open = "9"
 high = "9.38"
 low = "8.8"

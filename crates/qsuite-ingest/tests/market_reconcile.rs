@@ -249,9 +249,8 @@ reason = "align d2 after dropping d1"
         ..stock()
     };
     let mut delist_bao = Vec::new();
-    // 5 normal traded days (indices 0..5), 15 delisting traded days (5..20), 5 trailing suspended days (20..25)
     for (idx, &dt) in all_dates.iter().enumerate() {
-        if idx < 20 {
+        if idx < 20 && idx != 4 {
             delist_bao.push(raw(dt));
         } else {
             delist_bao.push(RawMarketBar {
@@ -589,7 +588,7 @@ fn delisting_first_trade_and_szse_average() {
     bars[3].high = n("11.22");
     bars[3].low = n("8.82");
     let rows = calculate_price_limits(&sec, &bars, &BTreeSet::new(), None).unwrap();
-    assert!(!rows[2].has_price_limit);
+    assert!(rows[2].has_price_limit);
     assert_eq!(rows[3].limit_up, n("11.22"));
     assert_eq!(rows[3].limit_down, n("8.82"));
     bars[3].multi_source_confirmed = false;
@@ -597,6 +596,178 @@ fn delisting_first_trade_and_szse_average() {
     bars[3].multi_source_confirmed = true;
     bars[3].high = n("11.23");
     assert!(calculate_price_limits(&sec, &bars, &BTreeSet::new(), None).is_err());
+}
+
+#[test]
+fn delisting_day_one_depends_on_board_date_and_traded_session_count() {
+    for (board, first, sessions, expected) in [
+        (Board::Main, "2017-07-17", 30, Some((11, 9))),
+        (Board::ChiNext, "2020-08-24", 30, Some((12, 8))),
+        (Board::Star, "2020-12-31", 15, Some((12, 8))),
+        (Board::Main, "2020-12-31", 15, Some((11, 9))),
+        (Board::Main, "2021-01-01", 15, None),
+        (Board::Main, "2021-03-29", 30, Some((11, 9))),
+        (Board::Main, "2022-05-05", 30, Some((11, 9))),
+        (Board::ChiNext, "2022-05-05", 30, Some((12, 8))),
+        (Board::Main, "2022-06-13", 15, None),
+    ] {
+        let sec = SecuritySeed { board, ..stock() };
+        let first = d(first);
+        let day =
+            |offset| TradeDate::from_days_since_epoch(first.days_since_epoch() + offset).unwrap();
+        let mut bars = vec![
+            clean(day(-2), 10.into()),
+            CleanMarketBar {
+                risk_status: RiskStatus::Delisting,
+                trade_status: TradeStatus::Suspended,
+                volume: 0,
+                amount: Decimal::ZERO,
+                ..clean(day(-1), 10.into())
+            },
+        ];
+        bars.extend((0..sessions).map(|offset| CleanMarketBar {
+            risk_status: RiskStatus::Delisting,
+            ..clean(day(offset), 10.into())
+        }));
+        let rows = calculate_price_limits(&sec, &bars, &BTreeSet::new(), None).unwrap();
+        assert!(rows[1].has_price_limit);
+        assert!(rows[3..].iter().all(|row| row.has_price_limit));
+        assert_eq!(
+            rows[2].has_price_limit,
+            expected.is_some(),
+            "{board:?} {first}"
+        );
+        let (up, down) = expected.unwrap_or_default();
+        assert_eq!(
+            (rows[2].limit_up, rows[2].limit_down),
+            (up.into(), down.into())
+        );
+        let consolidation =
+            calculate_price_limits(&sec, &bars[1..], &BTreeSet::new(), None).unwrap();
+        assert_eq!(consolidation, rows[1..]);
+    }
+}
+
+#[test]
+fn verified_s_stock_intervals_restore_frozen_bar_and_price_limits() {
+    let patches = MarketPatchSet::embedded().unwrap();
+    let dates = ["2007-04-23", "2007-04-24", "2007-04-25"].map(d);
+    let [prior, frozen, next] = dates;
+    let sec = SecuritySeed {
+        security_id: "600898.SH".parse().unwrap(),
+        list_date: prior,
+        ..stock()
+    };
+    let regime = patches.regime(sec.security_id).unwrap();
+    let calendar = TradingCalendar::new(dates.into()).unwrap();
+    let raw_rows = [
+        RawMarketBar {
+            pre_close: Some(n("9.29")),
+            open: n("9.29"),
+            high: n("9.49"),
+            low: n("9.10"),
+            close: n("9.33"),
+            volume: 3721514,
+            amount: Some(34564857.into()),
+            ..raw(prior)
+        },
+        RawMarketBar {
+            pre_close: Some(n("9.33")),
+            volume: 0,
+            amount: Some(Decimal::ZERO),
+            trade_status: Some(TradeStatus::Suspended),
+            ..raw(frozen)
+        },
+    ];
+    let clean_rows = build_security_daily_bars(
+        &sec,
+        &calendar,
+        next,
+        &raw_rows,
+        &[],
+        patches.daily_bar(sec.security_id),
+        Some(regime),
+        None,
+        None,
+    )
+    .unwrap();
+    let rows = calculate_price_limits_with_s_ranges(
+        &sec,
+        &clean_rows,
+        &BTreeSet::new(),
+        &regime.s_stock_5pct,
+        None,
+    )
+    .unwrap();
+    for (row, date, pre_close, up, down) in [
+        (&rows[1], frozen, "9.33", "9.80", "8.86"),
+        (&rows[2], next, "9.03", "9.48", "8.58"),
+    ] {
+        assert_eq!(row.trade_date, date);
+        assert_eq!(row.trade_status, TradeStatus::Trading);
+        assert_eq!(row.risk_status, RiskStatus::Normal);
+        assert!(row.has_price_limit);
+        assert_eq!(row.pre_close, n(pre_close));
+        assert_eq!((row.limit_up, row.limit_down), (n(up), n(down)));
+    }
+    assert_eq!(rows[1].close, n("9.03"));
+    assert_eq!(rows[1].volume, 4368416);
+    assert_eq!(rows[1].amount, 39827926.into());
+}
+
+#[test]
+fn s_stock_regime_patch_validates_and_limits_inclusive_normal_sessions() {
+    let parse = |id, start, end, reason| {
+        MarketPatchSet::from_toml_strs(
+            "",
+            "",
+            &format!(
+                "[[s_stock_5pct]]\nsecurity_id = \"{id}\"\nstart_date = \"{start}\"\nend_date = \"{end}\"\nreason = \"{reason}\""
+            ),
+        )
+    };
+    for (id, start, end, reason) in [
+        ("510300.SH", "2007-01-08", "2007-01-09", "fixture"),
+        ("invalid", "2007-01-08", "2007-01-09", "fixture"),
+        ("600000.SH", "2007-01-08", "2007-01-09", " "),
+        ("600000.SH", "2007-01-07", "2007-01-09", "fixture"),
+        ("600000.SH", "2007-01-09", "2007-01-08", "fixture"),
+    ] {
+        assert!(parse(id, start, end, reason).is_err());
+    }
+    let patches = parse("600000.SH", "2007-01-08", "2007-01-10", "fixture").unwrap();
+    let sec = SecuritySeed {
+        is_recode_continuation: true,
+        ..stock()
+    };
+    let regime = patches.regime(sec.security_id).unwrap();
+    let bars = [
+        clean(d("2007-01-05"), 10.into()),
+        clean(d("2007-01-08"), 10.into()),
+        CleanMarketBar {
+            risk_status: RiskStatus::Delisting,
+            ..clean(d("2007-01-09"), 10.into())
+        },
+        clean(d("2007-01-10"), 10.into()),
+        clean(d("2007-01-11"), 10.into()),
+    ];
+    let rows = calculate_price_limits_with_s_ranges(
+        &sec,
+        &bars,
+        &BTreeSet::new(),
+        &regime.s_stock_5pct,
+        None,
+    )
+    .unwrap();
+    for (row, (up, down)) in rows.iter().zip([
+        ("11", "9"),
+        ("10.5", "9.5"),
+        ("11", "9"),
+        ("10.5", "9.5"),
+        ("11", "9"),
+    ]) {
+        assert_eq!((row.limit_up, row.limit_down), (n(up), n(down)));
+    }
 }
 #[test]
 fn build_verify_and_incremental_freeze() {
@@ -935,6 +1106,81 @@ fn delistings_without_an_arrangement() {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[test]
+fn continuous_merger_trading_and_par_value_delisting_preserve_risk_status() {
+    let patches = MarketPatchSet::embedded().unwrap();
+    for id in ["601299.SH", "600005.SH", "600317.SH"] {
+        assert!(matches!(
+            patches.regime(id.parse().unwrap()).unwrap().delisting,
+            Some(DelistingPatch::NoArrangement { .. })
+        ));
+    }
+    let transition = patches.regime("002260.SZ".parse().unwrap()).unwrap();
+    assert!(matches!(
+        transition.delisting,
+        Some(DelistingPatch::StartDate { start_date, .. }) if start_date == d("2022-05-05")
+    ));
+    for (id, list, end, price, risk) in [
+        (
+            "601299.SH",
+            "2015-04-01",
+            "2015-05-20",
+            "10",
+            RiskStatus::Normal,
+        ),
+        (
+            "600000.SH",
+            "2024-06-01",
+            "2024-06-16",
+            "0.80",
+            RiskStatus::St,
+        ),
+    ] {
+        let list_date = d(list);
+        let end = d(end);
+        let sec = SecuritySeed {
+            security_id: id.parse().unwrap(),
+            list_date,
+            delist_date: Some(end),
+            ..stock()
+        };
+        let dates: Vec<_> = std::iter::successors(Some(list_date), |day| day.next_day().ok())
+            .take_while(|day| *day < end)
+            .collect();
+        let price = n(price);
+        let raw_rows: Vec<_> = dates
+            .iter()
+            .map(|&day| RawMarketBar {
+                pre_close: Some(price),
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+                amount: Some(price * Decimal::from(100)),
+                is_st: Some(risk == RiskStatus::St),
+                ..raw(day)
+            })
+            .collect();
+        let calendar = TradingCalendar::new(dates.clone()).unwrap();
+        for patch in [None, patches.regime(sec.security_id)] {
+            let rows = build_security_daily_bars(
+                &sec,
+                &calendar,
+                end,
+                &raw_rows,
+                &[],
+                None,
+                patch,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), dates.len());
+            assert!(rows.iter().all(|row| row.risk_status == risk));
+        }
     }
 }
 

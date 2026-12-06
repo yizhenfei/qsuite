@@ -21,6 +21,63 @@ fn full_snapshot_invariants() {
 }
 
 #[test]
+fn snapshot_verifies_normal_s_stock_limits_from_2007_01_08() {
+    use qsuite_core::*;
+    use qsuite_store::{DataStore, SnapshotTables};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let before = "2007-01-05".parse().unwrap();
+    let effective = "2007-01-08".parse().unwrap();
+    let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, before, effective]).unwrap();
+    let id = "000001.SZ".parse().unwrap();
+    let securities = [SecurityInfo::stock(id, Board::Main, "fixture", before, None).unwrap()];
+    let industry = [SecurityIndustry {
+        security_id: id,
+        in_date: before,
+        out_date: None,
+        sector: "金融".into(),
+        industry: "银行".into(),
+    }];
+    let bar = |date, up, down| DailyBar {
+        security_id: id,
+        trade_date: date,
+        pre_close: Decimal::TEN,
+        open: Decimal::TEN,
+        high: Decimal::TEN,
+        low: Decimal::TEN,
+        close: Decimal::TEN,
+        volume: 100,
+        amount: 1000.into(),
+        trade_status: TradeStatus::Trading,
+        risk_status: RiskStatus::Normal,
+        has_price_limit: true,
+        limit_up: Decimal::new(up, 1),
+        limit_down: Decimal::new(down, 1),
+    };
+    let previous = store.publish_trading_calendar(&calendar).unwrap();
+    let publish = |previous, rows| {
+        store.publish_snapshot(
+            previous,
+            SnapshotTables {
+                calendar: &calendar,
+                securities: &securities,
+                index: None,
+                industry: Some(&industry),
+                actions: &[],
+                bars_by_year: &[(2007, rows)].into(),
+            },
+            true,
+        )
+    };
+    let five_pct = bar(effective, 105, 95);
+    let manifest = publish(&previous, vec![bar(before, 110, 90), five_pct.clone()]).unwrap();
+    store.verify_all().unwrap();
+    let error = publish(&manifest, vec![bar(before, 105, 95), five_pct]).unwrap_err();
+    assert!(error.to_string().contains("price_limit_rule"));
+}
+
+#[test]
 fn csi300_daily_membership_bounds() {
     use qsuite_core::IndexConstituent;
     use qsuite_store::{hash_and_size_file, write_index_constituent_parquet};

@@ -86,7 +86,10 @@ impl BaoStockTransport for Bao {
             .iter()
             .filter(|s| (start..=end).contains(&date(s)))
             .map(|s| {
-                let suspended = id.code() == "600000" && *s == "2026-06-29";
+                let suspended = matches!(
+                    (id.code(), *s),
+                    ("600000", "2026-06-29") | ("600001", "2006-01-04")
+                );
                 let volume = if suspended { 0 } else { 100 };
                 let p: Decimal = price(id.code(), s).parse().unwrap();
                 BaoStockDailyBar {

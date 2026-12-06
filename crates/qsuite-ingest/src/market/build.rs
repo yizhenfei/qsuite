@@ -395,7 +395,16 @@ pub fn prepare_market_tables_with_patches(
         let action_count = sec_actions.len();
         actions.extend(sec_actions);
         let unlim = raw.unlimited_dates(cutoff_date, audit.as_deref_mut())?;
-        for bar in calculate_price_limits(&sec, &bars, &unlim, audit.as_deref_mut())? {
+        let s_ranges = patches
+            .regime(sec.security_id)
+            .map_or(&[][..], |patch| patch.s_stock_5pct.as_slice());
+        for bar in calculate_price_limits_with_s_ranges(
+            &sec,
+            &bars,
+            &unlim,
+            s_ranges,
+            audit.as_deref_mut(),
+        )? {
             if !frozen.contains(&bar.trade_date.year()) {
                 years.entry(bar.trade_date.year()).or_default().push(bar);
             }

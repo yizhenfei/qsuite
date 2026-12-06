@@ -6,6 +6,16 @@ pub fn calculate_price_limits(
     sec: &SecuritySeed,
     bars: &[CleanMarketBar],
     unlimited_special_dates: &BTreeSet<TradeDate>,
+    audit: Option<&mut AuditLog>,
+) -> Result<Vec<DailyBar>> {
+    calculate_price_limits_with_s_ranges(sec, bars, unlimited_special_dates, &[], audit)
+}
+
+pub fn calculate_price_limits_with_s_ranges(
+    sec: &SecuritySeed,
+    bars: &[CleanMarketBar],
+    unlimited_special_dates: &BTreeSet<TradeDate>,
+    s_stock_5pct: &[SStock5Pct],
     mut audit: Option<&mut AuditLog>,
 ) -> Result<Vec<DailyBar>> {
     let listing = sec.list_date.to_ymd();
@@ -18,15 +28,23 @@ pub fn calculate_price_limits(
     };
     let mut trading_days = 0;
     let mut delisting_trades = 0;
+    let mut total_delisting_trades = 0;
     let mut rows = Vec::with_capacity(bars.len());
-    for b in bars {
+    for (index, b) in bars.iter().enumerate() {
         let date = b.trade_date.to_ymd();
         let trading = b.trade_status == TradeStatus::Trading;
         trading_days += usize::from(trading);
         if b.risk_status != RiskStatus::Delisting {
-            delisting_trades = 0
-        } else if trading {
-            delisting_trades += 1;
+            delisting_trades = 0;
+        } else {
+            if index == 0 || bars[index - 1].risk_status != RiskStatus::Delisting {
+                total_delisting_trades = bars[index..]
+                    .iter()
+                    .take_while(|bar| bar.risk_status == RiskStatus::Delisting)
+                    .filter(|bar| bar.trade_status == TradeStatus::Trading)
+                    .count();
+            }
+            delisting_trades += usize::from(trading);
         }
         let special_date = unlimited_special_dates.contains(&b.trade_date);
         let key = format!("{} {}", sec.security_id, b.trade_date);
@@ -39,11 +57,14 @@ pub fn calculate_price_limits(
                 b.trade_date,
             )?
         }
+        let unrestricted_delisting =
+            delisting_trades == 1 && date >= (2021, 1, 1) && total_delisting_trades <= 15;
         let unrestricted = date < (1996, 12, 16)
             || special_date
             || (sec.security_type == SecurityType::Stock
                 && trading
-                && (trading_days <= ipo_days || delisting_trades == 1));
+                && (unrestricted_delisting
+                    || (b.risk_status != RiskStatus::Delisting && trading_days <= ipo_days)));
         let (mut upper, mut lower) = (Decimal::ZERO, Decimal::ZERO);
         if !unrestricted {
             let pct = match sec.board {
@@ -52,6 +73,15 @@ pub fn calculate_price_limits(
                 Board::Etf if sec.is_limit_20_etf => 20,
                 Board::Main | Board::ChiNext
                     if b.risk_status == RiskStatus::St && date < (2026, 7, 6) =>
+                {
+                    5
+                }
+                Board::Main | Board::ChiNext
+                    if b.risk_status == RiskStatus::Normal
+                        && date >= (2007, 1, 8)
+                        && s_stock_5pct.iter().any(|range| {
+                            (range.start_date..=range.end_date).contains(&b.trade_date)
+                        }) =>
                 {
                     5
                 }

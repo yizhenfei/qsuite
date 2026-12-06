@@ -1,7 +1,7 @@
 use clap::Parser;
 use qdata::Cli;
 use qsuite_core::*;
-use qsuite_ingest::{HttpClient, HttpConfig};
+use qsuite_ingest::{HttpClient, HttpConfig, RawCache};
 use qsuite_store::DataStore;
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -61,6 +61,14 @@ fn offline_v1_lifecycle() {
         text
     };
     run(&["fetch", "--until", "2026-12-31"]);
+    RawCache::new(store.raw_dir())
+        .write(
+            "market/risk_history/notice/600001.SH.html",
+            "fixture",
+            200,
+            "自2025年8月25日起进入退市整理期".as_bytes(),
+        )
+        .unwrap();
     run(&["build", "--until", "2026-12-31"]);
     run(&["verify"]);
     let status = run(&["status"]);
@@ -129,6 +137,8 @@ fn offline_v1_lifecycle() {
         .iter()
         .filter(|b| b.risk_status == RiskStatus::Delisting)
         .collect();
+    assert_eq!(arrangement.len(), 2);
+    assert_eq!(arrangement[0].trade_date, date("2025-08-25"));
     assert!(!arrangement[0].has_price_limit);
     assert_eq!(
         (arrangement[1].limit_down, arrangement[1].limit_up),
