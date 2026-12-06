@@ -6,7 +6,7 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -438,7 +438,7 @@ fn build_verify_and_incremental_freeze() {
     };
     let ctx = MarketFetchContext {
         http: &http,
-        baostock: Mutex::new(&mut bao),
+        baostock: qsuite_ingest::BaoStockPool::single(&mut bao),
         cache: &cache,
         cutoff_date: end,
         force: false,

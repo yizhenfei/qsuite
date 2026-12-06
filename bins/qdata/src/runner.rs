@@ -477,20 +477,33 @@ fn market_fetch(
         out,
         format_args!("[fetch] market cutoff={date} securities={}", seeds.len()),
     )?;
-    let mut bao: Box<dyn BaoStockTransport> = if market_needs_baostock(&cache, &seeds, date, force)
-    {
+    let mut config = BatchConfig::default();
+    let host = qsuite_ingest::BAOSTOCK_HOST;
+    let limit = config.source_limits.get(host).copied().unwrap_or(1);
+    let target = seeds
+        .iter()
+        .filter(|seed| market_needs_baostock(&cache, std::slice::from_ref(*seed), date, force))
+        .take(limit)
+        .count();
+    let mut clients: Vec<Box<dyn BaoStockTransport>> = Vec::new();
+    if target > 0 {
         log_progress(out, format_args!("[fetch] market connecting baostock"))?;
-        factory()?
+        clients.push(factory()?);
+        for _ in 1..target {
+            let Ok(client) = factory() else { break };
+            clients.push(client);
+        }
     } else {
-        Box::new(CachedBao)
-    };
+        clients.push(Box::new(CachedBao));
+    }
+    config.source_limits.insert(host.into(), clients.len());
     let ctx = MarketFetchContext {
         http,
-        baostock: Mutex::new(bao.as_mut()),
+        baostock: qsuite_ingest::BaoStockPool::owned(clients),
         cache: &cache,
         cutoff_date: date,
         force,
-        config: &BatchConfig::default(),
+        config: &config,
         cancel_flag: Default::default(),
     };
     let (ctx_ref, seeds_ref) = (&ctx, seeds.as_slice());

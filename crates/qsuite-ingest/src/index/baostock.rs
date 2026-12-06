@@ -300,6 +300,89 @@ fn exchange(stream: &mut dyn ReadWrite, kind: &str, body: &str) -> Result<Vec<u8
     }
     Ok(bytes)
 }
+fn parse_err(source: &str, detail: impl Into<String>) -> IngestError {
+    IngestError::Parse {
+        source: source.into(),
+        detail: detail.into(),
+    }
+}
+
+fn parse_daily_row(
+    code: SecurityId,
+    r: &[String],
+) -> Result<Option<BaoStockDailyBar>, IngestError> {
+    let [
+        date,
+        symbol,
+        open,
+        high,
+        low,
+        close,
+        pre,
+        vol,
+        amount,
+        adjust,
+        status,
+        st,
+    ] = r
+    else {
+        return Err(parse_err("baostock_daily", "invalid daily row"));
+    };
+    if symbol != &bs_code(code) || adjust != "3" {
+        return Err(parse_err("baostock_daily", "unexpected daily series"));
+    }
+    if [open, high, low, close, pre]
+        .iter()
+        .all(|v| v.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    let flag = |v: &str| match v {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(parse_err("baostock_daily", "invalid status flag")),
+    };
+    let suspended = !flag(status)?;
+    let pre_close = parse_decimal_exact(pre)?;
+    let price = |v: &str| {
+        if suspended && v.trim().is_empty() {
+            Ok(pre_close)
+        } else {
+            parse_decimal_exact(v)
+        }
+    };
+    let (open, high, low, close) = (price(open)?, price(high)?, price(low)?, price(close)?);
+    let flat_prices = [open, high, low, close].iter().all(|v| *v == pre_close);
+    let empty_vol_amt = vol.trim().is_empty() && amount.trim().is_empty();
+    let suspended = suspended || (empty_vol_amt && flat_prices);
+    let volume = if suspended && vol.trim().is_empty() {
+        0
+    } else {
+        vol.parse()
+            .map_err(|_| parse_err("baostock_daily", "invalid volume"))?
+    };
+    let amount = if suspended && amount.trim().is_empty() {
+        Decimal::ZERO
+    } else {
+        parse_decimal_exact(amount)?
+    };
+    Ok(Some(BaoStockDailyBar {
+        trade_date: date.parse()?,
+        pre_close,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        amount,
+        trade_status: if suspended {
+            TradeStatus::Suspended
+        } else {
+            TradeStatus::Trading
+        },
+        is_st: flag(st)?,
+    }))
+}
 fn retry<T>(mut op: impl FnMut() -> Result<T, IngestError>) -> Result<T, IngestError> {
     for n in 1..=3 {
         match op() {
@@ -380,69 +463,7 @@ impl BaoStockTransport for TcpBaoStockClient {
         self.pages(
             ("95", "96", "query_history_k_data_plus", 2000),
             &args,
-            |r, _| {
-                let [
-                    date,
-                    symbol,
-                    open,
-                    high,
-                    low,
-                    close,
-                    pre,
-                    vol,
-                    amount,
-                    adjust,
-                    status,
-                    st,
-                ] = r
-                else {
-                    return Err(invalid("invalid daily row"));
-                };
-                if symbol != &bs_code(code) || adjust != "3" {
-                    return Err(invalid("unexpected daily series"));
-                }
-                let flag = |v: &str| match v {
-                    "0" => Ok(false),
-                    "1" => Ok(true),
-                    _ => Err(invalid("invalid status flag")),
-                };
-                let trade_status = if flag(status)? {
-                    TradeStatus::Trading
-                } else {
-                    TradeStatus::Suspended
-                };
-                let pre_close = parse_decimal_exact(pre)?;
-                let suspended = trade_status == TradeStatus::Suspended;
-                let price = |v: &str| {
-                    if suspended && v.trim().is_empty() {
-                        Ok(pre_close)
-                    } else {
-                        parse_decimal_exact(v)
-                    }
-                };
-                let volume = if suspended && vol.trim().is_empty() {
-                    0
-                } else {
-                    vol.parse().map_err(|_| invalid("invalid volume"))?
-                };
-                let amount = if suspended && amount.trim().is_empty() {
-                    Decimal::ZERO
-                } else {
-                    parse_decimal_exact(amount)?
-                };
-                Ok(BaoStockDailyBar {
-                    trade_date: date.parse()?,
-                    pre_close,
-                    open: price(open)?,
-                    high: price(high)?,
-                    low: price(low)?,
-                    close: price(close)?,
-                    volume,
-                    amount,
-                    trade_status,
-                    is_st: flag(st)?,
-                })
-            },
+            |r, _| parse_daily_row(code, r),
         )
     }
     fn query_dividend(
@@ -459,7 +480,12 @@ impl BaoStockTransport for TcpBaoStockClient {
                         .position(|s| s.eq_ignore_ascii_case(key))
                         .and_then(|i| r.get(i))
                         .map(String::as_str)
-                        .ok_or_else(|| invalid(format!("missing dividend column {key}")))
+                        .ok_or_else(|| {
+                            parse_err(
+                                "baostock_dividend",
+                                format!("missing dividend column {key}"),
+                            )
+                        })
                 };
                 let date = |key| crate::parse_date_opt(field(key)?);
                 let dec = |key| -> Result<Decimal, IngestError> {
@@ -471,9 +497,9 @@ impl BaoStockTransport for TcpBaoStockClient {
                     })
                 };
                 if field("code")? != bs_code(code) {
-                    return Err(invalid("dividend security mismatch"));
+                    return Err(parse_err("baostock_dividend", "dividend security mismatch"));
                 }
-                Ok(BaoStockDividendRow {
+                Ok(Some(BaoStockDividendRow {
                     security_id: code,
                     pre_notice_date: date("dividPreNoticeDate")?,
                     agm_date: date("dividAgmPumDate")?,
@@ -487,7 +513,7 @@ impl BaoStockTransport for TcpBaoStockClient {
                     cash_div_note: field("dividCashStock")?.into(),
                     bonus_note: field("dividStocksPs")?.into(),
                     reserve_to_stock_per_share: dec("dividReserveToStockPs")?,
-                })
+                }))
             },
         )
     }
@@ -495,7 +521,7 @@ impl BaoStockTransport for TcpBaoStockClient {
         &mut self,
         code: Option<SecurityId>,
     ) -> Result<Vec<BaoStockIndustryRow>, IngestError> {
-        let rows = self.pages(
+        self.pages(
             ("59", "60", "query_stock_industry", 2000),
             &format!("{}\x01", code.map(bs_code).unwrap_or_default()),
             |r, _| {
@@ -514,8 +540,7 @@ impl BaoStockTransport for TcpBaoStockClient {
                     classification: classification.clone(),
                 }))
             },
-        )?;
-        Ok(rows.into_iter().flatten().collect())
+        )
     }
 }
 pub(crate) fn bs_code(id: SecurityId) -> String {
@@ -565,7 +590,7 @@ impl TcpBaoStockClient {
         &mut self,
         (req, resp, method, size): (&str, &str, &str, usize),
         args: &str,
-        mut parse: impl FnMut(&[String], &[&str]) -> Result<T, IngestError>,
+        mut parse: impl FnMut(&[String], &[&str]) -> Result<Option<T>, IngestError>,
     ) -> Result<Vec<T>, IngestError> {
         #[derive(Deserialize)]
         struct Records {
@@ -600,7 +625,9 @@ impl TcpBaoStockClient {
             let count = records.record.len();
             let cols: Vec<_> = f.last().unwrap().split(',').map(str::trim).collect();
             for r in records.record {
-                rows.push(parse(&r, &cols)?)
+                if let Some(row) = parse(&r, &cols)? {
+                    rows.push(row);
+                }
             }
             if count < size {
                 break;
@@ -676,4 +703,48 @@ pub fn fetch_baostock_year_snapshots(
         .into_values()
         .filter(|s| !nonempty || !s.codes.is_empty())
         .collect())
+}
+
+#[cfg(test)]
+mod dirty_rows {
+    use super::*;
+
+    fn parse(row: &str) -> Result<Option<BaoStockDailyBar>, IngestError> {
+        let fields: Vec<String> = row.split(',').map(str::to_owned).collect();
+        let code = format!("{}.SZ", &fields[1][3..]).parse()?;
+        parse_daily_row(code, &fields)
+    }
+
+    #[test]
+    fn skips_placeholder_between_valid_rows() {
+        let rows = [
+            "2018-12-25,sz.000022,3,3,3,3,3,1,3,3,1,0",
+            "2018-12-26,sz.000022,,,,,,,,3,0,0",
+            "2018-12-27,sz.000022,3,3,3,3,3,1,3,3,1,0",
+        ];
+        let dates: Vec<_> = rows
+            .into_iter()
+            .filter_map(|r| parse(r).unwrap())
+            .map(|row| row.trade_date.to_string())
+            .collect();
+        assert_eq!(dates, ["2018-12-25", "2018-12-27"]);
+    }
+
+    #[test]
+    fn normalizes_flat_row_with_missing_turnover() {
+        let row = parse("1995-02-07,sz.001872,3.6200,3.6200,3.6200,3.6200,3.6200,,,3,1,0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (row.trade_status, row.volume, row.amount),
+            (TradeStatus::Suspended, 0, Decimal::ZERO)
+        );
+    }
+
+    #[test]
+    fn rejects_nonflat_trading_row_without_volume() {
+        assert!(
+            matches!(parse("1995-02-07,sz.001872,3,4,3,4,3,,,3,1,0"), Err(IngestError::Parse { source, .. }) if source == "baostock_daily")
+        );
+    }
 }

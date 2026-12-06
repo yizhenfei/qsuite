@@ -27,3 +27,5 @@ pub use market::*;
 
 pub mod industry;
 pub use industry::*;
+
+pub use market::{BAOSTOCK_MAX_CONCURRENCY, BaoStockPool};

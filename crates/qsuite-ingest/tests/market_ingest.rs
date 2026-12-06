@@ -64,6 +64,7 @@ fn stock() -> SecuritySeed {
 }
 fn config() -> BatchConfig {
     BatchConfig {
+        source_limits: BatchConfig::default().source_limits,
         workers: 2,
         source_intervals: BTreeMap::new(),
         max_retries: 1,
@@ -348,7 +349,7 @@ fn interrupted_cache_resume_and_risk_archives() {
     let ctx = MarketFetchContext {
         http: &http,
         cache: &cache,
-        baostock: Mutex::new(&mut bao),
+        baostock: qsuite_ingest::BaoStockPool::single(&mut bao),
         cutoff_date: d("2024-12-31"),
         force: false,
         config: &config,
@@ -527,7 +528,7 @@ fn delisted_etf_backup_integrity_and_force() {
     let mut ctx = MarketFetchContext {
         http: &http,
         cache: &cache,
-        baostock: Mutex::new(&mut bao),
+        baostock: qsuite_ingest::BaoStockPool::single(&mut bao),
         cutoff_date: d("2024-01-01"),
         force: false,
         config: &config,
@@ -576,6 +577,7 @@ fn scheduler_prevents_head_of_line_blocking_and_reports_progress() {
     let order = Mutex::new(Vec::new());
     let events = Mutex::new(Vec::new());
     let cfg = BatchConfig {
+        source_limits: BatchConfig::default().source_limits,
         workers: 2,
         source_intervals: BTreeMap::new(),
         max_retries: 0,

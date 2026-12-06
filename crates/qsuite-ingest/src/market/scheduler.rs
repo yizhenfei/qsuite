@@ -1,6 +1,6 @@
 use super::Result;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -62,9 +62,11 @@ impl Drop for SourcePermit<'_> {
         self.0.wake.notify_all()
     }
 }
+pub const BAOSTOCK_MAX_CONCURRENCY: usize = 4;
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
     pub workers: usize,
+    pub source_limits: BTreeMap<String, usize>,
     pub source_intervals: BTreeMap<String, Duration>,
     pub max_retries: u32,
 }
@@ -72,6 +74,10 @@ impl Default for BatchConfig {
     fn default() -> Self {
         Self {
             workers: 4,
+            source_limits: BTreeMap::from([(
+                crate::BAOSTOCK_HOST.into(),
+                BAOSTOCK_MAX_CONCURRENCY,
+            )]),
             source_intervals: [
                 (crate::YUNHQ_HOST, crate::YUNHQ_MIN_INTERVAL_MS),
                 (crate::JQKA_HOST, crate::JQKA_MIN_INTERVAL_MS),
@@ -152,7 +158,7 @@ pub fn run_batch_with_progress<T: Send>(
 
 struct TaskQueue<T> {
     queues: Vec<(String, VecDeque<BatchTask<T>>)>,
-    busy: BTreeSet<String>,
+    active: BTreeMap<String, usize>,
     cursor: usize,
 }
 
@@ -171,12 +177,12 @@ impl<T> TaskQueue<T> {
         }
         Self {
             queues,
-            busy: BTreeSet::new(),
+            active: BTreeMap::new(),
             cursor: 0,
         }
     }
 
-    fn pop_next(&mut self) -> Option<BatchTask<T>> {
+    fn pop_next(&mut self, limits: &BTreeMap<String, SourceLimiter>) -> Option<BatchTask<T>> {
         let n = self.queues.len();
         if n == 0 {
             return None;
@@ -186,11 +192,13 @@ impl<T> TaskQueue<T> {
             for offset in 0..n {
                 let idx = (self.cursor + offset) % n;
                 let (source, queue) = &mut self.queues[idx];
-                if queue.is_empty() || (idle_only && self.busy.contains(source)) {
+                let active = self.active.get(source).copied().unwrap_or(0);
+                if queue.is_empty() || active >= limits[source].limit || (idle_only && active != 0)
+                {
                     continue;
                 }
                 let task = queue.pop_front().unwrap();
-                self.busy.insert(source.clone());
+                *self.active.entry(source.clone()).or_default() += 1;
                 self.cursor = (idx + 1) % n;
                 return Some(task);
             }
@@ -199,7 +207,7 @@ impl<T> TaskQueue<T> {
     }
 
     fn finish_source(&mut self, source: &str) {
-        self.busy.remove(source);
+        *self.active.get_mut(source).unwrap() -= 1;
     }
 }
 
@@ -216,7 +224,7 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
     for task in &tasks {
         limits.entry(task.source.clone()).or_insert_with(|| {
             SourceLimiter::new(
-                1,
+                config.source_limits.get(&task.source).copied().unwrap_or(1),
                 config
                     .source_intervals
                     .get(&task.source)
@@ -229,7 +237,14 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
     let worker_count = if config.workers <= 1 {
         1
     } else {
-        config.workers.max(limits.len()).min(16)
+        config
+            .workers
+            .max(
+                limits
+                    .values()
+                    .fold(0usize, |sum, l| sum.saturating_add(l.limit)),
+            )
+            .min(16)
     };
     let outcome = Mutex::new(BatchOutcome::default());
     let emit = |result: std::result::Result<TaskResult, String>, task: &BatchTask<T>| {
@@ -271,7 +286,7 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
         for _ in 0..worker_count {
             scope.spawn(|| {
                 while !cancel.load(Ordering::Acquire) {
-                    let Some(task) = queue.lock().unwrap().pop_next() else {
+                    let Some(task) = queue.lock().unwrap().pop_next(&limits) else {
                         break;
                     };
                     if cached(&task) {

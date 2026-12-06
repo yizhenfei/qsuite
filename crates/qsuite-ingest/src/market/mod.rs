@@ -68,3 +68,6 @@ fn failed(audit: Option<&mut AuditLog>, entity: &str, key: &str, detail: &str) -
         detail: detail.into(),
     }
 }
+
+pub use fetch::BaoStockPool;
+pub use scheduler::BAOSTOCK_MAX_CONCURRENCY;

@@ -1,10 +1,69 @@
 use super::*;
 use crate::*;
 use qsuite_core::{Exchange, SecurityId, SecurityType, TradeDate};
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
+enum BaoStockSlot<'a> {
+    Borrowed(&'a mut dyn BaoStockTransport),
+    Owned(Box<dyn BaoStockTransport>),
+}
+
+pub struct BaoStockPool<'a> {
+    slots: Mutex<Vec<BaoStockSlot<'a>>>,
+    available: Condvar,
+}
+
+struct Checkout<'pool, 'a> {
+    pool: &'pool BaoStockPool<'a>,
+    slot: Option<BaoStockSlot<'a>>,
+}
+
+impl Drop for Checkout<'_, '_> {
+    fn drop(&mut self) {
+        self.pool
+            .slots
+            .lock()
+            .unwrap()
+            .push(self.slot.take().unwrap());
+        self.pool.available.notify_one();
+    }
+}
+
+impl<'a> BaoStockPool<'a> {
+    pub fn single(client: &'a mut dyn BaoStockTransport) -> Self {
+        Self {
+            slots: Mutex::new(vec![BaoStockSlot::Borrowed(client)]),
+            available: Condvar::new(),
+        }
+    }
+
+    pub fn owned(clients: Vec<Box<dyn BaoStockTransport>>) -> Self {
+        assert!(!clients.is_empty());
+        Self {
+            slots: Mutex::new(clients.into_iter().map(BaoStockSlot::Owned).collect()),
+            available: Condvar::new(),
+        }
+    }
+
+    pub fn with_client<R>(&self, f: impl FnOnce(&mut dyn BaoStockTransport) -> R) -> R {
+        let mut slots = self
+            .available
+            .wait_while(self.slots.lock().unwrap(), |s| s.is_empty())
+            .unwrap();
+        let mut checkout = Checkout {
+            pool: self,
+            slot: slots.pop(),
+        };
+        drop(slots);
+        match checkout.slot.as_mut().unwrap() {
+            BaoStockSlot::Borrowed(client) => f(*client),
+            BaoStockSlot::Owned(client) => f(client.as_mut()),
+        }
+    }
+}
+
 pub struct MarketFetchContext<'a> {
     pub http: &'a HttpClient,
-    pub baostock: Mutex<&'a mut dyn BaoStockTransport>,
+    pub baostock: BaoStockPool<'a>,
     pub cache: &'a RawCache,
     pub cutoff_date: TradeDate,
     pub force: bool,
@@ -130,15 +189,13 @@ fn execute(
                 Request::Daily(start, end) => {
                     let rows = ctx
                         .baostock
-                        .lock()
-                        .unwrap()
-                        .query_daily_k(d.id, start, end)?;
+                        .with_client(|c| c.query_daily_k(d.id, start, end))?;
                     (serde_json::to_vec(&rows)?, 200)
                 }
                 Request::Dividend(start, end) => {
                     let mut rows = vec![];
                     for year in start..=end {
-                        rows.extend(ctx.baostock.lock().unwrap().query_dividend(d.id, year)?)
+                        rows.extend(ctx.baostock.with_client(|c| c.query_dividend(d.id, year))?)
                     }
                     (serde_json::to_vec(&rows)?, 200)
                 }
@@ -385,4 +442,48 @@ pub fn market_needs_baostock(
         daily_bar_tasks(cutoff, one).iter().any(needs)
             || corporate_action_tasks(cutoff, one).iter().any(needs)
     })
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct Mock;
+    impl BaoStockTransport for Mock {
+        fn query_hs300(&mut self, _: TradeDate) -> Result<BaoStockSnapshot> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn scheduler_dispatches_parallel_baostock_clients() {
+        let mut config = BatchConfig::default();
+        config.source_intervals.clear();
+        let pool = BaoStockPool::owned(
+            (0..4)
+                .map(|_| Box::new(Mock) as Box<dyn BaoStockTransport>)
+                .collect(),
+        );
+        let tasks = (0..8)
+            .map(|i| BatchTask {
+                source: BAOSTOCK_HOST.into(),
+                key: i.to_string(),
+                payload: (),
+            })
+            .collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let outcome = run_batch(&config, tasks, Default::default(), |_| {
+            pool.with_client(|_| {
+                peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(TaskResult::Fetched)
+            })
+        });
+        assert_eq!(outcome.succeeded, 8);
+        assert!((2..=4).contains(&peak.load(Ordering::SeqCst)));
+    }
 }
