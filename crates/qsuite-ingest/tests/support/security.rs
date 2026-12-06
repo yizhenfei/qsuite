@@ -42,8 +42,19 @@ impl HttpTransport for SecuritySources {
         } else if url == sina_fund_profile_url("510010") {
             r#"{"result":{"data":{"tzmb":"黄金"}}}"#
         } else if url.starts_with("https://q.stock.sohu.com/hisHq?code=cn_510110&") {
-            r#"[{"status":0,"hq":[["2019-01-03"],["2019-01-02"]]}]"#
+            r#"[{"status":0,"hq":[["2019-01-03","1","1","0","0","1","1","1","0.01"],["2019-01-02","1","1","0","0","1","1","1","0.01"]]}]"#
         } else {
+            if url.contains(YUNHQ_HOST)
+                || url.contains("/hisHq?code=cn_15")
+                || url.ends_with("/klc_kl.js")
+                || url.contains("/hisHq?code=cn_5")
+                || url.contains("fundInfo")
+            {
+                return Err(IngestError::HttpStatus {
+                    status: 404,
+                    url: url.into(),
+                });
+            }
             panic!("unexpected security URL {url}")
         };
         Ok(HttpResponse {

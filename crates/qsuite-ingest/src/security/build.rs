@@ -1,4 +1,6 @@
 use super::*;
+use crate::BaoStockTransport;
+use crate::market::{MarketPatchSet, etf_archive, is_etf_id, special};
 use crate::{
     AuditEvent, AuditLog, QuorumPolicy, SOHU_HOST, SourceVote, parse_sohu_dates, resolve_quorum,
 };
@@ -106,19 +108,38 @@ fn with_lists<T>(
     cache: &RawCache,
     stocks: &Profiles,
     etfs: &Profiles,
-    bounds: &BTreeMap<SecurityId, Bounds>,
+    load_history: bool,
+    patches: &MarketPatchSet,
     run: impl FnOnce(SecurityReconcileInputs<'_>) -> Result<T>,
 ) -> Result<T> {
     let read = |rel| cache.read_verified(rel).map(|r| r.0);
+    let mut etf_catalog = parse_eastmoney_etf_catalog(&read(EM_FUND_SEARCH_REL)?)?;
+    let mut names = crate::TcpBaoStockClient::query_stock_basic(cache)?;
+    names.extend(patches.delisted_etfs().clone());
+    for (code, name) in names {
+        let id = code.parse()?;
+        if is_etf_id(id) && !etf_catalog.iter().any(|r| r.security_id == id) {
+            etf_catalog.push(RawSecurityRecord::new(id, Board::Etf, name, "")?);
+        }
+    }
+    let mut bounds = BTreeMap::new();
+    for r in etf_catalog.iter().filter(|_| load_history) {
+        if let Some((_, rows)) = etf_archive(cache, r.security_id, None)? {
+            let dates = || rows.iter().filter(|b| b.volume > 0).map(|b| b.trade_date);
+            if let (Some(first), Some(last)) = (dates().min(), dates().max()) {
+                bounds.insert(r.security_id, (first, last.next_day()?));
+            }
+        }
+    }
     run(SecurityReconcileInputs {
         exchange: &parse_exchange_security_raw(cache)?,
         eastmoney_stocks: &parse_eastmoney_stocks(&read(EM_STOCK_ORGINFO_REL)?)?,
-        eastmoney_etfs: &parse_eastmoney_etf_catalog(&read(EM_FUND_SEARCH_REL)?)?,
+        eastmoney_etfs: &etf_catalog,
         sina_stocks: &[],
         sina_etfs: &[],
         sina_stock_profiles: stocks,
         sina_etf_profiles: etfs,
-        sohu_delisted_etf_bounds: bounds,
+        sohu_delisted_etf_bounds: &bounds,
     })
 }
 fn display_name<'a>(sources: &Sources<'a>) -> &'a str {
@@ -145,15 +166,11 @@ pub fn fetch_sohu_delisted_etfs(
     let (stage, total) = ("sohu_delisted_etf", ids.len());
     let mut report = ProfileFetchReport::default();
     for (i, &id) in ids.iter().enumerate() {
-        let rel = sohu_delisted_etf_rel(id);
-        let skipped = !force && cache.is_valid(&rel);
+        let skipped = !force && etf_archive(cache, id, None)?.is_some();
         on_progress(Progress::new(stage, i + 1, total, &id.to_string(), skipped));
         if skipped {
             report.skipped_cached += 1;
-        } else {
-            let url = sohu_delisted_etf_url(id.code(), cutoff_date);
-            let response = client.get_bytes(&url, &[])?;
-            cache.write(&rel, &url, response.status, &response.body)?;
+        } else if etf_archive(cache, id, Some((client, cutoff_date, force)))?.is_some() {
             report.fetched += 1;
         }
     }
@@ -218,8 +235,9 @@ pub fn fetch_security_raw_with_progress(
         }
         on_progress(Progress::new("list", idx + 1, total, rel, skipped));
     }
+    let patches = MarketPatchSet::embedded()?;
     let empty = Profiles::new();
-    let (stocks, etfs, delisted) = with_lists(cache, &empty, &empty, &BTreeMap::new(), |inputs| {
+    let discover = |inputs: SecurityReconcileInputs<'_>| {
         let (mut stocks, mut etfs, mut delisted) = (Vec::new(), Vec::new(), Vec::new());
         for (id, sources) in inputs.grouped() {
             if sources.values().any(|r| r.security_type == Stock) {
@@ -234,7 +252,9 @@ pub fn fetch_security_raw_with_progress(
             }
             let name = display_name(&sources);
             let mut records = sources.values();
-            if records.all(|r| etf_class(r, name).needs_profile_fetch) {
+            if sources.contains_key("exchange")
+                && records.all(|r| etf_class(r, name).needs_profile_fetch)
+            {
                 etfs.push(id);
             }
             if !sources.contains_key("exchange") && sources.contains_key("eastmoney") {
@@ -242,7 +262,8 @@ pub fn fetch_security_raw_with_progress(
             }
         }
         Ok((stocks, etfs, delisted))
-    })?;
+    };
+    let (stocks, etfs, delisted) = with_lists(cache, &empty, &empty, false, &patches, discover)?;
     let stock_fetch = fetch_sina_stock_profiles as fn(&_, &_, &[_], _) -> _;
     for (stage, ids, fetch) in [
         ("sina_stock_profile", stocks, stock_fetch),
@@ -257,6 +278,7 @@ pub fn fetch_security_raw_with_progress(
             on_progress(Progress::new(stage, i + 1, ids.len(), &detail, skipped));
         }
     }
+    let cutoff_date = "2099-12-31".parse()?;
     let sohu = fetch_sohu_delisted_etfs(client, cache, &delisted, cutoff_date, force, on_progress)?;
     report.delisted_etfs_fetched = sohu.fetched;
     report.delisted_etfs_skipped = sohu.skipped_cached;
@@ -267,8 +289,12 @@ fn resolve_date(
     key: &str,
     sources: &Sources,
     listing: bool,
+    patched: Option<TradeDate>,
     audit: Option<&mut AuditLog>,
 ) -> Result<Option<TradeDate>> {
+    if patched.is_some() {
+        return Ok(patched);
+    }
     let vote = |source: &str| {
         let rec = sources.get(source)?;
         let value = match (listing, source) {
@@ -312,6 +338,15 @@ fn resolve_date(
 pub fn reconcile_security_info(
     inputs: &SecurityReconcileInputs<'_>,
     cutoff_date: TradeDate,
+    audit: Option<&mut AuditLog>,
+) -> Result<Vec<SecurityInfo>> {
+    reconcile_with_patches(inputs, cutoff_date, &MarketPatchSet::embedded()?, audit)
+}
+
+fn reconcile_with_patches(
+    inputs: &SecurityReconcileInputs<'_>,
+    cutoff_date: TradeDate,
+    patches: &MarketPatchSet,
     mut audit: Option<&mut AuditLog>,
 ) -> Result<Vec<SecurityInfo>> {
     let mut rows = Vec::new();
@@ -320,13 +355,15 @@ pub fn reconcile_security_info(
         let exchange = sources.get("exchange");
         let name = display_name(&sources);
         let stock = sources.values().any(|r| r.security_type == Stock);
+        let patch = patches.lifecycle(id);
+        let (start, end) = patch.map_or((None, None), |p| (p.list_date, p.delist_date));
         let (listed, delisted, skip) = if stock {
-            let listed = resolve_date(&key, &sources, true, audit.as_deref_mut())?;
+            let listed = resolve_date(&key, &sources, true, start, audit.as_deref_mut())?;
             (listed, None, "skip_stock_missing_list_date")
         } else if let Some(exchange) = exchange {
             let listed = match exchange.list_date {
                 Some(date) => Some(date),
-                None => resolve_date(&key, &sources, true, audit.as_deref_mut())?,
+                None => resolve_date(&key, &sources, true, start, audit.as_deref_mut())?,
             };
             (listed, None, "skip_etf_missing_list_date")
         } else if !sources.contains_key("eastmoney") {
@@ -339,16 +376,16 @@ pub fn reconcile_security_info(
                 log.record(AuditEvent::SingleSourceFallback {
                     entity: ENTITY.into(),
                     key: key.clone(),
-                    source: "sohu_hishq".into(),
+                    source: "historical_etf_bars".into(),
                     value: format!("{first}..{last}"),
-                    reason: "delisted ETF lifecycle from Sohu historical bars".into(),
+                    reason: "delisted ETF lifecycle inferred from historical bars".into(),
                 })?;
             }
             (Some(first), Some(last), "")
         } else {
             (None, None, "skip_untraded_delisted_etf")
         };
-        let Some(listed) = listed else {
+        let Some(listed) = start.or(listed) else {
             if let Some(log) = audit.as_deref_mut() {
                 log.record(AuditEvent::SpecialRuleApplied {
                     entity: ENTITY.into(),
@@ -363,15 +400,19 @@ pub fn reconcile_security_info(
             continue;
         }
         let as_of = |date: Option<TradeDate>| date.filter(|d| *d <= cutoff_date);
+        if let Some(p) = patch {
+            let log = audit.as_deref_mut();
+            special(log, ENTITY, &key, "patch_lifecycle", &p.reason)?;
+        }
         rows.push(if stock {
             let board = exchange.map_or_else(|| infer_stock_board(id), |r| Ok(r.board))?;
-            let end = resolve_date(&key, &sources, false, audit.as_deref_mut())?;
+            let end = resolve_date(&key, &sources, false, end, audit.as_deref_mut())?;
             SecurityInfo::stock(id, board, name, listed, as_of(end))?
         } else {
             let cycle_of = |r: &&RawSecurityRecord| etf_class(r, name).settlement_cycle;
             let mut cycles = sources.values().map(cycle_of);
             let cycle = cycles.find(|c| *c == TPlus0).unwrap_or(TPlus1);
-            SecurityInfo::etf(id, name, listed, as_of(delisted), cycle)?
+            SecurityInfo::etf(id, name, listed, as_of(end.or(delisted)), cycle)?
         });
     }
     let listed = csi300_list_date();
@@ -421,7 +462,7 @@ pub fn build_security_info(
 pub fn prepare_limit_20_etf_ids_from_raw(
     raw_dir: &std::path::Path,
 ) -> Result<std::collections::BTreeSet<SecurityId>> {
-    with_raw_security(raw_dir, |inputs| {
+    with_raw_security(raw_dir, &MarketPatchSet::embedded()?, |inputs| {
         Ok(inputs
             .grouped()
             .into_iter()
@@ -442,12 +483,22 @@ pub fn prepare_security_info_from_raw(
     cutoff_date: TradeDate,
     audit: Option<&mut AuditLog>,
 ) -> Result<Vec<SecurityInfo>> {
-    with_raw_security(raw_dir, |inputs| {
-        reconcile_security_info(&inputs, cutoff_date, audit)
+    prepare_security_info_with_patches(raw_dir, cutoff_date, &MarketPatchSet::embedded()?, audit)
+}
+
+pub fn prepare_security_info_with_patches(
+    raw_dir: &std::path::Path,
+    cutoff_date: TradeDate,
+    patches: &MarketPatchSet,
+    audit: Option<&mut AuditLog>,
+) -> Result<Vec<SecurityInfo>> {
+    with_raw_security(raw_dir, patches, |inputs| {
+        reconcile_with_patches(&inputs, cutoff_date, patches, audit)
     })
 }
 fn with_raw_security<T>(
     raw_dir: &std::path::Path,
+    patches: &MarketPatchSet,
     run: impl FnOnce(SecurityReconcileInputs<'_>) -> Result<T>,
 ) -> Result<T> {
     let cache = RawCache::new(raw_dir);
@@ -455,7 +506,5 @@ fn with_raw_security<T>(
     let parse_etf = |id, bytes: &[u8]| parse_sina_fund_profile(id, bytes).map(Some);
     let stocks = cached_records(&cache, SINA_CORP_DIR, ".html", parse_stock)?;
     let etfs = cached_records(&cache, SINA_FUND_DIR, ".json", parse_etf)?;
-    let parse_bounds = |_, bytes: &[u8]| parse_sohu_etf_bounds(bytes);
-    let bounds = cached_records(&cache, SOHU_ETF_DIR, ".json", parse_bounds)?;
-    with_lists(&cache, &stocks, &etfs, &bounds, run)
+    with_lists(&cache, &stocks, &etfs, true, patches, run)
 }

@@ -675,3 +675,41 @@ fn nontrading_pulses_merge_and_terminal_delisting() {
             && audit.contains("delist_date_transition_calibration")
     );
 }
+
+#[test]
+fn recoded_constituent_splits_between_identical_weekly_snapshots() {
+    let (old, new) = ("600849.SH", "601607.SH");
+    let mut securities = refs(codes(&[old, new]));
+    let recode = d("2010-03-09");
+    for sec in &mut securities {
+        if sec.security_id == old.parse().unwrap() {
+            sec.delist_date = Some(recode);
+        } else if sec.security_id == new.parse().unwrap() {
+            sec.list_date = recode;
+        }
+    }
+    let calendar = calendar(&["2010-03-08", "2010-03-09", "2010-03-15"]);
+    let rows = reconcile_index_constituents(
+        id(),
+        csi300_list_date(),
+        &calendar,
+        &securities,
+        &[snap("2010-03-08", &[new]), snap("2010-03-15", &[new])],
+        &[],
+        None,
+        &[],
+        d("2010-03-15"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].security_id, rows[0].out_date),
+        (old.parse().unwrap(), Some(recode))
+    );
+    assert_eq!(
+        (rows[1].security_id, rows[1].in_date),
+        (new.parse().unwrap(), recode)
+    );
+    qsuite_store::validate_index_constituents_against_refs(&rows, &calendar, &securities).unwrap();
+}

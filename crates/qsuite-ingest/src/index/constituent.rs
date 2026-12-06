@@ -371,6 +371,18 @@ pub fn reconcile_index_constituents(
             rule(&mut audit, key, name, detail)?;
         }
     }
+    let (old, new) = ("600849.SH".parse()?, "601607.SH".parse()?);
+    let recode = "2010-03-09".parse()?;
+    let prev = timeline.range(..recode).next_back();
+    if let Some((_, ids)) = prev.filter(|_| recode <= cutoff_date) {
+        let ids = ids.clone();
+        timeline.entry(recode).or_insert(ids);
+    }
+    for (_, codes) in timeline.range_mut(..recode) {
+        if by_id.contains_key(&old) && codes.remove(&new) {
+            codes.insert(old);
+        }
+    }
     // Only changes are effective events. Repeated observations must not undo an official correction.
     let mut last = None;
     timeline.retain(|_, codes| {
@@ -389,7 +401,10 @@ pub fn reconcile_index_constituents(
             .filter(|s| s.query_date <= cutoff_date)
             .map(|s| &s.codes),
     ) {
-        if let Some(stock) = codes.iter().find(|s| !by_id.contains_key(s)) {
+        if let Some(stock) = codes.iter().find(|s| {
+            !by_id.contains_key(s)
+                && !(**s == new && cutoff_date < recode && by_id.contains_key(&old))
+        }) {
             return Err(invalid(format!("missing stock {stock} in SecurityInfo")));
         }
     }

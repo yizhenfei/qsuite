@@ -10,6 +10,7 @@ pub fn calculate_price_limits(
 ) -> Result<Vec<DailyBar>> {
     let listing = sec.list_date.to_ymd();
     let ipo_days = match sec.board {
+        _ if sec.is_recode_continuation => 0,
         Board::Star if listing >= (2019, 7, 22) => 5,
         Board::ChiNext if listing >= (2020, 8, 24) => 5,
         Board::Main if listing >= (2023, 4, 10) => 5,

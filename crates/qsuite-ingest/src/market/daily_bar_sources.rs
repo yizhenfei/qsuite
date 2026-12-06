@@ -129,3 +129,54 @@ pub fn parse_sse_yunhq_bars(bytes: &[u8]) -> Result<Vec<RawMarketBar>> {
         })
         .collect()
 }
+
+pub(crate) fn sse_yunhq_url(code: &str) -> String {
+    format!("https://{YUNHQ_HOST}:32042/v1/sh1/dayk/{code}?begin=0&end=-1")
+}
+
+pub(crate) fn etf_archive(
+    cache: &crate::RawCache,
+    id: SecurityId,
+    fetch: Option<(&crate::HttpClient, TradeDate, bool)>,
+) -> Result<Option<(&'static str, Vec<RawMarketBar>)>> {
+    for source in ["sse_yunhq", "sohu", "sohu_hishq", "sina_klc"] {
+        if source == "sse_yunhq" && id.exchange() != qsuite_core::Exchange::Sse {
+            continue;
+        }
+        let path = if source == "sohu_hishq" {
+            crate::sohu_delisted_etf_rel(id)
+        } else {
+            format!("market/daily_bar/{source}/{id}.json")
+        };
+        let bytes = if let Some((http, end, _)) =
+            fetch.filter(|&(_, _, force)| source != "sohu" && (force || !cache.is_valid(&path)))
+        {
+            let symbol = crate::index::tencent_symbol(id);
+            let url = match source {
+                "sse_yunhq" => sse_yunhq_url(id.code()),
+                "sohu_hishq" => crate::sohu_delisted_etf_url(id.code(), end),
+                _ => {
+                    format!("https://{SINA_KLC_HOST}/realstock/company/{symbol}/hisdata/klc_kl.js")
+                }
+            };
+            let Some(r) = http.get_optional(&url, true)? else {
+                continue;
+            };
+            cache.write(&path, &url, r.status, &r.body)?;
+            r.body
+        } else if let Some(bytes) = super::read_optional(cache, &path)? {
+            bytes
+        } else {
+            continue;
+        };
+        let rows = match source {
+            "sse_yunhq" => parse_sse_yunhq_bars(&bytes),
+            "sina_klc" => decode_sina_klc_bars(&bytes),
+            _ => parse_sohu_market_bars(&bytes),
+        }?;
+        if !rows.is_empty() {
+            return Ok(Some((source, rows)));
+        }
+    }
+    Ok(None)
+}

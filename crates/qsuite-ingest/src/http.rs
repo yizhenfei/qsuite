@@ -323,6 +323,19 @@ impl HttpClient {
         }
     }
 
+    pub(crate) fn get_optional(
+        &self,
+        url: &str,
+        optional: bool,
+    ) -> Result<Option<HttpResponse>, IngestError> {
+        match self.get_bytes(url, &[("Referer", url)]) {
+            Err(IngestError::HttpStatus {
+                status: 404 | 410, ..
+            }) if optional => Ok(None),
+            response => response.map(Some),
+        }
+    }
+
     /// Executes an HTTP GET request with per-host pacing and retry on transient failures.
     pub fn get_bytes(
         &self,

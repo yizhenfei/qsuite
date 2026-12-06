@@ -246,6 +246,9 @@ pub fn parse_sohu_corporate_actions(
     }
     Ok(events)
 }
+pub(super) fn empty_fundf10(err: &crate::IngestError) -> bool {
+    matches!(err, crate::IngestError::Parse { detail, .. } if detail == "missing fund dividend and split tables")
+}
 pub fn parse_fundf10_corporate_actions(
     id: SecurityId,
     bytes: &[u8],

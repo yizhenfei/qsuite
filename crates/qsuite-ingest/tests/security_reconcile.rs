@@ -153,7 +153,7 @@ fn reconcile_stocks_etfs_index_quorum_and_cutoff_truncation() {
         ("600000.SH", "exchange"),
         ("688001.SH", "exchange"),
         ("510010.SH", "sina"),
-        ("510110.SH", "sohu_hishq"),
+        ("510110.SH", "historical_etf_bars"),
     ] {
         assert!(events.iter().any(|e|matches!(e,AuditEvent::SingleSourceFallback{key,source:s,..} if key==code && s==source)));
     }
@@ -551,4 +551,147 @@ fn live_security_profiles_and_delisted_etfs_sample() {
         assert!(find(code).delist_date.is_some(), "{code}");
     }
     assert_eq!(find(CSI300_INDEX_ID).list_date, date("2005-04-08"));
+}
+
+#[test]
+fn recodes_split_security_info_at_the_effective_date() {
+    let patches = MarketPatchSet::embedded().unwrap();
+    assert_eq!(patches.delisted_etfs().len(), 125);
+    for (old, new, effective) in [
+        ("600849.SH", "601607.SH", "2010-03-09"),
+        ("601313.SH", "601360.SH", "2018-02-28"),
+        ("000022.SZ", "001872.SZ", "2018-12-26"),
+        ("000043.SZ", "001914.SZ", "2019-12-16"),
+        ("300114.SZ", "302132.SZ", "2025-02-17"),
+    ] {
+        let exchange = [
+            record(old, "旧代码", "1995-01-03"),
+            record(new, "新代码", "1995-01-03"),
+        ];
+        let inputs = SecurityReconcileInputs {
+            exchange: &exchange,
+            eastmoney_stocks: &[],
+            eastmoney_etfs: &[],
+            sina_stocks: &[],
+            sina_etfs: &[],
+            sina_stock_profiles: &BTreeMap::new(),
+            sina_etf_profiles: &BTreeMap::new(),
+            sohu_delisted_etf_bounds: &BTreeMap::new(),
+        };
+        let effective = date(effective);
+        let before = reconcile_security_info(&inputs, effective.prev_day().unwrap(), None).unwrap();
+        assert!(
+            before
+                .iter()
+                .any(|r| r.security_id == id(old) && r.delist_date.is_none())
+        );
+        assert!(before.iter().all(|r| r.security_id != id(new)));
+        let after = reconcile_security_info(&inputs, effective, None).unwrap();
+        assert!(
+            after
+                .iter()
+                .any(|r| r.security_id == id(old) && r.delist_date == Some(effective))
+        );
+        assert!(
+            after
+                .iter()
+                .any(|r| r.security_id == id(new) && r.list_date == effective)
+        );
+        assert!(patches.lifecycle(id(new)).unwrap().recode_continuation);
+        assert!(matches!(
+            patches.regime(id(old)).unwrap().delisting,
+            Some(DelistingPatch::NoArrangement { .. })
+        ));
+    }
+}
+
+#[test]
+fn archived_catalog_and_baostock_cache_infer_etf_lifecycles() {
+    let root = Temp::new("archive");
+    let cache = RawCache::new(&root.0);
+    let cutoff = date("2020-01-01");
+    fetch_security_raw(
+        &HttpClient::with_transport(
+            HttpConfig {
+                min_domain_interval: Duration::ZERO,
+                ..Default::default()
+            },
+            Arc::new(support::SecuritySources),
+        ),
+        &cache,
+        cutoff,
+        false,
+    )
+    .unwrap();
+    cache
+        .write(
+            "market/daily_bar/sse_yunhq/510110.SH.json",
+            "fixture",
+            200,
+            br#"{"kline":[[20180102,1,1,1,1,100,100],[20191230,1,1,1,1,100,100]]}"#,
+        )
+        .unwrap();
+    cache
+        .write(
+            "security_info/baostock/etf_basic.json",
+            "fixture",
+            200,
+            br#"{"159900.SZ":"Historical ETF","600000.SH":"Stock"}"#,
+        )
+        .unwrap();
+    cache
+        .write(
+            &sohu_delisted_etf_rel(id("159900.SZ")),
+            "fixture",
+            200,
+            br#"[{"status":0,"hq":[["2019-03-04","1","1","0","0","1","1","1","0.01"]]}]"#,
+        )
+        .unwrap();
+    let rows = prepare_security_info_from_raw(&root.0, cutoff, None).unwrap();
+    for (code, first, end) in [
+        ("510110.SH", "2018-01-02", "2019-12-31"),
+        ("159900.SZ", "2019-03-04", "2019-03-05"),
+    ] {
+        let row = rows.iter().find(|r| r.security_id == id(code)).unwrap();
+        assert_eq!(
+            (row.list_date, row.delist_date),
+            (date(first), Some(date(end)))
+        );
+    }
+}
+
+#[test]
+fn regime_patch_rejects_invalid_lifecycles_and_catalog_ids() {
+    let valid = r#"
+[[lifecycle]]
+security_id = "600849.SH"
+list_date = "1994-01-01"
+delist_date = "2010-03-09"
+reason = "换码"
+"#;
+    for invalid in [
+        valid.replace("1994-01-01", "2010-03-09"),
+        valid.replace("1994-01-01", "2010-03-10"),
+        valid.replace("换码", "  "),
+        format!("{valid}{valid}"),
+        r#"
+[[delisted_etf]]
+security_id = "510110.SZ"
+display_name = "历史ETF"
+reason = "清盘"
+"#
+        .to_owned(),
+        r#"
+[[delisted_etf]]
+security_id = "510110.SH"
+display_name = " "
+reason = "清盘"
+"#
+        .to_owned(),
+    ] {
+        assert!(
+            MarketPatchSet::from_toml_strs("", "", &invalid).is_err(),
+            "{invalid}"
+        );
+    }
 }

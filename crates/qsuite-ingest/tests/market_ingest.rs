@@ -60,6 +60,7 @@ fn stock() -> SecuritySeed {
         list_date: d("2024-01-01"),
         delist_date: None,
         is_limit_20_etf: false,
+        is_recode_continuation: false,
     }
 }
 fn config() -> BatchConfig {
@@ -550,20 +551,21 @@ fn delisted_etf_backup_integrity_and_force() {
         security_type: SecurityType::Etf,
         board: Board::Etf,
         is_limit_20_etf: false,
+        is_recode_continuation: false,
     };
     let r = fetch_market_daily_bar_raw(&ctx, &[etf]);
-    assert_eq!(r.succeeded, 2, "{:?}", r.failed);
+    assert_eq!(r.succeeded, 1, "{:?}", r.failed);
     ctx.cutoff_date = d("2025-01-01");
-    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).skipped, 2);
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).skipped, 1);
     std::fs::write(
         cache.data_path("market/daily_bar/sse_yunhq/510110.SH.json"),
         "corrupt",
     )
     .unwrap();
     let r = fetch_market_daily_bar_raw(&ctx, &[etf]);
-    assert_eq!((r.succeeded, r.skipped), (1, 1));
+    assert_eq!((r.succeeded, r.skipped), (1, 0));
     ctx.force = true;
-    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).succeeded, 2);
+    assert_eq!(fetch_market_daily_bar_raw(&ctx, &[etf]).succeeded, 1);
 }
 
 #[test]

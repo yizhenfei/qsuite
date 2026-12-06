@@ -4229,7 +4229,7 @@ cash_dividend_per_unit = "1.3"
 reason = "上市公司实施特别分红或同日叠加中期/年度分红而主源仅收录单笔，按权益分派实施公告核定每股合计派现金额"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "1997-06-09"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.12"
@@ -4238,7 +4238,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "1999-05-06"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0"
@@ -4247,7 +4247,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2000-08-21"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.1"
@@ -4256,7 +4256,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2001-05-15"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.1"
@@ -4265,7 +4265,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2002-07-26"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.09"
@@ -4274,7 +4274,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2003-06-19"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.2"
@@ -4283,7 +4283,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2004-08-20"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.09"
@@ -4292,7 +4292,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2005-08-19"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.08"
@@ -4301,7 +4301,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2006-08-21"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.025"
@@ -4310,7 +4310,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2007-08-16"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0"
@@ -4319,7 +4319,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2008-08-25"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.05"
@@ -4328,7 +4328,7 @@ rights_ratio = "0"
 reason = "主源缺失或日期偏移的常规分红送配事件，经上市公司实施公告及新浪、搜狐多源档案交叉核实补齐"
 
 [[upsert]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 ex_date = "2009-06-11"
 action_kind = "Ordinary"
 cash_dividend_per_unit = "0.045"

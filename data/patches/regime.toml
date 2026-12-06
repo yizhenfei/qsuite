@@ -2531,11 +2531,6 @@ dates = ["2006-07-26"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
 [[unlimited_dates]]
-security_id = "001914.SZ"
-dates = ["2006-04-11"]
-reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
-
-[[unlimited_dates]]
 security_id = "002001.SZ"
 dates = ["2005-08-19"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
@@ -6980,11 +6975,6 @@ security_id = "600997.SH"
 dates = ["2006-01-13"]
 reason = "股权分置改革方案实施复牌首日，按沪深交易所股改业务指引当日不设价格涨跌幅限制"
 
-[[unlimited_dates]]
-security_id = "601607.SH"
-dates = ["1998-09-09"]
-reason = "早年重大事项停牌复牌或特殊转让制度过渡首日，经多源行情核实当日不设常规涨跌幅限制"
-
 [[delisting]]
 security_id = "300186.SZ"
 no_arrangement = true
@@ -6994,3 +6984,708 @@ reason = "因被温氏股份换股吸收合并直接终止上市，按深交所�
 security_id = "600068.SH"
 no_arrangement = true
 reason = "因被中国能建换股吸收合并直接终止上市，按上交所规则不设退市整理期"
+
+[[lifecycle]]
+security_id = "600849.SH"
+delist_date = "2010-03-09"
+reason = "上海医药吸收合并中西药业与上实医药后原代码于换码首日注销，由新代码 601607.SH 承继挂牌"
+
+[[lifecycle]]
+security_id = "601607.SH"
+list_date = "2010-03-09"
+recode_continuation = true
+reason = "承继原代码 600849.SH 换码挂牌，按时点口径自换码首日起计挂牌期且不适用新股首日免限幅规则"
+
+[[delisting]]
+security_id = "600849.SH"
+entered = false
+reason = "因重大资产重组换码承继直接注销原代码，按上交所规则不设退市整理期"
+
+[[lifecycle]]
+security_id = "601313.SH"
+delist_date = "2018-02-28"
+reason = "江南嘉捷重大资产重组更名三六零后原代码于换码首日注销，由新代码 601360.SH 承继挂牌"
+
+[[lifecycle]]
+security_id = "601360.SH"
+list_date = "2018-02-28"
+recode_continuation = true
+reason = "承继原代码 601313.SH 换码挂牌，按时点口径自换码首日起计挂牌期且不适用新股首日免限幅规则"
+
+[[delisting]]
+security_id = "601313.SH"
+entered = false
+reason = "因重大资产重组变更证券代码直接终止原代码挂牌，按上交所规则不设退市整理期"
+
+[[lifecycle]]
+security_id = "000022.SZ"
+delist_date = "2018-12-26"
+reason = "深赤湾A发行股份购买资产更名招商港口后原代码于换码首日注销，由新代码 001872.SZ 承继挂牌"
+
+[[lifecycle]]
+security_id = "001872.SZ"
+list_date = "2018-12-26"
+recode_continuation = true
+reason = "承继原代码 000022.SZ 换码挂牌，按时点口径自换码首日起计挂牌期且不适用新股首日免限幅规则"
+
+[[delisting]]
+security_id = "000022.SZ"
+entered = false
+reason = "因重组变更证券代码直接终止原代码挂牌，按深交所规则不设退市整理期"
+
+[[lifecycle]]
+security_id = "000043.SZ"
+delist_date = "2019-12-16"
+reason = "中航善达重组更名招商积余后原代码于换码首日注销，由新代码 001914.SZ 承继挂牌"
+
+[[lifecycle]]
+security_id = "001914.SZ"
+list_date = "2019-12-16"
+recode_continuation = true
+reason = "承继原代码 000043.SZ 换码挂牌，按时点口径自换码首日起计挂牌期且不适用新股首日免限幅规则"
+
+[[delisting]]
+security_id = "000043.SZ"
+entered = false
+reason = "因重组变更证券代码直接终止原代码挂牌，按深交所规则不设退市整理期"
+
+[[lifecycle]]
+security_id = "300114.SZ"
+delist_date = "2025-02-17"
+reason = "中航电测重组更名中航成飞后原代码于换码首日注销，由新代码 302132.SZ 承继挂牌"
+
+[[lifecycle]]
+security_id = "302132.SZ"
+list_date = "2025-02-17"
+recode_continuation = true
+reason = "承继原代码 300114.SZ 换码挂牌，按时点口径自换码首日起计挂牌期且不适用创业板新股前五日免限幅规则"
+
+[[delisting]]
+security_id = "300114.SZ"
+entered = false
+reason = "因重组变更证券代码直接终止原代码挂牌，按深交所规则不设退市整理期"
+
+[[delisted_etf]]
+security_id = "159503.SZ"
+display_name = "财富管理ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159522.SZ"
+display_name = "国证2000ETF景顺"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159579.SZ"
+display_name = "深主板50ETF华安"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159646.SZ"
+display_name = "疫苗ETF基金"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159683.SZ"
+display_name = "运输ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159693.SZ"
+display_name = "有色矿业ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159702.SZ"
+display_name = "AIETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159710.SZ"
+display_name = "智能电车ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159733.SZ"
+display_name = "消费电子50ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159769.SZ"
+display_name = "消费电子龙头ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159789.SZ"
+display_name = "饮料ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159802.SZ"
+display_name = "800ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159803.SZ"
+display_name = "浙江新动能ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159809.SZ"
+display_name = "大湾区ETF基金"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159815.SZ"
+display_name = "浙江100ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159823.SZ"
+display_name = "H股ETF基金"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159832.SZ"
+display_name = "平安金ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159833.SZ"
+display_name = "上海金基金ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159846.SZ"
+display_name = "中证1000ETF基金"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159853.SZ"
+display_name = "科技100ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159897.SZ"
+display_name = "物联网ETF基金"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159911.SZ"
+display_name = "民营ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159917.SZ"
+display_name = "中小成长"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159921.SZ"
+display_name = "中小等权"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159924.SZ"
+display_name = "300等权"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159926.SZ"
+display_name = "国债ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159927.SZ"
+display_name = "A300ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159932.SZ"
+display_name = "中证500深ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159942.SZ"
+display_name = "中创100"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159946.SZ"
+display_name = "全指消费"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159950.SZ"
+display_name = "深成指EF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159951.SZ"
+display_name = "中关村ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159953.SZ"
+display_name = "工业ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159955.SZ"
+display_name = "创业板ETF嘉实"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159962.SZ"
+display_name = "四川ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159963.SZ"
+display_name = "恒生中国"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159969.SZ"
+display_name = "深100ETF银华"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159978.SZ"
+display_name = "大湾区ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159979.SZ"
+display_name = "湾创100ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159983.SZ"
+display_name = "粤港澳大湾区ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159984.SZ"
+display_name = "湾区100ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159986.SZ"
+display_name = "消费100ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159987.SZ"
+display_name = "科技创新ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159988.SZ"
+display_name = "粤债ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159990.SZ"
+display_name = "小盘价值ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "159999.SZ"
+display_name = "永赢中证500ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510070.SH"
+display_name = "民企ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510110.SH"
+display_name = "周期ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510120.SH"
+display_name = "非周ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510220.SH"
+display_name = "中小ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510260.SH"
+display_name = "新兴ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510280.SH"
+display_name = "成长ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510420.SH"
+display_name = "180EWETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510430.SH"
+display_name = "50等权"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510440.SH"
+display_name = "500沪市"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510450.SH"
+display_name = "180高ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510520.SH"
+display_name = "诺安500"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510610.SH"
+display_name = "能源行业"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510620.SH"
+display_name = "材料行业"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510690.SH"
+display_name = "180金融"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510700.SH"
+display_name = "百强ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510820.SH"
+display_name = "上海改革"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510860.SH"
+display_name = "兴业50"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "510890.SH"
+display_name = "红利低波"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "511000.SH"
+display_name = "长三角债"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "511050.SH"
+display_name = "兴业地债"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "511210.SH"
+display_name = "企债ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "511230.SH"
+display_name = "周期债"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "511280.SH"
+display_name = "中期信用"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "511290.SH"
+display_name = "国债十年"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "511310.SH"
+display_name = "十年债"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512110.SH"
+display_name = "中证地产"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512210.SH"
+display_name = "景顺食品"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512230.SH"
+display_name = "景顺医药"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512270.SH"
+display_name = "300低波"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512280.SH"
+display_name = "景顺MSCI"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512300.SH"
+display_name = "500医药"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512310.SH"
+display_name = "工业ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512320.SH"
+display_name = "工银MSCI"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512340.SH"
+display_name = "原料ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512350.SH"
+display_name = "福建ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512390.SH"
+display_name = "MSCI低波"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512590.SH"
+display_name = "高股息"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512610.SH"
+display_name = "医药卫生"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512780.SH"
+display_name = "京津冀基"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512790.SH"
+display_name = "民企成长"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512850.SH"
+display_name = "北京50"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512860.SH"
+display_name = "MSCI中国"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "512920.SH"
+display_name = "MSCI新华"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "513680.SH"
+display_name = "建信H股"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "513960.SH"
+display_name = "港股消费"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515280.SH"
+display_name = "银行龙头"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515500.SH"
+display_name = "长三角LX"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515510.SH"
+display_name = "500成长"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515520.SH"
+display_name = "价值100"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515570.SH"
+display_name = "山证红利"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515610.SH"
+display_name = "中银800"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515620.SH"
+display_name = "ZZ800"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515670.SH"
+display_name = "中银100"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515690.SH"
+display_name = "股息ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515780.SH"
+display_name = "浦银MSCI"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515820.SH"
+display_name = "沪深800"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515830.SH"
+display_name = "工银中证800ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515870.SH"
+display_name = "制造100"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "515930.SH"
+display_name = "永赢300"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "516400.SH"
+display_name = "ESG龙头"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "516480.SH"
+display_name = "新材料基"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "516680.SH"
+display_name = "有色金属"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "516690.SH"
+display_name = "化工产业"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "516870.SH"
+display_name = "汽车"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "517060.SH"
+display_name = "沪港深ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "517270.SH"
+display_name = "科技TOP"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "517280.SH"
+display_name = "网购ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "517500.SH"
+display_name = "游戏AH"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "517760.SH"
+display_name = "消费TOP"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "517780.SH"
+display_name = "红300"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "517960.SH"
+display_name = "科技AH"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "560000.SH"
+display_name = "智慧电车"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "560600.SH"
+display_name = "医药创新"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "560650.SH"
+display_name = "核心50"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "560890.SH"
+display_name = "红利DB"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "560960.SH"
+display_name = "碳60ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "561150.SH"
+display_name = "500ESG"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "561710.SH"
+display_name = "疫苗"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"
+
+[[delisted_etf]]
+security_id = "562260.SH"
+display_name = "汽配ETF"
+reason = "沪深交易所官网在市名录未保留的历史已清盘场内 ETF，经基金终止上市公告与多源历史日线核实补录"

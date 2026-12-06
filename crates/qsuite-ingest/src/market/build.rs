@@ -4,6 +4,7 @@ use qsuite_core::*;
 use qsuite_store::{DataStore, Manifest};
 use std::collections::{BTreeMap, BTreeSet};
 
+type RawActions = Vec<RawCorporateActionEvent>;
 pub type DailyBarPartitions = BTreeMap<i32, Vec<DailyBar>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,16 +115,25 @@ impl SecurityRaw<'_> {
         }
         Ok(out)
     }
-    fn actions(&self, sec: &SecuritySeed) -> Result<Vec<RawCorporateActionEvent>> {
+    fn actions(&self, sec: &SecuritySeed, audit: Option<&mut AuditLog>) -> Result<RawActions> {
         let read = |s, e| self.read("corporate_action", s, e);
         let id = self.id;
         if sec.security_type == SecurityType::Etf {
-            let mut events = parse_fundf10_corporate_actions(id, &read("fundf10", "html")?)?;
-            if sec.delist_date.is_some() {
-                events.extend(parse_pingzhongdata_corporate_actions(
-                    id,
-                    &read("pingzhongdata", "js")?,
-                )?);
+            let rel = |s, e| format!("market/corporate_action/{s}/{id}.{e}");
+            let fund = read_optional(self.cache, &rel("fundf10", "html"))?.unwrap_or_default();
+            let mut events = match parse_fundf10_corporate_actions(id, &fund) {
+                Err(e) if sec.is_delisted_etf() && empty_fundf10(&e) => Vec::new(),
+                result => result?,
+            };
+            if sec.is_delisted_etf() {
+                let ping = read_optional(self.cache, &rel("pingzhongdata", "js"))?;
+                if events.is_empty() {
+                    let source = ping.as_ref().map_or("no_archive", |_| "pingzhongdata");
+                    fallback(audit, "corporate_action", id, source)?;
+                }
+                if let Some(bytes) = ping {
+                    events.extend(parse_pingzhongdata_corporate_actions(id, &bytes)?);
+                }
             }
             return Ok(events);
         }
@@ -177,15 +187,15 @@ impl SecurityRaw<'_> {
         sec: &SecuritySeed,
         calendar: &TradingCalendar,
         cutoff: TradeDate,
-        audit: Option<&mut AuditLog>,
+        mut audit: Option<&mut AuditLog>,
     ) -> Result<Vec<CleanMarketBar>> {
         let id = self.id;
         let path = format!("market/daily_bar/baostock/{id}.json");
-        let (bytes, meta) = self
-            .cache
-            .read_verified(&path)
-            .map_err(|e| invalid(format!("{path}: {e}")))?;
-        if meta.url.starts_with("baostock://")
+        let primary = (!sec.is_delisted_etf() || self.cache.data_path(&path).try_exists()?)
+            .then(|| self.cache.read_verified(&path))
+            .transpose()?;
+        if let Some((_, meta)) = &primary
+            && meta.url.starts_with("baostock://")
             && let Some((_, through)) = meta.url.rsplit_once('/')
             && let Some((_, required)) = sec.effective_bounds(cutoff)
             && through.parse::<TradeDate>()? < required
@@ -194,10 +204,18 @@ impl SecurityRaw<'_> {
                 "{path} ends {through}, requested {required}"
             )));
         }
-        let bao = parse_baostock_market_bars(&bytes)?;
+        let parse = |(bytes, _): (Vec<u8>, _)| parse_baostock_market_bars(&bytes);
+        let mut bao = primary.map(parse).transpose()?.unwrap_or_default();
+        if sec.is_delisted_etf() && bao.is_empty() {
+            let (source, rows) = etf_archive(self.cache, id, None)?
+                .ok_or_else(|| invalid("missing historical ETF bars"))?;
+            fallback(audit.as_deref_mut(), "daily_bar", id, source)?;
+            bao = rows;
+        }
+        let yun_path = format!("market/daily_bar/sse_yunhq/{id}.json");
         let mut yun = Vec::new();
         if id.exchange() == Exchange::Sse
-            && ((sec.security_type == SecurityType::Etf && sec.delist_date.is_some())
+            && ((sec.is_delisted_etf() && self.cache.data_path(&yun_path).is_file())
                 || (sec.security_type == SecurityType::Stock
                     && sec.effective_bounds(cutoff).is_some_and(|(start, end)| {
                         let dates = calendar.dates();
@@ -313,7 +331,7 @@ pub fn prepare_market_tables_with_patches(
     let manifest = store.read_manifest()?;
 
     let cache = RawCache::new(store.raw_dir());
-    let seeds = build_security_seeds_from_raw(cache.root(), cutoff_date)?;
+    let seeds = build_security_seeds_with_patches(cache.root(), cutoff_date, patches)?;
     let mut frozen = BTreeSet::new();
     if !force_full_rebuild && let Some(daily) = &manifest.tables.daily_bar {
         let previous_end = manifest.latest_trade_date()?;
@@ -365,7 +383,7 @@ pub fn prepare_market_tables_with_patches(
             id: sec.security_id,
         };
         let mut bars = raw.bars(&sec, calendar, cutoff_date, audit.as_deref_mut())?;
-        let raw_actions = raw.actions(&sec)?;
+        let raw_actions = raw.actions(&sec, audit.as_deref_mut())?;
         let sec_actions = check_and_apply_corporate_actions(
             &sec,
             &mut bars,
@@ -469,6 +487,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn archived_etf_build_uses_bars_and_corporate_action_fallbacks() {
+        let root = std::env::temp_dir().join(format!("qsuite-n11-archive-{}", std::process::id()));
+        let cache = RawCache::new(root.join("raw"));
+        let mut log = AuditLog::create(&root, "archive").unwrap();
+        let day: TradeDate = "2024-01-02".parse().unwrap();
+        let end = day.next_day().unwrap();
+        let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, day, end]).unwrap();
+        let patches = MarketPatchSet::default();
+        let bulk = MarketBulkCache::load(&cache).unwrap();
+        for (code, path, bytes) in [
+            ("510110.SH", "market/daily_bar/sse_yunhq/510110.SH.json",
+                br#"{"kline":[[20240102,1.101,1.101,1.101,1.101,100,110.1]]}"#.as_slice()),
+            ("159503.SZ", "security_info/sohu/delisted_etf/159503.SZ.json",
+                br#"[{"status":0,"hq":[["2024-01-02","1.101","1.101","0","0","1.101","1.101","1","0.01101"]]}]"#.as_slice()),
+        ] {
+            cache.write(path, "fixture", 200, bytes).unwrap();
+            let id = code.parse().unwrap();
+            let raw = SecurityRaw { cache: &cache, bulk: &bulk, patches: &patches, id };
+            let sec = SecuritySeed {
+                security_id: id, security_type: SecurityType::Etf, board: Board::Etf,
+                list_date: day, delist_date: Some(end), is_limit_20_etf: false, is_recode_continuation: false,
+            };
+            let rows = raw.bars(&sec, &calendar, end, Some(&mut log)).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].trade_date, rows[0].close), (day, Decimal::new(1101, 3)));
+            assert!(raw.actions(&sec, Some(&mut log)).unwrap().is_empty());
+            cache.write(&format!("market/corporate_action/pingzhongdata/{id}.js"), "fixture", 200,
+                r#"var Data_netWorthTrend=[{"x":1704153600000,"unitMoney":"拆分：每份基金份额折算0.5份"}];"#.as_bytes()).unwrap();
+            let actions = raw.actions(&sec, Some(&mut log)).unwrap();
+            assert_eq!(actions[0].split_multiplier, Some(Decimal::new(5, 1)));
+        }
+        let path = log.path().to_owned();
+        drop(log);
+        let audit = std::fs::read_to_string(path).unwrap();
+        for source in ["sse_yunhq", "sohu_hishq", "no_archive", "pingzhongdata"] {
+            assert!(audit.contains(source));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn frozen_partition_requires_a_session_inside_the_listing_window() {
         let date = |s: &str| s.parse::<TradeDate>().unwrap();
         let session = date("2006-01-04");
@@ -488,6 +547,7 @@ mod tests {
             list_date,
             delist_date,
             is_limit_20_etf: false,
+            is_recode_continuation: false,
         };
         let seeds = [
             seed("600001.SH", date("2005-12-30"), Some(session)),

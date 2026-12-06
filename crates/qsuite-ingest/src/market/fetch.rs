@@ -73,6 +73,7 @@ pub struct MarketFetchContext<'a> {
 }
 enum Request {
     Http,
+    Archive,
     Daily(TradeDate, TradeDate),
     EmBulk { prefix: String, max_pages: usize },
 }
@@ -174,6 +175,9 @@ fn cached(cache: &RawCache, cutoff: TradeDate, force: bool, t: &BatchTask<Datase
     let d = &t.payload;
     let rel = &t.key;
 
+    if matches!(d.request, Request::Archive) {
+        return !force && etf_archive(cache, d.id, None).is_ok_and(|bars| bars.is_some());
+    }
     !force
         && (d
             .end
@@ -194,10 +198,19 @@ fn execute(
         |t| {
             let d = &t.payload;
             let rel = &t.key;
+            let optional = d.end.is_some() && matches!(d.kind, "fundf10" | "pingzhongdata");
             let (body, status) = match d.request {
                 Request::Http => {
-                    let r = ctx.http.get_bytes(&d.url, &[("Referer", &d.url)])?;
+                    let Some(r) = ctx.http.get_optional(&d.url, optional)? else {
+                        return Ok(TaskResult::Skipped);
+                    };
                     (r.body, r.status)
+                }
+                Request::Archive => {
+                    let fetch = Some((ctx.http, ctx.cutoff_date, ctx.force));
+                    etf_archive(ctx.cache, d.id, fetch)?
+                        .ok_or_else(|| invalid("missing historical ETF bars"))?;
+                    return Ok(TaskResult::Fetched);
                 }
                 Request::Daily(start, end) => {
                     let rows = ctx
@@ -252,7 +265,11 @@ fn execute(
                     )
                 }
             };
-            validate(d.kind, d.id, &body)?;
+            let checked = validate(d.kind, d.id, &body);
+            if optional && (body.is_empty() || checked.as_ref().is_err_and(empty_fundf10)) {
+                return Ok(TaskResult::Skipped);
+            }
+            checked?;
             ctx.cache.write(rel, &d.url, status, &body)?;
             Ok(TaskResult::Fetched)
         },
@@ -318,6 +335,14 @@ fn daily_bar_tasks(
                                 })
                         })
                 })
+        } else if sec.is_delisted_etf() {
+            let url = if id.exchange() == Exchange::Sse {
+                sse_yunhq_url(code)
+            } else {
+                crate::sohu_delisted_etf_url(code, cutoff)
+            };
+            add("etf_archive", file.clone(), url, archive, Request::Archive);
+            false
         } else {
             add(
                 "baostock",
@@ -326,7 +351,7 @@ fn daily_bar_tasks(
                 archive,
                 Request::Daily(start, end),
             );
-            sec.security_type == SecurityType::Etf && archive.is_some()
+            false
         };
         if id.exchange() == Exchange::Sse && needs_yun {
             add(

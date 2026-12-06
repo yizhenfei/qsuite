@@ -135,7 +135,7 @@ mod display_field {
             .map_err(serde::de::Error::custom)
     }
 }
-mod optional_date {
+pub(crate) mod optional_date {
     use super::*;
     pub fn serialize<S: serde::Serializer>(v: &Option<TradeDate>, s: S) -> Result<S::Ok, S::Error> {
         v.map(|d| d.to_string()).serialize(s)
@@ -150,6 +150,15 @@ mod optional_date {
     }
 }
 pub trait BaoStockTransport: Send {
+    fn query_stock_basic(cache: &crate::RawCache) -> Result<BTreeMap<String, String>, IngestError>
+    where
+        Self: Sized,
+    {
+        let path = "security_info/baostock/etf_basic.json";
+        Ok(serde_json::from_slice(
+            &crate::market::read_optional(cache, path)?.unwrap_or_else(|| b"{}".to_vec()),
+        )?)
+    }
     fn query_stock_industry(
         &mut self,
         _code: Option<SecurityId>,

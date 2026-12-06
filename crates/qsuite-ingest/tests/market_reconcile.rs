@@ -47,6 +47,7 @@ fn stock() -> SecuritySeed {
         list_date: CALENDAR_START_DATE,
         delist_date: None,
         is_limit_20_etf: false,
+        is_recode_continuation: false,
     }
 }
 fn etf() -> SecuritySeed {
@@ -552,6 +553,7 @@ fn ipo_windows_and_regular_price_limits() {
     }
     let sec = SecuritySeed {
         is_limit_20_etf: true,
+        is_recode_continuation: false,
         ..etf()
     };
     let day = d("2026-01-01");
@@ -1236,4 +1238,44 @@ fn fundf10_dividend_defers_to_first_trading_bar_with_matching_gap() {
     ];
     let actions = check_and_apply_corporate_actions(&sec, &mut bars, &[div], None, None).unwrap();
     assert_eq!(actions[0].ex_date, next);
+}
+
+#[test]
+fn recode_first_session_uses_the_board_limit() {
+    for (code, session, board, up, down) in [
+        ("302132.SZ", "2025-02-17", Board::ChiNext, 12, 8),
+        ("001872.SZ", "2018-12-26", Board::Main, 11, 9),
+    ] {
+        let list_date = d(session);
+        let sec = SecuritySeed {
+            security_id: code.parse().unwrap(),
+            board,
+            list_date,
+            is_recode_continuation: true,
+            ..stock()
+        };
+        let bar = CleanMarketBar {
+            trade_date: list_date,
+            pre_close: Decimal::TEN,
+            open: Decimal::TEN,
+            high: Decimal::TEN,
+            low: Decimal::TEN,
+            close: Decimal::TEN,
+            volume: 100,
+            amount: Decimal::from(1000),
+            trade_status: TradeStatus::Trading,
+            risk_status: RiskStatus::Normal,
+            multi_source_confirmed: false,
+        };
+        let rows =
+            calculate_price_limits(&sec, std::slice::from_ref(&bar), &Default::default(), None)
+                .unwrap();
+        assert!(rows[0].has_price_limit);
+        assert_eq!(
+            (rows[0].limit_up, rows[0].limit_down),
+            (Decimal::from(up), Decimal::from(down))
+        );
+        let unlimited = calculate_price_limits(&sec, &[bar], &[list_date].into(), None).unwrap();
+        assert!(!unlimited[0].has_price_limit);
+    }
 }

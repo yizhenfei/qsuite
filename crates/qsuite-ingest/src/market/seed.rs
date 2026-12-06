@@ -1,4 +1,4 @@
-use super::{Result, invalid};
+use super::{MarketPatchSet, Result, invalid};
 use crate::security::*;
 use qsuite_core::*;
 use std::{ops::RangeInclusive, path::Path};
@@ -10,6 +10,7 @@ pub struct SecuritySeed {
     pub list_date: TradeDate,
     pub delist_date: Option<TradeDate>,
     pub is_limit_20_etf: bool,
+    pub is_recode_continuation: bool,
 }
 impl SecuritySeed {
     pub fn effective_year_range(&self, cutoff_date: TradeDate) -> Option<RangeInclusive<i32>> {
@@ -30,6 +31,9 @@ impl SecuritySeed {
             .min(cutoff_date);
         (start <= end).then_some((start, end))
     }
+    pub(super) fn is_delisted_etf(&self) -> bool {
+        self.security_type == SecurityType::Etf && self.delist_date.is_some()
+    }
     pub fn is_delisted_complete_by(&self, cutoff_date: TradeDate) -> bool {
         self.delist_date.is_some_and(|d| d <= cutoff_date)
     }
@@ -37,6 +41,14 @@ impl SecuritySeed {
 pub fn build_security_seeds_from_raw(
     raw_dir: &Path,
     cutoff_date: TradeDate,
+) -> Result<Vec<SecuritySeed>> {
+    build_security_seeds_with_patches(raw_dir, cutoff_date, &MarketPatchSet::embedded()?)
+}
+
+pub fn build_security_seeds_with_patches(
+    raw_dir: &Path,
+    cutoff_date: TradeDate,
+    patches: &MarketPatchSet,
 ) -> Result<Vec<SecuritySeed>> {
     for rel in [
         SSE_STOCK_MAIN_REL,
@@ -55,7 +67,8 @@ pub fn build_security_seeds_from_raw(
         }
     }
     let limits = prepare_limit_20_etf_ids_from_raw(raw_dir)?;
-    Ok(prepare_security_info_from_raw(raw_dir, cutoff_date, None)?
+    let securities = prepare_security_info_with_patches(raw_dir, cutoff_date, patches, None)?;
+    Ok(securities
         .into_iter()
         .filter(|s| s.security_type != SecurityType::Index)
         .map(|s| SecuritySeed {
@@ -65,6 +78,9 @@ pub fn build_security_seeds_from_raw(
             list_date: s.list_date,
             delist_date: s.delist_date,
             is_limit_20_etf: limits.contains(&s.security_id),
+            is_recode_continuation: patches
+                .lifecycle(s.security_id)
+                .is_some_and(|p| p.recode_continuation),
         })
         .collect())
 }

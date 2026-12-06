@@ -6,6 +6,7 @@ pub mod seed;
 use crate::IngestError;
 pub use corporate_action_sources::*;
 pub use daily_bar_sources::*;
+use qsuite_core::SecurityId;
 pub use risk_sources::*;
 pub use scheduler::*;
 pub use seed::*;
@@ -37,7 +38,7 @@ pub use price_limit::*;
 pub use reconcile_bars::*;
 
 use crate::{AuditEvent, AuditLog};
-fn special(
+pub(crate) fn special(
     audit: Option<&mut AuditLog>,
     entity: &str,
     key: &str,
@@ -73,3 +74,21 @@ fn failed(audit: Option<&mut AuditLog>, entity: &str, key: &str, detail: &str) -
 
 pub use fetch::BaoStockPool;
 pub use scheduler::BAOSTOCK_MAX_CONCURRENCY;
+
+pub(crate) fn read_optional(cache: &crate::RawCache, rel: &str) -> Result<Option<Vec<u8>>> {
+    let exists = cache.data_path(rel).try_exists()? || cache.meta_path(rel).try_exists()?;
+    exists
+        .then(|| cache.read_verified(rel).map(|r| r.0))
+        .transpose()
+}
+
+fn fallback(log: Option<&mut AuditLog>, entity: &str, id: SecurityId, src: &str) -> Result<()> {
+    let Some(log) = log else { return Ok(()) };
+    log.record(AuditEvent::SingleSourceFallback {
+        entity: entity.into(),
+        key: id.to_string(),
+        source: src.into(),
+        value: src.into(),
+        reason: "historical ETF primary source unavailable".into(),
+    })
+}

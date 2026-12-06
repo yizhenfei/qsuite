@@ -99,11 +99,26 @@ pub struct SecurityRegimePatch {
     pub delisting: Option<DelistingPatch>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecyclePatch {
+    security_id: String,
+    #[serde(default, with = "crate::index::optional_date")]
+    pub list_date: Option<TradeDate>,
+    #[serde(default, with = "crate::index::optional_date")]
+    pub delist_date: Option<TradeDate>,
+    #[serde(default)]
+    pub recode_continuation: bool,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MarketPatchSet {
     daily_bar: BTreeMap<SecurityId, SecurityDailyBarPatch>,
     corporate_action: BTreeMap<SecurityId, SecurityCorporateActionPatch>,
     regime: BTreeMap<SecurityId, SecurityRegimePatch>,
+    lifecycle: BTreeMap<SecurityId, LifecyclePatch>,
+    delisted_etfs: BTreeMap<String, String>,
 }
 
 impl MarketPatchSet {
@@ -145,8 +160,16 @@ impl MarketPatchSet {
         Ok(Self {
             daily_bar: parse_daily_bar_patches(daily_bar_toml)?,
             corporate_action: parse_corporate_action_patches(corporate_action_toml)?,
-            regime: parse_regime_patches(regime_toml)?,
+            ..parse_regime_patches(regime_toml)?
         })
+    }
+
+    pub fn lifecycle(&self, id: SecurityId) -> Option<&LifecyclePatch> {
+        self.lifecycle.get(&id)
+    }
+
+    pub fn delisted_etfs(&self) -> &BTreeMap<String, String> {
+        &self.delisted_etfs
     }
 
     pub fn daily_bar(&self, id: SecurityId) -> Option<&SecurityDailyBarPatch> {
@@ -481,6 +504,10 @@ struct RawRegimePatchFile {
     unlimited_dates: Vec<RawUnlimitedDates>,
     #[serde(default)]
     delisting: Vec<RawDelistingPatch>,
+    #[serde(default)]
+    lifecycle: Vec<LifecyclePatch>,
+    #[serde(default)]
+    delisted_etf: Vec<RawDelistedEtf>,
 }
 
 #[derive(Deserialize)]
@@ -498,14 +525,32 @@ struct RawDelistingPatch {
     start_date: Option<String>,
     #[serde(default)]
     no_arrangement: bool,
+    entered: Option<bool>,
     reason: String,
 }
 
-fn parse_regime_patches(src: &str) -> Result<BTreeMap<SecurityId, SecurityRegimePatch>> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDelistedEtf {
+    security_id: String,
+    display_name: String,
+    reason: String,
+}
+
+pub(crate) fn is_etf_id(id: SecurityId) -> bool {
+    use qsuite_core::Exchange::*;
+    match &id.code()[..2] {
+        "51" | "52" | "56" | "58" => id.exchange() == Sse,
+        "15" => id.exchange() == Szse,
+        _ => false,
+    }
+}
+
+fn parse_regime_patches(src: &str) -> Result<MarketPatchSet> {
     let parsed: RawRegimePatchFile =
         toml::from_str(src).map_err(|e| invalid(format!("regime.toml: {e}")))?;
-    let mut out: BTreeMap<SecurityId, SecurityRegimePatch> = BTreeMap::new();
-
+    let mut patches = MarketPatchSet::default();
+    let out = &mut patches.regime;
     for item in parsed.unlimited_dates {
         let id: SecurityId = item.security_id.parse()?;
         let ctx = format!("regime.unlimited_dates[{id}]");
@@ -532,7 +577,8 @@ fn parse_regime_patches(src: &str) -> Result<BTreeMap<SecurityId, SecurityRegime
         let reason = require_reason(&ctx, &item.reason)?;
         let start_date: Option<TradeDate> =
             item.start_date.as_deref().map(str::parse).transpose()?;
-        let patch = match (start_date, item.no_arrangement) {
+        let no_arrangement = item.no_arrangement || item.entered == Some(false);
+        let patch = match (start_date, no_arrangement) {
             (Some(d), false) => DelistingPatch::StartDate {
                 start_date: d,
                 reason,
@@ -551,7 +597,24 @@ fn parse_regime_patches(src: &str) -> Result<BTreeMap<SecurityId, SecurityRegime
         entry.delisting = Some(patch);
     }
 
-    Ok(out)
+    for patch in parsed.lifecycle {
+        let id = patch.security_id.parse()?;
+        require_reason("lifecycle", &patch.reason)?;
+        if matches!(patch.list_date.zip(patch.delist_date), Some((start, end)) if end <= start)
+            || patches.lifecycle.insert(id, patch).is_some()
+        {
+            return Err(invalid(format!("invalid or duplicate lifecycle for {id}")));
+        }
+    }
+    for item in parsed.delisted_etf {
+        let id: SecurityId = item.security_id.parse()?;
+        require_reason("delisted_etf", &item.reason)?;
+        let name = require_reason("delisted_etf display_name", &item.display_name)?;
+        if !is_etf_id(id) || patches.delisted_etfs.insert(id.to_string(), name).is_some() {
+            return Err(invalid(format!("invalid or duplicate delisted ETF {id}")));
+        }
+    }
+    Ok(patches)
 }
 
 #[cfg(test)]

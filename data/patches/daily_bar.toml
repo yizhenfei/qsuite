@@ -207,7 +207,7 @@ trade_date = "2010-02-26"
 reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
 
 [[drop]]
-security_id = "601607.SH"
+security_id = "600849.SH"
 trade_date = "2010-03-05"
 reason = "停牌期间 BaoStock 出现无除权依据的 pre_close 异动空行，经官方日线与多源行情核实剔除以按停牌规则连续回填"
 
@@ -1532,7 +1532,7 @@ amount = "637796"
 reason = "BaoStock 当日午后收盘前行情截断导致收盘价及量额缺失，按新浪与搜狐一致记录补齐完整日线"
 
 [[override]]
-security_id = "001872.SZ"
+security_id = "000022.SZ"
 trade_date = "2012-09-10"
 pre_close = "9.07"
 open = "9.01"
@@ -1546,14 +1546,14 @@ is_st = false
 reason = "换码继承原代码历史行情时尾盘数据截断，按原代码官方收盘价与成交量额补齐"
 
 [[override]]
-security_id = "001872.SZ"
+security_id = "000022.SZ"
 trade_date = "2017-10-24"
 close = "26.5"
 volume = 5788950
 reason = "换码继承原代码历史行情时尾盘数据截断，按原代码官方收盘价与成交量额补齐"
 
 [[override]]
-security_id = "001914.SZ"
+security_id = "000043.SZ"
 trade_date = "2012-09-10"
 pre_close = "3.97"
 open = "3.99"
@@ -2071,7 +2071,7 @@ amount = "198482900"
 reason = "BaoStock 当日成交额字段采集错乱，按新浪与搜狐一致行情修正真实成交量额"
 
 [[override]]
-security_id = "302132.SZ"
+security_id = "300114.SZ"
 trade_date = "2012-09-10"
 pre_close = "13.58"
 open = "13.41"
@@ -45619,54 +45619,6 @@ security_id = "601313.SH"
 trade_date = "2017-05-11"
 pre_close = "9.57"
 reason = "使用上交所官方日线补齐主源空缺后，按搜狐与除权记录补齐除权日官方前收盘参考价"
-
-[[override]]
-security_id = "601607.SH"
-trade_date = "2007-04-20"
-open = "14.49"
-high = "15.5"
-low = "14.48"
-close = "15.24"
-volume = 12494930
-amount = "188076808"
-trade_status = "Trading"
-reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
-
-[[override]]
-security_id = "601607.SH"
-trade_date = "2007-04-25"
-open = "15.69"
-high = "15.69"
-low = "15.2"
-close = "15.34"
-volume = 13562040
-amount = "209444913"
-trade_status = "Trading"
-reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
-
-[[override]]
-security_id = "601607.SH"
-trade_date = "2007-04-27"
-open = "15.6"
-high = "15.61"
-low = "14.7"
-close = "14.79"
-volume = 14908368
-amount = "224090861"
-trade_status = "Trading"
-reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
-
-[[override]]
-security_id = "601607.SH"
-trade_date = "2007-05-09"
-open = "16.15"
-high = "16.19"
-low = "14.91"
-close = "15.54"
-volume = 15490649
-amount = "242360209"
-trade_status = "Trading"
-reason = "BaoStock 早期日线高低收四价与成交均价失配，按上交所或搜狐核实记录修正四价"
 
 [[override]]
 security_id = "603001.SH"
