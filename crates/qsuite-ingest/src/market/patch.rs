@@ -1,6 +1,7 @@
 use super::{Result, invalid};
 use qsuite_core::{
-    DIVIDEND_SCALE, Decimal, PRICE_SCALE, SecurityId, TradeDate, TradeStatus, parse_decimal_exact,
+    ActionKind, CALENDAR_START_DATE, CorporateAction, DIVIDEND_SCALE, Decimal, PRICE_SCALE,
+    SecurityId, SecurityType, TradeDate, TradeStatus, infer_stock_board, parse_decimal_exact,
     to_scaled_i64,
 };
 use serde::Deserialize;
@@ -50,8 +51,29 @@ pub struct CorporateActionUpsert {
     pub rights_ratio: Decimal,
     pub rights_price: Option<Decimal>,
     pub split_multiplier: Option<Decimal>,
-    pub custom_reference: bool,
+    pub action_kind: Option<ActionKind>,
+    pub share_multiplier: Option<Decimal>,
     pub reason: String,
+}
+
+impl CorporateActionUpsert {
+    pub(super) fn effective_kind(&self) -> ActionKind {
+        self.action_kind.unwrap_or_else(|| {
+            if self.rights_ratio > Decimal::ZERO {
+                ActionKind::RightsIssue
+            } else if self.split_multiplier.is_some() {
+                ActionKind::EtfSplit
+            } else {
+                ActionKind::Ordinary
+            }
+        })
+    }
+
+    pub(super) fn effective_share_multiplier(&self) -> Decimal {
+        self.share_multiplier
+            .or(self.split_multiplier)
+            .unwrap_or(Decimal::ONE + self.bonus_ratio)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -349,8 +371,8 @@ struct RawCorporateActionUpsert {
     rights_price: Option<String>,
     #[serde(default)]
     split_multiplier: Option<String>,
-    #[serde(default)]
-    custom_reference: bool,
+    action_kind: Option<String>,
+    share_multiplier: Option<String>,
     reason: String,
 }
 
@@ -393,45 +415,60 @@ fn parse_corporate_action_patches(
         )?;
         let bonus = zero_or("bonus_ratio", item.bonus_ratio.as_deref())?;
         let rights = zero_or("rights_ratio", item.rights_ratio.as_deref())?;
-        let rights_price = item
-            .rights_price
-            .as_deref()
-            .map(|s| parse_scaled_decimal(&format!("{ctx}.rights_price"), s, DIVIDEND_SCALE, true))
-            .transpose()?;
-        let split_multiplier = item
-            .split_multiplier
-            .as_deref()
-            .map(|s| {
-                parse_scaled_decimal(&format!("{ctx}.split_multiplier"), s, DIVIDEND_SCALE, false)
-            })
-            .transpose()?;
-        if rights > Decimal::ZERO && rights_price.is_none() {
+        let positive = |field: &str, value: Option<&str>, scale| {
+            value
+                .map(|s| parse_scaled_decimal(&format!("{ctx}.{field}"), s, scale, false))
+                .transpose()
+        };
+        let rights_price = positive("rights_price", item.rights_price.as_deref(), PRICE_SCALE)?;
+        let split_multiplier = positive(
+            "split_multiplier",
+            item.split_multiplier.as_deref(),
+            DIVIDEND_SCALE,
+        )?;
+        let share_multiplier = positive(
+            "share_multiplier",
+            item.share_multiplier.as_deref(),
+            DIVIDEND_SCALE,
+        )?;
+        if (rights > Decimal::ZERO) != rights_price.is_some() {
             return Err(invalid(format!(
-                "{ctx} has rights_ratio without rights_price"
+                "{ctx} requires rights_ratio and rights_price together"
             )));
         }
-        let active = cash > Decimal::ZERO
-            || bonus > Decimal::ZERO
-            || rights > Decimal::ZERO
-            || split_multiplier.is_some()
-            || item.custom_reference;
-        if !active {
+        if share_multiplier.is_some() && (bonus > Decimal::ZERO || split_multiplier.is_some()) {
             return Err(invalid(format!(
-                "{ctx} has no active corporate action terms"
+                "{ctx} has conflicting share multiplier terms"
             )));
         }
-        entry.upserts.insert(
-            date,
-            CorporateActionUpsert {
-                cash_dividend_per_unit: cash,
-                bonus_ratio: bonus,
-                rights_ratio: rights,
-                rights_price,
-                split_multiplier,
-                custom_reference: item.custom_reference,
-                reason,
-            },
-        );
+        let upsert = CorporateActionUpsert {
+            action_kind: item.action_kind.as_deref().map(str::parse).transpose()?,
+            cash_dividend_per_unit: cash,
+            bonus_ratio: bonus,
+            rights_ratio: rights,
+            rights_price,
+            split_multiplier,
+            share_multiplier,
+            reason,
+        };
+        let action = CorporateAction {
+            security_id: id,
+            ex_date: CALENDAR_START_DATE.max(date),
+            action_kind: upsert.effective_kind(),
+            cash_dividend_per_unit: cash,
+            share_multiplier: upsert.effective_share_multiplier(),
+            rights_ratio: rights,
+            rights_price: rights_price.unwrap_or_default(),
+            cum_adj_factor: Decimal::ONE,
+        };
+        let security_type = if infer_stock_board(id).is_ok() {
+            SecurityType::Stock
+        } else {
+            SecurityType::Etf
+        };
+        action.validate()?;
+        action.validate_for_security_type(security_type)?;
+        entry.upserts.insert(date, upsert);
     }
 
     Ok(out)
@@ -566,8 +603,16 @@ reason = "核实配股公告补齐"
 [[upsert]]
 security_id = "002321.SZ"
 ex_date = "2022-01-04"
-custom_reference = true
+action_kind = "Restructuring"
+share_multiplier = "1"
 reason = "破产重整资本公积转增按投资人受让价调整除权参考价"
+
+[[upsert]]
+security_id = "000006.SZ"
+ex_date = "2006-01-12"
+action_kind = "ShareReform"
+bonus_ratio = "0.3"
+reason = "股权分置改革送股"
 "#;
         let regime = r#"
 [[unlimited_dates]]
@@ -598,13 +643,14 @@ reason = "换股吸收合并终止上市不设退市整理期"
         assert!(ca1.drops.contains_key(&"1991-05-02".parse().unwrap()));
 
         let ca2321 = set.corporate_action("002321.SZ".parse().unwrap()).unwrap();
-        assert!(
-            ca2321
-                .upserts
-                .get(&"2022-01-04".parse().unwrap())
-                .unwrap()
-                .custom_reference
-        );
+        let restructuring = &ca2321.upserts[&"2022-01-04".parse().unwrap()];
+        assert_eq!(restructuring.action_kind, Some(ActionKind::Restructuring));
+        assert_eq!(restructuring.share_multiplier, Some(Decimal::ONE));
+
+        let ca6 = set.corporate_action("000006.SZ".parse().unwrap()).unwrap();
+        let reform = &ca6.upserts[&"2006-01-12".parse().unwrap()];
+        assert_eq!(reform.action_kind, Some(ActionKind::ShareReform));
+        assert_eq!(reform.effective_share_multiplier(), Decimal::new(13, 1));
 
         let r6 = set.regime("000006.SZ".parse().unwrap()).unwrap();
         assert!(
@@ -660,6 +706,71 @@ no_arrangement = true
 reason = "both set"
 "#;
         assert!(MarketPatchSet::from_toml_strs("", "", bad_delisting).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_corporate_action_upserts() {
+        for (id, terms, expected) in [
+            (
+                "600000.SH",
+                r#"rights_ratio = "0.25"
+rights_price = "6.00001""#,
+                "exceeds scale 4",
+            ),
+            (
+                "600000.SH",
+                r#"rights_ratio = "0.25"
+rights_price = "0""#,
+                "non-positive decimal",
+            ),
+            (
+                "600000.SH",
+                r#"rights_price = "6""#,
+                "requires rights_ratio and rights_price together",
+            ),
+            (
+                "600000.SH",
+                r#"action_kind = "Ordinary"
+share_multiplier = "1""#,
+                "Ordinary",
+            ),
+            (
+                "600000.SH",
+                r#"action_kind = "Ordinary"
+rights_ratio = "0.25"
+rights_price = "6.0000""#,
+                "Ordinary",
+            ),
+            (
+                "510300.SH",
+                r#"rights_ratio = "0.25"
+rights_price = "6.0000""#,
+                "invalid for ETF",
+            ),
+            (
+                "600000.SH",
+                r#"split_multiplier = "2""#,
+                "invalid for Stock",
+            ),
+            (
+                "600000.SH",
+                r#"share_multiplier = "2"
+bonus_ratio = "1""#,
+                "conflicting share multiplier",
+            ),
+            (
+                "510300.SH",
+                r#"share_multiplier = "2"
+split_multiplier = "2""#,
+                "conflicting share multiplier",
+            ),
+        ] {
+            let src = format!(
+                "[[upsert]]\nsecurity_id = \"{id}\"\nex_date = \"2022-01-05\"\nreason = \"test\"\n{terms}"
+            );
+            let err = MarketPatchSet::from_toml_strs("", &src, "").unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
     }
 
     #[test]

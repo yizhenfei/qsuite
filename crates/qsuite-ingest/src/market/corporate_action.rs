@@ -1,209 +1,182 @@
 use super::*;
 use qsuite_core::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-impl RawCorporateActionEvent {
-    pub(super) fn terms(&self) -> (Decimal, Decimal, Decimal, Option<Decimal>, Option<Decimal>) {
-        (
-            self.cash_dividend_per_unit,
-            self.bonus_ratio,
-            self.rights_ratio,
-            self.rights_price,
-            self.split_multiplier,
-        )
-    }
-    fn reference(&self, previous: Decimal, alpha: Decimal) -> Option<Decimal> {
-        let (cash, bonus, rights, price, split) = self.terms();
-        if [cash, bonus, rights, price.unwrap_or_default()]
-            .iter()
-            .any(|v| *v < Decimal::ZERO || to_scaled_i64(*v, DIVIDEND_SCALE).is_err())
-            || split
-                .is_some_and(|v| v <= Decimal::ZERO || to_scaled_i64(v, DIVIDEND_SCALE).is_err())
-        {
-            return None;
-        }
-        let proceeds = if rights.is_zero() {
-            Decimal::ZERO
-        } else {
-            rights.checked_mul(price?)?
-        };
-        let denominator = split.unwrap_or(Decimal::ONE + (bonus + rights) * alpha);
-        (previous + (proceeds - cash) * alpha)
-            .checked_div(denominator)
-            .filter(|p| *p > Decimal::ZERO)
+use daily_bar_sources::fixed;
+
+struct CandidateAction {
+    action_kind: ActionKind,
+    cash_dividend_per_unit: Decimal,
+    share_multiplier: Decimal,
+    rights_ratio: Decimal,
+    rights_price: Decimal,
+}
+
+impl CandidateAction {
+    fn normalized(
+        action_kind: ActionKind,
+        cash_dividend_per_unit: Decimal,
+        share_multiplier: Decimal,
+        rights_ratio: Decimal,
+        rights_price: Decimal,
+    ) -> Result<Self> {
+        Ok(Self {
+            action_kind,
+            cash_dividend_per_unit: fixed(cash_dividend_per_unit, DIVIDEND_SCALE)?,
+            share_multiplier: fixed(share_multiplier, DIVIDEND_SCALE)?,
+            rights_ratio: fixed(rights_ratio, DIVIDEND_SCALE)?,
+            rights_price: fixed(rights_price, PRICE_SCALE)?,
+        })
     }
 }
 
-// F10 publishes dividend and split records in separate tables. A-share sources
-// likewise separate allotments from ordinary distributions on the same ex-date.
-pub(super) fn merge_provider_day(
-    records: &[&RawCorporateActionEvent],
-) -> Option<RawCorporateActionEvent> {
-    let mut combined = records[0].clone();
-    for other in records.iter().skip(1) {
-        if other.terms() == records[0].terms() {
+fn is_supplement_source(source: &str) -> bool {
+    matches!(source, "eastmoney_bf" | "pingzhongdata")
+}
+
+fn align_etf_split_dates(
+    sec: &SecuritySeed,
+    bars: &[CleanMarketBar],
+    events: Vec<RawCorporateActionEvent>,
+    mut audit: Option<&mut AuditLog>,
+) -> Result<Vec<RawCorporateActionEvent>> {
+    if sec.security_type != SecurityType::Etf {
+        return Ok(events);
+    }
+    let mut out = Vec::with_capacity(events.len());
+    for mut ev in events {
+        if ev.source != "fundf10" || ev.split_multiplier.is_none() {
+            out.push(ev);
             continue;
         }
-        for (current, additional) in [
-            (
-                &mut combined.cash_dividend_per_unit,
-                other.cash_dividend_per_unit,
-            ),
-            (&mut combined.bonus_ratio, other.bonus_ratio),
-            (&mut combined.rights_ratio, other.rights_ratio),
-        ] {
-            if current.is_zero() {
-                *current = additional;
-            } else if !additional.is_zero() && *current != additional {
-                return None;
+        let t = ev.ex_date;
+        let tol = if t.year() < 1995 {
+            Decimal::new(5, 2)
+        } else {
+            sec.tick_size()
+        };
+        let idx = bars.partition_point(|b| b.trade_date < t);
+        if idx < bars.len() && bars[idx].trade_date == t {
+            let has_gap_on_t = idx > 0 && (bars[idx].pre_close - bars[idx - 1].close).abs() >= tol;
+            if has_gap_on_t {
+                out.push(ev);
+            } else if idx + 1 < bars.len() {
+                let next_date = bars[idx + 1].trade_date;
+                special(
+                    audit.as_deref_mut(),
+                    "corporate_action",
+                    &format!("{} {next_date}", sec.security_id),
+                    "etf_split_t_plus_1",
+                    format!("{t} -> {next_date}"),
+                )?;
+                ev.ex_date = next_date;
+                out.push(ev);
+            } else {
+                special(
+                    audit.as_deref_mut(),
+                    "corporate_action",
+                    &format!("{} {t}", sec.security_id),
+                    "etf_split_pending_next_trade_day",
+                    t,
+                )?;
             }
-        }
-        for (current, additional) in [
-            (&mut combined.rights_price, other.rights_price),
-            (&mut combined.split_multiplier, other.split_multiplier),
-        ] {
-            if current.is_none() {
-                *current = additional;
-            } else if additional.is_some() && *current != additional {
-                return None;
-            }
+        } else if idx < bars.len() {
+            let next_date = bars[idx].trade_date;
+            special(
+                audit.as_deref_mut(),
+                "corporate_action",
+                &format!("{} {next_date}", sec.security_id),
+                "etf_split_t_plus_1",
+                format!("{t} -> {next_date}"),
+            )?;
+            ev.ex_date = next_date;
+            out.push(ev);
         }
     }
-    Some(combined)
+    Ok(out)
 }
 
-fn provider_of(source: &str) -> &str {
-    match source {
-        "eastmoney_det" | "eastmoney_allot" | "eastmoney_bf" => "eastmoney",
-        other => other,
-    }
-}
-
-type ActionTerms = (Decimal, Decimal, Decimal, Option<Decimal>, Option<Decimal>);
-
-enum DayResolution {
-    MajorityNone {
-        candidates: Vec<(RawCorporateActionEvent, BTreeSet<String>)>,
-        none_voters: BTreeSet<String>,
-    },
-    Consensus(RawCorporateActionEvent),
-    Tie {
-        candidates: Vec<(RawCorporateActionEvent, BTreeSet<String>)>,
-        none_voters: BTreeSet<String>,
-        single_source: bool,
-    },
-}
-
-/// Layer 2: resolve multi-source votes (including explicit `None` absence votes) before Layer 1.
-fn resolve_day_quorum(
+fn merge_day_events(
     key: &str,
-    providers: &BTreeSet<String>,
-    day_events: Vec<&RawCorporateActionEvent>,
-    audit: Option<&mut AuditLog>,
-) -> Result<DayResolution> {
-    let mut by_provider: BTreeMap<&str, Vec<&RawCorporateActionEvent>> = BTreeMap::new();
-    for e in day_events {
-        let records = by_provider.entry(provider_of(&e.source)).or_default();
-        if !records.iter().any(|r| r.terms() == e.terms()) {
-            records.push(e);
-        }
-    }
+    records: &[RawCorporateActionEvent],
+) -> Result<Option<CandidateAction>> {
+    let mut cash = Decimal::ZERO;
+    let mut bonus = Decimal::ZERO;
+    let mut rights = None;
+    let mut split = None;
+    let mut has_dist = false;
 
-    let mut none_voters: BTreeSet<String> = BTreeSet::new();
-    let mut term_voters: BTreeMap<ActionTerms, (RawCorporateActionEvent, BTreeSet<String>)> =
-        BTreeMap::new();
-    let mut extra_candidates: Vec<(RawCorporateActionEvent, BTreeSet<String>)> = Vec::new();
-    let mut all_provider_votes: Vec<(String, String)> = Vec::new();
-
-    for provider in providers {
-        let Some(records) = by_provider.get(provider.as_str()) else {
-            none_voters.insert(provider.clone());
-            all_provider_votes.push((provider.clone(), "None".into()));
-            continue;
-        };
-        if let Some(combined) = merge_provider_day(records) {
-            let terms = combined.terms();
-            all_provider_votes.push((provider.clone(), format!("{terms:?}")));
-            term_voters
-                .entry(terms)
-                .or_insert_with(|| (combined, BTreeSet::new()))
-                .1
-                .insert(provider.clone());
-        } else {
-            for r in records {
-                let terms = r.terms();
-                all_provider_votes.push((provider.clone(), format!("{terms:?}")));
-                extra_candidates.push(((*r).clone(), BTreeSet::from([provider.clone()])));
-            }
-        }
-    }
-
-    let total_providers = providers.len();
-    if total_providers >= 2 {
-        if none_voters.len() * 2 > total_providers {
-            let mut candidates: Vec<_> = term_voters.into_values().collect();
-            candidates.extend(extra_candidates);
-            return Ok(DayResolution::MajorityNone {
-                candidates,
-                none_voters,
-            });
-        }
-        if let Some((best_terms, (chosen, voters))) = term_voters
+    for supplement in [false, true] {
+        let use_dist = !has_dist;
+        let use_rights = rights.is_none();
+        let use_split = split.is_none();
+        let source = if supplement { "supplement" } else { "primary" };
+        for r in records
             .iter()
-            .max_by_key(|(_, (_, voters))| voters.len())
-            && voters.len() * 2 > total_providers
+            .filter(|r| is_supplement_source(&r.source) == supplement)
         {
-            if let Some(log) = audit {
-                let chosen_str = format!("{best_terms:?}");
-                let majority: Vec<String> = voters.iter().cloned().collect();
-                for (source, value) in &all_provider_votes {
-                    if value != &chosen_str {
-                        log.record(AuditEvent::DiscrepancyResolved {
-                            entity: "corporate_action".into(),
-                            key: key.into(),
-                            chosen: chosen_str.clone(),
-                            majority_sources: majority.clone(),
-                            dissenting_source: source.clone(),
-                            dissenting_value: value.clone(),
-                        })?;
-                    }
+            if use_dist
+                && (r.cash_dividend_per_unit > Decimal::ZERO || r.bonus_ratio > Decimal::ZERO)
+            {
+                has_dist = true;
+                cash = cash
+                    .checked_add(r.cash_dividend_per_unit)
+                    .ok_or(CoreError::DecimalOverflow)?;
+                bonus = bonus
+                    .checked_add(r.bonus_ratio)
+                    .ok_or(CoreError::DecimalOverflow)?;
+            }
+            if use_rights && r.rights_ratio > Decimal::ZERO {
+                let terms = (r.rights_ratio, r.rights_price);
+                if rights.is_some_and(|previous| previous != terms) {
+                    return Err(invalid(format!(
+                        "conflicting {source} rights terms on {key}"
+                    )));
                 }
+                rights = Some(terms);
             }
-            return Ok(DayResolution::Consensus(chosen.clone()));
-        }
-    }
-
-    let mut candidates: Vec<_> = term_voters.into_values().collect();
-    candidates.extend(extra_candidates);
-    Ok(DayResolution::Tie {
-        candidates,
-        none_voters,
-        single_source: total_providers <= 1,
-    })
-}
-
-fn log_none_majority(
-    audit: Option<&mut AuditLog>,
-    key: &str,
-    none_voters: &BTreeSet<String>,
-    candidates: &[(RawCorporateActionEvent, BTreeSet<String>)],
-) -> Result<()> {
-    if let Some(log) = audit {
-        let majority: Vec<String> = none_voters.iter().cloned().collect();
-        for (other, other_sources) in candidates {
-            for src in other_sources {
-                log.record(AuditEvent::DiscrepancyResolved {
-                    entity: "corporate_action".into(),
-                    key: key.into(),
-                    chosen: "None".into(),
-                    majority_sources: majority.clone(),
-                    dissenting_source: src.clone(),
-                    dissenting_value: format!("{:?}", other.terms()),
-                })?;
+            if use_split && let Some(multiplier) = r.split_multiplier {
+                if split.is_some_and(|previous| previous != multiplier) {
+                    return Err(invalid(format!(
+                        "conflicting {source} split terms on {key}"
+                    )));
+                }
+                split = Some(multiplier);
             }
         }
     }
-    Ok(())
+
+    let (kind, multiplier, rights_ratio, rights_price) = if let Some((ratio, price)) = rights {
+        let multiplier = Decimal::ONE
+            .checked_add(bonus)
+            .ok_or(CoreError::DecimalOverflow)?;
+        (
+            ActionKind::RightsIssue,
+            multiplier,
+            ratio,
+            price.unwrap_or_default(),
+        )
+    } else if let Some(multiplier) = split {
+        (
+            ActionKind::EtfSplit,
+            multiplier,
+            Decimal::ZERO,
+            Decimal::ZERO,
+        )
+    } else if has_dist {
+        let multiplier = Decimal::ONE
+            .checked_add(bonus)
+            .ok_or(CoreError::DecimalOverflow)?;
+        (
+            ActionKind::Ordinary,
+            multiplier,
+            Decimal::ZERO,
+            Decimal::ZERO,
+        )
+    } else {
+        return Ok(None);
+    };
+    CandidateAction::normalized(kind, cash, multiplier, rights_ratio, rights_price).map(Some)
 }
 
 pub fn reconcile_and_check_corporate_actions(
@@ -212,21 +185,14 @@ pub fn reconcile_and_check_corporate_actions(
     raw_events: &[RawCorporateActionEvent],
     audit: Option<&mut AuditLog>,
 ) -> Result<Vec<CorporateAction>> {
-    let providers: Vec<&str> = raw_events
-        .iter()
-        .filter(|e| e.security_id == sec.security_id)
-        .map(|e| provider_of(&e.source))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    reconcile_and_check_corporate_actions_with_providers(sec, bars, raw_events, &providers, audit)
+    check_and_apply_corporate_actions(sec, bars, raw_events, None, audit)
 }
 
-pub fn reconcile_and_check_corporate_actions_with_providers(
+pub fn check_and_apply_corporate_actions(
     sec: &SecuritySeed,
     bars: &mut [CleanMarketBar],
     raw_events: &[RawCorporateActionEvent],
-    providers: &[&str],
+    ca_patch: Option<&SecurityCorporateActionPatch>,
     mut audit: Option<&mut AuditLog>,
 ) -> Result<Vec<CorporateAction>> {
     if !bars.iter().map(|b| b.trade_date).is_sorted_by(|a, b| a < b) {
@@ -239,195 +205,109 @@ pub fn reconcile_and_check_corporate_actions_with_providers(
         return Ok(vec![]);
     };
     let last = bars.last().unwrap().trade_date;
-    let mut provider_set: BTreeSet<String> = providers
+    let id = sec.security_id;
+
+    let in_window: Vec<RawCorporateActionEvent> = raw_events
         .iter()
-        .map(|s| provider_of(s).to_owned())
+        .filter(|e| e.security_id == id && (first..=last).contains(&e.ex_date))
+        .cloned()
         .collect();
-    let mut raw_by_date: BTreeMap<TradeDate, Vec<&RawCorporateActionEvent>> = BTreeMap::new();
-    for e in raw_events
-        .iter()
-        .filter(|e| e.security_id == sec.security_id && (first..=last).contains(&e.ex_date))
-    {
-        provider_set.insert(provider_of(&e.source).to_owned());
-        raw_by_date.entry(e.ex_date).or_default().push(e);
+    let aligned = align_etf_split_dates(sec, bars, in_window, audit.as_deref_mut())?;
+
+    let mut grouped: BTreeMap<TradeDate, Vec<RawCorporateActionEvent>> = BTreeMap::new();
+    for ev in aligned {
+        grouped.entry(ev.ex_date).or_default().push(ev);
+    }
+    let mut events_by_date: BTreeMap<TradeDate, CandidateAction> = BTreeMap::new();
+    for (date, recs) in grouped {
+        let key = format!("{id} {date}");
+        if let Some(merged) = merge_day_events(&key, &recs)? {
+            events_by_date.insert(date, merged);
+        }
     }
 
-    // Layer 2: Multi-source quorum resolution across all candidate dates before Layer 1.
-    let mut resolved_by_date: BTreeMap<TradeDate, DayResolution> = BTreeMap::new();
-    for (date, day_events) in raw_by_date {
-        let key = format!("{} {date}", sec.security_id);
-        let resolution = resolve_day_quorum(&key, &provider_set, day_events, audit.as_deref_mut())?;
-        resolved_by_date.insert(date, resolution);
+    if let Some(patch) = ca_patch {
+        for (&date, reason) in &patch.drops {
+            events_by_date.remove(&date);
+            if (first..=last).contains(&date) {
+                special(
+                    audit.as_deref_mut(),
+                    "corporate_action",
+                    &format!("{id} {date}"),
+                    "patch_drop",
+                    reason,
+                )?;
+            }
+        }
+        for (&date, up) in &patch.upserts {
+            if !(first..=last).contains(&date) {
+                continue;
+            }
+            events_by_date.insert(
+                date,
+                CandidateAction::normalized(
+                    up.effective_kind(),
+                    up.cash_dividend_per_unit,
+                    up.effective_share_multiplier(),
+                    up.rights_ratio,
+                    up.rights_price.unwrap_or_default(),
+                )?,
+            );
+            special(
+                audit.as_deref_mut(),
+                "corporate_action",
+                &format!("{id} {date}"),
+                "patch_upsert",
+                &up.reason,
+            )?;
+        }
     }
 
-    // Layer 1: Strict domain verification and cumulative adjustment factor computation.
     let mut factor = Decimal::ONE;
     let mut previous: Option<Decimal> = None;
     let mut result = Vec::new();
-    let alpha = if sec.security_type == SecurityType::Stock {
-        Decimal::new(9, 1)
-    } else {
-        Decimal::ONE
-    };
+
     for b in bars {
         let date = b.trade_date;
-        let key = format!("{} {date}", sec.security_id);
+        let key = format!("{id} {date}");
         let tolerance = if date.year() < 1995 {
             Decimal::new(5, 2)
         } else {
             sec.tick_size()
         };
-        if let Some(resolution) = resolved_by_date.remove(&date) {
-            let resolution = match resolution {
-                DayResolution::MajorityNone {
-                    candidates,
-                    none_voters,
-                } => {
-                    let has_gap = previous.is_some_and(|prev| {
-                        b.trade_status == TradeStatus::Trading
-                            && (b.pre_close - prev).abs() >= tolerance
-                    });
-                    if !has_gap {
-                        log_none_majority(audit.as_deref_mut(), &key, &none_voters, &candidates)?;
-                        previous = Some(b.close);
-                        continue;
-                    }
-                    DayResolution::Tie {
-                        candidates,
-                        none_voters,
-                        single_source: false,
-                    }
-                }
-                other => other,
-            };
+        if let Some(ev) = events_by_date.remove(&date) {
             let prev = previous
                 .ok_or_else(|| invalid(format!("missing previous close for event {key}")))?;
-            let (chosen, error) = match resolution {
-                DayResolution::MajorityNone { .. } => unreachable!(),
-                DayResolution::Consensus(chosen) => {
-                    let Some(standard) = chosen.reference(prev, Decimal::ONE) else {
-                        return Err(failed(
-                            audit,
-                            "corporate_action",
-                            &key,
-                            "no event explains official reference price",
-                        ));
-                    };
-                    let Some(reduced) = chosen.reference(prev, alpha) else {
-                        return Err(failed(
-                            audit,
-                            "corporate_action",
-                            &key,
-                            "no event explains official reference price",
-                        ));
-                    };
-                    if b.trade_status == TradeStatus::Trading
-                        && (b.pre_close < standard.min(reduced) - tolerance
-                            || b.pre_close > standard.max(reduced) + tolerance)
-                    {
-                        return Err(failed(
-                            audit,
-                            "corporate_action",
-                            &key,
-                            "no event explains official reference price",
-                        ));
-                    }
-                    (chosen, (standard - b.pre_close).abs())
-                }
-                DayResolution::Tie {
-                    candidates,
-                    none_voters,
-                    single_source,
-                } => {
-                    let mut matches = Vec::new();
-                    for (e, support) in &candidates {
-                        let Some(standard) = e.reference(prev, Decimal::ONE) else {
-                            continue;
-                        };
-                        let Some(reduced) = e.reference(prev, alpha) else {
-                            continue;
-                        };
-                        if b.trade_status == TradeStatus::Trading
-                            && (b.pre_close < standard.min(reduced) - tolerance
-                                || b.pre_close > standard.max(reduced) + tolerance)
-                        {
-                            continue;
-                        }
-                        matches.push((e, support, (standard - b.pre_close).abs()));
-                    }
-                    matches.sort_by_key(|(_, support, error)| {
-                        (std::cmp::Reverse(support.len()), *error)
-                    });
-                    if let Some((chosen, sources, error)) = matches.first().copied() {
-                        if let Some(log) = audit.as_deref_mut() {
-                            if single_source {
-                                log.record(AuditEvent::SingleSourceFallback {
-                                    entity: "corporate_action".into(),
-                                    key: key.clone(),
-                                    source: chosen.source.clone(),
-                                    value: format!("{:?}", chosen.terms()),
-                                    reason: "sole event source".into(),
-                                })?;
-                            } else {
-                                let chosen_str = format!("{:?}", chosen.terms());
-                                let majority: Vec<String> = sources.iter().cloned().collect();
-                                for (other, other_sources) in &candidates {
-                                    if other.terms() != chosen.terms() {
-                                        for src in other_sources {
-                                            log.record(AuditEvent::DiscrepancyResolved {
-                                                entity: "corporate_action".into(),
-                                                key: key.clone(),
-                                                chosen: chosen_str.clone(),
-                                                majority_sources: majority.clone(),
-                                                dissenting_source: src.clone(),
-                                                dissenting_value: format!("{:?}", other.terms()),
-                                            })?;
-                                        }
-                                    }
-                                }
-                                for src in &none_voters {
-                                    log.record(AuditEvent::DiscrepancyResolved {
-                                        entity: "corporate_action".into(),
-                                        key: key.clone(),
-                                        chosen: chosen_str.clone(),
-                                        majority_sources: majority.clone(),
-                                        dissenting_source: src.clone(),
-                                        dissenting_value: "None".into(),
-                                    })?;
-                                }
-                            }
-                        }
-                        (chosen.clone(), error)
-                    } else if !none_voters.is_empty()
-                        && b.trade_status == TradeStatus::Trading
-                        && (b.pre_close - prev).abs() < tolerance
-                    {
-                        if let Some(log) = audit.as_deref_mut() {
-                            let majority: Vec<String> = none_voters.iter().cloned().collect();
-                            for (other, other_sources) in &candidates {
-                                for src in other_sources {
-                                    log.record(AuditEvent::DiscrepancyResolved {
-                                        entity: "corporate_action".into(),
-                                        key: key.clone(),
-                                        chosen: "None".into(),
-                                        majority_sources: majority.clone(),
-                                        dissenting_source: src.clone(),
-                                        dissenting_value: format!("{:?}", other.terms()),
-                                    })?;
-                                }
-                            }
-                        }
-                        previous = Some(b.close);
-                        continue;
-                    } else {
-                        return Err(failed(
-                            audit,
-                            "corporate_action",
-                            &key,
-                            "no event explains official reference price",
-                        ));
-                    }
-                }
+            let mut action = CorporateAction {
+                security_id: id,
+                ex_date: date,
+                action_kind: ev.action_kind,
+                cash_dividend_per_unit: ev.cash_dividend_per_unit,
+                share_multiplier: ev.share_multiplier,
+                rights_ratio: ev.rights_ratio,
+                rights_price: ev.rights_price,
+                cum_adj_factor: Decimal::ONE,
+            };
+            let has_gap = (b.pre_close - prev).abs() >= tolerance;
+            let error = if b.trade_status == TradeStatus::Trading
+                || (has_gap && ev.action_kind != ActionKind::ShareReform)
+            {
+                let Some(err) = action.check_reference_price(
+                    prev,
+                    b.pre_close,
+                    sec.security_type,
+                    sec.tick_size(),
+                ) else {
+                    return Err(failed(
+                        audit,
+                        "corporate_action",
+                        &key,
+                        "no event explains official reference price",
+                    ));
+                };
+                err
+            } else {
+                Decimal::ZERO
             };
             if b.trade_status == TradeStatus::Suspended {
                 special(
@@ -446,26 +326,15 @@ pub fn reconcile_and_check_corporate_actions_with_providers(
                     b.pre_close,
                 )?;
             }
-            let cash = chosen.cash_dividend_per_unit;
-            let multiplier = if chosen.rights_ratio > Decimal::ZERO {
-                mul_div_round_half_up(prev - cash, Decimal::ONE, b.pre_close, DIVIDEND_SCALE)?
-            } else {
-                chosen
-                    .split_multiplier
-                    .unwrap_or(Decimal::ONE + chosen.bonus_ratio)
-            };
-            factor = mul_div_round_half_up(factor, prev, b.pre_close, ADJ_FACTOR_SCALE)?;
-            let action = CorporateAction {
-                security_id: sec.security_id,
-                ex_date: date,
-                cash_dividend_per_unit: cash,
-                share_multiplier: multiplier,
-                cum_adj_factor: factor,
-            };
+            factor = fixed(
+                action.next_cum_adj_factor(factor, prev, b.pre_close)?,
+                ADJ_FACTOR_SCALE,
+            )?;
+            action.cum_adj_factor = factor;
             action.validate()?;
+            action.validate_for_security_type(sec.security_type)?;
             result.push(action);
         } else if let Some(prev) = previous
-            && b.trade_status == TradeStatus::Trading
             && (b.pre_close - prev).abs() >= tolerance
         {
             if date.to_ymd() >= (1996, 12, 16) {
@@ -484,27 +353,25 @@ pub fn reconcile_and_check_corporate_actions_with_providers(
                 format!("{} -> {prev}", b.pre_close),
             )?;
             b.pre_close = prev;
+            if b.trade_status == TradeStatus::Suspended {
+                b.open = prev;
+                b.high = prev;
+                b.low = prev;
+                b.close = prev;
+            }
         }
         previous = Some(b.close);
     }
-    for (date, resolution) in resolved_by_date {
-        let key = format!("{} {date}", sec.security_id);
-        match resolution {
-            DayResolution::MajorityNone {
-                candidates,
-                none_voters,
-            } => {
-                log_none_majority(audit.as_deref_mut(), &key, &none_voters, &candidates)?;
-            }
-            _ => {
-                return Err(failed(
-                    audit,
-                    "corporate_action",
-                    &key,
-                    "ex-date missing from trading calendar",
-                ));
-            }
-        }
+
+    if let Some((&date, _)) = events_by_date.first_key_value() {
+        let key = format!("{id} {date}");
+        return Err(failed(
+            audit,
+            "corporate_action",
+            &key,
+            "ex-date missing from trading calendar",
+        ));
     }
+
     Ok(result)
 }

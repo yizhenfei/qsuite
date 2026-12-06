@@ -114,25 +114,19 @@ impl SecurityRaw<'_> {
         }
         Ok(out)
     }
-    fn actions(
-        &self,
-        sec: &SecuritySeed,
-    ) -> Result<(Vec<RawCorporateActionEvent>, Vec<&'static str>)> {
+    fn actions(&self, sec: &SecuritySeed) -> Result<Vec<RawCorporateActionEvent>> {
         let read = |s, e| self.read("corporate_action", s, e);
         let id = self.id;
         if sec.security_type == SecurityType::Etf {
-            let mut providers = vec!["fundf10"];
             let mut events = parse_fundf10_corporate_actions(id, &read("fundf10", "html")?)?;
             if sec.delist_date.is_some() {
-                providers.push("pingzhongdata");
                 events.extend(parse_pingzhongdata_corporate_actions(
                     id,
                     &read("pingzhongdata", "js")?,
                 )?);
             }
-            return Ok((events, providers));
+            return Ok(events);
         }
-        let providers = vec!["eastmoney"];
         let mut events = Vec::new();
         if let Some(map) = &self.bulk.det {
             if let Some(rows) = map.get(&id) {
@@ -168,7 +162,7 @@ impl SecurityRaw<'_> {
                 &read("eastmoney_bf", "json")?,
             )?);
         }
-        Ok((events, providers))
+        Ok(events)
     }
     fn bars(
         &self,
@@ -257,6 +251,27 @@ pub fn prepare_market_tables_with_calendar_and_progress(
     cutoff_date: TradeDate,
     force_full_rebuild: bool,
     calendar: &TradingCalendar,
+    audit: Option<&mut AuditLog>,
+    on_progress: impl FnMut(MarketBuildProgress),
+) -> Result<(Vec<CorporateAction>, DailyBarPartitions)> {
+    let embedded = MarketPatchSet::embedded()?;
+    prepare_market_tables_with_patches(
+        store,
+        cutoff_date,
+        force_full_rebuild,
+        calendar,
+        &embedded,
+        audit,
+        on_progress,
+    )
+}
+
+pub fn prepare_market_tables_with_patches(
+    store: &DataStore,
+    cutoff_date: TradeDate,
+    force_full_rebuild: bool,
+    calendar: &TradingCalendar,
+    patches: &MarketPatchSet,
     mut audit: Option<&mut AuditLog>,
     mut on_progress: impl FnMut(MarketBuildProgress),
 ) -> Result<(Vec<CorporateAction>, DailyBarPartitions)> {
@@ -307,7 +322,6 @@ pub fn prepare_market_tables_with_calendar_and_progress(
         }
     }
     let bulk = MarketBulkCache::load(&cache)?;
-    let embedded = MarketPatchSet::embedded()?;
     let eligible: Vec<_> = seeds
         .into_iter()
         .filter(|sec| sec.effective_bounds(cutoff_date).is_some())
@@ -317,16 +331,16 @@ pub fn prepare_market_tables_with_calendar_and_progress(
         let raw = SecurityRaw {
             cache: &cache,
             bulk: &bulk,
-            patches: &embedded,
+            patches,
             id: sec.security_id,
         };
         let mut bars = raw.bars(&sec, calendar, cutoff_date, audit.as_deref_mut())?;
-        let (raw_actions, providers) = raw.actions(&sec)?;
-        let sec_actions = reconcile_and_check_corporate_actions_with_providers(
+        let raw_actions = raw.actions(&sec)?;
+        let sec_actions = check_and_apply_corporate_actions(
             &sec,
             &mut bars,
             &raw_actions,
-            &providers,
+            patches.corporate_action(sec.security_id),
             audit.as_deref_mut(),
         )?;
         let bar_count = bars.len();
@@ -379,13 +393,34 @@ pub fn build_market_tables_with_progress(
     on_build: impl FnMut(MarketBuildProgress),
     on_stage: impl FnMut(&str),
 ) -> Result<(Vec<CorporateAction>, DailyBarPartitions, Manifest)> {
+    let embedded = MarketPatchSet::embedded()?;
+    build_market_tables_with_patches(
+        store,
+        cutoff_date,
+        force_full_rebuild,
+        &embedded,
+        audit,
+        on_build,
+        on_stage,
+    )
+}
+pub fn build_market_tables_with_patches(
+    store: &DataStore,
+    cutoff_date: TradeDate,
+    force_full_rebuild: bool,
+    patches: &MarketPatchSet,
+    audit: Option<&mut AuditLog>,
+    on_build: impl FnMut(MarketBuildProgress),
+    on_stage: impl FnMut(&str),
+) -> Result<(Vec<CorporateAction>, DailyBarPartitions, Manifest)> {
     let previous = store.read_manifest()?;
     let calendar = store.read_trading_calendar()?;
-    let (actions, years) = prepare_market_tables_with_calendar_and_progress(
+    let (actions, years) = prepare_market_tables_with_patches(
         store,
         cutoff_date,
         force_full_rebuild,
         &calendar,
+        patches,
         audit,
         on_build,
     )?;

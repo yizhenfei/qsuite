@@ -738,19 +738,30 @@ fn log_market_build_progress(out: &mut impl Write, ev: MarketBuildProgress) {
         }
     }
 }
+fn load_market_patches(
+    patch_dir: Option<&std::path::Path>,
+) -> Result<MarketPatchSet, Box<dyn Error>> {
+    match patch_dir {
+        Some(dir) => Ok(MarketPatchSet::load_from_dir(dir)?),
+        None => Ok(MarketPatchSet::embedded()?),
+    }
+}
+
 fn market_build(
     store: &DataStore,
     date: TradeDate,
     force: bool,
+    patches: &MarketPatchSet,
     audit: &mut AuditLog,
     out: &mut impl Write,
 ) -> RunResult {
     log_progress(out, format_args!("[build] market cutoff={date}"))?;
     let out_ref = std::cell::RefCell::new(&mut *out);
-    let (actions, _, manifest) = build_market_tables_with_progress(
+    let (actions, _, manifest) = build_market_tables_with_patches(
         store,
         date,
         force,
+        patches,
         Some(audit),
         |ev| log_market_build_progress(&mut *out_ref.borrow_mut(), ev),
         |detail| {
@@ -873,6 +884,7 @@ fn advance_snapshot(
     previous: &Manifest,
     date: TradeDate,
     force: bool,
+    patches: &MarketPatchSet,
     fetch: Option<(&HttpClient, &mut BaoStockFactory<'_>)>,
     out: &mut impl Write,
 ) -> RunResult {
@@ -936,11 +948,12 @@ fn advance_snapshot(
         }
         let rebuild = force || calendar.last() < previous.latest_trade_date()?;
         log_progress(out, format_args!("[build] market cutoff={date}"))?;
-        let (actions, years) = prepare_market_tables_with_calendar_and_progress(
+        let (actions, years) = prepare_market_tables_with_patches(
             store,
             date,
             rebuild,
             &calendar,
+            patches,
             Some(audit),
             |ev| log_market_build_progress(out, ev),
         )?;
@@ -1063,13 +1076,16 @@ fn dispatch<'a>(
         only: None,
         cutoff,
         force,
+        patch_dir,
     }
     | Command::Sync {
         only: None,
         cutoff,
         force,
+        patch_dir,
     } = &cli.command
     {
+        let patches = load_market_patches(patch_dir.as_deref())?;
         let store = DataStore::new(&cli.data_root);
         let date = resolve_cutoff_date(now, cutoff.include_today, cutoff.until)?;
         if store.manifest_path().is_file() {
@@ -1080,7 +1096,7 @@ fn dispatch<'a>(
             {
                 let fetch =
                     matches!(cli.command, Command::Sync { .. }).then(|| (client(), factory));
-                return advance_snapshot(&store, &previous, date, *force, fetch, out);
+                return advance_snapshot(&store, &previous, date, *force, &patches, fetch, out);
             }
         }
     }
@@ -1163,14 +1179,27 @@ fn dispatch<'a>(
             only,
             cutoff,
             force,
+            patch_dir,
         } => {
             let date = resolve(cutoff)?;
+            let patches = if only == Some(Dataset::Market) {
+                Some(load_market_patches(patch_dir.as_deref())?)
+            } else {
+                None
+            };
             with_audit(&store, "build", &date.to_string(), |audit| {
                 if only == Some(Dataset::Industry) {
                     return industry_build(&store, date, audit, out);
                 }
                 if only == Some(Dataset::Market) {
-                    return market_build(&store, date, force, audit, out);
+                    return market_build(
+                        &store,
+                        date,
+                        force,
+                        patches.as_ref().unwrap(),
+                        audit,
+                        out,
+                    );
                 }
                 if only == Some(Dataset::Index) {
                     return index_build(&store, date, audit, out);
@@ -1231,8 +1260,14 @@ fn dispatch<'a>(
             only,
             cutoff,
             force,
+            patch_dir,
         } => {
             let date = resolve(cutoff)?;
+            let patches = if only == Some(Dataset::Market) {
+                Some(load_market_patches(patch_dir.as_deref())?)
+            } else {
+                None
+            };
             with_audit(&store, "sync", &date.to_string(), |audit| {
                 if only == Some(Dataset::Industry) {
                     industry_fetch(client(), factory, &store, date, force, out)?;
@@ -1241,7 +1276,7 @@ fn dispatch<'a>(
                 }
                 if only == Some(Dataset::Market) {
                     market_fetch(client(), factory, &store, date, force, out)?;
-                    market_build(&store, date, force, audit, out)?;
+                    market_build(&store, date, force, patches.as_ref().unwrap(), audit, out)?;
                     return market_verify(&store, out);
                 }
                 if only == Some(Dataset::Index) {

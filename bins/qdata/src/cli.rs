@@ -63,6 +63,8 @@ pub enum Command {
         cutoff: CutoffArgs,
         #[arg(long)]
         force: bool,
+        #[arg(long, value_name = "PATH")]
+        patch_dir: Option<PathBuf>,
     },
     /// Check the published snapshot.
     Verify {
@@ -84,5 +86,7 @@ pub enum Command {
         cutoff: CutoffArgs,
         #[arg(long)]
         force: bool,
+        #[arg(long, value_name = "PATH")]
+        patch_dir: Option<PathBuf>,
     },
 }

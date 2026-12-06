@@ -454,6 +454,43 @@ fn offline_market_cli_fetch_build_verify_status_and_sync() {
             && rebuilt.contains("[build] market staging")
             && rebuilt.contains("[build] market done (actions=1, partitions=1)")
     );
+    let patch_dir = tmp.path().join("custom_patches");
+    fs::create_dir(&patch_dir).unwrap();
+    fs::write(
+        patch_dir.join("regime.toml"),
+        r#"
+[[unlimited_dates]]
+security_id = "600000.SH"
+dates = ["1990-12-20"]
+reason = "测试自定义补丁目录加载"
+"#,
+    )
+    .unwrap();
+    assert!(
+        run(&[
+            "build",
+            "--only",
+            "market",
+            "--force",
+            "--until",
+            until,
+            "--patch-dir",
+            patch_dir.to_str().unwrap(),
+        ])
+        .is_ok()
+    );
+    assert!(
+        run(&[
+            "build",
+            "--only",
+            "market",
+            "--until",
+            until,
+            "--patch-dir",
+            tmp.path().join("missing_patch_dir").to_str().unwrap(),
+        ])
+        .is_err()
+    );
     let verified = run(&["verify", "--only", "market"]).unwrap();
     assert!(
         verified.contains("[verify] market daily_bar") && verified.contains("actions=1, bars=3")

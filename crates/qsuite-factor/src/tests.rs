@@ -109,15 +109,21 @@ fn market_panel_and_point_in_time_returns() {
         CorporateAction {
             security_id: ids[0],
             ex_date: dates[2],
+            action_kind: ActionKind::Ordinary,
             cash_dividend_per_unit: 0.into(),
             share_multiplier: 2.into(),
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
             cum_adj_factor: 2.into(),
         },
         CorporateAction {
             security_id: ids[0],
             ex_date: dates[4],
+            action_kind: ActionKind::Ordinary,
             cash_dividend_per_unit: 2.into(),
             share_multiplier: 1.into(),
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
             cum_adj_factor: Decimal::new(25, 1),
         },
     ];

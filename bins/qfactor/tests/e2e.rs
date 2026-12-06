@@ -180,8 +180,11 @@ fn fixture(root: &Path) {
     let action = CorporateAction {
         security_id: ids[2].parse().unwrap(),
         ex_date: dates[14],
+        action_kind: ActionKind::Ordinary,
         cash_dividend_per_unit: "0.1".parse().unwrap(),
         share_multiplier: "1".parse().unwrap(),
+        rights_ratio: Decimal::ZERO,
+        rights_price: Decimal::ZERO,
         cum_adj_factor: "1.01".parse().unwrap(),
     };
     store.publish_market_tables(&[action], &bars, true).unwrap();

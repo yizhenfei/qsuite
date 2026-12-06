@@ -141,8 +141,11 @@ fn offline_v1_lifecycle() {
             .filter(|a| a.security_id.code() == code)
             .map(|a| {
                 (
+                    a.action_kind,
                     a.cash_dividend_per_unit,
                     a.share_multiplier,
+                    a.rights_ratio,
+                    a.rights_price,
                     a.cum_adj_factor,
                 )
             })
@@ -151,21 +154,73 @@ fn offline_v1_lifecycle() {
     assert_eq!(
         terms("510300"),
         vec![
-            (n("0.12345678"), 2.into(), n("2.0251113811")),
-            (0.into(), n("0.5"), n("1.0125556906"))
+            (
+                ActionKind::EtfSplit,
+                n("0.12345678"),
+                2.into(),
+                0.into(),
+                0.into(),
+                n("2.0251113811")
+            ),
+            (
+                ActionKind::EtfSplit,
+                0.into(),
+                n("0.5"),
+                0.into(),
+                0.into(),
+                n("1.0125556906")
+            )
         ]
     );
     assert_eq!(
         terms("600000"),
         vec![
-            (1.into(), 1.into(), n("1.0989010989")),
-            (0.into(), 2.into(), n("2.1978021978")),
-            (0.into(), n("0.94008264"), n("2.0661157025")),
-            (n("0.34"), 1.into(), n("2.2222222222"))
+            (
+                ActionKind::Ordinary,
+                1.into(),
+                1.into(),
+                0.into(),
+                0.into(),
+                n("1.0989010989")
+            ),
+            (
+                ActionKind::Ordinary,
+                0.into(),
+                2.into(),
+                0.into(),
+                0.into(),
+                n("2.1978021978")
+            ),
+            (
+                ActionKind::RightsIssue,
+                0.into(),
+                1.into(),
+                n("0.25"),
+                6.into(),
+                n("2.0661157025")
+            ),
+            (
+                ActionKind::Ordinary,
+                n("0.34"),
+                1.into(),
+                0.into(),
+                0.into(),
+                n("2.2222222222")
+            )
         ]
+    );
+    assert_eq!(
+        actions
+            .iter()
+            .find(|a| a.action_kind == ActionKind::RightsIssue)
+            .unwrap()
+            .ex_date,
+        date("2026-07-02")
     );
     assert!(actions.iter().all(|a| a.share_multiplier.scale() == 8
         && a.cash_dividend_per_unit.scale() == 8
+        && a.rights_ratio.scale() == 8
+        && a.rights_price.scale() == 4
         && a.cum_adj_factor.scale() == 10));
     let index_bars = store.read_index_daily_bar().unwrap();
     assert_eq!(index_bars.last().unwrap().trade_date, date("2026-12-31"));

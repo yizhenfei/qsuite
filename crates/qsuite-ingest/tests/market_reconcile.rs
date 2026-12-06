@@ -339,15 +339,15 @@ fn corporate_action_reference_matching_and_reverse_check() {
     let first = d("2020-06-01");
     let day = first.next_day().unwrap();
     let mut bars = [clean(first, 10.into()), clean(day, 3.into())];
-    let chosen = RawCorporateActionEvent {
-        source: "jqka".into(),
+    let bonus_and_cash = RawCorporateActionEvent {
+        source: "eastmoney_det".into(),
         bonus_ratio: 2.into(),
         ..event(day)
     };
     let actions = reconcile_and_check_corporate_actions(
         &stock(),
         &mut bars,
-        &[event(day), chosen],
+        &[bonus_and_cash],
         Some(&mut log),
     )
     .unwrap();
@@ -377,8 +377,6 @@ fn corporate_action_reference_matching_and_reverse_check() {
         "quorum_error",
         "differential_distribution",
         "early_reference_alignment",
-        "discrepancy_resolved",
-        "single_source_fallback",
     ] {
         assert!(text.contains(expected));
     }
@@ -396,7 +394,28 @@ fn rights_etf_split_and_reverse_split() {
         ..event(b)
     };
     let rows = reconcile_and_check_corporate_actions(&stock(), &mut bars, &[rights], None).unwrap();
-    assert_eq!(rows[0].share_multiplier, n("1.08695652"));
+    let rights = &rows[0];
+    assert_eq!(rights.action_kind, ActionKind::RightsIssue);
+    assert_eq!(rights.share_multiplier, Decimal::ONE);
+    assert_eq!(rights.rights_ratio, n("0.25"));
+    assert_eq!(rights.rights_price, n("6.0000"));
+    assert_eq!(rights.cum_adj_factor, n("1.0869565217"));
+    assert_eq!(rights.cash_dividend_per_unit.scale(), DIVIDEND_SCALE);
+    assert_eq!(rights.share_multiplier.scale(), DIVIDEND_SCALE);
+    assert_eq!(rights.rights_ratio.scale(), DIVIDEND_SCALE);
+    assert_eq!(rights.rights_price.scale(), PRICE_SCALE);
+    assert_eq!(rights.cum_adj_factor.scale(), ADJ_FACTOR_SCALE);
+    let suspended = CleanMarketBar {
+        trade_status: TradeStatus::Suspended,
+        ..clean(b, 10.into())
+    };
+    let mut suspended_bars = [clean(a, 10.into()), suspended];
+    let rows =
+        reconcile_and_check_corporate_actions(&stock(), &mut suspended_bars, &[event(b)], None)
+            .unwrap();
+    assert_eq!(rows[0].action_kind, ActionKind::Ordinary);
+    assert_eq!(rows[0].cum_adj_factor, Decimal::ONE);
+
     let mut simultaneous = [clean(a, 10.into()), clean(b, n("4.5"))];
     let cash = RawCorporateActionEvent {
         security_id: etf().security_id,
@@ -425,6 +444,10 @@ fn rights_etf_split_and_reverse_split() {
         ..event(day)
     });
     let rows = reconcile_and_check_corporate_actions(&etf(), &mut bars, &events, None).unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.action_kind == ActionKind::EtfSplit)
+    );
     assert_eq!(rows[0].share_multiplier, 2.into());
     assert_eq!(rows[1].share_multiplier, n("0.5"));
     assert_eq!(rows[1].cum_adj_factor, Decimal::ONE);
@@ -654,76 +677,192 @@ fn build_verify_and_incremental_freeze() {
 }
 
 #[test]
-fn quorum_excludes_minority_misdated_events_while_layer1_rejects_consensus_first_day() {
+fn single_primary_corporate_action_patches_dual_dividends_and_etf_split_t_plus_1() {
     let tmp = Temp::new();
-    let mut log = AuditLog::create(&tmp.0, "quorum-layers").unwrap();
-    let d0 = d("1991-04-03");
-    let d1 = d("1991-04-04");
-    let d2 = d("1991-05-02");
-    let mut bars = [
-        clean(d0, 49.into()),
-        clean(d1, 49.into()),
-        CleanMarketBar {
-            pre_close: n("34.79"),
-            ..clean(d2, n("34.79"))
-        },
-    ];
-    let em_true = RawCorporateActionEvent {
+    let mut log = AuditLog::create(&tmp.0, "ca-patches").unwrap();
+
+    // 1. Dual same-day cash dividends in eastmoney_det sum cleanly, while eastmoney_bf supplement does not double-count
+    let d0 = d("2026-06-01");
+    let d1 = d("2026-06-02");
+    let mut dual_bars = [clean(d0, n("505.80")), clean(d1, n("504.81"))];
+    let div_a = RawCorporateActionEvent {
         source: "eastmoney_det".into(),
-        cash_dividend_per_unit: n("0.3"),
-        bonus_ratio: n("0.4"),
-        ..event(d2)
+        cash_dividend_per_unit: n("0.6439837"),
+        ..event(d1)
     };
-    let sohu_true = RawCorporateActionEvent {
-        source: "sohu_div".into(),
-        ..em_true.clone()
+    let div_b = RawCorporateActionEvent {
+        source: "eastmoney_det".into(),
+        cash_dividend_per_unit: n("0.3467605"),
+        ..event(d1)
     };
-    let sina_misdated_first_day = RawCorporateActionEvent {
-        source: "sina".into(),
-        ex_date: d0,
-        ..em_true.clone()
+    let bf_dup = RawCorporateActionEvent {
+        source: "eastmoney_bf".into(),
+        cash_dividend_per_unit: n("0.644"),
+        ..event(d1)
     };
-    let sina_misdated_non_gap = RawCorporateActionEvent {
-        source: "sina".into(),
-        ex_date: d1,
-        ..em_true.clone()
-    };
-    // Layer 2: 2/3 majority (eastmoney + sohu_div) votes None on d0 & d1 and Some on d2.
-    let actions = reconcile_and_check_corporate_actions_with_providers(
+    let dual_res = check_and_apply_corporate_actions(
         &stock(),
-        &mut bars,
-        &[
-            sina_misdated_first_day.clone(),
-            sina_misdated_non_gap,
-            em_true.clone(),
-            sohu_true.clone(),
-        ],
-        &["sina", "eastmoney", "sohu_div"],
+        &mut dual_bars,
+        &[div_a, div_b, bf_dup],
+        None,
         Some(&mut log),
     )
     .unwrap();
-    assert_eq!(actions.len(), 1);
-    assert_eq!(actions[0].ex_date, d2);
-    let audit = fs::read_to_string(log.path()).unwrap();
-    assert!(audit.contains("discrepancy_resolved"));
-    assert!(audit.contains("\"chosen\":\"None\""));
+    assert_eq!(dual_res.len(), 1);
+    assert_eq!(dual_res[0].cash_dividend_per_unit, n("0.9907442"));
 
-    // Layer 1: a consensus event on listing day (no previous close) MUST fail strictly.
-    let em_first_day = RawCorporateActionEvent {
-        source: "eastmoney_det".into(),
-        ex_date: d0,
-        ..em_true
+    // 2. ETF fundf10 split on benchmark date T (no gap on T) aligns to T+1 effective ex-date
+    let fri = d("2025-11-07");
+    let mon = d("2025-11-10");
+    let mut etf_bars = [
+        clean(d("2025-11-06"), n("1.181")),
+        CleanMarketBar {
+            pre_close: n("1.181"),
+            close: n("1.184"),
+            ..clean(fri, n("1.184"))
+        },
+        clean(mon, n("0.592")),
+    ];
+    let f10_split = RawCorporateActionEvent {
+        security_id: etf().security_id,
+        source: "fundf10".into(),
+        ex_date: fri,
+        cash_dividend_per_unit: Decimal::ZERO,
+        bonus_ratio: Decimal::ZERO,
+        rights_ratio: Decimal::ZERO,
+        rights_price: None,
+        split_multiplier: Some(2.into()),
     };
-    let err = reconcile_and_check_corporate_actions_with_providers(
+    let etf_res = check_and_apply_corporate_actions(
+        &etf(),
+        &mut etf_bars,
+        &[f10_split],
+        None,
+        Some(&mut log),
+    )
+    .unwrap();
+    assert_eq!(etf_res.len(), 1);
+    assert_eq!(etf_res[0].ex_date, mon);
+    assert_eq!(etf_res[0].share_multiplier, 2.into());
+    assert_eq!(etf_res[0].cum_adj_factor, 2.into());
+
+    let mut patch_bars = [
+        clean(d("2022-01-03"), n("3.08")),
+        clean(d("2022-01-04"), n("3.08")),
+        clean(d("2022-01-05"), n("2.97")),
+    ];
+    let bogus_on_d4 = RawCorporateActionEvent {
+        source: "eastmoney_det".into(),
+        cash_dividend_per_unit: Decimal::ZERO,
+        bonus_ratio: 2.into(),
+        ..event(d("2022-01-04"))
+    };
+    let err = check_and_apply_corporate_actions(
         &stock(),
-        &mut bars,
-        &[sina_misdated_first_day, em_first_day],
-        &["sina", "eastmoney", "sohu_div"],
+        &mut patch_bars,
+        std::slice::from_ref(&bogus_on_d4),
+        None,
         None,
     )
     .unwrap_err();
     assert!(
-        err.to_string().contains("missing previous close for event"),
-        "{err}"
+        err.to_string()
+            .contains("no event explains official reference price")
+    );
+    let patch_set = MarketPatchSet::from_toml_strs(
+        "",
+        r#"
+[[drop]]
+security_id = "600000.SH"
+ex_date = "2022-01-04"
+reason = "源端误记除权日期，当日盘面无跳空"
+
+[[upsert]]
+security_id = "600000.SH"
+ex_date = "2022-01-05"
+action_kind = "Restructuring"
+cash_dividend_per_unit = "0"
+share_multiplier = "1.0"
+reason = "破产重整资本公积转增按投资人受让价下调除权参考价"
+
+[[upsert]]
+security_id = "600000.SH"
+ex_date = "2006-01-12"
+action_kind = "ShareReform"
+bonus_ratio = "0.3"
+reason = "股权分置改革送股"
+"#,
+        "",
+    )
+    .unwrap();
+    let patched_ca = check_and_apply_corporate_actions(
+        &stock(),
+        &mut patch_bars,
+        &[bogus_on_d4],
+        patch_set.corporate_action(stock().security_id),
+        Some(&mut log),
+    )
+    .unwrap();
+    assert_eq!(patched_ca.len(), 1);
+    assert_eq!(patched_ca[0].ex_date, d("2022-01-05"));
+    assert_eq!(patched_ca[0].action_kind, ActionKind::Restructuring);
+    assert_eq!(patched_ca[0].cash_dividend_per_unit, Decimal::ZERO);
+    assert_eq!(patched_ca[0].share_multiplier, Decimal::ONE);
+    assert_eq!(patched_ca[0].cum_adj_factor, n("1.0370370370"));
+
+    let mut reform_bars = [
+        clean(d("2006-01-11"), n("10.00")),
+        clean(d("2006-01-12"), n("10.00")),
+    ];
+    let reform_ca = check_and_apply_corporate_actions(
+        &stock(),
+        &mut reform_bars,
+        &[],
+        patch_set.corporate_action(stock().security_id),
+        Some(&mut log),
+    )
+    .unwrap();
+    assert_eq!(reform_ca.len(), 1);
+    assert_eq!(reform_ca[0].action_kind, ActionKind::ShareReform);
+    assert_eq!(reform_ca[0].share_multiplier, n("1.3"));
+    assert_eq!(reform_ca[0].cum_adj_factor, n("1.3000000000"));
+
+    // 4. Split-share era partial rights participation (alpha_r in (0, 1]) & listing-day strict failure
+    let mut rights_bars = [
+        clean(d("2000-01-07"), n("10.99")),
+        clean(d("2000-01-10"), n("10.40")),
+    ];
+    let split_era_rights = RawCorporateActionEvent {
+        source: "eastmoney_allot".into(),
+        cash_dividend_per_unit: Decimal::ZERO,
+        rights_ratio: n("0.2727"),
+        rights_price: Some(n("7.5")),
+        ..event(d("2000-01-10"))
+    };
+    let rights_ca = check_and_apply_corporate_actions(
+        &stock(),
+        &mut rights_bars,
+        &[split_era_rights],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(rights_ca.len(), 1);
+    assert_eq!(rights_ca[0].action_kind, ActionKind::RightsIssue);
+    assert_eq!(rights_ca[0].share_multiplier, Decimal::ONE);
+    assert_eq!(rights_ca[0].rights_ratio, n("0.2727"));
+    assert_eq!(rights_ca[0].rights_price, n("7.50"));
+
+    let first_day_ev = event(d("2000-01-07"));
+    let err =
+        check_and_apply_corporate_actions(&stock(), &mut rights_bars, &[first_day_ev], None, None)
+            .unwrap_err();
+    assert!(err.to_string().contains("missing previous close for event"));
+
+    let audit = fs::read_to_string(log.path()).unwrap();
+    assert!(
+        audit.contains("etf_split_t_plus_1")
+            && audit.contains("patch_drop")
+            && audit.contains("patch_upsert")
     );
 }

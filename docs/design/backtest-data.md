@@ -76,21 +76,27 @@
 
 ### 4. `CorporateAction`（除权除息与份额变动）
 
-稀疏事件，仅在发生现金分红、送转股、配股/缩扩股等除权事件及 ETF 份额拆分或逆向合并的生效日存在记录，同时用于账户权益记账和连续复权折算。
+稀疏事件，仅在发生现金分红、送转股、配股、破产重整非对称除权、股权分置改革对价及 ETF 份额拆分或逆向合并的生效日存在记录。通过显式分离**客观派送/有偿认购条款**与**盘面参考价除权变动**，同时服务于账户真实权益记账与连续复权折算。
 
 - **主键**：`(security_id, ex_date)`
 
 | 字段 | 含义与约束 |
 | --- | --- |
-| `security_id` | 可交易证券标识。 |
-| `ex_date` | 除权除息或份额折算生效日。 |
-| `cash_dividend_per_unit` | 每股/每份税前现金分红（元），无派现为 `0`。 |
-| `share_multiplier` | 份额乘数，无份额变动为 `1.0`（如 10 送转 5 为 `1.5`，ETF 1 拆 2 为 `2.0`，ETF 2 合 1 为 `0.5`；配股等非分红除权按等值正股折算为 `close(t-1) / pre_close(t)`）。 |
-| `cum_adj_factor` | 自上市首日（基准 `1.0`）起的累计后复权因子，在每个生效日按 $F(t) = F(t-1) \times \text{close}(t-1) / \text{pre\_close}(t)$ 四舍五入至 10 位小数递推，自 `ex_date` 起生效直至下次权益变动。 |
+| `security_id` | 可交易证券标识（`Stock` 或 `ETF`）。 |
+| `ex_date` | 除权除息、份额折算或对价到账生效日。 |
+| `action_kind` | 五态枚举：`Ordinary`（常规现金分红、送红股、面向全体股东的资本公积转增）、`EtfSplit`（场内 ETF 份额拆分或逆向合并，可同日叠加分红）、`RightsIssue`（A 股有偿配股，可同日叠加分红送转）、`Restructuring`（破产重整转增等非对称除权：交易所下调 `pre_close`，但转增股全部或部分让渡给债权人/重整投资人，不按总股本扩张比无偿分给原股东）、`ShareReform`（股权分置改革对价等自然除权：原流通股东无偿获得送股/派现/缩股，但交易所当日不设除权参考价，`pre_close(t) == close(t-1)`）。 |
+| `cash_dividend_per_unit` | 原股东无偿实得每股/每份税前现金分红（元），无派现为 `0`。 |
+| `share_multiplier` | 原股东无偿实得份额乘数，无无偿份额变动为 `1.0`（如 10 送转 5 为 `1.5`，ETF 1 拆 2 为 `2.0`，ETF 2 合 1 为 `0.5`；纯配股固定为 `1.0`；破产重整若原股东零获配固定为 `1.0`，若方案向原公众股东分配了部分转增股则仅填原公众股东实际到账乘数）。 |
+| `rights_ratio` | 每股可配售比例（仅 `action_kind = RightsIssue` 时 `> 0`，如 10 配 3 为 `0.3`；其余类别固定为 `0`）。 |
+| `rights_price` | 配股认购价格，单位元（仅 `action_kind = RightsIssue` 时 `> 0`，精度与价格列一致；其余类别固定为 `0`）。 |
+| `cum_adj_factor` | 自上市首日（基准 `1.0`）起的盘面连续累计后复权因子（`ROUND_HALF_UP` 至 10 位小数，自 `ex_date` 起生效直至下次权益变动）：常规除权、ETF 拆合、配股与破产重整除权按 $F(t) = F(t-1) \times \text{close}(t-1) / \text{pre\_close}(t)$ 递推；`ShareReform` 自然除权日（交易所未调整 `pre_close`）按理论除权参考价 $P_{\text{theo}}(t) = (\text{close}(t-1) - \text{cash\_dividend\_per\_unit}) / \text{share\_multiplier}$ 递推，即 $F(t) = F(t-1) \times \text{close}(t-1) \times \text{share\_multiplier} / (\text{close}(t-1) - \text{cash\_dividend\_per\_unit})$。 |
 
-- **账户简化记账口径**：在 `ex_date` 开盘前直接入账，暂不计差异化红利税：
-  - 现金增加：$\Delta \text{cash} = \text{qty} \times \text{cash\_dividend\_per\_unit}$
-  - 持仓数量更新：$\text{new\_qty} = \lfloor \text{qty} \times \text{share\_multiplier} \rfloor$；若逆向合并产生不足 1 份的碎股，按 $(\text{qty} \times \text{share\_multiplier} - \text{new\_qty}) \times \text{pre\_close}(t)$ 折算现金退回账户。
+- **单行有效性约束**：
+  - `Ordinary` 与 `ShareReform` 须满足 `cash_dividend_per_unit > 0` 或 `share_multiplier != 1.0`；`EtfSplit` 仅限 `ETF` 且须满足 `share_multiplier != 1.0`；`RightsIssue` 仅限 `Stock` 且须满足 `rights_ratio > 0`、`rights_price > 0`；
+  - `Restructuring` 仅限 `Stock`，允许 `cash_dividend_per_unit = 0` 且 `share_multiplier = 1.0`（表达原股东零获配但交易所下调 `pre_close` 的真实稀释事件；若重整豁免除权且原股东零获配，则无价格跳空与持仓效应，不写入本表）。
+- **账户记账口径**：在 `ex_date` 开盘前依次执行无偿权益入账与有偿配股认购（暂不计差异化红利税）：
+  1. **无偿派现与份额调整（全部类别通用）**：派现增加 $\Delta \text{cash}_{\text{div}} = \text{qty} \times \text{cash\_dividend\_per\_unit}$，无偿调整后整数份额为 $\text{qty}_1 = \lfloor \text{qty} \times \text{share\_multiplier} \rfloor$；若产生不足 1 股/份的小数余量（含非整比例送转或 ETF 逆向合并碎股），按 $(\text{qty} \times \text{share\_multiplier} - \text{qty}_1) \times P_{\text{ref}}(t)$ 折算现金退回账户（`ShareReform` 取 $P_{\text{theo}}(t)$，其余取 $\text{pre\_close}(t)$）。破产重整原股东零获配时 `cash_dividend_per_unit = 0`、`share_multiplier = 1.0`，账户现金与股数均不变，真实承受盘面除权稀释损益，不会凭空多出股份。
+  2. **配股有偿认购（仅 `RightsIssue` 触发）**：当 $\text{rights\_price} < \text{pre\_close}(t)$（折价有价值配股）时，最大可认购整数股数 $q_{\max} = \lfloor \text{qty} \times \text{rights\_ratio} \rfloor$，结合账户当时可用现金（含同日入账分红）计算实际认购股数 $q_{\text{sub}} = \min(q_{\max},\ \lfloor \text{available\_cash} / \text{rights\_price} \rfloor)$，扣减现金 $q_{\text{sub}} \times \text{rights\_price}$ 并将最终持仓更新为 $\text{new\_qty} = \text{qty}_1 + q_{\text{sub}}$（未认购部分自动作废；若配股价倒挂 $\text{rights\_price} \ge \text{pre\_close}(t)$ 则放弃认购 $q_{\text{sub}} = 0$）。
 - **定点前复权折算**：撮合与资金扣减一律使用 `DailyBar` 的真实价格；策略计算连续量价指标时，在观察日 $T$ 对历史日 $t \le T$ 使用各自生效的累计后复权因子 $F(\cdot)$（以 `i128` 作为中间精度）动态计算：
   $$P_{\text{adj}}(t; T) = P_{\text{raw}}(t) \times \frac{F(t)}{F(T)}$$
 
@@ -146,9 +152,13 @@
 
 1. **引用与日历完备性**：所有记录引用的证券均存在于 `SecurityInfo`，日期均属于 `TradingCalendar`（`list_date`、`delist_date` 及 `SecurityIndustry` 的 `in_date`、`out_date` 允许为非交易自然日）；可交易证券在 `[list_date, delist_date)` 内（受日历起止裁剪）的每个交易日有且仅有一条 `DailyBar`；`SecurityIndustry` 仅包含 `Stock` 证券且同一证券各生效区间左闭右开互不重叠。
 2. **价格与成交合法性**：正常交易日（`Trading`）价格均为正且满足 `low <= open <= high`、`low <= close <= high`；`has_price_limit` 为 `true` 时，四价落在 `[limit_down, limit_up]` 内（2002 年前深市采用收市均价计算涨跌停基准导致 ±2% 以内边界偏差的历史交易日，须经多源核实四价一致后调整当日 `limit_up` / `limit_down`）。全天停牌日（`Suspended`）`volume = 0`、`amount = 0`。
-3. **除权参考价勾稽**：发生 `CorporateAction` 的交易日 $t$，官方 `pre_close(t)` 应与前一交易日收盘价 `close(t-1)` 满足：
-   $$\text{pre\_close}(t) \approx \frac{\text{close}(t-1) - \text{cash\_dividend\_per\_unit}}{\text{share\_multiplier}}$$
-   校验时计入上市公司回购专户股份不参与分派导致的差异化除权区间（法定回购上限不超过总股本 10%，有效折算比 $\alpha \in [0.90, 1.00]$）及 ±1 个报价单位的舍入容差（`1995-01-01` 前兼容早年 `0.05` 元报价单位）。反之，任何满足 `|pre_close(t) - close(t-1)| >= tick_size` 的交易日（除 `1996-12-16` 前因早期周六开市或源端脏数据经对齐修复的日期外）必须存在对应的 `CorporateAction` 记录。
+3. **除权参考价双向勾稽**：设容差 $\text{tol}$ 在 `1995-01-01` 前为 `0.05` 元、起为证券 `tick_size`。在正常交易日（`Trading`）发生 `CorporateAction`（设 $d = \text{cash\_dividend\_per\_unit}$、$m = \text{share\_multiplier}$、$r = \text{rights\_ratio}$、$P_{\text{sub}} = \text{rights\_price}$）时，官方 `pre_close(t)` 与前收 `close(t-1)` 须按 `action_kind` 满足：
+   - `Ordinary`：计入上市公司回购专户股份不参与分派导致的差异化除权区间（股票取 $\alpha \in [0.90, 1.00]$，ETF 取 $\alpha = 1.0$），满足 $\text{pre\_close}(t) \in [\min_\alpha \text{ref}(\alpha) - \text{tol},\ \max_\alpha \text{ref}(\alpha) + \text{tol}]$，其中 $\text{ref}(\alpha) = (\text{close}(t-1) - d\alpha) / (1 + (m - 1)\alpha)$；
+   - `EtfSplit`：满足 $|\text{pre\_close}(t) - (\text{close}(t-1) - d) / m| \le \text{tol}$；
+   - `RightsIssue`：兼容早年非流通股放弃配股及实际认购率差异，取有效配售比 $\beta \in (0, 1]$ 与分红送转系数 $\alpha \in [0.90, 1.00]$，满足 $\text{pre\_close}(t)$ 落在 $\text{ref}(\alpha, \beta) = (\text{close}(t-1) - d\alpha + r\beta \cdot P_{\text{sub}}) / (1 + (m - 1)\alpha + r\beta) \pm \text{tol}$ 的端点区间内；
+   - `Restructuring`：豁免常规公式（交易所采用重整抵债/战投对价公式），但须满足 $|\text{pre\_close}(t) - \text{close}(t-1)| \ge \text{tick\_size}$；
+   - `ShareReform`：满足交易所不设除权参考价约束 $|\text{pre\_close}(t) - \text{close}(t-1)| < \text{tol}$ 且 $\text{close}(t-1) > d$。
+   反向完备性要求：`1996-12-16` 起任何满足 $|\text{pre\_close}(t) - \text{close}(t-1)| \ge \text{tick\_size}$ 的正常交易日，必须存在 `action_kind != ShareReform` 的对应 `CorporateAction` 记录。
 
 ## 本地物理存储规范
 
@@ -185,8 +195,8 @@
 | 字段类别 | 涵盖字段 | Parquet 逻辑/物理类型 | 精度与范围说明 |
 | --- | --- | --- | --- |
 | 日期 | `trade_date`、`list_date`、`delist_date`、`ex_date`、`in_date`、`out_date` | `DATE32`（`INT32`） | 自 `1970-01-01` 起的天数；在市证券 `delist_date` 与在任成分 `out_date` 存为 `null`。 |
-| 价格与成交额 | `pre_close`、`open`、`high`、`low`、`close`、`limit_up`、`limit_down`、`tick_size`、`amount` | `DECIMAL(18, 4)`（物理 `INT64`） | 单位 `0.0001` 元，整数上限约 100 万亿元，覆盖股票、ETF、指数点位及万亿级成交额。 |
-| 分红与份额乘数 | `cash_dividend_per_unit`、`share_multiplier` | `DECIMAL(18, 8)`（物理 `INT64`） | 保留 8 位小数，无损容纳高精度每股派现与 ETF 份额折算比。 |
+| 价格与成交额 | `pre_close`、`open`、`high`、`low`、`close`、`limit_up`、`limit_down`、`tick_size`、`amount`、`rights_price` | `DECIMAL(18, 4)`（物理 `INT64`） | 单位 `0.0001` 元，整数上限约 100 万亿元，覆盖股票、ETF、指数点位、配股价及万亿级成交额。 |
+| 分红、份额乘数与配股比例 | `cash_dividend_per_unit`、`share_multiplier`、`rights_ratio` | `DECIMAL(18, 8)`（物理 `INT64`） | 保留 8 位小数，无损容纳高精度每股派现、送转/ETF 份额折算比与配股比例。 |
 | 累计复权因子 | `cum_adj_factor` | `DECIMAL(18, 10)`（物理 `INT64`） | 保留 10 位小数，整数上限近 1 亿倍，覆盖长期连乘拆股分红与缩股。 |
 | 成交量 | `volume` | `INT64` | 股或份，容纳百亿份级单日 ETF 成交量。 |
 | 申报数量参数 | `min_order_qty`、`order_qty_step` | `INT32` | 买入最小申报量与步长；指数存为 `null`。 |
@@ -204,3 +214,4 @@
 | `fee_type` | `"Stock"`、`"ETF"`（`Index` 填 `""`） |
 | `trade_status` | `"Trading"`、`"Suspended"` |
 | `risk_status` | `"Normal"`、`"ST"`、`"Delisting"` |
+| `action_kind` | `"Ordinary"`、`"EtfSplit"`、`"RightsIssue"`、`"Restructuring"`、`"ShareReform"` |

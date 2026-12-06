@@ -53,8 +53,11 @@ fn action(date: TradeDate) -> CorporateAction {
     CorporateAction {
         security_id: bar(date).security_id,
         ex_date: date,
+        action_kind: ActionKind::Ordinary,
         cash_dividend_per_unit: Decimal::new(12345678, 8),
         share_multiplier: Decimal::ONE,
+        rights_ratio: Decimal::ZERO,
+        rights_price: Decimal::ZERO,
         cum_adj_factor: Decimal::new(12345678901, 10),
     }
 }
@@ -91,11 +94,61 @@ fn schema_batches_and_empty_events() {
         &[
             ("security_id", Utf8),
             ("ex_date", Date32),
+            ("action_kind", Utf8),
             ("cash_dividend_per_unit", Decimal64(18, 8)),
             ("share_multiplier", Decimal64(18, 8)),
+            ("rights_ratio", Decimal64(18, 8)),
+            ("rights_price", Decimal64(18, 4)),
             ("cum_adj_factor", Decimal64(18, 10)),
         ],
     );
+    let five_kinds = [
+        a.clone(),
+        CorporateAction {
+            security_id: "510300.SH".parse().unwrap(),
+            ex_date: date,
+            action_kind: ActionKind::EtfSplit,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: 2.into(),
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: 2.into(),
+        },
+        CorporateAction {
+            ex_date: date.next_day().unwrap(),
+            action_kind: ActionKind::RightsIssue,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: Decimal::ONE,
+            rights_ratio: Decimal::new(30_000_000, 8),
+            rights_price: Decimal::new(50_000, 4),
+            cum_adj_factor: Decimal::new(11_000_000_000, 10),
+            ..a.clone()
+        },
+        CorporateAction {
+            ex_date: d("2024-01-03"),
+            action_kind: ActionKind::Restructuring,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: Decimal::ONE,
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: Decimal::new(12_000_000_000, 10),
+            ..a.clone()
+        },
+        CorporateAction {
+            ex_date: d("2024-01-04"),
+            action_kind: ActionKind::ShareReform,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: Decimal::new(130_000_000, 8),
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: Decimal::new(13_000_000_000, 10),
+            ..a.clone()
+        },
+    ];
+    let mut sorted_kinds = five_kinds.to_vec();
+    sorted_kinds.sort_by_key(|r| (r.security_id, r.ex_date));
+    write_corporate_action_parquet(&p, &sorted_kinds).unwrap();
+    assert_eq!(read_corporate_action_parquet(&p).unwrap(), sorted_kinds);
     assert!(
         validate_corporate_action_table(&[action(date.next_day().unwrap()), a.clone()]).is_err()
     );
@@ -106,6 +159,18 @@ fn schema_batches_and_empty_events() {
         },
         CorporateAction {
             cash_dividend_per_unit: Decimal::ZERO,
+            ..a.clone()
+        },
+        CorporateAction {
+            action_kind: ActionKind::Ordinary,
+            rights_ratio: Decimal::new(3, 1),
+            rights_price: 5.into(),
+            ..a.clone()
+        },
+        CorporateAction {
+            action_kind: ActionKind::RightsIssue,
+            rights_ratio: Decimal::new(3, 1),
+            rights_price: Decimal::ZERO,
             ..a
         },
     ] {

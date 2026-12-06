@@ -14,6 +14,8 @@ pub const CASES: &[(&str, &str)] = &[
     ("missing", "missing_bar"),
     ("extra", "unexpected_bar"),
     ("limit", "invalid daily bar"),
+    ("amount", "vwap_range"),
+    ("regime", "price_limit_rule"),
     ("orphan", "999999.SH"),
     ("gap", "unregistered_gap"),
     ("hash", "integrity mismatch"),
@@ -33,7 +35,7 @@ pub fn snapshot(root: &Path, case: &str) -> DataStore {
     let stock = "600000.SH".parse().unwrap();
     let etf = "510300.SH".parse().unwrap();
     let index = "000300.SH".parse().unwrap();
-    let securities = [
+    let mut securities = vec![
         SecurityInfo::index(index, "指数", start, None).unwrap(),
         SecurityInfo::etf(
             etf,
@@ -45,6 +47,7 @@ pub fn snapshot(root: &Path, case: &str) -> DataStore {
         .unwrap(),
         SecurityInfo::stock(stock, Board::Main, "股票", start, Some(end)).unwrap(),
     ];
+    let tick = securities[2].tick_size.unwrap();
     let bar = |trade_date, price: i64| DailyBar {
         security_id: stock,
         trade_date,
@@ -58,15 +61,19 @@ pub fn snapshot(root: &Path, case: &str) -> DataStore {
         trade_status: TradeStatus::Trading,
         risk_status: RiskStatus::Normal,
         has_price_limit: true,
-        limit_up: (price + 1).into(),
-        limit_down: (price - 1).into(),
+        limit_up: round_to_tick_half_up(Decimal::from(price) * Decimal::new(110, 2), tick).unwrap(),
+        limit_down: round_to_tick_half_up(Decimal::from(price) * Decimal::new(90, 2), tick)
+            .unwrap(),
     };
     let mut rows = vec![bar(start, 10), bar(ex, 9)];
     let action = CorporateAction {
         security_id: stock,
         ex_date: ex,
+        action_kind: ActionKind::Ordinary,
         cash_dividend_per_unit: 1.into(),
         share_multiplier: 1.into(),
+        rights_ratio: Decimal::ZERO,
+        rights_price: Decimal::ZERO,
         cum_adj_factor: Decimal::new(11111111111, 10),
     };
     let industry = SecurityIndustry {
@@ -77,6 +84,22 @@ pub fn snapshot(root: &Path, case: &str) -> DataStore {
         out_date: None,
     };
     let member = IndexConstituent::new(index, stock, start, None).unwrap();
+    let mut members = vec![member];
+    if case == "counts" {
+        members.clear();
+        for n in 1..=300 {
+            let id = format!("{}.SH", 600000 + n).parse().unwrap();
+            securities.push(SecurityInfo::stock(id, Board::Main, "股票", start, None).unwrap());
+            members
+                .push(IndexConstituent::new(index, id, start, (n == 300).then_some(ex)).unwrap());
+            for date in [start, ex, end] {
+                rows.push(DailyBar {
+                    security_id: id,
+                    ..bar(date, 10)
+                });
+            }
+        }
+    }
     let index_bar = IndexDailyBar::new(
         index,
         start,
@@ -96,7 +119,7 @@ pub fn snapshot(root: &Path, case: &str) -> DataStore {
             SnapshotTables {
                 calendar: &calendar,
                 securities: &securities,
-                index: Some((&[index_bar], &[member])),
+                index: Some((&[index_bar], &members)),
                 industry: Some(std::slice::from_ref(&industry)),
                 actions: std::slice::from_ref(&action),
                 bars_by_year: &BTreeMap::from([(1996, rows.clone())]),
@@ -108,19 +131,21 @@ pub fn snapshot(root: &Path, case: &str) -> DataStore {
     let p = &mut daily.partitions[0];
     let path = root.join(&p.path);
     match case {
-        "healthy" => return store,
+        "healthy" | "counts" => return store,
         "hash" => {
             let mut bytes = fs::read(&path).unwrap();
             bytes[0] ^= 1;
             fs::write(path, bytes).unwrap();
             return store;
         }
-        "missing" | "extra" | "limit" => {
+        "missing" | "extra" | "limit" | "amount" | "regime" => {
             match case {
                 "missing" => {
                     rows.remove(1);
                 }
                 "extra" => rows.push(bar(end, 9)),
+                "amount" => rows[1].amount *= Decimal::from(100),
+                "regime" => rows[0].risk_status = RiskStatus::St,
                 _ => {}
             }
             write_daily_bar_parquet(&path, 1996, &rows).unwrap();

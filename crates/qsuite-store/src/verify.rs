@@ -5,7 +5,11 @@ use parquet::{
 };
 use qsuite_core::*;
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt::Display, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Display,
+    path::Path,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TableSummary {
@@ -227,6 +231,7 @@ impl DataStore {
                 );
             }
             if let Some(rows) = members {
+                verify_constituent_counts(c, s, &rows, &mut report)?;
                 report.check(
                     "index_constituent",
                     "references",
@@ -277,6 +282,42 @@ impl DataStore {
         }
         Ok(report)
     }
+}
+
+fn verify_constituent_counts(
+    calendar: &TradingCalendar,
+    securities: &[SecurityInfo],
+    members: &[IndexConstituent],
+    report: &mut VerifyReport,
+) -> Result<(), StoreError> {
+    let index: SecurityId = "000300.SH".parse()?;
+    let mut changes = HashMap::<TradeDate, i64>::new();
+    let mut first = None;
+    for r in members.iter().filter(|r| r.index_id == index) {
+        first = Some(first.map_or(r.in_date, |d: TradeDate| d.min(r.in_date)));
+        *changes.entry(r.in_date).or_default() += 1;
+        if let Some(end) = r.out_date {
+            *changes.entry(end).or_default() -= 1;
+        }
+    }
+    let Some(first) = first else { return Ok(()) };
+    let stocks = securities
+        .iter()
+        .filter(|s| s.security_type == SecurityType::Stock)
+        .count();
+    let mut count = 0;
+    for date in calendar.dates().iter().filter(|d| **d >= first) {
+        count += changes.get(date).copied().unwrap_or(0);
+        if count > 300 || (stocks >= 300 && count < 299) {
+            report.issue(
+                "index_constituent",
+                format_args!("{index} {date}"),
+                "constituent_count",
+                format_args!("expected 299..=300 active constituents, found {count}"),
+            );
+        }
+    }
+    Ok(())
 }
 
 struct History<'a> {
@@ -413,20 +454,54 @@ fn verify_partitions(
             if let Err(e) = crate::market::validate_tick_alignment(&b, tick) {
                 report.issue("daily_bar", key, "tick_alignment", e);
             }
+            if b.trade_status == TradeStatus::Trading && b.volume > 0 && !vwap_in_range(&b, tick)? {
+                report.issue(
+                    "daily_bar",
+                    key,
+                    "vwap_range",
+                    format_args!(
+                        "amount {} inconsistent with volume {} and [{}, {}]",
+                        b.amount, b.volume, b.low, b.high
+                    ),
+                );
+            }
+            if b.has_price_limit {
+                if date < reverse_start {
+                    report.issue(
+                        "daily_bar",
+                        key,
+                        "price_limit_rule",
+                        "price limit enabled before 1996-12-16",
+                    );
+                } else if !limits_match(&b, h.sec, tick)? {
+                    report.issue(
+                        "daily_bar",
+                        key,
+                        "price_limit_rule",
+                        format_args!(
+                            "limits [{}, {}] do not match regime for pre_close {}",
+                            b.limit_down, b.limit_up, b.pre_close
+                        ),
+                    );
+                }
+            }
             match (actions.remove(&(id, date)), h.previous) {
                 (Some(a), Some(prev)) => {
-                    if b.trade_status == TradeStatus::Trading {
-                        let (low, high) = reference_range(&a, prev, h.sec.security_type, tick);
-                        if b.pre_close < low || b.pre_close > high {
-                            report.issue(
-                                "corporate_action",
-                                key,
-                                "reference_price",
-                                format_args!("{} outside [{low}, {high}]", b.pre_close),
-                            );
-                        }
+                    if b.trade_status == TradeStatus::Trading
+                        && a.check_reference_price(prev, b.pre_close, h.sec.security_type, tick)
+                            .is_none()
+                    {
+                        report.issue(
+                            "corporate_action",
+                            key,
+                            "reference_price",
+                            format_args!(
+                                "pre_close {} inconsistent with {} action (prev {prev})",
+                                b.pre_close, a.action_kind
+                            ),
+                        );
                     }
-                    match mul_div_round_half_up(h.factor, prev, b.pre_close, ADJ_FACTOR_SCALE) {
+                    match a.next_cum_adj_factor(h.factor, prev, b.pre_close) {
                         Ok(expected) => {
                             if a.cum_adj_factor != expected {
                                 report.issue(
@@ -484,26 +559,44 @@ fn verify_partitions(
     Ok(())
 }
 
-fn reference_range(
-    a: &CorporateAction,
-    previous: Decimal,
-    kind: SecurityType,
-    tick: Decimal,
-) -> (Decimal, Decimal) {
-    let cash = a.cash_dividend_per_unit;
-    let multiplier = a.share_multiplier;
-    let full = (previous - cash) / multiplier;
-    let alpha = Decimal::new(90, 2);
-    let denominator = Decimal::ONE + (multiplier - Decimal::ONE) * alpha;
-    let reduced = if kind == SecurityType::Stock && denominator > Decimal::ZERO {
-        (previous - cash * alpha) / denominator
-    } else {
-        full
+fn vwap_in_range(b: &DailyBar, tick: Decimal) -> Result<bool, StoreError> {
+    let amount = i128::from(to_scaled_i64(b.amount, PRICE_SCALE)?) * 1000;
+    let low = i128::from(to_scaled_i64(b.low, PRICE_SCALE)?) * 995;
+    let high = i128::from(to_scaled_i64(b.high, PRICE_SCALE)?) * 1005;
+    let tick = i128::from(to_scaled_i64(tick, PRICE_SCALE)?) * 1000;
+    let volume = i128::from(b.volume);
+    // Divide the scaled amount so even the largest price and volume never multiply.
+    let floor = amount.div_euclid(volume);
+    let ceil = floor + i128::from(amount.rem_euclid(volume) != 0);
+    Ok(floor >= (low - tick).max(0) && ceil <= high + tick)
+}
+
+fn limits_match(b: &DailyBar, sec: &SecurityInfo, tick: Decimal) -> Result<bool, StoreError> {
+    let date = b.trade_date.to_ymd();
+    let percentages: &[i64] = match sec.board {
+        Board::Star => &[20],
+        Board::ChiNext if date >= (2020, 8, 24) => &[20],
+        Board::Main | Board::ChiNext if b.risk_status == RiskStatus::St && date < (2026, 7, 6) => {
+            &[5]
+        }
+        Board::Main | Board::ChiNext => &[10],
+        Board::Etf => &[10, 20],
+        Board::Index => &[],
     };
-    let tolerance = if a.ex_date.year() < 1995 {
-        Decimal::new(5, 2)
-    } else {
-        tick
-    };
-    (full.min(reduced) - tolerance, full.max(reduced) + tolerance)
+    for &pct in percentages {
+        let pct = Decimal::new(pct, 2);
+        let up = round_to_tick_half_up(b.pre_close * (Decimal::ONE + pct), tick)?.normalize();
+        let down = round_to_tick_half_up(b.pre_close * (Decimal::ONE - pct), tick)?.normalize();
+        if (b.limit_up == up && b.limit_down == down)
+            || (sec.exchange == Exchange::Szse
+                && date < (2002, 1, 1)
+                && b.limit_up >= up
+                && b.limit_up <= up * Decimal::new(102, 2)
+                && b.limit_down <= down
+                && b.limit_down >= down * Decimal::new(98, 2))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

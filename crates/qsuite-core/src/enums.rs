@@ -82,6 +82,13 @@ string_enum!("Transaction fee schedule group.", FeeType, { Stock => "Stock", Etf
 optional_parquet_enum!(FeeType);
 string_enum!("Daily trading status.", TradeStatus, { Trading => "Trading", Suspended => "Suspended" });
 string_enum!("Daily risk-warning status.", RiskStatus, { Normal => "Normal", St => "ST", Delisting => "Delisting" });
+string_enum!("Corporate action classification.", ActionKind, {
+    Ordinary => "Ordinary",
+    EtfSplit => "EtfSplit",
+    RightsIssue => "RightsIssue",
+    Restructuring => "Restructuring",
+    ShareReform => "ShareReform",
+});
 
 #[cfg(test)]
 mod tests {
@@ -152,6 +159,16 @@ mod tests {
         ] {
             assert_eq!(v.as_parquet_str(), s);
             assert_eq!(RiskStatus::from_parquet_str(s).unwrap(), v);
+        }
+        for (v, s) in [
+            (ActionKind::Ordinary, "Ordinary"),
+            (ActionKind::EtfSplit, "EtfSplit"),
+            (ActionKind::RightsIssue, "RightsIssue"),
+            (ActionKind::Restructuring, "Restructuring"),
+            (ActionKind::ShareReform, "ShareReform"),
+        ] {
+            assert_eq!(v.as_parquet_str(), s);
+            assert_eq!(ActionKind::from_parquet_str(s).unwrap(), v);
         }
 
         assert!(Board::from_parquet_str("BSE").is_err());

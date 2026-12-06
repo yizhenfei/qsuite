@@ -8,12 +8,13 @@
 # reason = "..."
 #
 # [[upsert]]
-# security_id = "000001.SZ"
-# ex_date = "1991-08-19"
-# cash_dividend_per_unit = "0.20"
-# bonus_ratio = "0.30"
+# security_id = "002321.SZ"
+# ex_date = "2022-01-04"
+# action_kind = "Restructuring"  # 可选：Ordinary | EtfSplit | RightsIssue | Restructuring | ShareReform
+# cash_dividend_per_unit = "0"
+# share_multiplier = "1"         # 可选：显式指定原股东无偿实得份额乘数（缺省由 1 + bonus_ratio 或 split_multiplier 推导）
+# bonus_ratio = "0"
 # rights_ratio = "0"
-# # rights_price = "5.00"
+# # rights_price = "5.00"        # 精度对齐 PRICE_SCALE (DECIMAL(18, 4))
 # # split_multiplier = "2.0"
-# # custom_reference = false     # 已核实重整/股改/早期特殊除权按官方 pre_close 递推复权因子时置 true
 # reason = "..."

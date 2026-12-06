@@ -66,7 +66,8 @@ pub fn validate_corporate_actions_against_refs(
     validate_corporate_action_table(rows)?;
     let lookup = lookup(calendar, securities);
     for r in rows {
-        lookup(r.security_id, r.ex_date)?;
+        let sec = lookup(r.security_id, r.ex_date)?;
+        r.validate_for_security_type(sec.security_type)?;
     }
     Ok(())
 }
@@ -124,8 +125,11 @@ fn corporate_action_schema() -> Schema {
     Schema::new(vec![
         Field::new("security_id", Utf8, false),
         Field::new("ex_date", Date32, false),
+        Field::new("action_kind", Utf8, false),
         Field::new("cash_dividend_per_unit", Decimal64(18, 8), false),
         Field::new("share_multiplier", Decimal64(18, 8), false),
+        Field::new("rights_ratio", Decimal64(18, 8), false),
+        Field::new("rights_price", Decimal64(18, 4), false),
         Field::new("cum_adj_factor", Decimal64(18, 10), false),
     ])
 }
@@ -137,8 +141,13 @@ fn corporate_action_columns(rows: &[CorporateAction]) -> Result<Vec<ArrayRef>, S
         Arc::new(Date32Array::from_iter_values(
             rows.iter().map(|r| r.ex_date.days_since_epoch()),
         )),
+        Arc::new(StringArray::from_iter_values(
+            rows.iter().map(|r| r.action_kind.as_parquet_str()),
+        )),
         decimal_column(rows.iter().map(|r| r.cash_dividend_per_unit), 8)?,
         decimal_column(rows.iter().map(|r| r.share_multiplier), 8)?,
+        decimal_column(rows.iter().map(|r| r.rights_ratio), 8)?,
+        decimal_column(rows.iter().map(|r| r.rights_price), 4)?,
         decimal_column(rows.iter().map(|r| r.cum_adj_factor), 10)?,
     ])
 }
@@ -149,15 +158,21 @@ pub fn read_corporate_action_parquet(path: &Path) -> Result<Vec<CorporateAction>
         |batch, rows| {
             let security_id = column::<StringArray>(batch, "security_id")?;
             let ex_date = column::<Date32Array>(batch, "ex_date")?;
+            let action_kind = column::<StringArray>(batch, "action_kind")?;
             let cash_dividend_per_unit = column::<Decimal64Array>(batch, "cash_dividend_per_unit")?;
             let share_multiplier = column::<Decimal64Array>(batch, "share_multiplier")?;
+            let rights_ratio = column::<Decimal64Array>(batch, "rights_ratio")?;
+            let rights_price = column::<Decimal64Array>(batch, "rights_price")?;
             let cum_adj_factor = column::<Decimal64Array>(batch, "cum_adj_factor")?;
             for i in 0..batch.num_rows() {
                 rows.push(CorporateAction {
                     security_id: security_id.value(i).parse()?,
                     ex_date: TradeDate::from_days_since_epoch(ex_date.value(i))?,
+                    action_kind: action_kind.value(i).parse()?,
                     cash_dividend_per_unit: from_scaled_i64(cash_dividend_per_unit.value(i), 8)?,
                     share_multiplier: from_scaled_i64(share_multiplier.value(i), 8)?,
+                    rights_ratio: from_scaled_i64(rights_ratio.value(i), 8)?,
+                    rights_price: from_scaled_i64(rights_price.value(i), 4)?,
                     cum_adj_factor: from_scaled_i64(cum_adj_factor.value(i), 10)?,
                 });
             }

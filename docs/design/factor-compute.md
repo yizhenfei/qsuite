@@ -75,7 +75,7 @@ output       = "-cs_rank(pressure)"
 
 `AdjPrice` 与 `RawPrice` 按用途严格隔离：
 
-- **连续量价与涨跌幅统一使用 `AdjPrice`**：均线、多日动量、振幅、上下影线及单日涨跌幅均直接基于 `adj_*` 计算（因 $F(t) = F(t-1) \times \text{raw\_close}(t-1) / \text{pre\_close}(t)$，`ts_ret(adj_close, 1)` 在除权日亦精确等于除权后的 `raw_close / pre_close - 1`）。
+- **连续量价与涨跌幅统一使用 `AdjPrice`**：均线、多日动量、振幅、上下影线及单日涨跌幅均直接基于 `adj_*` 计算（常规与重整除权日 $F(t) = F(t-1) \times \text{raw\_close}(t-1) / \text{pre\_close}(t)$，故 `ts_ret(adj_close, 1)` 精确等于除权后的 `raw_close / pre_close - 1`；2005–2008 股改自然除权日交易所未调整 `pre_close`，$F(t)$ 按对价理论除权价递推以消除名义自然下跌断层）。
 - **票面制度特征使用 `RawPrice`**：`raw_close`、`pre_close`、`limit_up`、`limit_down` 仅用于刻画当天盘面名义股价高低（如低价股特征 `cs_rank(raw_close)`）或距离涨跌停板幅度（如 `(limit_up - raw_close) / pre_close`）。
 
 ### 3.3 历史预热期推导与加载区间裁剪

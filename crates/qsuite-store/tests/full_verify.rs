@@ -21,6 +21,52 @@ fn full_snapshot_invariants() {
 }
 
 #[test]
+fn csi300_daily_membership_bounds() {
+    use qsuite_core::IndexConstituent;
+    use qsuite_store::{hash_and_size_file, write_index_constituent_parquet};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = fixture::snapshot(dir.path(), "counts");
+    // 300 on Dec 16, then 299 from the first removal through the calendar end.
+    store.verify_all().unwrap();
+    let mut members = store.read_index_constituent().unwrap();
+    let start = "1996-12-16".parse().unwrap();
+    let ex = "1996-12-17".parse().unwrap();
+    let index = "000300.SH".parse().unwrap();
+    members[0].out_date = Some(ex);
+    members.insert(
+        0,
+        IndexConstituent::new(index, "600000.SH".parse().unwrap(), start, Some(ex)).unwrap(),
+    );
+    let mut manifest = store.read_manifest().unwrap();
+    let entry = manifest.tables.index_constituent.as_mut().unwrap();
+    let path = dir.path().join(&entry.path);
+    write_index_constituent_parquet(&path, &members).unwrap();
+    (entry.byte_size, entry.sha256) = hash_and_size_file(&path).unwrap();
+    entry.row_count = members.len() as u64;
+    std::fs::write(
+        store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let issues = store.verify_all_report().unwrap().issues;
+    assert_eq!(issues.len(), 3, "{issues:?}");
+    for (issue, (date, count)) in issues.iter().zip([
+        ("1996-12-16", 301),
+        ("1996-12-17", 298),
+        ("1996-12-18", 298),
+    ]) {
+        assert_eq!(issue.table, "index_constituent");
+        assert_eq!(issue.rule, "constituent_count");
+        assert_eq!(issue.key, format!("000300.SH {date}"));
+        assert_eq!(
+            issue.detail,
+            format!("expected 299..=300 active constituents, found {count}")
+        );
+    }
+}
+
+#[test]
 fn failed_joint_check_preserves_published_manifest() {
     use qsuite_store::SnapshotTables;
     let dir = tempfile::tempdir().unwrap();
@@ -50,4 +96,156 @@ fn failed_joint_check_preserves_published_manifest() {
     assert!(error.to_string().contains("missing_bar"));
     assert_eq!(store.read_manifest().unwrap(), previous);
     store.verify_all().unwrap();
+}
+
+#[test]
+fn five_action_kinds_verify_reference_and_factor_invariants() {
+    use qsuite_core::*;
+    use qsuite_store::{
+        DataStore, SnapshotTables, hash_and_size_file, write_corporate_action_parquet,
+    };
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let d0: TradeDate = "2020-06-01".parse().unwrap();
+    let d1: TradeDate = "2020-06-02".parse().unwrap();
+    let d2: TradeDate = "2020-06-03".parse().unwrap();
+    let d3: TradeDate = "2020-06-04".parse().unwrap();
+    let cal = TradingCalendar::new(vec![CALENDAR_START_DATE, d0, d1, d2, d3]).unwrap();
+    let stock: SecurityId = "600000.SH".parse().unwrap();
+    let etf: SecurityId = "510300.SH".parse().unwrap();
+    let secs = vec![
+        SecurityInfo::etf(etf, "ETF", d0, None, SettlementCycle::TPlus1).unwrap(),
+        SecurityInfo::stock(stock, Board::Main, "股票", d0, None).unwrap(),
+    ];
+    let mk_bar = |id: SecurityId, date, pre: &str, close: &str, pct: i64, tick: Decimal| {
+        let pre: Decimal = pre.parse().unwrap();
+        let close: Decimal = close.parse().unwrap();
+        let p = Decimal::new(pct, 2);
+        DailyBar {
+            security_id: id,
+            trade_date: date,
+            pre_close: pre,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1000,
+            amount: close * Decimal::from(1000),
+            trade_status: TradeStatus::Trading,
+            risk_status: RiskStatus::Normal,
+            has_price_limit: true,
+            limit_up: round_to_tick_half_up(pre * (Decimal::ONE + p), tick).unwrap(),
+            limit_down: round_to_tick_half_up(pre * (Decimal::ONE - p), tick).unwrap(),
+        }
+    };
+    let s_tick = Decimal::new(1, 2);
+    let e_tick = Decimal::new(1, 3);
+    // Stock: d0 close=10.00 -> d1 RightsIssue (10配2.5 @ 6.00 => pre_close=9.20, close=9.20)
+    //        -> d2 Restructuring (zero shareholder grant, pre_close=8.00, close=8.00)
+    //        -> d3 ShareReform (natural ex-right 10送3: pre_close=8.00 == prev, close=8.00)
+    // ETF:   d0 close=2.000 -> d1 EtfSplit (1拆2 => pre_close=1.000) -> d2..d3 1.000
+    let mut bars = vec![
+        mk_bar(etf, d0, "2.000", "2.000", 10, e_tick),
+        mk_bar(etf, d1, "1.000", "1.000", 10, e_tick),
+        mk_bar(etf, d2, "1.000", "1.000", 10, e_tick),
+        mk_bar(etf, d3, "1.000", "1.000", 10, e_tick),
+        mk_bar(stock, d0, "10.00", "10.00", 10, s_tick),
+        mk_bar(stock, d1, "9.20", "9.20", 10, s_tick),
+        mk_bar(stock, d2, "8.00", "8.00", 10, s_tick),
+        mk_bar(stock, d3, "8.00", "8.00", 10, s_tick),
+    ];
+    bars.sort_by_key(|b| (b.security_id, b.trade_date));
+
+    let f1 = mul_div_round_half_up(Decimal::ONE, 10.into(), "9.20".parse().unwrap(), 10).unwrap();
+    let f2 = mul_div_round_half_up(f1, "9.20".parse().unwrap(), 8.into(), 10).unwrap();
+    let f3 = mul_div_round_half_up(f2, "1.3".parse().unwrap(), Decimal::ONE, 10).unwrap();
+
+    let mut actions = vec![
+        CorporateAction {
+            security_id: etf,
+            ex_date: d1,
+            action_kind: ActionKind::EtfSplit,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: 2.into(),
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: 2.into(),
+        },
+        CorporateAction {
+            security_id: stock,
+            ex_date: d1,
+            action_kind: ActionKind::RightsIssue,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: Decimal::ONE,
+            rights_ratio: "0.25".parse().unwrap(),
+            rights_price: 6.into(),
+            cum_adj_factor: f1,
+        },
+        CorporateAction {
+            security_id: stock,
+            ex_date: d2,
+            action_kind: ActionKind::Restructuring,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: Decimal::ONE,
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: f2,
+        },
+        CorporateAction {
+            security_id: stock,
+            ex_date: d3,
+            action_kind: ActionKind::ShareReform,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: "1.3".parse().unwrap(),
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: f3,
+        },
+    ];
+    actions.sort_by_key(|a| (a.security_id, a.ex_date));
+
+    let prev = store.publish_trading_calendar(&cal).unwrap();
+    let industry = [SecurityIndustry {
+        security_id: stock,
+        in_date: d0,
+        out_date: None,
+        sector: "银行".into(),
+        industry: "国有大型银行".into(),
+    }];
+    store
+        .publish_snapshot(
+            &prev,
+            SnapshotTables {
+                calendar: &cal,
+                securities: &secs,
+                index: None,
+                industry: Some(&industry),
+                actions: &actions,
+                bars_by_year: &BTreeMap::from([(2020, bars)]),
+            },
+            true,
+        )
+        .unwrap();
+    store.verify_all().unwrap();
+
+    // Corrupting pure rights share_multiplier or placing Restructuring on non-gap day fails verify
+    let mut bad_actions = actions.clone();
+    bad_actions[1].share_multiplier = "1.25".parse().unwrap();
+    let mut m = store.read_manifest().unwrap();
+    let entry = m.tables.corporate_action.as_mut().unwrap();
+    let path = dir.path().join(&entry.path);
+    write_corporate_action_parquet(&path, &bad_actions).unwrap();
+    (entry.byte_size, entry.sha256) = hash_and_size_file(&path).unwrap();
+    std::fs::write(store.manifest_path(), serde_json::to_vec(&m).unwrap()).unwrap();
+    let report = store.verify_all_report().unwrap();
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.table == "corporate_action" && i.rule == "reference_price"),
+        "{:?}",
+        report.issues
+    );
 }

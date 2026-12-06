@@ -1,11 +1,15 @@
+pub use crate::enums::ActionKind;
 use crate::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorporateAction {
     pub security_id: SecurityId,
     pub ex_date: TradeDate,
+    pub action_kind: ActionKind,
     pub cash_dividend_per_unit: Decimal,
     pub share_multiplier: Decimal,
+    pub rights_ratio: Decimal,
+    pub rights_price: Decimal,
     pub cum_adj_factor: Decimal,
 }
 
@@ -15,18 +19,162 @@ fn fits(value: Decimal, scale: u32) -> bool {
 
 impl CorporateAction {
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.ex_date < CALENDAR_START_DATE
-            || !fits(self.cash_dividend_per_unit, DIVIDEND_SCALE)
-            || !fits(self.share_multiplier, DIVIDEND_SCALE)
-            || !fits(self.cum_adj_factor, ADJ_FACTOR_SCALE)
-            || self.cash_dividend_per_unit < Decimal::ZERO
-            || self.share_multiplier <= Decimal::ZERO
-            || self.cum_adj_factor <= Decimal::ZERO
-            || (self.cash_dividend_per_unit.is_zero() && self.share_multiplier == Decimal::ONE)
-        {
+        let base_ok = self.ex_date >= CALENDAR_START_DATE
+            && fits(self.cash_dividend_per_unit, DIVIDEND_SCALE)
+            && fits(self.share_multiplier, DIVIDEND_SCALE)
+            && fits(self.rights_ratio, DIVIDEND_SCALE)
+            && fits(self.rights_price, PRICE_SCALE)
+            && fits(self.cum_adj_factor, ADJ_FACTOR_SCALE)
+            && self.cash_dividend_per_unit >= Decimal::ZERO
+            && self.share_multiplier > Decimal::ZERO
+            && self.rights_ratio >= Decimal::ZERO
+            && self.rights_price >= Decimal::ZERO
+            && self.cum_adj_factor > Decimal::ZERO;
+        let kind_ok = match self.action_kind {
+            ActionKind::Ordinary | ActionKind::ShareReform => {
+                self.rights_ratio.is_zero()
+                    && self.rights_price.is_zero()
+                    && (self.cash_dividend_per_unit > Decimal::ZERO
+                        || self.share_multiplier != Decimal::ONE)
+            }
+            ActionKind::EtfSplit => {
+                self.rights_ratio.is_zero()
+                    && self.rights_price.is_zero()
+                    && self.share_multiplier != Decimal::ONE
+            }
+            ActionKind::RightsIssue => {
+                self.rights_ratio > Decimal::ZERO && self.rights_price > Decimal::ZERO
+            }
+            ActionKind::Restructuring => self.rights_ratio.is_zero() && self.rights_price.is_zero(),
+        };
+        if !base_ok || !kind_ok {
             return Err(CoreError::InvalidCorporateAction(format!("{self:?}")));
         }
         Ok(())
+    }
+
+    pub fn validate_for_security_type(&self, security_type: SecurityType) -> Result<(), CoreError> {
+        let allowed = match self.action_kind {
+            ActionKind::Ordinary => {
+                matches!(security_type, SecurityType::Stock | SecurityType::Etf)
+            }
+            ActionKind::EtfSplit => security_type == SecurityType::Etf,
+            ActionKind::RightsIssue | ActionKind::Restructuring | ActionKind::ShareReform => {
+                security_type == SecurityType::Stock
+            }
+        };
+        if !allowed {
+            return Err(CoreError::InvalidCorporateAction(format!(
+                "action_kind {} invalid for {security_type}: {self:?}",
+                self.action_kind
+            )));
+        }
+        Ok(())
+    }
+
+    /// Computes the next 10-decimal `cum_adj_factor` from `prev_factor`, `prev_close`, and `pre_close`.
+    pub fn next_cum_adj_factor(
+        &self,
+        prev_factor: Decimal,
+        prev_close: Decimal,
+        pre_close: Decimal,
+    ) -> Result<Decimal, CoreError> {
+        match self.action_kind {
+            ActionKind::ShareReform => {
+                if prev_close <= self.cash_dividend_per_unit {
+                    return Err(CoreError::InvalidCorporateAction(format!(
+                        "ShareReform cash dividend {} >= prev_close {prev_close}",
+                        self.cash_dividend_per_unit
+                    )));
+                }
+                let num = prev_close
+                    .checked_mul(self.share_multiplier)
+                    .ok_or(CoreError::DecimalOverflow)?;
+                let den = prev_close - self.cash_dividend_per_unit;
+                mul_div_round_half_up(prev_factor, num, den, ADJ_FACTOR_SCALE)
+            }
+            ActionKind::Ordinary
+            | ActionKind::EtfSplit
+            | ActionKind::RightsIssue
+            | ActionKind::Restructuring => {
+                mul_div_round_half_up(prev_factor, prev_close, pre_close, ADJ_FACTOR_SCALE)
+            }
+        }
+    }
+
+    /// Checks whether `pre_close` satisfies the `action_kind` reference-price invariant against
+    /// `prev_close`, returning `Some(|standard - pre_close|)` on success or `None` on mismatch.
+    pub fn check_reference_price(
+        &self,
+        prev_close: Decimal,
+        pre_close: Decimal,
+        security_type: SecurityType,
+        tick: Decimal,
+    ) -> Option<Decimal> {
+        let tol = if self.ex_date.year() < 1995 {
+            Decimal::new(5, 2)
+        } else {
+            tick
+        };
+        let d = self.cash_dividend_per_unit;
+        let m = self.share_multiplier;
+        match self.action_kind {
+            ActionKind::Ordinary => {
+                let full = (prev_close - d)
+                    .checked_div(m)
+                    .filter(|p| *p > Decimal::ZERO)?;
+                let alpha = if security_type == SecurityType::Stock {
+                    Decimal::new(90, 2)
+                } else {
+                    Decimal::ONE
+                };
+                let denom = Decimal::ONE + (m - Decimal::ONE) * alpha;
+                if denom <= Decimal::ZERO {
+                    return None;
+                }
+                let reduced = (prev_close - d * alpha)
+                    .checked_div(denom)
+                    .filter(|p| *p > Decimal::ZERO)?;
+                let low = full.min(reduced) - tol;
+                let high = full.max(reduced) + tol;
+                (pre_close >= low && pre_close <= high).then_some((full - pre_close).abs())
+            }
+            ActionKind::EtfSplit => {
+                let standard = (prev_close - d)
+                    .checked_div(m)
+                    .filter(|p| *p > Decimal::ZERO)?;
+                let err = (standard - pre_close).abs();
+                (err <= tol).then_some(err)
+            }
+            ActionKind::RightsIssue => {
+                let r = self.rights_ratio;
+                let p_sub = self.rights_price;
+                let proceeds = r.checked_mul(p_sub)?;
+                let mut low: Option<Decimal> = None;
+                let mut high: Option<Decimal> = None;
+                for alpha in [Decimal::ONE, Decimal::new(90, 2)] {
+                    for beta in [Decimal::ONE, Decimal::ZERO] {
+                        let denom = Decimal::ONE + (m - Decimal::ONE) * alpha + r * beta;
+                        if denom <= Decimal::ZERO {
+                            return None;
+                        }
+                        let val = (prev_close - d * alpha + proceeds * beta)
+                            .checked_div(denom)
+                            .filter(|p| *p > Decimal::ZERO)?;
+                        low = Some(low.map_or(val, |cur| cur.min(val)));
+                        high = Some(high.map_or(val, |cur| cur.max(val)));
+                    }
+                }
+                let (low, high) = (low? - tol, high? + tol);
+                (pre_close >= low && pre_close <= high).then_some(Decimal::ZERO)
+            }
+            ActionKind::Restructuring => {
+                ((pre_close - prev_close).abs() >= tick).then_some(Decimal::ZERO)
+            }
+            ActionKind::ShareReform => {
+                ((pre_close - prev_close).abs() < tol && prev_close > d).then_some(Decimal::ZERO)
+            }
+        }
     }
 }
 
@@ -84,5 +232,146 @@ impl DailyBar {
             return Err(CoreError::InvalidDailyBar(format!("{self:?}")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corporate_action_five_kinds_validation_and_factor() {
+        let stock: SecurityId = "600000.SH".parse().unwrap();
+        let etf: SecurityId = "510300.SH".parse().unwrap();
+        let day: TradeDate = "2020-06-02".parse().unwrap();
+        let tick = Decimal::new(1, 2);
+
+        let ordinary = CorporateAction {
+            security_id: stock,
+            ex_date: day,
+            action_kind: ActionKind::Ordinary,
+            cash_dividend_per_unit: Decimal::ONE,
+            share_multiplier: Decimal::ONE,
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: Decimal::new(11111111111, 10),
+        };
+        assert!(ordinary.validate().is_ok());
+        assert!(
+            ordinary
+                .validate_for_security_type(SecurityType::Stock)
+                .is_ok()
+        );
+        assert!(
+            ordinary
+                .validate_for_security_type(SecurityType::Etf)
+                .is_ok()
+        );
+        assert!(
+            ordinary
+                .check_reference_price(10.into(), Decimal::new(909, 2), SecurityType::Stock, tick)
+                .is_some()
+        );
+
+        // Pure rights issue keeps share_multiplier == 1.0
+        let rights = CorporateAction {
+            action_kind: ActionKind::RightsIssue,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: Decimal::ONE,
+            rights_ratio: Decimal::new(25, 2),
+            rights_price: 6.into(),
+            cum_adj_factor: Decimal::new(10869565217, 10),
+            ..ordinary
+        };
+        assert!(rights.validate().is_ok());
+        assert!(
+            rights
+                .validate_for_security_type(SecurityType::Etf)
+                .is_err()
+        );
+        assert!(
+            rights
+                .check_reference_price(10.into(), Decimal::new(920, 2), SecurityType::Stock, tick)
+                .is_some()
+        );
+        // Mistakenly putting 1 + rights_ratio into share_multiplier fails reference check
+        let wrong_mult_rights = CorporateAction {
+            share_multiplier: Decimal::new(125, 2),
+            ..rights
+        };
+        assert!(
+            wrong_mult_rights
+                .check_reference_price(10.into(), Decimal::new(920, 2), SecurityType::Stock, tick)
+                .is_none()
+        );
+
+        // Restructuring allows zero distribution to existing shareholders when pre_close drops
+        let restruct = CorporateAction {
+            action_kind: ActionKind::Restructuring,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: Decimal::ONE,
+            cum_adj_factor: Decimal::new(10370370370, 10),
+            ..ordinary
+        };
+        assert!(restruct.validate().is_ok());
+        assert!(
+            restruct
+                .check_reference_price(
+                    Decimal::new(308, 2),
+                    Decimal::new(297, 2),
+                    SecurityType::Stock,
+                    tick
+                )
+                .is_some()
+        );
+        assert!(
+            restruct
+                .check_reference_price(
+                    Decimal::new(308, 2),
+                    Decimal::new(308, 2),
+                    SecurityType::Stock,
+                    tick
+                )
+                .is_none()
+        );
+
+        // ShareReform natural ex-right: pre_close == prev_close, factor uses theoretical reference price
+        let reform = CorporateAction {
+            ex_date: "2006-01-12".parse().unwrap(),
+            action_kind: ActionKind::ShareReform,
+            cash_dividend_per_unit: Decimal::ONE,
+            share_multiplier: Decimal::new(13, 1),
+            cum_adj_factor: Decimal::new(14444444444, 10),
+            ..ordinary
+        };
+        assert!(reform.validate().is_ok());
+        assert!(
+            reform
+                .check_reference_price(10.into(), 10.into(), SecurityType::Stock, tick)
+                .is_some()
+        );
+        assert_eq!(
+            reform
+                .next_cum_adj_factor(Decimal::ONE, 10.into(), 10.into())
+                .unwrap(),
+            Decimal::new(14444444444, 10)
+        );
+
+        // EtfSplit only valid for ETF and requires share_multiplier != 1.0
+        let split = CorporateAction {
+            security_id: etf,
+            action_kind: ActionKind::EtfSplit,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: 2.into(),
+            cum_adj_factor: 2.into(),
+            ..ordinary
+        };
+        assert!(split.validate().is_ok());
+        assert!(split.validate_for_security_type(SecurityType::Etf).is_ok());
+        assert!(
+            split
+                .validate_for_security_type(SecurityType::Stock)
+                .is_err()
+        );
     }
 }
