@@ -696,3 +696,64 @@ fn baostock_app_error_is_non_retryable_parse_error() {
     assert!(matches!(err, IngestError::Parse { ref source, .. } if source == "baostock"));
     assert_eq!(reconnects.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn baostock_concurrency_and_scheduler_waits_for_saturated_source() {
+    assert_eq!(BAOSTOCK_MAX_CONCURRENCY, 5);
+    assert_eq!(BatchConfig::default().source_limits[BAOSTOCK_HOST], 5);
+
+    let mut cfg = BatchConfig {
+        workers: 4,
+        source_limits: BTreeMap::from([("fast".into(), 3), ("limited".into(), 2)]),
+        source_intervals: BTreeMap::new(),
+        max_retries: 0,
+    };
+    cfg.source_intervals.clear();
+    let tasks = vec![
+        BatchTask {
+            source: "fast".into(),
+            key: "f0".into(),
+            payload: (),
+        },
+        BatchTask {
+            source: "limited".into(),
+            key: "l0".into(),
+            payload: (),
+        },
+        BatchTask {
+            source: "limited".into(),
+            key: "l1".into(),
+            payload: (),
+        },
+        BatchTask {
+            source: "limited".into(),
+            key: "l2".into(),
+            payload: (),
+        },
+        BatchTask {
+            source: "limited".into(),
+            key: "l3".into(),
+            payload: (),
+        },
+        BatchTask {
+            source: "limited".into(),
+            key: "l4".into(),
+            payload: (),
+        },
+    ];
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let outcome = run_batch(&cfg, tasks, Arc::default(), |t| {
+        if t.source == "limited" {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(25));
+            active.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(TaskResult::Fetched)
+    });
+    assert_eq!((outcome.succeeded, outcome.failed.len()), (6, 0));
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+}

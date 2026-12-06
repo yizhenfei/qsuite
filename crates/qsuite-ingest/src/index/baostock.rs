@@ -6,7 +6,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -20,8 +19,8 @@ pub const BAOSTOCK_PORT: u16 = 10030;
 pub const BAOSTOCK_START_DATE: &str = "2006-01-02";
 pub const BAOSTOCK_MIN_INTERVAL_MS: u64 = 25;
 const END: &str = "<![CDATA[]]>\n";
-const TIMEOUT: Duration = Duration::from_secs(15);
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(8);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "SnapshotJson", into = "SnapshotJson")]
@@ -190,8 +189,6 @@ pub fn baostock_request(kind: &str, body: &str) -> String {
     let crc = crc32_ieee(packet.as_bytes());
     format!("{packet}\x01{crc}\n")
 }
-static LOGIN_LOCK: Mutex<()> = Mutex::new(());
-
 fn parse_header(header: &[u8]) -> Result<(&str, usize), IngestError> {
     if header.len() != 21
         || !header.starts_with(b"00.9.")
@@ -442,13 +439,11 @@ impl Write for ClosedStream {
 }
 impl TcpBaoStockClient {
     fn login() -> Result<TcpStream, IngestError> {
-        let _guard = LOGIN_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut error = io::Error::new(io::ErrorKind::AddrNotAvailable, BAOSTOCK_HOST);
         for addr in (BAOSTOCK_HOST, BAOSTOCK_PORT).to_socket_addrs()? {
             match TcpStream::connect_timeout(&addr, LOGIN_TIMEOUT) {
                 Ok(mut stream) => {
+                    let _ = stream.set_nodelay(true);
                     stream.set_read_timeout(Some(LOGIN_TIMEOUT))?;
                     stream.set_write_timeout(Some(LOGIN_TIMEOUT))?;
                     decode_baostock_frame(
@@ -488,7 +483,7 @@ impl TcpBaoStockClient {
     }
     pub fn connect_default() -> Result<Self, IngestError> {
         Ok(Self {
-            stream: Box::new(retry(3, Self::login)?),
+            stream: Box::new(retry(2, Self::login)?),
             reconnect: Some(Box::new(|| Ok(Box::new(Self::login()?)))),
             connected: true,
             last_query: None,
@@ -500,7 +495,7 @@ impl TcpBaoStockClient {
         body: &str,
         decode: impl Fn(&[u8]) -> Result<T, IngestError>,
     ) -> Result<T, IngestError> {
-        let max_retries = if self.reconnect.is_some() { 4 } else { 0 };
+        let max_retries = if self.reconnect.is_some() { 1 } else { 0 };
         retry(max_retries, || {
             if !self.connected
                 && let Some(reconnect) = self.reconnect.as_mut()

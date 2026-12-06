@@ -62,7 +62,7 @@ impl Drop for SourcePermit<'_> {
         self.0.wake.notify_all()
     }
 }
-pub const BAOSTOCK_MAX_CONCURRENCY: usize = 8;
+pub const BAOSTOCK_MAX_CONCURRENCY: usize = 5;
 #[derive(Debug, Clone)]
 pub struct BatchConfig {
     pub workers: usize,
@@ -156,6 +156,12 @@ pub fn run_batch_with_progress<T: Send>(
     run_batch_cached_with_progress(config, tasks, cancel, |_| false, run, on_progress)
 }
 
+enum PopOutcome<T> {
+    Task(BatchTask<T>),
+    Wait,
+    Done,
+}
+
 struct TaskQueue<T> {
     queues: Vec<(String, VecDeque<BatchTask<T>>)>,
     active: BTreeMap<String, usize>,
@@ -182,10 +188,10 @@ impl<T> TaskQueue<T> {
         }
     }
 
-    fn pop_next(&mut self, limits: &BTreeMap<String, SourceLimiter>) -> Option<BatchTask<T>> {
+    fn pop_next(&mut self, limits: &BTreeMap<String, SourceLimiter>) -> PopOutcome<T> {
         let n = self.queues.len();
         if n == 0 {
-            return None;
+            return PopOutcome::Done;
         }
         // Prefer a source with no active worker so slow hosts never head-of-line block fast hosts.
         for idle_only in [true, false] {
@@ -200,10 +206,14 @@ impl<T> TaskQueue<T> {
                 let task = queue.pop_front().unwrap();
                 *self.active.entry(source.clone()).or_default() += 1;
                 self.cursor = (idx + 1) % n;
-                return Some(task);
+                return PopOutcome::Task(task);
             }
         }
-        None
+        if self.queues.iter().all(|(_, q)| q.is_empty()) {
+            PopOutcome::Done
+        } else {
+            PopOutcome::Wait
+        }
     }
 
     fn finish_source(&mut self, source: &str) {
@@ -234,6 +244,7 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
         });
     }
     let queue = Mutex::new(TaskQueue::new(tasks));
+    let queue_wake = Condvar::new();
     let worker_count = if config.workers <= 1 {
         1
     } else {
@@ -247,6 +258,10 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
             .min(32)
     };
     let outcome = Mutex::new(BatchOutcome::default());
+    let finish = |source: &str| {
+        queue.lock().unwrap().finish_source(source);
+        queue_wake.notify_all();
+    };
     let emit = |result: std::result::Result<TaskResult, String>, task: &BatchTask<T>| {
         let (done, succeeded, skipped, failed) = {
             let mut out = outcome.lock().unwrap();
@@ -286,23 +301,38 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
         for _ in 0..worker_count {
             scope.spawn(|| {
                 while !cancel.load(Ordering::Acquire) {
-                    let Some(task) = queue.lock().unwrap().pop_next(&limits) else {
-                        break;
+                    let task = {
+                        let mut guard = queue.lock().unwrap();
+                        loop {
+                            if cancel.load(Ordering::Acquire) {
+                                return;
+                            }
+                            match guard.pop_next(&limits) {
+                                PopOutcome::Task(task) => break task,
+                                PopOutcome::Wait => {
+                                    guard = queue_wake
+                                        .wait_timeout(guard, Duration::from_millis(100))
+                                        .unwrap()
+                                        .0;
+                                }
+                                PopOutcome::Done => return,
+                            }
+                        }
                     };
                     if cached(&task) {
-                        queue.lock().unwrap().finish_source(&task.source);
+                        finish(&task.source);
                         emit(Ok(TaskResult::Skipped), &task);
                         continue;
                     }
                     let mut final_result = None;
                     for n in 0..=config.max_retries {
                         let Some(permit) = limits[&task.source].acquire_until(&cancel) else {
-                            queue.lock().unwrap().finish_source(&task.source);
+                            finish(&task.source);
                             return;
                         };
                         if cancel.load(Ordering::Acquire) {
                             drop(permit);
-                            queue.lock().unwrap().finish_source(&task.source);
+                            finish(&task.source);
                             return;
                         }
                         let result = run(&task);
@@ -319,7 +349,7 @@ pub(super) fn run_batch_cached_with_progress<T: Send>(
                             }
                         }
                     }
-                    queue.lock().unwrap().finish_source(&task.source);
+                    finish(&task.source);
                     if let Some(res) = final_result {
                         emit(res, &task);
                     }
