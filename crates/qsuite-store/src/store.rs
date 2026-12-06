@@ -697,12 +697,21 @@ impl DataStore {
         Ok(rows)
     }
     pub fn verify_daily_bar(&self) -> Result<Vec<DailyBar>, StoreError> {
+        self.verify_daily_bar_with_progress(|_, _, _, _| {})
+    }
+    pub fn verify_daily_bar_with_progress(
+        &self,
+        mut on_partition: impl FnMut(usize, usize, i32, u64),
+    ) -> Result<Vec<DailyBar>, StoreError> {
         let manifest = self.read_manifest()?;
         let (calendar, securities) = self.table_references(&manifest)?;
+        let partitions = &daily_manifest(&manifest)?.partitions;
+        let total = partitions.len();
         let mut rows = Vec::new();
-        for p in &daily_manifest(&manifest)?.partitions {
+        for (idx, p) in partitions.iter().enumerate() {
             let partition = self.read_partition(p)?;
             validate_daily_bars_against_refs(&partition, &calendar, &securities)?;
+            on_partition(idx + 1, total, p.year, p.row_count);
             rows.extend(partition);
         }
         Ok(rows)
@@ -728,12 +737,30 @@ impl DataStore {
         bars_by_year: &BTreeMap<i32, Vec<DailyBar>>,
         force_full_rebuild: bool,
     ) -> Result<Manifest, StoreError> {
+        self.publish_market_tables_from_snapshot_with_progress(
+            previous,
+            actions,
+            bars_by_year,
+            force_full_rebuild,
+            |_| {},
+        )
+    }
+
+    pub fn publish_market_tables_from_snapshot_with_progress(
+        &self,
+        previous: &Manifest,
+        actions: &[CorporateAction],
+        bars_by_year: &BTreeMap<i32, Vec<DailyBar>>,
+        force_full_rebuild: bool,
+        mut on_stage: impl FnMut(&str),
+    ) -> Result<Manifest, StoreError> {
         self.publish_with_refs(|session, manifest, calendar, securities| {
             if manifest != previous {
                 return Err(StoreError::InvariantViolation(
                     "snapshot changed during market build".into(),
                 ));
             }
+            on_stage(&format!("corporate_action (rows={})", actions.len()));
             Self::stage_actions(session, manifest, calendar, securities, actions)?;
             self.stage_partitions(
                 session,
@@ -742,10 +769,12 @@ impl DataStore {
                 securities,
                 bars_by_year,
                 force_full_rebuild,
+                &mut on_stage,
             )
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_partitions(
         &self,
         session: &mut PublishSession<'_>,
@@ -754,12 +783,15 @@ impl DataStore {
         securities: &[SecurityInfo],
         bars_by_year: &BTreeMap<i32, Vec<DailyBar>>,
         force_full_rebuild: bool,
+        on_stage: &mut dyn FnMut(&str),
     ) -> Result<(), StoreError> {
         let mut parts = BTreeMap::new();
         let stage = |session: &mut PublishSession<'_>,
                      year,
-                     rows: &[DailyBar]|
+                     rows: &[DailyBar],
+                     on_stage: &mut dyn FnMut(&str)|
          -> Result<YearPartition, StoreError> {
+            on_stage(&format!("daily_bar/{year} (rows={})", rows.len()));
             validate_daily_bars_against_refs(rows, calendar, securities)?;
             let e = session.stage_file(
                 DAILY_BAR_DIR,
@@ -782,15 +814,19 @@ impl DataStore {
                 }
                 let part = if p.year < calendar.last().year() {
                     verify_file_integrity(&self.root, &p.path, p.byte_size, &p.sha256)?;
+                    on_stage(&format!(
+                        "daily_bar/{} (frozen, rows={})",
+                        p.year, p.row_count
+                    ));
                     p.clone()
                 } else {
-                    stage(session, p.year, &self.read_partition(p)?)?
+                    stage(session, p.year, &self.read_partition(p)?, on_stage)?
                 };
                 parts.insert(p.year, part);
             }
         }
         for (&year, rows) in bars_by_year {
-            parts.insert(year, stage(session, year, rows)?);
+            parts.insert(year, stage(session, year, rows, on_stage)?);
         }
         manifest.tables.daily_bar = Some(DailyBarManifest {
             row_count: parts.values().map(|p| p.row_count).sum(),
@@ -806,6 +842,17 @@ impl DataStore {
         rows: SnapshotTables<'_>,
         force: bool,
     ) -> Result<Manifest, StoreError> {
+        self.publish_snapshot_with_progress(previous, rows, force, |_| {})
+    }
+
+    /// Advance the shared watermark while reporting each staging and cross-table verification phase.
+    pub fn publish_snapshot_with_progress(
+        &self,
+        previous: &Manifest,
+        rows: SnapshotTables<'_>,
+        force: bool,
+        mut on_stage: impl FnMut(&str),
+    ) -> Result<Manifest, StoreError> {
         let mut session = self.begin_publish()?;
         let mut manifest = self.read_manifest()?;
         if manifest != *previous {
@@ -816,12 +863,14 @@ impl DataStore {
         let calendar = rows.calendar;
         let securities = rows.securities;
         validate_security_info_table(securities)?;
+        on_stage(&format!("trading_calendar (rows={})", calendar.len()));
         manifest.tables.trading_calendar = Some(session.stage_file(
             DATA_DIR,
             CALENDAR_TABLE_STEM,
             calendar.len() as u64,
             |p| write_trading_calendar_parquet(p, calendar),
         )?);
+        on_stage(&format!("security_info (rows={})", securities.len()));
         manifest.tables.security_info = Some(session.stage_file(
             DATA_DIR,
             SECURITY_INFO_TABLE_STEM,
@@ -829,17 +878,21 @@ impl DataStore {
             |p| write_security_info_parquet(p, securities),
         )?);
         if let Some(industry) = rows.industry {
+            on_stage(&format!("security_industry (rows={})", industry.len()));
             Self::stage_industry(&mut session, &mut manifest, calendar, securities, industry)?;
         } else {
             self.validate_retained_industry(&manifest, securities)?;
         }
         if let Some((bars, members)) = rows.index {
+            on_stage(&format!("index_daily_bar (rows={})", bars.len()));
             Self::stage_bars(&mut session, &mut manifest, calendar, securities, bars)?;
+            on_stage(&format!("index_constituent (rows={})", members.len()));
             Self::stage_constituents(&mut session, &mut manifest, calendar, securities, members)?;
         } else {
             manifest.tables.index_daily_bar = None;
             manifest.tables.index_constituent = None;
         }
+        on_stage(&format!("corporate_action (rows={})", rows.actions.len()));
         Self::stage_actions(
             &mut session,
             &mut manifest,
@@ -854,11 +907,13 @@ impl DataStore {
             securities,
             rows.bars_by_year,
             force,
+            &mut on_stage,
         )?;
         manifest.latest_trade_date = calendar.last().to_string();
         manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         session.commit_checked(manifest, |candidate| {
             if candidate.tables.security_industry.is_some() {
+                on_stage("snapshot_cross_table_verify");
                 self.inspect_snapshot(candidate)?.into_checked()?;
             }
             Ok(())

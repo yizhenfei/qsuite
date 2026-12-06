@@ -448,15 +448,15 @@ fn offline_market_cli_fetch_build_verify_status_and_sync() {
             .unwrap()
             .contains("skipped=3")
     );
+    let rebuilt = run(&["build", "--only", "market", "--force", "--until", until]).unwrap();
     assert!(
-        run(&["build", "--only", "market", "--force", "--until", until])
-            .unwrap()
-            .contains("[build] market done (actions=1, partitions=1)")
+        rebuilt.contains("[build] market reconcile")
+            && rebuilt.contains("[build] market staging")
+            && rebuilt.contains("[build] market done (actions=1, partitions=1)")
     );
+    let verified = run(&["verify", "--only", "market"]).unwrap();
     assert!(
-        run(&["verify", "--only", "market"])
-            .unwrap()
-            .contains("actions=1, bars=3")
+        verified.contains("[verify] market daily_bar") && verified.contains("actions=1, bars=3")
     );
     assert!(
         run(&["sync", "--only", "market", "--until", until])
@@ -625,6 +625,10 @@ fn offline_default_sync_publishes_seven_tables() {
             .unwrap()
             .1;
     }
+    assert!(
+        output.contains("[verify] snapshot start")
+            && output.contains("[verify] snapshot table daily_bar ok")
+    );
     let store = DataStore::new(tmp.path());
     let t = store.read_manifest().unwrap().tables;
     assert!(

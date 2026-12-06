@@ -6,6 +6,25 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type DailyBarPartitions = BTreeMap<i32, Vec<DailyBar>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketBuildProgress {
+    FrozenPartition {
+        year: i32,
+        frozen: bool,
+    },
+    Reconciled {
+        done: usize,
+        total: usize,
+        security_id: SecurityId,
+        bars: usize,
+        actions: usize,
+    },
+    Sorting {
+        partitions: usize,
+        actions: usize,
+    },
+}
+
 struct MarketBulkCache {
     det: Option<BTreeMap<SecurityId, Vec<RawCorporateActionEvent>>>,
     allot: Option<BTreeMap<SecurityId, Vec<RawCorporateActionEvent>>>,
@@ -274,7 +293,24 @@ pub fn prepare_market_tables_with_calendar(
     cutoff_date: TradeDate,
     force_full_rebuild: bool,
     calendar: &TradingCalendar,
+    audit: Option<&mut AuditLog>,
+) -> Result<(Vec<CorporateAction>, DailyBarPartitions)> {
+    prepare_market_tables_with_calendar_and_progress(
+        store,
+        cutoff_date,
+        force_full_rebuild,
+        calendar,
+        audit,
+        |_| {},
+    )
+}
+pub fn prepare_market_tables_with_calendar_and_progress(
+    store: &DataStore,
+    cutoff_date: TradeDate,
+    force_full_rebuild: bool,
+    calendar: &TradingCalendar,
     mut audit: Option<&mut AuditLog>,
+    mut on_progress: impl FnMut(MarketBuildProgress),
 ) -> Result<(Vec<CorporateAction>, DailyBarPartitions)> {
     let manifest = store.read_manifest()?;
 
@@ -303,9 +339,14 @@ pub fn prepare_market_tables_with_calendar(
                 })
                 .map(|s| s.security_id)
                 .collect();
-            if known == desired {
+            let is_frozen = known == desired;
+            if is_frozen {
                 frozen.insert(p.year);
             }
+            on_progress(MarketBuildProgress::FrozenPartition {
+                year: p.year,
+                frozen: is_frozen,
+            });
         }
     }
     let mut actions = Vec::new();
@@ -318,22 +359,27 @@ pub fn prepare_market_tables_with_calendar(
         }
     }
     let bulk = MarketBulkCache::load(&cache)?;
-    for sec in seeds {
-        if sec.effective_bounds(cutoff_date).is_none() {
-            continue;
-        }
+    let eligible: Vec<_> = seeds
+        .into_iter()
+        .filter(|sec| sec.effective_bounds(cutoff_date).is_some())
+        .collect();
+    let total = eligible.len();
+    for (idx, sec) in eligible.into_iter().enumerate() {
         let raw = SecurityRaw {
             cache: &cache,
             bulk: &bulk,
             id: sec.security_id,
         };
         let mut bars = raw.bars(&sec, calendar, cutoff_date, audit.as_deref_mut())?;
-        actions.extend(reconcile_and_check_corporate_actions(
+        let sec_actions = reconcile_and_check_corporate_actions(
             &sec,
             &mut bars,
             &raw.actions(&sec)?,
             audit.as_deref_mut(),
-        )?);
+        )?;
+        let bar_count = bars.len();
+        let action_count = sec_actions.len();
+        actions.extend(sec_actions);
         for bar in
             calculate_price_limits(&sec, &bars, &raw.unlimited_dates()?, audit.as_deref_mut())?
         {
@@ -341,7 +387,18 @@ pub fn prepare_market_tables_with_calendar(
                 years.entry(bar.trade_date.year()).or_default().push(bar);
             }
         }
+        on_progress(MarketBuildProgress::Reconciled {
+            done: idx + 1,
+            total,
+            security_id: sec.security_id,
+            bars: bar_count,
+            actions: action_count,
+        });
     }
+    on_progress(MarketBuildProgress::Sorting {
+        partitions: years.len(),
+        actions: actions.len(),
+    });
     actions.sort_by_key(|r| (r.security_id, r.ex_date));
     for rows in years.values_mut() {
         rows.sort_by_key(|r| (r.security_id, r.trade_date));
@@ -354,13 +411,39 @@ pub fn build_market_tables(
     force_full_rebuild: bool,
     audit: Option<&mut AuditLog>,
 ) -> Result<(Vec<CorporateAction>, DailyBarPartitions, Manifest)> {
+    build_market_tables_with_progress(
+        store,
+        cutoff_date,
+        force_full_rebuild,
+        audit,
+        |_| {},
+        |_| {},
+    )
+}
+pub fn build_market_tables_with_progress(
+    store: &DataStore,
+    cutoff_date: TradeDate,
+    force_full_rebuild: bool,
+    audit: Option<&mut AuditLog>,
+    on_build: impl FnMut(MarketBuildProgress),
+    on_stage: impl FnMut(&str),
+) -> Result<(Vec<CorporateAction>, DailyBarPartitions, Manifest)> {
     let previous = store.read_manifest()?;
-    let (actions, years) = prepare_market_tables(store, cutoff_date, force_full_rebuild, audit)?;
-    let manifest = store.publish_market_tables_from_snapshot(
+    let calendar = store.read_trading_calendar()?;
+    let (actions, years) = prepare_market_tables_with_calendar_and_progress(
+        store,
+        cutoff_date,
+        force_full_rebuild,
+        &calendar,
+        audit,
+        on_build,
+    )?;
+    let manifest = store.publish_market_tables_from_snapshot_with_progress(
         &previous,
         &actions,
         &years,
         force_full_rebuild,
+        on_stage,
     )?;
     Ok((actions, years, manifest))
 }

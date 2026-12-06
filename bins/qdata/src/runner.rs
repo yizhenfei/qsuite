@@ -58,6 +58,7 @@ pub fn run_live<W: Write>(cli: Cli, now_utc: DateTime<Utc>, out: &mut W) -> Resu
         || &client,
         &mut default_baostock_transport,
         out,
+        true,
     )
     .map_err(|e| e.to_string())
 }
@@ -158,6 +159,7 @@ pub fn run_live_tty(cli: Cli, now_utc: DateTime<Utc>) -> Result<(), String> {
         || &client,
         &mut default_baostock_transport,
         &mut writer,
+        true,
     )
     .map_err(|e| e.to_string());
     let cleanup = writer
@@ -184,10 +186,10 @@ pub fn run_with_transports<W: Write>(
     factory: &mut BaoStockFactory<'_>,
     out: &mut W,
 ) -> Result<(), String> {
-    dispatch(cli, now_utc, || client, factory, out).map_err(|e| e.to_string())
+    dispatch(cli, now_utc, || client, factory, out, false).map_err(|e| e.to_string())
 }
 
-fn log_progress(out: &mut impl Write, args: fmt::Arguments<'_>) -> io::Result<()> {
+fn log_progress(out: &mut (impl Write + ?Sized), args: fmt::Arguments<'_>) -> io::Result<()> {
     out.write_fmt(args)?;
     out.write_all(b"\n")?;
     out.flush()
@@ -284,8 +286,82 @@ fn stage_verify(
     Ok(cal)
 }
 
-fn full_verify(store: &DataStore, audit: &mut AuditLog, out: &mut impl Write) -> RunResult {
-    let result = store.verify_all();
+enum VerifyProgress<'a> {
+    None,
+    SameAsOut,
+    Other(&'a mut dyn Write),
+}
+
+impl VerifyProgress<'_> {
+    fn writer<'b>(&'b mut self, out: &'b mut dyn Write) -> Option<&'b mut dyn Write> {
+        match self {
+            Self::None => None,
+            Self::SameAsOut => Some(out),
+            Self::Other(w) => Some(*w),
+        }
+    }
+}
+
+fn full_verify(
+    store: &DataStore,
+    audit: &mut AuditLog,
+    out: &mut impl Write,
+    mut progress: VerifyProgress<'_>,
+) -> RunResult {
+    if let (Ok(m), Some(p)) = (store.read_manifest(), progress.writer(out)) {
+        let parts = m
+            .tables
+            .daily_bar
+            .as_ref()
+            .map_or(0, |d| d.partitions.len());
+        log_progress(
+            p,
+            format_args!(
+                "[verify] snapshot start (latest_trade_date={}, partitions={parts})",
+                m.latest_trade_date
+            ),
+        )?;
+    }
+    let result = std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(store.verify_all());
+        });
+        let started = Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(res) => break res,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(p) = progress.writer(out) {
+                        let _ = log_progress(
+                            p,
+                            format_args!(
+                                "[verify] snapshot checking 7 tables & cross-table invariants... ({}s)",
+                                started.elapsed().as_secs()
+                            ),
+                        );
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    unreachable!("verify worker panicked")
+                }
+            }
+        }
+    });
+    if let (Ok(report), Some(p)) = (&result, progress.writer(out)) {
+        for table in &report.tables {
+            log_progress(
+                p,
+                format_args!(
+                    "[verify] snapshot table {} ok (rows={}, partitions={}, size={})",
+                    table.name,
+                    table.row_count,
+                    table.partitions,
+                    format_bytes(table.byte_size),
+                ),
+            )?;
+        }
+    }
     let record = match &result {
         Ok(report) => serde_json::to_value(report)?,
         Err(error) => {
@@ -301,6 +377,7 @@ fn full_verify(store: &DataStore, audit: &mut AuditLog, out: &mut impl Write) ->
         }
     };
     writeln!(out, "{record}")?;
+    out.flush()?;
     audit.record(AuditEvent::SnapshotVerified { report: record })?;
     result?;
     Ok(())
@@ -337,13 +414,19 @@ fn security_build(
 ) -> RunResult {
     log_progress(out, format_args!("[build] security cutoff={cutoff}"))?;
     let (rows, _) = build_security_info(store, cutoff, Some(audit))?;
-    writeln!(out, "[build] security done (rows={})", rows.len())?;
+    log_progress(
+        out,
+        format_args!("[build] security done (rows={})", rows.len()),
+    )?;
     Ok(())
 }
 fn security_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     log_progress(out, format_args!("[verify] security"))?;
     let rows = store.verify_security_info()?;
-    writeln!(out, "[verify] security ok (rows={})", rows.len())?;
+    log_progress(
+        out,
+        format_args!("[verify] security ok (rows={})", rows.len()),
+    )?;
     Ok(())
 }
 
@@ -429,23 +512,29 @@ fn index_build(
     audit: &mut AuditLog,
     out: &mut impl Write,
 ) -> RunResult {
+    log_progress(out, format_args!("[build] index cutoff={date}"))?;
     let (bars, rows, _) = build_index_tables(store, date, Some(audit))?;
-    writeln!(
+    log_progress(
         out,
-        "[build] index done (bars={}, constituents={})",
-        bars.len(),
-        rows.len()
+        format_args!(
+            "[build] index done (bars={}, constituents={})",
+            bars.len(),
+            rows.len()
+        ),
     )?;
     Ok(())
 }
 fn index_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
+    log_progress(out, format_args!("[verify] index"))?;
     let bars = store.verify_index_daily_bar()?;
     let rows = store.verify_index_constituent()?;
-    writeln!(
+    log_progress(
         out,
-        "[verify] index ok (bars={}, constituents={})",
-        bars.len(),
-        rows.len()
+        format_args!(
+            "[verify] index ok (bars={}, constituents={})",
+            bars.len(),
+            rows.len()
+        ),
     )?;
     Ok(())
 }
@@ -480,11 +569,47 @@ fn market_fetch(
     let mut config = BatchConfig::default();
     let host = qsuite_ingest::BAOSTOCK_HOST;
     let limit = config.source_limits.get(host).copied().unwrap_or(1);
-    let target = seeds
-        .iter()
-        .filter(|seed| market_needs_baostock(&cache, std::slice::from_ref(*seed), date, force))
-        .take(limit)
-        .count();
+    let total_seeds = seeds.len();
+    let target = if limit == 0 || total_seeds == 0 {
+        0
+    } else {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let checked = AtomicUsize::new(0);
+        let needed = AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
+        let workers = total_seeds.min(8);
+        let (tx, rx) = std::sync::mpsc::channel::<usize>();
+        std::thread::scope(|scope| {
+            let (needed_r, checked_r, next_r, cache_r, seeds_r) =
+                (&needed, &checked, &next, &cache, seeds.as_slice());
+            for _ in 0..workers {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    while needed_r.load(Ordering::Relaxed) < limit {
+                        let i = next_r.fetch_add(1, Ordering::Relaxed);
+                        if i >= total_seeds {
+                            break;
+                        }
+                        if market_needs_baostock(cache_r, &seeds_r[i..=i], date, force) {
+                            needed_r.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let done = checked_r.fetch_add(1, Ordering::Relaxed) + 1;
+                        if done.is_multiple_of(2000) {
+                            let _ = tx.send(done);
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for done in rx {
+                let _ = log_progress(
+                    out,
+                    format_args!("[fetch] market checking cached daily_bar [{done}/{total_seeds}]"),
+                );
+            }
+        });
+        needed.load(Ordering::Relaxed).min(limit)
+    };
     let mut clients: Vec<Box<dyn BaoStockTransport>> = Vec::new();
     if target > 0 {
         log_progress(out, format_args!("[fetch] market connecting baostock"))?;
@@ -578,6 +703,41 @@ fn market_fetch(
     }
     Ok(())
 }
+fn log_market_build_progress(out: &mut impl Write, ev: MarketBuildProgress) {
+    match ev {
+        MarketBuildProgress::FrozenPartition { year, frozen: true } => {
+            let _ = log_progress(
+                out,
+                format_args!("[build] market frozen partition year={year}"),
+            );
+        }
+        MarketBuildProgress::FrozenPartition { frozen: false, .. } => {}
+        MarketBuildProgress::Reconciled {
+            done,
+            total,
+            security_id,
+            bars,
+            actions,
+        } if done == 1 || done.is_multiple_of(200) || done == total => {
+            let _ = log_progress(
+                out,
+                format_args!(
+                    "[build] market reconcile [{done}/{total}] {security_id} (bars={bars}, actions={actions})"
+                ),
+            );
+        }
+        MarketBuildProgress::Reconciled { .. } => {}
+        MarketBuildProgress::Sorting {
+            partitions,
+            actions,
+        } => {
+            let _ = log_progress(
+                out,
+                format_args!("[build] market sorting (partitions={partitions}, actions={actions})"),
+            );
+        }
+    }
+}
 fn market_build(
     store: &DataStore,
     date: TradeDate,
@@ -586,7 +746,20 @@ fn market_build(
     out: &mut impl Write,
 ) -> RunResult {
     log_progress(out, format_args!("[build] market cutoff={date}"))?;
-    let (actions, _, manifest) = build_market_tables(store, date, force, Some(audit))?;
+    let out_ref = std::cell::RefCell::new(&mut *out);
+    let (actions, _, manifest) = build_market_tables_with_progress(
+        store,
+        date,
+        force,
+        Some(audit),
+        |ev| log_market_build_progress(&mut *out_ref.borrow_mut(), ev),
+        |detail| {
+            let _ = log_progress(
+                &mut *out_ref.borrow_mut(),
+                format_args!("[build] market staging {detail}"),
+            );
+        },
+    )?;
     log_progress(
         out,
         format_args!(
@@ -598,13 +771,21 @@ fn market_build(
     Ok(())
 }
 fn market_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
+    log_progress(out, format_args!("[verify] market corporate_action"))?;
     let actions = store.verify_corporate_action()?;
-    let bars = store.verify_daily_bar()?;
-    writeln!(
+    let bars = store.verify_daily_bar_with_progress(|idx, total, year, rows| {
+        let _ = log_progress(
+            out,
+            format_args!("[verify] market daily_bar [{idx}/{total}] year={year} (rows={rows})"),
+        );
+    })?;
+    log_progress(
         out,
-        "[verify] market ok (actions={}, bars={})",
-        actions.len(),
-        bars.len()
+        format_args!(
+            "[verify] market ok (actions={}, bars={})",
+            actions.len(),
+            bars.len()
+        ),
     )?;
     Ok(())
 }
@@ -677,8 +858,12 @@ fn industry_build(
     Ok(())
 }
 fn industry_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
+    log_progress(out, format_args!("[verify] industry"))?;
     let rows = store.verify_security_industry()?;
-    writeln!(out, "[verify] industry ok (rows={})", rows.len())?;
+    log_progress(
+        out,
+        format_args!("[verify] industry ok (rows={})", rows.len()),
+    )?;
     Ok(())
 }
 /// Prepare against the new calendar without exposing its watermark to readers
@@ -697,10 +882,12 @@ fn advance_snapshot(
         if let Some((http, _)) = &fetch {
             stage_fetch(http, store, date, force, out)?;
         }
+        log_progress(out, format_args!("[build] calendar cutoff={date}"))?;
         let calendar = qsuite_ingest::prepare_calendar(store, date, Some(audit))?;
         if let Some((http, _)) = &fetch {
             security_fetch(http, store, date, force, out)?;
         }
+        log_progress(out, format_args!("[build] security cutoff={date}"))?;
         let securities = prepare_security_info_from_raw(&store.raw_dir(), date, Some(audit))?;
         let indices: Vec<_> = securities
             .iter()
@@ -708,7 +895,10 @@ fn advance_snapshot(
             .map(|s| (s.security_id, s.list_date))
             .collect();
         let index = if indices.is_empty() {
-            writeln!(out, "[index] skipped (no listed index on/before cutoff)")?;
+            log_progress(
+                out,
+                format_args!("[index] skipped (no listed index on/before cutoff)"),
+            )?;
             None
         } else {
             if let Some((http, factory)) = &mut fetch {
@@ -722,6 +912,7 @@ fn advance_snapshot(
                     out,
                 )?;
             }
+            log_progress(out, format_args!("[build] index cutoff={date}"))?;
             Some((
                 prepare_index_daily_bars_with_refs(
                     store,
@@ -744,14 +935,22 @@ fn advance_snapshot(
             market_fetch(http, factory, store, date, force, out)?;
         }
         let rebuild = force || calendar.last() < previous.latest_trade_date()?;
-        let (actions, years) =
-            prepare_market_tables_with_calendar(store, date, rebuild, &calendar, Some(audit))?;
+        log_progress(out, format_args!("[build] market cutoff={date}"))?;
+        let (actions, years) = prepare_market_tables_with_calendar_and_progress(
+            store,
+            date,
+            rebuild,
+            &calendar,
+            Some(audit),
+            |ev| log_market_build_progress(out, ev),
+        )?;
         let cache = RawCache::new(store.raw_dir());
         if let Some((http, factory)) = fetch {
-            fetch_industry_raw(http, factory, &cache, &securities, date, force)?;
+            industry_fetch_with_securities(http, factory, store, &securities, date, force, out)?;
         }
+        log_progress(out, format_args!("[build] industry cutoff={date}"))?;
         let industry = prepare_security_industry(&cache, &securities, date, Some(audit))?;
-        let manifest = store.publish_snapshot(
+        let manifest = store.publish_snapshot_with_progress(
             previous,
             qsuite_store::SnapshotTables {
                 calendar: &calendar,
@@ -764,55 +963,82 @@ fn advance_snapshot(
                 industry: Some(&industry),
             },
             rebuild,
+            |detail| {
+                let _ = log_progress(out, format_args!("[build] staging {detail}"));
+            },
         )?;
-        writeln!(
+        log_progress(
             out,
-            "[build] calendar done (rows={}, latest_trade_date={})",
-            calendar.len(),
-            calendar.last()
-        )?;
-        writeln!(out, "[build] security done (rows={})", securities.len())?;
-        if let Some((bars, members)) = &index {
-            writeln!(
-                out,
-                "[build] index done (bars={}, constituents={})",
-                bars.len(),
-                members.len()
-            )?;
-        }
-        writeln!(
-            out,
-            "[build] market done (actions={}, partitions={})",
-            actions.len(),
-            manifest.tables.daily_bar.as_ref().unwrap().partitions.len()
-        )?;
-        writeln!(out, "[build] industry done (rows={})", industry.len())?;
-        drop(years);
-        if sync {
-            full_verify(store, audit, out)?;
-            writeln!(
-                out,
-                "[verify] calendar ok (rows={}, {}..={})",
+            format_args!(
+                "[build] calendar done (rows={}, latest_trade_date={})",
                 calendar.len(),
-                calendar.first(),
                 calendar.last()
-            )?;
-            writeln!(out, "[verify] security ok (rows={})", securities.len())?;
-            if let Some((bars, members)) = index {
-                writeln!(
-                    out,
-                    "[verify] index ok (bars={}, constituents={})",
+            ),
+        )?;
+        log_progress(
+            out,
+            format_args!("[build] security done (rows={})", securities.len()),
+        )?;
+        if let Some((bars, members)) = &index {
+            log_progress(
+                out,
+                format_args!(
+                    "[build] index done (bars={}, constituents={})",
                     bars.len(),
                     members.len()
+                ),
+            )?;
+        }
+        log_progress(
+            out,
+            format_args!(
+                "[build] market done (actions={}, partitions={})",
+                actions.len(),
+                manifest.tables.daily_bar.as_ref().unwrap().partitions.len()
+            ),
+        )?;
+        log_progress(
+            out,
+            format_args!("[build] industry done (rows={})", industry.len()),
+        )?;
+        drop(years);
+        if sync {
+            full_verify(store, audit, out, VerifyProgress::SameAsOut)?;
+            log_progress(
+                out,
+                format_args!(
+                    "[verify] calendar ok (rows={}, {}..={})",
+                    calendar.len(),
+                    calendar.first(),
+                    calendar.last()
+                ),
+            )?;
+            log_progress(
+                out,
+                format_args!("[verify] security ok (rows={})", securities.len()),
+            )?;
+            if let Some((bars, members)) = index {
+                log_progress(
+                    out,
+                    format_args!(
+                        "[verify] index ok (bars={}, constituents={})",
+                        bars.len(),
+                        members.len()
+                    ),
                 )?;
             }
-            writeln!(
+            log_progress(
                 out,
-                "[verify] market ok (actions={}, bars={})",
-                actions.len(),
-                manifest.tables.daily_bar.as_ref().unwrap().row_count
+                format_args!(
+                    "[verify] market ok (actions={}, bars={})",
+                    actions.len(),
+                    manifest.tables.daily_bar.as_ref().unwrap().row_count
+                ),
             )?;
-            writeln!(out, "[verify] industry ok (rows={})", industry.len())?;
+            log_progress(
+                out,
+                format_args!("[verify] industry ok (rows={})", industry.len()),
+            )?;
         }
         Ok(())
     })
@@ -823,6 +1049,7 @@ fn dispatch<'a>(
     client: impl Fn() -> &'a HttpClient + Copy,
     factory: &mut BaoStockFactory<'_>,
     out: &mut impl Write,
+    live_stderr: bool,
 ) -> RunResult {
     fn selection(command: &mut Command) -> Option<&mut Option<Dataset>> {
         match command {
@@ -859,9 +1086,9 @@ fn dispatch<'a>(
     }
     if let Some(only @ None) = selection(&mut cli.command) {
         *only = Some(Dataset::Calendar);
-        dispatch(cli.clone(), now, client, factory, out)?;
+        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Security);
-        dispatch(cli.clone(), now, client, factory, out)?;
+        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
         let store = DataStore::new(&cli.data_root);
         let date = match &cli.command {
             Command::Build { cutoff, .. }
@@ -875,10 +1102,10 @@ fn dispatch<'a>(
             writeln!(out, "[index] skipped (no listed index on/before cutoff)")?;
         } else {
             *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Index);
-            dispatch(cli.clone(), now, client, factory, out)?;
+            dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
         }
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Market);
-        dispatch(cli.clone(), now, client, factory, out)?;
+        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
         if let Command::Fetch { force, .. } = cli.command {
             return with_audit(&store, "fetch", &date.to_string(), |_| {
                 let securities = prepare_security_info_from_raw(&store.raw_dir(), date, None)?;
@@ -895,9 +1122,9 @@ fn dispatch<'a>(
         }
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Industry);
         if matches!(cli.command, Command::Sync { .. }) {
-            dispatch(cli, now, client, factory, out)?;
+            dispatch(cli, now, client, factory, out, live_stderr)?;
             return with_audit(&store, "sync", &date.to_string(), |audit| {
-                full_verify(&store, audit, out)
+                full_verify(&store, audit, out, VerifyProgress::SameAsOut)
             });
         }
     }
@@ -969,7 +1196,13 @@ fn dispatch<'a>(
                 .unwrap_or_default();
             with_audit(&store, "verify", &label, |audit| {
                 if only.is_none() {
-                    return full_verify(&store, audit, out);
+                    let mut stderr = io::stderr().lock();
+                    let progress = if live_stderr {
+                        VerifyProgress::Other(&mut stderr)
+                    } else {
+                        VerifyProgress::None
+                    };
+                    return full_verify(&store, audit, out, progress);
                 }
                 if only == Some(Dataset::Industry) {
                     return industry_verify(&store, out);
