@@ -560,17 +560,34 @@ fn verify_partitions(
 }
 
 fn vwap_in_range(b: &DailyBar, tick: Decimal) -> Result<bool, StoreError> {
+    let ymd = b.trade_date.to_ymd();
+    let (low_mul, high_mul) = if ymd < (1995, 1, 1) {
+        (980, 1020)
+    } else {
+        (995, 1005)
+    };
     let amount = i128::from(to_scaled_i64(b.amount, PRICE_SCALE)?) * 1000;
-    let low = i128::from(to_scaled_i64(b.low, PRICE_SCALE)?) * 995;
-    let high = i128::from(to_scaled_i64(b.high, PRICE_SCALE)?) * 1005;
+    let low = i128::from(to_scaled_i64(b.low, PRICE_SCALE)?) * low_mul;
+    let high = i128::from(to_scaled_i64(b.high, PRICE_SCALE)?) * high_mul;
     let tick = i128::from(to_scaled_i64(tick, PRICE_SCALE)?) * 1000;
-    let volume = i128::from(b.volume);
-    // Divide the scaled amount so even the largest price and volume never multiply.
-    let one_yuan = 10_000_000_i128;
-    let lo_amt = (amount - one_yuan).max(0);
-    let hi_amt = amount + one_yuan;
-    let floor_lo = lo_amt.div_euclid(volume);
-    let ceil_hi = hi_amt.div_euclid(volume) + i128::from(hi_amt.rem_euclid(volume) != 0);
+    let amt_tol = if ymd < (1995, 1, 1) {
+        10_000_000_000_i128
+    } else {
+        10_000_000_i128
+    };
+    let vol_tol = if ymd < (1996, 12, 16) && b.volume % 100 == 0 {
+        50_i128
+    } else if ymd < (1995, 1, 1) && b.volume % 10 == 0 {
+        5_i128
+    } else {
+        0_i128
+    };
+    let lo_amt = (amount - amt_tol).max(0);
+    let hi_amt = amount + amt_tol;
+    let hi_vol = i128::from(b.volume) + vol_tol;
+    let lo_vol = (i128::from(b.volume) - vol_tol).max(1);
+    let floor_lo = lo_amt.div_euclid(hi_vol);
+    let ceil_hi = hi_amt.div_euclid(lo_vol) + i128::from(hi_amt.rem_euclid(lo_vol) != 0);
     Ok(ceil_hi >= (low - tick).max(0) && floor_lo <= high + tick)
 }
 
@@ -633,5 +650,80 @@ mod tests {
         bar.volume = 221_100;
         bar.amount = 1_242_582.into();
         assert!(!vwap_in_range(&bar, Decimal::new(1, 2)).unwrap());
+    }
+    #[test]
+    fn vwap_uses_historical_reporting_precision() {
+        let price = Decimal::from(10);
+        let tick = Decimal::new(1, 2);
+        let mut bar = DailyBar {
+            security_id: "600601.SH".parse().unwrap(),
+            trade_date: "1994-12-30".parse().unwrap(),
+            pre_close: price,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
+            volume: 1000,
+            amount: 8700.into(),
+            trade_status: TradeStatus::Trading,
+            risk_status: RiskStatus::Normal,
+            has_price_limit: false,
+            limit_up: Decimal::ZERO,
+            limit_down: Decimal::ZERO,
+        };
+        assert!(vwap_in_range(&bar, tick).unwrap());
+        bar.volume = 1001;
+        assert!(!vwap_in_range(&bar, tick).unwrap());
+
+        bar.volume = 110;
+        bar.amount = 50.into();
+        assert!(vwap_in_range(&bar, tick).unwrap());
+        bar.volume = 111;
+        assert!(!vwap_in_range(&bar, tick).unwrap());
+
+        bar.volume = 1000;
+        bar.amount = 8700.into();
+        bar.trade_date = "1995-01-03".parse().unwrap();
+        assert!(!vwap_in_range(&bar, tick).unwrap());
+
+        bar.amount = 9600.into();
+        bar.trade_date = "1996-12-13".parse().unwrap();
+        assert!(vwap_in_range(&bar, tick).unwrap());
+        bar.trade_date = "1996-12-16".parse().unwrap();
+        assert!(!vwap_in_range(&bar, tick).unwrap());
+
+        bar.amount = 9939.into();
+        assert!(vwap_in_range(&bar, tick).unwrap());
+        bar.amount = 9938.into();
+        assert!(!vwap_in_range(&bar, tick).unwrap());
+
+        bar.volume = 100_001;
+        for date in ["1992-05-27", "1993-09-09"] {
+            bar.trade_date = date.parse().unwrap();
+            for (amount, in_range) in [
+                (978_009, false),
+                (978_010, true),
+                (1_022_010, true),
+                (1_022_011, false),
+            ] {
+                bar.amount = amount.into();
+                assert_eq!(
+                    vwap_in_range(&bar, tick).unwrap(),
+                    in_range,
+                    "{date} {amount}"
+                );
+            }
+        }
+
+        bar.trade_date = "1995-01-03".parse().unwrap();
+        for (amount, in_range) in [
+            (994_008, false),
+            (994_009, true),
+            (1_006_011, true),
+            (1_006_012, false),
+        ] {
+            bar.amount = amount.into();
+            assert_eq!(vwap_in_range(&bar, tick).unwrap(), in_range, "{amount}");
+        }
     }
 }

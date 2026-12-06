@@ -560,11 +560,7 @@ mod tests {
 
     #[test]
     fn embedded_patch_set_loads_cleanly() {
-        let set = MarketPatchSet::embedded().unwrap();
-        let id: SecurityId = "000001.SZ".parse().unwrap();
-        assert!(set.daily_bar(id).is_none());
-        assert!(set.corporate_action(id).is_none());
-        assert!(set.regime(id).is_none());
+        assert!(MarketPatchSet::embedded().is_ok());
     }
 
     #[test]

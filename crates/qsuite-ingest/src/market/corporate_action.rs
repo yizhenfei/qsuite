@@ -274,8 +274,8 @@ fn backfill_suspensions(
         while let Some((&day, event)) = pending.next() {
             let action = event.action(sec.security_id, day);
             let p = match (target, pending.peek()) {
-                (Some(p), None) if (p - previous).abs() >= tol => p,
-                (Some(_), None) | (None, Some(_)) => break,
+                (Some(p), None) => p,
+                (None, Some(_)) => break,
                 _ => {
                     let proceeds = action.rights_ratio * action.rights_price;
                     let theoretical = (cur - action.cash_dividend_per_unit + proceeds)

@@ -29,6 +29,7 @@ fn valid_amount(v: Decimal) -> bool {
 }
 
 fn vwap_consistent(
+    trade_date: TradeDate,
     amount: Decimal,
     volume: i64,
     low: Decimal,
@@ -43,16 +44,34 @@ fn vwap_consistent(
     ) else {
         return false;
     };
+    let ymd = trade_date.to_ymd();
+    let (low_mul, high_mul) = if ymd < (1995, 1, 1) {
+        (980, 1020)
+    } else {
+        (995, 1005)
+    };
     let amount = i128::from(amount) * 1000;
-    let low = i128::from(low) * 995;
-    let high = i128::from(high) * 1005;
+    let low = i128::from(low) * low_mul;
+    let high = i128::from(high) * high_mul;
     let tick = i128::from(tick) * 1000;
-    let volume = i128::from(volume);
-    let one_yuan = 10_000_000_i128;
-    let lo_amt = (amount - one_yuan).max(0);
-    let hi_amt = amount + one_yuan;
-    let floor_lo = lo_amt.div_euclid(volume);
-    let ceil_hi = hi_amt.div_euclid(volume) + i128::from(hi_amt.rem_euclid(volume) != 0);
+    let amt_tol = if ymd < (1995, 1, 1) {
+        10_000_000_000_i128
+    } else {
+        10_000_000_i128
+    };
+    let vol_tol = if ymd < (1996, 12, 16) && volume % 100 == 0 {
+        50_i128
+    } else if ymd < (1995, 1, 1) && volume % 10 == 0 {
+        5_i128
+    } else {
+        0_i128
+    };
+    let lo_amt = (amount - amt_tol).max(0);
+    let hi_amt = amount + amt_tol;
+    let hi_vol = i128::from(volume) + vol_tol;
+    let lo_vol = (i128::from(volume) - vol_tol).max(1);
+    let floor_lo = lo_amt.div_euclid(hi_vol);
+    let ceil_hi = hi_amt.div_euclid(lo_vol) + i128::from(hi_amt.rem_euclid(lo_vol) != 0);
     ceil_hi >= (low - tick).max(0) && floor_lo <= high + tick
 }
 
@@ -81,7 +100,7 @@ pub fn build_security_daily_bars(
                 key: id.clone(),
                 source: "sse_yunhq".into(),
                 value: format!("{} rows", sse_yunhq_fallback.len()),
-                reason: "primary BaoStock empty for delisted SSE ETF".into(),
+                reason: "primary BaoStock returned no rows".into(),
             })?;
         }
         ("sse_yunhq", sse_yunhq_fallback)
@@ -101,7 +120,17 @@ pub fn build_security_daily_bars(
     }
 
     let mut bars_by_date: BTreeMap<TradeDate, RawMarketBar> = BTreeMap::new();
-    for r in base_rows {
+    let first_primary = primary.iter().map(|row| row.trade_date).min();
+    let leading = sse_yunhq_fallback.iter().filter(|r| {
+        first_primary.is_some_and(|first| r.trade_date < first)
+            && (start..=end).contains(&r.trade_date)
+    });
+    let mut backfilled = 0;
+    for (source_name, r) in base_rows
+        .iter()
+        .map(|r| (source_name, r))
+        .chain(leading.map(|r| ("sse_yunhq", r)))
+    {
         if let Some(t) = trunc
             && (t.before.is_some_and(|b| r.trade_date < b)
                 || t.after.is_some_and(|a| r.trade_date > a))
@@ -111,6 +140,18 @@ pub fn build_security_daily_bars(
         if bars_by_date.insert(r.trade_date, r.clone()).is_some() {
             return Err(invalid(format!("duplicate {source_name} {}", r.trade_date)));
         }
+        backfilled += usize::from(first_primary.is_some() && source_name == "sse_yunhq");
+    }
+    if backfilled > 0
+        && let Some(log) = audit.as_deref_mut()
+    {
+        log.record(AuditEvent::SingleSourceFallback {
+            entity: "daily_bar".into(),
+            key: id.clone(),
+            source: "sse_yunhq".into(),
+            value: format!("{backfilled} rows"),
+            reason: "leading BaoStock history gap".into(),
+        })?;
     }
 
     if let Some(patch) = bar_patch {
@@ -339,7 +380,9 @@ pub fn build_security_daily_bars(
             } else {
                 match r.amount {
                     Some(a) => {
-                        if !valid_amount(a) || !vwap_consistent(a, r.volume, r.low, r.high, tick) {
+                        if !valid_amount(a)
+                            || !vwap_consistent(date, a, r.volume, r.low, r.high, tick)
+                        {
                             return Err(failed(
                                 audit,
                                 "daily_bar",
@@ -397,8 +440,10 @@ mod tests {
 
     #[test]
     fn vwap_tolerates_integer_yuan_rounding() {
+        let date = "2025-06-02".parse().unwrap();
         let price = Decimal::new(949, 3);
         assert!(vwap_consistent(
+            date,
             94.into(),
             100,
             price,
@@ -407,6 +452,7 @@ mod tests {
         ));
         let price = Decimal::new(591, 2);
         assert!(!vwap_consistent(
+            date,
             1_242_582.into(),
             221_100,
             price,

@@ -196,9 +196,17 @@ impl SecurityRaw<'_> {
         }
         let bao = parse_baostock_market_bars(&bytes)?;
         let mut yun = Vec::new();
-        if sec.security_type == SecurityType::Etf
-            && sec.delist_date.is_some()
-            && id.exchange() == Exchange::Sse
+        if id.exchange() == Exchange::Sse
+            && ((sec.security_type == SecurityType::Etf && sec.delist_date.is_some())
+                || (sec.security_type == SecurityType::Stock
+                    && sec.effective_bounds(cutoff).is_some_and(|(start, end)| {
+                        let dates = calendar.dates();
+                        dates
+                            .get(dates.partition_point(|d| *d < start))
+                            .is_some_and(|first| {
+                                *first <= end && bao.iter().all(|row| row.trade_date > *first)
+                            })
+                    })))
         {
             yun = parse_sse_yunhq_bars(&self.read("daily_bar", "sse_yunhq", "json")?)?;
         }

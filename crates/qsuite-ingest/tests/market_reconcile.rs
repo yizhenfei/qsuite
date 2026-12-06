@@ -1030,6 +1030,46 @@ fn suspended_ex_date_requires_matching_resumption() {
 }
 
 #[test]
+fn suspended_sub_tick_dividend_accepts_unchanged_resumption_price() {
+    let first = d("2017-07-06");
+    let ex = d("2017-07-07");
+    let sec = SecuritySeed {
+        list_date: first,
+        ..stock()
+    };
+    let price = Decimal::from(10);
+    let original = [
+        clean(first, price),
+        CleanMarketBar {
+            trade_status: TradeStatus::Suspended,
+            amount: Decimal::ZERO,
+            volume: 0,
+            ..clean(ex, price)
+        },
+        clean(d("2017-07-10"), price),
+    ];
+    let mut bars = original.clone();
+    let dividend = RawCorporateActionEvent {
+        cash_dividend_per_unit: n("0.002"),
+        ..event(ex)
+    };
+    let actions =
+        check_and_apply_corporate_actions(&sec, &mut bars, &[dividend], None, None).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].ex_date, ex);
+    assert_eq!(actions[0].cash_dividend_per_unit, n("0.002"));
+    assert_eq!(bars, original);
+
+    let err =
+        check_and_apply_corporate_actions(&sec, &mut bars, &[event(ex)], None, None).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("no event explains official reference price")
+    );
+    assert_eq!(bars, original);
+}
+
+#[test]
 fn fundf10_dividend_defers_to_first_trading_bar_with_matching_gap() {
     let sec = etf();
     let ex = d("2024-06-04");

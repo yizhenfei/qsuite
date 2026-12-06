@@ -270,9 +270,26 @@ pub fn fetch_market_daily_bar_raw_with_progress(
     seeds: &[SecuritySeed],
     on_progress: impl Fn(BatchProgress<'_>) + Sync,
 ) -> BatchOutcome {
-    execute(ctx, daily_bar_tasks(ctx.cutoff_date, seeds), on_progress)
+    let mut out = execute(
+        ctx,
+        daily_bar_tasks(ctx.cutoff_date, seeds, None),
+        &on_progress,
+    );
+    if !out.cancelled {
+        let fallback = daily_bar_tasks(ctx.cutoff_date, seeds, Some(ctx.cache));
+        let rest = execute(ctx, fallback, on_progress);
+        out.succeeded += rest.succeeded;
+        out.skipped += rest.skipped;
+        out.failed.extend(rest.failed);
+        out.cancelled = rest.cancelled;
+    }
+    out
 }
-fn daily_bar_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<Dataset>> {
+fn daily_bar_tasks(
+    cutoff: TradeDate,
+    seeds: &[SecuritySeed],
+    stock_fallback: Option<&RawCache>,
+) -> Vec<BatchTask<Dataset>> {
     let mut tasks = vec![];
     for sec in seeds {
         let Some((start, end)) = sec.effective_bounds(cutoff) else {
@@ -284,20 +301,37 @@ fn daily_bar_tasks(cutoff: TradeDate, seeds: &[SecuritySeed]) -> Vec<BatchTask<D
         let mut add = |kind, file, url, end, request| {
             tasks.push(task("daily_bar", kind, id, file, url, end, request))
         };
-        add(
-            "baostock",
-            format!("{id}.json"),
-            format!("baostock://{BAOSTOCK_HOST}/daily/{id}/{start}/{end}"),
-            archive,
-            Request::Daily(start, end),
-        );
-        if sec.security_type == SecurityType::Etf
-            && archive.is_some()
-            && id.exchange() == Exchange::Sse
-        {
+        let file = format!("{id}.json");
+        let url = format!("baostock://{BAOSTOCK_HOST}/daily/{id}/{start}/{end}");
+        let needs_yun = if let Some(cache) = stock_fallback {
+            let primary = format!("market/daily_bar/baostock/{file}");
+            sec.security_type == SecurityType::Stock
+                && id.exchange() == Exchange::Sse
+                && cache.read_verified(&primary).is_ok_and(|(body, meta)| {
+                    meta.url == url
+                        && parse_baostock_market_bars(&body).is_ok_and(|rows| {
+                            rows.iter()
+                                .map(|row| row.trade_date)
+                                .min()
+                                .is_none_or(|first| {
+                                    first.days_since_epoch() - start.days_since_epoch() > 15
+                                })
+                        })
+                })
+        } else {
+            add(
+                "baostock",
+                file.clone(),
+                url,
+                archive,
+                Request::Daily(start, end),
+            );
+            sec.security_type == SecurityType::Etf && archive.is_some()
+        };
+        if id.exchange() == Exchange::Sse && needs_yun {
             add(
                 "sse_yunhq",
-                format!("{id}.json"),
+                file,
                 format!("http://{YUNHQ_HOST}:32041/v1/sh1/dayk/{code}?begin=0&end=-1"),
                 archive,
                 Request::Http,
@@ -505,7 +539,7 @@ pub fn market_needs_baostock(
     };
     seeds.iter().any(|seed| {
         let one = std::slice::from_ref(seed);
-        daily_bar_tasks(cutoff, one).iter().any(needs)
+        daily_bar_tasks(cutoff, one, None).iter().any(needs)
     })
 }
 

@@ -119,25 +119,51 @@ impl CorporateAction {
         let d = self.cash_dividend_per_unit;
         let m = self.share_multiplier;
         match self.action_kind {
-            ActionKind::Ordinary => {
-                let full = (prev_close - d)
-                    .checked_div(m)
-                    .filter(|p| *p > Decimal::ZERO)?;
-                let alpha = if security_type == SecurityType::Stock {
-                    Decimal::new(90, 2)
+            ActionKind::Ordinary | ActionKind::RightsIssue => {
+                let ymd = self.ex_date.to_ymd();
+                let bases = [
+                    prev_close * Decimal::new(98, 2),
+                    prev_close,
+                    prev_close * Decimal::new(102, 2),
+                ];
+                let bases = if self.security_id.exchange() == Exchange::Szse && ymd < (2002, 1, 1) {
+                    &bases[..]
                 } else {
-                    Decimal::ONE
+                    std::slice::from_ref(&prev_close)
                 };
-                let denom = Decimal::ONE + (m - Decimal::ONE) * alpha;
-                if denom <= Decimal::ZERO {
-                    return None;
+                let one = Decimal::ONE;
+                let (lo, hi) = (Decimal::new(10, 2), Decimal::new(90, 2));
+                let alphas: &[_] = match security_type {
+                    SecurityType::Stock if ymd < (2008, 7, 1) => {
+                        &[(lo, lo), (lo, one), (one, lo), (one, one)]
+                    }
+                    SecurityType::Stock => &[(hi, hi), (one, one)],
+                    _ => &[(one, one)],
+                };
+                let rights = self.action_kind == ActionKind::RightsIssue;
+                let r = if rights {
+                    self.rights_ratio
+                } else {
+                    Decimal::ZERO
+                };
+                let price =
+                    |base: Decimal, alpha_d: Decimal, alpha_m: Decimal, take_up: Decimal| {
+                        (base - d * alpha_d + take_up * self.rights_price)
+                            .checked_div(one + (m - one) * alpha_m + take_up)
+                    };
+                let full = price(prev_close, one, one, r)?;
+                let (mut low, mut high) = (full, full);
+                for &base in bases {
+                    for &(alpha_d, alpha_m) in alphas {
+                        for take_up in [Decimal::ZERO, r] {
+                            let val = price(base, alpha_d, alpha_m, take_up)?;
+                            low = low.min(val);
+                            high = high.max(val);
+                        }
+                    }
                 }
-                let reduced = (prev_close - d * alpha)
-                    .checked_div(denom)
-                    .filter(|p| *p > Decimal::ZERO)?;
-                let low = full.min(reduced) - tol;
-                let high = full.max(reduced) + tol;
-                (pre_close >= low && pre_close <= high).then_some((full - pre_close).abs())
+                (pre_close >= low - tol && pre_close <= high + tol)
+                    .then_some((full - pre_close).abs())
             }
             ActionKind::EtfSplit => [
                 (prev_close - d).checked_div(m),
@@ -152,28 +178,6 @@ impl CorporateAction {
             })
             .map(|p| (p - pre_close).abs())
             .min(),
-            ActionKind::RightsIssue => {
-                let r = self.rights_ratio;
-                let p_sub = self.rights_price;
-                let proceeds = r.checked_mul(p_sub)?;
-                let mut low: Option<Decimal> = None;
-                let mut high: Option<Decimal> = None;
-                for alpha in [Decimal::ONE, Decimal::new(90, 2)] {
-                    for beta in [Decimal::ONE, Decimal::ZERO] {
-                        let denom = Decimal::ONE + (m - Decimal::ONE) * alpha + r * beta;
-                        if denom <= Decimal::ZERO {
-                            return None;
-                        }
-                        let val = (prev_close - d * alpha + proceeds * beta)
-                            .checked_div(denom)
-                            .filter(|p| *p > Decimal::ZERO)?;
-                        low = Some(low.map_or(val, |cur| cur.min(val)));
-                        high = Some(high.map_or(val, |cur| cur.max(val)));
-                    }
-                }
-                let (low, high) = (low? - tol, high? + tol);
-                (pre_close >= low && pre_close <= high).then_some(Decimal::ZERO)
-            }
             ActionKind::Restructuring => {
                 ((pre_close - prev_close).abs() >= tick).then_some(Decimal::ZERO)
             }
@@ -271,6 +275,65 @@ mod tests {
             check(&action, Decimal::new(6159, 3), Decimal::new(2334, 3)),
             Some(Decimal::new(4, 4))
         );
+    }
+
+    #[test]
+    fn historical_reference_price_uses_vwap_only_for_early_szse() {
+        let mut action = CorporateAction {
+            security_id: "000001.SZ".parse().unwrap(),
+            ex_date: "2001-12-31".parse().unwrap(),
+            action_kind: ActionKind::Ordinary,
+            cash_dividend_per_unit: 1.into(),
+            share_multiplier: 1.into(),
+            rights_ratio: 0.into(),
+            rights_price: 0.into(),
+            cum_adj_factor: 1.into(),
+        };
+        let check = |a: &CorporateAction| {
+            a.check_reference_price(
+                10.into(),
+                Decimal::new(880, 2),
+                SecurityType::Stock,
+                Decimal::new(1, 2),
+            )
+        };
+        assert_eq!(check(&action), Some(Decimal::new(20, 2)));
+        action.ex_date = "2002-01-01".parse().unwrap();
+        assert_eq!(check(&action), None);
+        action.ex_date = "2001-12-31".parse().unwrap();
+        action.security_id = "600001.SH".parse().unwrap();
+        assert_eq!(check(&action), None);
+    }
+
+    #[test]
+    fn split_share_endpoints_are_independent_until_july_2008() {
+        let mut action = CorporateAction {
+            security_id: "600000.SH".parse().unwrap(),
+            ex_date: "2008-06-30".parse().unwrap(),
+            action_kind: ActionKind::Ordinary,
+            cash_dividend_per_unit: 3.into(),
+            share_multiplier: 2.into(),
+            rights_ratio: 0.into(),
+            rights_price: 0.into(),
+            cum_adj_factor: 1.into(),
+        };
+        let check = |a: &CorporateAction, price: Decimal| {
+            a.check_reference_price(10.into(), price, SecurityType::Stock, Decimal::new(1, 2))
+        };
+        assert_eq!(check(&action, 8.into()), Some(Decimal::new(45, 1)));
+        let mut rights = CorporateAction {
+            action_kind: ActionKind::RightsIssue,
+            rights_ratio: 1.into(),
+            rights_price: 2.into(),
+            ..action.clone()
+        };
+        assert_eq!(check(&rights, 8.into()), Some(5.into()));
+        action.ex_date = "2008-07-01".parse().unwrap();
+        rights.ex_date = action.ex_date;
+        assert_eq!(check(&action, 8.into()), None);
+        assert_eq!(check(&rights, 8.into()), None);
+        assert!(check(&action, Decimal::new(384, 2)).is_some());
+        assert_eq!(check(&action, Decimal::new(386, 2)), None);
     }
 
     #[test]

@@ -217,7 +217,7 @@ pub fn snapshot(root: &Path, case: &str) -> DataStore {
                 "reference" => write_corporate_action_parquet(
                     &path,
                     &[CorporateAction {
-                        cash_dividend_per_unit: 2.into(),
+                        cash_dividend_per_unit: Decimal::new(1, 1),
                         ..action
                     }],
                 ),
