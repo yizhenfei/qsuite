@@ -6,12 +6,30 @@ use crate::{
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_store::DataStore;
 use std::borrow::Cow;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct FactorOutput {
     pub dates: Vec<TradeDate>,
     pub securities: Vec<SecurityId>,
     pub values: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpTiming {
+    pub op: Op,
+    pub calls: usize,
+    pub total: Duration,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExprEvalTiming {
+    pub total: Duration,
+    pub compile: Duration,
+    pub execute: Duration,
+    pub slice_output: Duration,
+    pub executed_nodes: usize,
+    pub op_timings: Vec<OpTiming>,
 }
 
 enum Data<'a> {
@@ -167,6 +185,15 @@ pub fn evaluate_on_panel(
     panel: &MarketPanel,
     universe: &UniverseMask,
 ) -> Result<FactorOutput, FactorError> {
+    evaluate_on_panel_with_timing(checked, panel, universe).map(|(out, _)| out)
+}
+
+pub fn evaluate_on_panel_with_timing(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
+    let started = Instant::now();
     let rows = panel.dates.len();
     let cols = panel.securities.len();
     if universe.rows() != rows || universe.cols() != cols || panel.eval_start_idx > rows {
@@ -174,6 +201,7 @@ pub fn evaluate_on_panel(
             "incompatible panel dimensions".into(),
         ));
     }
+    let stage = Instant::now();
     let p = Program::compile(&checked.spec, &checked.spec.effective_params)?;
     let mut uses = vec![0usize; p.nodes.len()];
     uses[p.output] = 1;
@@ -187,12 +215,17 @@ pub fn evaluate_on_panel(
             }
         }
     }
+    let compile = stage.elapsed();
     let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
     let mut pool = Pool::default();
+    let mut executed_nodes = 0;
+    let mut op_timings: Vec<OpTiming> = Vec::new();
+    let stage = Instant::now();
     for (id, node) in p.nodes.iter().enumerate() {
         if uses[id] == 0 {
             continue;
         }
+        executed_nodes += 1;
         let (len, width) = match node.ty.shape {
             Shape::Scalar => (1, 1),
             Shape::Series => (rows, 1),
@@ -206,6 +239,7 @@ pub fn evaluate_on_panel(
             }
             Instruction::Field(f) => Data::field(*f, panel),
             Instruction::Call(op, ids) => {
+                let call = Instant::now();
                 let inputs: Vec<_> = ids
                     .iter()
                     .map(|&j| Input {
@@ -229,6 +263,17 @@ pub fn evaluate_on_panel(
                         pool.recycle(slots[j].take().unwrap());
                     }
                 }
+                let total = call.elapsed();
+                if let Some(timing) = op_timings.iter_mut().find(|timing| timing.op == *op) {
+                    timing.calls += 1;
+                    timing.total += total;
+                } else {
+                    op_timings.push(OpTiming {
+                        op: *op,
+                        calls: 1,
+                        total,
+                    });
+                }
                 out
             }
         };
@@ -239,6 +284,8 @@ pub fn evaluate_on_panel(
         }
         slots[id] = Some(data);
     }
+    let execute = stage.elapsed();
+    let stage = Instant::now();
     let data = slots[p.output].take().unwrap();
     let start = panel.eval_start_idx;
     let values = match data {
@@ -249,11 +296,24 @@ pub fn evaluate_on_panel(
         Data::Numeric(Cow::Borrowed(v)) => v[start * cols..].to_vec(),
         _ => unreachable!(),
     };
-    Ok(FactorOutput {
+    let output = FactorOutput {
         dates: panel.dates[start..].to_vec(),
         securities: panel.securities.iter().map(|s| s.security_id).collect(),
         values,
-    })
+    };
+    let slice_output = stage.elapsed();
+    op_timings.sort_unstable_by_key(|timing| (std::cmp::Reverse(timing.total), timing.op.code()));
+    Ok((
+        output,
+        ExprEvalTiming {
+            total: started.elapsed(),
+            compile,
+            execute,
+            slice_output,
+            executed_nodes,
+            op_timings,
+        },
+    ))
 }
 pub fn evaluate_factor(
     store: &DataStore,

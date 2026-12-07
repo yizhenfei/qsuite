@@ -19,6 +19,7 @@ mod error;
 mod fingerprint_tests;
 mod metrics;
 mod sim;
+mod timing;
 mod universe;
 
 pub use config::*;
@@ -33,6 +34,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub use sim::{ConstraintStats, DailyEvalRow};
 use std::collections::BTreeMap;
+use std::time::Instant;
+use timing::dur_us;
+pub use timing::{
+    EvalTiming, ExprEvalTimingSummary, OpTimingSummary, PanelLoadTimingSummary,
+    SampleBuildTimingSummary, SimTimingSummary,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSummaryConfig {
@@ -93,11 +100,21 @@ pub fn evaluate_factor_report(
     spec: &FactorSpec,
     config: &EvalConfig,
 ) -> Result<FactorEvalReport, EvalError> {
+    evaluate_factor_report_with_timing(store, spec, config).map(|(report, _)| report)
+}
+
+pub fn evaluate_factor_report_with_timing(
+    store: &DataStore,
+    spec: &FactorSpec,
+    config: &EvalConfig,
+) -> Result<(FactorEvalReport, EvalTiming), EvalError> {
+    let started = Instant::now();
     let mode = config.mode()?;
     let effective = spec
         .with_param_overrides(&config.param_overrides)
         .map_err(|e| EvalError::InvalidConfig(e.to_string()))?;
     let checked = check_factor(&effective)?;
+    let check_factor_us = dur_us(started.elapsed());
     let mut params = BTreeMap::new();
     for (key, value) in &effective.effective_params {
         if config.param_overrides.iter().any(|(k, _)| k == key) {
@@ -115,8 +132,9 @@ pub fn evaluate_factor_report(
             params.insert(key.clone(), value);
         }
     }
-    let sample = universe::load(store, config, mode, &checked)?;
-    let sim = sim::simulate(&sample, config, mode);
+    let (sample, load) = universe::load(store, config, mode, &checked)?;
+    let (sim, simulate) = sim::simulate_with_timing(&sample, config, mode);
+    let stage = Instant::now();
     let summary = EvalSummaryConfig {
         start_date: sample.dates[0],
         end_date: *sample.dates.last().expect("settlement date"),
@@ -133,7 +151,7 @@ pub fn evaluate_factor_report(
         ic_horizon: config.ic_horizon,
         quantiles: config.quantiles,
     };
-    Ok(FactorEvalReport {
+    let report = FactorEvalReport {
         expr_hash: checked.expr_hash,
         eval_config_hash: fingerprint(&summary, &params),
         param_overrides_json: serde_json::to_string(&params).expect("serializable parameters"),
@@ -149,5 +167,20 @@ pub fn evaluate_factor_report(
         quantiles: config.quantiles.then(|| metrics::quantiles(sim.quantiles)),
         daily: sim.daily,
         ic_series: sim.ic,
-    })
+    };
+    let compute_metrics_us = dur_us(stage.elapsed());
+    Ok((
+        report,
+        EvalTiming {
+            total_us: dur_us(started.elapsed()),
+            check_factor_us,
+            load_metadata_us: load.load_metadata_us,
+            panel_load: load.panel_load,
+            build_universe_mask_us: load.build_universe_mask_us,
+            expr_eval: load.expr_eval,
+            sample_build: load.sample_build,
+            simulate,
+            compute_metrics_us,
+        },
+    ))
 }

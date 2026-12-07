@@ -1,11 +1,13 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use crate::{
-    EvalConfig, NeutralizeMode,
+    EvalConfig, NeutralizeMode, SimTimingSummary,
+    timing::dur_us,
     universe::{Observation, Restrictions, Sample},
 };
 use qsuite_core::TradeDate;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 pub(crate) fn at_upper(price: f64, limit: f64) -> bool {
     price >= limit - 1e-9
@@ -193,7 +195,21 @@ fn quantile_day(
         series[q].push(pnl / book);
     }
 }
-pub(crate) fn simulate(sample: &Sample, c: &EvalConfig, mode: NeutralizeMode) -> Simulation {
+#[cfg(test)]
+fn simulate(sample: &Sample, c: &EvalConfig, mode: NeutralizeMode) -> Simulation {
+    simulate_with_timing(sample, c, mode).0
+}
+
+pub(crate) fn simulate_with_timing(
+    sample: &Sample,
+    c: &EvalConfig,
+    mode: NeutralizeMode,
+) -> (Simulation, SimTimingSummary) {
+    let started = Instant::now();
+    let mut weights_and_neutralize = Duration::ZERO;
+    let mut ic = Duration::ZERO;
+    let mut portfolio_exec = Duration::ZERO;
+    let mut quantiles = Duration::ZERO;
     let n = sample.prices[0].len();
     let mut prev = vec![0.0; n];
     let mut q_prev = std::array::from_fn(|_| if c.quantiles { prev.clone() } else { vec![] });
@@ -208,6 +224,7 @@ pub(crate) fn simulate(sample: &Sample, c: &EvalConfig, mode: NeutralizeMode) ->
     let uncapped = vec![false; n];
     let mut last_group = vec![None; n];
     for (o, obs) in sample.observations.iter().enumerate() {
+        let stage = Instant::now();
         let groups = groups(obs);
         let mut alpha = vec![0.0; n];
         for &i in &obs.members {
@@ -234,15 +251,19 @@ pub(crate) fn simulate(sample: &Sample, c: &EvalConfig, mode: NeutralizeMode) ->
             }
             normalize(&mut weights);
         }
+        weights_and_neutralize += stage.elapsed();
         let Some(t) = o.checked_sub(sample.first) else {
             continue;
         };
-        if t % c.ic_horizon == 0
-            && t + c.ic_horizon < sample.prices.len()
-            && let Some(row) = crate::metrics::ic_period(sample, t, c.ic_horizon, obs, &alpha)
-        {
-            result.ic.push(row);
+        if t % c.ic_horizon == 0 && t + c.ic_horizon < sample.prices.len() {
+            let stage = Instant::now();
+            let row = crate::metrics::ic_period(sample, t, c.ic_horizon, obs, &alpha);
+            ic += stage.elapsed();
+            if let Some(row) = row {
+                result.ic.push(row);
+            }
         }
+        let stage = Instant::now();
         let returns: Vec<_> = sample.prices[t]
             .iter()
             .zip(&sample.prices[t + 1])
@@ -303,7 +324,9 @@ pub(crate) fn simulate(sample: &Sample, c: &EvalConfig, mode: NeutralizeMode) ->
             long_count: prev.iter().filter(|&&v| v > 1e-9).count(),
             pool_count: obs.members.len(),
         });
+        portfolio_exec += stage.elapsed();
         if c.quantiles {
+            let stage = Instant::now();
             quantile_day(
                 &mut q_prev,
                 &mut result.quantiles,
@@ -313,13 +336,24 @@ pub(crate) fn simulate(sample: &Sample, c: &EvalConfig, mode: NeutralizeMode) ->
                 &excess,
                 c.booksize,
             );
+            quantiles += stage.elapsed();
         }
     }
     let stats = &mut result.constraints;
     if stats.intended_buy_amt > 0.0 {
         stats.limit_up_blocked_ratio = stats.blocked_buy_amt / stats.intended_buy_amt;
     }
-    result
+    (
+        result,
+        SimTimingSummary {
+            total_us: dur_us(started.elapsed()),
+            weights_and_neutralize_us: dur_us(weights_and_neutralize),
+            ic_us: dur_us(ic),
+            portfolio_exec_us: dur_us(portfolio_exec),
+            quantiles_us: dur_us(quantiles),
+            observation_days: sample.observations.len(),
+        },
+    )
 }
 #[cfg(test)]
 mod tests;

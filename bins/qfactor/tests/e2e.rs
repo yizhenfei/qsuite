@@ -281,6 +281,70 @@ fn report(dir: &Path, path: &str) -> Value {
     serde_json::from_slice(&fs::read(dir.join(path)).unwrap()).unwrap()
 }
 #[test]
+fn timing_outputs() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    let spec = SPEC.replace(
+        "raw_close / pre_close * k",
+        "(raw_close * k / pre_close) * k",
+    );
+    let args = ["eval", "--start", "2023-12-05", "--json", "report.json"];
+    let plain = run(dir, &args, &spec, 0);
+    let report_before = fs::read(dir.join("report.json")).unwrap();
+    assert!(!plain.contains("[6] Execution Timing"));
+
+    let mut timed_args = args.to_vec();
+    timed_args.extend(["--timing-json", "out/timing.json"]);
+    assert_eq!(run(dir, &timed_args, &spec, 0), plain);
+    timed_args.push("--timing");
+    let timed = run(dir, &timed_args, &spec, 0);
+    let section = timed.strip_prefix(&plain).unwrap();
+    let mut lines = section.lines();
+    assert_eq!(lines.next(), Some("[6] Execution Timing"));
+    let stage_header = lines.next().unwrap();
+    assert!(stage_header.starts_with(&format!(
+        "{:<width$} |",
+        "Stage",
+        width = "    Initialize panel and metadata".len()
+    )));
+    assert_eq!(
+        stage_header.split('|').map(str::trim).collect::<Vec<_>>(),
+        ["Stage", "Time (ms)", "Share"]
+    );
+    assert!(lines.next().unwrap().contains("-+-"));
+    let mut ops = lines.skip_while(|line| !line.starts_with("Op "));
+    let op_header = ops.next().unwrap();
+    let op_width = op_header.find('|').unwrap() - 1;
+    assert!(op_width >= 3);
+    assert!(op_header.contains(" | Calls |"));
+    assert!(op_header.ends_with(" | Share of Expr"));
+    assert!(ops.next().unwrap().contains("-+-"));
+    let mul_row = format!("{:<op_width$} |     2 |", "Mul");
+    assert!(ops.any(|line| line.starts_with(&mul_row)));
+    assert_eq!(fs::read(dir.join("report.json")).unwrap(), report_before);
+
+    let timing = report(dir, "out/timing.json");
+    for key in ["total_us", "load_spec_us", "save_db_us", "export_files_us"] {
+        assert!(timing[key].is_u64(), "{key}");
+    }
+    assert_eq!(timing["save_db_us"], 0);
+    let eval: qsuite_eval::EvalTiming = serde_json::from_value(timing["eval"].clone()).unwrap();
+    assert!(timing["total_us"].as_u64().unwrap() >= eval.total_us);
+    assert_eq!(eval.panel_load.cols, 16);
+    let bars = DataStore::new(dir.join("market"))
+        .read_daily_bar_range(2023, 2024)
+        .unwrap();
+    assert_eq!(eval.panel_load.daily_bar_rows, bars.len());
+    assert_eq!(eval.panel_load.rows, eval.simulate.observation_days + 2);
+    assert_eq!(eval.expr_eval.executed_nodes, 6);
+    let ops = &eval.expr_eval.op_timings;
+    assert_eq!(ops.len(), 2);
+    assert!(ops.iter().any(|op| op.op == "Mul" && op.calls == 2));
+    assert!(ops.windows(2).all(|w| w[0].duration_us >= w[1].duration_us));
+}
+
+#[test]
 fn anonymous_exports() {
     let tmp = Temp::new();
     let dir = &tmp.0;

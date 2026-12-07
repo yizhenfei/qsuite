@@ -2,7 +2,8 @@ mod report;
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use qsuite_core::TradeDate;
 use qsuite_eval::{
-    EvalConfig, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec, evaluate_factor_report,
+    EvalConfig, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec,
+    evaluate_factor_report_with_timing,
 };
 use qsuite_factor::{FactorError, FactorSpec, check_factor};
 use qsuite_factor_store::*;
@@ -12,6 +13,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::PathBuf,
+    time::Instant,
 };
 
 #[derive(Parser)]
@@ -109,6 +111,10 @@ struct EvalArgs {
     daily_csv: Option<PathBuf>,
     #[arg(long)]
     ic_csv: Option<PathBuf>,
+    #[arg(long)]
+    timing: bool,
+    #[arg(long)]
+    timing_json: Option<PathBuf>,
 }
 fn parameter(raw: &str) -> Result<(String, String), String> {
     raw.split_once('=')
@@ -232,6 +238,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             report::record(out, &factor)?;
         }
         Command::Eval(a) => {
+            let started = Instant::now();
             let registered = a
                 .target
                 .as_deref()
@@ -249,6 +256,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 ),
                 None => (FactorSpec::parse_toml(&read(None, stdin)?)?, "stdin".into()),
             };
+            let load_spec_us = report::elapsed_us(started);
             let config = EvalConfig {
                 start: a.start,
                 end: a.end,
@@ -263,15 +271,35 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 quantiles: !a.no_quantiles,
                 param_overrides: a.params,
             };
-            let r = evaluate_factor_report(&DataStore::new(cli.data_root), &spec, &config)?;
-            if let Some((store, f)) = registered {
+            let (r, eval) =
+                evaluate_factor_report_with_timing(&DataStore::new(cli.data_root), &spec, &config)?;
+            let save_db_us = if let Some((store, f)) = registered {
+                let stage = Instant::now();
                 store.save_factor_eval(&f.id.to_string(), &r)?;
-            }
+                report::elapsed_us(stage)
+            } else {
+                0
+            };
+            let stage = Instant::now();
             report::exports(&r, a.json, a.daily_csv, a.ic_csv)?;
+            let export_files_us = report::elapsed_us(stage);
             let effective = spec
                 .with_param_overrides(&config.param_overrides)
                 .map_err(|e| Failure(1, e.to_string()))?;
             report::evaluation(out, &r, &label, &effective)?;
+            let cli_timing = report::CliTiming {
+                total_us: report::elapsed_us(started),
+                load_spec_us,
+                eval,
+                save_db_us,
+                export_files_us,
+            };
+            if let Some(path) = a.timing_json {
+                report::export_timing(path, &cli_timing)?;
+            }
+            if a.timing {
+                report::timing(out, &cli_timing)?;
+            }
         }
         Command::List {
             status,

@@ -1,8 +1,14 @@
-use crate::{EvalConfig, EvalError, NeutralizeMode, UniverseSpec};
+use crate::{
+    EvalConfig, EvalError, ExprEvalTimingSummary, NeutralizeMode, PanelLoadTimingSummary,
+    SampleBuildTimingSummary, UniverseSpec, timing::dur_us,
+};
 use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradeStatus};
-use qsuite_factor::{BoolVal, CheckedFactor, MarketPanel, UniverseMask, evaluate_on_panel};
+use qsuite_factor::{
+    BoolVal, CheckedFactor, MarketPanel, UniverseMask, evaluate_on_panel_with_timing,
+};
 use qsuite_store::DataStore;
 use std::collections::HashMap;
+use std::time::Instant;
 
 #[cfg(test)]
 mod tests {
@@ -118,12 +124,21 @@ fn base_member(
             UniverseSpec::AllEtf => ty == SecurityType::Etf && old_enough,
         }
 }
+pub(crate) struct UniverseLoadTiming {
+    pub load_metadata_us: u64,
+    pub panel_load: PanelLoadTimingSummary,
+    pub build_universe_mask_us: u64,
+    pub expr_eval: ExprEvalTimingSummary,
+    pub sample_build: SampleBuildTimingSummary,
+}
+
 pub(crate) fn load(
     store: &DataStore,
     c: &EvalConfig,
     mode: NeutralizeMode,
     checked: &CheckedFactor,
-) -> Result<Sample, EvalError> {
+) -> Result<(Sample, UniverseLoadTiming), EvalError> {
+    let stage = Instant::now();
     let latest = store.read_manifest()?.latest_trade_date()?;
     let end = c.end.unwrap_or(latest);
     if c.start > end {
@@ -169,13 +184,15 @@ pub(crate) fn load(
             )));
         }
     }
-    let panel = MarketPanel::load(
+    let load_metadata_us = dur_us(stage.elapsed());
+    let (panel, panel_timing) = MarketPanel::load_with_timing(
         store,
         dates[obs_start],
         dates[stop - 1],
         checked.warmup_days,
         bench,
     )?;
+    let stage = Instant::now();
     let n = panel.securities.len();
     let mut mask = Vec::with_capacity(n * panel.dates.len());
     for (r, &date) in panel.dates.iter().enumerate() {
@@ -191,9 +208,13 @@ pub(crate) fn load(
         }
     }
     let mask = UniverseMask::new(panel.dates.len(), n, mask)?;
-    let output = evaluate_on_panel(checked, &panel, &mask)?;
+    let build_universe_mask_us = dur_us(stage.elapsed());
+    let (output, expr_timing) = evaluate_on_panel_with_timing(checked, &panel, &mask)?;
+    let sample_started = Instant::now();
     let mut industries = HashMap::<SecurityId, Vec<_>>::new();
+    let mut read_industry_us = 0;
     if mode.grouped() {
+        let stage = Instant::now();
         let mut names = HashMap::new();
         for s in store.read_security_industry()? {
             let name = if mode == NeutralizeMode::Sector {
@@ -208,7 +229,9 @@ pub(crate) fn load(
                 .or_default()
                 .push((s.in_date, s.out_date, group));
         }
+        read_industry_us = dur_us(stage.elapsed());
     }
+    let stage = Instant::now();
     let first = start - obs_start - 1;
     let mut observations = vec![];
     for (o, &date) in output.dates.iter().take(output.dates.len() - 2).enumerate() {
@@ -241,6 +264,8 @@ pub(crate) fn load(
             groups,
         });
     }
+    let build_observations_us = dur_us(stage.elapsed());
+    let stage = Instant::now();
     let mut prices = vec![];
     let mut limits = vec![];
     for row in panel.eval_start_idx + first + 1..panel.dates.len() {
@@ -278,12 +303,29 @@ pub(crate) fn load(
             limits.push(l);
         }
     }
-    Ok(Sample {
+    let build_prices_limits_us = dur_us(stage.elapsed());
+    let sample = Sample {
         observations,
         first,
         prices,
         limits,
         latest,
         dates: dates[start..stop].to_vec(),
-    })
+    };
+    let sample_build = SampleBuildTimingSummary {
+        total_us: dur_us(sample_started.elapsed()),
+        read_industry_us,
+        build_observations_us,
+        build_prices_limits_us,
+    };
+    Ok((
+        sample,
+        UniverseLoadTiming {
+            load_metadata_us,
+            panel_load: panel_timing.into(),
+            build_universe_mask_us,
+            expr_eval: expr_timing.into(),
+            sample_build,
+        },
+    ))
 }

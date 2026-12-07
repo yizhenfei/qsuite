@@ -1,6 +1,7 @@
 use crate::FactorError;
 use qsuite_core::{RiskStatus, SecurityId, SecurityInfo, TradeDate, TradeStatus};
 use qsuite_store::DataStore;
+use std::time::{Duration, Instant};
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,20 @@ pub struct MarketPanel {
     pub bench_close: Vec<f64>,
     pub bench_amount: Vec<f64>,
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct PanelLoadTiming {
+    pub total: Duration,
+    pub init_and_meta: Duration,
+    pub read_corporate_action: Duration,
+    pub read_daily_bar: Duration,
+    pub read_index_bar: Duration,
+    pub populate_matrix: Duration,
+    pub rows: usize,
+    pub cols: usize,
+    pub daily_bar_rows: usize,
+}
+
 impl MarketPanel {
     pub fn load(
         store: &DataStore,
@@ -91,7 +106,19 @@ impl MarketPanel {
         warmup_days: usize,
         benchmark_id: Option<SecurityId>,
     ) -> Result<Self, FactorError> {
+        Self::load_with_timing(store, eval_start, eval_end, warmup_days, benchmark_id)
+            .map(|(panel, _)| panel)
+    }
+
+    pub fn load_with_timing(
+        store: &DataStore,
+        eval_start: TradeDate,
+        eval_end: TradeDate,
+        warmup_days: usize,
+        benchmark_id: Option<SecurityId>,
+    ) -> Result<(Self, PanelLoadTiming), FactorError> {
         use qsuite_core::SecurityType;
+        let started = Instant::now();
         if eval_start > eval_end {
             return Err(FactorError::DataError(
                 "reversed evaluation interval".into(),
@@ -149,12 +176,16 @@ impl MarketPanel {
             bench_close: vec![f64::NAN; rows],
             bench_amount: vec![f64::NAN; rows],
         };
-        math::populate(
-            &mut panel,
-            store,
-            benchmark_id.unwrap_or(DEFAULT_BENCHMARK_INDEX.parse()?),
-        )?;
-        Ok(panel)
+        let benchmark = benchmark_id.unwrap_or(DEFAULT_BENCHMARK_INDEX.parse()?);
+        let mut timing = PanelLoadTiming {
+            init_and_meta: started.elapsed(),
+            rows,
+            cols: panel.securities.len(),
+            ..Default::default()
+        };
+        math::populate(&mut panel, store, benchmark, &mut timing)?;
+        timing.total = started.elapsed();
+        Ok((panel, timing))
     }
 }
 
@@ -171,16 +202,26 @@ mod math {
         p: &mut MarketPanel,
         store: &DataStore,
         benchmark: SecurityId,
+        timing: &mut PanelLoadTiming,
     ) -> Result<(), FactorError> {
+        let stage = Instant::now();
         let mut actions: HashMap<SecurityId, Vec<CorporateAction>> = HashMap::new();
         for a in store.read_corporate_action()? {
             actions.entry(a.security_id).or_default().push(a);
         }
-        let bars = store
-            .read_daily_bar_range(p.dates[0].year(), p.dates[p.dates.len() - 1].year())?
+        timing.read_corporate_action = stage.elapsed();
+
+        let stage = Instant::now();
+        let bars =
+            store.read_daily_bar_range(p.dates[0].year(), p.dates[p.dates.len() - 1].year())?;
+        timing.daily_bar_rows = bars.len();
+        let bars = bars
             .into_iter()
             .map(|b| ((b.security_id, b.trade_date), b))
             .collect::<HashMap<_, _>>();
+        timing.read_daily_bar = stage.elapsed();
+
+        let stage = Instant::now();
         for b in store.read_index_daily_bar()? {
             if b.index_id == benchmark
                 && let Ok(t) = p.dates.binary_search(&b.trade_date)
@@ -189,6 +230,9 @@ mod math {
                 p.bench_amount[t] = price(b.amount)?;
             }
         }
+        timing.read_index_bar = stage.elapsed();
+
+        let stage = Instant::now();
         let cols = p.securities.len();
         for (i, s) in p.securities.iter().enumerate() {
             let mut history = actions.remove(&s.security_id).unwrap_or_default();
@@ -244,6 +288,7 @@ mod math {
                 }
             }
         }
+        timing.populate_matrix = stage.elapsed();
         Ok(())
     }
 }
