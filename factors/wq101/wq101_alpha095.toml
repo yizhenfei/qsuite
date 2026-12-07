@@ -1,0 +1,13 @@
+[params]
+min_w = 12
+sum_w = 19
+adv_w = 40
+corr_w = 12
+ts_rank_w = 11
+
+[steps]
+lhs = "cs_rank(open - ts_min(open, min_w))"
+m = "ts_mean((high + low) / 2.0, sum_w) * 19.0"
+a = "ts_mean(ts_mean(amount, adv_w), sum_w) * 19.0"
+rhs = "ts_rank(power(cs_rank(ts_corr(m, a, corr_w)), 5), ts_rank_w)"
+output = "where(lhs < rhs, 1.0, 0.0)"

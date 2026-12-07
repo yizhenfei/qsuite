@@ -1,0 +1,15 @@
+[params]
+w_high = 0.876703
+adv_window = 30
+corr1_window = 9
+mid_rank_window = 3
+vol_rank_window = 10
+corr2_window = 7
+
+[steps]
+p_mix = "high * w_high + close * (1.0 - w_high)"
+adv30 = "ts_mean(amount, adv_window)"
+lhs = "cs_rank(ts_corr(p_mix, adv30, corr1_window))"
+mid = "(high + low) / 2.0"
+rhs = "cs_rank(ts_corr(ts_rank(mid, mid_rank_window), ts_rank(volume, vol_rank_window), corr2_window))"
+output = "power(lhs, rhs)"

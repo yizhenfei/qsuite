@@ -1,0 +1,5 @@
+[params]
+corr_window = 5
+
+[steps]
+output = "-ts_corr(high, cs_rank(volume), corr_window)"

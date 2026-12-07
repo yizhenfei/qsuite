@@ -1,0 +1,5 @@
+[params]
+rank_window = 9
+
+[steps]
+output = "-ts_rank(cs_rank(low), rank_window)"

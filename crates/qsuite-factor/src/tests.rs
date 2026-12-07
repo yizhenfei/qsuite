@@ -11,20 +11,20 @@ fn reject_incompatible_units_shapes_and_windows() {
     // A valid, independent output prevents final-output validation from hiding
     // a missed error in the expression under test.
     for expr in [
-        "adj_close + adj_volume",
-        "(limit_up-adj_close)/pre_close",
-        "cs_rank(adj_close)",
-        "adj_close+1.0",
-        "adj_close+0",
+        "close + volume",
+        "(limit_up - close) / pre_close",
+        "close + 1.0",
+        "close+0",
         "log1p(amount)",
-        "1/adj_close",
-        "ts_mean(adj_close,0)",
-        "ts_mean(adj_close,253)",
-        "ts_mean(adj_close,2.0)",
+        "1 / close",
+        "ts_mean(close,0)",
+        "ts_mean(close,253)",
+        "ts_mean(close,2.0)",
         "ts_mean(1,2)",
         "cs_rank(bench_amount)",
+        "cs_rank(is_st)",
         "where(is_st,is_st,is_st)",
-        "ts_corr(adj_close,1,3)",
+        "ts_corr(close,1,3)",
         "clip(list_days,2,-1)",
     ] {
         let spec =
@@ -34,15 +34,29 @@ fn reject_incompatible_units_shapes_and_windows() {
             "{expr}"
         );
     }
-    for expr in ["adj_close", "ts_ret(bench_close,1)", "is_st"] {
+    for expr in ["1", "ts_ret(bench_close, 1)", "is_st"] {
         assert!(check_factor(&formula(expr)).is_err(), "{expr}");
     }
-    assert!(check_factor(&formula("where(adj_close > -0.0,adj_close,0)/adj_close")).is_ok());
+    for (expr, value_type) in [
+        ("cs_rank(close)", ValueType::Number),
+        ("cs_rank(volume)", ValueType::Number),
+        ("cs_scale(vwap - close)", ValueType::Number),
+        ("where(close > -0.0,close,0)/close", ValueType::Number),
+        ("close", ValueType::AdjPrice),
+    ] {
+        assert_eq!(
+            check_factor(&formula(expr)).unwrap().output_type.value_type,
+            value_type
+        );
+    }
 }
 #[test]
 fn canonical_hash_and_parameter_warmup() {
-    let spec=FactorSpec::parse_toml("[params]\nw=20\n[steps]\nunused='ts_mean(adj_volume,252)'\na='ts_mean(adj_volume,w)'\noutput='ts_decay_linear(adj_volume/a,w) + -0.0'").unwrap();
-    let renamed=FactorSpec::parse_toml("[steps] # comment\nb='ts_mean(adj_volume, 20)'\noutput='ts_decay_linear(adj_volume / b,20)+0.0'").unwrap();
+    let spec=FactorSpec::parse_toml("[params]\nw=20\n[steps]\nunused='ts_mean(volume,252)'\na='ts_mean(volume,w)'\noutput='ts_decay_linear(volume/a,w) + -0.0'").unwrap();
+    let renamed = FactorSpec::parse_toml(
+        "[steps] # comment\nb='ts_mean(volume, 20)'\noutput='ts_decay_linear(volume / b,20)+0.0'",
+    )
+    .unwrap();
     let original = check_factor(&spec).unwrap();
     let with = |value: &str| {
         spec.with_param_overrides(&[("w".into(), value.into())])
@@ -68,8 +82,16 @@ impl Drop for FixtureDir {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
-#[test]
-fn market_panel_and_point_in_time_returns() {
+
+struct MarketFixture {
+    _dir: FixtureDir,
+    store: DataStore,
+    dates: Vec<TradeDate>,
+    ids: [SecurityId; 4],
+    closes: [[i32; 6]; 3],
+}
+
+fn market_fixture() -> MarketFixture {
     let dir = FixtureDir(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "fixture-{}-{}",
@@ -128,8 +150,8 @@ fn market_panel_and_point_in_time_returns() {
         },
     ];
     let closes = [
-        [18, 20, 11, 10, 9, 10],
-        [20, 20, 20, 20, 20, 20],
+        [18, 20, 12, 10, 9, 10],
+        [20, 17, 20, 20, 20, 20],
         [10, 10, 10, 10, 10, 10],
     ];
     let mut bars = Vec::new();
@@ -147,16 +169,17 @@ fn market_panel_and_point_in_time_returns() {
             } else {
                 closes[s][t.saturating_sub(1)]
             };
-            let volume = if suspended { 0 } else { 100 };
+            let volume = if suspended { 0 } else { [100, 75, 125][s] };
+            let vwap = close + if suspended { 0 } else { [2, 3, 0][s] };
             bars.push(DailyBar {
                 security_id: id,
                 trade_date: date,
                 pre_close: pre.into(),
                 open: close.into(),
-                high: close.into(),
+                high: vwap.into(),
                 low: close.into(),
                 close: close.into(),
-                amount: (volume * i64::from(close)).into(),
+                amount: (volume * i64::from(vwap)).into(),
                 volume,
                 trade_status: if suspended {
                     TradeStatus::Suspended
@@ -198,7 +221,26 @@ fn market_panel_and_point_in_time_returns() {
     store
         .publish_market_tables(&actions, &[(1990, bars)].into(), true)
         .unwrap();
-    let p = MarketPanel::load(&store, dates[1], dates[5], 20, None).unwrap();
+    MarketFixture {
+        _dir: dir,
+        store,
+        dates,
+        ids,
+        closes,
+    }
+}
+
+#[test]
+fn market_panel_and_point_in_time_returns() {
+    let fixture = market_fixture();
+    let MarketFixture {
+        store,
+        dates,
+        ids,
+        closes,
+        ..
+    } = &fixture;
+    let p = MarketPanel::load(store, dates[1], dates[5], 20, None).unwrap();
     assert_eq!(p.eval_start_idx, 1);
     assert_eq!(p.securities.len(), 3);
     assert!(p.bench_close[5].is_nan());
@@ -217,15 +259,9 @@ fn market_panel_and_point_in_time_returns() {
     assert_eq!(p.last_adj_close[9 + b].to_bits(), 20_f64.to_bits());
     assert_eq!(p.last_adj_close[15 + b].to_bits(), 20_f64.to_bits());
     assert_eq!(p.trade_status[15 + b], None);
-    let output = evaluate_factor(
-        &store,
-        &formula("ts_ret(adj_close,1)"),
-        dates[0],
-        dates[5],
-        None,
-    )
-    .unwrap();
-    assert_eq!(output.dates, dates);
+    let output =
+        evaluate_factor(store, &formula("ts_ret(close,1)"), dates[0], dates[5], None).unwrap();
+    assert_eq!(&output.dates, dates);
     for (t, _) in dates.iter().enumerate() {
         for (s, &id) in ids[..3].iter().enumerate() {
             let v = output.values[t * 3 + col(id)];
@@ -249,4 +285,69 @@ fn market_panel_and_point_in_time_returns() {
     .unwrap();
     assert_eq!(sliced.dates, dates[1..]);
     assert_eq!(sliced.values[a].to_bits(), 3_f64.to_bits());
+}
+
+#[test]
+#[allow(clippy::float_arithmetic)]
+fn observation_day_forward_adjustment_at_expression_boundaries() {
+    let fixture = market_fixture();
+    let p = MarketPanel::load(&fixture.store, fixture.dates[1], fixture.dates[5], 1, None).unwrap();
+    let universe = UniverseMask::all_trading(&p);
+    let evaluate = |expr| {
+        evaluate_on_panel(&check_factor(&formula(expr)).unwrap(), &p, &universe)
+            .unwrap()
+            .values
+    };
+    let column = |id| {
+        p.securities
+            .iter()
+            .position(|s| s.security_id == id)
+            .unwrap()
+    };
+    let width = p.securities.len();
+    let [a, b, etf] = [fixture.ids[0], fixture.ids[1], fixture.ids[2]].map(column);
+    let assert_close = |actual: f64, expected: f64| {
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    };
+
+    let price_delta = evaluate("ts_delta(close, 1)");
+    let volume_delta = evaluate("ts_delta(volume, 1)");
+    let close = evaluate("close");
+    let factors = [1., 1., 2., 2., 2.5, 2.5];
+    let raw = fixture.closes[0].map(f64::from);
+    for t in 1..factors.len() {
+        let k = (t - 1) * width + a;
+        assert_close(close[k], raw[t]);
+        assert_close(
+            price_delta[k],
+            raw[t] - raw[t - 1] * factors[t - 1] / factors[t],
+        );
+        assert_close(volume_delta[k], 100.0 - 100.0 * factors[t] / factors[t - 1]);
+    }
+
+    for (adjusted, raw) in evaluate("cs_rank(close)")
+        .into_iter()
+        .zip(evaluate("cs_rank(raw_close)"))
+    {
+        if raw.is_nan() {
+            assert!(adjusted.is_nan());
+        } else {
+            assert_close(adjusted, raw);
+        }
+    }
+
+    let split = width;
+    for expr in ["cs_rank(ts_delta(close, 1))", "cs_rank(vwap - close)"] {
+        let ranks = evaluate(expr);
+        assert_close(ranks[split + etf], 0.0);
+        assert_close(ranks[split + a], 0.5);
+        assert_close(ranks[split + b], 1.0);
+    }
+    let volume_ranks = evaluate("cs_rank(volume)");
+    assert_close(volume_ranks[split + b], 0.0);
+    assert_close(volume_ranks[split + a], 0.5);
+    assert_close(volume_ranks[split + etf], 1.0);
+    let spreads = evaluate("cs_scale(vwap - close)");
+    assert_close(spreads[split + a], 0.4);
+    assert_close(spreads[split + b], 0.6);
 }

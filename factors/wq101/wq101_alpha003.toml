@@ -1,0 +1,5 @@
+[params]
+corr_window = 10
+
+[steps]
+output = "-ts_corr(cs_rank(open), cs_rank(volume), corr_window)"

@@ -1,0 +1,5 @@
+[params]
+rank_window = 10
+
+[steps]
+output = "(-cs_rank(ts_rank(close, rank_window))) * cs_rank(close / open)"

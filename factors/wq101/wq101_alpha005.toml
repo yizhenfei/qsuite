@@ -1,0 +1,6 @@
+[params]
+vwap_window = 10
+
+[steps]
+open_vs_ma = "open - ts_mean(vwap, vwap_window)"
+output = "cs_rank(open_vs_ma) * (-abs(cs_rank(close - vwap)))"

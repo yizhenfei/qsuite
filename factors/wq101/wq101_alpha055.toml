@@ -1,0 +1,9 @@
+[params]
+stoch_window = 12
+corr_window = 6
+
+[steps]
+lo = "ts_min(low, stoch_window)"
+hi = "ts_max(high, stoch_window)"
+k = "(close - lo) / (hi - lo)"
+output = "-ts_corr(cs_rank(k), cs_rank(volume), corr_window)"

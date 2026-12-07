@@ -1,0 +1,14 @@
+[params]
+w = 0.178404
+sum_window = 12
+adv_window = 120
+corr_window = 16
+delta_window = 3
+
+[steps]
+p1 = "ts_mean(open * w + low * (1.0 - w), sum_window) * 12.0"
+a1 = "ts_mean(ts_mean(amount, adv_window), sum_window) * 12.0"
+lhs = "cs_rank(ts_corr(p1, a1, corr_window))"
+p2 = "((high + low) / 2.0) * w + vwap * (1.0 - w)"
+rhs = "cs_rank(ts_delta(p2, delta_window))"
+output = "where(lhs < rhs, -1.0, 0.0)"

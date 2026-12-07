@@ -1,0 +1,7 @@
+[params]
+exp_p = 5
+
+[steps]
+price_ratio = "(low - close) / (low - high)"
+oc_pow = "power(open / close, exp_p)"
+output = "(-price_ratio) * oc_pow"

@@ -1,2 +1,5 @@
 /target/
 .DS_Store
+qsuite.db
+qsuite.db-shm
+qsuite.db-wal

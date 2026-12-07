@@ -1,7 +1,7 @@
 use crate::typecheck::{Instruction, Program};
 use crate::{
-    BoolVal, BuiltinField, CheckedFactor, FactorError, FactorSpec, MarketPanel, Op, Shape,
-    UniverseMask, ValueType, check_factor, ops, ts_ops,
+    BoolVal, BuiltinField, CheckedFactor, ExprType, FactorError, FactorSpec, MarketPanel, Op,
+    Shape, UniverseMask, ValueType, check_factor, ops, ts_ops,
 };
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_store::DataStore;
@@ -72,13 +72,13 @@ impl<'a> Data<'a> {
     }
 }
 struct Input<'a> {
-    shape: Shape,
+    ty: ExprType,
     data: &'a Data<'a>,
     cols: usize,
 }
 impl Input<'_> {
     fn index(&self, t: usize, i: usize) -> usize {
-        match self.shape {
+        match self.ty.shape {
             Shape::Scalar => 0,
             Shape::Series => t,
             Shape::Panel => t * self.cols + i,
@@ -118,9 +118,9 @@ fn execute_call(
     op: Op,
     args: &[Input<'_>],
     ty: ValueType,
-    len: usize,
-    width: usize,
+    (len, width): (usize, usize),
     mask: &UniverseMask,
+    adj_factor: &[f64],
     pool: &mut Pool,
 ) -> Data<'static> {
     use Op::*;
@@ -140,13 +140,25 @@ fn execute_call(
     if matches!(op, CsRank | CsZscore | CsScale) {
         out.resize(len, f64::NAN);
         if width > 0 {
-            for (t, row) in out.chunks_exact_mut(width).enumerate() {
-                ops::cross(
-                    op,
-                    &args[0].data.numbers()[t * width..(t + 1) * width],
-                    mask.row(t),
-                    row,
-                );
+            let arg0_vt = args[0].ty.value_type;
+            let input = args[0].data.numbers();
+            if matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume) {
+                let mut row_buf = vec![0.0; width];
+                for (t, row) in out.chunks_exact_mut(width).enumerate() {
+                    let offset = t * width;
+                    for (i, value) in row_buf.iter_mut().enumerate() {
+                        *value = ops::rescale_adjusted(
+                            input[offset + i],
+                            adj_factor[offset + i],
+                            arg0_vt,
+                        );
+                    }
+                    ops::cross(op, &row_buf, mask.row(t), row);
+                }
+            } else {
+                for (t, row) in out.chunks_exact_mut(width).enumerate() {
+                    ops::cross(op, &input[t * width..(t + 1) * width], mask.row(t), row);
+                }
             }
         }
     } else {
@@ -196,7 +208,11 @@ pub fn evaluate_on_panel_with_timing(
     let started = Instant::now();
     let rows = panel.dates.len();
     let cols = panel.securities.len();
-    if universe.rows() != rows || universe.cols() != cols || panel.eval_start_idx > rows {
+    if universe.rows() != rows
+        || universe.cols() != cols
+        || panel.eval_start_idx > rows
+        || panel.adj_factor.len() != rows * cols
+    {
         return Err(FactorError::DataError(
             "incompatible panel dimensions".into(),
         ));
@@ -244,7 +260,7 @@ pub fn evaluate_on_panel_with_timing(
                     .iter()
                     .map(|&j| Input {
                         data: slots[j].as_ref().unwrap(),
-                        shape: p.nodes[j].ty.shape,
+                        ty: p.nodes[j].ty,
                         cols,
                     })
                     .collect();
@@ -252,9 +268,9 @@ pub fn evaluate_on_panel_with_timing(
                     *op,
                     &inputs,
                     node.ty.value_type,
-                    len,
-                    width,
+                    (len, width),
                     universe,
+                    &panel.adj_factor,
                     &mut pool,
                 );
                 for &j in ids {
@@ -288,7 +304,7 @@ pub fn evaluate_on_panel_with_timing(
     let stage = Instant::now();
     let data = slots[p.output].take().unwrap();
     let start = panel.eval_start_idx;
-    let values = match data {
+    let mut values = match data {
         Data::Numeric(Cow::Owned(mut v)) => {
             v.drain(..start * cols);
             v
@@ -296,6 +312,12 @@ pub fn evaluate_on_panel_with_timing(
         Data::Numeric(Cow::Borrowed(v)) => v[start * cols..].to_vec(),
         _ => unreachable!(),
     };
+    let output_vt = p.nodes[p.output].ty.value_type;
+    if matches!(output_vt, ValueType::AdjPrice | ValueType::AdjVolume) {
+        for (value, &factor) in values.iter_mut().zip(&panel.adj_factor[start * cols..]) {
+            *value = ops::rescale_adjusted(*value, factor, output_vt);
+        }
+    }
     let output = FactorOutput {
         dates: panel.dates[start..].to_vec(),
         securities: panel.securities.iter().map(|s| s.security_id).collect(),
@@ -340,7 +362,10 @@ mod tests {
     fn released_numeric_and_boolean_buffers_are_reused() {
         let data = Data::Numeric(Cow::Borrowed(&[1., 2.]));
         let input = Input {
-            shape: Shape::Panel,
+            ty: ExprType {
+                shape: Shape::Panel,
+                value_type: ValueType::Number,
+            },
             data: &data,
             cols: 2,
         };
@@ -351,9 +376,9 @@ mod tests {
             Op::Neg,
             &args,
             ValueType::Number,
-            2,
-            2,
+            (2, 2),
             &universe,
+            &[],
             &mut pool,
         );
         let address = first.numbers().as_ptr();
@@ -362,27 +387,44 @@ mod tests {
             Op::Abs,
             &args,
             ValueType::Number,
-            2,
-            2,
+            (2, 2),
             &universe,
+            &[],
             &mut pool,
         );
         assert_eq!(address, next.numbers().as_ptr());
         let data = Data::Boolean(Cow::Borrowed(&[BoolVal::Missing, BoolVal::False]));
         let args = [Input {
-            shape: Shape::Panel,
+            ty: ExprType {
+                shape: Shape::Panel,
+                value_type: ValueType::Bool,
+            },
             data: &data,
             cols: 2,
         }];
-        let first = execute_call(Op::Not, &args, ValueType::Bool, 2, 2, &universe, &mut pool);
+        let first = execute_call(
+            Op::Not,
+            &args,
+            ValueType::Bool,
+            (2, 2),
+            &universe,
+            &[],
+            &mut pool,
+        );
         let Data::Boolean(v) = &first else {
             unreachable!()
         };
         let address = v.as_ptr();
         pool.recycle(first);
-        let Data::Boolean(next) =
-            execute_call(Op::Not, &args, ValueType::Bool, 2, 2, &universe, &mut pool)
-        else {
+        let Data::Boolean(next) = execute_call(
+            Op::Not,
+            &args,
+            ValueType::Bool,
+            (2, 2),
+            &universe,
+            &[],
+            &mut pool,
+        ) else {
             unreachable!()
         };
         assert_eq!(address, next.as_ptr());

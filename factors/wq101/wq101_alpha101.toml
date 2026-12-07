@@ -1,0 +1,2 @@
+[steps]
+output = "where(high > low, (close - open) / (high - low), 0.0)"

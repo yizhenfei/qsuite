@@ -74,12 +74,12 @@ macro_rules! define_builtins {
 }
 
 define_builtins!(
-    (AdjOpen, "adj_open"),
-    (AdjHigh, "adj_high"),
-    (AdjLow, "adj_low"),
-    (AdjClose, "adj_close"),
-    (AdjVwap, "adj_vwap"),
-    (AdjVolume, "adj_volume"),
+    (AdjOpen, "open"),
+    (AdjHigh, "high"),
+    (AdjLow, "low"),
+    (AdjClose, "close"),
+    (AdjVwap, "vwap"),
+    (AdjVolume, "volume"),
     (Amount, "amount"),
     (RawClose, "raw_close"),
     (PreClose, "pre_close"),

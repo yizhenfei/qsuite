@@ -1,0 +1,11 @@
+[params]
+w = 0.518371
+adv_window = 15
+corr_window = 8
+rank_window = 13
+delta_window = 1
+
+[steps]
+lhs = "ts_rank(ts_corr(cs_rank(high), cs_rank(ts_mean(amount, adv_window)), corr_window), rank_window)"
+rhs = "cs_rank(ts_delta(close * w + low * (1.0 - w), delta_window))"
+output = "where(lhs < rhs, -1.0, 0.0)"

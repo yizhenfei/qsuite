@@ -1,0 +1,12 @@
+[params]
+delta_window = 7
+adv_window = 20
+decay_window = 9
+ret_sum_window = 250
+
+[steps]
+returns = "ts_ret(close, 1)"
+adv20 = "ts_mean(volume, adv_window)"
+p1 = "-cs_rank(ts_delta(close, delta_window) * (1.0 - cs_rank(ts_decay_linear(volume / adv20, decay_window))))"
+p2 = "1.0 + cs_rank(ts_mean(returns, ret_sum_window) * 250.0)"
+output = "p1 * p2"

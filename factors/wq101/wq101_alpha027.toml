@@ -1,0 +1,7 @@
+[params]
+corr_window = 6
+mean_window = 2
+
+[steps]
+c = "ts_corr(cs_rank(volume), cs_rank(vwap), corr_window)"
+output = "where(0.5 < cs_rank(ts_mean(c, mean_window)), -1.0, 1.0)"

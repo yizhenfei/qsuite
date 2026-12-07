@@ -1,0 +1,13 @@
+[params]
+delta_long = 10
+decay_window = 10
+delta_short = 3
+adv_window = 20
+corr_window = 12
+
+[steps]
+adv20 = "ts_mean(amount, adv_window)"
+t1 = "cs_rank(cs_rank(cs_rank(ts_decay_linear(-cs_rank(cs_rank(ts_delta(close, delta_long))), decay_window))))"
+t2 = "cs_rank(-ts_delta(close, delta_short))"
+t3 = "sign(cs_scale(ts_corr(adv20, low, corr_window)))"
+output = "(t1 + t2) + t3"

@@ -1,0 +1,13 @@
+[params]
+w = 0.352233
+sum_w = 19
+adv_w = 40
+corr1_w = 6
+corr2_w = 5
+
+[steps]
+p = "ts_mean(low * w + vwap * (1.0 - w), sum_w) * 19.0"
+a = "ts_mean(ts_mean(amount, adv_w), sum_w) * 19.0"
+lhs = "cs_rank(ts_corr(p, a, corr1_w))"
+rhs = "cs_rank(ts_corr(cs_rank(vwap), cs_rank(volume), corr2_w))"
+output = "power(lhs, rhs)"

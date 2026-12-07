@@ -1,0 +1,13 @@
+[params]
+w = 0.147155
+d1_w = 4
+decay1_w = 2
+d2_w = 2
+decay2_w = 3
+rank_w = 16
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(vwap, d1_w), decay1_w))"
+p = "open * w + low * (1.0 - w)"
+t2 = "ts_rank(ts_decay_linear(-(ts_delta(p, d2_w) / p), decay2_w), rank_w)"
+output = "-max(t1, t2)"

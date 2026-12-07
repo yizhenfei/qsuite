@@ -1,0 +1,9 @@
+[params]
+adv_window = 20
+vol_rank_window = 20
+delta_window = 7
+delta_rank_window = 8
+
+[steps]
+vol_ratio = "volume / ts_mean(volume, adv_window)"
+output = "ts_rank(vol_ratio, vol_rank_window) * ts_rank(-ts_delta(close, delta_window), delta_rank_window)"

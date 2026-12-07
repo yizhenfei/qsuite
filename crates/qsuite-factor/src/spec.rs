@@ -183,9 +183,9 @@ window = 20
 eps = 1e-4
 
 [steps]
-hl_spread = "adj_high - adj_low"
-cond      = "hl_spread > eps * adj_close && !is_st || has_price_limit"
-ratio     = "(adj_close - adj_open) / hl_spread"
+hl_spread = "high - low"
+cond      = "hl_spread > eps * close && !is_st || has_price_limit"
+ratio     = "(close - open) / hl_spread"
 output    = "-cs_rank(ts_decay_linear(where(cond, ratio, 0.0), window))"
 "#;
         let spec = FactorSpec::parse_toml(toml).unwrap();
@@ -218,16 +218,16 @@ output    = "-cs_rank(ts_decay_linear(where(cond, ratio, 0.0), window))"
     fn reject_invalid_specs_and_overrides() {
         let bad_cases = [
             // Legacy id/description top-level keys must be rejected
-            "id = 'x'\n[steps]\noutput = 'adj_close'",
+            "id = 'x'\n[steps]\noutput = 'close'",
             // Missing output at end
-            "[steps]\na = 'adj_close'\noutput = 'a'\nb = 'output'",
+            "[steps]\na = 'close'\noutput = 'a'\nb = 'output'",
             // Forward reference / self-recursion
-            "[steps]\na = 'b + 1.0'\nb = 'adj_close'\noutput = 'a'",
+            "[steps]\na = 'b + 1.0'\nb = 'close'\noutput = 'a'",
             "[steps]\noutput = 'output + 1.0'",
             // Shadowing built-in field
-            "[steps]\nadj_close = 'amount'\noutput = 'adj_close'",
+            "[steps]\nclose = 'amount'\noutput = 'close'",
             // Arity mismatch
-            "[steps]\noutput = 'ts_mean(adj_close)'",
+            "[steps]\noutput = 'ts_mean(close)'",
             // Non-finite identifier
             "[steps]\noutput = 'NaN'",
         ];

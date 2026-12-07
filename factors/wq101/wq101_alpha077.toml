@@ -1,0 +1,11 @@
+[params]
+decay1_w = 20
+adv_w = 40
+corr_w = 3
+decay2_w = 5
+
+[steps]
+mid = "(high + low) / 2.0"
+t1 = "cs_rank(ts_decay_linear((mid + high) - (vwap + high), decay1_w))"
+t2 = "cs_rank(ts_decay_linear(ts_corr(mid, ts_mean(amount, adv_w), corr_w), decay2_w))"
+output = "min(t1, t2)"

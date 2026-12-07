@@ -1,0 +1,11 @@
+[params]
+close_rank_window = 10
+adv_window = 20
+vol_rank_window = 5
+
+[steps]
+adv20 = "ts_mean(volume, adv_window)"
+p1 = "-cs_rank(ts_rank(close, close_rank_window))"
+p2 = "cs_rank(ts_delta(ts_delta(close, 1), 1))"
+p3 = "cs_rank(ts_rank(volume / adv20, vol_rank_window))"
+output = "(p1 * p2) * p3"

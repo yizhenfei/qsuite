@@ -1,0 +1,13 @@
+[params]
+decay1_w = 14
+rank1_w = 18
+adv_w = 30
+corr_w = 7
+decay2_w = 6
+rank2_w = 6
+
+[steps]
+cond = "where(((high + low) / 2.0 + close) < (low + open), 1.0, 0.0)"
+t1 = "ts_rank(ts_decay_linear(cond, decay1_w), rank1_w)"
+t2 = "ts_rank(ts_decay_linear(ts_corr(cs_rank(low), cs_rank(ts_mean(amount, adv_w)), corr_w), decay2_w), rank2_w)"
+output = "min(t1, t2)"

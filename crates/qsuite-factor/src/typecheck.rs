@@ -127,12 +127,13 @@ impl Program {
             p.steps.push((step.name.clone(), p.nodes[id].ty));
             p.output = id;
         }
-        if !matches!(p.steps.last(), Some((name, ExprType {shape: Shape::Panel,value_type:ValueType::Number})) if name=="output")
+        if !matches!(p.steps.last(), Some((name, ty))
+            if name == "output" && ty.shape == Shape::Panel && ty.value_type != ValueType::Bool)
         {
             return Err(FactorError::ty(
                 "output",
                 spec.steps.last().map_or(0, |s| s.expr.offset),
-                "expected final (Panel, Number) output",
+                "expected final numeric Panel output",
             ));
         }
         Ok(p)
@@ -234,11 +235,7 @@ impl Program {
             Not if first == Bool => Bool,
             Where if first == Bool => aligned(1, 2)
                 .ok_or_else(|| err("where branches require compatible numeric units"))?,
-            CsRank | CsZscore | CsScale
-                if shape == Shape::Panel && matches!(first, Number | Amount | RawPrice) =>
-            {
-                Number
-            }
+            CsRank | CsZscore | CsScale if shape == Shape::Panel && numeric => Number,
             op if op.rolling() => {
                 let window = args.last().unwrap();
                 let d = match &window.kind {

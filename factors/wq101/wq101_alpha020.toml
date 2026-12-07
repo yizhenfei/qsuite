@@ -1,0 +1,5 @@
+[steps]
+p1 = "-cs_rank(open - ts_delay(high, 1))"
+p2 = "cs_rank(open - ts_delay(close, 1))"
+p3 = "cs_rank(open - ts_delay(low, 1))"
+output = "(p1 * p2) * p3"

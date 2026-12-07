@@ -1,0 +1,12 @@
+[params]
+min_w = 11
+vwap_rank_w = 19
+adv_w = 60
+adv_rank_w = 4
+corr_w = 18
+ts_rank_w = 2
+
+[steps]
+lhs = "cs_rank(vwap - ts_min(vwap, min_w))"
+rhs = "ts_rank(ts_corr(ts_rank(vwap, vwap_rank_w), ts_rank(ts_mean(amount, adv_w), adv_rank_w), corr_w), ts_rank_w)"
+output = "-power(lhs, rhs)"

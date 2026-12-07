@@ -30,7 +30,7 @@ impl Drop for Fixture {
     }
 }
 fn formula(step: &str, expr: &str) -> String {
-    format!("[steps]\n{step} = '{expr}'\noutput = '{step} / adj_close'\n")
+    format!("[steps]\n{step} = '{expr}'\noutput = '{step} / close'\n")
 }
 fn create(
     store: &FactorStore,
@@ -141,7 +141,7 @@ fn lazy_creation_and_version_checks() {
         Err(FactorStoreError::NotFound(_))
     ));
     assert!(!fixture.dir.exists());
-    create(s, "a", "adj_close", &[]).unwrap();
+    create(s, "a", "close", &[]).unwrap();
     let conn = Connection::open(s.path()).unwrap();
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
@@ -175,15 +175,12 @@ fn creation_validates_identity_and_lineage() {
     let fixture = Fixture::new();
     let s = &fixture.store;
     for name in ["123", "BadName", "a-b"] {
-        assert_eq!(
-            create(s, name, "adj_close", &[]).unwrap_err().exit_code(),
-            1
-        );
+        assert_eq!(create(s, name, "close", &[]).unwrap_err().exit_code(), 1);
     }
-    let a = create(s, "a", "adj_close", &[]).unwrap();
+    let a = create(s, "a", "close", &[]).unwrap();
     let dup = s
         .create_factor(CreateFactorInput {
-            expr_toml: &formula("renamed", " adj_close "),
+            expr_toml: &formula("renamed", " close "),
             name: None,
             description: None,
             parents: &[],
@@ -198,7 +195,7 @@ fn creation_validates_identity_and_lineage() {
             expr_hash: a.expr_hash.clone()
         }
     );
-    let dup = create(s, "a", "adj_open", &[]).unwrap_err();
+    let dup = create(s, "a", "open", &[]).unwrap_err();
     assert_eq!(dup.exit_code(), 2);
     assert_eq!(
         dup,
@@ -207,19 +204,13 @@ fn creation_validates_identity_and_lineage() {
             name: "a".into()
         }
     );
-    let b = create(s, "b", "adj_open", &["a".into()]).unwrap();
+    let b = create(s, "b", "open", &["a".into()]).unwrap();
     assert_eq!(b.parent_ids, [a.id]);
     assert!(matches!(
-        create(s, "c", "adj_high", &["missing".into()]),
+        create(s, "c", "high", &["missing".into()]),
         Err(FactorStoreError::NotFound(_))
     ));
-    let c = create(
-        s,
-        "c",
-        "adj_high",
-        &["b".into(), a.id.to_string(), "a".into()],
-    )
-    .unwrap();
+    let c = create(s, "c", "high", &["b".into(), a.id.to_string(), "a".into()]).unwrap();
     assert_eq!(c.parent_ids, [a.id, b.id]);
     assert!(c.parent_ids.iter().all(|&id| id < c.id));
     assert_eq!(s.get_factor(" c ").unwrap().id, c.id);
@@ -231,7 +222,7 @@ fn creation_validates_identity_and_lineage() {
 fn lifecycle_and_idempotent_archival() {
     let fixture = Fixture::new();
     let s = &fixture.store;
-    let a = create(s, "alpha", "adj_close", &[]).unwrap();
+    let a = create(s, "alpha", "close", &[]).unwrap();
     for next in [FactorStatus::Accepted, FactorStatus::Evaluated] {
         let err = status(s, "alpha", next).unwrap_err();
         assert_eq!(err.exit_code(), 1);
@@ -268,7 +259,7 @@ fn lifecycle_and_idempotent_archival() {
             .status,
         FactorStatus::Accepted
     );
-    let b = create(s, "beta", "adj_open", &[]).unwrap();
+    let b = create(s, "beta", "open", &[]).unwrap();
     let rejected = status(s, "beta", FactorStatus::Rejected).unwrap();
     assert_eq!(rejected.status_note.as_deref(), Some("reviewed"));
     assert_eq!(
@@ -288,9 +279,9 @@ fn lifecycle_and_idempotent_archival() {
 fn leaderboard_and_related_evaluations() {
     let fixture = Fixture::new();
     let s = &fixture.store;
-    let a = create(s, "a", "adj_close", &[]).unwrap();
-    let b = create(s, "b", "adj_open", &["a".into()]).unwrap();
-    let c = create(s, "c", "adj_high", &["a".into(), "b".into()]).unwrap();
+    let a = create(s, "a", "close", &[]).unwrap();
+    let b = create(s, "b", "open", &["a".into()]).unwrap();
+    let c = create(s, "c", "high", &["a".into(), "b".into()]).unwrap();
     s.save_factor_eval("a", &report(&a, "stocks")).unwrap();
     let mut other = report(&b, "stocks");
     other.portfolio.ir = Some(2.0);

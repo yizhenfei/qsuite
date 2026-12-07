@@ -1,0 +1,11 @@
+[params]
+vol_window = 32
+price_window = 16
+ret_window = 32
+
+[steps]
+returns = "ts_ret(close, 1)"
+t_vol = "ts_rank(volume, vol_window)"
+t_price = "1.0 - ts_rank((close + high) - low, price_window)"
+t_ret = "1.0 - ts_rank(returns, ret_window)"
+output = "(t_vol * t_price) * t_ret"

@@ -1,0 +1,8 @@
+[params]
+cov_window = 5
+
+[steps]
+rc = "cs_rank(close)"
+rv = "cs_rank(volume)"
+cov = "ts_corr(rc, rv, cov_window) * ts_std(rc, cov_window) * ts_std(rv, cov_window)"
+output = "-cs_rank(cov)"

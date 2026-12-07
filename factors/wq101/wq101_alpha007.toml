@@ -1,0 +1,11 @@
+[params]
+adv_window = 20
+delta_window = 7
+rank_window = 60
+
+[steps]
+adv20 = "ts_mean(volume, adv_window)"
+d_close = "ts_delta(close, delta_window)"
+sgn_d_close = "where(d_close > 0, 1.0, where(d_close < 0, -1.0, 0.0))"
+sig = "-ts_rank(abs(d_close), rank_window) * sgn_d_close"
+output = "where(adv20 < volume, sig, -1.0)"

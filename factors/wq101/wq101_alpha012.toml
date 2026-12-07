@@ -1,0 +1,4 @@
+[steps]
+dv = "ts_delta(volume, 1)"
+sgn_dv = "where(dv > 0, 1.0, where(dv < 0, -1.0, 0.0))"
+output = "sgn_dv * (-ts_delta(close, 1))"

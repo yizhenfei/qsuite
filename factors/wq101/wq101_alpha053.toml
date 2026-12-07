@@ -1,0 +1,6 @@
+[params]
+delta_window = 9
+
+[steps]
+ratio = "((close - low) - (high - close)) / (close - low)"
+output = "-ts_delta(ratio, delta_window)"

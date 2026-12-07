@@ -1,0 +1,11 @@
+[params]
+adv_w = 20
+sum_w = 14
+corr_w = 6
+rank_w = 20
+
+[steps]
+adv_sum = "ts_mean(ts_mean(amount, adv_w), sum_w) * 14.0"
+lhs = "ts_rank(ts_corr(close, adv_sum, corr_w), rank_w)"
+rhs = "cs_rank((open + close) - (vwap + open))"
+output = "where(lhs < rhs, -1.0, 0.0)"

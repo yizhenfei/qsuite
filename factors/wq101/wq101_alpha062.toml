@@ -1,0 +1,11 @@
+[params]
+adv_window = 20
+sum_window = 22
+corr_window = 9
+
+[steps]
+adv_sum = "ts_mean(ts_mean(amount, adv_window), sum_window) * 22.0"
+lhs = "cs_rank(ts_corr(vwap, adv_sum, corr_window))"
+inner = "(cs_rank(open) + cs_rank(open)) < (cs_rank((high + low) / 2.0) + cs_rank(high))"
+rhs = "cs_rank(where(inner, 1.0, 0.0))"
+output = "where(lhs < rhs, -1.0, 0.0)"

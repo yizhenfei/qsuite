@@ -1,0 +1,13 @@
+[params]
+w = 0.00817205
+adv_window = 60
+sum_window = 8
+corr_window = 6
+min_window = 13
+
+[steps]
+p1 = "open * w + vwap * (1.0 - w)"
+a1 = "ts_mean(ts_mean(amount, adv_window), sum_window) * 8.0"
+lhs = "cs_rank(ts_corr(p1, a1, corr_window))"
+rhs = "cs_rank(open - ts_min(open, min_window))"
+output = "where(lhs < rhs, -1.0, 0.0)"

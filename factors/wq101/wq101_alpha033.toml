@@ -1,0 +1,2 @@
+[steps]
+output = "cs_rank(-(1.0 - open / close))"

@@ -1,0 +1,5 @@
+[params]
+window = 10
+
+[steps]
+output = "(-cs_rank(ts_std(high, window))) * ts_corr(high, volume, window)"

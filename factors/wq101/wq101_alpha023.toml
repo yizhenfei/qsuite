@@ -1,0 +1,6 @@
+[params]
+ma_window = 20
+delta_window = 2
+
+[steps]
+output = "where(ts_mean(high, ma_window) < high, -ts_delta(high, delta_window), 0)"

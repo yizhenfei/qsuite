@@ -66,6 +66,7 @@ pub struct MarketPanel {
     pub adj_close: Vec<f64>,
     pub adj_vwap: Vec<f64>,
     pub adj_volume: Vec<f64>,
+    pub adj_factor: Vec<f64>,
     pub amount: Vec<f64>,
     pub raw_open: Vec<f64>,
     pub raw_high: Vec<f64>,
@@ -158,6 +159,7 @@ impl MarketPanel {
             adj_close: vec![f64::NAN; cells],
             adj_vwap: vec![f64::NAN; cells],
             adj_volume: vec![f64::NAN; cells],
+            adj_factor: vec![1.0; cells],
             amount: vec![f64::NAN; cells],
             raw_open: vec![f64::NAN; cells],
             raw_high: vec![f64::NAN; cells],
@@ -249,6 +251,7 @@ mod math {
                             as f64
                             / 10_000_000_000.0;
                 }
+                p.adj_factor[k] = factor;
                 if date < s.list_date || s.delist_date.is_some_and(|d| date >= d) {
                     continue;
                 }

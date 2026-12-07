@@ -1,0 +1,8 @@
+[params]
+sum_window = 5
+delay_window = 10
+
+[steps]
+returns = "ts_ret(close, 1)"
+prod = "(ts_mean(open, sum_window) * 5.0) * (ts_mean(returns, sum_window) * 5.0)"
+output = "-cs_rank(prod - ts_delay(prod, delay_window))"

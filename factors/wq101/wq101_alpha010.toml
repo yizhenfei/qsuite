@@ -1,0 +1,6 @@
+[params]
+window = 4
+
+[steps]
+d1 = "ts_delta(close, 1)"
+output = "cs_rank(where(0 < ts_min(d1, window), d1, where(ts_max(d1, window) < 0, d1, -d1)))"

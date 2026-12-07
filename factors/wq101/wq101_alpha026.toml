@@ -1,0 +1,9 @@
+[params]
+rank_window = 5
+corr_window = 5
+max_window = 3
+
+[steps]
+r_vol = "ts_rank(volume, rank_window)"
+r_high = "ts_rank(high, rank_window)"
+output = "-ts_max(ts_corr(r_vol, r_high, corr_window), max_window)"

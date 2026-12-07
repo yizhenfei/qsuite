@@ -1,5 +1,13 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
-use crate::{BoolVal, Op};
+use crate::{BoolVal, Op, ValueType};
+
+pub(crate) fn rescale_adjusted(value: f64, factor: f64, value_type: ValueType) -> f64 {
+    match value_type {
+        ValueType::AdjPrice => value / factor,
+        ValueType::AdjVolume => value * factor,
+        _ => unreachable!(),
+    }
+}
 
 pub(crate) fn numeric(op: Op, x: f64, y: f64, z: f64) -> f64 {
     use Op::*;

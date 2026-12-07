@@ -1,0 +1,9 @@
+[params]
+ma_window = 7
+delay_window = 5
+corr_window = 230
+
+[steps]
+t1 = "cs_scale(ts_mean(close, ma_window) - close)"
+t2 = "20.0 * cs_scale(ts_corr(vwap, ts_delay(close, delay_window), corr_window))"
+output = "t1 + t2"

@@ -1,0 +1,10 @@
+[params]
+delta_window = 7
+ret_sum_window = 250
+
+[steps]
+returns = "ts_ret(close, 1)"
+d_close = "(close - ts_delay(close, delta_window)) + ts_delta(close, delta_window)"
+sgn_d = "where(d_close > 0, 1.0, where(d_close < 0, -1.0, 0.0))"
+sum_ret = "ts_mean(returns, ret_sum_window) * 250.0"
+output = "(-sgn_d) * (1.0 + cs_rank(1.0 + sum_ret))"

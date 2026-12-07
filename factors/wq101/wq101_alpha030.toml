@@ -1,0 +1,13 @@
+[params]
+short_vol_window = 5
+long_vol_window = 20
+
+[steps]
+d1 = "close - ts_delay(close, 1)"
+d2 = "ts_delay(close, 1) - ts_delay(close, 2)"
+d3 = "ts_delay(close, 2) - ts_delay(close, 3)"
+s1 = "where(d1 > 0, 1.0, where(d1 < 0, -1.0, 0.0))"
+s2 = "where(d2 > 0, 1.0, where(d2 < 0, -1.0, 0.0))"
+s3 = "where(d3 > 0, 1.0, where(d3 < 0, -1.0, 0.0))"
+vol_ratio = "(ts_mean(volume, short_vol_window) * 5.0) / (ts_mean(volume, long_vol_window) * 20.0)"
+output = "(1.0 - cs_rank(s1 + s2 + s3)) * vol_ratio"

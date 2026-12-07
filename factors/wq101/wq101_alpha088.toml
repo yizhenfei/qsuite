@@ -1,0 +1,14 @@
+[params]
+decay1_w = 8
+close_rank_w = 8
+adv_w = 60
+adv_rank_w = 20
+corr_w = 8
+decay2_w = 6
+ts_rank_w = 2
+
+[steps]
+t1 = "cs_rank(ts_decay_linear((cs_rank(open) + cs_rank(low)) - (cs_rank(high) + cs_rank(close)), decay1_w))"
+c2 = "ts_corr(ts_rank(close, close_rank_w), ts_rank(ts_mean(amount, adv_w), adv_rank_w), corr_w)"
+t2 = "ts_rank(ts_decay_linear(c2, decay2_w), ts_rank_w)"
+output = "min(t1, t2)"

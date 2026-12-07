@@ -1,0 +1,2 @@
+[steps]
+output = "cs_rank(vwap - close) / cs_rank(vwap + close)"
