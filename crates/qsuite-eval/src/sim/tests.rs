@@ -1,6 +1,6 @@
 use super::*;
 use crate::{ExecPriceMode, metrics};
-fn sample(signals: &[Vec<f64>], prices: Vec<Vec<f64>>) -> Sample {
+fn sample(signals: &[Vec<f64>], prices: Vec<Vec<f64>>) -> Sample<'static> {
     let dates: Vec<TradeDate> = [
         "2023-12-28",
         "2023-12-29",
@@ -24,13 +24,14 @@ fn sample(signals: &[Vec<f64>], prices: Vec<Vec<f64>>) -> Sample {
             })
             .collect(),
         first: 0,
-        dates: dates[1..=prices.len()].to_vec(),
-        latest: *dates.last().unwrap(),
-        limits: vec![vec![Restrictions::default(); n]; signals.len()],
-        prices,
+        dates: dates[1..=prices.len()].to_vec().into(),
+        limits: vec![vec![Restrictions::default(); n]; signals.len()].into(),
+        prices: prices.into(),
+        initial_price_history: &[],
+        load_row: 0,
     }
 }
-fn config(s: &Sample) -> EvalConfig {
+fn config(s: &Sample<'_>) -> EvalConfig {
     let mut c = EvalConfig::new(s.dates[0]);
     c.truncation = 0.0;
     c.booksize = 100.0;
@@ -61,7 +62,7 @@ fn one_holding_day_and_nonoverlapping_ic() {
     let s = simulate(&three, &c, NeutralizeMode::Market);
     assert_eq!(s.ic.len(), 1);
     assert_eq!(s.ic[0].ic, 0.0);
-    three.limits[0][0].up = true;
+    three.limits.to_mut()[0][0].up = true;
     let s = simulate(&three, &c, NeutralizeMode::Market);
     assert!(s.ic.is_empty());
 }

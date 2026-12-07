@@ -288,6 +288,96 @@ fn market_panel_and_point_in_time_returns() {
 }
 
 #[test]
+fn filtered_market_panel_preserves_selected_columns() {
+    let fixture = market_fixture();
+    let MarketFixture {
+        store, dates, ids, ..
+    } = &fixture;
+    let unfiltered = MarketPanel::load(store, dates[1], dates[5], 1, None).unwrap();
+    let unfiltered_cols = unfiltered.securities.len();
+    let allowed = [ids[0], ids[1]].into_iter().collect();
+    let filter = PanelFilter {
+        allowed_securities: Some(&allowed),
+        ..Default::default()
+    };
+    let (filtered, timing) =
+        MarketPanel::load_filtered_with_timing(store, dates[1], dates[5], 1, None, &filter)
+            .unwrap();
+    let columns = [ids[0], ids[1]].map(|id| {
+        unfiltered
+            .securities
+            .iter()
+            .position(|s| s.security_id == id)
+            .unwrap()
+    });
+    assert_eq!(unfiltered_cols, 3);
+    assert_eq!(
+        filtered.securities,
+        columns.map(|i| unfiltered.securities[i].clone())
+    );
+    assert_eq!(filtered.dates, unfiltered.dates);
+    assert_eq!(filtered.eval_start_idx, unfiltered.eval_start_idx);
+    assert_eq!(filtered.latest_trade_date, unfiltered.latest_trade_date);
+    assert_eq!((timing.rows, timing.cols), (dates.len(), columns.len()));
+    assert_eq!(timing.daily_bar_rows, 16);
+
+    for (actual, expected) in [
+        (&filtered.bench_close, &unfiltered.bench_close),
+        (&filtered.bench_amount, &unfiltered.bench_amount),
+    ] {
+        assert!(
+            actual
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(expected.iter().map(|v| v.to_bits()))
+        );
+    }
+    macro_rules! assert_cells {
+        ($($field:ident $(.$convert:ident())?),+ $(,)?) => {
+            $(
+                assert_eq!(filtered.$field.len(), timing.rows * timing.cols);
+                for row in 0..timing.rows {
+                    for (col, &original) in columns.iter().enumerate() {
+                        let k = row * timing.cols + col;
+                        let old = row * unfiltered_cols + original;
+                        assert_eq!(
+                            filtered.$field[k] $(.$convert())?,
+                            unfiltered.$field[old] $(.$convert())?,
+                            "{} on row {row}, column {col}",
+                            stringify!($field),
+                        );
+                    }
+                }
+            )+
+        };
+    }
+    assert_cells!(
+        adj_open.to_bits(),
+        adj_high.to_bits(),
+        adj_low.to_bits(),
+        adj_close.to_bits(),
+        adj_vwap.to_bits(),
+        adj_volume.to_bits(),
+        adj_factor.to_bits(),
+        amount.to_bits(),
+        raw_open.to_bits(),
+        raw_high.to_bits(),
+        raw_low.to_bits(),
+        raw_close.to_bits(),
+        pre_close.to_bits(),
+        limit_up.to_bits(),
+        limit_down.to_bits(),
+        list_days.to_bits(),
+        last_adj_close.to_bits(),
+        volume,
+        trade_status,
+        risk_status,
+        has_price_limit,
+        is_st,
+    );
+}
+
+#[test]
 #[allow(clippy::float_arithmetic)]
 fn observation_day_forward_adjustment_at_expression_boundaries() {
     let fixture = market_fixture();

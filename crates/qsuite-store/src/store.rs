@@ -700,6 +700,47 @@ impl DataStore {
         }
         Ok(rows)
     }
+    pub fn scan_daily_bar_range(
+        &self,
+        start_year: i32,
+        end_year: i32,
+        mut on_batch: impl FnMut(RawDailyBarBatch<'_>) -> Result<(), StoreError>,
+    ) -> Result<usize, StoreError> {
+        let manifest = self.read_manifest()?;
+        let mut total = 0;
+        for p in &daily_manifest(&manifest)?.partitions {
+            if !(start_year..=end_year).contains(&p.year) {
+                continue;
+            }
+            let path = self.root.join(&p.path);
+            let size = match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => meta.len(),
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+                _ => {
+                    return Err(StoreError::IntegrityMismatch {
+                        path: p.path.clone(),
+                        detail: "file missing".into(),
+                    });
+                }
+            };
+            if size != p.byte_size {
+                return Err(StoreError::IntegrityMismatch {
+                    path: p.path.clone(),
+                    detail: format!("byte_size {size} != expected {}", p.byte_size),
+                });
+            }
+            let rows = scan_daily_bar_parquet(&path, &mut on_batch)?;
+            if rows != p.row_count {
+                return Err(StoreError::InvariantViolation(format!(
+                    "daily_bar row count mismatch for {}",
+                    p.year
+                )));
+            }
+            total += rows;
+        }
+        usize::try_from(total)
+            .map_err(|_| StoreError::InvariantViolation("daily_bar row count overflow".into()))
+    }
     pub fn verify_daily_bar(&self) -> Result<Vec<DailyBar>, StoreError> {
         self.verify_daily_bar_with_progress(|_, _, _, _| {})
     }

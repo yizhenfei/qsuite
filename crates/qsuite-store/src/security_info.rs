@@ -206,6 +206,17 @@ pub(crate) fn read_rows<T>(
     decode: impl Fn(&RecordBatch, &mut Vec<T>) -> Result<(), StoreError>,
     validate: impl Fn(&[T]) -> Result<(), StoreError>,
 ) -> Result<Vec<T>, StoreError> {
+    let mut rows = Vec::new();
+    scan_parquet_batches(path, schema, |batch| decode(batch, &mut rows))?;
+    validate(&rows)?;
+    Ok(rows)
+}
+
+pub(crate) fn scan_parquet_batches(
+    path: &Path,
+    schema: Schema,
+    mut on_batch: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
+) -> Result<u64, StoreError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
     if builder.schema().fields() != schema.fields() {
         return Err(StoreError::InvariantViolation(format!(
@@ -213,12 +224,12 @@ pub(crate) fn read_rows<T>(
             builder.schema()
         )));
     }
-    let mut rows = Vec::new();
+    let mut rows = 0;
     for batch in builder.build()? {
         let batch = batch?;
         check_required_columns(&batch)?;
-        decode(&batch, &mut rows)?;
+        on_batch(&batch)?;
+        rows += batch.num_rows() as u64;
     }
-    validate(&rows)?;
     Ok(rows)
 }

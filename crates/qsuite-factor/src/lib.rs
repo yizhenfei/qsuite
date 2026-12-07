@@ -18,7 +18,9 @@ pub use engine::{
     evaluate_on_panel_with_timing,
 };
 pub use error::FactorError;
-pub use panel::{BoolVal, DEFAULT_BENCHMARK_INDEX, MarketPanel, PanelLoadTiming, UniverseMask};
+pub use panel::{
+    BoolVal, DEFAULT_BENCHMARK_INDEX, MarketPanel, PanelFilter, PanelLoadTiming, UniverseMask,
+};
 pub use parser::parse_expr;
 pub use spec::{FactorSpec, StepDef};
 pub use typecheck::{CheckedFactor, ExprType, Shape, ValueType, check_factor};

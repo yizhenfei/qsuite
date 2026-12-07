@@ -331,7 +331,7 @@ fn timing_outputs() {
     assert_eq!(timing["save_db_us"], 0);
     let eval: qsuite_eval::EvalTiming = serde_json::from_value(timing["eval"].clone()).unwrap();
     assert!(timing["total_us"].as_u64().unwrap() >= eval.total_us);
-    assert_eq!(eval.panel_load.cols, 16);
+    assert_eq!(eval.panel_load.cols, 13);
     let bars = DataStore::new(dir.join("market"))
         .read_daily_bar_range(2023, 2024)
         .unwrap();
@@ -528,4 +528,87 @@ fn lifecycle() {
         0,
     );
     assert_eq!(detail("alpha_v2")["factor"]["status"], "accepted");
+}
+
+#[test]
+fn batch_evaluation() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    let slow = SPEC.replace(
+        "raw_close / pre_close * k",
+        "ts_mean(raw_close / pre_close, k)",
+    );
+    run(dir, &["create", "--name", "fast"], SPEC, 0);
+    run(dir, &["create", "--name", "slow"], &slow, 0);
+    let eval = |args: &[&str], code| {
+        let mut command = vec!["eval", "--start", "2023-12-12", "--param", "k=3"];
+        command.extend_from_slice(args);
+        run(dir, &command, "", code)
+    };
+    let detail = |target| {
+        serde_json::from_str::<Value>(&run(dir, &["show", target, "--json"], "", 0)).unwrap()
+    };
+
+    let timed = eval(
+        &[
+            "slow",
+            "1",
+            "--no-save",
+            "--timing",
+            "--timing-json",
+            "out/batch.json",
+        ],
+        0,
+    );
+    assert!(timed.contains("max_warmup_days: 3"));
+    assert!(timed.contains("factors: 2"));
+    assert!(timed.find("slow").unwrap() < timed.find("fast").unwrap());
+    for label in [
+        "[Batch Execution Timing]",
+        "Shared load",
+        "Factors sum",
+        "Avg per factor",
+        "Save (ms)",
+    ] {
+        assert!(timed.contains(label), "{label}");
+    }
+    let timing = report(dir, "out/batch.json");
+    assert_eq!(timing["context_load"]["panel_load"]["cols"], 13);
+    let factors = timing["factors"].as_array().unwrap();
+    assert_eq!(factors.len(), 2);
+    for (factor, id) in factors.iter().zip([2, 1]) {
+        assert_eq!(factor["id"], id);
+        assert_eq!(factor["save_db_us"], 0);
+        assert!(factor["run"]["expr_eval"]["total_us"].is_u64());
+        assert!(factor["run"]["simulate"]["total_us"].is_u64());
+    }
+    for target in ["fast", "slow"] {
+        eval(&[target, "--no-save"], 0);
+        assert_eq!(detail(target)["factor"]["status"], "draft");
+        assert_eq!(detail(target)["evals"], serde_json::json!([]));
+    }
+
+    let selected = eval(&["--status", "draft"], 0);
+    assert!(selected.find("fast").unwrap() < selected.find("slow").unwrap());
+    for target in ["fast", "slow"] {
+        assert_eq!(detail(target)["factor"]["status"], "evaluated");
+        assert_eq!(detail(target)["evals"].as_array().unwrap().len(), 1);
+    }
+    assert!(eval(&["--status", "draft"], 1).contains("no matching factors found"));
+    assert!(eval(&["--all", "--no-save"], 0).contains("factors: 2"));
+
+    for (args, message) in [
+        (&["fast", "-"][..], "stdin"),
+        (&["fast", "slow", "--json", "report.json"][..], "--json"),
+        (
+            &["fast", "slow", "--daily-csv", "daily.csv"][..],
+            "--daily-csv",
+        ),
+        (&["fast", "slow", "--ic-csv", "ic.csv"][..], "--ic-csv"),
+        (&["--all", "fast"][..], "explicit targets"),
+        (&["--status", "evaluated", "fast"][..], "explicit targets"),
+    ] {
+        assert!(eval(args, 1).contains(message), "{args:?}");
+    }
 }

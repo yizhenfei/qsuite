@@ -28,7 +28,7 @@ pub use metrics::{
     IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
 use qsuite_core::TradeDate;
-use qsuite_factor::{FactorSpec, ParamValue, check_factor};
+use qsuite_factor::{CheckedFactor, FactorSpec, ParamValue, check_factor};
 use qsuite_store::DataStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -37,9 +37,10 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 use timing::dur_us;
 pub use timing::{
-    EvalTiming, ExprEvalTimingSummary, OpTimingSummary, PanelLoadTimingSummary,
-    SampleBuildTimingSummary, SimTimingSummary,
+    ContextLoadTiming, EvalTiming, ExprEvalTimingSummary, FactorEvalRunTiming, OpTimingSummary,
+    PanelLoadTimingSummary, SampleBuildTimingSummary, SimTimingSummary,
 };
+pub use universe::EvalContext;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSummaryConfig {
@@ -109,12 +110,106 @@ pub fn evaluate_factor_report_with_timing(
     config: &EvalConfig,
 ) -> Result<(FactorEvalReport, EvalTiming), EvalError> {
     let started = Instant::now();
-    let mode = config.mode()?;
+    config.mode()?;
+    let (effective, checked) = prepare_factor(spec, config)?;
+    let check_factor_us = dur_us(started.elapsed());
+    let (ctx, load) = EvalContext::load_with_timing(store, config, checked.warmup_days)?;
+    let (report, run) = ctx.evaluate_checked_with_timing(&effective, checked, config)?;
+    Ok((
+        report,
+        EvalTiming {
+            total_us: dur_us(started.elapsed()),
+            check_factor_us,
+            load_metadata_us: load.load_metadata_us,
+            panel_load: load.panel_load,
+            build_universe_mask_us: load.build_universe_mask_us,
+            expr_eval: run.expr_eval,
+            sample_build: SampleBuildTimingSummary {
+                total_us: load.read_industry_us
+                    + run.build_observations_us
+                    + load.build_prices_limits_us,
+                read_industry_us: load.read_industry_us,
+                build_observations_us: run.build_observations_us,
+                build_prices_limits_us: load.build_prices_limits_us,
+            },
+            simulate: run.simulate,
+            compute_metrics_us: run.compute_metrics_us,
+        },
+    ))
+}
+
+fn prepare_factor(
+    spec: &FactorSpec,
+    config: &EvalConfig,
+) -> Result<(FactorSpec, CheckedFactor), EvalError> {
     let effective = spec
         .with_param_overrides(&config.param_overrides)
         .map_err(|e| EvalError::InvalidConfig(e.to_string()))?;
     let checked = check_factor(&effective)?;
-    let check_factor_us = dur_us(started.elapsed());
+    Ok((effective, checked))
+}
+
+impl EvalContext {
+    pub fn evaluate(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+    ) -> Result<FactorEvalReport, EvalError> {
+        self.evaluate_with_timing(spec, config)
+            .map(|(report, _)| report)
+    }
+
+    pub fn evaluate_with_timing(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+    ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
+        let started = Instant::now();
+        self.check_config(config)?;
+        let stage = Instant::now();
+        let (effective, checked) = prepare_factor(spec, config)?;
+        let check_factor_us = dur_us(stage.elapsed());
+        let (report, mut timing) =
+            self.evaluate_checked_with_timing(&effective, checked, config)?;
+        timing.check_factor_us = check_factor_us;
+        timing.total_us = dur_us(started.elapsed());
+        Ok((report, timing))
+    }
+
+    fn evaluate_checked_with_timing(
+        &self,
+        effective: &FactorSpec,
+        checked: CheckedFactor,
+        config: &EvalConfig,
+    ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
+        let started = Instant::now();
+        let (sample, expr_eval, build_observations_us) = self.build_sample_for_factor(&checked)?;
+        let (sim, simulate) = sim::simulate_with_timing(&sample, config, self.mode);
+        let stage = Instant::now();
+        let report = build_report(self, &sample, sim, checked, effective, config);
+        let compute_metrics_us = dur_us(stage.elapsed());
+        Ok((
+            report,
+            FactorEvalRunTiming {
+                total_us: dur_us(started.elapsed()),
+                check_factor_us: 0,
+                expr_eval,
+                build_observations_us,
+                simulate,
+                compute_metrics_us,
+            },
+        ))
+    }
+}
+
+fn build_report(
+    context: &EvalContext,
+    sample: &universe::Sample<'_>,
+    sim: sim::Simulation,
+    checked: CheckedFactor,
+    effective: &FactorSpec,
+    config: &EvalConfig,
+) -> FactorEvalReport {
     let mut params = BTreeMap::new();
     for (key, value) in &effective.effective_params {
         if config.param_overrides.iter().any(|(k, _)| k == key) {
@@ -132,18 +227,15 @@ pub fn evaluate_factor_report_with_timing(
             params.insert(key.clone(), value);
         }
     }
-    let (sample, load) = universe::load(store, config, mode, &checked)?;
-    let (sim, simulate) = sim::simulate_with_timing(&sample, config, mode);
-    let stage = Instant::now();
     let summary = EvalSummaryConfig {
         start_date: sample.dates[0],
         end_date: *sample.dates.last().expect("settlement date"),
-        data_latest_date: sample.latest,
+        data_latest_date: context.latest,
         trading_days: sim.daily.len(),
         warmup_days: checked.warmup_days,
         universe: config.universe.to_string(),
         min_list_days: config.min_list_days,
-        neutralize: mode,
+        neutralize: context.mode,
         exec_price: config.exec_price,
         truncation: config.truncation,
         decay: config.decay,
@@ -151,7 +243,7 @@ pub fn evaluate_factor_report_with_timing(
         ic_horizon: config.ic_horizon,
         quantiles: config.quantiles,
     };
-    let report = FactorEvalReport {
+    FactorEvalReport {
         expr_hash: checked.expr_hash,
         eval_config_hash: fingerprint(&summary, &params),
         param_overrides_json: serde_json::to_string(&params).expect("serializable parameters"),
@@ -167,20 +259,5 @@ pub fn evaluate_factor_report_with_timing(
         quantiles: config.quantiles.then(|| metrics::quantiles(sim.quantiles)),
         daily: sim.daily,
         ic_series: sim.ic,
-    };
-    let compute_metrics_us = dur_us(stage.elapsed());
-    Ok((
-        report,
-        EvalTiming {
-            total_us: dur_us(started.elapsed()),
-            check_factor_us,
-            load_metadata_us: load.load_metadata_us,
-            panel_load: load.panel_load,
-            build_universe_mask_us: load.build_universe_mask_us,
-            expr_eval: load.expr_eval,
-            sample_build: load.sample_build,
-            simulate,
-            compute_metrics_us,
-        },
-    ))
+    }
 }

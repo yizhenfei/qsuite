@@ -2,7 +2,7 @@ mod report;
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use qsuite_core::TradeDate;
 use qsuite_eval::{
-    EvalConfig, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec,
+    EvalConfig, EvalContext, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec,
     evaluate_factor_report_with_timing,
 };
 use qsuite_factor::{FactorError, FactorSpec, check_factor};
@@ -80,7 +80,13 @@ enum Command {
 }
 #[derive(Args)]
 struct EvalArgs {
-    target: Option<String>,
+    targets: Vec<String>,
+    #[arg(long)]
+    status: Option<FactorStatus>,
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    no_save: bool,
     #[arg(long)]
     start: TradeDate,
     #[arg(long)]
@@ -239,9 +245,27 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
         }
         Command::Eval(a) => {
             let started = Instant::now();
+            let config = EvalConfig {
+                start: a.start,
+                end: a.end,
+                universe: a.universe.clone(),
+                min_list_days: a.min_list_days,
+                neutralize: a.neutralize,
+                exec_price: a.exec_price,
+                truncation: a.truncation,
+                decay: a.decay,
+                booksize: a.booksize,
+                ic_horizon: a.ic_horizon,
+                quantiles: !a.no_quantiles,
+                param_overrides: a.params.clone(),
+            };
+            if a.all || a.status.is_some() || a.targets.len() > 1 {
+                return evaluate_batch(cli.db, cli.data_root, a, &config, out);
+            }
             let registered = a
-                .target
-                .as_deref()
+                .targets
+                .first()
+                .map(String::as_str)
                 .filter(|t| *t != "-")
                 .map(|target| {
                     let store = FactorStore::new(cli.db);
@@ -257,23 +281,9 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 None => (FactorSpec::parse_toml(&read(None, stdin)?)?, "stdin".into()),
             };
             let load_spec_us = report::elapsed_us(started);
-            let config = EvalConfig {
-                start: a.start,
-                end: a.end,
-                universe: a.universe,
-                min_list_days: a.min_list_days,
-                neutralize: a.neutralize,
-                exec_price: a.exec_price,
-                truncation: a.truncation,
-                decay: a.decay,
-                booksize: a.booksize,
-                ic_horizon: a.ic_horizon,
-                quantiles: !a.no_quantiles,
-                param_overrides: a.params,
-            };
             let (r, eval) =
                 evaluate_factor_report_with_timing(&DataStore::new(cli.data_root), &spec, &config)?;
-            let save_db_us = if let Some((store, f)) = registered {
+            let save_db_us = if let Some((store, f)) = registered.filter(|_| !a.no_save) {
                 let stage = Instant::now();
                 store.save_factor_eval(&f.id.to_string(), &r)?;
                 report::elapsed_us(stage)
@@ -344,6 +354,102 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             })?;
             report::record(out, &factor)?;
         }
+    }
+    Ok(())
+}
+
+fn evaluate_batch(
+    db: PathBuf,
+    data_root: PathBuf,
+    args: EvalArgs,
+    config: &EvalConfig,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let started = Instant::now();
+    if args.targets.iter().any(|target| target == "-") {
+        return Err(Failure(
+            1,
+            "batch eval does not accept stdin as a target".into(),
+        ));
+    }
+    if args.json.is_some() || args.daily_csv.is_some() || args.ic_csv.is_some() {
+        return Err(Failure(
+            1,
+            "batch eval does not accept --json, --daily-csv or --ic-csv".into(),
+        ));
+    }
+    if (args.all || args.status.is_some()) && !args.targets.is_empty() {
+        return Err(Failure(
+            1,
+            "--all and --status cannot be combined with explicit targets".into(),
+        ));
+    }
+
+    let store = FactorStore::new(db);
+    let factors = if args.targets.is_empty() {
+        store
+            .list_factors(&ListFactorsQuery {
+                status: args.status,
+                universe: None,
+                sort: FactorSortField::Id,
+                limit: usize::MAX,
+            })?
+            .into_iter()
+            .map(|item| item.factor)
+            .collect()
+    } else {
+        args.targets
+            .iter()
+            .map(|target| store.get_factor(target))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if factors.is_empty() {
+        return Err(Failure(1, "no matching factors found".into()));
+    }
+    let mut max_warmup_days = 0;
+    let mut specs = Vec::with_capacity(factors.len());
+    for factor in &factors {
+        let spec = FactorSpec::parse_toml(&factor.expr_toml)?;
+        let effective = spec
+            .with_param_overrides(&config.param_overrides)
+            .map_err(|e| Failure(1, e.to_string()))?;
+        max_warmup_days = max_warmup_days.max(check_factor(&effective)?.warmup_days);
+        specs.push(spec);
+    }
+    let load_spec_us = report::elapsed_us(started);
+    let (context, context_load) =
+        EvalContext::load_with_timing(&DataStore::new(data_root), config, max_warmup_days)?;
+    let mut results = Vec::with_capacity(factors.len());
+    let mut timings = Vec::with_capacity(factors.len());
+    for (factor, spec) in factors.into_iter().zip(specs) {
+        let (evaluation, run) = context.evaluate_with_timing(&spec, config)?;
+        let save_db_us = if args.no_save {
+            0
+        } else {
+            let stage = Instant::now();
+            store.save_factor_eval(&factor.id.to_string(), &evaluation)?;
+            report::elapsed_us(stage)
+        };
+        timings.push(report::BatchFactorTiming {
+            id: factor.id,
+            name: factor.name.clone(),
+            run,
+            save_db_us,
+        });
+        results.push((factor, evaluation));
+    }
+    report::batch_evaluation(out, &results[0].1.config, &results, max_warmup_days)?;
+    let timing = report::BatchCliTiming {
+        total_us: report::elapsed_us(started),
+        load_spec_us,
+        context_load,
+        factors: timings,
+    };
+    if let Some(path) = args.timing_json {
+        report::export_timing(path, &timing)?;
+    }
+    if args.timing {
+        report::batch_timing(out, &timing)?;
     }
     Ok(())
 }

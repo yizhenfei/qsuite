@@ -1,4 +1,7 @@
-use qsuite_eval::{EvalTiming, FactorEvalReport, PortfolioMetrics};
+use qsuite_eval::{
+    ContextLoadTiming, EvalSummaryConfig, EvalTiming, FactorEvalReport, FactorEvalRunTiming,
+    PortfolioMetrics,
+};
 use qsuite_factor::{FactorSpec, ParamValue};
 use qsuite_factor_store::{FactorDetail, FactorEvalSummary, FactorListItem, FactorRecord};
 use std::{
@@ -271,7 +274,7 @@ pub fn elapsed_us(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-pub fn export_timing(path: PathBuf, timing: &CliTiming) -> io::Result<()> {
+pub fn export_timing(path: PathBuf, timing: &impl serde::Serialize) -> io::Result<()> {
     export(path, |out| json(out, timing))
 }
 
@@ -357,6 +360,146 @@ pub fn timing(out: &mut dyn Write, t: &CliTiming) -> io::Result<()> {
             ("Share of Expr", Right),
         ],
         &ops,
+    )
+}
+
+#[derive(serde::Serialize)]
+pub struct BatchFactorTiming {
+    pub id: i64,
+    pub name: Option<String>,
+    pub run: FactorEvalRunTiming,
+    pub save_db_us: u64,
+}
+
+#[derive(serde::Serialize)]
+pub struct BatchCliTiming {
+    pub total_us: u64,
+    pub load_spec_us: u64,
+    pub context_load: ContextLoadTiming,
+    pub factors: Vec<BatchFactorTiming>,
+}
+
+pub fn batch_evaluation(
+    out: &mut dyn Write,
+    c: &EvalSummaryConfig,
+    results: &[(FactorRecord, FactorEvalReport)],
+    max_warmup_days: usize,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "[Batch Evaluation]\nperiod: {}..{}\nuniverse: {}\nneutralize: {}\nexec_price: {}\nfactors: {}\nmax_warmup_days: {}",
+        c.start_date,
+        c.end_date,
+        c.universe,
+        c.neutralize,
+        c.exec_price,
+        results.len(),
+        max_warmup_days,
+    )?;
+    let rows = results
+        .iter()
+        .map(|(factor, r)| {
+            let m = &r.portfolio;
+            vec![
+                factor.id.to_string(),
+                factor.name.as_deref().unwrap_or("-").into(),
+                r.config.warmup_days.to_string(),
+                number(r.rank_ic.mean),
+                number(r.rank_ic.annualized_ir),
+                format!("{:.4}", m.ann_excess_return),
+                number(m.ir),
+                number(m.one_sided_turnover),
+                format!("{:.4}", m.max_drawdown),
+                number(m.margin_bps),
+                number(m.fitness),
+            ]
+        })
+        .collect::<Vec<_>>();
+    write_table(
+        out,
+        &[
+            ("ID", Right),
+            ("Name", Left),
+            ("Warmup", Right),
+            ("RankIC", Right),
+            ("ICIR(Ann)", Right),
+            ("Returns", Right),
+            ("Sharpe(IR)", Right),
+            ("Turnover", Right),
+            ("Drawdown", Right),
+            ("Margin", Right),
+            ("Fitness", Right),
+        ],
+        &rows,
+    )
+}
+
+pub fn batch_timing(out: &mut dyn Write, t: &BatchCliTiming) -> io::Result<()> {
+    let load = &t.context_load;
+    let p = &load.panel_load;
+    let factors_sum = t
+        .factors
+        .iter()
+        .map(|f| f.run.total_us + f.save_db_us)
+        .sum::<u64>();
+    writeln!(out, "[Batch Execution Timing]")?;
+    let stages = [
+        ("Total", t.total_us),
+        ("Load factor specifications", t.load_spec_us),
+        ("Shared load", load.total_us),
+        ("  Load metadata", load.load_metadata_us),
+        ("  Load market panel", p.total_us),
+        ("    Initialize panel and metadata", p.init_and_meta_us),
+        ("    Read corporate actions", p.read_corporate_action_us),
+        ("    Read daily bars", p.read_daily_bar_us),
+        ("    Read index bars", p.read_index_bar_us),
+        ("    Populate matrix", p.populate_matrix_us),
+        ("  Build universe mask", load.build_universe_mask_us),
+        ("  Read industries", load.read_industry_us),
+        ("  Build prices and limits", load.build_prices_limits_us),
+        ("Factors sum", factors_sum),
+        ("Avg per factor", factors_sum / t.factors.len() as u64),
+    ]
+    .into_iter()
+    .map(|(stage, us)| vec![stage.into(), milliseconds(us), share(us, t.total_us)])
+    .collect::<Vec<_>>();
+    write_table(
+        out,
+        &[("Stage", Left), ("Time (ms)", Right), ("Share", Right)],
+        &stages,
+    )?;
+    writeln!(
+        out,
+        "Panel: {} x {} ({} daily bars)",
+        p.rows, p.cols, p.daily_bar_rows
+    )?;
+    let rows = t
+        .factors
+        .iter()
+        .map(|f| {
+            vec![
+                f.id.to_string(),
+                f.name.as_deref().unwrap_or("-").into(),
+                milliseconds(f.run.total_us + f.save_db_us),
+                milliseconds(f.run.expr_eval.total_us),
+                milliseconds(f.run.build_observations_us),
+                milliseconds(f.run.simulate.total_us),
+                milliseconds(f.save_db_us),
+            ]
+        })
+        .collect::<Vec<_>>();
+    write_table(
+        out,
+        &[
+            ("ID", Right),
+            ("Name", Left),
+            ("Total (ms)", Right),
+            ("Expr (ms)", Right),
+            ("Obs (ms)", Right),
+            ("Sim (ms)", Right),
+            ("Save (ms)", Right),
+        ],
+        &rows,
     )
 }
 

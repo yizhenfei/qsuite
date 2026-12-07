@@ -115,7 +115,7 @@ fn median(mut x: Vec<f64>) -> f64 {
     (x[(x.len() - 1) / 2] + x[x.len() / 2]) / 2.0
 }
 pub(crate) fn ic_period(
-    sample: &Sample,
+    sample: &Sample<'_>,
     t: usize,
     h: usize,
     obs: &Observation,
@@ -129,7 +129,7 @@ pub(crate) fn ic_period(
             if f.up || f.suspended || f.delisted {
                 return None;
             }
-            period_return(sample.prices[t][i], sample.prices[t + h][i]).map(|v| (alpha[i], v))
+            period_return(sample.price(t, i), sample.price(t + h, i)).map(|v| (alpha[i], v))
         })
         .unzip();
     if x.len() < 10 {

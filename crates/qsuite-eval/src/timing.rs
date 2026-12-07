@@ -51,6 +51,26 @@ pub struct SimTimingSummary {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextLoadTiming {
+    pub total_us: u64,
+    pub load_metadata_us: u64,
+    pub panel_load: PanelLoadTimingSummary,
+    pub build_universe_mask_us: u64,
+    pub read_industry_us: u64,
+    pub build_prices_limits_us: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FactorEvalRunTiming {
+    pub total_us: u64,
+    pub check_factor_us: u64,
+    pub expr_eval: ExprEvalTimingSummary,
+    pub build_observations_us: u64,
+    pub simulate: SimTimingSummary,
+    pub compute_metrics_us: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EvalTiming {
     pub total_us: u64,
     pub check_factor_us: u64,

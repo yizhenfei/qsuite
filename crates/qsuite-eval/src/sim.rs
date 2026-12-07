@@ -196,12 +196,12 @@ fn quantile_day(
     }
 }
 #[cfg(test)]
-fn simulate(sample: &Sample, c: &EvalConfig, mode: NeutralizeMode) -> Simulation {
+fn simulate(sample: &Sample<'_>, c: &EvalConfig, mode: NeutralizeMode) -> Simulation {
     simulate_with_timing(sample, c, mode).0
 }
 
 pub(crate) fn simulate_with_timing(
-    sample: &Sample,
+    sample: &Sample<'_>,
     c: &EvalConfig,
     mode: NeutralizeMode,
 ) -> (Simulation, SimTimingSummary) {
@@ -264,10 +264,8 @@ pub(crate) fn simulate_with_timing(
             }
         }
         let stage = Instant::now();
-        let returns: Vec<_> = sample.prices[t]
-            .iter()
-            .zip(&sample.prices[t + 1])
-            .map(|(&a, &b)| period_return(a, b).unwrap_or(0.0))
+        let returns: Vec<_> = (0..n)
+            .map(|i| period_return(sample.price(t, i), sample.price(t + 1, i)).unwrap_or(0.0))
             .collect();
         let pool_mean =
             obs.members.iter().map(|&i| returns[i]).sum::<f64>() / obs.members.len().max(1) as f64;

@@ -1,6 +1,6 @@
 use crate::{
     StoreError,
-    security_info::{column, parquet_writer, read_rows, write_columns},
+    security_info::{column, parquet_writer, read_rows, scan_parquet_batches, write_columns},
 };
 use arrow_array::{
     ArrayRef, BooleanArray, Date32Array, Decimal64Array, Int64Array, RecordBatch, StringArray,
@@ -181,6 +181,126 @@ pub fn read_corporate_action_parquet(path: &Path) -> Result<Vec<CorporateAction>
         validate_corporate_action_table,
     )
 }
+pub struct RawDailyBarBatch<'a> {
+    pub security_id: &'a StringArray,
+    pub trade_date: &'a Date32Array,
+    pub pre_close: &'a Decimal64Array,
+    pub open: &'a Decimal64Array,
+    pub high: &'a Decimal64Array,
+    pub low: &'a Decimal64Array,
+    pub close: &'a Decimal64Array,
+    pub volume: &'a Int64Array,
+    pub amount: &'a Decimal64Array,
+    pub trade_status: &'a StringArray,
+    pub risk_status: &'a StringArray,
+    pub has_price_limit: &'a BooleanArray,
+    pub limit_up: &'a Decimal64Array,
+    pub limit_down: &'a Decimal64Array,
+    pub num_rows: usize,
+}
+
+impl RawDailyBarBatch<'_> {
+    #[inline]
+    pub fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    #[inline]
+    pub fn security_id(&self, row: usize) -> &str {
+        self.security_id.value(row)
+    }
+
+    #[inline]
+    pub fn trade_date_days(&self, row: usize) -> i32 {
+        self.trade_date.value(row)
+    }
+
+    #[inline]
+    pub fn pre_close_scaled(&self, row: usize) -> i64 {
+        self.pre_close.value(row)
+    }
+
+    #[inline]
+    pub fn open_scaled(&self, row: usize) -> i64 {
+        self.open.value(row)
+    }
+
+    #[inline]
+    pub fn high_scaled(&self, row: usize) -> i64 {
+        self.high.value(row)
+    }
+
+    #[inline]
+    pub fn low_scaled(&self, row: usize) -> i64 {
+        self.low.value(row)
+    }
+
+    #[inline]
+    pub fn close_scaled(&self, row: usize) -> i64 {
+        self.close.value(row)
+    }
+
+    #[inline]
+    pub fn volume(&self, row: usize) -> i64 {
+        self.volume.value(row)
+    }
+
+    #[inline]
+    pub fn amount_scaled(&self, row: usize) -> i64 {
+        self.amount.value(row)
+    }
+
+    #[inline]
+    pub fn trade_status(&self, row: usize) -> &str {
+        self.trade_status.value(row)
+    }
+
+    #[inline]
+    pub fn risk_status(&self, row: usize) -> &str {
+        self.risk_status.value(row)
+    }
+
+    #[inline]
+    pub fn has_price_limit(&self, row: usize) -> bool {
+        self.has_price_limit.value(row)
+    }
+
+    #[inline]
+    pub fn limit_up_scaled(&self, row: usize) -> i64 {
+        self.limit_up.value(row)
+    }
+
+    #[inline]
+    pub fn limit_down_scaled(&self, row: usize) -> i64 {
+        self.limit_down.value(row)
+    }
+}
+
+pub(crate) fn scan_daily_bar_parquet(
+    path: &Path,
+    mut on_batch: impl FnMut(RawDailyBarBatch<'_>) -> Result<(), StoreError>,
+) -> Result<u64, StoreError> {
+    scan_parquet_batches(path, daily_bar_schema(), |batch| {
+        on_batch(RawDailyBarBatch {
+            security_id: column(batch, "security_id")?,
+            trade_date: column(batch, "trade_date")?,
+            pre_close: column(batch, "pre_close")?,
+            open: column(batch, "open")?,
+            high: column(batch, "high")?,
+            low: column(batch, "low")?,
+            close: column(batch, "close")?,
+            volume: column(batch, "volume")?,
+            amount: column(batch, "amount")?,
+            trade_status: column(batch, "trade_status")?,
+            risk_status: column(batch, "risk_status")?,
+            has_price_limit: column(batch, "has_price_limit")?,
+            limit_up: column(batch, "limit_up")?,
+            limit_down: column(batch, "limit_down")?,
+            num_rows: batch.num_rows(),
+        })
+    })
+}
+
 fn daily_bar_schema() -> Schema {
     Schema::new(vec![
         Field::new("security_id", Utf8, false),
@@ -239,46 +359,30 @@ fn read_daily_bar_rows(
     path: &Path,
     validate: impl Fn(&[DailyBar]) -> Result<(), StoreError>,
 ) -> Result<Vec<DailyBar>, StoreError> {
-    read_rows(
-        path,
-        daily_bar_schema(),
-        |batch, rows| {
-            let security_id = column::<StringArray>(batch, "security_id")?;
-            let trade_date = column::<Date32Array>(batch, "trade_date")?;
-            let pre_close = column::<Decimal64Array>(batch, "pre_close")?;
-            let open = column::<Decimal64Array>(batch, "open")?;
-            let high = column::<Decimal64Array>(batch, "high")?;
-            let low = column::<Decimal64Array>(batch, "low")?;
-            let close = column::<Decimal64Array>(batch, "close")?;
-            let volume = column::<Int64Array>(batch, "volume")?;
-            let amount = column::<Decimal64Array>(batch, "amount")?;
-            let trade_status = column::<StringArray>(batch, "trade_status")?;
-            let risk_status = column::<StringArray>(batch, "risk_status")?;
-            let has_price_limit = column::<BooleanArray>(batch, "has_price_limit")?;
-            let limit_up = column::<Decimal64Array>(batch, "limit_up")?;
-            let limit_down = column::<Decimal64Array>(batch, "limit_down")?;
-            for i in 0..batch.num_rows() {
-                rows.push(DailyBar {
-                    security_id: security_id.value(i).parse()?,
-                    trade_date: TradeDate::from_days_since_epoch(trade_date.value(i))?,
-                    pre_close: from_scaled_i64(pre_close.value(i), 4)?,
-                    open: from_scaled_i64(open.value(i), 4)?,
-                    high: from_scaled_i64(high.value(i), 4)?,
-                    low: from_scaled_i64(low.value(i), 4)?,
-                    close: from_scaled_i64(close.value(i), 4)?,
-                    volume: volume.value(i),
-                    amount: from_scaled_i64(amount.value(i), 4)?,
-                    trade_status: trade_status.value(i).parse()?,
-                    risk_status: risk_status.value(i).parse()?,
-                    has_price_limit: has_price_limit.value(i),
-                    limit_up: from_scaled_i64(limit_up.value(i), 4)?,
-                    limit_down: from_scaled_i64(limit_down.value(i), 4)?,
-                });
-            }
-            Ok(())
-        },
-        validate,
-    )
+    let mut rows = Vec::new();
+    scan_daily_bar_parquet(path, |batch| {
+        for i in 0..batch.num_rows() {
+            rows.push(DailyBar {
+                security_id: batch.security_id(i).parse()?,
+                trade_date: TradeDate::from_days_since_epoch(batch.trade_date_days(i))?,
+                pre_close: from_scaled_i64(batch.pre_close_scaled(i), 4)?,
+                open: from_scaled_i64(batch.open_scaled(i), 4)?,
+                high: from_scaled_i64(batch.high_scaled(i), 4)?,
+                low: from_scaled_i64(batch.low_scaled(i), 4)?,
+                close: from_scaled_i64(batch.close_scaled(i), 4)?,
+                volume: batch.volume(i),
+                amount: from_scaled_i64(batch.amount_scaled(i), 4)?,
+                trade_status: batch.trade_status(i).parse()?,
+                risk_status: batch.risk_status(i).parse()?,
+                has_price_limit: batch.has_price_limit(i),
+                limit_up: from_scaled_i64(batch.limit_up_scaled(i), 4)?,
+                limit_down: from_scaled_i64(batch.limit_down_scaled(i), 4)?,
+            });
+        }
+        Ok(())
+    })?;
+    validate(&rows)?;
+    Ok(rows)
 }
 pub fn write_corporate_action_parquet(
     path: &Path,
