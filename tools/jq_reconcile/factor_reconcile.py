@@ -1,0 +1,425 @@
+import argparse
+import json
+import re
+import subprocess
+import tempfile
+from datetime import date
+from pathlib import Path
+from zipfile import ZipFile
+
+import numpy as np
+
+from factor_core import (
+    Factor, MarketPanel, METRICS, VARIANTS, panel_window, ranks, required_bars,
+    settings, simulate, snapshot_dates, sort_key,
+)
+from parquet_io import ParquetSnapshot
+
+
+ROOT = Path(__file__).resolve().parent
+CUTOVER = '2021-12-13'
+TOLERANCE = 1e-9
+
+
+def dump(path, value):
+    path.write_text(json.dumps(value, indent=2, allow_nan=False) + '\n', encoding='utf-8')
+
+
+def load(path):
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def validate_id(run_id):
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', run_id):
+        raise ValueError('Invalid run ID ' + run_id)
+    return run_id
+
+
+class LocalMarket:
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+        self.calendar = np.asarray(snapshot.trading_calendar())
+        self.securities = {r['security_id']: r for r in snapshot.security_info()
+                           if r['security_type'] in ('Stock', 'Etf')}
+        self.memberships = [r for r in snapshot.index_constituent() if r['index_id'] == '000300.SH']
+        self.industries = snapshot.security_industry()
+        self.actions = sorted(snapshot.corporate_action(), key=lambda r: r['ex_date'])
+        self.index = [r for r in snapshot.index_daily_bar() if r['index_id'] == '000300.SH']
+
+    def load(self, config, factor):
+        index = config['universe'] == '000300.SH'
+        kind = 'Etf' if config['universe'] == 'all-etf' else 'Stock'
+        window, obs, first = panel_window(self.calendar, config, factor.warmup_days)
+        dates = self.calendar[window]
+        if index:
+            codes = self.securities.keys() & {r['security_id'] for r in self.memberships
+                                              if r['in_date'] <= dates[-1]
+                                              and (r['out_date'] is None or r['out_date'] > dates[0])}
+        else:
+            codes = {k for k, r in self.securities.items() if r['security_type'] == kind
+                     and r['list_date'] <= dates[-1] and (r['delist_date'] is None or r['delist_date'] > dates[0])}
+        codes = sorted(codes, key=sort_key)
+        if not codes:
+            raise ValueError('Empty local universe ' + config['universe'])
+        positions = {code: i for i, code in enumerate(codes)}
+        shape = len(dates), len(codes)
+
+        def interval(start, end=None):
+            return slice(np.searchsorted(dates, start), None if end is None else np.searchsorted(dates, end))
+
+        member = np.full(shape, not index, dtype=bool)
+        if index:
+            for record in self.memberships:
+                code = record['security_id']
+                if code in positions:
+                    member[interval(record['in_date'], record['out_date']), positions[code]] = True
+        mode = config['neutralize']
+        group = None
+        if mode in ('sector', 'industry'):
+            group = np.full(shape, -1, dtype=np.int16)
+            labels = {}
+            for record in self.industries:
+                code = record['security_id']
+                if code in positions:
+                    col = group[interval(record['in_date'], record['out_date']), positions[code]]
+                    col[col == -1] = labels.setdefault(record[mode], len(labels))
+        bar_factor = np.ones(shape)
+        for record in self.actions:
+            code = record['security_id']
+            if code in positions:
+                bar_factor[interval(record['ex_date']), positions[code]] = (
+                    float(int(record['cum_adj_factor'].scaleb(10))) / 1e10)
+        fields = required_bars(factor.fields, [config['exec_price']])
+        bars = self.daily_bars(dates, codes, fields, 'is_st' in factor.fields)
+        bars['factor'] = bar_factor
+        for name, column in (('bench_close', 'close'), ('bench_amount', 'amount')):
+            if name in factor.fields:
+                values = dict((r['trade_date'], float(int(r[column].scaleb(4))) / 1e4) for r in self.index)
+                bars[name] = np.asarray([values.get(day, np.nan) for day in dates])
+        panel = MarketPanel(dates, codes, [self.securities[k]['list_date'] for k in codes],
+                            [self.securities[k]['delist_date'] for k in codes],
+                            bars, factor.fields, config['exec_price'])
+        return panel, panel.universe(config, member), group, obs, first
+
+    def daily_bars(self, dates, codes, fields, need_st):
+        import pyarrow as pa
+
+        snapshot = self.snapshot
+        days = dates.astype('datetime64[D]')
+        shape = len(dates), len(codes)
+        bars = {name: np.full(shape, np.nan) for name in fields}
+        bars.update(status=np.zeros(shape, dtype=np.uint8), has_limit=np.zeros(shape, dtype=bool),
+                    normal=np.zeros(shape, dtype=bool))
+        if need_st:
+            bars['is_st'] = np.zeros(shape, dtype=bool)
+        start, end = map(date.fromisoformat, dates[[0, -1]])
+        pc = snapshot.pc
+        date_field = pc.field('trade_date')
+        filters = pc.field('security_id').isin(codes) & (date_field >= start) & (date_field <= end)
+        columns = sorted(fields) + ['trade_date', 'security_id', 'trade_status', 'has_price_limit', 'risk_status']
+        codes_arrow = pa.array(codes)
+        for part in snapshot.manifest['tables']['daily_bar']['partitions']:
+            if not start.year <= part['year'] <= end.year:
+                continue
+            data = snapshot.pq.read_table(snapshot.root / part['path'], columns=columns, filters=filters)
+            t = np.searchsorted(days, data['trade_date'].to_numpy())
+            i = pc.index_in(data['security_id'], value_set=codes_arrow).to_numpy()
+            for name in fields:
+                col = data[name].combine_chunks()
+                if name == 'volume':
+                    values = col.to_numpy()
+                elif col.type.bit_width == 64:
+                    values = col.view(pa.int64()).to_numpy() / 10000.0
+                else:
+                    values = np.fromiter((float(int(v.scaleb(4))) / 1e4 for v in col.to_pylist()), dtype=float)
+                bars[name][t, i] = values
+            bars['status'][t, i] = np.where(pc.equal(data['trade_status'], 'Trading').to_numpy(), 1, 2)
+            bars['has_limit'][t, i] = data['has_price_limit'].to_numpy()
+            bars['normal'][t, i] = pc.equal(data['risk_status'], 'Normal').to_numpy()
+            if need_st:
+                bars['is_st'][t, i] = pc.equal(data['risk_status'], 'ST').to_numpy()
+        return bars
+
+
+def differences(actual, expected, path=''):
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        for key in sorted(actual.keys() | expected.keys()):
+            yield from differences(actual.get(key), expected.get(key), path + '/' + key)
+    elif isinstance(actual, list) and isinstance(expected, list) and len(actual) == len(expected):
+        for i, (left, right) in enumerate(zip(actual, expected)):
+            yield from differences(left, right, path + '/' + str(i))
+    elif isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        yield path, abs(actual - expected)
+    elif actual != expected:
+        yield path, None
+
+
+def verification_for(actual, expected, warmup):
+    groups = (METRICS, ('daily',), ('ic_series',))
+    checks = {}
+    for name, keys in zip(('metrics', 'daily', 'ic_series'), groups):
+        diff = dict(differences({k: actual[k] for k in keys}, {k: expected[k] for k in keys}))
+        mismatches = [k for k, v in diff.items() if v is None]
+        largest = sorted(((k, v) for k, v in diff.items() if v), key=lambda item: -item[1])[:5]
+        checks[name] = dict(max_abs_diff=max((v for v in diff.values() if v is not None), default=0),
+                            non_numeric_mismatches=mismatches, largest_differences=dict(largest))
+    maximum = max(v['max_abs_diff'] for v in checks.values())
+    rust_warmup = expected['config']['warmup_days']
+    return dict(max_abs_diff=maximum, warmup_days=warmup, qfactor_warmup_days=rust_warmup,
+                passed=maximum < TOLERANCE and warmup == rust_warmup
+                and all(not v['non_numeric_mismatches'] for v in checks.values()), checks=checks)
+
+
+def qfactor_eval(args, config, report_path, db_path):
+    command = [str(args.qfactor_bin.resolve()), 'eval', '-', '--data-root', str(args.data_root),
+               '--db', str(db_path), '--json', str(report_path)]
+    for key in ('start_date', 'end_date', 'universe', 'min_list_days', 'neutralize',
+                'exec_price', 'truncation', 'decay', 'booksize', 'ic_horizon'):
+        command.extend(('--' + key.removesuffix('_date').replace('_', '-'), str(config[key])))
+    if not config['quantiles']:
+        command.append('--no-quantiles')
+    for value in config['params']:
+        command.extend(('--param', value))
+    subprocess.run(command, input=config['factor_toml'], text=True, check=True, stdout=subprocess.DEVNULL)
+
+
+def plan(args):
+    snapshot = ParquetSnapshot(args.data_root)
+    common = settings(dict(start_date=args.start, end_date=args.end or snapshot.latest_trade_date(),
+                           universe=args.universe, min_list_days=args.min_list_days,
+                           neutralize=args.neutralize, exec_price=args.exec_price,
+                           truncation=args.truncation, decay=args.decay, booksize=args.booksize,
+                           ic_horizon=args.ic_horizon, quantiles=not args.no_quantiles,
+                           snapshot_dates=args.snapshot_date, params=args.param))
+    runs = {}
+    for value in args.factor:
+        run_id, sep, filename = value.partition('=')
+        path = Path(filename if sep else value)
+        run_id = validate_id(run_id if sep else path.stem)
+        if run_id in runs:
+            raise ValueError('Duplicate run ID ' + run_id)
+        config = dict(common, run_id=run_id, factor_toml=path.read_text(encoding='utf-8'))
+        runs[run_id] = config, Factor(config['factor_toml'], args.param)
+    folder = args.out / 'qsuite'
+    folder.mkdir(parents=True, exist_ok=True)
+    market = LocalMarket(snapshot)
+    verified = {}
+    with tempfile.TemporaryDirectory(dir=args.out) as temp:
+        for run_id, (config, factor) in runs.items():
+            report_path = folder / (run_id + '_report.json')
+            qfactor_eval(args, config, report_path, Path(temp) / 'qfactor.db')
+            panel, mask, group, obs, first = market.load(config, factor)
+            config['snapshot_dates'] = snapshot_dates(panel.dates, obs, config)
+            signals = factor.evaluate(panel.fields, mask)
+            panel.fields.clear()
+            report = simulate(panel, signals, mask, panel.normal, group, obs, first, config)
+            dump(folder / (run_id + '_alpha.json'), report['snapshots'])
+            verified[run_id] = verification_for(report, load(report_path), factor.warmup_days)
+            del panel, signals, mask, group, report
+    result = dict(threshold_exclusive=TOLERANCE, runs=verified,
+                  max_abs_diff=max(v['max_abs_diff'] for v in verified.values()),
+                  passed=all(v['passed'] for v in verified.values()))
+    dump(args.out / 'local_core_verification.json', result)
+    if not result['passed']:
+        raise ValueError('Local qfactor verification failed. See ' + str(args.out / 'local_core_verification.json'))
+    output = args.out / 'factor_eval_plan.json'
+    dump(output, dict(core_source=(ROOT / 'factor_core.py').read_text(encoding='utf-8'),
+                      runs=[config for config, _ in runs.values()],
+                      include_attribution=not args.no_attribution))
+    return output
+
+
+def metric_delta(a, b):
+    if a is None or b is None:
+        return None
+    if isinstance(a, dict):
+        return {k: metric_delta(v, b[k]) for k, v in a.items() if k not in ('label', 'year') and k in b}
+    if isinstance(a, list):
+        if a and 'year' in a[0]:
+            by_year = {row['year']: row for row in b}
+            return {row['year']: metric_delta(row, by_year[row['year']])
+                    for row in a if row['year'] in by_year}
+        return [metric_delta(x, y) for x, y in zip(a, b)]
+    if a is None or b is None:
+        return None
+    return a - b
+
+
+def fraction_of_gap(correction, gap):
+    if gap is None:
+        return None
+    if isinstance(correction, dict):
+        return {k: fraction_of_gap(v, gap.get(k)) for k, v in correction.items()}
+    if isinstance(correction, list):
+        return [fraction_of_gap(a, b) for a, b in zip(correction, gap)]
+    return correction / gap if correction is not None and gap else None
+
+
+def correlation(x, y):
+    if len(x) < 2 or np.ptp(x) == 0 or np.ptp(y) == 0:
+        return {'pearson': None, 'spearman': None}
+    return dict(pearson=float(np.corrcoef(x, y)[0, 1]),
+                spearman=float(np.corrcoef(ranks(x), ranks(y))[0, 1]))
+
+
+def by_date(rows, column):
+    out = {row[column]: row for row in rows}
+    if len(out) != len(rows):
+        raise ValueError('Duplicate ' + column)
+    return out
+
+
+def align(left, right, field, dates, scale=1.0):
+    dates = [d for d in dates if left[d].get(field) not in ('', None) and right[d].get(field) not in ('', None)]
+    x = np.array([float(left[d][field]) for d in dates])
+    y = np.array([float(right[d][field]) for d in dates])
+    stats = dict(correlation(x, y), observations=len(dates))
+    error = (y - x) / scale
+    stats.update(mae=float(np.mean(np.abs(error))) if len(error) else None,
+                 rmse=float(np.sqrt(np.mean(error ** 2))) if len(error) else None)
+    return stats
+
+
+def series_stats(left, right, booksize):
+    daily_a, daily_b = (by_date(s['daily'], 'date') for s in (left, right))
+    ic_a, ic_b = (by_date(s['ic_series'], 'obs_date') for s in (left, right))
+    dates = sorted(daily_a.keys() & daily_b.keys())
+    ic_dates = sorted(ic_a.keys() & ic_b.keys())
+    pool = {}
+    for period, selected in (('before_2021_12_13', [d for d in dates if d < CUTOVER]),
+                             ('from_2021_12_13', [d for d in dates if d >= CUTOVER])):
+        a, b = (float(np.mean([int(s[d]['pool_count']) for d in selected])) if selected else None
+                for s in (daily_a, daily_b))
+        pool[period] = dict(observations=len(selected), qsuite=a, joinquant=b,
+                            joinquant_minus_qsuite=b - a if selected else None)
+    return dict(
+        aligned_daily_dates=len(dates), aligned_ic_dates=len(ic_dates),
+        qsuite_only_daily_dates=sorted(daily_a.keys() - daily_b.keys()),
+        joinquant_only_daily_dates=sorted(daily_b.keys() - daily_a.keys()),
+        qsuite_only_ic_dates=sorted(ic_a.keys() - ic_b.keys()),
+        joinquant_only_ic_dates=sorted(ic_b.keys() - ic_a.keys()),
+        corr_daily_ic=align(ic_a, ic_b, 'ic', ic_dates),
+        corr_daily_rank_ic=align(ic_a, ic_b, 'rank_ic', ic_dates),
+        corr_daily_excess_pnl=align(daily_a, daily_b, 'excess_pnl', dates, scale=booksize),
+        corr_daily_raw_pnl=align(daily_a, daily_b, 'raw_pnl', dates, scale=booksize),
+        avg_pool_count=pool,
+    )
+
+
+def normalize_codes(values):
+    return {code.replace('.XSHG', '.SH').replace('.XSHE', '.SZ'): float(value) for code, value in values.items()}
+
+
+def cross_section(left, right):
+    out = {}
+    for date in sorted(left.keys() | right.keys()):
+        a, b = (normalize_codes(s.get(date, {})) for s in (left, right))
+        overlap = sorted(a.keys() & b.keys())
+        union = len(a.keys() | b.keys())
+        x = np.array([a[k] for k in overlap])
+        y = np.array([b[k] for k in overlap])
+        out[date] = dict(correlation(x, y), available=date in left and date in right,
+                         qsuite_available=date in left, joinquant_available=date in right,
+                         qsuite_pool=len(a), joinquant_pool=len(b),
+                         qsuite_only=sorted(a.keys() - b.keys()), joinquant_only=sorted(b.keys() - a.keys()),
+                         overlap=len(overlap), pool_jaccard=len(overlap) / union if union else None)
+        largest = sorted(overlap, key=lambda k: (-abs(b[k] - a[k]), k))
+        out[date]['top_5_alpha_discrepancies'] = [
+            dict(security=k, qsuite=a[k], joinquant=b[k], joinquant_minus_qsuite=b[k] - a[k])
+            for k in largest if a[k] != b[k]
+        ][:5]
+    return out
+
+
+def compare(out, plan_path, zip_path):
+    spec = load(plan_path)
+    verification = out / 'local_core_verification.json'
+    result = dict(local_core_verification=load(verification) if verification.exists() else None,
+                  pool_count_cutover=CUTOVER, daily_pnl_error_unit='return_on_booksize', runs={})
+    with ZipFile(zip_path) as bundle:
+        result['joinquant_bundle_metadata'] = json.loads(bundle.read('metadata.json'))
+        for config in spec['runs']:
+            run_id = validate_id(config['run_id'])
+            folder = out / 'qsuite'
+            local = load(folder / (run_id + '_report.json'))
+            alpha = load(folder / (run_id + '_alpha.json'))
+            metrics = {'qsuite': {k: local[k] for k in METRICS}}
+            report = dict(qsuite_config=local.get('config'), metrics=metrics, time_series={},
+                          alpha_snapshots={}, deltas={}, fraction_of_native_gap_closed={})
+            result['runs'][run_id] = report
+            variants = VARIANTS if spec['include_attribution'] and config['neutralize'] in ('sector', 'industry') else VARIANTS[:1]
+            for variant in variants:
+                remote = json.loads(bundle.read(variant + '/' + run_id + '.json'))
+                metrics[variant] = {k: remote[k] for k in METRICS}
+                report['time_series'][variant] = series_stats(local, remote, config.get('booksize', 10000000.0))
+                report['alpha_snapshots'][variant] = cross_section(alpha, remote['snapshots'])
+                report['deltas'][variant + '_minus_qsuite'] = metric_delta(metrics[variant], metrics['qsuite'])
+            gap = report['deltas']['jq_native_minus_qsuite']
+            for variant in variants[1:]:
+                report['deltas'][variant + '_minus_jq_native'] = metric_delta(metrics[variant], metrics['jq_native'])
+                report['fraction_of_native_gap_closed'][variant] = fraction_of_gap(
+                    metric_delta(metrics['jq_native'], metrics[variant]), gap)
+    output = out / 'factor_reconcile_report.json'
+    dump(output, result)
+    return output
+
+
+def cli():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest='command', required=True)
+    for name in ('plan', 'run'):
+        command = sub.add_parser(name)
+        command.add_argument('--data-root', type=Path, required=True)
+        command.add_argument('--out', type=Path, required=True)
+        command.add_argument('--factor', action='append', required=True)
+        command.add_argument('--start', required=True)
+        command.add_argument('--end')
+        command.add_argument('--universe', choices=('000300.SH', 'all-stock', 'all-etf'), default='000300.SH')
+        command.add_argument('--min-list-days', type=int, default=60)
+        command.add_argument('--neutralize', choices=('sector', 'industry', 'market', 'none'))
+        command.add_argument('--exec-price', choices=('open', 'vwap'), default='open')
+        command.add_argument('--truncation', type=float, default=0.08)
+        command.add_argument('--decay', type=int, default=1)
+        command.add_argument('--booksize', type=float, default=10000000.0)
+        command.add_argument('--ic-horizon', type=int, default=1)
+        command.add_argument('--no-quantiles', action='store_true')
+        command.add_argument('--snapshot-date', action='append')
+        command.add_argument('--param', action='append', default=[])
+        command.add_argument('--qfactor-bin', type=Path, default=Path('./target/release/qfactor'))
+        command.add_argument('--no-attribution', action='store_true')
+        if name == 'run':
+            command.add_argument('--storage-state', type=Path)
+            command.add_argument('--chrome', type=Path)
+            command.add_argument('--timeout', type=float)
+    command = sub.add_parser('compare')
+    command.add_argument('--out', type=Path, required=True)
+    command.add_argument('--plan', type=Path)
+    command.add_argument('--jq-zip', type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == 'compare':
+            print(compare(args.out, args.plan or args.out / 'factor_eval_plan.json',
+                          args.jq_zip or args.out / 'jq_factor_bundle.zip'))
+            return 0
+        plan_path = plan(args)
+        if args.command == 'plan':
+            print(plan_path)
+            return 0
+        zip_path = args.out / 'jq_factor_bundle.zip'
+        command = ['node', str(ROOT / 'jq_research_exec.mjs'), str(ROOT / 'jq_factor_eval.py'),
+                   str(zip_path), '--upload', str(plan_path)]
+        for option in ('storage_state', 'chrome', 'timeout'):
+            value = getattr(args, option)
+            if value is not None:
+                command.extend(('--' + option.replace('_', '-'), str(value)))
+        subprocess.run(command, check=True)
+        print(compare(args.out, plan_path, zip_path))
+        return 0
+    except subprocess.CalledProcessError as error:
+        return error.returncode if error.returncode > 0 else 1
+    except (ValueError, OSError, KeyError) as error:
+        parser.exit(1, str(error) + '\n')
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli())

@@ -1,0 +1,120 @@
+# 聚宽交叉对账工具链（`tools/jq_reconcile`）
+
+本目录提供 QSuite 本地数据集及因子评测引擎与聚宽研究环境（JoinQuant Research，`jqdata`）进行只读交叉对账的完整脚本与工作流，包含**底层行情数据对账（`C1`–`C8`）**与**因子评测全链路对账**两套流程。设计规范见 [本地行情数据与聚宽交叉对账设计](../../docs/design/jq-reconcile.md)。
+
+---
+
+## 1. 目录结构与职责
+
+| 文件 | 职责说明 |
+| :--- | :--- |
+| `jq_research_exec.mjs` | 聚宽研究环境无头远程执行器：复用已登录的浏览器 `storage-state.json`，通过 Jupyter REST + WebSocket 上传临时脚本与输入文件、在独立 Python 3 内核中执行并回传结果文件，退出时自动清理远端临时目录与内核。 |
+| `parquet_io.py` | 本地 `<data_root>` Parquet 快照只读加载器与沪深证券代码双向转换（`*.SH`/`*.SZ` ↔ `*.XSHG`/`*.XSHE`）。 |
+| `make_plan.py` | **行情对账 Step 1**：基于本地快照生成分层确定性抽样清单 `reconcile_plan.json`。 |
+| `jq_export.py` | **行情对账 Step 2**：在聚宽研究内核中按抽样清单导出参照数据包 `jq_export.zip`。 |
+| `compare.py` | **行情对账 Step 3**：本地逐项比对 `C1`–`C8` 八大场景组，输出 `summary.json` 与分级差异明细 `diffs/*.jsonl`。 |
+| `factor_core.py` | 兼容聚宽 Python 3.6 / NumPy 1.14 与本地 Python 3.9+ 的通用 TOML 因子公式解析器及 `qsuite-eval` 评测复刻内核（支持全部 16 个内置字段与 35 个算子）。 |
+| `jq_factor_eval.py` | **因子对账远端脚本**：在聚宽研究内核中拉取原生行情、复权因子、风险状态与申万行业，运行 `jq_native` 及归因对照评测并打包回传 `jq_factor_bundle.zip`。 |
+| `factor_reconcile.py` | **因子对账编排 CLI**：提供 `plan`（本地 `qfactor` 执行 + Python 内核 `< 1e-9` 零偏差自检）、`compare`（汇总指标 / 逐日序列 / 截面 `alpha` 对比与归因）与 `run`（一键全流程）三个子命令。 |
+| `test_reconcile.py` / `test_factor_reconcile.py` | 离线可重复运行的单元测试套件（零外部网络依赖）。 |
+
+---
+
+## 2. 环境依赖与登录态准备
+
+- **本地 Python 环境**：Python 3.9+，安装 `numpy` 与 `pyarrow`（用于读取本地 Parquet 与向量化计算）。
+- **本地 Node.js 环境**：Node.js 18+ 及 `playwright`，本机装有 Chrome / Chromium。
+- **聚宽研究环境登录态**：
+  - `jq_research_exec.mjs` 默认读取 `~/.antigravity-chrome-profile/storage-state.json`（可通过 `--storage-state <path>` 或环境变量 `JQ_STORAGE_STATE` 指定）。
+  - 若会话过期或触发人机验证，执行器不会尝试绕过，而是直接返回明确退出码：`2`（`LOGIN_REQUIRED`）或 `3`（`CAPTCHA_REQUIRED`），刷新登录态后重跑即可。
+
+---
+
+## 3. 工作流一：底层行情数据集对账（`C1`–`C8`）
+
+适用于 `qdata` 全量构建或增量更新后，对交易日历、证券名录、未复权量价、除权复权连续性、涨跌停与 ST/退市整理期、停复牌、沪深 300 成分股及申万一二级行业进行跨源验收：
+
+```bash
+# 1) 生成分层抽样计划 reconcile_plan.json
+python3 tools/jq_reconcile/make_plan.py \
+  --data-root /path/to/quant-data \
+  --out /tmp/jq_data_reconcile
+
+# 2) 在聚宽研究环境自动执行导出脚本并回传 jq_export.zip
+node tools/jq_reconcile/jq_research_exec.mjs \
+  tools/jq_reconcile/jq_export.py \
+  /tmp/jq_data_reconcile/jq_export.zip \
+  --upload /tmp/jq_data_reconcile/reconcile_plan.json
+
+# 3) 本地执行 C1-C8 比对，输出 summary.json 与 diffs/*.jsonl
+python3 tools/jq_reconcile/compare.py \
+  --data-root /path/to/quant-data \
+  --plan /tmp/jq_data_reconcile/reconcile_plan.json \
+  --jq-zip /tmp/jq_data_reconcile/jq_export.zip \
+  --out /tmp/jq_data_reconcile
+```
+
+---
+
+## 4. 工作流二：因子评测交叉对账（`qfactor` vs 聚宽）
+
+适用于对任意 QSuite 纯公式 `.toml` 因子在相同区间、股票池、中性化与交易约束下对比本地 `qfactor eval` 与聚宽原生数据的评测结果。
+
+### 方式 A：一键全流程运行（`run`）
+
+先确保已编译 `cargo build --release -p qfactor`，随后执行：
+
+```bash
+python3 tools/jq_reconcile/factor_reconcile.py run \
+  --data-root /path/to/quant-data \
+  --out /tmp/jq_factor_reconcile \
+  --factor pv_corr_rev_20d=/path/to/pv_corr_rev_20d.toml \
+  --start 2020-01-02 \
+  --end 2026-12-04 \
+  --universe all-stock \
+  --neutralize sector \
+  --exec-price open \
+  --decay 5
+```
+
+可同时传入多个 `--factor [<run_id>=]<path.toml>` 在单次聚宽内核会话中共享行情矩阵批量完成评测。
+
+### 方式 B：三步分阶段运行（`plan` → `jq_research_exec.mjs` → `compare`）
+
+```bash
+# 1) 本地运行 qfactor 并校验 factor_core.py 与 Rust 实现误差 < 1e-9，输出 factor_eval_plan.json
+python3 tools/jq_reconcile/factor_reconcile.py plan \
+  --data-root /path/to/quant-data \
+  --out /tmp/jq_factor_reconcile \
+  --factor /path/to/pv_corr_rev_20d.toml \
+  --start 2020-01-02 --end 2026-12-04 --universe 000300.SH --decay 1
+
+# 2) 提交至聚宽研究环境运行并下载 jq_factor_bundle.zip
+node tools/jq_reconcile/jq_research_exec.mjs \
+  tools/jq_reconcile/jq_factor_eval.py \
+  /tmp/jq_factor_reconcile/jq_factor_bundle.zip \
+  --upload /tmp/jq_factor_reconcile/factor_eval_plan.json
+
+# 3) 生成完整对账与差异归因报告 factor_reconcile_report.json
+python3 tools/jq_reconcile/factor_reconcile.py compare \
+  --out /tmp/jq_factor_reconcile
+```
+
+### 输出产物说明
+
+- `local_core_verification.json`：本地 Python 评测内核与 Rust `qfactor` 在汇总指标、逐日 PnL、逐日 IC 及 `warmup_days` 上的前置零误差校验记录（默认要求 `max_abs_diff < 1e-9`）。
+- `factor_reconcile_report.json`：
+  - `metrics` & `deltas`：本地 `qsuite`、聚宽原生 `jq_native` 以及开启板块/行业中性化时自动附带的两组控制变量归因变体（`jq_sw2021_backfill` 固定最新申万行业回填、`jq_is_st_only` 仅按 `is_st` 过滤风险股）的全量指标与差值；
+  - `fraction_of_native_gap_closed`：各控制变量对两边原生指标微小差距的解释比例；
+  - `time_series`：逐日 IC、Rank IC、原始收益、超额收益的 Pearson/Spearman 相关系数、MAE/RMSE 以及 `2021-12-13` 申万改版前后可投股票池规模对比；
+  - `alpha_snapshots`：抽样截面日的全市场单票 `alpha` 相关性、可投池差集（`qsuite_only` / `joinquant_only`）与 Top-5 个股偏差明细。
+
+---
+
+## 5. 离线单元测试
+
+在不依赖外部网络与本地行情目录的情况下运行全部单测：
+
+```bash
+python3 -m unittest discover -s tools/jq_reconcile -p "test_*.py"
+```
