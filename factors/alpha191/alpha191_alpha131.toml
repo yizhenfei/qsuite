@@ -1,0 +1,10 @@
+[params]
+delta_window = 1
+adv_window = 50
+corr_window = 18
+rank_window = 18
+
+[steps]
+base = "cs_rank(ts_delta(vwap, delta_window))"
+expo = "ts_rank(ts_corr(close, ts_mean(volume, adv_window), corr_window), rank_window)"
+output = "power(base, expo)"

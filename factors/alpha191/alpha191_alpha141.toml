@@ -1,0 +1,6 @@
+[params]
+adv_window = 15
+corr_window = 9
+
+[steps]
+output = "-cs_rank(ts_corr(cs_rank(high), cs_rank(ts_mean(volume, adv_window)), corr_window))"

@@ -1,0 +1,9 @@
+[params]
+min_window = 2
+adv_window = 120
+corr_window = 6
+
+[steps]
+base = "cs_rank(high - ts_min(high, min_window))"
+expo = "cs_rank(ts_corr(vwap, ts_mean(volume, adv_window), corr_window))"
+output = "-power(base, expo)"

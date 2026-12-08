@@ -1,0 +1,6 @@
+[params]
+delta_window = 4
+
+[steps]
+mix = "((high + low) / 2.0) * 0.2 + vwap * 0.8"
+output = "cs_rank(-ts_delta(mix, delta_window))"

@@ -1,0 +1,5 @@
+[params]
+delay_window = 20
+
+[steps]
+output = "close - ts_delay(close, delay_window)"

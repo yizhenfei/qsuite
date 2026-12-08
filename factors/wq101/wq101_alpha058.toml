@@ -1,0 +1,8 @@
+[params]
+corr_w = 3
+decay_w = 7
+rank_w = 5
+
+[steps]
+c = "ts_corr(cs_ind_neutralize_sector(vwap), volume, corr_w)"
+output = "-ts_rank(ts_decay_linear(c, decay_w), rank_w)"

@@ -1,0 +1,6 @@
+[params]
+window = 20
+
+[steps]
+low_day = "20.0 - ts_argmin(low, window)"
+output = "((20.0 - low_day) / 20.0) * 100.0"

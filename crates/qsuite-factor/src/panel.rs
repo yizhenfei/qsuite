@@ -81,6 +81,8 @@ pub struct MarketPanel {
     pub volume: Vec<i64>,
     pub trade_status: Vec<Option<TradeStatus>>,
     pub risk_status: Vec<Option<RiskStatus>>,
+    pub sector_group: Vec<Option<u32>>,
+    pub industry_group: Vec<Option<u32>>,
     pub has_price_limit: Vec<BoolVal>,
     pub is_st: Vec<BoolVal>,
     pub bench_close: Vec<f64>,
@@ -203,6 +205,8 @@ impl MarketPanel {
             volume: vec![0; cells],
             trade_status: vec![None; cells],
             risk_status: vec![None; cells],
+            sector_group: vec![None; cells],
+            industry_group: vec![None; cells],
             has_price_limit: vec![BoolVal::Missing; cells],
             is_st: vec![BoolVal::Missing; cells],
             bench_close: vec![f64::NAN; rows],
@@ -343,7 +347,34 @@ mod math {
         timing.read_index_bar = stage.elapsed();
 
         let stage = Instant::now();
+        let records = match store.read_security_industry() {
+            Ok(records) => records,
+            Err(StoreError::InvariantViolation(message))
+                if message == "security_industry missing from manifest" =>
+            {
+                Vec::new()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut assignments = HashMap::<SecurityId, Vec<_>>::new();
+        let mut sectors = HashMap::new();
+        let mut industries = HashMap::new();
+        for record in records {
+            if security_ids.contains(&record.security_id) {
+                let next_sector = sectors.len() as u32;
+                let sector = *sectors.entry(record.sector).or_insert(next_sector);
+                let next_industry = industries.len() as u32;
+                let industry = *industries.entry(record.industry).or_insert(next_industry);
+                assignments.entry(record.security_id).or_default().push((
+                    record.in_date,
+                    record.out_date,
+                    sector,
+                    industry,
+                ));
+            }
+        }
         for (i, s) in p.securities.iter().enumerate() {
+            let windows = assignments.get(&s.security_id);
             let mut history = actions.remove(&s.security_id).unwrap_or_default();
             history.sort_by_key(|a| a.ex_date);
             let mut history = history.into_iter().peekable();
@@ -351,6 +382,14 @@ mod math {
             let mut last = f64::NAN;
             for (t, &date) in p.dates.iter().enumerate() {
                 let k = t * cols + i;
+                if let Some(windows) = windows
+                    && let Some(&(_, _, sector, industry)) = windows
+                        .iter()
+                        .find(|(from, to, _, _)| *from <= date && to.is_none_or(|d| date < d))
+                {
+                    p.sector_group[k] = Some(sector);
+                    p.industry_group[k] = Some(industry);
+                }
                 p.last_adj_close[k] = last;
                 while history.peek().is_some_and(|a| a.ex_date <= date) {
                     factor =

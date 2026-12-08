@@ -1,0 +1,15 @@
+[params]
+w = 0.318108
+delta_w = 2
+decay1_w = 8
+adv_w = 180
+sum_w = 37
+corr_w = 13
+decay2_w = 12
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(cs_ind_neutralize_industry(close), delta_w), decay1_w))"
+p = "vwap * w + open * (1.0 - w)"
+a = "ts_mean(ts_mean(amount, adv_w), sum_w) * 37.0"
+t2 = "cs_rank(ts_decay_linear(ts_corr(p, a, corr_w), decay2_w))"
+output = "-(t1 - t2)"

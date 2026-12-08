@@ -1,0 +1,2 @@
+[steps]
+output = "(close + high + low) / 3.0"

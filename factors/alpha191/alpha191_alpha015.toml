@@ -1,0 +1,5 @@
+[params]
+delay_window = 1
+
+[steps]
+output = "open / ts_delay(close, delay_window) - 1.0"

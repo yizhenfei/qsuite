@@ -1,0 +1,13 @@
+[params]
+delta_w = 5
+min1_w = 2
+min2_w = 5
+delay_w = 6
+rank_w = 5
+
+[steps]
+returns = "ts_ret(close, 1)"
+inner = "ts_min(cs_rank(cs_rank(-cs_rank(ts_delta(close, delta_w)))), min1_w)"
+t1 = "ts_min(cs_rank(cs_rank(cs_scale(log1p(inner - 1.0)))), min2_w)"
+t2 = "ts_rank(ts_delay(-returns, delay_w), rank_w)"
+output = "t1 + t2"

@@ -1,0 +1,10 @@
+[params]
+hl_window = 6
+sma_n = 9
+sma_m = 1
+
+[steps]
+hi = "ts_max(high, hl_window)"
+lo = "ts_min(low, hl_window)"
+rsv = "((hi - close) / (hi - lo)) * 100.0"
+output = "ts_sma(rsv, sma_n, sma_m)"

@@ -1,0 +1,8 @@
+[params]
+vol_delta_window = 1
+corr_window = 6
+
+[steps]
+log_vol_delta = "log1p(volume / ts_delay(volume, vol_delta_window) - 1.0)"
+intraday_ret = "(close - open) / open"
+output = "-ts_corr(cs_rank(log_vol_delta), cs_rank(intraday_ret), corr_window)"

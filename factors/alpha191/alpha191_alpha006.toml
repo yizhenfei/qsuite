@@ -1,0 +1,7 @@
+[params]
+delta_window = 4
+
+[steps]
+d_price = "ts_delta(open * 0.85 + high * 0.15, delta_window)"
+sgn = "where(d_price > 0, 1.0, where(d_price < 0, -1.0, 0.0))"
+output = "-cs_rank(sgn)"

@@ -1,0 +1,12 @@
+[params]
+sma1_n = 61
+ma_window = 20
+sma2_n = 60
+sma_m = 2
+
+[steps]
+ret = "ts_ret(close, 1)"
+ema_ret = "ts_sma(ret, sma1_n, sma_m)"
+dev = "ret - ema_ret"
+resid = "ret - dev"
+output = "(ts_mean(dev, ma_window) * dev) / ts_sma(resid * resid, sma2_n, sma_m)"

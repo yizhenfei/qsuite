@@ -1,0 +1,16 @@
+[params]
+di_window = 14
+ma_window = 6
+
+[steps]
+pc = "ts_delay(close, 1)"
+hd = "high - ts_delay(high, 1)"
+ld = "ts_delay(low, 1) - low"
+tr = "max(max(high - low, abs(high - pc)), abs(low - pc))"
+sum_tr = "ts_mean(tr, di_window) * 14.0"
+dm_minus = "ts_mean(where((ld > 0) && (ld > hd), ld, 0.0), di_window) * 14.0"
+dm_plus = "ts_mean(where((hd > 0) && (hd > ld), hd, 0.0), di_window) * 14.0"
+di_minus = "(dm_minus / sum_tr) * 100.0"
+di_plus = "(dm_plus / sum_tr) * 100.0"
+dx = "(abs(di_minus - di_plus) / (di_minus + di_plus)) * 100.0"
+output = "ts_mean(dx, ma_window)"

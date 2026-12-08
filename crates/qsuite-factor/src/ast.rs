@@ -149,6 +149,12 @@ define_ops!(
     (CsRank, "cs_rank", 1),
     (CsZscore, "cs_zscore", 1),
     (CsScale, "cs_scale", 1),
+    (TsArgMax, "ts_argmax", 2),
+    (TsArgMin, "ts_argmin", 2),
+    (TsProduct, "ts_product", 2),
+    (CsIndNeutralizeSector, "cs_ind_neutralize_sector", 1),
+    (CsIndNeutralizeIndustry, "cs_ind_neutralize_industry", 1),
+    (TsSma, "ts_sma", 3),
 );
 
 /// Abstract syntax tree node annotated with byte offset in the step expression.

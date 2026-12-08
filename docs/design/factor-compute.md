@@ -10,7 +10,7 @@
 
 `qsuite-factor` 负责将声明式因子定义在本地历史行情上求值为每日每只证券的截面因子分值面板，供[因子评测设计](factor-eval.md)、[因子存储与命令行工具 qfactor 设计](factor-store.md)及后续多因子选股策略共用：
 
-- **数据输入范围**：仅读取[回测历史数据结构设计](backtest-data.md)中的行情与证券历史表（`TradingCalendar`、`SecurityInfo`、`DailyBar`、`CorporateAction`、`IndexDailyBar`、`IndexConstituent`），覆盖日线量价、除权事件、涨跌停与风险状态及宽基指数行情，不引入财报或分钟线数据。
+- **数据输入范围**：仅读取[回测历史数据结构设计](backtest-data.md)中的行情、行业与证券历史表（`TradingCalendar`、`SecurityInfo`、`SecurityIndustry`、`DailyBar`、`CorporateAction`、`IndexDailyBar`、`IndexConstituent`），覆盖日线量价、除权事件、申万一/二级行业归属、涨跌停与风险状态及宽基指数行情，不引入财报或分钟线数据。
 - **观察时点与因果边界**：每个交易日 $T$ 的因子求值对应当日**收盘后**观察时点，公式引用的当日 `close`、`high`、`vwap` 等均为 $T$ 日已收盘的确定历史事实；产出的因子分值仅用于下一交易日 $T+1$ 及之后的交易执行与远期收益统计，避免同日成交未来函数。
 - **职责边界**：仅负责面板加载、表达式解析、静态类型检查、预热窗口推导与向量化算子求值；不涉及目标持仓构建、订单撮合或绩效统计。
 - **浮点隔离边界**：仅依赖 `qsuite-core` 与 `qsuite-store`。由于算子包含对数、开方、标准差与相关系数等连续统计运算，仅在 `qsuite-factor` 内部的面板算子计算子模块显式声明 `#[allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]` 使用 `f64`，不影响其他包的十进制精确算术约束。
@@ -71,7 +71,7 @@ output       = "-cs_rank(pressure)"
 
 面板连续量价对公式语义采用**观察日动态前复权**而非全区间静态前复权：静态前复权以区间结束日往前倒推，既隐含未来除权信息、每次新除权均需重写全部历史，又会使长期高分红证券在早年被压缩至极小值（引发精度丢失，按减法前复权甚至会出现负价格）。
 
-[回测历史数据结构设计](backtest-data.md)定义的观察日 $T$ 动态前复权价与成交量分别为 $P_{\text{dyn\_fwd}}(t; T) = P_{\text{raw}}(t) \cdot F(t) / F(T)$ 与 $V_{\text{dyn\_fwd}}(t; T) = V_{\text{raw}}(t) \cdot F(T) / F(t)$。对于任意历史日 $t \le T$，累计后复权因子 $F(t)$ 仅由截至 $t$ 已生效的 `CorporateAction` 递推得出，不含未来信息。由于 `qsuite-factor` 中所有保持 `AdjPrice` / `AdjVolume` 类型的算子（加减、极值、数乘/数除、`where`、`ts_delay`、`ts_delta`、`ts_mean`、`ts_std`、`ts_max`、`ts_min`、`ts_decay_linear`）均对正实数缩放满足严格齐次性，引擎只需在加载时按累计后复权 $P_{\text{raw}}(t) \times F(t)$、$V_{\text{raw}}(t) / F(t)$ 存算一次并记录面板 `adj_factor`（$F_i(t)$）：
+[回测历史数据结构设计](backtest-data.md)定义的观察日 $T$ 动态前复权价与成交量分别为 $P_{\text{dyn\_fwd}}(t; T) = P_{\text{raw}}(t) \cdot F(t) / F(T)$ 与 $V_{\text{dyn\_fwd}}(t; T) = V_{\text{raw}}(t) \cdot F(T) / F(t)$。对于任意历史日 $t \le T$，累计后复权因子 $F(t)$ 仅由截至 $t$ 已生效的 `CorporateAction` 递推得出，不含未来信息。由于 `qsuite-factor` 中所有保持 `AdjPrice` / `AdjVolume` 类型的算子（加减、极值、数乘/数除、`where`、`ts_delay`、`ts_delta`、`ts_mean`、`ts_std`、`ts_max`、`ts_min`、`ts_decay_linear`、`ts_sma`）均对正实数缩放满足严格齐次性，引擎只需在加载时按累计后复权 $P_{\text{raw}}(t) \times F(t)$、$V_{\text{raw}}(t) / F(t)$ 存算一次并记录面板 `adj_factor`（$F_i(t)$）：
 
 - 凡通过同类型比值、收益率、`ts_rank` 或 `ts_corr` 转为 `Number` 的分支，分子与分母中的单票常数 $F_i(T)$ 自动消去；
 - 凡将 `AdjPrice` / `AdjVolume` 传入截面算子（`cs_rank`、`cs_zscore`、`cs_scale`）或作为最终 `output` 输出时，执行器在观察日 $T$ 自动对 `AdjPrice` 除以 $F_i(T)$、对 `AdjVolume` 乘以 $F_i(T)$，以 $O(N)$ 行级开销精确还原为观察日动态前复权尺度，与逐日重算历史窗口完全一致且无未来函数。
@@ -87,7 +87,7 @@ output       = "-cs_rank(pressure)"
 
 1. **叶节点**（内置数据字段、字面量常量、`[params]` 参数）：$\text{warmup} = 0$；
 2. **逐元素、条件与截面算子节点**：$\text{warmup}(\text{node}) = \max_k \text{warmup}(\text{child}_k)$；
-3. **时序算子节点**（窗口或平移步长为 $d$）：$\text{warmup}(\text{node}) = \max_k \text{warmup}(\text{child}_k) + d$。
+3. **时序算子节点**：常规滚动或平移算子（窗口或步长为 $d$）满足 $\text{warmup}(\text{node}) = \max_k \text{warmup}(\text{child}_k) + d$；递推指数平滑算子 `ts_sma(x, n, m)` 在 $m = n$ 时不增加预热期，否则增加 $\min(\lceil 5n / m \rceil, 252)$ 个交易日（确保初始状态衰减至 $e^{-5} < 0.7\%$ 以下）。
 
 最终所需预热交易日数为 $W = \text{warmup}(\text{output})$。数据加载时的日期裁剪规则：
 
@@ -135,7 +135,7 @@ output       = "-cs_rank(pressure)"
    - `mul(x, y)`：要求至少一侧值类型为 `Number`，另一侧为任意数值类型 `U`，输出值类型为 `U`；
    - `safe_div(x, y)`：当 `x` 与 `y` 为相同数值类型 `U` 时输出 `Number`；当 `x` 为数值类型 `U`、`y` 为 `Number` 时输出 `U`；其余组合（如 `Number / AdjPrice` 或 `AdjPrice / AdjVolume`）报错拦截。
 5. **非线性数学函数约束**：`sign`、`log1p`、`sqrt`、`power` 仅接受 `Number` 输入并输出 `Number`。对带单位字段应用非线性变换前，须先转为无单位比值（如 `log1p(amount / ts_mean(amount, 20))`）。
-6. **时序窗口期约束**：所有 `ts_*` 算子的窗口长度参数 `d` 必须是整数字面量或 `[params]` 中定义的整数参数，且取值落在 `1..=252` 内；输入数据形态须为 `Panel` 或 `Series`。
+6. **时序窗口期约束**：所有 `ts_*` 算子的窗口长度参数 `d`（或 `ts_sma(x, n, m)` 的 `n`）必须是整数字面量或 `[params]` 中定义的整数参数，且取值落在 `1..=252` 内；`ts_sma(x, n, m)` 的平滑权重分子 `m` 须为整数字面量或整数参数且满足 `1 <= m <= n`；输入数据形态须为 `Panel` 或 `Series`。
 7. **最终输出约束**：最后一步 `output` 的推导类型必须为数值型 `Panel`（`Number`、`AdjPrice`、`AdjVolume`、`RawPrice` 或 `Amount`，不含 `Bool`、`Scalar` 与 `Series`）；当 `output` 为 `AdjPrice` 或 `AdjVolume` 时，在评测区间切片输出前自动按观察日 $F_i(T)$ 还原为动态前复权尺度。
 
 ## 5. 算子定义与顺序求值
@@ -149,9 +149,9 @@ output       = "-cs_rank(pressure)"
 | 逐元素算术 | `add(x, y)`, `sub(x, y)`, `mul(x, y)`, `safe_div(x, y)`, `neg(x)`, `abs(x)`, `max(x, y)`, `min(x, y)`, `clip(x, lo, hi)` | 任一输入为 `NaN` 则输出 `NaN`；`safe_div(x, y)` 在 `\|y\| <= 1e-12` 时输出 `NaN`；`clip` 要求 `lo <= hi`。 |
 | 逐元素非线性 | `sign(x)`, `log1p(x)`, `sqrt(x)`, `power(x, p)` | 输入输出均为 `Number`。`sign` 对正、负、零分别返回 `1.0`、`-1.0`、`0.0`；`log1p(x)` 在 `x <= -1.0` 时输出 `NaN`；`sqrt(x)` 在 `x < 0.0` 时输出 `NaN`；`power(x, p)` 按有符号幂 $\text{sign}(x) \cdot \|x\|^p$ 计算（`x = 0` 且 `p <= 0` 时输出 `NaN`）。 |
 | 比较与条件 | `gt(x, y)`, `ge(x, y)`, `lt(x, y)`, `le(x, y)`, `and(a, b)`, `or(a, b)`, `not(a)`, `where(cond, t_val, f_val)` | 比较要求 `x`、`y` 为相同数值类型，任一侧为 `NaN` 时产出 `Missing`；`where` 在 `cond` 为 `Missing` 时输出 `NaN`，否则按布尔真假返回 `t_val` 或 `f_val`。 |
-| 时序平移与聚合 | `ts_delay(x, d)`, `ts_delta(x, d)`, `ts_mean(x, d)`, `ts_std(x, d)`, `ts_max(x, d)`, `ts_min(x, d)`, `ts_decay_linear(x, d)` | 输出保持输入数值类型，仅沿过去 `[t - d + 1, t]` 自然交易日回溯（`ts_delay` 与 `ts_delta` 取 `t - d`）。若当日 `x[t]` 为 `NaN`（如停牌），输出置 `NaN`；滚动聚合要求窗口内非 `NaN` 样本数不少于 `ceil(0.6 * d)`（`ts_std` 为无偏样本标准差且有效样本不少于 `3`），`ts_decay_linear` 对窗口内有效样本按距今越近权重线性递增归一化加权。 |
-| 时序归一化 | `ts_ret(x, d)`, `ts_rank(x, d)`, `ts_corr(x, y, d)` | 输出均为 `Number`。`ts_ret(x, d) = x[t] / x[t - d] - 1.0`（`x[t - d] <= 0.0` 或缺失时置 `NaN`）；`ts_rank` 返回 `x[t]` 在窗口有效样本中的分位排名 `[0.0, 1.0]`（并列值取平均名次，窗口有效样本全部相等时返回 `0.5`）；`ts_corr` 允许 `x`、`y` 为不同数值类型，要求有效配对样本数不少于 `max(3, ceil(0.6 * d))` 且两侧样本方差均大于 `1e-24`。 |
-| 截面算子 | `cs_rank(x)`, `cs_zscore(x)`, `cs_scale(x)` | 要求 `x` 数据形态为 `Panel` 且为任意数值类型（`Number`、`RawPrice`、`Amount`、`AdjPrice` 或 `AdjVolume`）；输出均为 `(Panel, Number)`。当输入为 `AdjPrice` 或 `AdjVolume` 时，在观察日 $T$ 先逐元素除以/乘以当日累计后复权因子 $F_i(T)$ 还原为动态前复权尺度后再计算截面统计。求值时绑定调用方传入的当日评估股票池掩码 `UniverseMask`（`T × N` 布尔矩阵）：池外位置及 `x` 为 `NaN` 的位置直接输出 `NaN`，不计入截面统计样本；当日有效样本少于 `2` 时整行输出 `NaN`（`cs_zscore` 在有效样本少于 `2` 或标准差 `<= 1e-12` 时置 `0.0`）。`cs_rank` 将有效样本映射至 `[0.0, 1.0]`（并列取平均名次）；`cs_zscore` 先按截面中位数 $\pm 3 \times 1.4826 \times \text{MAD}$ 缩尾去极值，再减均值除以标准差；`cs_scale` 按 $\sum \|x_i\| = 1$ 缩放。 |
+| 时序平移与聚合 | `ts_delay(x, d)`, `ts_delta(x, d)`, `ts_mean(x, d)`, `ts_std(x, d)`, `ts_max(x, d)`, `ts_min(x, d)`, `ts_decay_linear(x, d)`, `ts_product(x, d)`, `ts_sma(x, n, m)` | 除 `ts_product` 仅接受 `Number` 并输出 `Number` 外，其余输出保持输入数值类型。常规滚动算子仅沿过去 `[t - d + 1, t]` 自然交易日回溯（`ts_delay` 与 `ts_delta` 取 `t - d`）；若当日 `x[t]` 为 `NaN`（如停牌），输出置 `NaN`；滚动聚合要求窗口内非 `NaN` 样本数不少于 `ceil(0.6 * d)`（`ts_std` 为无偏样本标准差且有效样本不少于 `2`），`ts_decay_linear` 对窗口内有效样本按距今越近权重线性递增归一化加权，`ts_product` 计算窗口内有效样本连乘积（溢出置 `NaN`）。`ts_sma(x, n, m)` 为通达信/国泰君安口径递推平滑 $Y_t = Y_{t-1} + \frac{m}{n}(X_t - Y_{t-1})$（`1 <= m <= n <= 252`），按单只证券时间轴 $O(T)$ 递推：以首个有限样本初始化 $Y_{t_0} = X_{t_0}$；当日 `x[t]` 为 `NaN`（停牌）时当日输出 `NaN` 并保留前序递推状态供复牌日续算。 |
+| 时序归一化与极值位置 | `ts_ret(x, d)`, `ts_rank(x, d)`, `ts_argmax(x, d)`, `ts_argmin(x, d)`, `ts_corr(x, y, d)` | 输出均为 `Number`。`ts_ret(x, d) = x[t] / x[t - d] - 1.0`（`x[t - d] <= 0.0` 或缺失时置 `NaN`）；`ts_rank` 返回 `x[t]` 在窗口有效样本中的分位排名 `[0.0, 1.0]`（并列值取平均名次，窗口有效样本全部相等时返回 `0.5`）；`ts_argmax` / `ts_argmin` 返回窗口 `[t - d + 1, t]` 内最大值/最小值首次出现的 1-based 相对位置（`1.0 ..= d`）；`ts_corr` 允许 `x`、`y` 为不同数值类型，要求有效配对样本数不少于 `max(2, ceil(0.6 * d))` 且两侧样本方差均大于 `1e-24`。 |
+| 截面算子 | `cs_rank(x)`, `cs_zscore(x)`, `cs_scale(x)`, `cs_ind_neutralize_sector(x)`, `cs_ind_neutralize_industry(x)` | 要求 `x` 数据形态为 `Panel` 且为任意数值类型（`Number`、`RawPrice`、`Amount`、`AdjPrice` 或 `AdjVolume`）；输出均为 `(Panel, Number)`。当输入为 `AdjPrice` 或 `AdjVolume` 时，在观察日 $T$ 先逐元素除以/乘以当日累计后复权因子 $F_i(T)$ 还原为动态前复权尺度后再计算截面统计。求值时绑定调用方传入的当日评估股票池掩码 `UniverseMask`（`T × N` 布尔矩阵）：池外位置及 `x` 为 `NaN` 的位置直接输出 `NaN`，不计入截面统计样本；当日有效样本少于 `2` 时整行输出 `NaN`（`cs_zscore` 在有效样本少于 `2` 或标准差 `<= 1e-12` 时置 `0.0`）。`cs_rank` 将有效样本映射至 `[0.0, 1.0]`（并列取平均名次）；`cs_zscore` 先按截面中位数 $\pm 3 \times 1.4826 \times \text{MAD}$ 缩尾去极值，再减均值除以标准差；`cs_scale` 按 $\sum \|x_i\| = 1$ 缩放；`cs_ind_neutralize_sector` / `cs_ind_neutralize_industry` 分别按观察日 Point-in-Time 申万一级/申万二级行业分组去均值（无行业归属置 `NaN`，组内有效样本不足 `2` 只时该组置 `0.0`）。 |
 
 ### 5.2 分步顺序求值与缓冲区复用
 

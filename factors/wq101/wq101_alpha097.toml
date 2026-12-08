@@ -1,0 +1,18 @@
+[params]
+w = 0.721001
+delta_w = 3
+decay1_w = 20
+low_rank_w = 7
+adv_w = 60
+adv_rank_w = 17
+corr_w = 4
+rank1_w = 18
+decay2_w = 15
+rank2_w = 6
+
+[steps]
+p = "low * w + vwap * (1.0 - w)"
+t1 = "cs_rank(ts_decay_linear(ts_delta(cs_ind_neutralize_industry(p), delta_w), decay1_w))"
+c2 = "ts_corr(ts_rank(low, low_rank_w), ts_rank(ts_mean(amount, adv_w), adv_rank_w), corr_w)"
+t2 = "ts_rank(ts_decay_linear(ts_rank(c2, rank1_w), decay2_w), rank2_w)"
+output = "-(t1 - t2)"

@@ -1,0 +1,12 @@
+[params]
+min_window = 12
+sum_window = 19
+adv_window = 40
+corr_window = 13
+
+[steps]
+lhs = "cs_rank(open - ts_min(open, min_window))"
+mid_sum = "ts_mean((high + low) / 2.0, sum_window) * 19.0"
+vol_sum = "ts_mean(ts_mean(volume, adv_window), sum_window) * 19.0"
+rhs = "cs_rank(power(cs_rank(ts_corr(mid_sum, vol_sum, corr_window)), 5))"
+output = "where(lhs < rhs, 1.0, 0.0)"

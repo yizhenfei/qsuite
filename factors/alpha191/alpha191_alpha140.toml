@@ -1,0 +1,14 @@
+[params]
+decay1_window = 8
+close_rank_window = 8
+adv_window = 60
+adv_rank_window = 20
+corr_window = 8
+decay2_window = 7
+outer_rank_window = 3
+
+[steps]
+t1 = "cs_rank(ts_decay_linear((cs_rank(open) + cs_rank(low)) - (cs_rank(high) + cs_rank(close)), decay1_window))"
+c = "ts_corr(ts_rank(close, close_rank_window), ts_rank(ts_mean(volume, adv_window), adv_rank_window), corr_window)"
+t2 = "ts_rank(ts_decay_linear(c, decay2_window), outer_rank_window)"
+output = "min(t1, t2)"

@@ -1,0 +1,11 @@
+[params]
+inner_n = 9
+short_ma = 12
+long_ma = 26
+outer_n = 10
+sma_m = 1
+
+[steps]
+base = "ts_delay(ts_sma(close - ts_delay(close, 1), inner_n, sma_m), 1)"
+diff = "ts_mean(base, short_ma) - ts_mean(base, long_ma)"
+output = "ts_sma(diff, outer_n, sma_m)"

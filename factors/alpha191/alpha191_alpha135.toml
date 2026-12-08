@@ -1,0 +1,8 @@
+[params]
+lag_window = 20
+sma_n = 20
+sma_m = 1
+
+[steps]
+ratio = "ts_delay(close / ts_delay(close, lag_window), 1)"
+output = "ts_sma(ratio, sma_n, sma_m)"

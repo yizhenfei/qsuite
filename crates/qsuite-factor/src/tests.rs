@@ -76,6 +76,72 @@ fn canonical_hash_and_parameter_warmup() {
     assert!(check_factor(&invalid).is_err());
 }
 
+#[test]
+fn ts_sma_preserves_input_type_and_calculates_warmup() {
+    for (expr, value_type, warmup) in [
+        ("ts_sma(close, 20, 1)", ValueType::AdjPrice, 100),
+        ("ts_sma(close, 13, 2)", ValueType::AdjPrice, 33),
+        ("ts_sma(close, 5, 5)", ValueType::AdjPrice, 0),
+        ("ts_sma(raw_close, 252, 1)", ValueType::RawPrice, 252),
+        ("ts_sma(volume, 5, 1)", ValueType::AdjVolume, 25),
+        ("ts_sma(amount, 5, 1)", ValueType::Amount, 25),
+        ("ts_sma(list_days, 5, 1)", ValueType::Number, 25),
+    ] {
+        let checked = check_factor(&formula(expr)).unwrap();
+        assert_eq!(checked.output_type.shape, Shape::Panel, "{expr}");
+        assert_eq!(checked.output_type.value_type, value_type, "{expr}");
+        assert_eq!(checked.warmup_days, warmup, "{expr}");
+    }
+
+    let spec = FactorSpec::parse_toml(
+        "[steps]\nsmooth = 'ts_sma(bench_close, 6, 1)'\noutput = 'close + smooth'",
+    )
+    .unwrap();
+    let checked = check_factor(&spec).unwrap();
+    assert_eq!(
+        checked.step_types[0].1,
+        ExprType {
+            shape: Shape::Series,
+            value_type: ValueType::AdjPrice,
+        }
+    );
+    assert_eq!(checked.warmup_days, 30);
+
+    let spec =
+        FactorSpec::parse_toml("[params]\nn = 13\nm = 2\n[steps]\noutput = 'ts_sma(close, n, m)'")
+            .unwrap();
+    assert_eq!(check_factor(&spec).unwrap().warmup_days, 33);
+}
+
+#[test]
+fn ts_sma_rejects_invalid_data_and_parameters() {
+    let input = "ts_sma input requires a numeric series or panel";
+    let window = "ts_sma window n requires an integer literal or parameter in 1..=252";
+    let weight = "ts_sma weight m requires an integer literal or parameter in 1..=n";
+    for (expr, expected) in [
+        ("ts_sma(close, 5, 6)", weight),
+        ("ts_sma(close, 5, 0)", weight),
+        ("ts_sma(close, 0, 1)", window),
+        ("ts_sma(close, 253, 1)", window),
+        ("ts_sma(close, 5.0, 1)", window),
+        ("ts_sma(close, 5, 1.0)", weight),
+        ("ts_sma(close, 5, fractional)", weight),
+        ("ts_sma(close, alias, 1)", window),
+        ("ts_sma(1.0, 5, 1)", input),
+        ("ts_sma(is_st, 5, 1)", input),
+    ] {
+        let spec = FactorSpec::parse_toml(&format!(
+            "[params]\nfractional = 1.0\n[steps]\nalias = '5'\nbad = '{expr}'\noutput = 'close'"
+        ))
+        .unwrap();
+        assert!(
+            matches!(check_factor(&spec), Err(FactorError::TypeError { step, message, .. })
+                if step == "bad" && message == expected),
+            "{expr}"
+        );
+    }
+}
+
 struct FixtureDir(std::path::PathBuf);
 impl Drop for FixtureDir {
     fn drop(&mut self) {
@@ -243,6 +309,8 @@ fn market_panel_and_point_in_time_returns() {
     let p = MarketPanel::load(store, dates[1], dates[5], 20, None).unwrap();
     assert_eq!(p.eval_start_idx, 1);
     assert_eq!(p.securities.len(), 3);
+    assert_eq!(p.sector_group, vec![None; dates.len() * 3]);
+    assert_eq!(p.industry_group, vec![None; dates.len() * 3]);
     assert!(p.bench_close[5].is_nan());
     let col = |id| {
         p.securities
@@ -440,4 +508,158 @@ fn observation_day_forward_adjustment_at_expression_boundaries() {
     let spreads = evaluate("cs_scale(vwap - close)");
     assert_close(spreads[split + a], 0.4);
     assert_close(spreads[split + b], 0.6);
+}
+
+#[test]
+#[allow(clippy::float_arithmetic)]
+fn ts_sma_matches_observation_day_forward_adjusted_prices_and_ranks() {
+    let fixture = market_fixture();
+    let expr = "ts_sma(close, 3, 1)";
+    let checked = check_factor(&formula(expr)).unwrap();
+    let panel = MarketPanel::load(
+        &fixture.store,
+        fixture.dates[1],
+        fixture.dates[5],
+        checked.warmup_days,
+        None,
+    )
+    .unwrap();
+    let universe = UniverseMask::all_trading(&panel);
+    let smooth = evaluate_on_panel(&checked, &panel, &universe).unwrap();
+    let ranked = evaluate_on_panel(
+        &check_factor(&formula(&format!("cs_rank({expr})"))).unwrap(),
+        &panel,
+        &universe,
+    )
+    .unwrap();
+    assert_eq!(smooth.dates, fixture.dates[1..]);
+    assert_eq!(ranked.dates, smooth.dates);
+
+    let factors = [[1., 1., 2., 2., 2.5, 2.5], [1.; 6], [1.; 6]];
+    let width = panel.securities.len();
+    for t in 1..fixture.dates.len() {
+        let mut expected = vec![f64::NAN; width];
+        for (col, security) in panel.securities.iter().enumerate() {
+            let s = fixture
+                .ids
+                .iter()
+                .position(|&id| id == security.security_id)
+                .unwrap();
+            let mut state = None;
+            for day in 0..=t {
+                if (s == 1 && matches!(day, 3 | 5)) || (s == 2 && day == 0) {
+                    continue;
+                }
+                let price = f64::from(fixture.closes[s][day]) * factors[s][day] / factors[s][t];
+                let next = state.map_or(price, |prev| prev + (price - prev) / 3.0);
+                state = Some(next);
+                if day == t {
+                    expected[col] = next;
+                }
+            }
+        }
+        let mut expected_ranks = vec![f64::NAN; width];
+        ops::cross(Op::CsRank, &expected, universe.row(t), &mut expected_ranks);
+        let range = (t - 1) * width..t * width;
+        for (actual, expected) in smooth.values[range.clone()]
+            .iter()
+            .zip(expected)
+            .chain(ranked.values[range].iter().zip(expected_ranks))
+        {
+            if expected.is_nan() {
+                assert!(actual.is_nan(), "day {t}: {actual} should be NaN");
+            } else {
+                assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "day {t}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::float_arithmetic)]
+fn rolling_extrema_and_product_in_factor_expressions() {
+    assert!(matches!(
+        check_factor(&formula("ts_product(close, 2)")),
+        Err(FactorError::TypeError { message, .. })
+            if message == "ts_product requires dimensionless Number input"
+    ));
+
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let panel = MarketPanel::load(&fixture.store, dates[2], dates[2], 2, None).unwrap();
+    let universe = UniverseMask::all_trading(&panel);
+    let a = panel
+        .securities
+        .iter()
+        .position(|s| s.security_id == fixture.ids[0])
+        .unwrap();
+    for (expr, expected) in [
+        ("ts_argmax(close, 2)", 2.),
+        ("ts_argmin(close, 2)", 1.),
+        ("ts_argmax(list_days, 2)", 2.),
+        ("ts_argmin(list_days, 2)", 1.),
+        ("ts_product(ts_ret(close, 1) + 1.0, 2)", 24. / 18.),
+    ] {
+        let checked = check_factor(&formula(expr)).unwrap();
+        assert_eq!(checked.output_type.value_type, ValueType::Number);
+        let output = evaluate_on_panel(&checked, &panel, &universe).unwrap();
+        assert!((output.values[a] - expected).abs() < 1e-12, "{expr}");
+    }
+}
+
+#[test]
+fn industry_neutralization_uses_point_in_time_groups_and_adjustment() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let [first, second, etf, _] = fixture.ids;
+    let assignment = |security_id, in_date, out_date, industry: &str| SecurityIndustry {
+        security_id,
+        in_date,
+        out_date,
+        sector: "Shared".into(),
+        industry: industry.into(),
+    };
+    fixture
+        .store
+        .publish_security_industry(&[
+            assignment(first, dates[0], Some(dates[2]), "Original"),
+            assignment(first, dates[2], None, "New"),
+            assignment(second, dates[0], None, "Original"),
+        ])
+        .unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[1], dates[3], 1, None).unwrap();
+    let universe = UniverseMask::all_trading(&panel);
+    let evaluate = |expr| {
+        let checked = check_factor(&formula(expr)).unwrap();
+        assert_eq!(checked.output_type.value_type, ValueType::Number);
+        evaluate_on_panel(&checked, &panel, &universe).unwrap()
+    };
+    let assert_row = |output: &FactorOutput, date, expected: [Option<f64>; 3]| {
+        let row = output.dates.iter().position(|&d| d == date).unwrap();
+        let width = output.securities.len();
+        for (id, expected) in [first, second, etf].into_iter().zip(expected) {
+            let col = output.securities.iter().position(|&s| s == id).unwrap();
+            let value = output.values[row * width + col];
+            if let Some(expected) = expected {
+                assert_eq!(value.to_bits(), expected.to_bits());
+            } else {
+                assert!(value.is_nan());
+            }
+        }
+    };
+
+    let sector = evaluate("cs_ind_neutralize_sector(close)");
+    assert_row(&sector, dates[1], [Some(1.5), Some(-1.5), None]);
+    assert_row(&sector, dates[2], [Some(-4.), Some(4.), None]);
+    assert_row(&sector, dates[3], [Some(0.), None, None]);
+
+    let industry = evaluate("cs_ind_neutralize_industry(close)");
+    assert_row(&industry, dates[1], [Some(1.5), Some(-1.5), None]);
+    assert_row(&industry, dates[2], [Some(0.), Some(0.), None]);
+
+    let delta = evaluate("cs_ind_neutralize_sector(ts_delta(close, 1))");
+    assert_row(&delta, dates[2], [Some(-0.5), Some(0.5), None]);
 }

@@ -1,0 +1,6 @@
+[params]
+sum_window = 20
+
+[steps]
+clv_vol = "(((close - low) - (high - close)) / (high - low)) * volume"
+output = "ts_mean(clv_vol, sum_window) * 20.0"

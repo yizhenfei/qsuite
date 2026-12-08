@@ -1,0 +1,17 @@
+[params]
+adv1_w = 5
+sum_w = 26
+corr1_w = 4
+decay1_w = 7
+adv2_w = 15
+corr2_w = 20
+argmin_w = 8
+rank_w = 6
+decay2_w = 8
+
+[steps]
+adv_sum = "ts_mean(ts_mean(amount, adv1_w), sum_w) * 26.0"
+t1 = "cs_rank(ts_decay_linear(ts_corr(vwap, adv_sum, corr1_w), decay1_w))"
+c2 = "ts_corr(cs_rank(open), cs_rank(ts_mean(amount, adv2_w)), corr2_w)"
+t2 = "cs_rank(ts_decay_linear(ts_rank(ts_argmin(c2, argmin_w), rank_w), decay2_w))"
+output = "t1 - t2"

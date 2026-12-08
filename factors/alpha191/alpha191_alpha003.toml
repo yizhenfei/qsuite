@@ -1,0 +1,9 @@
+[params]
+sum_window = 6
+
+[steps]
+prev_close = "ts_delay(close, 1)"
+up_term = "close - min(low, prev_close)"
+down_term = "close - max(high, prev_close)"
+term = "where(close > prev_close, up_term, where(close < prev_close, down_term, 0.0))"
+output = "ts_mean(term, sum_window) * 6.0"

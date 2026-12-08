@@ -1,0 +1,12 @@
+[params]
+w = 0.868128
+delta_w = 4
+adv_w = 10
+corr_w = 5
+rank_w = 5
+
+[steps]
+p = "open * w + high * (1.0 - w)"
+lhs = "cs_rank(sign(ts_delta(cs_ind_neutralize_industry(p), delta_w)))"
+rhs = "ts_rank(ts_corr(high, ts_mean(amount, adv_w), corr_w), rank_w)"
+output = "-power(lhs, rhs)"

@@ -1,0 +1,13 @@
+[params]
+w = 0.60733
+delta_w = 1
+vwap_rank_w = 3
+adv_w = 150
+adv_rank_w = 9
+corr_w = 14
+
+[steps]
+p = "close * w + open * (1.0 - w)"
+lhs = "cs_rank(ts_delta(cs_ind_neutralize_sector(p), delta_w))"
+rhs = "cs_rank(ts_corr(ts_rank(vwap, vwap_rank_w), ts_rank(ts_mean(amount, adv_w), adv_rank_w), corr_w))"
+output = "where(lhs < rhs, 1.0, 0.0)"

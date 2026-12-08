@@ -1,0 +1,13 @@
+[params]
+adv_w = 10
+sum_w = 49
+corr1_w = 8
+prod_w = 14
+corr2_w = 5
+
+[steps]
+adv_sum = "ts_mean(ts_mean(amount, adv_w), sum_w) * 49.0"
+p = "ts_product(cs_rank(power(cs_rank(ts_corr(vwap, adv_sum, corr1_w)), 4)), prod_w)"
+lhs = "cs_rank(log1p(p - 1.0))"
+rhs = "cs_rank(ts_corr(cs_rank(vwap), cs_rank(volume), corr2_w))"
+output = "where(lhs < rhs, -1.0, 0.0)"

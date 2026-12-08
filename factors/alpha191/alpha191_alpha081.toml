@@ -1,0 +1,6 @@
+[params]
+sma_n = 21
+sma_m = 2
+
+[steps]
+output = "ts_sma(volume, sma_n, sma_m)"

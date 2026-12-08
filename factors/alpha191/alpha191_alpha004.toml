@@ -1,0 +1,11 @@
+[params]
+long_window = 8
+short_window = 2
+vol_window = 20
+
+[steps]
+ma8 = "ts_mean(close, long_window)"
+sd8 = "ts_std(close, long_window)"
+ma2 = "ts_mean(close, short_window)"
+vol_ratio = "volume / ts_mean(volume, vol_window)"
+output = "where((ma8 + sd8) < ma2, -1.0, where(ma2 < (ma8 - sd8), 1.0, where(vol_ratio >= 1.0, 1.0, -1.0)))"

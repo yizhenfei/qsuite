@@ -1,0 +1,7 @@
+[params]
+delta_window = 3
+corr_window = 10
+
+[steps]
+ret = "ts_ret(close, 1)"
+output = "(-cs_rank(ts_delta(ret, delta_window))) * ts_corr(open, volume, corr_window)"

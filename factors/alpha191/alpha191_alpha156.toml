@@ -1,0 +1,11 @@
+[params]
+delta1_window = 5
+decay1_window = 3
+delta2_window = 2
+decay2_window = 3
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(vwap, delta1_window), decay1_window))"
+mix = "open * 0.15 + low * 0.85"
+t2 = "cs_rank(ts_decay_linear(-(ts_delta(mix, delta2_window) / mix), decay2_window))"
+output = "-max(t1, t2)"

@@ -1,0 +1,9 @@
+[params]
+max_window = 5
+adv_window = 40
+corr_window = 5
+
+[steps]
+t1 = "cs_rank(close - ts_max(close, max_window))"
+t2 = "cs_rank(ts_corr(ts_mean(volume, adv_window), low, corr_window))"
+output = "-(t1 * t2)"

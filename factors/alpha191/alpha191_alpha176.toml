@@ -1,0 +1,9 @@
+[params]
+hl_window = 12
+corr_window = 6
+
+[steps]
+lo = "ts_min(low, hl_window)"
+hi = "ts_max(high, hl_window)"
+rsv = "(close - lo) / (hi - lo)"
+output = "ts_corr(cs_rank(rsv), cs_rank(volume), corr_window)"

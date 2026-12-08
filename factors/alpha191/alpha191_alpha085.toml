@@ -1,0 +1,10 @@
+[params]
+adv_window = 20
+vol_rank_window = 20
+delta_window = 7
+price_rank_window = 8
+
+[steps]
+t1 = "ts_rank(volume / ts_mean(volume, adv_window), vol_rank_window)"
+t2 = "ts_rank(-ts_delta(close, delta_window), price_rank_window)"
+output = "t1 * t2"

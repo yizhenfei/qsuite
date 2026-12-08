@@ -92,6 +92,17 @@ fn zero(expr: &Expr) -> bool {
         || matches!(&expr.kind, ExprKind::Call { op: Op::Pos | Op::Neg, args } if args.len()==1 && literal(&args[0]))
 }
 
+fn integer_arg(expr: &Expr, params: &[(String, ParamValue)]) -> Option<i64> {
+    match &expr.kind {
+        ExprKind::IntLit(value) => Some(*value),
+        ExprKind::Ident(name) => params.iter().find_map(|(key, value)| match value {
+            ParamValue::Int(value) if key == name => Some(*value),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 impl Op {
     pub(crate) fn rolling(self) -> bool {
         use Op::*;
@@ -107,6 +118,9 @@ impl Op {
                 | TsRet
                 | TsRank
                 | TsCorr
+                | TsArgMax
+                | TsArgMin
+                | TsProduct
         )
     }
 }
@@ -235,30 +249,62 @@ impl Program {
             Not if first == Bool => Bool,
             Where if first == Bool => aligned(1, 2)
                 .ok_or_else(|| err("where branches require compatible numeric units"))?,
-            CsRank | CsZscore | CsScale if shape == Shape::Panel && numeric => Number,
-            op if op.rolling() => {
-                let window = args.last().unwrap();
-                let d = match &window.kind {
-                    ExprKind::IntLit(d) => Some(*d),
-                    ExprKind::Ident(s) => params.iter().find_map(|(k, v)| match v {
-                        ParamValue::Int(d) if k == s => Some(*d),
-                        _ => None,
-                    }),
-                    _ => None,
+            CsRank | CsZscore | CsScale | CsIndNeutralizeSector | CsIndNeutralizeIndustry
+                if shape == Shape::Panel && numeric =>
+            {
+                Number
+            }
+            TsSma => {
+                if !numeric || ty(0).shape == Shape::Scalar {
+                    return Err(err("ts_sma input requires a numeric series or panel"));
                 }
-                .filter(|d| (1..=252).contains(d))
-                .ok_or_else(|| {
-                    FactorError::ty(
-                        step,
-                        window.offset,
-                        "window requires an integer literal or parameter in 1..=252",
-                    )
-                })?;
+                let n = integer_arg(&args[1], params)
+                    .filter(|n| (1..=252).contains(n))
+                    .ok_or_else(|| {
+                        FactorError::ty(
+                            step,
+                            args[1].offset,
+                            "ts_sma window n requires an integer literal or parameter in 1..=252",
+                        )
+                    })?;
+                let m = integer_arg(&args[2], params)
+                    .filter(|m| (1..=n).contains(m))
+                    .ok_or_else(|| {
+                        FactorError::ty(
+                            step,
+                            args[2].offset,
+                            "ts_sma weight m requires an integer literal or parameter in 1..=n",
+                        )
+                    })?;
+                warmup += if m == n {
+                    0
+                } else {
+                    (5 * n as usize).div_ceil(m as usize).min(252)
+                };
+                first
+            }
+            op if op.rolling() => {
+                if op == TsProduct && first != Number {
+                    return Err(err("ts_product requires dimensionless Number input"));
+                }
+                let window = args.last().unwrap();
+                let d = integer_arg(window, params)
+                    .filter(|d| (1..=252).contains(d))
+                    .ok_or_else(|| {
+                        FactorError::ty(
+                            step,
+                            window.offset,
+                            "window requires an integer literal or parameter in 1..=252",
+                        )
+                    })?;
                 if (0..ids.len() - 1).any(|i| vt(i) == Bool || ty(i).shape == Shape::Scalar) {
                     return Err(err("rolling input requires a numeric series or panel"));
                 }
                 warmup += d as usize;
-                if matches!(op, TsRet | TsRank | TsCorr) {
+                if matches!(
+                    op,
+                    TsRet | TsRank | TsArgMax | TsArgMin | TsProduct | TsCorr
+                ) {
                     Number
                 } else {
                     first

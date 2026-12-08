@@ -1,0 +1,10 @@
+[params]
+delta_w = 1
+adv_w = 50
+corr_w = 17
+rank_w = 17
+
+[steps]
+lhs = "cs_rank(ts_delta(vwap, delta_w))"
+rhs = "ts_rank(ts_corr(cs_ind_neutralize_industry(close), ts_mean(amount, adv_w), corr_w), rank_w)"
+output = "-power(lhs, rhs)"

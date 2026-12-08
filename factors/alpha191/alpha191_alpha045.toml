@@ -1,0 +1,9 @@
+[params]
+delta_window = 1
+adv_window = 150
+corr_window = 15
+
+[steps]
+t1 = "cs_rank(ts_delta(close * 0.6 + open * 0.4, delta_window))"
+t2 = "cs_rank(ts_corr(vwap, ts_mean(volume, adv_window), corr_window))"
+output = "t1 * t2"

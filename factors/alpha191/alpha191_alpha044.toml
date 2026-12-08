@@ -1,0 +1,13 @@
+[params]
+adv_window = 10
+corr_window = 7
+decay1_window = 6
+rank1_window = 4
+delta_window = 3
+decay2_window = 10
+rank2_window = 15
+
+[steps]
+t1 = "ts_rank(ts_decay_linear(ts_corr(low, ts_mean(volume, adv_window), corr_window), decay1_window), rank1_window)"
+t2 = "ts_rank(ts_decay_linear(ts_delta(vwap, delta_window), decay2_window), rank2_window)"
+output = "t1 + t2"

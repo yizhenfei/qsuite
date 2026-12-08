@@ -1,0 +1,7 @@
+[params]
+window = 12
+
+[steps]
+mx = "ts_max(close, window)"
+dd_pct = "100.0 * (close - mx) / mx"
+output = "sqrt(ts_mean(dd_pct * dd_pct, window))"

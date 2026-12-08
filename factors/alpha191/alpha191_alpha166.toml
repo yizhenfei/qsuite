@@ -1,0 +1,9 @@
+[params]
+window = 20
+
+[steps]
+ret = "ts_ret(close, 1)"
+ratio = "close / ts_delay(close, 1)"
+num = "-20.0 * power(19.0, 1.5) * (ts_mean(ret - ts_mean(ret, window), window) * 20.0)"
+den = "19.0 * 18.0 * power(ts_mean(ratio * ratio, window) * 20.0, 1.5)"
+output = "num / den"

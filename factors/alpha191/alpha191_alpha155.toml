@@ -1,0 +1,10 @@
+[params]
+fast_n = 13
+slow_n = 27
+sig_n = 10
+sma_m = 2
+
+[steps]
+dif = "ts_sma(volume, fast_n, sma_m) - ts_sma(volume, slow_n, sma_m)"
+dea = "ts_sma(dif, sig_n, sma_m)"
+output = "dif - dea"

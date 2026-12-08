@@ -1,0 +1,7 @@
+[params]
+argmax_w = 10
+
+[steps]
+t1 = "2.0 * cs_scale(cs_rank((((close - low) - (high - close)) / (high - low)) * volume))"
+t2 = "cs_scale(cs_rank(ts_argmax(close, argmax_w)))"
+output = "-(t1 - t2)"

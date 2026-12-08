@@ -1,0 +1,6 @@
+[params]
+sum_window = 12
+
+[steps]
+d = "close - ts_delay(close, 1)"
+output = "ts_mean(where(d < 0, abs(d), 0.0), sum_window) * 12.0"

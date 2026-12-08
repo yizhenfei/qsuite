@@ -1,0 +1,11 @@
+[params]
+std_window = 20
+sma_n = 20
+sma_m = 1
+
+[steps]
+prev = "ts_delay(close, 1)"
+sd = "ts_std(close, std_window)"
+up = "ts_sma(where(close > prev, sd, 0.0), sma_n, sma_m)"
+down = "ts_sma(where(close <= prev, sd, 0.0), sma_n, sma_m)"
+output = "(up / (up + down)) * 100.0"

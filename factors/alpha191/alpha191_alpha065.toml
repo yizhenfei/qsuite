@@ -1,0 +1,5 @@
+[params]
+ma_window = 6
+
+[steps]
+output = "ts_mean(close, ma_window) / close"

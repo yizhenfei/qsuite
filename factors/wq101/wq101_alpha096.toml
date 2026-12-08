@@ -1,0 +1,17 @@
+[params]
+corr1_w = 3
+decay1_w = 4
+rank1_w = 8
+close_rank_w = 7
+adv_w = 60
+adv_rank_w = 4
+corr2_w = 3
+argmax_w = 12
+decay2_w = 14
+rank2_w = 13
+
+[steps]
+t1 = "ts_rank(ts_decay_linear(ts_corr(cs_rank(vwap), cs_rank(volume), corr1_w), decay1_w), rank1_w)"
+c2 = "ts_corr(ts_rank(close, close_rank_w), ts_rank(ts_mean(amount, adv_w), adv_rank_w), corr2_w)"
+t2 = "ts_rank(ts_decay_linear(ts_argmax(c2, argmax_w), decay2_w), rank2_w)"
+output = "-max(t1, t2)"

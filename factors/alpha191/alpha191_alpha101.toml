@@ -1,0 +1,11 @@
+[params]
+adv_window = 30
+sum_window = 37
+corr1_window = 15
+corr2_window = 11
+
+[steps]
+vol_sum = "ts_mean(ts_mean(volume, adv_window), sum_window) * 37.0"
+lhs = "cs_rank(ts_corr(close, vol_sum, corr1_window))"
+rhs = "cs_rank(ts_corr(cs_rank(high * 0.1 + vwap * 0.9), cs_rank(volume), corr2_window))"
+output = "where(lhs < rhs, -1.0, 0.0)"

@@ -1,0 +1,6 @@
+[params]
+delay_window = 12
+
+[steps]
+prev = "ts_delay(close, delay_window)"
+output = "((close - prev) / prev) * volume"

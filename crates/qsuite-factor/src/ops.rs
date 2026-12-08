@@ -1,5 +1,6 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use crate::{BoolVal, Op, ValueType};
+use std::collections::HashMap;
 
 pub(crate) fn rescale_adjusted(value: f64, factor: f64, value_type: ValueType) -> f64 {
     match value_type {
@@ -126,6 +127,39 @@ pub(crate) fn cross(op: Op, input: &[f64], mask: &[bool], out: &mut [f64]) {
             }
         }
         _ => unreachable!(),
+    }
+}
+
+pub(crate) fn cross_grouped_demean(
+    input: &[f64],
+    mask: &[bool],
+    groups: &[Option<u32>],
+    out: &mut [f64],
+) {
+    out.fill(f64::NAN);
+    let valid = (0..out.len()).filter_map(|i| {
+        if mask[i]
+            && input[i].is_finite()
+            && let Some(g) = groups[i]
+        {
+            Some((i, g))
+        } else {
+            None
+        }
+    });
+    let mut totals = HashMap::<u32, (f64, usize)>::new();
+    for (i, g) in valid.clone() {
+        let (sum, count) = totals.entry(g).or_default();
+        *sum += input[i];
+        *count += 1;
+    }
+    for (i, g) in valid {
+        let (sum, count) = totals[&g];
+        out[i] = if count < 2 {
+            0.0
+        } else {
+            input[i] - sum / count as f64
+        };
     }
 }
 

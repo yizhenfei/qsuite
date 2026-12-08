@@ -1,0 +1,7 @@
+[params]
+ma_window = 12
+
+[steps]
+pc = "ts_delay(close, 1)"
+tr = "max(max(high - low, abs(pc - high)), abs(pc - low))"
+output = "ts_mean(tr, ma_window)"

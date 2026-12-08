@@ -1,0 +1,7 @@
+[params]
+sum_window = 20
+
+[steps]
+po = "ts_delay(open, 1)"
+dbm = "where(open >= po, 0.0, max(open - low, open - po))"
+output = "ts_mean(dbm, sum_window) * 20.0"

@@ -1,0 +1,15 @@
+[params]
+sum_window = 20
+
+[steps]
+pc = "ts_delay(close, 1)"
+po = "ts_delay(open, 1)"
+pl = "ts_delay(low, 1)"
+a = "abs(high - pc)"
+b = "abs(low - pc)"
+c = "abs(high - pl)"
+d = "abs(pc - po)"
+r = "where((a > b) && (a > c), a + b / 2.0 + d / 4.0, where((b > c) && (b > a), b + a / 2.0 + d / 4.0, c + d / 4.0))"
+num = "16.0 * (close - pc + (close - open) / 2.0 + pc - po)"
+si = "(num / r) * max(a, b)"
+output = "ts_mean(si, sum_window) * 20.0"

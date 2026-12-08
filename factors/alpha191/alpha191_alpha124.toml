@@ -1,0 +1,6 @@
+[params]
+max_window = 30
+decay_window = 2
+
+[steps]
+output = "(close - vwap) / ts_decay_linear(cs_rank(ts_max(close, max_window)), decay_window)"

@@ -1,0 +1,6 @@
+[params]
+ma_window = 12
+
+[steps]
+ma = "ts_mean(close, ma_window)"
+output = "(close - ma) / ma * 100.0"

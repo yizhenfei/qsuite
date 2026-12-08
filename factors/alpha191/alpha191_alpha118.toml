@@ -1,0 +1,7 @@
+[params]
+sum_window = 20
+
+[steps]
+up = "ts_mean(high - open, sum_window) * 20.0"
+down = "ts_mean(open - low, sum_window) * 20.0"
+output = "(up / down) * 100.0"

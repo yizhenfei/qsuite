@@ -1,0 +1,12 @@
+[params]
+min_window = 5
+long_ret_window = 240
+short_ret_window = 20
+vol_rank_window = 5
+
+[steps]
+ret = "ts_ret(close, 1)"
+low_min = "ts_min(low, min_window)"
+price_diff = "-low_min + ts_delay(low_min, min_window)"
+ret_diff = "(ts_mean(ret, long_ret_window) * 240.0 - ts_mean(ret, short_ret_window) * 20.0) / 220.0"
+output = "(price_diff * cs_rank(ret_diff)) * ts_rank(volume, vol_rank_window)"

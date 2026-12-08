@@ -1,0 +1,9 @@
+[params]
+min_window = 16
+adv_window = 180
+corr_window = 17
+
+[steps]
+lhs = "cs_rank(vwap / ts_min(vwap, min_window) - 1.0)"
+rhs = "cs_rank(ts_corr(vwap, ts_mean(amount, adv_window), corr_window))"
+output = "lhs - rhs"

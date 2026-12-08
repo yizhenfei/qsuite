@@ -1,0 +1,10 @@
+[params]
+delta_window = 1
+decay1_window = 15
+corr_window = 17
+decay2_window = 7
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(open, delta_window), decay1_window))"
+t2 = "cs_rank(ts_decay_linear(ts_corr(volume, open * 0.65 + open * 0.35, corr_window), decay2_window))"
+output = "-min(t1, t2)"

@@ -1,0 +1,8 @@
+[params]
+sum_window = 26
+
+[steps]
+prev_tp = "ts_delay((high + low + close) / 3.0, 1)"
+up = "ts_mean(where(high > prev_tp, high - prev_tp, 0.0), sum_window) * 26.0"
+down = "ts_mean(where(prev_tp > low, prev_tp - low, 0.0), sum_window) * 26.0"
+output = "(up / down) * 100.0"

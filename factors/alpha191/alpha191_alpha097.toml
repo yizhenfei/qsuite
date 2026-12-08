@@ -1,0 +1,5 @@
+[params]
+std_window = 10
+
+[steps]
+output = "ts_std(volume, std_window)"

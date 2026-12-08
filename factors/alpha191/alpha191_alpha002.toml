@@ -1,0 +1,6 @@
+[params]
+delta_window = 1
+
+[steps]
+clv = "((close - low) - (high - close)) / (high - low)"
+output = "-ts_delta(clv, delta_window)"

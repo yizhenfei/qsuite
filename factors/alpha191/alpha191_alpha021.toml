@@ -1,0 +1,6 @@
+[params]
+window = 6
+
+[steps]
+ma = "ts_mean(close, window)"
+output = "(6.0 / 5.0) * (ts_decay_linear(ma, window) - ts_mean(ma, window))"

@@ -1,0 +1,12 @@
+[params]
+sum_window = 20
+adv_window = 40
+corr1_window = 7
+corr2_window = 6
+
+[steps]
+p_sum = "ts_mean(low * 0.35 + vwap * 0.65, sum_window) * 20.0"
+v_sum = "ts_mean(ts_mean(volume, adv_window), sum_window) * 20.0"
+t1 = "cs_rank(ts_corr(p_sum, v_sum, corr1_window))"
+t2 = "cs_rank(ts_corr(cs_rank(vwap), cs_rank(volume), corr2_window))"
+output = "t1 + t2"

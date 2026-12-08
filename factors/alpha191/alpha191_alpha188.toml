@@ -1,0 +1,8 @@
+[params]
+sma_n = 11
+sma_m = 2
+
+[steps]
+hl = "high - low"
+ema_hl = "ts_sma(hl, sma_n, sma_m)"
+output = "((hl - ema_hl) / ema_hl) * 100.0"

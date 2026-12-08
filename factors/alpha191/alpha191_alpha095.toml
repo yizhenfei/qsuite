@@ -1,0 +1,5 @@
+[params]
+std_window = 20
+
+[steps]
+output = "ts_std(amount, std_window)"

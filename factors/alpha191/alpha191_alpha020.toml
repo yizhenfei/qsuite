@@ -1,0 +1,6 @@
+[params]
+delay_window = 6
+
+[steps]
+prev = "ts_delay(close, delay_window)"
+output = "(close - prev) / prev * 100.0"

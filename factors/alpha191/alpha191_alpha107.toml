@@ -1,0 +1,8 @@
+[params]
+delay_window = 1
+
+[steps]
+r1 = "cs_rank(open - ts_delay(high, delay_window))"
+r2 = "cs_rank(open - ts_delay(close, delay_window))"
+r3 = "cs_rank(open - ts_delay(low, delay_window))"
+output = "((-r1) * r2) * r3"

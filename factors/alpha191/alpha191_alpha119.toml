@@ -1,0 +1,17 @@
+[params]
+adv1_window = 5
+sum_window = 26
+corr1_window = 5
+decay1_window = 7
+adv2_window = 15
+corr2_window = 21
+min_window = 9
+rank_window = 7
+decay2_window = 8
+
+[steps]
+vol_sum = "ts_mean(ts_mean(volume, adv1_window), sum_window) * 26.0"
+t1 = "cs_rank(ts_decay_linear(ts_corr(vwap, vol_sum, corr1_window), decay1_window))"
+c2 = "ts_corr(cs_rank(open), cs_rank(ts_mean(volume, adv2_window)), corr2_window)"
+t2 = "cs_rank(ts_decay_linear(ts_rank(ts_min(c2, min_window), rank_window), decay2_window))"
+output = "t1 - t2"

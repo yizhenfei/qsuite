@@ -1,0 +1,14 @@
+[params]
+delta_window = 2
+decay1_window = 8
+adv_window = 180
+sum_window = 37
+corr_window = 14
+decay2_window = 12
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(close, delta_window), decay1_window))"
+price_mix = "vwap * 0.3 + open * 0.7"
+vol_sum = "ts_mean(ts_mean(volume, adv_window), sum_window) * 37.0"
+t2 = "cs_rank(ts_decay_linear(ts_corr(price_mix, vol_sum, corr_window), decay2_window))"
+output = "-(t1 - t2)"

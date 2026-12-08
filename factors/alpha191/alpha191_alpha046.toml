@@ -1,0 +1,8 @@
+[params]
+w1 = 3
+w2 = 6
+w3 = 12
+w4 = 24
+
+[steps]
+output = "(ts_mean(close, w1) + ts_mean(close, w2) + ts_mean(close, w3) + ts_mean(close, w4)) / (4.0 * close)"

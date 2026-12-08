@@ -1,0 +1,8 @@
+[params]
+sum_window = 12
+
+[steps]
+d = "close - ts_delay(close, 1)"
+up = "ts_mean(where(d > 0, d, 0.0), sum_window) * 12.0"
+down = "ts_mean(where(d < 0, abs(d), 0.0), sum_window) * 12.0"
+output = "((up - down) / (up + down)) * 100.0"

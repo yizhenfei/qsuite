@@ -1,0 +1,7 @@
+[params]
+short_std_w = 2
+long_std_w = 5
+
+[steps]
+returns = "ts_ret(close, 1)"
+output = "cs_rank((1.0 - cs_rank(ts_std(returns, short_std_w) / ts_std(returns, long_std_w))) + (1.0 - cs_rank(ts_delta(close, 1))))"

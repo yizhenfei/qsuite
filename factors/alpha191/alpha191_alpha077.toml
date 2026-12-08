@@ -1,0 +1,10 @@
+[params]
+decay1_window = 20
+adv_window = 40
+corr_window = 3
+decay2_window = 6
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(((high + low) / 2.0 + high) - (vwap + high), decay1_window))"
+t2 = "cs_rank(ts_decay_linear(ts_corr((high + low) / 2.0, ts_mean(volume, adv_window), corr_window), decay2_window))"
+output = "min(t1, t2)"

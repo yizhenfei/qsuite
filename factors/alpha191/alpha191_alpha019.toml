@@ -1,0 +1,6 @@
+[params]
+delay_window = 5
+
+[steps]
+prev = "ts_delay(close, delay_window)"
+output = "where(close < prev, (close - prev) / prev, where(close > prev, (close - prev) / close, 0.0))"

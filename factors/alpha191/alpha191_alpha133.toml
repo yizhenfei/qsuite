@@ -1,0 +1,7 @@
+[params]
+window = 20
+
+[steps]
+high_day = "20.0 - ts_argmax(high, window)"
+low_day = "20.0 - ts_argmin(low, window)"
+output = "((20.0 - high_day) / 20.0) * 100.0 - ((20.0 - low_day) / 20.0) * 100.0"

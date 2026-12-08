@@ -114,13 +114,19 @@ impl Pool {
         }
     }
 }
+struct CrossSection<'a> {
+    mask: &'a UniverseMask,
+    adj_factor: &'a [f64],
+    sector_group: &'a [Option<u32>],
+    industry_group: &'a [Option<u32>],
+}
+
 fn execute_call(
     op: Op,
     args: &[Input<'_>],
     ty: ValueType,
     (len, width): (usize, usize),
-    mask: &UniverseMask,
-    adj_factor: &[f64],
+    cross: &CrossSection<'_>,
     pool: &mut Pool,
 ) -> Data<'static> {
     use Op::*;
@@ -137,30 +143,46 @@ fn execute_call(
         return Data::Boolean(Cow::Owned(out));
     }
     let mut out = pool.numeric.pop().unwrap_or_default();
-    if matches!(op, CsRank | CsZscore | CsScale) {
+    if matches!(
+        op,
+        CsRank | CsZscore | CsScale | CsIndNeutralizeSector | CsIndNeutralizeIndustry
+    ) {
         out.resize(len, f64::NAN);
         if width > 0 {
             let arg0_vt = args[0].ty.value_type;
             let input = args[0].data.numbers();
-            if matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume) {
-                let mut row_buf = vec![0.0; width];
-                for (t, row) in out.chunks_exact_mut(width).enumerate() {
-                    let offset = t * width;
-                    for (i, value) in row_buf.iter_mut().enumerate() {
-                        *value = ops::rescale_adjusted(
-                            input[offset + i],
-                            adj_factor[offset + i],
-                            arg0_vt,
-                        );
+            let mut row_buf = matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume)
+                .then(|| vec![0.0; width]);
+            let groups = match op {
+                CsIndNeutralizeSector => Some(cross.sector_group),
+                CsIndNeutralizeIndustry => Some(cross.industry_group),
+                _ => None,
+            };
+            for (t, row) in out.chunks_exact_mut(width).enumerate() {
+                let range = t * width..(t + 1) * width;
+                let mut input_row = &input[range.clone()];
+                if let Some(buf) = &mut row_buf {
+                    for ((value, &input), &factor) in buf
+                        .iter_mut()
+                        .zip(input_row)
+                        .zip(&cross.adj_factor[range.clone()])
+                    {
+                        *value = ops::rescale_adjusted(input, factor, arg0_vt);
                     }
-                    ops::cross(op, &row_buf, mask.row(t), row);
+                    input_row = buf;
                 }
-            } else {
-                for (t, row) in out.chunks_exact_mut(width).enumerate() {
-                    ops::cross(op, &input[t * width..(t + 1) * width], mask.row(t), row);
+                if let Some(groups) = groups {
+                    ops::cross_grouped_demean(input_row, cross.mask.row(t), &groups[range], row);
+                } else {
+                    ops::cross(op, input_row, cross.mask.row(t), row);
                 }
             }
         }
+    } else if op == TsSma {
+        let n = args[1].number(0, 0) as usize;
+        let m = args[2].number(0, 0) as usize;
+        out.resize(len, f64::NAN);
+        ts_ops::sma_panel(args[0].data.numbers(), width, n, m, &mut out);
     } else {
         out.extend((0..len).map(|k| {
             let (t, i) = (k / width, k % width);
@@ -212,11 +234,19 @@ pub fn evaluate_on_panel_with_timing(
         || universe.cols() != cols
         || panel.eval_start_idx > rows
         || panel.adj_factor.len() != rows * cols
+        || panel.sector_group.len() != rows * cols
+        || panel.industry_group.len() != rows * cols
     {
         return Err(FactorError::DataError(
             "incompatible panel dimensions".into(),
         ));
     }
+    let cross = CrossSection {
+        mask: universe,
+        adj_factor: &panel.adj_factor,
+        sector_group: &panel.sector_group,
+        industry_group: &panel.industry_group,
+    };
     let stage = Instant::now();
     let p = Program::compile(&checked.spec, &checked.spec.effective_params)?;
     let mut uses = vec![0usize; p.nodes.len()];
@@ -269,8 +299,7 @@ pub fn evaluate_on_panel_with_timing(
                     &inputs,
                     node.ty.value_type,
                     (len, width),
-                    universe,
-                    &panel.adj_factor,
+                    &cross,
                     &mut pool,
                 );
                 for &j in ids {
@@ -370,28 +399,18 @@ mod tests {
             cols: 2,
         };
         let universe = UniverseMask::new(1, 2, vec![true, true]).unwrap();
+        let cross = CrossSection {
+            mask: &universe,
+            adj_factor: &[],
+            sector_group: &[],
+            industry_group: &[],
+        };
         let mut pool = Pool::default();
         let args = [input];
-        let first = execute_call(
-            Op::Neg,
-            &args,
-            ValueType::Number,
-            (2, 2),
-            &universe,
-            &[],
-            &mut pool,
-        );
+        let first = execute_call(Op::Neg, &args, ValueType::Number, (2, 2), &cross, &mut pool);
         let address = first.numbers().as_ptr();
         pool.recycle(first);
-        let next = execute_call(
-            Op::Abs,
-            &args,
-            ValueType::Number,
-            (2, 2),
-            &universe,
-            &[],
-            &mut pool,
-        );
+        let next = execute_call(Op::Abs, &args, ValueType::Number, (2, 2), &cross, &mut pool);
         assert_eq!(address, next.numbers().as_ptr());
         let data = Data::Boolean(Cow::Borrowed(&[BoolVal::Missing, BoolVal::False]));
         let args = [Input {
@@ -402,29 +421,15 @@ mod tests {
             data: &data,
             cols: 2,
         }];
-        let first = execute_call(
-            Op::Not,
-            &args,
-            ValueType::Bool,
-            (2, 2),
-            &universe,
-            &[],
-            &mut pool,
-        );
+        let first = execute_call(Op::Not, &args, ValueType::Bool, (2, 2), &cross, &mut pool);
         let Data::Boolean(v) = &first else {
             unreachable!()
         };
         let address = v.as_ptr();
         pool.recycle(first);
-        let Data::Boolean(next) = execute_call(
-            Op::Not,
-            &args,
-            ValueType::Bool,
-            (2, 2),
-            &universe,
-            &[],
-            &mut pool,
-        ) else {
+        let Data::Boolean(next) =
+            execute_call(Op::Not, &args, ValueType::Bool, (2, 2), &cross, &mut pool)
+        else {
             unreachable!()
         };
         assert_eq!(address, next.as_ptr());

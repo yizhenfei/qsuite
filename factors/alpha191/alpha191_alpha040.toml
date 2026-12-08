@@ -1,0 +1,8 @@
+[params]
+sum_window = 26
+
+[steps]
+prev = "ts_delay(close, 1)"
+up_vol = "ts_mean(where(close > prev, volume, 0.0), sum_window) * 26.0"
+down_vol = "ts_mean(where(close <= prev, volume, 0.0), sum_window) * 26.0"
+output = "(up_vol / down_vol) * 100.0"

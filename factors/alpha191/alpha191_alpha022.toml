@@ -1,0 +1,10 @@
+[params]
+ma_window = 6
+delay_window = 3
+sma_n = 12
+sma_m = 1
+
+[steps]
+ma = "ts_mean(close, ma_window)"
+bias = "(close - ma) / ma"
+output = "ts_sma(bias - ts_delay(bias, delay_window), sma_n, sma_m)"

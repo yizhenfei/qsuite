@@ -1,0 +1,16 @@
+[params]
+delta_window = 3
+decay1_window = 20
+low_rank_window = 8
+adv_window = 60
+adv_rank_window = 17
+corr_window = 5
+corr_rank_window = 19
+decay2_window = 16
+outer_rank_window = 7
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(low * 0.7 + vwap * 0.3, delta_window), decay1_window))"
+c = "ts_corr(ts_rank(low, low_rank_window), ts_rank(ts_mean(volume, adv_window), adv_rank_window), corr_window)"
+t2 = "ts_rank(ts_decay_linear(ts_rank(c, corr_rank_window), decay2_window), outer_rank_window)"
+output = "-(t1 - t2)"

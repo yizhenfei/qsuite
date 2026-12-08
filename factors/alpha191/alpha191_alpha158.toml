@@ -1,0 +1,7 @@
+[params]
+sma_n = 15
+sma_m = 2
+
+[steps]
+ema = "ts_sma(close, sma_n, sma_m)"
+output = "((high - ema) - (low - ema)) / close"

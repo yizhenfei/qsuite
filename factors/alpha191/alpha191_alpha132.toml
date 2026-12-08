@@ -1,0 +1,5 @@
+[params]
+ma_window = 20
+
+[steps]
+output = "ts_mean(amount, ma_window)"

@@ -1,0 +1,14 @@
+[params]
+w1 = 6
+w2 = 12
+w3 = 24
+
+[steps]
+pc = "ts_delay(close, 1)"
+tl = "min(low, pc)"
+th = "max(high, pc)"
+tr = "th - tl"
+t1 = "((close - ts_mean(tl, w1) * 6.0) / (ts_mean(tr, w1) * 6.0)) * 288.0"
+t2 = "((close - ts_mean(tl, w2) * 12.0) / (ts_mean(tr, w2) * 12.0)) * 144.0"
+t3 = "((close - ts_mean(tl, w3) * 24.0) / (ts_mean(tr, w3) * 24.0)) * 144.0"
+output = "(t1 + t2 + t3) * 100.0 / 504.0"

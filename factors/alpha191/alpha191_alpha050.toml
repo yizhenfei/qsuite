@@ -1,0 +1,11 @@
+[params]
+sum_window = 12
+
+[steps]
+hl = "high + low"
+prev_hl = "ts_delay(high, 1) + ts_delay(low, 1)"
+move = "max(abs(high - ts_delay(high, 1)), abs(low - ts_delay(low, 1)))"
+dm_up = "ts_mean(where(hl <= prev_hl, 0.0, move), sum_window) * 12.0"
+dm_down = "ts_mean(where(hl >= prev_hl, 0.0, move), sum_window) * 12.0"
+denom = "dm_up + dm_down"
+output = "dm_up / denom - dm_down / denom"

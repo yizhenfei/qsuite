@@ -1,0 +1,6 @@
+[params]
+window = 12
+
+[steps]
+up = "where(close > ts_delay(close, 1), 1.0, 0.0)"
+output = "ts_mean(up, window) * 100.0"

@@ -1,0 +1,11 @@
+[params]
+delta_window = 1
+decay1_window = 12
+adv_window = 80
+corr_window = 8
+decay2_window = 17
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(vwap, delta_window), decay1_window))"
+t2 = "cs_rank(ts_decay_linear(cs_rank(ts_corr(low, ts_mean(volume, adv_window), corr_window)), decay2_window))"
+output = "-max(t1, t2)"

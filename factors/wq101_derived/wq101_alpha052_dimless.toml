@@ -1,0 +1,11 @@
+[params]
+low_window = 5
+long_ret_window = 240
+short_ret_window = 20
+vol_rank_window = 5
+
+[steps]
+returns = "ts_ret(close, 1)"
+min_low = "ts_min(low, low_window)"
+ret_diff = "(ts_mean(returns, long_ret_window) * 240.0 - ts_mean(returns, short_ret_window) * 20.0) / 220.0"
+output = "(-ts_ret(min_low, low_window) * cs_rank(ret_diff)) * ts_rank(volume, vol_rank_window)"

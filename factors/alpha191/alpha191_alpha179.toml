@@ -1,0 +1,9 @@
+[params]
+corr1_window = 4
+adv_window = 50
+corr2_window = 12
+
+[steps]
+r1 = "cs_rank(ts_corr(vwap, volume, corr1_window))"
+r2 = "cs_rank(ts_corr(cs_rank(low), cs_rank(ts_mean(volume, adv_window)), corr2_window))"
+output = "r1 * r2"

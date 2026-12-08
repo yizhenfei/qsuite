@@ -1,0 +1,7 @@
+[params]
+short_window = 9
+long_window = 26
+base_window = 12
+
+[steps]
+output = "((ts_mean(volume, short_window) - ts_mean(volume, long_window)) / ts_mean(volume, base_window)) * 100.0"

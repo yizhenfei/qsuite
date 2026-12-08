@@ -1,0 +1,14 @@
+[params]
+delay_window = 5
+ma_window = 20
+corr_window = 2
+short_sum_window = 5
+long_sum_window = 20
+
+[steps]
+r1 = "cs_rank(ts_mean(ts_delay(close, delay_window), ma_window))"
+c1 = "ts_corr(close, volume, corr_window)"
+s5 = "ts_mean(close, short_sum_window) * 5.0"
+s20 = "ts_mean(close, long_sum_window) * 20.0"
+r2 = "cs_rank(ts_corr(s5, s20, corr_window))"
+output = "-((r1 * c1) * r2)"

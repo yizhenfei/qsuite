@@ -1,0 +1,5 @@
+[params]
+adv_window = 20
+
+[steps]
+output = "-(volume / ts_mean(volume, adv_window))"

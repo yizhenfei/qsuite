@@ -1,0 +1,6 @@
+[params]
+window = 3
+
+[steps]
+spread = "vwap - close"
+output = "(cs_rank(ts_max(spread, window)) + cs_rank(ts_min(spread, window))) * cs_rank(ts_delta(volume, window))"

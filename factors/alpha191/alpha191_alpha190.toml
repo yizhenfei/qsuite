@@ -1,0 +1,15 @@
+[params]
+window = 20
+geom_lag = 19
+
+[steps]
+ret = "ts_ret(close, 1)"
+geom_ret = "power(close / ts_delay(close, geom_lag), 0.05) - 1.0"
+diff = "ret - geom_ret"
+sq_diff = "diff * diff"
+cnt_gt = "ts_mean(where(ret > geom_ret, 1.0, 0.0), window) * 20.0"
+cnt_lt = "ts_mean(where(ret < geom_ret, 1.0, 0.0), window) * 20.0"
+sum_lt = "ts_mean(where(ret < geom_ret, sq_diff, 0.0), window) * 20.0"
+sum_gt = "ts_mean(where(ret > geom_ret, sq_diff, 0.0), window) * 20.0"
+ratio = "((cnt_gt - 1.0) * sum_lt) / (cnt_lt * sum_gt)"
+output = "log1p(ratio - 1.0)"

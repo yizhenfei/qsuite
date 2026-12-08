@@ -1,0 +1,8 @@
+[params]
+ma_w = 5
+delay_w = 2
+
+[steps]
+hl_ratio = "(high - low) / ts_mean(close, ma_w)"
+num = "cs_rank(ts_delay(hl_ratio, delay_w)) * cs_rank(cs_rank(volume))"
+output = "(num / hl_ratio) * (vwap - close)"

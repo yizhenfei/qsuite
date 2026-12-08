@@ -1,0 +1,3 @@
+[steps]
+d = "1.0 - open / close"
+output = "cs_rank(-(d * d))"

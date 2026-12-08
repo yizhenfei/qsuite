@@ -1,0 +1,8 @@
+[params]
+slow_n = 11
+fast_n = 4
+sma_m = 2
+
+[steps]
+clv_vol = "(((close - low) - (high - close)) / (high - low)) * volume"
+output = "ts_sma(clv_vol, slow_n, sma_m) - ts_sma(clv_vol, fast_n, sma_m)"

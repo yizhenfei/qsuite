@@ -1,0 +1,14 @@
+[params]
+corr1_w = 9
+decay1_w = 16
+decay2_w = 3
+rank_w = 4
+adv_w = 30
+corr2_w = 4
+decay3_w = 2
+
+[steps]
+c1 = "ts_corr(cs_ind_neutralize_industry(close), volume, corr1_w)"
+t1 = "ts_rank(ts_decay_linear(ts_decay_linear(c1, decay1_w), decay2_w), rank_w)"
+t2 = "cs_rank(ts_decay_linear(ts_corr(vwap, ts_mean(amount, adv_w), corr2_w), decay3_w))"
+output = "-(t1 - t2)"

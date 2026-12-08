@@ -1,0 +1,6 @@
+[params]
+window = 20
+
+[steps]
+high_day = "20.0 - ts_argmax(high, window)"
+output = "((20.0 - high_day) / 20.0) * 100.0"

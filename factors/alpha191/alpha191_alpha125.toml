@@ -1,0 +1,11 @@
+[params]
+adv_window = 80
+corr_window = 17
+decay1_window = 20
+delta_window = 3
+decay2_window = 16
+
+[steps]
+num = "cs_rank(ts_decay_linear(ts_corr(vwap, ts_mean(volume, adv_window), corr_window), decay1_window))"
+den = "cs_rank(ts_decay_linear(ts_delta(close * 0.5 + vwap * 0.5, delta_window), decay2_window))"
+output = "num / den"

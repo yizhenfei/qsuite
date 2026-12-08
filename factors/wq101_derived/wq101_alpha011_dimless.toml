@@ -1,0 +1,7 @@
+[params]
+window = 3
+
+[steps]
+spread = "(vwap - close) / close"
+vol_chg = "ts_ret(volume, window)"
+output = "(cs_rank(ts_max(spread, window)) + cs_rank(ts_min(spread, window))) * cs_rank(vol_chg)"

@@ -1,0 +1,12 @@
+[params]
+lag_window = 9
+inner_n = 9
+short_ma = 12
+long_ma = 26
+outer_n = 9
+sma_m = 1
+
+[steps]
+base = "ts_delay(ts_sma(ts_delay(close / ts_delay(close, lag_window), 1), inner_n, sma_m), 1)"
+diff = "ts_mean(base, short_ma) - ts_mean(base, long_ma)"
+output = "ts_sma(diff, outer_n, sma_m)"

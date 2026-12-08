@@ -1,0 +1,11 @@
+[params]
+delta_window = 4
+decay1_window = 7
+decay2_window = 11
+rank_window = 7
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(vwap, delta_window), decay1_window))"
+ratio = "(low * 0.9 + low * 0.1 - vwap) / (open - (high + low) / 2.0)"
+t2 = "ts_rank(ts_decay_linear(ratio, decay2_window), rank_window)"
+output = "-(t1 + t2)"

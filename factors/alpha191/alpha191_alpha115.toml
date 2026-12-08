@@ -1,0 +1,11 @@
+[params]
+adv_window = 30
+corr1_window = 10
+mid_rank_window = 4
+vol_rank_window = 10
+corr2_window = 7
+
+[steps]
+base = "cs_rank(ts_corr(high * 0.9 + close * 0.1, ts_mean(volume, adv_window), corr1_window))"
+expo = "cs_rank(ts_corr(ts_rank((high + low) / 2.0, mid_rank_window), ts_rank(volume, vol_rank_window), corr2_window))"
+output = "power(base, expo)"

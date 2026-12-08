@@ -1,0 +1,12 @@
+[params]
+delay_w = 5
+ma_w = 20
+corr_w = 2
+short_sum_w = 5
+long_sum_w = 20
+
+[steps]
+p1 = "cs_rank(ts_mean(ts_delay(close, delay_w), ma_w))"
+p2 = "ts_corr(close, volume, corr_w)"
+p3 = "cs_rank(ts_corr(ts_mean(close, short_sum_w) * 5.0, ts_mean(close, long_sum_w) * 20.0, corr_w))"
+output = "-((p1 * p2) * p3)"

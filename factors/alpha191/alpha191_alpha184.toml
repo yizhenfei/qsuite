@@ -1,0 +1,6 @@
+[params]
+delay_window = 1
+corr_window = 200
+
+[steps]
+output = "cs_rank(ts_corr(ts_delay(open - close, delay_window), close, corr_window)) + cs_rank(open - close)"

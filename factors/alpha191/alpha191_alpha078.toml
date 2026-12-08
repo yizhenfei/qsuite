@@ -1,0 +1,8 @@
+[params]
+window = 12
+
+[steps]
+tp = "(high + low + close) / 3.0"
+ma_tp = "ts_mean(tp, window)"
+md = "ts_mean(abs(close - ma_tp), window)"
+output = "(tp - ma_tp) / (0.015 * md)"

@@ -1,0 +1,10 @@
+[params]
+adv_w = 20
+high_w = 5
+vwap_delay = 5
+
+[steps]
+r_inv_close = "cs_rank(-close)"
+vol_ratio = "volume / ts_mean(volume, adv_w)"
+high_ratio = "(high / ts_mean(high, high_w)) * cs_rank(high - close)"
+output = "((r_inv_close * vol_ratio) * high_ratio) - cs_rank(vwap - ts_delay(vwap, vwap_delay))"

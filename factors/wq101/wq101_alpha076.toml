@@ -1,0 +1,14 @@
+[params]
+delta_w = 1
+decay1_w = 11
+adv_w = 81
+corr_w = 8
+rank1_w = 19
+decay2_w = 17
+rank2_w = 19
+
+[steps]
+t1 = "cs_rank(ts_decay_linear(ts_delta(vwap, delta_w), decay1_w))"
+c = "ts_corr(cs_ind_neutralize_sector(low), ts_mean(amount, adv_w), corr_w)"
+t2 = "ts_rank(ts_decay_linear(ts_rank(c, rank1_w), decay2_w), rank2_w)"
+output = "-max(t1, t2)"

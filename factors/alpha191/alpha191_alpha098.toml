@@ -1,0 +1,7 @@
+[params]
+long_window = 100
+short_window = 3
+
+[steps]
+ma_slope = "ts_delta(ts_mean(close, long_window), long_window) / ts_delay(close, long_window)"
+output = "where(ma_slope <= 0.05, -(close - ts_min(close, long_window)), -ts_delta(close, short_window))"

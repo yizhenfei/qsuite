@@ -1,0 +1,9 @@
+[params]
+sma_n = 6
+sma_m = 1
+
+[steps]
+d = "close - ts_delay(close, 1)"
+up = "ts_sma(where(d > 0, d, 0.0), sma_n, sma_m)"
+tot = "ts_sma(abs(d), sma_n, sma_m)"
+output = "(up / tot) * 100.0"

@@ -1,0 +1,7 @@
+[params]
+sum_window = 6
+
+[steps]
+prev = "ts_delay(close, 1)"
+signed_vol = "where(close > prev, volume, where(close < prev, -volume, 0.0))"
+output = "ts_mean(signed_vol, sum_window) * 6.0"

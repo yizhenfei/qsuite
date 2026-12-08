@@ -1,0 +1,7 @@
+[params]
+corr_window = 5
+max_window = 5
+
+[steps]
+c = "ts_corr(cs_rank(volume), cs_rank(vwap), corr_window)"
+output = "-ts_max(cs_rank(c), max_window)"

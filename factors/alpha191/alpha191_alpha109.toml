@@ -1,0 +1,8 @@
+[params]
+sma_n = 10
+sma_m = 2
+
+[steps]
+s1 = "ts_sma(high - low, sma_n, sma_m)"
+s2 = "ts_sma(s1, sma_n, sma_m)"
+output = "s1 / s2"

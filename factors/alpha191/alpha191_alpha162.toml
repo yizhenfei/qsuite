@@ -1,0 +1,11 @@
+[params]
+sma_n = 12
+sma_m = 1
+hl_window = 12
+
+[steps]
+d = "close - ts_delay(close, 1)"
+rsi = "(ts_sma(where(d > 0, d, 0.0), sma_n, sma_m) / ts_sma(abs(d), sma_n, sma_m)) * 100.0"
+lo = "ts_min(rsi, hl_window)"
+hi = "ts_max(rsi, hl_window)"
+output = "(rsi - lo) / (hi - lo)"

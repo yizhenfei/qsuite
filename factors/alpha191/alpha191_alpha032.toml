@@ -1,0 +1,7 @@
+[params]
+corr_window = 3
+sum_window = 3
+
+[steps]
+c = "ts_corr(cs_rank(high), cs_rank(volume), corr_window)"
+output = "-(ts_mean(cs_rank(c), sum_window) * 3.0)"
