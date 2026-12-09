@@ -35,6 +35,8 @@ pub struct ManifestTables {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_industry: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_capital: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corporate_action: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_daily_bar: Option<TableEntry>,
@@ -106,6 +108,7 @@ impl Manifest {
             self.tables.trading_calendar.as_ref(),
             self.tables.security_info.as_ref(),
             self.tables.security_industry.as_ref(),
+            self.tables.share_capital.as_ref(),
             self.tables.corporate_action.as_ref(),
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
@@ -130,6 +133,7 @@ impl Manifest {
             self.tables.trading_calendar.as_ref(),
             self.tables.security_info.as_ref(),
             self.tables.security_industry.as_ref(),
+            self.tables.share_capital.as_ref(),
             self.tables.corporate_action.as_ref(),
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
@@ -153,6 +157,7 @@ impl ManifestTables {
     pub fn has_other_tables_besides_calendar(&self) -> bool {
         self.security_info.is_some()
             || self.security_industry.is_some()
+            || self.share_capital.is_some()
             || self.corporate_action.is_some()
             || self.index_daily_bar.is_some()
             || self.index_constituent.is_some()
@@ -186,4 +191,31 @@ pub fn hash_and_size_file(path: &Path) -> Result<(u64, String), StoreError> {
 pub fn immutable_rel_path(dir: &str, stem: &str, sha256: &str) -> String {
     let prefix = &sha256[..HASH_PREFIX_LEN.min(sha256.len())];
     format!("{dir}/{stem}.{prefix}.parquet")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_manifest_omits_share_capital() {
+        let legacy = serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2024-01-02T00:00:00Z",
+            "calendar_start_date": CALENDAR_START_DATE.to_string(),
+            "latest_trade_date": "2024-01-02",
+            "tables": {
+                "trading_calendar": {
+                    "path": "data/trading_calendar.parquet",
+                    "row_count": 2,
+                    "byte_size": 100,
+                    "sha256": "digest"
+                }
+            }
+        });
+        let manifest: Manifest = serde_json::from_value(legacy.clone()).unwrap();
+        manifest.validate_header().unwrap();
+        assert!(manifest.tables.share_capital.is_none());
+        assert_eq!(serde_json::to_value(manifest).unwrap(), legacy);
+    }
 }

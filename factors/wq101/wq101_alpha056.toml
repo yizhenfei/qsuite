@@ -1,0 +1,10 @@
+[params]
+long_sum_w = 10
+inner_sum_w = 2
+outer_sum_w = 3
+
+[steps]
+returns = "ts_ret(close, 1)"
+num = "ts_mean(returns, long_sum_w) * 10.0"
+den = "ts_mean(ts_mean(returns, inner_sum_w) * 2.0, outer_sum_w) * 3.0"
+output = "-(cs_rank(num / den) * cs_rank(returns * cap))"

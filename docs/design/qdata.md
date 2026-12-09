@@ -1,6 +1,6 @@
 # 历史数据工具 `qdata` 设计
 
-本文档定义 QSuite 历史数据工具 `qdata` 的职责边界、Cargo workspace 模块划分、命令行交互语义、`<data_root>/raw/` 原始数据层、多源表决机制及 7 张业务表的数据源与清洗规范。落盘业务模型与 Parquet 物理格式遵循[回测历史数据结构设计](backtest-data.md)。
+本文档定义 QSuite 历史数据工具 `qdata` 的职责边界、Cargo workspace 模块划分、命令行交互语义、`<data_root>/raw/` 原始数据层、多源表决机制及 8 张业务表的数据源与清洗规范。落盘业务模型与 Parquet 物理格式遵循[回测历史数据结构设计](backtest-data.md)。
 
 ## 设计状态与变更约定
 
@@ -57,13 +57,14 @@
 | `qdata gc` | 否 | 持有写锁清理 `data/` 下不再被当前 `manifest.json` 引用的过期不可变 Parquet 文件与残留 `.staging/` 目录。 |
 | `qdata sync` | 是 | 按依赖顺序一键串联 `fetch -> build -> verify`，支持透传 `--only <dataset>`、`--include-today`、`--until <DATE>`、`--force`。 |
 
-其中 `--only <dataset>` 用于限定本次操作的数据集分组（省略时按序执行全部 5 组）：
+其中 `--only <dataset>` 用于限定本次操作的数据集分组（省略时按序执行全部 6 组）：
 
 - `calendar`：交易日历（对应 `TradingCalendar`）
 - `security`：证券基础档案（对应 `SecurityInfo`）
 - `index`：宽基指数日线与历史成分股（对应 `IndexDailyBar`、`IndexConstituent`）
 - `market`：可交易证券日线与除权事件（对应 `DailyBar`、`CorporateAction`）
 - `industry`：证券申万行业分类（对应 `SecurityIndustry`）
+- `share-capital`：证券股本变动历史（对应 `ShareCapital`）
 
 ### 3.4 采集阶段（`fetch`）内部依赖与内存预归并衔接
 
@@ -103,6 +104,9 @@
     swsresearch/...
     baostock/...
     eastmoney/...
+  share_capital/
+    eastmoney/{YYYY}/page_{N}.{json,meta.json}
+    sina/{security_id}.{html,meta.json}
 ```
 
 - **历史分段冻结**：按历史年份或月份切分的接口（如腾讯分年日线、深交所往年月度日历），只要所属自然年/月已早于当前日期且校验完整，日常增量 `fetch` 自动跳过，仅拉取当年或滚动全量文件，最大限度降低对外部公开源的请求频次。
@@ -156,7 +160,7 @@
   - `generated_at`：本次发布的 UTC 时间戳（RFC 3339 秒级）。
   - `calendar_start_date`：固定 `"1990-12-19"`。
   - `latest_trade_date`：全库统一的最新已收盘交易日（`"YYYY-MM-DD"`）。
-  - `tables`：固定包含 7 张业务表槽位（`trading_calendar`、`security_info`、`security_industry`、`corporate_action`、`index_daily_bar`、`index_constituent` 与按年分区的 `daily_bar`）；尚未构建的表省略/为 `null`。单表记录 `{ path, row_count, byte_size, sha256 }`，`daily_bar` 记录总行数与按 `year` 升序排列的分区清单。
+  - `tables`：固定包含 8 张业务表槽位（`trading_calendar`、`security_info`、`security_industry`、`share_capital`、`corporate_action`、`index_daily_bar`、`index_constituent` 与按年分区的 `daily_bar`）；尚未构建的表省略/为 `null`。单表记录 `{ path, row_count, byte_size, sha256 }`，`daily_bar` 记录总行数与按 `year` 升序排列的分区清单。
 - **Route B 单指针原子发布与并发控制**：
   1. **单写者排他锁**：`build` 与 `gc` 启动前须对 `<data_root>/.lock` 获取非阻塞排他文件锁，防止多写者并发踩踏。
   2. **不可变文件与单次原子切换**：`build` 将待发布 Parquet 写入同盘 `<data_root>/.staging/<run_id>/`，`sync_all()` 并计算 `byte_size` 与 `sha256`；结合既有冻结文件通过全部不变量校验后，移入 `data/<stem>.<sha256_16>.parquet`（或 `data/daily_bar/<year>.<sha256_16>.parquet`）并刷盘父目录——**永不覆盖既有文件**。随后将新清单写入 `manifest.json.tmp` 并 `sync_all()`，执行**单次原子 `rename` 替换 `<data_root>/manifest.json`** 完成提交，再清理 `.staging/<run_id>/`。
@@ -247,3 +251,14 @@
   - 仅针对 `SecurityInfo` 中 `security_type = Stock` 的在市与已退市沪深 A 股构建行业记录；场内 ETF 与指数不入表。
   - 在市股票优先在申万官方记录、BaoStock 与门户申万板块列表间执行 `2/3`（一级行业）或 `2/2`（二级行业）核验；出现分歧时以申万宏源研究官方发布为准并记 `DiscrepancyResolved` 审计日志。
   - 对具备申万历史调入调出记录的股票按实际生效日生成左闭右开区间 `(in_date, out_date)`；仅具备静态行业归属的股票填 `in_date = list_date`、`out_date = null`；早年退市老股若申万当前列表缺失，通过申万历史记录或东财 F10 行业确定性映射至申万一级/二级行业（无法细分至二级时填同名一级行业），按 `1/1 Fallback` 放行并逐条写入 `SingleSourceFallback` 审计日志；若所有来源均无可靠行业归属（或新股上市初期尚未分配行业），允许对应时段不写入记录并记录 `IndustryUnassigned` 审计日志，不构造 `"未分类"` 等伪行业分组。
+
+#### 6. `ShareCapital`（证券股本变动历史）
+
+- **数据源组合**：
+  1. **东方财富数据中心 `RPT_F10_EH_EQUITY`（主源）**：免费免 Token 批量分页接口，覆盖在市与已退市沪深 A 股自 1991 年以来的历史股本变动（返回 `SECUCODE`、`END_DATE`、`TOTAL_SHARES`、`LISTED_A_SHARES`）。按自然年（`1990..=cutoff_date.year()`）过滤 `END_DATE` 分页拉取并缓存至 `raw/share_capital/eastmoney/{year}/`，往年冻结复用，日常增量仅拉取当年。
+  2. **新浪财经 `vCI_StockStructure`（兜底源）**：对主源未覆盖到的个别退市老股按需单票补抓历史股本变动表，缓存至 `raw/share_capital/sina/{security_id}.html` 并在审计日志中记录 `SingleSourceFallback`。
+- **清洗与裁剪规则**：
+  - 仅保留 `SecurityInfo` 中 `security_type = Stock` 的沪深 A 股（过滤北交所 `.BJ`、新三板 `.NQ` 等非目标标的）；
+  - 严格截断 `change_date > cutoff_date` 的未来解禁/变动计划记录，防止未来函数泄露；
+  - 结合 `SecurityInfo` 的 `[list_date, delist_date)` 生命周期裁剪：丢弃 `delist_date` 当日及之后的退市后股本记录（含换码老代码注销后的记录）；对 `list_date` 之前的招股/首发前记录，若 `list_date` 当日无新记录则保留最近一条作为上市初始股本；
+  - 过滤非法行（`total_shares <= 0` 或 `circulating_shares < 0` 或 `circulating_shares > total_shares`）；同日多条记录合并取当日最终股本并按 `(security_id, change_date)` 严格升序落盘。

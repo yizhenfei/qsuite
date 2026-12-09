@@ -89,6 +89,7 @@ fn offline_v1_lifecycle() {
         "trading_calendar",
         "security_info",
         "security_industry",
+        "share_capital: path=",
         "daily_bar",
         "corporate_action",
         "index_daily_bar",
@@ -99,6 +100,7 @@ fn offline_v1_lifecycle() {
         assert!(status.contains(name));
     }
     let bars = store.verify_daily_bar().unwrap();
+    assert_eq!(store.verify_share_capital().unwrap().len(), 6);
     let bar = |id: &str, day: &str| {
         bars.iter()
             .find(|b| b.security_id.code() == id && b.trade_date == date(day))

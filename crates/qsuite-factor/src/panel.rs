@@ -69,6 +69,8 @@ pub struct MarketPanel {
     pub adj_volume: Vec<f64>,
     pub adj_factor: Vec<f64>,
     pub amount: Vec<f64>,
+    pub cap: Vec<f64>,
+    pub circ_cap: Vec<f64>,
     pub raw_open: Vec<f64>,
     pub raw_high: Vec<f64>,
     pub raw_low: Vec<f64>,
@@ -193,6 +195,8 @@ impl MarketPanel {
             adj_volume: vec![f64::NAN; cells],
             adj_factor: vec![1.0; cells],
             amount: vec![f64::NAN; cells],
+            cap: vec![f64::NAN; cells],
+            circ_cap: vec![f64::NAN; cells],
             raw_open: vec![f64::NAN; cells],
             raw_high: vec![f64::NAN; cells],
             raw_low: vec![f64::NAN; cells],
@@ -373,11 +377,35 @@ mod math {
                 ));
             }
         }
+        let records = match store.read_share_capital() {
+            Ok(records) => records,
+            Err(StoreError::InvariantViolation(message))
+                if message == "share_capital missing from manifest" =>
+            {
+                Vec::new()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut share_capital = HashMap::<SecurityId, Vec<_>>::new();
+        for record in records {
+            if security_ids.contains(&record.security_id) {
+                share_capital
+                    .entry(record.security_id)
+                    .or_default()
+                    .push(record);
+            }
+        }
         for (i, s) in p.securities.iter().enumerate() {
             let windows = assignments.get(&s.security_id);
             let mut history = actions.remove(&s.security_id).unwrap_or_default();
             history.sort_by_key(|a| a.ex_date);
             let mut history = history.into_iter().peekable();
+            let mut shares = share_capital
+                .remove(&s.security_id)
+                .unwrap_or_default()
+                .into_iter()
+                .peekable();
+            let mut current_shares = None;
             let mut factor = 1.0;
             let mut last = f64::NAN;
             for (t, &date) in p.dates.iter().enumerate() {
@@ -398,6 +426,10 @@ mod math {
                             / 10_000_000_000.0;
                 }
                 p.adj_factor[k] = factor;
+                while shares.peek().is_some_and(|row| row.change_date <= date) {
+                    let row = shares.next().unwrap();
+                    current_shares = Some((row.total_shares, row.circulating_shares));
+                }
                 if date < s.list_date || s.delist_date.is_some_and(|d| date >= d) {
                     continue;
                 }
@@ -405,6 +437,15 @@ mod math {
                     f64::from(date.days_since_epoch() - s.list_date.days_since_epoch());
                 if p.trade_status[k] != Some(TradeStatus::Trading) {
                     continue;
+                }
+                if s.security_type == SecurityType::Stock
+                    && p.raw_close[k].is_finite()
+                    && let Some((total_shares, circ_shares)) = current_shares
+                {
+                    p.cap[k] = p.raw_close[k] * total_shares as f64;
+                    if circ_shares > 0 {
+                        p.circ_cap[k] = p.raw_close[k] * circ_shares as f64;
+                    }
                 }
                 p.adj_open[k] = p.raw_open[k] * factor;
                 p.adj_high[k] = p.raw_high[k] * factor;

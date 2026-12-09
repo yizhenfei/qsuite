@@ -31,5 +31,8 @@ pub use market::*;
 pub mod industry;
 pub use industry::*;
 
+pub mod share_capital;
+pub use share_capital::*;
+
 pub mod verify;
 pub use verify::{TableSummary, VerifyIssue, VerifyReport};

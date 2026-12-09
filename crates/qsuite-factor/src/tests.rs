@@ -53,6 +53,31 @@ fn reject_incompatible_units_shapes_and_windows() {
 }
 
 #[test]
+fn market_cap_fields_typecheck_as_panel_amounts() {
+    for (expr, value_type) in [
+        ("cap", ValueType::Amount),
+        ("circ_cap", ValueType::Amount),
+        ("cs_rank(cap)", ValueType::Number),
+        ("cs_rank(circ_cap)", ValueType::Number),
+        ("ts_ret(close, 1) * cap", ValueType::Amount),
+        ("cap / amount", ValueType::Number),
+    ] {
+        assert_eq!(
+            check_factor(&formula(expr)).unwrap().output_type,
+            ExprType {
+                shape: Shape::Panel,
+                value_type,
+            },
+            "{expr}"
+        );
+    }
+    assert!(matches!(
+        check_factor(&formula("cap + close")),
+        Err(FactorError::TypeError { .. })
+    ));
+}
+
+#[test]
 fn to_raw_number_requires_a_numeric_panel() {
     for input in ["is_st", "1.0", "bench_close"] {
         let spec = FactorSpec::parse_toml(&format!(
@@ -185,6 +210,10 @@ struct MarketFixture {
 }
 
 fn market_fixture() -> MarketFixture {
+    market_fixture_with_first_stock_closes([18, 20, 12, 10, 9, 10])
+}
+
+fn market_fixture_with_first_stock_closes(first_stock_closes: [i32; 6]) -> MarketFixture {
     static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "fixture-{}-{}-{}",
@@ -244,7 +273,7 @@ fn market_fixture() -> MarketFixture {
         },
     ];
     let closes = [
-        [18, 20, 12, 10, 9, 10],
+        first_stock_closes,
         [20, 17, 20, 20, 20, 20],
         [10, 10, 10, 10, 10, 10],
     ];
@@ -339,6 +368,7 @@ fn market_panel_and_point_in_time_returns() {
     assert_eq!(p.securities.len(), 3);
     assert_eq!(p.sector_group, vec![None; dates.len() * 3]);
     assert_eq!(p.industry_group, vec![None; dates.len() * 3]);
+    assert!(p.cap.iter().chain(&p.circ_cap).all(|value| value.is_nan()));
     assert!(p.bench_close[5].is_nan());
     let col = |id| {
         p.securities
@@ -381,6 +411,67 @@ fn market_panel_and_point_in_time_returns() {
     .unwrap();
     assert_eq!(sliced.dates, dates[1..]);
     assert_eq!(sliced.values[a].to_bits(), 3_f64.to_bits());
+}
+
+#[test]
+fn market_cap_uses_raw_close_and_point_in_time_share_capital() {
+    let fixture = market_fixture_with_first_stock_closes([18, 20, 10, 10, 9, 10]);
+    let dates = &fixture.dates;
+    let [first, second, etf, _] = fixture.ids;
+    let shares = |security_id, change_date, total_shares, circulating_shares| ShareCapital {
+        security_id,
+        change_date,
+        total_shares,
+        circulating_shares,
+    };
+    fixture
+        .store
+        .publish_share_capital(&[
+            shares(first, dates[1], 100, 60),
+            shares(first, dates[2], 200, 120),
+            shares(second, dates[0], 50, 0),
+            shares(second, dates[3], 50, 20),
+        ])
+        .unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[4], 0, None).unwrap();
+    let universe = UniverseMask::all_trading(&panel);
+
+    for (expr, expected_first, expected_second) in [
+        (
+            "cap",
+            [None, Some(2000.0), Some(2000.0), Some(2000.0), Some(1800.0)],
+            [Some(1000.0), Some(850.0), Some(1000.0), None, Some(1000.0)],
+        ),
+        (
+            "circ_cap",
+            [None, Some(1200.0), Some(1200.0), Some(1200.0), Some(1080.0)],
+            [None, None, None, None, Some(400.0)],
+        ),
+    ] {
+        let checked = check_factor(&formula(expr)).unwrap();
+        let output = evaluate_on_panel(&checked, &panel, &universe).unwrap();
+        assert_eq!(output.dates, dates[..5]);
+        let width = output.securities.len();
+        for (id, expected) in [
+            (first, expected_first),
+            (second, expected_second),
+            (etf, [None; 5]),
+        ] {
+            let col = output.securities.iter().position(|&s| s == id).unwrap();
+            for (t, expected) in expected.into_iter().enumerate() {
+                let actual = output.values[t * width + col];
+                if let Some(expected) = expected {
+                    assert_eq!(
+                        actual.to_bits(),
+                        f64::to_bits(expected),
+                        "{expr}, {id}, day {t}"
+                    );
+                } else {
+                    assert!(actual.is_nan(), "{expr}, {id}, day {t}: {actual}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

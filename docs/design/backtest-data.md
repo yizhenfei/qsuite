@@ -24,7 +24,7 @@
 
 ## 业务数据结构
 
-清洗后的数据由 7 个业务实体组成。沪深A股和场内 ETF 作为可交易证券，共用基础档案、日度行情与权益事件结构；沪深A股额外维护申万行业分类；宽基指数使用指数行情与历史成分股结构。
+清洗后的数据由 8 个业务实体组成。沪深A股和场内 ETF 作为可交易证券，共用基础档案、日度行情与权益事件结构；沪深A股额外维护申万行业分类与股本变动历史；宽基指数使用指数行情与历史成分股结构。
 
 ### 1. `TradingCalendar`（交易日历）
 
@@ -128,6 +128,18 @@
   - `industry`：申万二级行业名称（134 类，非空字符串，如 `"股份制银行"`、`"半导体"`、`"化学制药"`；早年退市老股若源端仅能映射至一级行业，回退填同名一级行业并记审计日志）。
 - **缺失行业边界**：对刚上市尚未分配申万行业的新股空窗期，或所有公开源均无可靠行业记录的极早期退市老股/特殊品种，对应时段在 `SecurityIndustry` 中不写入记录（由构建审计日志留痕），禁止设置 `"未分类"` 或 `"其他"` 等兜底伪行业将无关联股票混入同一分组。
 
+### 8. `ShareCapital`（证券股本变动历史）
+
+稀疏快照表，记录沪深 A 股（`security_type = Stock`，含已退市股票）在每次股本变动生效日（含首发上市、送转、增发、配股、限售股解禁、可转债转股、股权激励行权及回购注销等）后的总股本与流通 A 股股本绝对值，供因子引擎按 Point-in-Time 派生总市值（`cap`）与流通市值（`circ_cap`）。场内 ETF 与宽基指数不写入本表。
+
+- **主键**：`(security_id, change_date)`（按 `(security_id, change_date)` 严格升序排列）。
+- **字段**：
+  - `security_id`：对应 `SecurityInfo` 中 `security_type = Stock` 的证券标识；
+  - `change_date`：股本变动生效日（`DATE32`，允许为非交易自然日；须满足 `change_date <= latest_trade_date`，杜绝未来解禁计划泄露）；
+  - `total_shares`：生效日当日总股本（`INT64`，单位：股，严格 `> 0`）；
+  - `circulating_shares`：生效日当日已上市流通 A 股股本（`INT64`，单位：股，满足 `0 <= circulating_shares <= total_shares`）。
+- **Point-in-Time 查询口径**：任意交易日 $t$ 取该证券满足 `change_date <= t` 的最近一条记录的 `total_shares` 与 `circulating_shares`；当日总市值 $= \text{raw\_close}(t) \times \text{total\_shares}(t)$，流通市值 $= \text{raw\_close}(t) \times \text{circulating\_shares}(t)$（若 `circulating_shares = 0` 或当日停牌则流通市值置缺失）。
+
 ## 涨跌停制度与清洗校验约束
 
 ### 1. 涨跌停历史制度与定点舍入规则
@@ -150,7 +162,7 @@
 
 清洗后的数据在落盘发布前必须满足以下不变量：
 
-1. **引用与日历完备性**：所有记录引用的证券均存在于 `SecurityInfo`，日期均属于 `TradingCalendar`（`list_date`、`delist_date` 及 `SecurityIndustry` 的 `in_date`、`out_date` 允许为非交易自然日）；可交易证券在 `[list_date, delist_date)` 内（受日历起止裁剪）的每个交易日有且仅有一条 `DailyBar`；`SecurityIndustry` 仅包含 `Stock` 证券且同一证券各生效区间左闭右开互不重叠。
+1. **引用与日历完备性**：所有记录引用的证券均存在于 `SecurityInfo`，日期均属于 `TradingCalendar`（`list_date`、`delist_date`、`SecurityIndustry` 的 `in_date`/`out_date` 及 `ShareCapital` 的 `change_date` 允许为非交易自然日）；可交易证券在 `[list_date, delist_date)` 内（受日历起止裁剪）的每个交易日有且仅有一条 `DailyBar`；`SecurityIndustry` 仅包含 `Stock` 证券且同一证券各生效区间左闭右开互不重叠；`ShareCapital` 仅包含 `Stock` 证券，主键 `(security_id, change_date)` 严格升序唯一，且满足 `change_date <= latest_trade_date`、`total_shares > 0`、`0 <= circulating_shares <= total_shares`。
 2. **价格与成交合法性**：正常交易日（`Trading`）价格均为正且满足 `low <= open <= high`、`low <= close <= high`；`volume > 0` 时，计入源端成交额舍入误差（`1995-01-01` 前早期千元统计口径取 `±1000` 元，之后取 `±1` 元整数元舍入误差）及 `1996-12-16` 前按整手/十股统计忽略零股的成交量舍入误差（整百股取 `±50` 股，`1995-01-01` 前面值折算后整十股取 `±5` 股，其余取 `0`）后，折算成交均价区间在 `1995-01-01` 前须与 `[0.980 * low - tick_size, 1.020 * high + tick_size]` 相交，自 `1995-01-01` 起须与 `[0.995 * low - tick_size, 1.005 * high + tick_size]` 相交；`has_price_limit` 为 `true` 时，四价落在 `[limit_down, limit_up]` 内（2002 年前深市采用收市均价计算涨跌停基准导致 ±2% 以内边界偏差的历史交易日，须经多源核实四价一致后调整当日 `limit_up` / `limit_down`）。全天停牌日（`Suspended`）`volume = 0`、`amount = 0`。
 3. **除权参考价双向勾稽**：设容差 $\text{tol}$ 在 `1995-01-01` 前为 `0.05` 元、起为证券 `tick_size`；设前收基准区间 $P_0 \in [0.98 \cdot \text{close}(t-1),\ 1.02 \cdot \text{close}(t-1)]$（`2002-01-01` 前深市兼容收市均价基准）或 $P_0 = \text{close}(t-1)$（其余情形）。在正常交易日（`Trading`）发生 `CorporateAction`（设 $d = \text{cash\_dividend\_per\_unit}$、$m = \text{share\_multiplier}$、$r = \text{rights\_ratio}$、$P_{\text{sub}} = \text{rights\_price}$）时，官方 `pre_close(t)` 与前收基准 $P_0$ 须按 `action_kind` 满足：
    - `Ordinary`：股票在 `2008-07-01` 前兼容股权分置时期非流通股同股不同权分红及股改定向转增流通股比例取 $\alpha_d, \alpha_m \in [0.10, 1.00]$，`2008-07-01` 起计入回购专户股份不参与分派取 $\alpha_d = \alpha_m = \alpha \in [0.90, 1.00]$（ETF 固定取 `1.0`），满足 $\text{pre\_close}(t)$ 落在 $\text{ref}(P_0, \alpha_d, \alpha_m) = (P_0 - d\alpha_d) / (1 + (m - 1)\alpha_m) \pm \text{tol}$ 的端点包络区间内；
@@ -175,6 +187,7 @@
     trading_calendar.<sha256_16>.parquet
     security_info.<sha256_16>.parquet
     security_industry.<sha256_16>.parquet
+    share_capital.<sha256_16>.parquet
     corporate_action.<sha256_16>.parquet
     index_daily_bar.<sha256_16>.parquet
     index_constituent.<sha256_16>.parquet

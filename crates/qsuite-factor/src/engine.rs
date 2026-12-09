@@ -54,6 +54,8 @@ impl<'a> Data<'a> {
             ListDays => &p.list_days,
             BenchClose => &p.bench_close,
             BenchAmount => &p.bench_amount,
+            Cap => &p.cap,
+            CircCap => &p.circ_cap,
             IsSt => return Self::Boolean(Cow::Borrowed(&p.is_st)),
             HasPriceLimit => return Self::Boolean(Cow::Borrowed(&p.has_price_limit)),
         }))

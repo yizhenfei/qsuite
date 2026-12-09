@@ -90,6 +90,8 @@ define_builtins!(
     (ListDays, "list_days"),
     (BenchClose, "bench_close"),
     (BenchAmount, "bench_amount"),
+    (Cap, "cap"),
+    (CircCap, "circ_cap"),
 );
 
 macro_rules! define_ops {

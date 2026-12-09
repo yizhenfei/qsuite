@@ -156,6 +156,21 @@ impl HttpTransport for Sources {
                     &["300001", "创业股", "2026-06-26", "创业板"],
                 ]),
             });
+        } else if url.contains("RPT_F10_EH_EQUITY") {
+            let rows: Vec<_> = STOCKS
+                .iter()
+                .filter(|(_, list, _)| url.contains(&list[..4]))
+                .map(|(code, list, _)| {
+                    let exchange = if code.starts_with('3') { "SZ" } else { "SH" };
+                    json!({"SECUCODE":format!("{code}.{exchange}"),"END_DATE":list,
+                        "TOTAL_SHARES":1000,"LISTED_A_SHARES":500})
+                })
+                .collect();
+            if rows.is_empty() {
+                json!({"result":null}).to_string()
+            } else {
+                json!({"result":{"pages":1,"data":rows}}).to_string()
+            }
         } else if url == em_orginfo_page_url(1) {
             let rows: Vec<_> = STOCKS
                 .iter()

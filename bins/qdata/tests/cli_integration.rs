@@ -271,10 +271,34 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
 
 #[path = "../../../crates/qsuite-ingest/tests/support/index.rs"]
 mod index;
+fn equity_fixture(url: &str, date: &str) -> Option<HttpResponse> {
+    if !url.contains("RPT_F10_EH_EQUITY") {
+        return None;
+    }
+    let body = if url.contains(&date[..4]) {
+        format!(
+            r#"{{"result":{{"pages":1,"data":[
+            {{"SECUCODE":"600000.SH","END_DATE":"{date}","TOTAL_SHARES":1000,"LISTED_A_SHARES":500}},
+            {{"SECUCODE":"600001.SH","END_DATE":"{date}","TOTAL_SHARES":2000,"LISTED_A_SHARES":1000}}
+        ]}}}}"#
+        )
+    } else {
+        r#"{"result":null}"#.into()
+    };
+    Some(HttpResponse {
+        url: url.into(),
+        status: 200,
+        body: body.into_bytes(),
+    })
+}
+
 struct AllSources;
 impl HttpTransport for AllSources {
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
         use qsuite_ingest::{SSE_STOCK_MAIN_URL, em_orginfo_page_url};
+        if let Some(response) = equity_fixture(url, "1990-12-19") {
+            return Ok(response);
+        }
         let body = if url.contains("000300") || url.contains("queryAnnouncementById") {
             return index::IndexSources.get(url, headers);
         } else if url == SSE_STOCK_MAIN_URL {
@@ -378,6 +402,9 @@ mod market;
 struct CalendarSecurityMarket;
 impl HttpTransport for CalendarSecurityMarket {
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+        if let Some(response) = equity_fixture(url, "1990-12-19") {
+            return Ok(response);
+        }
         if url.contains("1991")
             && (url.contains("code=zs_000001") || url.contains("param=sh000001"))
         {
@@ -542,7 +569,7 @@ reason = "测试自定义补丁目录加载"
 }
 
 #[test]
-fn offline_default_sync_publishes_seven_tables_and_build_failure_is_atomic() {
+fn offline_default_sync_publishes_eight_tables_and_build_failure_is_atomic() {
     use qsuite_ingest::{
         AuditEvent, AuditRecord, BaoStockTransport, RawCache, SSE_STOCK_MAIN_URL,
         em_orginfo_page_url, sina_corp_info_url,
@@ -550,6 +577,9 @@ fn offline_default_sync_publishes_seven_tables_and_build_failure_is_atomic() {
     struct Sources;
     impl HttpTransport for Sources {
         fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+            if let Some(response) = equity_fixture(url, "2005-04-08") {
+                return Ok(response);
+            }
             if let Ok(response) = industry::IndustrySources.get(url, headers) {
                 return Ok(response);
             }
@@ -633,7 +663,7 @@ fn offline_default_sync_publishes_seven_tables_and_build_failure_is_atomic() {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let tmp = tempfile::Builder::new()
         .prefix(&format!(
-            "qs-seven-{}-",
+            "qs-eight-{}-",
             SEQ.fetch_add(1, Ordering::Relaxed)
         ))
         .tempdir()
@@ -658,7 +688,14 @@ fn offline_default_sync_publishes_seven_tables_and_build_failure_is_atomic() {
     .unwrap();
     let output = String::from_utf8(out).unwrap();
     let mut stages = output.as_str();
-    for label in ["calendar", "security", "index", "market", "industry"] {
+    for label in [
+        "calendar",
+        "security",
+        "index",
+        "market",
+        "industry",
+        "share-capital",
+    ] {
         stages = stages
             .split_once(&format!("[verify] {label} ok"))
             .unwrap()
@@ -679,9 +716,30 @@ fn offline_default_sync_publishes_seven_tables_and_build_failure_is_atomic() {
             && t.daily_bar.is_some()
             && t.corporate_action.is_some()
             && t.security_industry.is_some()
+            && t.share_capital.is_some()
     );
     assert_eq!(store.verify_security_industry().unwrap().len(), 2);
     assert_eq!(manifest.latest_trade_date, until);
+    assert_eq!(store.verify_share_capital().unwrap().len(), 2);
+
+    for stage in ["fetch", "build", "sync", "verify"] {
+        let mut args = vec![stage, "--only", "share-capital"];
+        if stage != "verify" {
+            args.extend(["--until", until]);
+        }
+        let mut out = vec![];
+        qdata::run_with_transports(
+            cli(tmp.path(), &args),
+            now(),
+            &http,
+            &mut || panic!("share-capital should not open BaoStock"),
+            &mut out,
+        )
+        .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        assert!(output.contains("share-capital done") || output.contains("share-capital ok"));
+    }
+    manifest = store.read_manifest().unwrap();
 
     let cache = RawCache::new(store.raw_dir());
     let published_paths = || {

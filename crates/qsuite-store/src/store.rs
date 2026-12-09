@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
-use qsuite_core::{CALENDAR_START_DATE, SecurityInfo, TradingCalendar};
+use qsuite_core::{CALENDAR_START_DATE, SecurityInfo, ShareCapital, TradeDate, TradingCalendar};
 
 use crate::calendar::{
     CALENDAR_TABLE_STEM, read_trading_calendar_parquet, validate_trading_calendar,
@@ -26,6 +26,7 @@ use crate::security_info::{
     SECURITY_INFO_TABLE_STEM, read_security_info_parquet, validate_security_info_table,
     write_security_info_parquet,
 };
+use crate::share_capital::*;
 
 fn security_info_entry(manifest: &Manifest) -> Result<&TableEntry, StoreError> {
     manifest
@@ -138,6 +139,14 @@ fn industry_refs(
     securities: &[SecurityInfo],
 ) -> Result<(), StoreError> {
     validate_security_industry_against_refs(rows, securities)
+}
+
+fn share_capital_refs(
+    rows: &[ShareCapital],
+    calendar: &TradingCalendar,
+    securities: &[SecurityInfo],
+) -> Result<(), StoreError> {
+    validate_share_capital_against_refs(rows, securities, calendar.last())
 }
 
 macro_rules! referenced_table_methods {
@@ -411,6 +420,20 @@ impl DataStore {
         Ok(())
     }
 
+    fn validate_retained_share_capital(
+        &self,
+        manifest: &Manifest,
+        securities: &[SecurityInfo],
+        latest_trade_date: TradeDate,
+    ) -> Result<(), StoreError> {
+        if let Some(entry) = &manifest.tables.share_capital {
+            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            let rows = read_share_capital_parquet(&self.root.join(&entry.path))?;
+            validate_share_capital_against_refs(&rows, securities, latest_trade_date)?;
+        }
+        Ok(())
+    }
+
     pub fn publish_security_info(&self, rows: &[SecurityInfo]) -> Result<Manifest, StoreError> {
         validate_security_info_table(rows)?;
         let mut session = self.begin_publish()?;
@@ -421,6 +444,7 @@ impl DataStore {
             ));
         }
         self.validate_retained_industry(&manifest, rows)?;
+        self.validate_retained_share_capital(&manifest, rows, manifest.latest_trade_date()?)?;
         manifest.tables.security_info = Some(session.stage_file(
             DATA_DIR,
             SECURITY_INFO_TABLE_STEM,
@@ -442,6 +466,19 @@ impl DataStore {
         write_security_industry_parquet,
         industry_refs,
         stage_industry
+    );
+
+    referenced_table_methods!(
+        share_capital,
+        ShareCapital,
+        SHARE_CAPITAL_TABLE_STEM,
+        read_share_capital,
+        verify_share_capital,
+        publish_share_capital,
+        read_share_capital_parquet,
+        write_share_capital_parquet,
+        share_capital_refs,
+        stage_share_capital
     );
 
     fn table_references(
@@ -896,6 +933,17 @@ impl DataStore {
         previous: &Manifest,
         rows: SnapshotTables<'_>,
         force: bool,
+        on_stage: impl FnMut(&str),
+    ) -> Result<Manifest, StoreError> {
+        self.publish_snapshot_with_share_capital(previous, rows, None, force, on_stage)
+    }
+
+    pub fn publish_snapshot_with_share_capital(
+        &self,
+        previous: &Manifest,
+        rows: SnapshotTables<'_>,
+        share_capital: Option<&[ShareCapital]>,
+        force: bool,
         mut on_stage: impl FnMut(&str),
     ) -> Result<Manifest, StoreError> {
         let mut session = self.begin_publish()?;
@@ -927,6 +975,12 @@ impl DataStore {
             Self::stage_industry(&mut session, &mut manifest, calendar, securities, industry)?;
         } else {
             self.validate_retained_industry(&manifest, securities)?;
+        }
+        if let Some(rows) = share_capital {
+            on_stage(&format!("share_capital (rows={})", rows.len()));
+            Self::stage_share_capital(&mut session, &mut manifest, calendar, securities, rows)?;
+        } else {
+            self.validate_retained_share_capital(&manifest, securities, calendar.last())?;
         }
         if let Some((bars, members)) = rows.index {
             on_stage(&format!("index_daily_bar (rows={})", bars.len()));

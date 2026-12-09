@@ -192,6 +192,23 @@ impl DataStore {
                 validate_security_industry_against_refs(rows, s),
             );
         }
+        if let Some(entry) = &t.share_capital {
+            let shares = report.read(
+                root,
+                SHARE_CAPITAL_TABLE_STEM,
+                Some(entry),
+                false,
+                read_share_capital_parquet,
+                Vec::len,
+            );
+            if let (Some(rows), Some(s)) = (&shares, &securities) {
+                report.check(
+                    SHARE_CAPITAL_TABLE_STEM,
+                    "references",
+                    validate_share_capital_against_refs(rows, s, latest),
+                );
+            }
+        }
         let index_required = t.index_daily_bar.is_some()
             || t.index_constituent.is_some()
             || securities

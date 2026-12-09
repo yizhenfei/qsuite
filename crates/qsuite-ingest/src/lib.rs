@@ -8,6 +8,7 @@ pub mod index;
 mod quorum;
 mod raw_cache;
 pub mod security;
+pub mod share_capital;
 
 pub use audit::{AuditEvent, AuditLog, AuditRecord};
 pub use calendar::{

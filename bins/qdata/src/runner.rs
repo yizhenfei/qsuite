@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use qsuite_core::{SecurityId, SecurityType, TradeDate, TradingCalendar};
+use qsuite_core::{SecurityId, SecurityInfo, SecurityType, TradeDate, TradingCalendar};
 use qsuite_ingest::index::*;
 use qsuite_ingest::industry::*;
 use qsuite_ingest::market::*;
 use qsuite_ingest::security::*;
+use qsuite_ingest::share_capital::{
+    build_share_capital, fetch_share_capital_raw, prepare_share_capital,
+};
 use qsuite_ingest::{
     AuditEvent, AuditLog, CalendarFetchReport, DownloadProgress, HttpClient, HttpConfig, RawCache,
     SOHU_HOST, SOHU_MIN_INTERVAL_MS, TENCENT_HOST, TENCENT_MIN_INTERVAL_MS, build_calendar,
@@ -880,6 +883,44 @@ fn industry_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     )?;
     Ok(())
 }
+fn share_capital_fetch(
+    http: &HttpClient,
+    store: &DataStore,
+    date: TradeDate,
+    force: bool,
+    securities: Option<&[SecurityInfo]>,
+    out: &mut impl Write,
+) -> RunResult {
+    log_progress(out, format_args!("[fetch] share-capital cutoff={date}"))?;
+    fetch_share_capital_raw(http, store, date, force, securities)?;
+    log_progress(out, format_args!("[fetch] share-capital done"))?;
+    Ok(())
+}
+
+fn share_capital_build(
+    store: &DataStore,
+    date: TradeDate,
+    audit: &mut AuditLog,
+    out: &mut impl Write,
+) -> RunResult {
+    log_progress(out, format_args!("[build] share-capital cutoff={date}"))?;
+    let rows = build_share_capital(store, date, Some(audit))?;
+    log_progress(
+        out,
+        format_args!("[build] share-capital done (rows={})", rows.len()),
+    )?;
+    Ok(())
+}
+
+fn share_capital_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
+    let rows = store.verify_share_capital()?;
+    log_progress(
+        out,
+        format_args!("[verify] share-capital ok (rows={})", rows.len()),
+    )?;
+    Ok(())
+}
+
 /// Prepare against the new calendar without exposing its watermark to readers
 /// until the matching index, corporate actions and yearly partitions are ready.
 fn advance_snapshot(
@@ -968,9 +1009,13 @@ fn advance_snapshot(
         )?;
         if let Some((http, factory)) = fetch {
             industry_fetch_with_securities(http, factory, store, &securities, date, force, out)?;
+            share_capital_fetch(http, store, date, force, Some(&securities), out)?;
         }
         let industry = industry.map_or_else(|| prepare_industry(audit, out), Ok)?;
-        let manifest = store.publish_snapshot_with_progress(
+        log_progress(out, format_args!("[build] share-capital cutoff={date}"))?;
+        let share_capital =
+            prepare_share_capital(&cache, &securities, date, calendar.last(), Some(audit))?;
+        let manifest = store.publish_snapshot_with_share_capital(
             previous,
             qsuite_store::SnapshotTables {
                 calendar: &calendar,
@@ -982,6 +1027,7 @@ fn advance_snapshot(
                 bars_by_year: &years,
                 industry: Some(&industry),
             },
+            Some(&share_capital),
             rebuild,
             |detail| {
                 let _ = log_progress(out, format_args!("[build] staging {detail}"));
@@ -1021,6 +1067,10 @@ fn advance_snapshot(
             out,
             format_args!("[build] industry done (rows={})", industry.len()),
         )?;
+        log_progress(
+            out,
+            format_args!("[build] share-capital done (rows={})", share_capital.len()),
+        )?;
         drop(years);
         if sync {
             full_verify(store, audit, out, VerifyProgress::SameAsOut)?;
@@ -1058,6 +1108,10 @@ fn advance_snapshot(
             log_progress(
                 out,
                 format_args!("[verify] industry ok (rows={})", industry.len()),
+            )?;
+            log_progress(
+                out,
+                format_args!("[verify] share-capital ok (rows={})", share_capital.len()),
             )?;
         }
         Ok(())
@@ -1099,6 +1153,7 @@ fn dispatch<'a>(
             let previous = store.read_manifest()?;
             let sync = matches!(cli.command, Command::Sync { .. });
             if previous.tables.security_industry.is_some()
+                || previous.tables.share_capital.is_some()
                 || (previous.tables.has_other_tables_besides_calendar()
                     && (!sync || date != previous.latest_trade_date()?))
             {
@@ -1140,10 +1195,13 @@ fn dispatch<'a>(
                     date,
                     force,
                     out,
-                )
+                )?;
+                share_capital_fetch(client(), &store, date, force, Some(&securities), out)
             });
         }
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Industry);
+        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
+        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::ShareCapital);
         if matches!(cli.command, Command::Sync { .. }) {
             dispatch(cli, now, client, factory, out, live_stderr)?;
             return with_audit(&store, "sync", &date.to_string(), |audit| {
@@ -1161,6 +1219,9 @@ fn dispatch<'a>(
         } => {
             let date = resolve(cutoff)?;
             with_audit(&store, "fetch", &date.to_string(), |_| {
+                if only == Some(Dataset::ShareCapital) {
+                    return share_capital_fetch(client(), &store, date, force, None, out);
+                }
                 if only == Some(Dataset::Industry) {
                     return industry_fetch(client(), factory, &store, date, force, out);
                 }
@@ -1195,6 +1256,9 @@ fn dispatch<'a>(
                 None
             };
             with_audit(&store, "build", &date.to_string(), |audit| {
+                if only == Some(Dataset::ShareCapital) {
+                    return share_capital_build(&store, date, audit, out);
+                }
                 if only == Some(Dataset::Industry) {
                     return industry_build(&store, date, audit, out);
                 }
@@ -1240,6 +1304,9 @@ fn dispatch<'a>(
                     };
                     return full_verify(&store, audit, out, progress);
                 }
+                if only == Some(Dataset::ShareCapital) {
+                    return share_capital_verify(&store, out);
+                }
                 if only == Some(Dataset::Industry) {
                     return industry_verify(&store, out);
                 }
@@ -1276,6 +1343,11 @@ fn dispatch<'a>(
                 None
             };
             with_audit(&store, "sync", &date.to_string(), |audit| {
+                if only == Some(Dataset::ShareCapital) {
+                    share_capital_fetch(client(), &store, date, force, None, out)?;
+                    share_capital_build(&store, date, audit, out)?;
+                    return share_capital_verify(&store, out);
+                }
                 if only == Some(Dataset::Industry) {
                     industry_fetch(client(), factory, &store, date, force, out)?;
                     industry_build(&store, date, audit, out)?;

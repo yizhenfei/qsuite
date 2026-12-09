@@ -10,7 +10,7 @@
 
 `qsuite-factor` 负责将声明式因子定义在本地历史行情上求值为每日每只证券的截面因子分值面板，供[因子评测设计](factor-eval.md)、[因子存储与命令行工具 qfactor 设计](factor-store.md)及后续多因子选股策略共用：
 
-- **数据输入范围**：仅读取[回测历史数据结构设计](backtest-data.md)中的行情、行业与证券历史表（`TradingCalendar`、`SecurityInfo`、`SecurityIndustry`、`DailyBar`、`CorporateAction`、`IndexDailyBar`、`IndexConstituent`），覆盖日线量价、除权事件、申万一/二级行业归属、涨跌停与风险状态及宽基指数行情，不引入财报或分钟线数据。
+- **数据输入范围**：仅读取[回测历史数据结构设计](backtest-data.md)中的行情、行业、股本与证券历史表（`TradingCalendar`、`SecurityInfo`、`SecurityIndustry`、`ShareCapital`、`DailyBar`、`CorporateAction`、`IndexDailyBar`、`IndexConstituent`），覆盖日线量价、除权事件、申万一/二级行业归属、股本与市值、涨跌停与风险状态及宽基指数行情，不引入财报或分钟线数据。
 - **观察时点与因果边界**：每个交易日 $T$ 的因子求值对应当日**收盘后**观察时点，公式引用的当日 `close`、`high`、`vwap` 等均为 $T$ 日已收盘的确定历史事实；产出的因子分值仅用于下一交易日 $T+1$ 及之后的交易执行与远期收益统计，避免同日成交未来函数。
 - **职责边界**：仅负责面板加载、表达式解析、静态类型检查、预热窗口推导与向量化算子求值；不涉及目标持仓构建、订单撮合或绩效统计。
 - **浮点隔离边界**：仅依赖 `qsuite-core` 与 `qsuite-store`。由于算子包含对数、开方、标准差与相关系数等连续统计运算，仅在 `qsuite-factor` 内部的面板算子计算子模块显式声明 `#[allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]` 使用 `f64`，不影响其他包的十进制精确算术约束。
@@ -61,6 +61,7 @@ output       = "-cs_rank(pressure)"
 | `vwap` | `Panel` | `AdjPrice` | 观察日动态前复权成交均价（内部按 $\text{clamp}(\text{amount}(t) / \text{volume}(t), \text{low}(t), \text{high}(t)) \times F(t)$ 存算，截面与输出边界按 $F(T)$ 还原）；停牌或 `volume = 0` 置 `NaN`。 |
 | `volume` | `Panel` | `AdjVolume` | 观察日动态前复权成交量（内部按反向除权折算量 $V_{\text{raw}}(t) / F(t)$ 存算以消除送转跳变，截面与输出边界按 $F(T)$ 还原为当日股数尺度）；停牌置 `NaN`。 |
 | `amount` | `Panel` | `Amount` | 当日未复权真实成交额（元）；停牌置 `NaN`。 |
+| `cap`, `circ_cap` | `Panel` | `Amount` | Point-in-Time 总市值（`raw_close * total_shares`）与流通市值（`raw_close * circulating_shares`），单位元，由 `ShareCapital` 取 `change_date <= t` 最近记录派生；停牌、ETF 或无有效股本记录（及 `circulating_shares = 0` 时的 `circ_cap`）置 `NaN`。 |
 | `raw_close`, `pre_close`, `limit_up`, `limit_down` | `Panel` | `RawPrice` | 当日真实成交收盘价、交易所当日除权前收盘参考价及涨跌停价；停牌置 `NaN`，且 `has_price_limit = false` 时 `limit_up`、`limit_down` 置 `NaN`。 |
 | `has_price_limit`, `is_st` | `Panel` | `Bool` | 当日是否设涨跌幅限制、当日 `risk_status` 是否为 `ST`；未上市或已摘牌置缺失。 |
 | `list_days` | `Panel` | `Number` | 自 `list_date` 起已上市自然天数（`trade_date - list_date`），未上市或已摘牌置 `NaN`。 |

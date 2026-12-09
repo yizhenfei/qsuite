@@ -41,7 +41,7 @@ impl BuiltinField {
         };
         let value_type = match self {
             AdjOpen | AdjHigh | AdjLow | AdjClose | AdjVwap | BenchClose => ValueType::AdjPrice,
-            Amount | BenchAmount => ValueType::Amount,
+            Amount | BenchAmount | Cap | CircCap => ValueType::Amount,
             RawClose | PreClose | LimitUp | LimitDown => ValueType::RawPrice,
             HasPriceLimit | IsSt => ValueType::Bool,
             ListDays => ValueType::Number,

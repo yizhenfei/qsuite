@@ -21,6 +21,90 @@ fn full_snapshot_invariants() {
 }
 
 #[test]
+fn verifies_optional_share_capital() {
+    use qsuite_core::ShareCapital;
+    use qsuite_store::{StoreError, hash_and_size_file, write_share_capital_parquet};
+    use std::{fs, time::Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = fixture::snapshot(dir.path(), "healthy");
+    let previous = store.read_manifest().unwrap();
+    assert!(matches!(
+        store.read_share_capital(),
+        Err(StoreError::InvariantViolation(message)) if message == "share_capital missing from manifest"
+    ));
+    let row = ShareCapital {
+        security_id: "600000.SH".parse().unwrap(),
+        change_date: previous.latest_trade_date().unwrap(),
+        total_shares: 4_000_000_000,
+        circulating_shares: 2_000_000_000,
+    };
+    let future = ShareCapital {
+        change_date: row.change_date.next_day().unwrap(),
+        ..row.clone()
+    };
+    assert!(store.publish_share_capital(&[future]).is_err());
+    assert_eq!(store.read_manifest().unwrap(), previous);
+    let rows = [row];
+    let mut manifest = store.publish_share_capital(&rows).unwrap();
+    assert_eq!(store.read_share_capital().unwrap(), rows);
+    assert_eq!(store.verify_share_capital().unwrap(), rows);
+    let report = store.verify_all().unwrap();
+    assert!(report.tables.iter().any(|table| {
+        table.name == "share_capital" && table.row_count == 1 && table.partitions == 1
+    }));
+
+    let entry = manifest.tables.share_capital.as_mut().unwrap();
+    let path = dir.path().join(&entry.path);
+    store.gc(Duration::ZERO).unwrap();
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, []).unwrap();
+    assert!(matches!(
+        store.verify_all(),
+        Err(StoreError::IntegrityMismatch { detail, .. }) if detail.contains("byte_size")
+    ));
+    let mut corrupted = original.clone();
+    corrupted[0] ^= 1;
+    fs::write(&path, corrupted).unwrap();
+    assert!(matches!(
+        store.verify_all(),
+        Err(StoreError::IntegrityMismatch { detail, .. }) if detail.contains("sha256")
+    ));
+    fs::write(&path, original).unwrap();
+
+    entry.row_count = 2;
+    fs::write(
+        store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let issues = store.verify_all_report().unwrap().issues;
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].table, "share_capital");
+    assert_eq!(issues[0].rule, "row_count");
+
+    let non_stock = ShareCapital {
+        security_id: "510300.SH".parse().unwrap(),
+        ..rows[0].clone()
+    };
+    write_share_capital_parquet(&path, &[non_stock]).unwrap();
+    let entry = manifest.tables.share_capital.as_mut().unwrap();
+    (entry.byte_size, entry.sha256) = hash_and_size_file(&path).unwrap();
+    entry.row_count = 1;
+    fs::write(
+        store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let issues = store.verify_all_report().unwrap().issues;
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].table, "share_capital");
+    assert_eq!(issues[0].key, "references");
+    assert_eq!(issues[0].rule, "validation");
+    assert!(issues[0].detail.contains("510300.SH"));
+}
+
+#[test]
 fn snapshot_verifies_normal_s_stock_limits_from_2007_01_08() {
     use qsuite_core::*;
     use qsuite_store::{DataStore, SnapshotTables};
