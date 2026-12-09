@@ -1,5 +1,9 @@
 mod report;
-use clap::{Args, Parser, Subcommand, error::ErrorKind};
+use clap::{
+    Args, Parser, Subcommand,
+    builder::{OsStringValueParser, TypedValueParser},
+    error::ErrorKind,
+};
 use qsuite_core::TradeDate;
 use qsuite_eval::{
     EvalConfig, EvalContext, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec,
@@ -12,9 +16,12 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
+
+pub const DEFAULT_DB_DIR: &str = ".";
+pub const DB_FILE_NAME: &str = "qsuite.db";
 
 #[derive(Parser)]
 #[command(version, about = "Check, register and evaluate factors")]
@@ -26,7 +33,13 @@ pub struct Cli {
         global = true
     )]
     pub data_root: PathBuf,
-    #[arg(long, env = "QSUITE_DB", default_value = "./qsuite.db", global = true)]
+    #[arg(
+        long,
+        env = "QSUITE_DB",
+        default_value = DEFAULT_DB_DIR,
+        global = true,
+        value_parser = OsStringValueParser::new().map(PathBuf::from)
+    )]
     pub db: PathBuf,
     #[command(subcommand)]
     command: Command,
@@ -205,6 +218,14 @@ pub fn run_with_io<R: Read, W: Write, E: Write>(
     }
 }
 
+fn resolve_db_path(db_dir: &Path) -> PathBuf {
+    if db_dir.as_os_str().is_empty() {
+        PathBuf::from(DEFAULT_DB_DIR).join(DB_FILE_NAME)
+    } else {
+        db_dir.join(DB_FILE_NAME)
+    }
+}
+
 fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Result<(), Failure> {
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
     match cli.command {
@@ -234,13 +255,14 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             source,
         } => {
             let toml = read(factor_file.as_deref(), stdin)?;
-            let factor = FactorStore::new(cli.db).create_factor(CreateFactorInput {
-                expr_toml: &toml,
-                name: name.as_deref(),
-                description: desc.as_deref(),
-                parents: &parents,
-                source,
-            })?;
+            let factor =
+                FactorStore::new(resolve_db_path(&cli.db)).create_factor(CreateFactorInput {
+                    expr_toml: &toml,
+                    name: name.as_deref(),
+                    description: desc.as_deref(),
+                    parents: &parents,
+                    source,
+                })?;
             report::record(out, &factor)?;
         }
         Command::Eval(a) => {
@@ -260,7 +282,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 param_overrides: a.params.clone(),
             };
             if a.all || a.status.is_some() || a.targets.len() > 1 {
-                return evaluate_batch(cli.db, cli.data_root, a, &config, out);
+                return evaluate_batch(&cli.db, cli.data_root, a, &config, out);
             }
             let registered = a
                 .targets
@@ -268,7 +290,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 .map(String::as_str)
                 .filter(|t| *t != "-")
                 .map(|target| {
-                    let store = FactorStore::new(cli.db);
+                    let store = FactorStore::new(resolve_db_path(&cli.db));
                     let factor = store.get_factor(target)?;
                     Ok::<_, FactorStoreError>((store, factor))
                 })
@@ -318,12 +340,13 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             limit,
             json,
         } => {
-            let items = FactorStore::new(cli.db).list_factors(&ListFactorsQuery {
-                status,
-                universe,
-                sort,
-                limit,
-            })?;
+            let items =
+                FactorStore::new(resolve_db_path(&cli.db)).list_factors(&ListFactorsQuery {
+                    status,
+                    universe,
+                    sort,
+                    limit,
+                })?;
             if json {
                 report::json(out, &items)?;
             } else {
@@ -331,7 +354,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             }
         }
         Command::Show { target, json } => {
-            let detail = FactorStore::new(cli.db).get_factor_detail(&target)?;
+            let detail = FactorStore::new(resolve_db_path(&cli.db)).get_factor_detail(&target)?;
             if json {
                 report::json(out, &detail)?;
             } else {
@@ -345,13 +368,15 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             name,
             desc,
         } => {
-            let factor = FactorStore::new(cli.db).update_factor_status(UpdateStatusInput {
-                target: &target,
-                new_status,
-                status_note: note.as_deref(),
-                name: name.as_deref(),
-                description: desc.as_deref(),
-            })?;
+            let factor = FactorStore::new(resolve_db_path(&cli.db)).update_factor_status(
+                UpdateStatusInput {
+                    target: &target,
+                    new_status,
+                    status_note: note.as_deref(),
+                    name: name.as_deref(),
+                    description: desc.as_deref(),
+                },
+            )?;
             report::record(out, &factor)?;
         }
     }
@@ -359,7 +384,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
 }
 
 fn evaluate_batch(
-    db: PathBuf,
+    db_dir: &Path,
     data_root: PathBuf,
     args: EvalArgs,
     config: &EvalConfig,
@@ -385,7 +410,7 @@ fn evaluate_batch(
         ));
     }
 
-    let store = FactorStore::new(db);
+    let store = FactorStore::new(resolve_db_path(db_dir));
     let factors = if args.targets.is_empty() {
         store
             .list_factors(&ListFactorsQuery {

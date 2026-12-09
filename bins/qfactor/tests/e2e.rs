@@ -191,10 +191,15 @@ fn fixture(root: &Path) {
 }
 const SPEC: &str = "[params]\nk = 1\n[steps]\noutput = 'raw_close / pre_close * k'\n";
 fn run(dir: &Path, args: &[&str], input: &str, code: i32) -> String {
-    let mut p = Command::new(env!("CARGO_BIN_EXE_qfactor"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qfactor"));
+    command
         .current_dir(dir)
-        .env("QSUITE_DB", dir.join("qsuite.db"))
-        .env("QSUITE_DATA_ROOT", dir.join("market"))
+        .env("QSUITE_DB", dir)
+        .env("QSUITE_DATA_ROOT", dir.join("market"));
+    run_command(&mut command, args, input, code)
+}
+fn run_command(command: &mut Command, args: &[&str], input: &str, code: i32) -> String {
+    let mut p = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -210,6 +215,58 @@ fn run(dir: &Path, args: &[&str], input: &str, code: i32) -> String {
     } else {
         err
     }
+}
+#[test]
+fn database_defaults_to_current_directory() {
+    let tmp = Temp::new();
+    let run_default = |args: &[&str], input: &str| {
+        run_command(
+            Command::new(env!("CARGO_BIN_EXE_qfactor"))
+                .current_dir(&tmp.0)
+                .env_remove("QSUITE_DB"),
+            args,
+            input,
+            0,
+        )
+    };
+    run_default(&["create", "--name", "default_db_factor"], SPEC);
+    assert!(tmp.0.join("qsuite.db").is_file());
+    assert!(run_default(&["list"], "").contains("default_db_factor"));
+    let empty_env = run_command(
+        Command::new(env!("CARGO_BIN_EXE_qfactor"))
+            .current_dir(&tmp.0)
+            .env("QSUITE_DB", ""),
+        &["list"],
+        "",
+        0,
+    );
+    assert!(empty_env.contains("default_db_factor"));
+}
+#[test]
+fn database_directory_is_created_on_write() {
+    let tmp = Temp::new();
+    let db_dir = tmp.0.join("nested/db_dir");
+    let run_nested = |args: &[&str], input: &str| {
+        run_command(
+            Command::new(env!("CARGO_BIN_EXE_qfactor"))
+                .current_dir(&tmp.0)
+                .env("QSUITE_DB", &db_dir),
+            args,
+            input,
+            0,
+        )
+    };
+    assert_eq!(run_nested(&["list", "--json"], "").trim(), "[]");
+    assert!(!db_dir.exists());
+    run_nested(&["create"], SPEC);
+    assert!(db_dir.join("qsuite.db").is_file());
+}
+#[test]
+fn database_argument_overrides_environment() {
+    let tmp = Temp::new();
+    run(&tmp.0, &["create", "--db", "other_dir"], SPEC, 0);
+    assert!(tmp.0.join("other_dir/qsuite.db").is_file());
+    assert!(!tmp.0.join("qsuite.db").exists());
 }
 #[test]
 fn interactive_and_argument_handling() {

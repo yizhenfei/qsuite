@@ -21,7 +21,7 @@
 
 ### 2.1 连接配置与版本管理
 
-因子及相关评测数据保存在 QSuite 统一的本地 SQLite 数据库文件中（默认路径 `./qsuite.db`，后续其他业务模块表共享同一数据库文件；文件不存在时在首次写操作时自动创建初始化）：
+因子及相关评测数据保存在 QSuite 统一的本地 SQLite 数据库文件 `qsuite.db` 中（默认保存目录为当前目录 `.`，即 `./qsuite.db`，后续其他业务模块表共享同一数据库文件；目录或文件不存在时在首次写操作时自动创建初始化）：
 
 - 每次打开读写连接必须执行：`PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;`；
 - 使用 `PRAGMA user_version` 维护全局单调递增的 Schema 迁移版本号（当前版本为 `1`）：写连接初始化时若库内 `user_version` 低于程序版本，在单事务内按序执行未应用的增量建表脚本并推进版本号；打开连接时若库内 `user_version` 高于当前程序支持版本，立即报错拒绝旧版程序降级读写。
@@ -153,7 +153,7 @@ CREATE INDEX idx_factor_evals_universe_fitness ON factor_evals(universe, fitness
 全局选项：
 
 - `--data-root <PATH>`（环境变量 `QSUITE_DATA_ROOT`，默认 `./data`）：本地历史行情根目录（只读消费 `<data_root>/manifest.json`）。
-- `--db <PATH>`（环境变量 `QSUITE_DB`，默认 `./qsuite.db`）：QSuite 本地 SQLite 数据库文件路径。
+- `--db <DIR>`（环境变量 `QSUITE_DB`，默认 `.`）：QSuite 本地 SQLite 数据库保存目录，实际读写 `<DIR>/qsuite.db`。
 
 文件与标准输入（`stdin`）统一读取规则：
 
