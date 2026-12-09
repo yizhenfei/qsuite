@@ -155,6 +155,7 @@ define_ops!(
     (CsIndNeutralizeSector, "cs_ind_neutralize_sector", 1),
     (CsIndNeutralizeIndustry, "cs_ind_neutralize_industry", 1),
     (TsSma, "ts_sma", 3),
+    (ToRawNumber, "to_raw_number", 1),
 );
 
 /// Abstract syntax tree node annotated with byte offset in the step expression.

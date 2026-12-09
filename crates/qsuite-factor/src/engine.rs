@@ -143,6 +143,17 @@ fn execute_call(
         return Data::Boolean(Cow::Owned(out));
     }
     let mut out = pool.numeric.pop().unwrap_or_default();
+    if op == ToRawNumber {
+        let arg0_vt = args[0].ty.value_type;
+        let input = args[0].data.numbers();
+        if matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume) {
+            let adj_factor = cross.adj_factor;
+            out.extend((0..len).map(|k| ops::rescale_adjusted(input[k], adj_factor[k], arg0_vt)));
+        } else {
+            out.extend_from_slice(input);
+        }
+        return Data::Numeric(Cow::Owned(out));
+    }
     if matches!(
         op,
         CsRank | CsZscore | CsScale | CsIndNeutralizeSector | CsIndNeutralizeIndustry

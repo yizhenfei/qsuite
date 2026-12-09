@@ -1,0 +1,8 @@
+[params]
+adv_w = 20
+corr_w = 5
+
+[steps]
+c = "ts_corr(ts_mean(amount, adv_w), low, corr_w)"
+spread = "to_raw_number((high + low) / 2.0 - close)"
+output = "cs_scale(c + spread)"

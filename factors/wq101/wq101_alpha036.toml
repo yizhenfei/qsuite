@@ -1,0 +1,16 @@
+[params]
+corr1_w = 15
+delay_ret_w = 6
+rank_ret_w = 5
+adv_w = 20
+corr2_w = 6
+ma_w = 200
+
+[steps]
+returns = "ts_ret(close, 1)"
+t1 = "2.21 * cs_rank(ts_corr(close - open, ts_delay(volume, 1), corr1_w))"
+t2 = "0.7 * cs_rank(open - close)"
+t3 = "0.73 * cs_rank(ts_rank(ts_delay(-returns, delay_ret_w), rank_ret_w))"
+t4 = "cs_rank(abs(ts_corr(vwap, ts_mean(amount, adv_w), corr2_w)))"
+t5 = "0.6 * cs_rank(to_raw_number(ts_mean(close, ma_w) - open) * to_raw_number(close - open))"
+output = "(((t1 + t2) + t3) + t4) + t5"

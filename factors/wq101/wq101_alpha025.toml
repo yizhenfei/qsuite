@@ -1,0 +1,9 @@
+[params]
+adv_w = 20
+
+[steps]
+returns = "ts_ret(close, 1)"
+adv20 = "to_raw_number(ts_mean(amount, adv_w))"
+v = "to_raw_number(vwap)"
+hc = "to_raw_number(high - close)"
+output = "cs_rank((((-returns) * adv20) * v) * hc)"

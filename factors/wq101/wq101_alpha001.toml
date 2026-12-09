@@ -1,0 +1,8 @@
+[params]
+std_w = 20
+argmax_w = 5
+
+[steps]
+returns = "ts_ret(close, 1)"
+base = "where(returns < 0.0, ts_std(returns, std_w), to_raw_number(close))"
+output = "cs_rank(ts_argmax(power(base, 2.0), argmax_w)) - 0.5"

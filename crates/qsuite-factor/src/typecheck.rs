@@ -243,6 +243,7 @@ impl Program {
             SafeDiv if numeric && first == vt(1) => Number,
             SafeDiv if numeric && vt(1) == Number => first,
             Sign | Log1p | Sqrt if first == Number => Number,
+            ToRawNumber if shape == Shape::Panel && numeric => Number,
             Power if first == Number && vt(1) == Number => Number,
             Gt | Ge | Lt | Le if aligned(0, 1).is_some() => Bool,
             And | Or if first == Bool && vt(1) == Bool => Bool,

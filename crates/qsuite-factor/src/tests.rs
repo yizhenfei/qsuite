@@ -1,6 +1,7 @@
 use super::*;
 use qsuite_core::*;
 use qsuite_store::DataStore;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn formula(expr: &str) -> FactorSpec {
     FactorSpec::parse_toml(&format!("[steps]\noutput = '{expr}'")).unwrap()
@@ -50,6 +51,32 @@ fn reject_incompatible_units_shapes_and_windows() {
         );
     }
 }
+
+#[test]
+fn to_raw_number_requires_a_numeric_panel() {
+    for input in ["is_st", "1.0", "bench_close"] {
+        let spec = FactorSpec::parse_toml(&format!(
+            "[steps]\nbad = 'to_raw_number({input})'\noutput = 'list_days'"
+        ))
+        .unwrap();
+        assert!(
+            matches!(check_factor(&spec), Err(FactorError::TypeError { step, .. }) if step == "bad"),
+            "{input}"
+        );
+    }
+    for input in ["close", "volume", "raw_close", "amount", "ts_ret(close, 1)"] {
+        let checked = check_factor(&formula(&format!("to_raw_number({input})"))).unwrap();
+        assert_eq!(
+            checked.output_type,
+            ExprType {
+                shape: Shape::Panel,
+                value_type: ValueType::Number,
+            },
+            "{input}"
+        );
+    }
+}
+
 #[test]
 fn canonical_hash_and_parameter_warmup() {
     let spec=FactorSpec::parse_toml("[params]\nw=20\n[steps]\nunused='ts_mean(volume,252)'\na='ts_mean(volume,w)'\noutput='ts_decay_linear(volume/a,w) + -0.0'").unwrap();
@@ -158,17 +185,18 @@ struct MarketFixture {
 }
 
 fn market_fixture() -> MarketFixture {
-    let dir = FixtureDir(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "fixture-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )),
-    );
-    std::fs::create_dir(&dir.0).unwrap();
+    static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "fixture-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&path).unwrap();
+    let dir = FixtureDir(path);
     let store = DataStore::new(&dir.0);
     let dates: Vec<_> = [19, 20, 21, 24, 25, 26]
         .map(|d| TradeDate::from_ymd(1990, 12, d).unwrap())
@@ -508,6 +536,64 @@ fn observation_day_forward_adjustment_at_expression_boundaries() {
     let spreads = evaluate("cs_scale(vwap - close)");
     assert_close(spreads[split + a], 0.4);
     assert_close(spreads[split + b], 0.6);
+}
+
+#[test]
+#[allow(clippy::float_arithmetic)]
+fn to_raw_number_rescales_adjusted_panels_before_arithmetic() {
+    let fixture = market_fixture();
+    let panel =
+        MarketPanel::load(&fixture.store, fixture.dates[1], fixture.dates[5], 3, None).unwrap();
+    let universe = UniverseMask::all_trading(&panel);
+    let evaluate = |expr: &str| {
+        evaluate_on_panel(&check_factor(&formula(expr)).unwrap(), &panel, &universe)
+            .unwrap()
+            .values
+    };
+    let assert_close = |actual: f64, expected: f64| {
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    };
+    for (actual, expected) in evaluate("to_raw_number(close)")
+        .into_iter()
+        .zip(evaluate("raw_close"))
+    {
+        if expected.is_nan() {
+            assert!(actual.is_nan());
+        } else {
+            assert_close(actual, expected);
+        }
+    }
+    for input in ["raw_close", "amount", "ts_ret(close, 1)"] {
+        let actual = evaluate(&format!("to_raw_number({input})"));
+        let expected = evaluate(input);
+        assert!(
+            actual
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(expected.iter().map(|v| v.to_bits())),
+            "{input}"
+        );
+    }
+
+    let width = panel.securities.len();
+    let col = panel
+        .securities
+        .iter()
+        .position(|s| s.security_id == fixture.ids[0])
+        .unwrap();
+    let delta = evaluate("to_raw_number(ts_delta(close, 1))");
+    let volume = evaluate("to_raw_number(volume)");
+    let combined = evaluate("to_raw_number(close - open) + ts_corr(close, open, 3)");
+    let factors = [1., 1., 2., 2., 2.5, 2.5];
+    let raw = fixture.closes[0].map(f64::from);
+    for t in panel.eval_start_idx..factors.len() {
+        let k = (t - panel.eval_start_idx) * width + col;
+        assert_close(delta[k], raw[t] - raw[t - 1] * factors[t - 1] / factors[t]);
+        assert_close(volume[k], 100.0);
+        if t >= 2 {
+            assert_close(combined[k], 1.0);
+        }
+    }
 }
 
 #[test]

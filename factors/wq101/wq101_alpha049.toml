@@ -1,0 +1,8 @@
+[params]
+w_long = 20
+w_mid = 10
+
+[steps]
+diff2 = "to_raw_number(((ts_delay(close, w_long) - ts_delay(close, w_mid)) / 10.0) - ((ts_delay(close, w_mid) - close) / 10.0))"
+d1 = "to_raw_number(close - ts_delay(close, 1))"
+output = "where(diff2 < -0.1, 1.0, -d1)"

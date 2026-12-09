@@ -1,0 +1,9 @@
+[params]
+max_w = 15
+rank_w = 20
+delta_w = 4
+
+[steps]
+base = "ts_rank(vwap - ts_max(vwap, max_w), rank_w)"
+exp_p = "to_raw_number(ts_delta(close, delta_w))"
+output = "power(base, exp_p)"

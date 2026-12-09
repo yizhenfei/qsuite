@@ -1,0 +1,9 @@
+[params]
+std_w = 5
+corr_w = 10
+
+[steps]
+co = "close - open"
+s = "to_raw_number(ts_std(abs(co), std_w))"
+d = "to_raw_number(co)"
+output = "-cs_rank((s + d) + ts_corr(close, open, corr_w))"
