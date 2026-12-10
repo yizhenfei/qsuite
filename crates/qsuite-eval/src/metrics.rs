@@ -76,7 +76,7 @@ fn std(x: &[f64], avg: f64) -> Option<f64> {
     (x.len() > 1)
         .then(|| (x.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / (x.len() - 1) as f64).sqrt())
 }
-fn ranks(x: &[f64]) -> Vec<f64> {
+pub(crate) fn ranks(x: &[f64]) -> Vec<f64> {
     let mut order: Vec<_> = (0..x.len()).collect();
     order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
     let mut r = vec![0.0; x.len()];
@@ -93,7 +93,7 @@ fn ranks(x: &[f64]) -> Vec<f64> {
     }
     r
 }
-fn pearson(x: &[f64], y: &[f64]) -> f64 {
+pub(crate) fn pearson(x: &[f64], y: &[f64]) -> f64 {
     let (mx, my) = (mean(x), mean(y));
     let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
     for (&a, &b) in x.iter().zip(y) {

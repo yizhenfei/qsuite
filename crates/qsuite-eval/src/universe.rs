@@ -417,6 +417,124 @@ fn load_snapshot(
 }
 
 impl EvalContext {
+    #[cfg(test)]
+    pub(crate) fn fingerprint_fixture(c: &EvalConfig) -> Self {
+        let dates: Vec<TradeDate> = [
+            "2024-01-01",
+            "2024-01-02",
+            "2024-01-03",
+            "2024-01-04",
+            "2024-01-05",
+            "2024-01-06",
+        ]
+        .map(|date| date.parse().unwrap())
+        .into();
+        let start = dates.iter().position(|&date| date == c.start).unwrap();
+        let eval_start_idx = start.saturating_sub(c.decay.max(1));
+        let securities: Vec<_> = (600000..600005)
+            .map(|code| {
+                let security_id: SecurityId = format!("{code}.SH").parse().unwrap();
+                qsuite_core::SecurityInfo {
+                    security_id,
+                    security_type: SecurityType::Stock,
+                    list_date: dates[0],
+                    delist_date: None,
+                    exchange: security_id.exchange(),
+                    board: qsuite_core::Board::Main,
+                    display_name: code.to_string(),
+                    tick_size: None,
+                    min_order_qty: None,
+                    order_qty_step: None,
+                    settlement_cycle: None,
+                    fee_type: None,
+                }
+            })
+            .collect();
+        let n = securities.len();
+        let cells = dates.len() * n;
+        let mut adj_close = vec![1.0; cells];
+        adj_close[2 * n..3 * n].copy_from_slice(&[2.0, 6.0, 9.0, 12.0, 15.0]);
+        let mut risk_status = vec![Some(RiskStatus::Normal); cells];
+        risk_status[2 * n + 3] = Some(RiskStatus::St);
+        risk_status[3 * n..4 * n].fill(Some(RiskStatus::St));
+        let mut mask = vec![true; cells];
+        mask[2 * n + 4..4 * n].fill(false);
+        let latest = *dates.last().unwrap();
+        let panel = MarketPanel {
+            eval_start_idx,
+            dates: dates.clone(),
+            securities,
+            latest_trade_date: latest,
+            adj_close,
+            adj_high: vec![1.0; cells],
+            adj_low: vec![1.0; cells],
+            adj_volume: vec![1.0; cells],
+            adj_factor: vec![1.0; cells],
+            adj_open: vec![1.0; cells],
+            adj_vwap: vec![1.0; cells],
+            amount: vec![1.0; cells],
+            cap: vec![1.0; cells],
+            circ_cap: vec![1.0; cells],
+            raw_close: vec![1.0; cells],
+            pre_close: vec![1.0; cells],
+            raw_open: vec![1.0; cells],
+            raw_low: vec![1.0; cells],
+            raw_high: vec![1.0; cells],
+            last_adj_close: vec![1.0; cells],
+            list_days: vec![60.0; cells],
+            sector_group: vec![None; cells],
+            industry_group: vec![None; cells],
+            is_st: vec![BoolVal::False; cells],
+            bench_close: vec![1.0; dates.len()],
+            bench_amount: vec![1.0; dates.len()],
+            risk_status,
+            trade_status: vec![Some(TradeStatus::Trading); cells],
+            volume: vec![1; cells],
+            has_price_limit: vec![BoolVal::False; cells],
+            limit_up: vec![1.0; cells],
+            limit_down: vec![1.0; cells],
+        };
+        let mode = c.mode().unwrap();
+        let groups = match mode {
+            NeutralizeMode::Sector => vec![Some(0), Some(0), Some(1), None, None],
+            NeutralizeMode::Industry => vec![Some(0), Some(1), Some(1), None, None],
+            NeutralizeMode::Market | NeutralizeMode::None => vec![None; n],
+        };
+        let eval_dates = dates[start..].to_vec();
+        let obs_dates = dates[eval_start_idx..dates.len() - 2].to_vec();
+        Self {
+            latest,
+            obs_groups: vec![groups; obs_dates.len()],
+            first: start - eval_start_idx - 1,
+            prices: vec![vec![1.0; n]; eval_dates.len()],
+            limits: vec![vec![Restrictions::default(); n]; eval_dates.len() - 1],
+            eval_dates,
+            obs_dates,
+            panel,
+            mask: UniverseMask::new(dates.len(), n, mask).unwrap(),
+            initial_price_history: vec![None; n],
+            mode,
+            max_warmup_days: eval_start_idx,
+            start: c.start,
+            end: c.end,
+            universe: c.universe.clone(),
+            min_list_days: c.min_list_days,
+            exec_price: c.exec_price,
+            decay: c.decay,
+        }
+    }
+
+    pub(crate) fn security_count(&self) -> usize {
+        self.panel.securities.len()
+    }
+
+    pub(crate) fn observation_mask_count(&self, observation: usize) -> usize {
+        let row = self.panel.eval_start_idx + observation;
+        (0..self.security_count())
+            .filter(|&i| self.mask.get(row, i))
+            .count()
+    }
+
     pub(crate) fn check_config(&self, c: &EvalConfig) -> Result<(), EvalError> {
         if c.start != self.start
             || c.end != self.end

@@ -1058,6 +1058,7 @@ name = "qsuite-factor-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "flate2",
  "qsuite-core",
  "qsuite-eval",
  "qsuite-factor",

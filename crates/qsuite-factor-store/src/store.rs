@@ -7,6 +7,7 @@ use std::{
 };
 
 mod eval;
+mod fingerprint;
 
 #[derive(Debug, Clone)]
 pub struct FactorStore {
@@ -19,7 +20,7 @@ fn now() -> String {
 }
 fn version(conn: &Connection) -> Result<i32> {
     let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if found != 0 && found != CURRENT_DB_VERSION {
+    if !(0..=CURRENT_DB_VERSION).contains(&found) {
         return Err(FactorStoreError::UnsupportedVersion {
             found,
             supported: CURRENT_DB_VERSION,
@@ -54,9 +55,9 @@ fn record(conn: &Connection, id: i64) -> Result<FactorRecord> {
         description: r.get("description")?,
         expr_toml: r.get("expr_toml")?,
         expr_hash: r.get("expr_hash")?,
-        status: stored_enum(r.get("status")?)?,
+        status: parse_stored(r.get("status")?)?,
         status_note: r.get("status_note")?,
-        source: stored_enum(r.get("source")?)?,
+        source: parse_stored(r.get("source")?)?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         parent_ids: parents
@@ -64,10 +65,13 @@ fn record(conn: &Connection, id: i64) -> Result<FactorRecord> {
             .collect::<rusqlite::Result<_>>()?,
     })
 }
-fn stored_enum<T: std::str::FromStr<Err = FactorStoreError>>(value: String) -> Result<T> {
+fn parse_stored<T: std::str::FromStr>(value: String) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
     value
-        .parse()
-        .map_err(|e: FactorStoreError| FactorStoreError::Storage(e.to_string()))
+        .parse::<T>()
+        .map_err(|e| FactorStoreError::Storage(e.to_string()))
 }
 fn check_name(conn: &Connection, name: Option<&str>, skip: i64) -> Result<()> {
     if let Some(name) = name
@@ -101,10 +105,14 @@ impl FactorStore {
         conn.execute_batch(
             "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
         )?;
-        if version(&conn)? == 0 {
+        if version(&conn)? < CURRENT_DB_VERSION {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if version(&tx)? == 0 {
+            let v = version(&tx)?;
+            if v == 0 {
                 tx.execute_batch(include_str!("schema.sql"))?;
+            }
+            if v < 2 {
+                tx.execute_batch(include_str!("schema_v2.sql"))?;
                 tx.pragma_update(None, "user_version", CURRENT_DB_VERSION)?;
             }
             tx.commit()?;

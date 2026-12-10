@@ -170,7 +170,7 @@ fn related(conn: &Connection, id: i64, from: &str, to: &str) -> Result<Vec<Relat
         items.push(RelatedFactorSummary {
             id: row.get(0)?,
             name: row.get(1)?,
-            status: stored_enum(row.get(2)?)?,
+            status: parse_stored(row.get(2)?)?,
             universe: row.get(3)?,
             ir: row.get(4)?,
             fitness: row.get(5)?,

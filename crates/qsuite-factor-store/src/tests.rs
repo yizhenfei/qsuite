@@ -128,6 +128,13 @@ fn lazy_creation_and_version_checks() {
     let fixture = Fixture::new();
     let s = &fixture.store;
     assert!(s.list_factors(&Default::default()).unwrap().is_empty());
+    assert!(s.list_accepted_fingerprints("config").unwrap().is_empty());
+    assert!(
+        s.list_missing_fingerprint_factors("config")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(s.find_factor_by_hash("unknown").unwrap().is_none());
     assert!(matches!(
         s.get_factor("1"),
         Err(FactorStoreError::NotFound(_))
@@ -146,29 +153,255 @@ fn lazy_creation_and_version_checks() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
             .unwrap(),
-        1
+        2
     );
     assert_eq!(
         conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
             .unwrap(),
         "wal"
     );
-    conn.execute_batch("PRAGMA user_version=2").unwrap();
-    for error in [
-        s.get_factor("a").unwrap_err(),
-        status(s, "a", FactorStatus::Rejected).unwrap_err(),
+    for (kind, name) in [
+        ("table", "factor_fingerprints"),
+        ("index", "idx_factor_fingerprints_cfg"),
     ] {
-        assert_eq!(error.exit_code(), 3);
-        assert_eq!(
-            error,
-            FactorStoreError::UnsupportedVersion {
-                found: 2,
-                supported: 1
-            }
+        assert!(
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type=?1 AND name=?2)",
+                [kind, name],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
         );
+    }
+    for found in [99, -1] {
+        conn.pragma_update(None, "user_version", found).unwrap();
+        for error in [
+            s.get_factor("a").unwrap_err(),
+            status(s, "a", FactorStatus::Rejected).unwrap_err(),
+        ] {
+            assert_eq!(error.exit_code(), 3);
+            assert_eq!(
+                error,
+                FactorStoreError::UnsupportedVersion {
+                    found,
+                    supported: 2
+                }
+            );
+        }
     }
     conn.execute_batch("PRAGMA user_version=0").unwrap();
     assert!(s.list_factors(&Default::default()).unwrap().is_empty());
+}
+
+fn fingerprint(hash: &str) -> FactorFingerprint {
+    FactorFingerprint {
+        fp_config_hash: hash.into(),
+        data_latest_date: "2025-02-03".parse().unwrap(),
+        start_date: "2025-01-02".parse().unwrap(),
+        end_date: "2025-01-31".parse().unwrap(),
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::Industry,
+        sample_days: 2,
+        security_count: 3,
+        coverage_ratio: 0.625,
+        data: vec![i8::MIN, -127, -1, 0, 1, i8::MAX],
+    }
+}
+
+fn assert_fingerprint_eq(actual: &FactorFingerprint, expected: &FactorFingerprint) {
+    assert_eq!(actual.fp_config_hash, expected.fp_config_hash);
+    assert_eq!(actual.data_latest_date, expected.data_latest_date);
+    assert_eq!(actual.start_date, expected.start_date);
+    assert_eq!(actual.end_date, expected.end_date);
+    assert_eq!(actual.universe, expected.universe);
+    assert_eq!(actual.neutralize, expected.neutralize);
+    assert_eq!(actual.sample_days, expected.sample_days);
+    assert_eq!(actual.security_count, expected.security_count);
+    assert_eq!(
+        actual.coverage_ratio.to_bits(),
+        expected.coverage_ratio.to_bits()
+    );
+    assert_eq!(actual.data, expected.data);
+}
+
+#[test]
+fn legacy_v1_reads_and_migrates_on_write() {
+    let fixture = Fixture::new();
+    let s = &fixture.store;
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let conn = Connection::open(s.path()).unwrap();
+    conn.execute_batch(include_str!("schema.sql")).unwrap();
+    conn.execute_batch(
+        "PRAGMA user_version = 1;
+        INSERT INTO factors (id, name, expr_toml, expr_hash, status, source, created_at, updated_at)
+        VALUES (7, 'legacy', 'legacy definition', 'legacy_hash', 'accepted',
+                'manual', '2025-01-02', '2025-01-03'),
+               (8, 'draft', 'draft definition', 'draft_hash', 'draft',
+                'manual', '2025-01-02', '2025-01-03');
+        INSERT INTO factor_parents (child_id, parent_id) VALUES (8, 7);",
+    )
+    .unwrap();
+
+    let legacy = s.get_factor("legacy").unwrap();
+    assert_eq!(legacy.id, 7);
+    assert_eq!(legacy.status, FactorStatus::Accepted);
+    assert!(s.list_accepted_fingerprints("config").unwrap().is_empty());
+    let missing = s.list_missing_fingerprint_factors("config").unwrap();
+    assert_eq!(missing.iter().map(|f| f.id).collect::<Vec<_>>(), [7]);
+    let db_version = || {
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+            .unwrap()
+    };
+    assert_eq!(db_version(), 1);
+
+    let fp = fingerprint("config");
+    for _ in 0..2 {
+        s.upsert_fingerprint(legacy.id, &fp).unwrap();
+        assert_eq!(db_version(), 2);
+        let preserved = s.find_factor_by_hash("legacy_hash").unwrap().unwrap();
+        assert_eq!(preserved.id, legacy.id);
+        assert_eq!(preserved.status, legacy.status);
+        assert_eq!(preserved.expr_toml, "legacy definition");
+        assert_eq!(preserved.created_at, "2025-01-02");
+        assert_eq!(s.get_factor("draft").unwrap().parent_ids, [legacy.id]);
+        let rows = s.list_accepted_fingerprints("config").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_fingerprint_eq(&rows[0].1, &fp);
+        assert!(
+            s.list_missing_fingerprint_factors("config")
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+fn create_accepted(store: &FactorStore, name: &str, expr: &str) -> FactorRecord {
+    let factor = create(store, name, expr, &[]).unwrap();
+    store
+        .save_factor_eval(name, &report(&factor, "stocks"))
+        .unwrap();
+    status(store, name, FactorStatus::Accepted).unwrap()
+}
+
+#[test]
+fn fingerprints_round_trip_update_and_filter() {
+    let fixture = Fixture::new();
+    let s = &fixture.store;
+    let first = create_accepted(s, "first", "close");
+    let second = create_accepted(s, "second", "open");
+    let draft = create(s, "draft", "high", &[]).unwrap();
+    let rejected = create(s, "rejected", "low", &[]).unwrap();
+    status(s, "rejected", FactorStatus::Rejected).unwrap();
+    let evaluated = create(s, "evaluated", "high + low", &[]).unwrap();
+    s.save_factor_eval("evaluated", &report(&evaluated, "stocks"))
+        .unwrap();
+
+    let fp = fingerprint("config");
+    for id in [second.id, evaluated.id, rejected.id, draft.id, first.id] {
+        s.upsert_fingerprint(id, &fp).unwrap();
+    }
+    let other = fingerprint("other");
+    s.upsert_fingerprint(first.id, &other).unwrap();
+
+    let rows = s.list_accepted_fingerprints("config").unwrap();
+    assert_eq!(
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [first.id, second.id]
+    );
+    for (_, actual) in &rows {
+        assert_fingerprint_eq(actual, &fp);
+    }
+
+    let updated = FactorFingerprint {
+        data_latest_date: "2025-03-03".parse().unwrap(),
+        start_date: "2025-02-03".parse().unwrap(),
+        end_date: "2025-02-28".parse().unwrap(),
+        universe: "all-etf".into(),
+        neutralize: NeutralizeMode::Market,
+        sample_days: 1,
+        security_count: 2,
+        coverage_ratio: 0.75,
+        data: vec![0, -42],
+        ..fp.clone()
+    };
+    s.upsert_fingerprint(first.id, &updated).unwrap();
+    let rows = s.list_accepted_fingerprints("config").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_fingerprint_eq(&rows[0].1, &updated);
+    assert_fingerprint_eq(&rows[1].1, &fp);
+    let rows = s.list_accepted_fingerprints("other").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, first.id);
+    assert_fingerprint_eq(&rows[0].1, &other);
+    assert!(s.list_accepted_fingerprints("unknown").unwrap().is_empty());
+}
+
+#[test]
+fn fingerprints_reject_shape_mismatches() {
+    let fixture = Fixture::new();
+    let s = &fixture.store;
+    let factor = create_accepted(s, "factor", "close");
+    let mut fp = fingerprint("config");
+    s.upsert_fingerprint(factor.id, &fp).unwrap();
+    fp.data.pop();
+    assert!(matches!(
+        s.upsert_fingerprint(factor.id, &fp),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+
+    let conn = Connection::open(s.path()).unwrap();
+    for days in [1, 3, i64::MAX] {
+        conn.execute("UPDATE factor_fingerprints SET sample_days = ?1", [days])
+            .unwrap();
+        assert!(matches!(
+            s.list_accepted_fingerprints("config"),
+            Err(FactorStoreError::Storage(_))
+        ));
+    }
+}
+
+#[test]
+fn missing_fingerprints_include_only_accepted_factors_without_the_requested_hash() {
+    let fixture = Fixture::new();
+    let s = &fixture.store;
+    let first = create_accepted(s, "first", "close");
+    let second = create_accepted(s, "second", "open");
+    let third = create_accepted(s, "third", "high");
+    create(s, "draft", "low", &[]).unwrap();
+    create(s, "rejected", "high + low", &[]).unwrap();
+    status(s, "rejected", FactorStatus::Rejected).unwrap();
+
+    s.upsert_fingerprint(first.id, &fingerprint("other"))
+        .unwrap();
+    s.upsert_fingerprint(second.id, &fingerprint("config"))
+        .unwrap();
+    let missing = s.list_missing_fingerprint_factors("config").unwrap();
+    assert_eq!(
+        missing.iter().map(|f| f.id).collect::<Vec<_>>(),
+        [first.id, third.id]
+    );
+    let missing = s.list_missing_fingerprint_factors("other").unwrap();
+    assert_eq!(
+        missing.iter().map(|f| f.id).collect::<Vec<_>>(),
+        [second.id, third.id]
+    );
+}
+
+#[test]
+fn finds_factors_by_hash_regardless_of_status() {
+    let fixture = Fixture::new();
+    let s = &fixture.store;
+    let accepted = create_accepted(s, "accepted", "close");
+    let draft = create(s, "draft", "open", &["accepted".into()]).unwrap();
+    create(s, "rejected", "high", &["draft".into()]).unwrap();
+    let rejected = status(s, "rejected", FactorStatus::Rejected).unwrap();
+    for expected in [draft, accepted, rejected] {
+        let found = s.find_factor_by_hash(&expected.expr_hash).unwrap().unwrap();
+        assert_eq!(found.id, expected.id);
+        assert_eq!(found.status, expected.status);
+        assert_eq!(found.parent_ids, expected.parent_ids);
+    }
+    assert!(s.find_factor_by_hash("unknown").unwrap().is_none());
 }
 #[test]
 fn creation_validates_identity_and_lineage() {

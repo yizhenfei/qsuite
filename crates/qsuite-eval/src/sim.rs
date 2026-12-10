@@ -62,15 +62,15 @@ pub(crate) fn execution_quote(
     };
     (if trading { price } else { last }, buy, sell)
 }
-type Groups = BTreeMap<Option<usize>, Vec<usize>>;
-fn groups(obs: &Observation) -> Groups {
+pub(crate) type Groups = BTreeMap<Option<usize>, Vec<usize>>;
+pub(crate) fn groups(obs: &Observation) -> Groups {
     let mut groups = Groups::new();
     for &i in &obs.members {
         groups.entry(obs.groups[i]).or_default().push(i);
     }
     groups
 }
-fn demean(values: &mut [f64], groups: &Groups, capped: &[bool]) {
+pub(crate) fn demean(values: &mut [f64], groups: &Groups, capped: &[bool]) {
     for group in groups.values() {
         let free = group.iter().filter(|&&i| !capped[i]).count();
         if free == 0 {

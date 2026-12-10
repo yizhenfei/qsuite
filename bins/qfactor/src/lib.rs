@@ -1,3 +1,4 @@
+mod dedup;
 mod report;
 use clap::{
     Args, Parser, Subcommand,
@@ -63,6 +64,7 @@ enum Command {
         source: FactorSource,
     },
     Eval(EvalArgs),
+    Dedup(dedup::DedupArgs),
     List {
         #[arg(long)]
         status: Option<FactorStatus>,
@@ -265,6 +267,14 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 })?;
             report::record(out, &factor)?;
         }
+        Command::Dedup(args) => dedup::run(
+            args,
+            &FactorStore::new(resolve_db_path(&cli.db)),
+            &DataStore::new(cli.data_root),
+            stdin,
+            tty,
+            out,
+        )?,
         Command::Eval(a) => {
             let started = Instant::now();
             let config = EvalConfig {

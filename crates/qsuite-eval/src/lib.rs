@@ -1,4 +1,5 @@
 mod config;
+mod dedup;
 mod display_serde {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::{fmt::Display, str::FromStr};
@@ -23,6 +24,7 @@ mod timing;
 mod universe;
 
 pub use config::*;
+pub use dedup::*;
 pub use error::*;
 pub use metrics::{
     IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,

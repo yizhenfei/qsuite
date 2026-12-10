@@ -669,3 +669,131 @@ fn batch_evaluation() {
         assert!(eval(args, 1).contains(message), "{args:?}");
     }
 }
+
+fn accept_factor(dir: &Path, name: &str, spec: &str) {
+    run(dir, &["create", "--name", name], spec, 0);
+    run(dir, &["eval", name, "--start", "2023-12-05"], "", 0);
+    run(dir, &["status", name, "accepted"], "", 0);
+}
+
+fn dedup_json(dir: &Path, subcommand: &str, extra: &[&str], input: &str) -> Value {
+    let mut args = vec!["dedup", subcommand, "--start", "2024-01-05", "--json"];
+    args.extend_from_slice(extra);
+    serde_json::from_str(&run(dir, &args, input, 0)).unwrap()
+}
+
+#[test]
+fn dedup_build_skips_cached_fingerprints() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    assert_eq!(dedup_json(dir, "build", &[], "")["built"], 0);
+    accept_factor(dir, "baseline", SPEC);
+    run(
+        dir,
+        &["create", "--name", "draft"],
+        "[steps]\noutput = '-raw_close / pre_close'",
+        0,
+    );
+
+    let first = dedup_json(dir, "build", &[], "");
+    assert_eq!(first["built"], 1);
+    assert_eq!(first["skipped"], 0);
+    let hash = first["fp_config_hash"].as_str().unwrap();
+    let store = qsuite_factor_store::FactorStore::new(dir.join("qsuite.db"));
+    let fingerprints = store.list_accepted_fingerprints(hash).unwrap();
+    assert_eq!(fingerprints.len(), 1);
+    assert_eq!(fingerprints[0].0, 1);
+    assert!(!fingerprints[0].1.data.is_empty());
+
+    let second = dedup_json(dir, "build", &[], "");
+    assert_eq!(second["built"], 0);
+    assert_eq!(second["skipped"], 1);
+    assert_eq!(second["fp_config_hash"], first["fp_config_hash"]);
+    let forced = dedup_json(dir, "build", &["--force"], "");
+    assert_eq!(forced["built"], 1);
+    assert_eq!(forced["skipped"], 0);
+}
+
+#[test]
+fn dedup_check_matches_negation_and_excludes_self() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    accept_factor(dir, "baseline", SPEC);
+
+    let negated = SPEC.replace("raw_close / pre_close * k", "-(raw_close / pre_close * k)");
+    let check = dedup_json(dir, "check", &["-"], &negated);
+    assert_eq!(check["is_duplicate"], true);
+    assert_eq!(check["coarse_candidates"], 1);
+    assert_eq!(check["matches"][0]["id"], 1);
+    assert!(check["matches"][0]["abs_mean_rank_corr"].as_f64().unwrap() >= 0.99);
+    assert!(check["matches"][0]["mean_rank_corr"].as_f64().unwrap() <= -0.99);
+    assert_eq!(dedup_json(dir, "build", &[], "")["skipped"], 1);
+
+    fs::write(
+        dir.join("distinct.toml"),
+        "[steps]\noutput = 'to_raw_number(raw_close)'",
+    )
+    .unwrap();
+    let distinct = dedup_json(dir, "check", &["distinct.toml", "--coarse-margin", "1"], "");
+    assert_eq!(distinct["is_duplicate"], false);
+    assert_eq!(distinct["coarse_candidates"], 1);
+    assert!(
+        distinct["matches"][0]["abs_mean_rank_corr"]
+            .as_f64()
+            .unwrap()
+            < 0.60
+    );
+
+    for args in [&["baseline"][..], &["--target", "1"][..]] {
+        let registered = dedup_json(dir, "check", args, "");
+        assert_eq!(registered["is_duplicate"], false);
+        assert_eq!(registered["coarse_candidates"], 0);
+    }
+
+    let truncated = dedup_json(dir, "check", &["--top", "0"], &negated);
+    assert_eq!(truncated["is_duplicate"], true);
+    assert!(truncated["matches"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn dedup_audit_reports_accepted_pairs_once() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    accept_factor(dir, "baseline", SPEC);
+    let initial = dedup_json(dir, "build", &[], "");
+    assert_eq!(initial["built"], 1);
+    let hash = initial["fp_config_hash"].as_str().unwrap();
+    let store = qsuite_factor_store::FactorStore::new(dir.join("qsuite.db"));
+    let original_width = store.list_accepted_fingerprints(hash).unwrap()[0]
+        .1
+        .security_count;
+    let negated = SPEC.replace(
+        "raw_close / pre_close * k",
+        "-(raw_close / pre_close * k) + ts_mean(raw_close / pre_close, 10) * 0",
+    );
+    accept_factor(dir, "negated", &negated);
+    run(
+        dir,
+        &["create"],
+        &SPEC.replace("raw_close / pre_close * k", "raw_close / pre_close + k"),
+        0,
+    );
+
+    let result = dedup_json(dir, "audit", &[], "");
+    let pairs = result.as_array().unwrap();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0]["lhs_id"], 1);
+    assert_eq!(pairs[0]["id"], 2);
+    assert!(pairs[0]["abs_mean_rank_corr"].as_f64().unwrap() >= 0.99);
+    let fingerprints = store.list_accepted_fingerprints(hash).unwrap();
+    assert_eq!(fingerprints.len(), 2);
+    assert!(fingerprints[0].1.security_count > original_width);
+    assert_eq!(
+        fingerprints[0].1.security_count,
+        fingerprints[1].1.security_count
+    );
+    assert_eq!(dedup_json(dir, "build", &[], "")["skipped"], 2);
+}
