@@ -99,6 +99,7 @@ fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport {
             trading_days: 1,
             warmup_days: 0,
             universe: universe.into(),
+            benchmark: "000300.SH".into(),
             min_list_days: 60,
             neutralize: NeutralizeMode::Market,
             exec_price: ExecPriceMode::Open,

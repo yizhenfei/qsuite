@@ -2,7 +2,11 @@ use qsuite_core::*;
 use qsuite_eval::{EvalConfig, EvalContext, EvalError, ExecPriceMode, evaluate_factor_report};
 use qsuite_factor::FactorSpec;
 use qsuite_store::DataStore;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 struct Fixture(PathBuf);
 
@@ -12,15 +16,25 @@ impl Drop for Fixture {
     }
 }
 
-#[test]
-fn shared_context_matches_individual_reports() {
-    let fixture = Fixture(std::env::temp_dir().join(format!("qsuite-eval-{}", std::process::id())));
+fn fixture() -> (Fixture, DataStore, [TradeDate; 9]) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let fixture = Fixture(std::env::temp_dir().join(format!(
+        "qsuite-eval-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
     fs::create_dir(&fixture.0).unwrap();
     let store = DataStore::new(&fixture.0);
     let dates =
         [19, 20, 21, 24, 25, 26, 27, 28, 31].map(|day| TradeDate::from_ymd(1990, 12, day).unwrap());
     let index_id = "000300.SH".parse().unwrap();
-    let mut securities = vec![SecurityInfo::index(index_id, "Index", dates[0], None).unwrap()];
+    let second_index = "000905.SH".parse().unwrap();
+    let late_index = "000852.SH".parse().unwrap();
+    let mut securities = vec![
+        SecurityInfo::index(index_id, "Index", dates[0], None).unwrap(),
+        SecurityInfo::index(second_index, "Second Index", dates[0], None).unwrap(),
+        SecurityInfo::index(late_index, "Late Index", dates[5], None).unwrap(),
+    ];
     let mut members = vec![];
     let mut industries = vec![];
     let mut bars = vec![];
@@ -30,6 +44,10 @@ fn shared_context_matches_individual_reports() {
         members.push(
             IndexConstituent::new(index_id, id, dates[0], (i == 0).then_some(dates[2])).unwrap(),
         );
+        if i == 2 {
+            members.push(IndexConstituent::new(second_index, id, dates[4], None).unwrap());
+            members.push(IndexConstituent::new(late_index, id, dates[1], None).unwrap());
+        }
         industries.push(SecurityIndustry {
             security_id: id,
             sector: (i % 2).to_string(),
@@ -65,20 +83,29 @@ fn shared_context_matches_individual_reports() {
     store
         .publish_trading_calendar(&TradingCalendar::new(dates.to_vec()).unwrap())
         .unwrap();
+    securities.sort_by_key(|s| s.security_id);
     store.publish_security_info(&securities).unwrap();
     store.publish_security_industry(&industries).unwrap();
-    let index_bars = dates.map(|date| {
-        let price = Decimal::from(100);
-        IndexDailyBar::new(
-            index_id, date, price, price, price, price, price, 100, price,
-        )
-        .unwrap()
-    });
+    let index_bars = [index_id, second_index]
+        .into_iter()
+        .flat_map(|id| {
+            dates.into_iter().enumerate().map(move |(i, date)| {
+                let price = Decimal::from(if id == index_id { 100 } else { 200 + i as i64 });
+                IndexDailyBar::new(id, date, price, price, price, price, price, 100, price).unwrap()
+            })
+        })
+        .collect::<Vec<_>>();
+    members.sort_by_key(|m| (m.index_id, m.security_id, m.in_date));
     store.publish_index_tables(&index_bars, &members).unwrap();
     store
         .publish_market_tables(&[], &[(1990, bars)].into(), true)
         .unwrap();
+    (fixture, store, dates)
+}
 
+#[test]
+fn shared_context_matches_individual_reports() {
+    let (_fixture, store, dates) = fixture();
     let mut config = EvalConfig::new(dates[5]);
     config.decay = 2;
     config.param_overrides = vec![("k".into(), "3".into())];
@@ -117,4 +144,62 @@ fn shared_context_matches_individual_reports() {
         serde_json::to_vec(&evaluate_factor_report(&store, &fast, &config).unwrap()).unwrap(),
         serde_json::to_vec(&context.evaluate(&fast, &config).unwrap()).unwrap(),
     );
+}
+
+#[test]
+fn resolved_benchmark_supplies_close_and_amount_independently_of_membership() {
+    let (_fixture, store, dates) = fixture();
+    let mut config = EvalConfig::new(dates[5]);
+    config.universe = "000905.SH".parse().unwrap();
+    let linked_context = EvalContext::load(&store, &config, 1).unwrap();
+    let mut overridden = config.clone();
+    overridden.benchmark = Some("000300.SH".parse().unwrap());
+    let override_context = EvalContext::load(&store, &overridden, 1).unwrap();
+    let mut wide = config.clone();
+    wide.universe = "000300.SH".parse().unwrap();
+    wide.benchmark = Some("000905.SH".parse().unwrap());
+    let wide_context = EvalContext::load(&store, &wide, 1).unwrap();
+
+    for field in ["bench_close", "bench_amount"] {
+        let spec =
+            FactorSpec::parse_toml(&format!("[steps]\noutput = 'close / ts_ret({field}, 1)'"))
+                .unwrap();
+        let linked = linked_context.evaluate(&spec, &config).unwrap();
+        let overridden_report = override_context.evaluate(&spec, &overridden).unwrap();
+        let wide = wide_context.evaluate(&spec, &wide).unwrap();
+        assert_eq!(linked.config.benchmark, "000905.SH");
+        assert_eq!(overridden_report.config.benchmark, "000300.SH");
+        assert_eq!(overridden_report.config.universe, "000905.SH");
+        assert_ne!(linked.eval_config_hash, overridden_report.eval_config_hash);
+        assert_eq!(linked.daily[0].pool_count, 1);
+        assert_eq!(overridden_report.daily[0].pool_count, 0);
+        assert!(wide.daily[0].pool_count > 1);
+        assert!(matches!(
+            linked_context.evaluate(&spec, &overridden),
+            Err(EvalError::InvalidConfig(_))
+        ));
+    }
+}
+
+#[test]
+fn index_ranges_require_active_constituents_and_a_valid_benchmark() {
+    let (_fixture, store, dates) = fixture();
+    let mut config = EvalConfig::new(dates[1]);
+    config.end = Some(dates[3]);
+    config.benchmark = Some("000300.SH".parse().unwrap());
+    for id in ["000905.SH", "000852.SH"] {
+        config.universe = id.parse().unwrap();
+        let expected = EvalError::DataError(format!(
+            "no active constituents for {id} in {}..={}",
+            dates[1], dates[3]
+        ));
+        assert_eq!(EvalContext::load(&store, &config, 0).err(), Some(expected));
+    }
+
+    config.universe = "all-stock".parse().unwrap();
+    for id in ["600000.SH", "000922.SH"] {
+        config.benchmark = Some(id.parse().unwrap());
+        let expected = EvalError::InvalidConfig(format!("unknown benchmark index {id}"));
+        assert_eq!(EvalContext::load(&store, &config, 0).err(), Some(expected));
+    }
 }

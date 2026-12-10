@@ -27,6 +27,26 @@ fn version(conn: &Connection) -> Result<i32> {
     }
     Ok(found)
 }
+fn ensure_factor_evals_benchmark_column(conn: &mut Connection) -> Result<()> {
+    let has_benchmark = |conn: &Connection| {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('factor_evals') WHERE name='benchmark')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if !has_benchmark(conn)? {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !has_benchmark(&tx)? {
+            tx.execute(
+                "ALTER TABLE factor_evals ADD COLUMN benchmark TEXT NOT NULL DEFAULT '000300.SH'",
+                [],
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
 fn resolve(conn: &Connection, raw: &str) -> Result<i64> {
     let id = match TargetRef::parse(raw)? {
         TargetRef::Id(id) => {
@@ -109,6 +129,7 @@ impl FactorStore {
             }
             tx.commit()?;
         }
+        ensure_factor_evals_benchmark_column(&mut conn)?;
         Ok(conn)
     }
     fn open_ro_if_exists(&self) -> Result<Option<Connection>> {

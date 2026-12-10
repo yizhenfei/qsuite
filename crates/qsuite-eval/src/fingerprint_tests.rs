@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn benchmark_resolution_links_index_universes_and_allows_overrides() {
+    let mut config = EvalConfig::new("2024-01-02".parse().unwrap());
+    for (universe, linked) in [
+        ("000905.SH", "000905.SH"),
+        ("all-stock", "000300.SH"),
+        ("all-etf", "000300.SH"),
+    ] {
+        config.universe = universe.parse().unwrap();
+        config.benchmark = None;
+        assert_eq!(config.resolved_benchmark().to_string(), linked);
+        config.benchmark = Some("000852.SH".parse().unwrap());
+        assert_eq!(config.resolved_benchmark().to_string(), "000852.SH");
+    }
+}
+
+#[test]
 fn hash_canonicalizes_zero_and_parameter_order_and_tracks_the_watermark() {
     let date = "2024-01-02".parse().unwrap();
     let mut config = EvalSummaryConfig {
@@ -10,6 +26,7 @@ fn hash_canonicalizes_zero_and_parameter_order_and_tracks_the_watermark() {
         trading_days: 1,
         warmup_days: 0,
         universe: "all-stock".into(),
+        benchmark: default_benchmark_string(),
         min_list_days: 60,
         neutralize: NeutralizeMode::Market,
         exec_price: ExecPriceMode::Open,
@@ -33,4 +50,13 @@ fn hash_canonicalizes_zero_and_parameter_order_and_tracks_the_watermark() {
     assert_eq!(fingerprint(&config, &reversed), hash);
     config.data_latest_date = config.end_date;
     assert_ne!(fingerprint(&config, &reversed), hash);
+    config.data_latest_date = date;
+    config.benchmark = "000905.SH".into();
+    assert_ne!(fingerprint(&config, &reversed), hash);
+
+    let mut legacy = serde_json::to_value(config).unwrap();
+    legacy.as_object_mut().unwrap().remove("benchmark");
+    let legacy: EvalSummaryConfig = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.benchmark, "000300.SH");
+    assert_eq!(fingerprint(&legacy, &reversed), hash);
 }

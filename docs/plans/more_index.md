@@ -34,7 +34,7 @@
     - `index` 数据集分组循环抓取并构建全部 7 只指数的 `IndexDailyBar`（历史成分在 N2 节点中逐类补齐，当前保留既有 `000300.SH` 成分构建不回归）。
 - **验收**：离线单元测试覆盖 7 只指数注册表、中证 5 年分段抓取与合并、东财 `399006.SZ` 解析与三源仲裁、多指数 `IndexDailyBar` 排序与 `DataStore` 校验；全 Workspace 通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`。
 
-### [ ] N1.2：评测基准联动、显式 `--benchmark` 与 `factor_evals` 幂等列迁移（`qsuite-eval`、`qsuite-factor-store`、`bins/qfactor`）
+### [x] N1.2：评测基准联动、显式 `--benchmark` 与 `factor_evals` 幂等列迁移（`qsuite-eval`、`qsuite-factor-store`、`bins/qfactor`）
 
 - **目标**：完善多宽基下的基准自动联动与显式覆盖，确保不同基准评测结果在指纹与 SQLite 存储中严格隔离。
 - **范围**：

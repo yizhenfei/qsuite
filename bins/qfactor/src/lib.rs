@@ -4,7 +4,7 @@ use clap::{
     builder::{OsStringValueParser, TypedValueParser},
     error::ErrorKind,
 };
-use qsuite_core::TradeDate;
+use qsuite_core::{SecurityId, TradeDate};
 use qsuite_eval::{
     EvalConfig, EvalContext, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec,
     evaluate_factor_report_with_timing,
@@ -106,6 +106,8 @@ struct EvalArgs {
     end: Option<TradeDate>,
     #[arg(long, default_value = "000300.SH")]
     universe: UniverseSpec,
+    #[arg(long)]
+    benchmark: Option<SecurityId>,
     #[arg(long, default_value_t = 60)]
     min_list_days: i32,
     #[arg(long)]
@@ -271,6 +273,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 start: a.start,
                 end: a.end,
                 universe: a.universe.clone(),
+                benchmark: a.benchmark,
                 min_list_days: a.min_list_days,
                 neutralize: a.neutralize,
                 exec_price: a.exec_price,

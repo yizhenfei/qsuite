@@ -134,6 +134,7 @@ pub struct EvalContext {
     start: TradeDate,
     end: Option<TradeDate>,
     universe: UniverseSpec,
+    pub(crate) benchmark: SecurityId,
     min_list_days: i32,
     exec_price: ExecPriceMode,
     decay: usize,
@@ -191,7 +192,8 @@ fn load_snapshot(
     let started = Instant::now();
     let mode = c.mode()?;
     let stage = Instant::now();
-    let latest = store.read_manifest()?.latest_trade_date()?;
+    let manifest = store.read_manifest()?;
+    let latest = manifest.latest_trade_date()?;
     let end = c.end.unwrap_or(latest);
     if c.start > end {
         return Err(EvalError::InvalidConfig("start exceeds end".into()));
@@ -203,39 +205,59 @@ fn load_snapshot(
     let dates = calendar.dates();
     let start = dates.partition_point(|d| *d < c.start);
     let stop = dates.partition_point(|d| *d <= end);
+    let benchmark = c.resolved_benchmark();
+    let securities = store.read_security_info()?;
+    let find_index = |id| {
+        securities
+            .iter()
+            .find(|s| s.security_id == id && s.security_type == SecurityType::Index)
+    };
+    if find_index(benchmark).is_none() {
+        return Err(EvalError::InvalidConfig(format!(
+            "unknown benchmark index {benchmark}"
+        )));
+    }
+    let mut membership = HashMap::<SecurityId, Vec<_>>::new();
+    if let UniverseSpec::Index(id) = c.universe {
+        let index = find_index(id)
+            .ok_or_else(|| EvalError::InvalidConfig(format!("unknown index {id}")))?;
+        let no_active_constituents = || {
+            EvalError::DataError(format!(
+                "no active constituents for {id} in {}..={end}",
+                c.start
+            ))
+        };
+        let eval_dates = &dates[start..stop];
+        let listed_start = eval_dates.partition_point(|&d| d < index.list_date);
+        let listed_stop = index.delist_date.map_or(eval_dates.len(), |delist| {
+            eval_dates.partition_point(|&d| d < delist)
+        });
+        if listed_start >= listed_stop || manifest.tables.index_constituent.is_none() {
+            return Err(no_active_constituents());
+        }
+        let listed_dates = &eval_dates[listed_start..listed_stop];
+        let mut has_active_constituents = false;
+        for m in store
+            .read_index_constituent()?
+            .into_iter()
+            .filter(|m| m.index_id == id)
+        {
+            if !has_active_constituents {
+                let day = listed_dates.partition_point(|&d| d < m.in_date);
+                has_active_constituents = listed_dates.get(day).is_some_and(|&d| m.is_active_on(d));
+            }
+            membership.entry(m.security_id).or_default().push(m);
+        }
+        if !has_active_constituents {
+            return Err(no_active_constituents());
+        }
+    }
     if stop - start < 2 || start == 0 {
         return Err(EvalError::DataError(
             "evaluation requires two trading dates and a prior observation".into(),
         ));
     }
     let obs_start = start.saturating_sub(c.decay.max(1));
-    let bench = if let UniverseSpec::Index(id) = &c.universe {
-        if !store
-            .read_security_info()?
-            .iter()
-            .any(|s| s.security_id == *id && s.security_type == SecurityType::Index)
-        {
-            return Err(EvalError::InvalidConfig(format!("unknown index {id}")));
-        }
-        Some(*id)
-    } else {
-        None
-    };
-    let mut membership = HashMap::<SecurityId, Vec<_>>::new();
-    if let Some(id) = &bench {
-        for m in store
-            .read_index_constituent()?
-            .into_iter()
-            .filter(|m| m.index_id == *id)
-        {
-            membership.entry(m.security_id).or_default().push(m);
-        }
-        if membership.is_empty() {
-            return Err(EvalError::DataError(format!(
-                "missing constituents for {id}"
-            )));
-        }
-    }
     let (security_type, allowed_securities) = match &c.universe {
         UniverseSpec::Index(_) => {
             let first = dates[obs_start.saturating_sub(max_warmup_days)];
@@ -264,7 +286,7 @@ fn load_snapshot(
         dates[obs_start],
         dates[stop - 1],
         max_warmup_days,
-        bench,
+        Some(benchmark),
         &filter,
     )?;
     let stage = Instant::now();
@@ -401,6 +423,7 @@ fn load_snapshot(
             start: c.start,
             end: c.end,
             universe: c.universe.clone(),
+            benchmark,
             min_list_days: c.min_list_days,
             exec_price: c.exec_price,
             decay: c.decay,
@@ -421,6 +444,7 @@ impl EvalContext {
         if c.start != self.start
             || c.end != self.end
             || c.universe != self.universe
+            || c.resolved_benchmark() != self.benchmark
             || c.min_list_days != self.min_list_days
             || c.mode()? != self.mode
             || c.exec_price != self.exec_price
