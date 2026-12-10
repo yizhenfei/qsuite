@@ -1,9 +1,10 @@
-use crate::{Failure, report};
+use crate::{
+    Failure,
+    report::{self, Align},
+};
 use clap::Args;
 use qsuite_factor_store::FactorStore;
-use qsuite_llm::{
-    LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary, RoundTiming,
-};
+use qsuite_llm::{LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary};
 use qsuite_store::DataStore;
 use serde_json::json;
 use std::{
@@ -48,12 +49,8 @@ fn fmt_sec(ms: u64) -> String {
     format!("{}.{}s", ms / 1000, (ms % 1000) / 100)
 }
 
-#[rustfmt::skip]
-fn timing_breakdown(t: RoundTiming) -> String {
-    format!("llm={} repair={}[{}] ctx={} eval={} dedup={}",
-        fmt_sec(t.llm_ms), fmt_sec(t.repair_ms), t.repairs,
-        fmt_sec(t.ctx_ms), fmt_sec(t.eval_ms), fmt_sec(t.dedup_ms))
-}
+const ROUND_HEADER: &str = "ROUND | GEN | ACC | REP |     IN | CACHED |    OUT |  TOTAL |   TIME |   LLM | REPAIR |   CTX |  EVAL | DEDUP\n\
+------+-----+-----+-----+--------+--------+--------+--------+--------+-------+--------+-------+-------+------";
 
 pub(super) fn run(
     args: MineArgs,
@@ -91,19 +88,30 @@ pub(super) fn run(
     }
 
     let client = OpenAiCompatClient::from_config(llm_cfg)?;
+    let mut header_printed = false;
     let mut on_round = |round: &RoundSummary| {
+        if !header_printed {
+            let _ = writeln!(err, "{ROUND_HEADER}");
+            header_printed = true;
+        }
+        let t = round.timing;
         let _ = writeln!(
             err,
-            "round {}: {} generated, {} accepted | tokens in={} (cached={}) out={} total={} | time {} ({})",
+            "{:>5} | {:>3} | {:>3} | {:>3} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>5} | {:>6} | {:>5} | {:>5} | {:>5}",
             round.round_no,
             round.generated,
             round.accepted,
+            t.repairs,
             round.usage.prompt_tokens,
             round.usage.cached_tokens,
             round.usage.completion_tokens,
             round.usage.total(),
-            fmt_sec(round.timing.total_ms),
-            timing_breakdown(round.timing)
+            fmt_sec(t.total_ms),
+            fmt_sec(t.llm_ms),
+            fmt_sec(t.repair_ms),
+            fmt_sec(t.ctx_ms),
+            fmt_sec(t.eval_ms),
+            fmt_sec(t.dedup_ms),
         );
     };
     let summary = orchestrator.run(&client, args.resume, Some(&mut on_round))?;
@@ -122,27 +130,51 @@ pub(super) fn run(
             }),
         )?;
     } else {
-        writeln!(
+        let t = summary.timing;
+        if header_printed {
+            let _ = writeln!(err);
+        }
+        report::write_table(
             out,
-            "RUN ID\tSTATUS\tROUNDS\tGENERATED\tACCEPTED\tIN\tCACHED\tOUT\tTOTAL\tTIME\tSTOP REASON"
+            &[
+                ("RUN ID", Align::Right),
+                ("STATUS", Align::Left),
+                ("ROUNDS", Align::Right),
+                ("GEN", Align::Right),
+                ("ACC", Align::Right),
+                ("REP", Align::Right),
+                ("IN", Align::Right),
+                ("CACHED", Align::Right),
+                ("OUT", Align::Right),
+                ("TOTAL", Align::Right),
+                ("TIME", Align::Right),
+                ("LLM", Align::Right),
+                ("REPAIR", Align::Right),
+                ("CTX", Align::Right),
+                ("EVAL", Align::Right),
+                ("DEDUP", Align::Right),
+                ("STOP REASON", Align::Left),
+            ],
+            &[vec![
+                summary.run_id.to_string(),
+                summary.status.to_string(),
+                summary.rounds_completed.to_string(),
+                summary.total_generated.to_string(),
+                summary.total_accepted.to_string(),
+                t.repairs.to_string(),
+                summary.usage.prompt_tokens.to_string(),
+                summary.usage.cached_tokens.to_string(),
+                summary.usage.completion_tokens.to_string(),
+                summary.usage.total().to_string(),
+                fmt_sec(t.total_ms),
+                fmt_sec(t.llm_ms),
+                fmt_sec(t.repair_ms),
+                fmt_sec(t.ctx_ms),
+                fmt_sec(t.eval_ms),
+                fmt_sec(t.dedup_ms),
+                summary.stop_reason,
+            ]],
         )?;
-        writeln!(
-            out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            summary.run_id,
-            summary.status,
-            summary.rounds_completed,
-            summary.total_generated,
-            summary.total_accepted,
-            summary.usage.prompt_tokens,
-            summary.usage.cached_tokens,
-            summary.usage.completion_tokens,
-            summary.usage.total(),
-            fmt_sec(summary.timing.total_ms),
-            summary.stop_reason
-        )?;
-        let breakdown = timing_breakdown(summary.timing);
-        writeln!(err, "timing breakdown: {breakdown}")?;
     }
     Ok(())
 }
