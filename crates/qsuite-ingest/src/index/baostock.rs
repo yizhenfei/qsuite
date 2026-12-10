@@ -22,6 +22,52 @@ const END: &str = "<![CDATA[]]>\n";
 const TIMEOUT: Duration = Duration::from_secs(8);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(4);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BaoStockIndexKind {
+    Hs300,
+    Sz50,
+    Zz500,
+}
+
+impl BaoStockIndexKind {
+    pub fn from_index_id(id: SecurityId) -> Option<Self> {
+        match (id.code(), id.exchange()) {
+            ("000300", qsuite_core::Exchange::Sse) => Some(Self::Hs300),
+            ("000016", qsuite_core::Exchange::Sse) => Some(Self::Sz50),
+            ("000905", qsuite_core::Exchange::Sse) => Some(Self::Zz500),
+            _ => None,
+        }
+    }
+
+    pub const fn msg_type(self) -> &'static str {
+        match self {
+            Self::Hs300 => "61",
+            Self::Sz50 => "63",
+            Self::Zz500 => "65",
+        }
+    }
+
+    const fn response_type(self) -> &'static str {
+        match self {
+            Self::Hs300 => "62",
+            Self::Sz50 => "64",
+            Self::Zz500 => "66",
+        }
+    }
+
+    pub const fn api_name(self) -> &'static str {
+        match self {
+            Self::Hs300 => "query_hs300_stocks",
+            Self::Sz50 => "query_sz50_stocks",
+            Self::Zz500 => "query_zz500_stocks",
+        }
+    }
+}
+
+pub(super) fn baostock_floor(list_date: TradeDate) -> Result<TradeDate, IngestError> {
+    Ok(list_date.max(BAOSTOCK_START_DATE.parse()?))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "SnapshotJson", into = "SnapshotJson")]
 pub struct BaoStockSnapshot {
@@ -181,6 +227,16 @@ pub trait BaoStockTransport: Send {
         Err(invalid("unsupported query_daily_k"))
     }
     fn query_hs300(&mut self, date: TradeDate) -> Result<BaoStockSnapshot, IngestError>;
+    fn query_index_stocks(
+        &mut self,
+        kind: BaoStockIndexKind,
+        date: TradeDate,
+    ) -> Result<BaoStockSnapshot, IngestError> {
+        match kind {
+            BaoStockIndexKind::Hs300 => self.query_hs300(date),
+            _ => Err(invalid(format!("unsupported {}", kind.api_name()))),
+        }
+    }
 }
 
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
@@ -271,11 +327,19 @@ pub fn parse_baostock_response(
     query_date: TradeDate,
     frame: &str,
 ) -> Result<BaoStockSnapshot, IngestError> {
+    parse_index_response(BaoStockIndexKind::Hs300, query_date, frame)
+}
+
+fn parse_index_response(
+    kind: BaoStockIndexKind,
+    query_date: TradeDate,
+    frame: &str,
+) -> Result<BaoStockSnapshot, IngestError> {
     #[derive(Deserialize)]
     struct Records {
         record: Vec<Vec<String>>,
     }
-    let fields = response_fields(frame, "62")?;
+    let fields = response_fields(frame, kind.response_type())?;
     let records = fields
         .iter()
         .find_map(|s| serde_json::from_str::<Records>(s).ok())
@@ -531,11 +595,19 @@ impl TcpBaoStockClient {
 }
 impl BaoStockTransport for TcpBaoStockClient {
     fn query_hs300(&mut self, date: TradeDate) -> Result<BaoStockSnapshot, IngestError> {
-        let body = format!("query_hs300_stocks\x01anonymous\x011\x012000\x01{date}");
-        self.call("61", &body, |bytes| {
+        self.query_index_stocks(BaoStockIndexKind::Hs300, date)
+    }
+
+    fn query_index_stocks(
+        &mut self,
+        kind: BaoStockIndexKind,
+        date: TradeDate,
+    ) -> Result<BaoStockSnapshot, IngestError> {
+        let body = format!("{}\x01anonymous\x011\x012000\x01{date}", kind.api_name());
+        self.call(kind.msg_type(), &body, |bytes| {
             let frame = std::str::from_utf8(bytes)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            parse_baostock_response(date, frame)
+            parse_index_response(kind, date, frame)
         })
     }
 
@@ -739,11 +811,14 @@ impl Drop for TcpBaoStockClient {
 
 pub fn fetch_baostock_year_snapshots(
     client: &mut dyn BaoStockTransport,
+    index_id: SecurityId,
     year: i32,
-    start_floor: TradeDate,
+    list_date: TradeDate,
     cutoff_date: TradeDate,
 ) -> Result<Vec<BaoStockSnapshot>, IngestError> {
-    let start = start_floor.max(TradeDate::from_ymd(year, 1, 1)?);
+    let kind = BaoStockIndexKind::from_index_id(index_id)
+        .ok_or_else(|| invalid(format!("unsupported index {index_id}")))?;
+    let start = baostock_floor(list_date)?.max(TradeDate::from_ymd(year, 1, 1)?);
     let end = cutoff_date.min(TradeDate::from_ymd(year, 12, 31)?);
     if end < start {
         return Ok(vec![]);
@@ -775,7 +850,7 @@ pub fn fetch_baostock_year_snapshots(
     }
     let mut cache = BTreeMap::new();
     for &i in &anchors {
-        cache.insert(i, client.query_hs300(dates[i])?);
+        cache.insert(i, client.query_index_stocks(kind, dates[i])?);
     }
     let anchors: Vec<_> = anchors.into_iter().collect();
     let mut pending: Vec<_> = anchors.windows(2).map(|p| (p[0], p[1])).collect();
@@ -784,7 +859,7 @@ pub fn fetch_baostock_year_snapshots(
             continue;
         }
         let mid = i + (j - i) / 2;
-        cache.insert(mid, client.query_hs300(dates[mid])?);
+        cache.insert(mid, client.query_index_stocks(kind, dates[mid])?);
         pending.extend([(i, mid), (mid, j)]);
     }
     let nonempty = cache.values().any(|s| !s.codes.is_empty());

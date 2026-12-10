@@ -87,13 +87,18 @@ pub fn daily_response(url: &str, headers: &[(&str, &str)], days: &[&str]) -> Opt
 pub fn notice(date: &str, left: &str, right: &str, a: &str, b: &str) -> Vec<u8> {
     format!(r#"{{"data":{{"content":"<p>将于{date}调整样本股</p><table><tr><td>{left}</td><td>{right}</td></tr><tr><td>{a}</td><td>A</td><td>{b}</td><td>B</td></tr></table>"}}}}"#).into_bytes()
 }
-impl HttpTransport for IndexSources {
-    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
-        let body = if url == csindex_cons_xls_url("000300") {
+impl IndexSources {
+    pub fn constituent_response(url: &str, headers: &[(&str, &str)]) -> Option<HttpResponse> {
+        let index_code = ["000300", "000016", "000905"];
+        let body = if let Some(code) = index_code
+            .into_iter()
+            .find(|c| url == csindex_cons_xls_url(c))
+        {
             assert!(headers.contains(&("Referer", CSINDEX_REFERER)));
+            let stock = if code == "000905" { "600001" } else { "600000" };
             xlsx::build_xlsx(&[
                 &["交易所", "成份券代码", "日期"],
-                &["SHH", "600000", "20250908"],
+                &["SHH", stock, "20250908"],
             ])
         } else if url == csindex_notice_url(87) {
             notice("2005年7月1日", "调出", "调入", "600000", "600001")
@@ -102,18 +107,30 @@ impl HttpTransport for IndexSources {
         } else if url == sina_history_component_url("000300", 1) {
             assert!(headers.contains(&("Referer", "https://vip.stock.finance.sina.com.cn/")));
             b"<tr><td>600000</td><td>2005-04-08</td><td>2005-06-30</td></tr>".to_vec()
-        } else if url == sina_history_component_url("000300", 2) {
+        } else if url == sina_history_component_url("000016", 1) {
+            b"<tr><td>600000</td><td>2005-04-08</td><td>2006-01-04</td></tr>".to_vec()
+        } else if index_code
+            .into_iter()
+            .any(|c| url == sina_history_component_url(c, 2))
+            || url == sina_history_component_url("000905", 1)
+        {
             b"<table></table>".to_vec()
-        } else if let Some(response) = daily_response(url, headers, &BAR_DATES) {
-            return Ok(response);
         } else {
-            panic!("unexpected index URL {url}")
+            return None;
         };
-        Ok(HttpResponse {
+        Some(HttpResponse {
             url: url.into(),
             status: 200,
             body,
         })
+    }
+}
+
+impl HttpTransport for IndexSources {
+    fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+        Ok(Self::constituent_response(url, headers)
+            .or_else(|| daily_response(url, headers, &BAR_DATES))
+            .unwrap_or_else(|| panic!("unexpected index URL {url}")))
     }
 }
 pub struct FixedBaoStock;
@@ -122,10 +139,21 @@ impl BaoStockTransport for FixedBaoStock {
         &mut self,
         date: qsuite_core::TradeDate,
     ) -> Result<BaoStockSnapshot, IngestError> {
+        self.query_index_stocks(BaoStockIndexKind::Hs300, date)
+    }
+    fn query_index_stocks(
+        &mut self,
+        kind: BaoStockIndexKind,
+        date: qsuite_core::TradeDate,
+    ) -> Result<BaoStockSnapshot, IngestError> {
+        let stock = match kind {
+            BaoStockIndexKind::Hs300 | BaoStockIndexKind::Sz50 => "600000.SH",
+            BaoStockIndexKind::Zz500 => "600001.SH",
+        };
         Ok(BaoStockSnapshot {
             query_date: date,
             update_date: Some(date),
-            codes: ["600000.SH".parse().unwrap()].into(),
+            codes: [stock.parse().unwrap()].into(),
         })
     }
 }

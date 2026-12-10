@@ -35,7 +35,7 @@ impl BroadIndexSpec {
     }
 
     pub fn constituent_enabled(&self) -> bool {
-        self.id == CSI300_INDEX_ID
+        matches!(self.constituent_source, BaoStockCsIndexSina)
     }
 }
 

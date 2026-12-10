@@ -302,8 +302,8 @@ impl HttpTransport for AllSources {
         if let Some(response) = index::daily_response(url, headers, &index::BAR_DATES) {
             return Ok(response);
         }
-        let body = if url.contains("000300") || url.contains("queryAnnouncementById") {
-            return index::IndexSources.get(url, headers);
+        let body = if let Some(response) = index::IndexSources::constituent_response(url, headers) {
+            return Ok(response);
         } else if url == SSE_STOCK_MAIN_URL {
             r#"{"result":[{"A_STOCK_CODE":"600000","SEC_NAME_CN":"A","LIST_DATE":"19901219"},{"A_STOCK_CODE":"600001","SEC_NAME_CN":"B","LIST_DATE":"19901219"}]}"#.to_owned()
         } else if url == em_orginfo_page_url(1) {
@@ -367,7 +367,7 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
     };
     let until = "2025-09-08";
     assert!(run(&["fetch", "--only", "index", "--until", until]).contains("[fetch] index done"));
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.get(), 3);
     let mut output = Vec::new();
     // The index fixtures end at the index boundary. Fail the following market
     // connection explicitly and verify the completed stages of default sync.
@@ -390,9 +390,9 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
         if stage != "verify" {
             args.extend(["--until", until]);
         }
-        assert!(run(&args).contains("bars=13, constituents=3"));
+        assert!(run(&args).contains("bars=13, constituents=5"));
     }
-    assert_eq!(calls.get(), 1);
+    assert_eq!(calls.get(), 3);
     let status = run(&["status"]);
     assert!(status.contains("index_daily_bar:") && status.contains("index_constituent:"));
 }
@@ -574,8 +574,8 @@ reason = "测试自定义补丁目录加载"
 #[test]
 fn offline_default_sync_publishes_eight_tables_and_build_failure_is_atomic() {
     use qsuite_ingest::{
-        AuditEvent, AuditRecord, BaoStockTransport, RawCache, SSE_STOCK_MAIN_URL,
-        em_orginfo_page_url, sina_corp_info_url,
+        AuditEvent, AuditRecord, BaoStockIndexKind, BaoStockTransport, RawCache,
+        SSE_STOCK_MAIN_URL, em_orginfo_page_url, sina_corp_info_url,
     };
     struct Sources;
     impl HttpTransport for Sources {
@@ -623,6 +623,13 @@ fn offline_default_sync_publishes_eight_tables_and_build_failure_is_atomic() {
             date: TradeDate,
         ) -> Result<qsuite_ingest::BaoStockSnapshot, IngestError> {
             index::FixedBaoStock.query_hs300(date)
+        }
+        fn query_index_stocks(
+            &mut self,
+            kind: BaoStockIndexKind,
+            date: TradeDate,
+        ) -> Result<qsuite_ingest::BaoStockSnapshot, IngestError> {
+            index::FixedBaoStock.query_index_stocks(kind, date)
         }
         fn query_stock_industry(
             &mut self,

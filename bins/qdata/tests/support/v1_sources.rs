@@ -10,6 +10,7 @@ pub const DAYS: &[&str] = &[
     "2005-04-08",
     "2005-07-01",
     "2006-01-04",
+    "2007-01-15",
     "2025-08-25",
     "2025-09-01",
     "2025-09-03",
@@ -62,6 +63,17 @@ impl BaoStockTransport for Bao {
             update_date: Some(date(day)),
             codes: codes.into_iter().map(|id| id.parse().unwrap()).collect(),
         })
+    }
+    fn query_index_stocks(
+        &mut self,
+        kind: BaoStockIndexKind,
+        date: TradeDate,
+    ) -> Result<BaoStockSnapshot, IngestError> {
+        if kind == BaoStockIndexKind::Hs300 {
+            self.query_hs300(date)
+        } else {
+            index::FixedBaoStock.query_index_stocks(kind, date)
+        }
     }
     fn query_stock_industry(
         &mut self,
@@ -187,20 +199,21 @@ impl HttpTransport for Sources {
             json!({"pageHelp":{"pageCount":1,"data":rows}}).to_string()
         } else if url == EM_FUND_SEARCH_URL {
             "var r=[];".into()
-        } else if url == csindex_cons_xls_url("000300") {
+        } else if url == csindex_cons_xls_url("000300") || url == csindex_cons_xls_url("000905") {
+            let mut rows: Vec<&[&str]> = vec![&["交易所", "成份券代码", "日期"]];
+            if url == csindex_cons_xls_url("000300") {
+                rows.push(&["SHH", "600000", "20250908"]);
+            }
+            rows.push(&["SHH", "600002", "20250908"]);
             return Ok(HttpResponse {
                 url: url.into(),
                 status: 200,
-                body: xlsx::build_xlsx(&[
-                    &["交易所", "成份券代码", "日期"],
-                    &["SHH", "600000", "20250908"],
-                    &["SHH", "600002", "20250908"],
-                ]),
+                body: xlsx::build_xlsx(&rows),
             });
         } else if let Some(response) = index::daily_response(url, headers, DAYS) {
             return Ok(response);
-        } else if url.contains("000300") || url.contains("queryAnnouncementById") {
-            return index::IndexSources.get(url, headers);
+        } else if let Some(response) = index::IndexSources::constituent_response(url, headers) {
+            return Ok(response);
         } else if let Some(rest) =
             url.strip_prefix("https://finance.sina.com.cn/realstock/company/")
         {

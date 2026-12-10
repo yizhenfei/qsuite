@@ -44,6 +44,57 @@ impl Read for ScriptedStream {
         self.incoming.read(buf)
     }
 }
+
+#[test]
+fn index_queries_use_their_authenticated_wire_frames() {
+    for (kind, req, resp, method, symbol, stock) in [
+        (
+            BaoStockIndexKind::Hs300,
+            "61",
+            "62",
+            "query_hs300_stocks",
+            "sh.600000",
+            "600000.SH",
+        ),
+        (
+            BaoStockIndexKind::Sz50,
+            "63",
+            "64",
+            "query_sz50_stocks",
+            "sh.600001",
+            "600001.SH",
+        ),
+        (
+            BaoStockIndexKind::Zz500,
+            "65",
+            "66",
+            "query_zz500_stocks",
+            "sz.000001",
+            "000001.SZ",
+        ),
+    ] {
+        let date = d("2007-01-16");
+        let replies: Vec<StreamResponder> = vec![Box::new(move |request| {
+            let body = format!("{method}\x01anonymous\x011\x012000\x01{date}");
+            assert_eq!(request, baostock_request(req, &body));
+            let body = format!(
+                "0\x01success\x01{method}\x01anonymous\x011\x012000\x01{{\"record\":[[\"2007-01-15\",\"{symbol}\",\"样本\"]]}}"
+            );
+            let frame = baostock_request(resp, &body);
+            format!("{}<![CDATA[]]>\n", frame.trim_end()).into_bytes()
+        })];
+        let mut client = TcpBaoStockClient::from_authenticated_stream(ScriptedStream::new(replies));
+        assert_eq!(
+            client.query_index_stocks(kind, date).unwrap(),
+            BaoStockSnapshot {
+                query_date: date,
+                update_date: Some(d("2007-01-15")),
+                codes: [stock.parse().unwrap()].into(),
+            }
+        );
+    }
+}
+
 #[path = "support/security.rs"]
 mod support;
 fn d(v: &str) -> TradeDate {

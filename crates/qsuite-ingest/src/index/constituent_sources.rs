@@ -296,7 +296,7 @@ pub fn fetch_index_constituent_raw_with_progress(
             if client.is_none() {
                 client = Some(bs_factory()?);
             }
-            fetch_baostock_year_snapshots(client.as_deref_mut().unwrap(), year, start, end)
+            fetch_baostock_year_snapshots(client.as_deref_mut().unwrap(), id, year, start, end)
         },
     )
 }
@@ -317,7 +317,7 @@ pub fn fetch_index_constituent_raw_with_transport(
         cutoff,
         force,
         |_| {},
-        |year, start, end| fetch_baostock_year_snapshots(bs, year, start, end),
+        |year, start, end| fetch_baostock_year_snapshots(bs, id, year, start, end),
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -331,11 +331,11 @@ fn fetch_raw(
     mut progress: impl FnMut(IndexConstituentFetchProgress<'_>),
     mut year_fetch: impl FnMut(i32, TradeDate, TradeDate) -> Result<Vec<BaoStockSnapshot>, IngestError>,
 ) -> Result<IndexConstituentFetchReport, IngestError> {
-    if cutoff < list || id.to_string() != crate::CSI300_INDEX_ID {
+    let Some(kind) = BaoStockIndexKind::from_index_id(id).filter(|_| cutoff >= list) else {
         return Err(invalid(format!(
             "unsupported constituent range for {id} through {cutoff}"
         )));
-    }
+    };
     let mut report = IndexConstituentFetchReport::default();
     let mut tick = |stage, index, total, rel: &str, skipped| {
         progress(IndexConstituentFetchProgress {
@@ -357,7 +357,7 @@ fn fetch_raw(
         cache.is_fresh_on(&rel, cutoff, force),
         rel,
     )];
-    for notice in NOTICES {
+    for notice in notices_for(kind) {
         let rel = index_notice_rel(id, notice);
         sources.push((
             csindex_notice_url(notice),
@@ -365,8 +365,9 @@ fn fetch_raw(
             rel,
         ));
     }
+    let total = sources.len();
     for (i, (url, skip, rel)) in sources.into_iter().enumerate() {
-        tick("csindex", i + 1, 3, &rel, skip);
+        tick("csindex", i + 1, total, &rel, skip);
         if !skip {
             let r = http.get_bytes(&url, &[("Referer", CSINDEX_REFERER)])?;
             cache.write(&rel, &url, r.status, &r.body)?;
@@ -412,7 +413,7 @@ fn fetch_raw(
         )?;
         tick("sina", pages + 1, pages + 1, &rel, false);
     }
-    let floor = list.max(BAOSTOCK_START_DATE.parse()?);
+    let floor = baostock_floor(list)?;
     if cutoff >= floor {
         for year in floor.year()..=cutoff.year() {
             let rel = index_baostock_year_rel(id, year);
@@ -420,7 +421,8 @@ fn fetch_raw(
             let start = TradeDate::from_ymd(year, 1, 1)?.max(floor);
             let until = end.min(cutoff);
             let url = format!(
-                "tcp://{BAOSTOCK_HOST}:{BAOSTOCK_PORT}/query_hs300_stocks?start={start}&end={until}"
+                "tcp://{BAOSTOCK_HOST}:{BAOSTOCK_PORT}/{}?start={start}&end={until}",
+                kind.api_name()
             );
             let cached = if year == cutoff.year() {
                 cache.is_fresh_on(&rel, cutoff, force)
@@ -437,7 +439,9 @@ fn fetch_raw(
             );
             if !skipped {
                 let snapshots = year_fetch(year, start, until)?;
-                if !snapshots.iter().any(|s| !s.codes.is_empty()) {
+                if kind == BaoStockIndexKind::Hs300
+                    && !snapshots.iter().any(|s| !s.codes.is_empty())
+                {
                     return Err(invalid(format!("empty BaoStock year {year}")));
                 }
                 cache.write(
@@ -450,4 +454,10 @@ fn fetch_raw(
         }
     }
     Ok(report)
+}
+
+pub(super) fn notices_for(kind: BaoStockIndexKind) -> impl Iterator<Item = u64> {
+    NOTICES
+        .into_iter()
+        .filter(move |_| kind == BaoStockIndexKind::Hs300)
 }

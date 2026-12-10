@@ -150,7 +150,10 @@ fn broad_index_registry_matches_listings_and_sources() {
         assert_eq!(spec.daily_source, daily_source);
         assert_eq!(spec.constituent_source, constituent_source);
         assert_eq!(broad_index_spec(spec.security_id()), Some(spec));
-        assert_eq!(spec.constituent_enabled(), id == "000300.SH");
+        assert_eq!(
+            spec.constituent_enabled(),
+            constituent_source == BaoStockCsIndexSina
+        );
     }
     assert!(broad_index_spec("000001.SH".parse().unwrap()).is_none());
 }

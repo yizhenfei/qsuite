@@ -53,12 +53,12 @@
 
 ## N2：多宽基 Point-in-Time 历史成分采集
 
-### [ ] N2.1：上证50（`000016.SH`）与中证500（`000905.SH`）三源历史成分（`qsuite-ingest`、`bins/qdata`）
+### [x] N2.1：上证50（`000016.SH`）与中证500（`000905.SH`）三源历史成分（`qsuite-ingest`、`bins/qdata`）
 
 - **目标**：复刻沪深300三源 Point-in-Time 精度，补齐 `000016.SH` 与 `000905.SH` 的历史成分区间。
 - **范围**：
   - `crates/qsuite-ingest/src/index/baostock.rs`：
-    - 泛化 `BaoStockTransport`：新增 `BaoStockIndexKind::{Hs300, Sz50, Zz500}` 及统一方法 `query_index_stocks(kind, date)`（消息码分别为 `"61"` / `"59"` / `"63"`，接口分别为 `query_hs300_stocks` / `query_sz50_stocks` / `query_zz500_stocks`）；
+    - 泛化 `BaoStockTransport`：新增 `BaoStockIndexKind::{Hs300, Sz50, Zz500}` 及统一方法 `query_index_stocks(kind, date)`（消息码分别为 `"61"` / `"63"` / `"65"`，接口分别为 `query_hs300_stocks` / `query_sz50_stocks` / `query_zz500_stocks`）；
     - 泛化二分变点探测与按年缓存函数，按 `index_id` 独立落盘。
   - `crates/qsuite-ingest/src/index/constituent.rs`、`constituent_sources.rs`、`bins/qdata/src/runner.rs`：
     - 为 `000016.SH` 与 `000905.SH` 接入 BaoStock + 中证 `{code}cons.xls` + 新浪 `vII_HistoryComponent.php` 采集与合并构建；
