@@ -1,0 +1,8 @@
+[params]
+fast_window = 20
+slow_window = 60
+
+[steps]
+ma_fast = "ts_mean(close, fast_window)"
+ma_slow = "ts_mean(close, slow_window)"
+output = "safe_div(ma_fast - ma_slow, ma_slow)"

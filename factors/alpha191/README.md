@@ -28,7 +28,7 @@
 
 | 阻塞类别 | 数量 | 涉及因子编号 | 具体说明 |
 | --- | ---: | --- | --- |
-| 跨物理量纲算术/比较/非线性 | **23** | `#9, #10, #13, #17, #26, #54, #68, #76, #86, #114, #122, #128, #144, #150, #154, #157, #163, #164, #170, #173, #180, #181, #191` | 含 `AdjPrice + Number`、`AdjPrice * AdjVolume`、`AdjPrice^2 / AdjVolume`、`Number / AdjPrice`、`Number / AdjVolume`、`Number / Amount`、`log(AdjPrice)`、`sqrt(AdjPrice)`、`AdjPrice < Number` 等，按强类型量纲防错约束拦截 |
+| 跨物理量纲算术/比较/非线性（现已可由 `to_raw_number` 解锁） | **23** | `#9, #10, #13, #17, #26, #54, #68, #76, #86, #114, #122, #128, #144, #150, #154, #157, #163, #164, #170, #173, #180, #181, #191` | 含 `AdjPrice + Number`、`AdjPrice * AdjVolume`、`AdjPrice^2 / AdjVolume`、`Number / AdjPrice`、`Number / AdjVolume`、`Number / Amount`、`log(AdjPrice)`、`sqrt(AdjPrice)`、`AdjPrice < Number` 等；`v5 N1.3` 上线 `to_raw_number(x)` 后已可直接复现，统一跟踪于根目录 `todo.md` |
 | 缺少基准开盘价 `bench_open` | **2** | `#75, #182` | 依赖 `BANCHMARKINDEXOPEN`，当前内置基准序列仅含 `bench_close` 与 `bench_amount` |
 | 缺少窗内累计和极值 `SUMAC` | **2** | `#165, #183` | 需要滚动窗口内部分和序列的极大/极小值（R/S 极差统计） |
 | 缺少指数衰减加权 `WMA(x, n)` | **1** | `#27` | 权重按 $0.9^{n-i}$ 衰减的滚动加权平均 |

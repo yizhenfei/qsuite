@@ -1,3 +1,4 @@
+mod capabilities;
 mod report;
 use clap::{
     Args, Parser, Subcommand,
@@ -22,6 +23,12 @@ use std::{
 
 pub const DEFAULT_DB_DIR: &str = ".";
 pub const DB_FILE_NAME: &str = "qsuite.db";
+const DEFAULT_UNIVERSE: &str = "000300.SH";
+const DEFAULT_MIN_LIST_DAYS: i32 = 60;
+const DEFAULT_TRUNCATION: f64 = 0.08;
+const DEFAULT_DECAY: usize = 0;
+const DEFAULT_BOOKSIZE: f64 = 10_000_000.0;
+const DEFAULT_IC_HORIZON: usize = 1;
 
 #[derive(Parser)]
 #[command(version, about = "Check, register and evaluate factors")]
@@ -90,6 +97,10 @@ enum Command {
         #[arg(long)]
         desc: Option<String>,
     },
+    Capabilities {
+        #[arg(long)]
+        json: bool,
+    },
 }
 #[derive(Args)]
 struct EvalArgs {
@@ -104,21 +115,21 @@ struct EvalArgs {
     start: TradeDate,
     #[arg(long)]
     end: Option<TradeDate>,
-    #[arg(long, default_value = "000300.SH")]
+    #[arg(long, default_value = DEFAULT_UNIVERSE)]
     universe: UniverseSpec,
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, default_value_t = DEFAULT_MIN_LIST_DAYS)]
     min_list_days: i32,
     #[arg(long)]
     neutralize: Option<NeutralizeMode>,
     #[arg(long, default_value = "open")]
     exec_price: ExecPriceMode,
-    #[arg(long, default_value_t = 0.08)]
+    #[arg(long, default_value_t = DEFAULT_TRUNCATION)]
     truncation: f64,
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = DEFAULT_DECAY)]
     decay: usize,
-    #[arg(long, default_value_t = 10_000_000.0)]
+    #[arg(long, default_value_t = DEFAULT_BOOKSIZE)]
     booksize: f64,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = DEFAULT_IC_HORIZON)]
     ic_horizon: usize,
     #[arg(long="param",value_name="KEY=VALUE",value_parser=parameter)]
     params: Vec<(String, String)>,
@@ -379,6 +390,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             )?;
             report::record(out, &factor)?;
         }
+        Command::Capabilities { json } => capabilities::write(&cli, out, json)?,
     }
     Ok(())
 }

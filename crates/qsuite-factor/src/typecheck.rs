@@ -8,6 +8,15 @@ pub enum Shape {
     Series,
     Panel,
 }
+impl Shape {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "Scalar",
+            Self::Series => "Series",
+            Self::Panel => "Panel",
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     Bool,
@@ -16,6 +25,18 @@ pub enum ValueType {
     AdjVolume,
     Amount,
     Number,
+}
+impl ValueType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bool => "Bool",
+            Self::AdjPrice => "AdjPrice",
+            Self::RawPrice => "RawPrice",
+            Self::AdjVolume => "AdjVolume",
+            Self::Amount => "Amount",
+            Self::Number => "Number",
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExprType {
@@ -32,7 +53,7 @@ pub struct CheckedFactor {
 }
 
 impl BuiltinField {
-    fn ty(self) -> ExprType {
+    pub fn expr_type(self) -> ExprType {
         use BuiltinField::*;
         let shape = if matches!(self, BenchClose | BenchAmount) {
             Shape::Series
@@ -185,7 +206,7 @@ impl Program {
             ExprKind::FloatLit(f) => return Ok(self.constant(ParamValue::Float(*f))),
             ExprKind::Ident(name) => {
                 return if let Some(f) = BuiltinField::from_ident(name) {
-                    Ok(self.push(Instruction::Field(f), f.ty(), 0))
+                    Ok(self.push(Instruction::Field(f), f.expr_type(), 0))
                 } else {
                     names
                         .get(name.as_str())

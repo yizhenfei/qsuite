@@ -1,25 +1,90 @@
-# WorldQuant 101 因子复现待办清单（TODO）
+# WorldQuant 101 与 Alpha191 因子复现总待办清单（TODO）
 
-基于 Zura Kakushadze (2016) *101 Formulaic Alphas*（arXiv:1601.00991）原文，在完成 `v5`（观察日动态前复权齐次还原、申万一/二级行业中性化、`ts_argmax`/`ts_argmin`/`ts_product`、`d = 2` 窗口与 `to_raw_number(x)`）以及 `v6`（全市场历史股本表 `ShareCapital` 与因子市值字段 `cap`/`circ_cap`）后，全部 101 个因子的最新状态如下：
+本清单统一跟踪 **WorldQuant 101**（Kakushadze 2016，arXiv:1601.00991）与 **国泰君安 Alpha191**（共 **292** 个原版公式因子）在 QSuite 上的复现进度与剩余待补能力。
 
-- **已原样复现并完成训练集回测**：`97` 个（见 `factors/wq101/` 及 `qsuite.db`）
-- **暂无法原样复现（本清单跟踪）**：`4` 个（全部为单一数据缺失：申万三级行业 `IndClass.subindustry`）
-
----
-
-## 一、剩余缺失能力
-
-- [ ] **申万三级行业分类 `IndClass.subindustry`**（阻塞 `4` 个因子；待补齐三级行业表与 `cs_ind_neutralize_subindustry`）
-  - **现状**：`SecurityIndustry` 当前仅覆盖申万一级（`sector`）与申万二级（`industry`），不含三级行业。
-  - **涉及因子**：`Alpha#48, #67, #90, #100`
+- **总体已完成**：**`257 / 292（88.0%）`**
+  - WorldQuant 101：**`97 / 101（96.0%）`**（见 `factors/wq101/`）
+  - 国泰君安 Alpha191：**`160 / 191（83.8%）`**（见 `factors/alpha191/`，其中 24 个与 WQ101 `expr_hash` 等价去重）
+- **总体剩余未复现（本清单跟踪）**：**`35` 个**（WQ101 剩 `4` 个 + Alpha191 剩 `31` 个）
 
 ---
 
-## 二、暂无法回测因子逐项明细（共 4 个）
+## 一、按落地梯队与所需能力汇总
 
-| 因子 | 主要阻塞类别 | 具体缺失说明 |
-| --- | --- | --- |
-| Alpha#48 | 数据 | 缺少申万三级行业数据 `IndClass.subindustry` 及对应中性化算子。 |
-| Alpha#67 | 数据 | 缺少申万三级行业数据 `IndClass.subindustry` 及对应中性化算子。 |
-| Alpha#90 | 数据 | 缺少申万三级行业数据 `IndClass.subindustry` 及对应中性化算子。 |
-| Alpha#100 | 数据 | 缺少申万三级行业数据 `IndClass.subindustry` 及对应中性化算子。 |
+### 第 1 梯队：零引擎改动，现已可直接复现（23 个 → 累计 `280 / 292`，95.9%）
+
+- [ ] **使用 `to_raw_number(x)` 补齐 Alpha191 跨量纲因子**（`23` 个）
+  - **现状**：`v5 N1.3` 已上线显式脱量纲原语 `to_raw_number(x)`，无需修改任何 Rust 代码即可原样复现并批量回测。
+  - **涉及因子（Alpha191）**：`#9, #10, #13, #17, #26, #54, #68, #76, #86, #114, #122, #128, #144, #150, #154, #157, #163, #164, #170, #173, #180, #181, #191`
+
+### 第 2 梯队：极小纯引擎字段/算子补充，零新数据源（5 个 → 累计 `285 / 292`，97.6%）
+
+- [ ] **暴露基准开盘价内置字段 `bench_open`**（阻塞 `2` 个）
+  - **现状**：`IndexDailyBar` 表已存储指数 `open`，只需在 `MarketPanel` 与 `BuiltinField` 中暴露 `bench_open`（`(Series, AdjPrice)`）。
+  - **涉及因子（Alpha191）**：`#75, #182`
+- [ ] **新增指数衰减加权平均算子 `ts_wma(x, d)`**（阻塞 `1` 个）
+  - **现状**：需要按权重 $0.9^{d-i}$ 衰减的滚动加权平均。
+  - **涉及因子（Alpha191）**：`#27`
+- [ ] **新增窗内累计和极值算子 `ts_sumac_max(x, d)` / `ts_sumac_min(x, d)`**（阻塞 `2` 个）
+  - **现状**：需要滚动窗口内部分和序列（`SUMAC`）的最大/最小值（用于 R/S 极差统计）。
+  - **涉及因子（Alpha191）**：`#165, #183`
+
+### 第 3 梯队：补齐申万三级行业数据与中性化算子（4 个 → 累计 `289 / 292`，99.0%，WQ101 达 101/101）
+
+- [ ] **申万三级行业分类 `IndClass.subindustry` 与 `cs_ind_neutralize_subindustry(x)`**（阻塞 `4` 个）
+  - **现状**：`SecurityIndustry` 当前仅覆盖申万一级（`sector`）与申万二级（`industry`），不含三级行业。需在 `qdata` / `qsuite-store` 扩展 `subindustry` 字段，并在 `qsuite-factor` 复用现有分组去均值实现 `cs_ind_neutralize_subindustry(x)`。
+  - **涉及因子（WQ101）**：`Alpha#48, #67, #90, #100`
+
+### 第 4 梯队：特殊长尾原语/财报三因子数据（最后 3 个 → 累计 `292 / 292`，100%）
+
+- [ ] **条件样本过滤回归 `FILTER` + `REGBETA`**（阻塞 `1` 个）
+  - **现状**：需要在滚动窗口内先按布尔条件过滤样本点（如大盘下跌日），再对剩余子样本执行线性回归求斜率。
+  - **涉及因子（Alpha191）**：`#149`
+- [ ] **自引用递归求值 `SELF`**（阻塞 `1` 个）
+  - **现状**：表达式直接引用自身前一日输出，会打破 `qsuite-factor` 当前无状态 DAG 求值模型，需单独评估是否引入状态递推原语。
+  - **涉及因子（Alpha191）**：`#143`
+- [ ] **Fama-French 三因子数据（`MKT`/`SMB`/`HML`）+ 多元回归残差 `REGRESI` + `WMA`**（阻塞 `1` 个）
+  - **现状**：`HML` 依赖上市公司财报净资产/账面市值比（BM）历史数据，且需多元线性回归残差算子，超出当前纯量价数据边界。
+  - **涉及因子（Alpha191）**：`#30`
+
+---
+
+## 二、剩余 35 个因子逐项明细
+
+### A. WorldQuant 101（剩余 4 个）
+
+| 因子 | 梯队 | 阻塞类别 | 具体说明 |
+| --- | --- | --- | --- |
+| `WQ101 #48` | 第 3 梯队 | 数据 + 算子 | 缺少申万三级行业 `IndClass.subindustry` 及 `cs_ind_neutralize_subindustry`。 |
+| `WQ101 #67` | 第 3 梯队 | 数据 + 算子 | 缺少申万三级行业 `IndClass.subindustry` 及 `cs_ind_neutralize_subindustry`。 |
+| `WQ101 #90` | 第 3 梯队 | 数据 + 算子 | 缺少申万三级行业 `IndClass.subindustry` 及 `cs_ind_neutralize_subindustry`。 |
+| `WQ101 #100` | 第 3 梯队 | 数据 + 算子 | 缺少申万三级行业 `IndClass.subindustry` 及 `cs_ind_neutralize_subindustry`。 |
+
+### B. 国泰君安 Alpha191（剩余 31 个）
+
+| 因子 | 梯队 | 阻塞类别 | 具体说明 |
+| --- | --- | --- | --- |
+| `Alpha191 #9, #10, #13, #17, #26, #54, #68, #76, #86, #114, #122, #128, #144, #150, #154, #157, #163, #164, #170, #173, #180, #181, #191`（23 个） | 第 1 梯队 | 待编写（已解锁） | 含跨量纲算术/比较/非线性，现已可直接用 `to_raw_number(x)` 复现并回测。 |
+| `Alpha191 #75, #182`（2 个） | 第 2 梯队 | 内置字段 | 缺少基准开盘价 `bench_open`（`BANCHMARKINDEXOPEN`）。 |
+| `Alpha191 #27` | 第 2 梯队 | 算子 | 缺少指数衰减加权平均 `ts_wma(x, d)`。 |
+| `Alpha191 #165, #183`（2 个） | 第 2 梯队 | 算子 | 缺少滚动窗内累计和极值 `SUMAC`（R/S 极差）。 |
+| `Alpha191 #149` | 第 4 梯队 | 算子 | 缺少条件样本过滤 `FILTER` 与过滤后回归斜率 `REGBETA`。 |
+| `Alpha191 #143` | 第 4 梯队 | 架构/原语 | 缺少自引用递归 `SELF`（引用前一日自身输出）。 |
+| `Alpha191 #30` | 第 4 梯队 | 数据 + 算子 | 缺少 `MKT`/`SMB`/`HML` 三因子数据（含财报 BM）与多元回归残差 `REGRESI`、`WMA`。 |
+
+---
+
+## 三、CLI 工具链与 Agent 研究体验优化
+
+- [ ] **CLI 全局用户级配置与默认数据路径解析（`qfactor` / `qdata`）**
+  - **背景**：当前 `--data-root` 与 `--db` 仅支持命令行参数与环境变量（默认回退 `./data` 与 `.`）。跨目录或非登录 Shell / Agent 沙盒调用时，若未显式设置环境变量会直接找不到本地行情库，导致反复排障与手动拼接路径。
+  - **目标**：
+    - 支持用户级配置文件（如 `~/.config/qsuite/config.toml`），可固化 `data_root`、`db` 等常用默认项；
+    - 统一解析优先级：`CLI 参数 > 环境变量（QSUITE_DATA_ROOT / QSUITE_DB）> ~/.config/qsuite/config.toml > 当前目录默认值（./data / .）`；
+    - 在 `qfactor capabilities --json` 的 `env` 字段中标明生效来源（`cli` / `env` / `config` / `default`），便于快速定位配置状态。
+- [ ] **增强 `qfactor capabilities --json` 自省信息粒度**
+  - **背景**：当前 `capabilities --json` 仅列出函数式算子签名与基础 `eval_options` 枚举，未包含中缀运算符支持、量纲推导规则与评测预处理口径，Agent 在编写新因子时仍需翻阅样例文件、设计文档或额外运行 `--help`。
+  - **目标**：
+    - 在 `factor_dsl` 中补充支持的中缀/一元运算符清单（`+`、`-`、`*`、`/`、`>`、`>=`、`<`、`<=` 等）及其与算子函数的对应关系；
+    - 在 `factor_dsl` 中补充简明物理量纲推导规则摘要（如同类加减保量纲、同类相除得 `Number`、数学函数要求无量纲输入等）；
+    - 在 `eval_options` 中补充常用 CLI 标志说明与内置预处理摘要（`Delay = 1`、默认行业中性化、归一化、截断及 IC 的 MAD 缩尾口径），使 `capabilities --json` 成为真正的单次自省完整入口。

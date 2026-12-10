@@ -58,6 +58,8 @@ macro_rules! define_builtins {
         pub enum BuiltinField { $($variant),+ }
 
         impl BuiltinField {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
             pub fn from_ident(name: &str) -> Option<Self> {
                 match name { $($name => Some(Self::$variant),)+ _ => None }
             }
@@ -95,14 +97,28 @@ define_builtins!(
 );
 
 macro_rules! define_ops {
-    ($(($variant:ident, $func:literal, $arity:literal)),+ $(,)?) => {
+    ($(($variant:ident, $func:literal, $arity:literal, $category:literal, $args:literal)),+ $(,)?) => {
         /// Supported pure operators in factor expressions.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Op { Pos, $($variant),+ }
 
         impl Op {
+            pub const ALL_FUNCS: &'static [Self] = &[$(Self::$variant),+];
+
             pub fn from_func_name(name: &str) -> Option<Self> {
                 match name { $($func => Some(Self::$variant),)+ _ => None }
+            }
+
+            pub const fn func_name(self) -> &'static str {
+                match self { Self::Pos => "pos", $(Self::$variant => $func),+ }
+            }
+
+            pub const fn category(self) -> &'static str {
+                match self { Self::Pos => "arithmetic", $(Self::$variant => $category),+ }
+            }
+
+            pub const fn signature(self) -> &'static str {
+                match self { Self::Pos => "pos(x)", $(Self::$variant => concat!($func, "(", $args, ")")),+ }
             }
 
             pub const fn arity(self) -> usize {
@@ -117,47 +133,59 @@ macro_rules! define_ops {
 }
 
 define_ops!(
-    (Add, "add", 2),
-    (Sub, "sub", 2),
-    (Mul, "mul", 2),
-    (SafeDiv, "safe_div", 2),
-    (Neg, "neg", 1),
-    (Abs, "abs", 1),
-    (Max, "max", 2),
-    (Min, "min", 2),
-    (Clip, "clip", 3),
-    (Sign, "sign", 1),
-    (Log1p, "log1p", 1),
-    (Sqrt, "sqrt", 1),
-    (Power, "power", 2),
-    (Gt, "gt", 2),
-    (Ge, "ge", 2),
-    (Lt, "lt", 2),
-    (Le, "le", 2),
-    (And, "and", 2),
-    (Or, "or", 2),
-    (Not, "not", 1),
-    (Where, "where", 3),
-    (TsDelay, "ts_delay", 2),
-    (TsDelta, "ts_delta", 2),
-    (TsMean, "ts_mean", 2),
-    (TsStd, "ts_std", 2),
-    (TsMax, "ts_max", 2),
-    (TsMin, "ts_min", 2),
-    (TsDecayLinear, "ts_decay_linear", 2),
-    (TsRet, "ts_ret", 2),
-    (TsRank, "ts_rank", 2),
-    (TsCorr, "ts_corr", 3),
-    (CsRank, "cs_rank", 1),
-    (CsZscore, "cs_zscore", 1),
-    (CsScale, "cs_scale", 1),
-    (TsArgMax, "ts_argmax", 2),
-    (TsArgMin, "ts_argmin", 2),
-    (TsProduct, "ts_product", 2),
-    (CsIndNeutralizeSector, "cs_ind_neutralize_sector", 1),
-    (CsIndNeutralizeIndustry, "cs_ind_neutralize_industry", 1),
-    (TsSma, "ts_sma", 3),
-    (ToRawNumber, "to_raw_number", 1),
+    (Add, "add", 2, "arithmetic", "a, b"),
+    (Sub, "sub", 2, "arithmetic", "a, b"),
+    (Mul, "mul", 2, "arithmetic", "a, b"),
+    (SafeDiv, "safe_div", 2, "arithmetic", "a, b"),
+    (Neg, "neg", 1, "arithmetic", "x"),
+    (Abs, "abs", 1, "math", "x"),
+    (Max, "max", 2, "math", "a, b"),
+    (Min, "min", 2, "math", "a, b"),
+    (Clip, "clip", 3, "math", "x, lo, hi"),
+    (Sign, "sign", 1, "math", "x"),
+    (Log1p, "log1p", 1, "math", "x"),
+    (Sqrt, "sqrt", 1, "math", "x"),
+    (Power, "power", 2, "math", "base, exponent"),
+    (Gt, "gt", 2, "comparison", "a, b"),
+    (Ge, "ge", 2, "comparison", "a, b"),
+    (Lt, "lt", 2, "comparison", "a, b"),
+    (Le, "le", 2, "comparison", "a, b"),
+    (And, "and", 2, "logical", "a, b"),
+    (Or, "or", 2, "logical", "a, b"),
+    (Not, "not", 1, "logical", "x"),
+    (Where, "where", 3, "conditional", "cond, a, b"),
+    (TsDelay, "ts_delay", 2, "time_series", "x, d"),
+    (TsDelta, "ts_delta", 2, "time_series", "x, d"),
+    (TsMean, "ts_mean", 2, "time_series", "x, d"),
+    (TsStd, "ts_std", 2, "time_series", "x, d"),
+    (TsMax, "ts_max", 2, "time_series", "x, d"),
+    (TsMin, "ts_min", 2, "time_series", "x, d"),
+    (TsDecayLinear, "ts_decay_linear", 2, "time_series", "x, d"),
+    (TsRet, "ts_ret", 2, "time_series", "x, d"),
+    (TsRank, "ts_rank", 2, "time_series", "x, d"),
+    (TsCorr, "ts_corr", 3, "time_series", "x, y, d"),
+    (CsRank, "cs_rank", 1, "cross_sectional", "x"),
+    (CsZscore, "cs_zscore", 1, "cross_sectional", "x"),
+    (CsScale, "cs_scale", 1, "cross_sectional", "x"),
+    (TsArgMax, "ts_argmax", 2, "time_series", "x, d"),
+    (TsArgMin, "ts_argmin", 2, "time_series", "x, d"),
+    (TsProduct, "ts_product", 2, "time_series", "x, d"),
+    (
+        CsIndNeutralizeSector,
+        "cs_ind_neutralize_sector",
+        1,
+        "cross_sectional",
+        "x"
+    ),
+    (
+        CsIndNeutralizeIndustry,
+        "cs_ind_neutralize_industry",
+        1,
+        "cross_sectional",
+        "x"
+    ),
+    (TsSma, "ts_sma", 3, "time_series", "x, n, m"),
+    (ToRawNumber, "to_raw_number", 1, "conversion", "x"),
 );
 
 /// Abstract syntax tree node annotated with byte offset in the step expression.

@@ -1,6 +1,7 @@
 use qsuite_core::*;
+use qsuite_factor::{BuiltinField, Op};
 use qsuite_store::DataStore;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
@@ -216,6 +217,180 @@ fn run_command(command: &mut Command, args: &[&str], input: &str, code: i32) -> 
         err
     }
 }
+
+#[test]
+fn capabilities_json_without_data_store() {
+    let tmp = Temp::new();
+    let out = run(
+        &tmp.0,
+        &[
+            "capabilities",
+            "--json",
+            "--data-root",
+            "missing",
+            "--db",
+            "custom-db",
+        ],
+        "",
+        0,
+    );
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["tool"], "qfactor");
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        report["env"],
+        json!({
+            "data_root": {"var": "QSUITE_DATA_ROOT", "resolved": "missing"},
+            "db_dir": {"var": "QSUITE_DB", "resolved": "custom-db"},
+            "db_path": "custom-db/qsuite.db",
+        })
+    );
+    let data = &report["data_store"];
+    assert_eq!(data["available"], false);
+    assert!(!data["error"].as_str().unwrap().is_empty());
+    assert!(data["latest_trade_date"].is_null());
+    assert!(data["tables"].is_null());
+    assert_eq!(data["available_index_universes"], json!([]));
+    assert_eq!(data["available_benchmarks"], json!([]));
+    assert!(!tmp.0.join("missing").exists());
+    assert!(!tmp.0.join("custom-db").exists());
+
+    let dsl = &report["factor_dsl"];
+    assert_eq!(dsl["toml_sections"], json!(["params", "steps"]));
+    assert_eq!(dsl["output_step"], "output");
+    assert_eq!(
+        dsl["output_requirement"],
+        "final step named 'output' must have shape Panel and non-Bool value_type"
+    );
+    let fields = dsl["builtin_fields"].as_array().unwrap();
+    assert_eq!(fields.len(), BuiltinField::ALL.len());
+    for (entry, field) in fields.iter().zip(BuiltinField::ALL) {
+        let ty = field.expr_type();
+        assert_eq!(entry["name"], field.as_str());
+        assert_eq!(entry["shape"], ty.shape.as_str());
+        assert_eq!(entry["value_type"], ty.value_type.as_str());
+    }
+    for name in ["cap", "circ_cap"] {
+        assert!(fields.iter().any(|entry| entry["name"] == name));
+    }
+
+    let operators = dsl["operators"].as_array().unwrap();
+    assert_eq!(operators.len(), Op::ALL_FUNCS.len());
+    for (entry, op) in operators.iter().zip(Op::ALL_FUNCS) {
+        assert_eq!(entry["name"], op.func_name());
+        assert_eq!(entry["arity"], op.arity());
+        assert_eq!(entry["category"], op.category());
+        assert_eq!(entry["signature"], op.signature());
+        assert_eq!(Op::from_func_name(op.func_name()), Some(*op));
+        let args = op
+            .signature()
+            .strip_prefix(op.func_name())
+            .unwrap()
+            .strip_prefix('(')
+            .unwrap()
+            .strip_suffix(')')
+            .unwrap();
+        assert_eq!(args.split(", ").count(), op.arity());
+    }
+    for name in ["ts_sma", "to_raw_number", "cs_ind_neutralize_sector"] {
+        assert!(operators.iter().any(|entry| entry["name"] == name));
+    }
+    assert_eq!(
+        report["eval_options"],
+        json!({
+            "default_universe": "000300.SH",
+            "special_universes": ["all-stock", "all-etf"],
+            "neutralize_modes": ["sector", "industry", "market", "none"],
+            "exec_price_modes": ["open", "vwap"],
+            "default_min_list_days": 60,
+            "default_truncation": 0.08,
+            "default_decay": 0,
+            "default_booksize": 10000000.0,
+            "default_ic_horizon": 1,
+        })
+    );
+    assert_eq!(
+        report["commands"],
+        json!([
+            "check",
+            "create",
+            "eval",
+            "list",
+            "show",
+            "status",
+            "capabilities"
+        ])
+    );
+}
+
+#[test]
+fn capabilities_json_with_data_store() {
+    let tmp = Temp::new();
+    let root = tmp.0.join("market");
+    fixture(&root);
+    let read = || {
+        let out = run(&tmp.0, &["capabilities", "--json"], "", 0);
+        serde_json::from_str::<Value>(&out).unwrap()
+    };
+    let report = read();
+    let data = &report["data_store"];
+    assert_eq!(data["available"], true);
+    assert!(data["error"].is_null());
+    assert_eq!(data["calendar_start_date"], "1990-12-19");
+    assert_eq!(data["latest_trade_date"], "2024-01-31");
+    assert!(data["schema_version"].is_u64());
+    assert!(data["generated_at"].is_string());
+    assert_eq!(data["available_index_universes"], json!(["000300.SH"]));
+    assert_eq!(data["available_benchmarks"], json!(["000300.SH"]));
+    assert_eq!(
+        data["tables"],
+        json!({
+            "trading_calendar": true,
+            "security_info": true,
+            "security_industry": true,
+            "share_capital": false,
+            "corporate_action": true,
+            "index_daily_bar": true,
+            "index_constituent": true,
+            "daily_bar_years": [2023, 2024],
+        })
+    );
+
+    let manifest = DataStore::new(&root).read_manifest().unwrap();
+    let path = manifest.tables.index_constituent.unwrap().path;
+    fs::remove_file(root.join(path)).unwrap();
+    let report = read();
+    let data = &report["data_store"];
+    assert_eq!(data["available"], true);
+    assert_eq!(data["tables"]["index_constituent"], true);
+    assert_eq!(data["available_index_universes"], json!([]));
+    assert_eq!(data["available_benchmarks"], json!(["000300.SH"]));
+}
+
+#[test]
+fn capabilities_text_summary() {
+    let tmp = Temp::new();
+    fixture(&tmp.0.join("market"));
+    let out = run(&tmp.0, &["capabilities"], "", 0);
+    assert!(out.starts_with(concat!("qfactor ", env!("CARGO_PKG_VERSION"))));
+    for text in [
+        "QSUITE_DATA_ROOT = ",
+        "QSUITE_DB = ",
+        "Database path = ",
+        "qsuite.db",
+        "Data store available",
+        "Latest trade date = 2024-01-31",
+        "Index universes = 000300.SH",
+        "circ_cap",
+        "time_series = 14",
+        "cross_sectional = 5",
+    ] {
+        assert!(out.contains(text), "{text}");
+    }
+    assert!(out.contains(&format!("Builtin fields ({})", BuiltinField::ALL.len())));
+    assert!(out.contains(&format!("Operators ({})", Op::ALL_FUNCS.len())));
+}
+
 #[test]
 fn database_defaults_to_current_directory() {
     let tmp = Temp::new();
