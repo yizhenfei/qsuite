@@ -10,8 +10,6 @@ pub enum IndexDailySource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexConstituentSource {
     BaoStockCsIndexSina,
-    CnIndexOfficial,
-    CsIndexNoticePending,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +37,8 @@ impl BroadIndexSpec {
     }
 }
 
-use IndexConstituentSource::{BaoStockCsIndexSina, CnIndexOfficial, CsIndexNoticePending};
-use IndexDailySource::{CsIndex, EastMoney};
+use IndexConstituentSource::BaoStockCsIndexSina;
+use IndexDailySource::CsIndex;
 
 pub const BROAD_INDICES: &[BroadIndexSpec] = &[
     BroadIndexSpec {
@@ -58,39 +56,11 @@ pub const BROAD_INDICES: &[BroadIndexSpec] = &[
         constituent_source: BaoStockCsIndexSina,
     },
     BroadIndexSpec {
-        id: "000510.SH",
-        name: "中证A500",
-        list_date: "2024-09-23",
-        daily_source: CsIndex,
-        constituent_source: CsIndexNoticePending,
-    },
-    BroadIndexSpec {
-        id: "000688.SH",
-        name: "科创50",
-        list_date: "2020-07-23",
-        daily_source: CsIndex,
-        constituent_source: CsIndexNoticePending,
-    },
-    BroadIndexSpec {
-        id: "000852.SH",
-        name: "中证1000",
-        list_date: "2014-10-17",
-        daily_source: CsIndex,
-        constituent_source: CsIndexNoticePending,
-    },
-    BroadIndexSpec {
         id: "000905.SH",
         name: "中证500",
         list_date: "2007-01-15",
         daily_source: CsIndex,
         constituent_source: BaoStockCsIndexSina,
-    },
-    BroadIndexSpec {
-        id: "399006.SZ",
-        name: "创业板指",
-        list_date: "2010-06-01",
-        daily_source: EastMoney,
-        constituent_source: CnIndexOfficial,
     },
 ];
 

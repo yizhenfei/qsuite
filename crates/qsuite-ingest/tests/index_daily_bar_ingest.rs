@@ -87,8 +87,8 @@ fn provider_units_dates_and_precision() {
 
 #[test]
 fn broad_index_registry_matches_listings_and_sources() {
-    use IndexConstituentSource::{BaoStockCsIndexSina, CnIndexOfficial, CsIndexNoticePending};
-    use IndexDailySource::{CsIndex, EastMoney};
+    use IndexConstituentSource::BaoStockCsIndexSina;
+    use IndexDailySource::CsIndex;
     let expected = [
         (
             "000016.SH",
@@ -105,39 +105,11 @@ fn broad_index_registry_matches_listings_and_sources() {
             BaoStockCsIndexSina,
         ),
         (
-            "000510.SH",
-            "中证A500",
-            "2024-09-23",
-            CsIndex,
-            CsIndexNoticePending,
-        ),
-        (
-            "000688.SH",
-            "科创50",
-            "2020-07-23",
-            CsIndex,
-            CsIndexNoticePending,
-        ),
-        (
-            "000852.SH",
-            "中证1000",
-            "2014-10-17",
-            CsIndex,
-            CsIndexNoticePending,
-        ),
-        (
             "000905.SH",
             "中证500",
             "2007-01-15",
             CsIndex,
             BaoStockCsIndexSina,
-        ),
-        (
-            "399006.SZ",
-            "创业板指",
-            "2010-06-01",
-            EastMoney,
-            CnIndexOfficial,
         ),
     ];
     assert_eq!(BROAD_INDICES.len(), expected.len());
@@ -159,8 +131,6 @@ fn broad_index_registry_matches_listings_and_sources() {
 }
 
 const EASTMONEY: &[u8] = br#"{"rc":0,"data":{"code":"399006","market":0,"klines":["2010-06-01,913.69,914.85,922.58,910.31,123456,211339045.37"]}}"#;
-const CHINEXT_SOHU: &[u8] = br#"[{"status":0,"hq":[["2010-06-01","913.69","914.81","1.12","0.12%","910.31","922.58","123456","21133.90455"]]}]"#;
-const CHINEXT_TENCENT: &[u8] = br#"{"code":0,"data":{"sz399006":{"day":[["2010-06-01","913.69","914.85","922.58","910.31","123456"]]}}}"#;
 const SECOND_CHUNK: &[u8] = br#"{"code":"200","data":[
 {"tradeDate":"20100601","open":105,"high":106,"low":104,"close":105,"change":1,"tradingVol":120,"tradingValue":"0.0002"},
 {"tradeDate":"20050408","open":90,"high":92,"low":88,"close":91,"change":1,"tradingVol":10,"tradingValue":"0.0001"}]}"#;
@@ -171,25 +141,27 @@ impl HttpTransport for BroadSources {
         let body: &[u8] = if url.contains("index-perf?") {
             assert!(headers.contains(&("Referer", CSINDEX_REFERER)));
             match url.split_once('?').unwrap().1 {
-                "indexCode=000300&startDate=20050329&endDate=20091231" => CS,
-                "indexCode=000300&startDate=20100101&endDate=20100601" => SECOND_CHUNK,
+                "indexCode=000016&startDate=20031223&endDate=20081231"
+                | "indexCode=000300&startDate=20050329&endDate=20091231" => CS,
+                "indexCode=000016&startDate=20090101&endDate=20100601"
+                | "indexCode=000300&startDate=20100101&endDate=20100601"
+                | "indexCode=000905&startDate=20070105&endDate=20100601" => SECOND_CHUNK,
                 _ => panic!("unexpected CSIndex URL {url}"),
             }
-        } else if url.contains(EASTMONEY_KLINE_HOST) {
-            assert!(headers.contains(&("Referer", EASTMONEY_REFERER)));
-            assert_eq!(
-                url,
-                "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=0.399006&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57&klt=101&fqt=0&beg=20100601&end=20100601"
-            );
-            EASTMONEY
-        } else if url.contains("code=zs_399006") {
-            CHINEXT_SOHU
-        } else if url.contains("param=sz399006") {
-            CHINEXT_TENCENT
-        } else if url.contains("code=zs_000300") {
+        } else if ["000016", "000300", "000905"]
+            .iter()
+            .any(|code| url.contains(&format!("code=zs_{code}&")))
+        {
             br#"[{"status":0,"hq":[]}]"#
-        } else if url.contains("param=sh000300") {
-            br#"{"code":0,"data":{"sh000300":{"day":[]}}}"#
+        } else if let Some(symbol) = ["sh000016", "sh000300", "sh000905"]
+            .into_iter()
+            .find(|symbol| url.contains(&format!("param={symbol},")))
+        {
+            return Ok(HttpResponse {
+                url: url.into(),
+                status: 200,
+                body: format!(r#"{{"code":0,"data":{{"{symbol}":{{"day":[]}}}}}}"#).into_bytes(),
+            });
         } else {
             panic!("unexpected request {url}");
         };
@@ -202,12 +174,11 @@ impl HttpTransport for BroadSources {
 }
 
 #[test]
-fn fetch_chunks_and_eastmoney_then_merge_publish_and_verify() {
+fn fetch_csindex_chunks_then_merge_publish_and_verify() {
     let tmp = Temp::new("broad");
     let store = &tmp.0;
     let cache = RawCache::new(store.raw_dir());
     let cutoff = "2010-06-01".parse().unwrap();
-    let chinext = broad_index_spec("399006.SZ".parse().unwrap()).unwrap();
     assert_eq!(
         csindex_chunk_ranges(launch(), "2026-12-31".parse().unwrap()),
         [
@@ -227,84 +198,54 @@ fn fetch_chunks_and_eastmoney_then_merge_publish_and_verify() {
         },
         Arc::new(BroadSources),
     );
-    for (index_id, list, expected) in [(id(), launch(), 14), (chinext.security_id(), cutoff, 3)] {
-        let report =
-            fetch_index_daily_bar_raw(&client, &cache, index_id, list, cutoff, false).unwrap();
-        assert_eq!(report.fetched, expected);
-    }
-    for (start, end) in [(2005, 2009), (2010, 2010)] {
-        assert!(cache.is_valid(&index_csindex_chunk_rel(id(), start, end)));
-    }
-    assert!(cache.is_valid("index/000300.SH/daily_bar/csindex/2005_2009.json"));
-    assert!(cache.is_valid("index/399006.SZ/daily_bar/eastmoney.json"));
-
-    let n = |s: &str| s.parse::<Decimal>().unwrap();
-    let [raw]: [RawIndexBar; 1] = parse_eastmoney_index_daily_bars(EASTMONEY)
-        .unwrap()
-        .try_into()
+    for (spec, (expected, chunks)) in BROAD_INDICES.iter().zip([
+        (16, &[(2004, 2008), (2009, 2010)][..]),
+        (14, &[(2005, 2009), (2010, 2010)][..]),
+        (9, &[(2007, 2010)][..]),
+    ]) {
+        let index_id = spec.security_id();
+        let report = fetch_index_daily_bar_raw(
+            &client,
+            &cache,
+            index_id,
+            spec.list_trade_date(),
+            cutoff,
+            false,
+        )
         .unwrap();
-    assert_eq!(
-        raw,
-        RawIndexBar {
-            trade_date: cutoff,
-            pre_close: None,
-            open: n("913.69"),
-            high: n("922.58"),
-            low: n("910.31"),
-            close: n("914.85"),
-            volume: 12_345_600,
-            amount: Some(n("211339045.37")),
+        assert_eq!(report.fetched, expected, "{}", spec.id);
+        for &(start, end) in chunks {
+            assert!(cache.is_valid(&index_csindex_chunk_rel(index_id, start, end)));
         }
-    );
+    }
+
     let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, launch(), cutoff]).unwrap();
-    let securities = [
-        SecurityInfo::index(id(), "沪深300", launch(), None).unwrap(),
-        SecurityInfo::index(chinext.security_id(), chinext.name, cutoff, None).unwrap(),
-    ];
+    let mut securities: Vec<_> = BROAD_INDICES
+        .iter()
+        .map(|spec| {
+            SecurityInfo::index(spec.security_id(), spec.name, spec.list_trade_date(), None)
+                .unwrap()
+        })
+        .collect();
     store.publish_trading_calendar(&calendar).unwrap();
     store.publish_security_info(&securities).unwrap();
-    let mut audit = AuditLog::create(&store.logs_dir(), "build").unwrap();
-    let bars = prepare_index_daily_bars_with_refs(
-        store,
-        cutoff,
-        &calendar,
-        &[securities[1].clone(), securities[0].clone()],
-        Some(&mut audit),
-    )
-    .unwrap();
+    securities.reverse();
+    let bars =
+        prepare_index_daily_bars_with_refs(store, cutoff, &calendar, &securities, None).unwrap();
     assert_eq!(
         bars.iter()
             .map(|bar| (bar.index_id, bar.trade_date))
             .collect::<Vec<_>>(),
         [
+            ("000016.SH".parse().unwrap(), launch()),
+            ("000016.SH".parse().unwrap(), cutoff),
             (id(), launch()),
             (id(), cutoff),
-            (chinext.security_id(), cutoff)
+            ("000905.SH".parse().unwrap(), cutoff),
         ],
     );
-    assert_eq!((bars[0].pre_close, bars[0].close), (99.into(), 101.into()));
-    assert_eq!((bars[1].pre_close, bars[1].close), (101.into(), 105.into()));
-    assert_eq!(
-        bars[2],
-        IndexDailyBar::new(
-            chinext.security_id(),
-            cutoff,
-            raw.open,
-            raw.open,
-            raw.high,
-            raw.low,
-            raw.close,
-            raw.volume,
-            raw.amount.unwrap(),
-        )
-        .unwrap()
-    );
-    assert!(events(&audit).iter().any(|event| matches!(
-        event,
-        AuditEvent::DiscrepancyResolved { key, majority_sources, dissenting_source, .. }
-            if key == "399006.SZ/2010-06-01/close"
-                && majority_sources == &["eastmoney", "tencent"] && dissenting_source == "sohu"
-    )));
+    assert_eq!((bars[2].pre_close, bars[2].close), (99.into(), 101.into()));
+    assert_eq!((bars[3].pre_close, bars[3].close), (101.into(), 105.into()));
     store.publish_index_daily_bar(&bars).unwrap();
     assert_eq!(store.verify_index_daily_bar().unwrap(), bars);
 
@@ -315,6 +256,28 @@ fn fetch_chunks_and_eastmoney_then_merge_publish_and_verify() {
     assert_eq!(
         prepare_index_daily_bars_with_refs(store, cutoff, &calendar, &securities, None).unwrap(),
         bars
+    );
+}
+
+#[test]
+fn eastmoney_parser_preserves_daily_bar_units_and_precision() {
+    let n = |s: &str| s.parse::<Decimal>().unwrap();
+    let [raw]: [RawIndexBar; 1] = parse_eastmoney_index_daily_bars(EASTMONEY)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(
+        raw,
+        RawIndexBar {
+            trade_date: "2010-06-01".parse().unwrap(),
+            pre_close: None,
+            open: n("913.69"),
+            high: n("922.58"),
+            low: n("910.31"),
+            close: n("914.85"),
+            volume: 12_345_600,
+            amount: Some(n("211339045.37")),
+        }
     );
 }
 

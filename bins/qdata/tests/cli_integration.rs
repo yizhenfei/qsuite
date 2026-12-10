@@ -265,7 +265,11 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
         assert!(!output.contains("calendar"));
         assert!(output.contains("security done"));
     }
-    assert!(run(&["verify", "--only", "security"]).contains("security ok (rows=8)"));
+    let verification = run(&["verify", "--only", "security"]);
+    assert!(
+        verification.contains("security ok (rows=6)"),
+        "{verification}"
+    );
     assert!(run(&["status"]).contains("security_info: path="));
 }
 
@@ -390,7 +394,7 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
         if stage != "verify" {
             args.extend(["--until", until]);
         }
-        assert!(run(&args).contains("bars=13, constituents=5"));
+        assert!(run(&args).contains("bars=9, constituents=5"));
     }
     assert_eq!(calls.get(), 3);
     let status = run(&["status"]);
