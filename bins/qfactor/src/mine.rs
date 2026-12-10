@@ -81,10 +81,13 @@ pub(super) fn run(
     let mut on_round = |round: &RoundSummary| {
         let _ = writeln!(
             err,
-            "round {}: {} generated, {} accepted, {} tokens",
+            "round {}: {} generated, {} accepted | tokens in={} (cached={}) out={} total={}",
             round.round_no,
             round.generated,
             round.accepted,
+            round.usage.prompt_tokens,
+            round.usage.cached_tokens,
+            round.usage.completion_tokens,
             round.usage.total()
         );
     };
@@ -105,16 +108,19 @@ pub(super) fn run(
     } else {
         writeln!(
             out,
-            "RUN ID\tSTATUS\tROUNDS\tGENERATED\tACCEPTED\tTOKENS\tSTOP REASON"
+            "RUN ID\tSTATUS\tROUNDS\tGENERATED\tACCEPTED\tIN\tCACHED\tOUT\tTOTAL\tSTOP REASON"
         )?;
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             summary.run_id,
             summary.status,
             summary.rounds_completed,
             summary.total_generated,
             summary.total_accepted,
+            summary.usage.prompt_tokens,
+            summary.usage.cached_tokens,
+            summary.usage.completion_tokens,
             summary.usage.total(),
             summary.stop_reason
         )?;

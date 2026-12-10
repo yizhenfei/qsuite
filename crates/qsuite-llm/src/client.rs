@@ -10,6 +10,8 @@ use crate::{LlmConfig, LlmError, build_repair_prompt, parse_repair_response};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
 }
 
@@ -20,6 +22,7 @@ impl TokenUsage {
 
     pub fn add_assign(&mut self, other: TokenUsage) {
         self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(other.completion_tokens);
@@ -168,6 +171,13 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
     struct Usage {
         prompt_tokens: u64,
         completion_tokens: u64,
+        prompt_cache_hit_tokens: Option<u64>,
+        prompt_tokens_details: Option<PromptTokensDetails>,
+    }
+
+    #[derive(Deserialize)]
+    struct PromptTokensDetails {
+        cached_tokens: Option<u64>,
     }
 
     let response: Response = serde_json::from_slice(body)
@@ -184,6 +194,10 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
         usage: TokenUsage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
+            cached_tokens: usage
+                .prompt_cache_hit_tokens
+                .or_else(|| usage.prompt_tokens_details.and_then(|d| d.cached_tokens))
+                .unwrap_or(0),
         },
     })
 }

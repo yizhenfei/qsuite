@@ -262,6 +262,7 @@ const BROKEN_TYPE: &str = "[steps]\noutput = 'ts_delay(close, open)'";
 fn usage(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
     TokenUsage {
         prompt_tokens,
+        cached_tokens: 0,
         completion_tokens,
     }
 }
@@ -336,7 +337,8 @@ fn exhausted_repairs_report_final_error_and_total_usage() {
             repair_count: 0,
             usage: TokenUsage {
                 prompt_tokens: 0,
-                completion_tokens: 0
+                completion_tokens: 0,
+                cached_tokens: 0,
             },
             ..
         })
@@ -440,6 +442,32 @@ fn completion_extracts_first_choice_and_defaults_missing_usage() {
         client::parse_completion(br#"{"choices":[]}"#),
         Err(LlmError::Parse(_))
     ));
+}
+
+#[test]
+fn completion_extracts_cached_tokens() {
+    for (usage, expected) in [
+        (serde_json::json!({"prompt_cache_hit_tokens": 7}), 7),
+        (
+            serde_json::json!({"prompt_tokens_details": {"cached_tokens": 5}}),
+            5,
+        ),
+        (
+            serde_json::json!({
+                "prompt_cache_hit_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 5}
+            }),
+            0,
+        ),
+        (serde_json::json!({}), 0),
+    ] {
+        let body = serde_json::json!({
+            "choices": [{"message": {"content": "ok"}}],
+            "usage": usage
+        });
+        let response = client::parse_completion(body.to_string().as_bytes()).unwrap();
+        assert_eq!(response.usage.cached_tokens, expected);
+    }
 }
 
 #[test]

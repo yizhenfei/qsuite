@@ -86,7 +86,11 @@ impl<'a> MineOrchestrator<'a> {
         };
         if run.config_hash != config_hash { return Err(LlmError::Config("resume config hash mismatch".into())); }
         run.status = MiningRunStatus::Running;
-        let mut usage = TokenUsage { prompt_tokens: run.prompt_tokens, completion_tokens: run.completion_tokens };
+        let mut usage = TokenUsage {
+            prompt_tokens: run.prompt_tokens,
+            cached_tokens: 0,
+            completion_tokens: run.completion_tokens,
+        };
         let result: Result<&str, LlmError> = (|| {
             save_run(store, &run, usage)?;
             let gate2 = &self.config.gate2_dedup;
