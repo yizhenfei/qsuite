@@ -3,7 +3,14 @@ use qsuite_ingest::*;
 use serde_json::json;
 
 pub struct IndexSources;
-pub const BAR_DATES: [&str; 4] = ["2005-04-08", "2005-07-01", "2006-01-04", "2025-09-08"];
+pub const BAR_DATES: [&str; 6] = [
+    "2005-04-08",
+    "2005-07-01",
+    "2006-01-04",
+    "2007-01-15",
+    "2014-10-17",
+    "2025-09-08",
+];
 
 pub fn daily_response(url: &str, headers: &[(&str, &str)], days: &[&str]) -> Option<HttpResponse> {
     let (endpoint, query) = url.split_once('?')?;

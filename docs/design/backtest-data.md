@@ -52,7 +52,7 @@
 | `min_order_qty` | 买入最小申报数量（主板/创业板股票及场内 ETF 为 `100`，科创板股票为 `200`）。 |
 | `order_qty_step` | 买入申报递增步长（主板/创业板股票及场内 ETF 为 `100`，科创板股票为 `1`；卖出不足最小单位的零股须一次性申报，由撮合层统一处理）。 |
 | `settlement_cycle` | 回转交收制度，`T+1`（全部 A股、A股股票型 ETF）或 `T+0`（跨境、债券、黄金/商品、货币类 ETF）。 |
-| `fee_type` | 费率类别，区分股票费率组（含卖出印花税、过户费与佣金）与 ETF 费率组（免印花税与过户费，仅收佣金）。 |
+| `fee_type` | 费率类别，区分股票费率组（`Stock`，含卖出印花税、过户费与佣金）、普通 ETF 费率组（`ETF`，免印花税与过户费，仅收佣金）与货币 ETF 费率组（`MoneyMarketEtf`，免佣金、免印花税与过户费）。 |
 
 ### 3. `DailyBar`（可交易证券日度行情）
 
@@ -94,7 +94,7 @@
 - **单行有效性约束**：
   - `Ordinary` 与 `ShareReform` 须满足 `cash_dividend_per_unit > 0` 或 `share_multiplier != 1.0`；`EtfSplit` 仅限 `ETF` 且须满足 `share_multiplier != 1.0`；`RightsIssue` 仅限 `Stock` 且须满足 `rights_ratio > 0`、`rights_price > 0`；
   - `Restructuring` 仅限 `Stock`，允许 `cash_dividend_per_unit = 0` 且 `share_multiplier = 1.0`（表达原股东零获配但交易所下调 `pre_close` 的真实稀释事件；若重整豁免除权且原股东零获配，则无价格跳空与持仓效应，不写入本表）。
-- **账户记账口径**：在 `ex_date` 开盘前依次执行无偿权益入账与有偿配股认购（暂不计差异化红利税）：
+- **账户记账口径**：在 `ex_date` 开盘前依次执行无偿权益入账与有偿配股认购（股票派现按中国 A 股法定差异化红利税率代扣，按持仓 FIFO 买入批次计算自然日持有期：$\le 30$ 日扣 20%、$31\sim 365$ 日扣 10%、$> 365$ 日免税；ETF 派现免税；支持通过回测配置显式关闭以对比税前口径）：
   1. **无偿派现与份额调整（全部类别通用）**：派现增加 $\Delta \text{cash}_{\text{div}} = \text{qty} \times \text{cash\_dividend\_per\_unit}$，无偿调整后整数份额为 $\text{qty}_1 = \lfloor \text{qty} \times \text{share\_multiplier} \rfloor$；若产生不足 1 股/份的小数余量（含非整比例送转或 ETF 逆向合并碎股），按 $(\text{qty} \times \text{share\_multiplier} - \text{qty}_1) \times P_{\text{ref}}(t)$ 折算现金退回账户（`ShareReform` 取 $P_{\text{theo}}(t)$，其余取 $\text{pre\_close}(t)$）。破产重整原股东零获配时 `cash_dividend_per_unit = 0`、`share_multiplier = 1.0`，账户现金与股数均不变，真实承受盘面除权稀释损益，不会凭空多出股份。
   2. **配股有偿认购（仅 `RightsIssue` 触发）**：当 $\text{rights\_price} < \text{pre\_close}(t)$（折价有价值配股）时，最大可认购整数股数 $q_{\max} = \lfloor \text{qty} \times \text{rights\_ratio} \rfloor$，结合账户当时可用现金（含同日入账分红）计算实际认购股数 $q_{\text{sub}} = \min(q_{\max},\ \lfloor \text{available\_cash} / \text{rights\_price} \rfloor)$，扣减现金 $q_{\text{sub}} \times \text{rights\_price}$ 并将最终持仓更新为 $\text{new\_qty} = \text{qty}_1 + q_{\text{sub}}$（未认购部分自动作废；若配股价倒挂 $\text{rights\_price} \ge \text{pre\_close}(t)$ 则放弃认购 $q_{\text{sub}} = 0$）。
 - **定点前复权折算**：撮合与资金扣减一律使用 `DailyBar` 的真实价格；策略计算连续量价指标时，在观察日 $T$ 对历史日 $t \le T$ 使用各自生效的累计后复权因子 $F(\cdot)$（以 `i128` 作为中间精度）动态计算：

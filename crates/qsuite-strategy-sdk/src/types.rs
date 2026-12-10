@@ -219,7 +219,7 @@ abi_enums! {
     enum Exchange { Sse = 1, Szse = 2 }
     enum Board { Main = 1, ChiNext = 2, Star = 3, Etf = 4, Index = 5 }
     enum SettlementCycle { T0 = 0, T1 = 1 }
-    enum FeeType { Stock = 1, Etf = 2 }
+    enum FeeType { Stock = 1, Etf = 2, MoneyMarketEtf = 3 }
     enum TradeStatus { Trading = 1, Suspended = 2 }
     enum RiskStatus { Normal = 0, St = 1, Delisting = 2 }
 }
@@ -257,11 +257,11 @@ abi_structs! {
         symbol: Symbol, trade_date: DateInt, pre_close: Price,
         open: Price, high: Price, low: Price, close: Price, volume: Qty, amount: Money,
         trade_status: TradeStatus, risk_status: RiskStatus,
-        has_price_limit: bool, limit_up: Price, limit_down: Price,
+        has_price_limit: bool, limit_up: Price, limit_down: Price, unit_nav: Price,
     }
     struct HistoryBar {
         trade_date: DateInt, pre_close: Price, open: Price, high: Price, low: Price, close: Price,
-        volume: Qty, amount: Money, trade_status: TradeStatus,
+        volume: Qty, amount: Money, trade_status: TradeStatus, unit_nav: Price,
     }
     struct IndexBarView {
         symbol: Symbol, trade_date: DateInt, pre_close: Price,
@@ -346,7 +346,25 @@ bar_accessors! {
     limit_up_opt: limit_up -> Price, Price::raw, PRICE_NONE;
     limit_down_opt: limit_down -> Price, Price::raw, PRICE_NONE;
 }
+impl HistoryBar {
+    pub const fn unit_nav_opt(self) -> Option<Price> {
+        if self.unit_nav.is_none() {
+            None
+        } else {
+            Some(self.unit_nav)
+        }
+    }
+}
+
 impl BarView {
+    pub const fn unit_nav_opt(self) -> Option<Price> {
+        if self.unit_nav.is_none() {
+            None
+        } else {
+            Some(self.unit_nav)
+        }
+    }
+
     pub fn ref_price(&self) -> Option<Price> {
         self.close_opt()
             .or_else(|| self.open_opt())

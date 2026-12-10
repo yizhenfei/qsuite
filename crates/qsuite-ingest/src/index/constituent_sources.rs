@@ -1,4 +1,4 @@
-use super::{CSINDEX_REFERER, baostock::*};
+use super::{CSINDEX_REFERER, baostock::*, has_index_constituent_sources};
 use crate::{HttpClient, IngestError, RawCache, parse_date_opt, strip_html_tags};
 use calamine::{Data, DataType, Reader, open_workbook_auto_from_rs};
 use qsuite_core::{Exchange, SecurityId, TradeDate};
@@ -331,7 +331,9 @@ fn fetch_raw(
     mut progress: impl FnMut(IndexConstituentFetchProgress<'_>),
     mut year_fetch: impl FnMut(i32, TradeDate, TradeDate) -> Result<Vec<BaoStockSnapshot>, IngestError>,
 ) -> Result<IndexConstituentFetchReport, IngestError> {
-    let Some(kind) = BaoStockIndexKind::from_index_id(id).filter(|_| cutoff >= list) else {
+    let Some(kind) = BaoStockIndexKind::from_index_id(id)
+        .filter(|_| cutoff >= list && has_index_constituent_sources(id))
+    else {
         return Err(invalid(format!(
             "unsupported constituent range for {id} through {cutoff}"
         )));

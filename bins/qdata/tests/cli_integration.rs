@@ -267,7 +267,7 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
     }
     let verification = run(&["verify", "--only", "security"]);
     assert!(
-        verification.contains("security ok (rows=6)"),
+        verification.contains("security ok (rows=8)"),
         "{verification}"
     );
     assert!(run(&["status"]).contains("security_info: path="));
@@ -394,7 +394,7 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
         if stage != "verify" {
             args.extend(["--until", until]);
         }
-        assert!(run(&args).contains("bars=9, constituents=5"));
+        assert!(run(&args).contains("bars=20, constituents=5"));
     }
     assert_eq!(calls.get(), 3);
     let status = run(&["status"]);
@@ -576,7 +576,7 @@ reason = "测试自定义补丁目录加载"
 }
 
 #[test]
-fn offline_default_sync_publishes_eight_tables_and_build_failure_is_atomic() {
+fn offline_default_sync_publishes_nine_tables_and_build_failure_is_atomic() {
     use qsuite_ingest::{
         AuditEvent, AuditRecord, BaoStockIndexKind, BaoStockTransport, RawCache,
         SSE_STOCK_MAIN_URL, em_orginfo_page_url, sina_corp_info_url,
@@ -676,10 +676,7 @@ fn offline_default_sync_publishes_eight_tables_and_build_failure_is_atomic() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let tmp = tempfile::Builder::new()
-        .prefix(&format!(
-            "qs-eight-{}-",
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ))
+        .prefix(&format!("qs-nine-{}-", SEQ.fetch_add(1, Ordering::Relaxed)))
         .tempdir()
         .unwrap();
     let http = HttpClient::with_transport(
@@ -709,6 +706,7 @@ fn offline_default_sync_publishes_eight_tables_and_build_failure_is_atomic() {
         "market",
         "industry",
         "share-capital",
+        "etf-nav",
     ] {
         stages = stages
             .split_once(&format!("[verify] {label} ok"))
@@ -731,6 +729,7 @@ fn offline_default_sync_publishes_eight_tables_and_build_failure_is_atomic() {
             && t.corporate_action.is_some()
             && t.security_industry.is_some()
             && t.share_capital.is_some()
+            && t.etf_nav.is_some()
     );
     assert_eq!(store.verify_security_industry().unwrap().len(), 2);
     assert_eq!(manifest.latest_trade_date, until);

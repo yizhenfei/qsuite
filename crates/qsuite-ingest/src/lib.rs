@@ -3,6 +3,7 @@
 mod audit;
 mod calendar;
 mod error;
+pub mod etf_nav;
 mod http;
 pub mod index;
 mod quorum;

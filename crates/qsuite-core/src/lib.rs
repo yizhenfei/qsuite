@@ -23,6 +23,7 @@ pub use security_info::*;
 
 pub mod index;
 pub use index::*;
+pub mod index_registry;
 
 pub mod market;
 pub use market::*;
@@ -30,5 +31,7 @@ pub use market::*;
 pub mod industry;
 pub use industry::*;
 
+pub mod etf_nav;
+pub use etf_nav::*;
 pub mod share_capital;
 pub use share_capital::*;

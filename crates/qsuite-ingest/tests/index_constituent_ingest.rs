@@ -747,14 +747,15 @@ fn cache_backfill_official_override_and_atomic_publish() {
     );
     assert_eq!(bars, store.verify_index_daily_bar().unwrap());
     assert_eq!(rows, store.verify_index_constituent().unwrap());
-    for (day, ids) in index::BAR_DATES.into_iter().zip([[A], [B], [A], [C]]) {
-        assert_eq!(
-            rows.iter()
-                .filter(|r| r.is_active_on(d(day)))
-                .map(|r| r.security_id)
-                .collect::<BTreeSet<_>>(),
-            codes(&ids)
-        );
+    for (day, ids) in [
+        ("2005-04-08", [A]),
+        ("2005-07-01", [B]),
+        ("2006-01-04", [A]),
+        ("2007-01-15", [A]),
+        ("2014-10-17", [A]),
+        ("2025-09-08", [C]),
+    ] {
+        assert_eq!(active_codes(&rows, day), codes(&ids), "{day}");
     }
     let events = fs::read_to_string(log.path()).unwrap();
     assert!(events.contains("sina_removal_aligned") && events.contains("discrepancy_resolved"));

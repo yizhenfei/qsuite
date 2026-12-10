@@ -1,11 +1,11 @@
 use qsuite_core::{
-    ActionKind, CoreError, CorporateAction, DIVIDEND_SCALE, PRICE_SCALE, SecurityId, TradeDate,
-    to_scaled_i64,
+    ActionKind, CoreError, CorporateAction, DIVIDEND_SCALE, FeeType, PRICE_SCALE, SecurityId,
+    TradeDate, round_half_up, to_scaled_i64,
 };
 use qsuite_strategy_sdk::Symbol;
 use rust_decimal::Decimal;
 
-use crate::{BacktestError, MarketView, Position, account::amount};
+use crate::{BacktestError, DividendTaxMode, MarketView, Position, PositionLot, account::amount};
 
 const EQUITY_SCALE: i128 = 10_i128.pow(DIVIDEND_SCALE);
 const MONEY_DIVISOR: i128 = 10_i128.pow(DIVIDEND_SCALE - PRICE_SCALE);
@@ -32,6 +32,7 @@ pub struct CorporateActionEvent {
     pub qty_before: i64,
     pub qty_after: i64,
     pub cash_dividend: Decimal,
+    pub dividend_tax: Decimal,
     pub cash_in_lieu: Decimal,
     pub rights_entitlement_qty: i128,
     pub rights_subscribed_qty: i64,
@@ -52,6 +53,7 @@ pub(crate) fn apply_corporate_action(
     cash: &mut Decimal,
     market: &MarketView,
     action: &CorporateAction,
+    dividend_tax_mode: DividendTaxMode,
 ) -> Result<CorporateActionEvent, BacktestError> {
     let qty_before = position.total_qty;
     let total_cost_before = position.total_cost;
@@ -60,7 +62,23 @@ pub(crate) fn apply_corporate_action(
         DIVIDEND_SCALE,
     )?);
     let multiplier = i128::from(to_scaled_i64(action.share_multiplier, DIVIDEND_SCALE)?);
-    let cash_dividend = round_ratio(i128::from(qty_before) * div, MONEY_DIVISOR)?;
+    let cash_dividend = amount(qty_before, action.cash_dividend_per_unit)?;
+    let dividend_tax = if dividend_tax_mode == DividendTaxMode::Statutory
+        && action.cash_dividend_per_unit > Decimal::ZERO
+        && market
+            .security_info_core(position.symbol)
+            .and_then(|info| info.fee_type)
+            == Some(FeeType::Stock)
+    {
+        dividend_tax(
+            &position.lots,
+            action.ex_date,
+            action.cash_dividend_per_unit,
+        )?
+    } else {
+        Decimal::ZERO
+    };
+    let net_dividend = cash_dividend - dividend_tax;
     let new_shares = i128::from(qty_before) * multiplier;
     let qty_after_split = as_qty(new_shares / EQUITY_SCALE)?;
     let fraction = new_shares % EQUITY_SCALE;
@@ -95,7 +113,7 @@ pub(crate) fn apply_corporate_action(
         let reference = i128::from(to_scaled_i64(pre_close()?, PRICE_SCALE)?);
         round_ratio(fraction * reference, EQUITY_SCALE)?
     };
-    let available = *cash + cash_dividend + cash_in_lieu;
+    let available = *cash + net_dividend + cash_in_lieu;
     let mut entitlement = 0;
     let mut subscribed = 0;
     if action.action_kind == ActionKind::RightsIssue {
@@ -113,7 +131,7 @@ pub(crate) fn apply_corporate_action(
         .checked_add(subscribed)
         .ok_or(CoreError::DecimalOverflow)?;
     let rights_cost = amount(subscribed, action.rights_price)?;
-    let mut total_cost = total_cost_before - cash_dividend + rights_cost;
+    let mut total_cost = total_cost_before - net_dividend + rights_cost;
     let mut realized_pnl = cash_in_lieu;
     if qty_after == 0 {
         realized_pnl -= total_cost;
@@ -123,8 +141,12 @@ pub(crate) fn apply_corporate_action(
     if multiplier == EQUITY_SCALE {
         position.sellable_qty += subscribed;
     } else {
+        scale_lots(&mut position.lots, multiplier, qty_after_split)?;
         position.sellable_qty = qty_after;
         position.frozen_sell_qty = 0;
+    }
+    if subscribed > 0 {
+        position.add_lot(action.ex_date, subscribed);
     }
     position.total_qty = qty_after;
     position.total_cost = total_cost;
@@ -138,6 +160,7 @@ pub(crate) fn apply_corporate_action(
         qty_before,
         qty_after,
         cash_dividend,
+        dividend_tax,
         cash_in_lieu,
         rights_entitlement_qty: entitlement,
         rights_subscribed_qty: subscribed,
@@ -146,6 +169,50 @@ pub(crate) fn apply_corporate_action(
         total_cost_after: total_cost,
         realized_pnl,
     })
+}
+
+fn dividend_tax(
+    lots: &[PositionLot],
+    ex_date: TradeDate,
+    per_unit: Decimal,
+) -> Result<Decimal, CoreError> {
+    let taxable_qty: Decimal = lots
+        .iter()
+        .map(|lot| {
+            let days = ex_date.days_since_epoch() - lot.buy_date.days_since_epoch();
+            let rate = match days {
+                ..=30 => Decimal::new(20, 2),
+                31..=365 => Decimal::new(10, 2),
+                _ => Decimal::ZERO,
+            };
+            Decimal::from(lot.qty) * rate
+        })
+        .sum();
+    let tax = per_unit
+        .checked_mul(taxable_qty)
+        .ok_or(CoreError::DecimalOverflow)?;
+    round_half_up(tax, PRICE_SCALE)
+}
+
+fn scale_lots(
+    lots: &mut Vec<PositionLot>,
+    multiplier: i128,
+    qty_after: i64,
+) -> Result<(), CoreError> {
+    let mut remainders = Vec::with_capacity(lots.len());
+    let mut remaining = qty_after;
+    for (index, lot) in lots.iter_mut().enumerate() {
+        let scaled = i128::from(lot.qty) * multiplier;
+        lot.qty = as_qty(scaled / EQUITY_SCALE)?;
+        remaining -= lot.qty;
+        remainders.push((scaled % EQUITY_SCALE, index));
+    }
+    remainders.sort_unstable_by_key(|&(fraction, index)| (std::cmp::Reverse(fraction), index));
+    for (_, index) in remainders.into_iter().take(remaining as usize) {
+        lots[index].qty += 1;
+    }
+    lots.retain(|lot| lot.qty > 0);
+    Ok(())
 }
 
 fn as_qty(value: i128) -> Result<i64, CoreError> {

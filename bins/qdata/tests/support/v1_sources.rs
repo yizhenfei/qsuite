@@ -11,6 +11,7 @@ pub const DAYS: &[&str] = &[
     "2005-07-01",
     "2006-01-04",
     "2007-01-15",
+    "2014-10-17",
     "2025-08-25",
     "2025-09-01",
     "2025-09-03",
@@ -214,6 +215,13 @@ impl HttpTransport for Sources {
             return Ok(response);
         } else if let Some(response) = index::IndexSources::constituent_response(url, headers) {
             return Ok(response);
+        } else if url.starts_with("https://api.fund.eastmoney.com/f10/lsjz?") {
+            assert!(headers.contains(&("Referer", "https://fundf10.eastmoney.com/")));
+            json!({"ErrCode":0,"TotalCount":2,"Data":{"LSJZList":[
+                {"FSRQ":"2026-06-29","DWJZ":"1.2356","LJJZ":"2.3456"},
+                {"FSRQ":"2026-06-26","DWJZ":"1.2345","LJJZ":""}
+            ]}})
+            .to_string()
         } else if let Some(rest) =
             url.strip_prefix("https://finance.sina.com.cn/realstock/company/")
         {

@@ -90,6 +90,7 @@ fn offline_v1_lifecycle() {
         "security_info",
         "security_industry",
         "share_capital: path=",
+        "etf_nav: path=",
         "daily_bar",
         "corporate_action",
         "index_daily_bar",
@@ -101,6 +102,14 @@ fn offline_v1_lifecycle() {
     }
     let bars = store.verify_daily_bar().unwrap();
     assert_eq!(store.verify_share_capital().unwrap().len(), 6);
+    let nav = store.verify_etf_nav().unwrap();
+    let nav_sync = run(&["sync", "--only", "etf-nav", "--until", "2026-12-31"]);
+    assert!(nav_sync.contains("[fetch] etf-nav done"));
+    assert!(nav_sync.contains(&format!("[verify] etf-nav ok (rows={})", nav.len())));
+    assert!(nav.iter().any(|r| r.security_id.code() == "510300"
+        && r.trade_date == date("2026-06-26")
+        && r.unit_nav == n("1.2345")
+        && r.acc_nav == r.unit_nav));
     let bar = |id: &str, day: &str| {
         bars.iter()
             .find(|b| b.security_id.code() == id && b.trade_date == date(day))
