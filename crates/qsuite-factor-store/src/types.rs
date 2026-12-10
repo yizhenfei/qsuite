@@ -2,7 +2,7 @@ use crate::FactorStoreError;
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-pub const CURRENT_DB_VERSION: i32 = 2;
+pub const CURRENT_DB_VERSION: i32 = 3;
 
 macro_rules! controlled_enum {
     ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {
@@ -16,7 +16,7 @@ macro_rules! controlled_enum {
         }
         impl FromStr for $name {
             type Err = FactorStoreError;
-            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+            fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
                 match raw { $($label => Ok(Self::$variant),)+ _ => Err(FactorStoreError::InvalidInput(format!("invalid {}: {raw}", stringify!($name)))) }
             }
         }

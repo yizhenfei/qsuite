@@ -216,6 +216,94 @@ fn run_command(command: &mut Command, args: &[&str], input: &str, code: i32) -> 
         err
     }
 }
+
+fn mine_command(dir: &Path) -> Command {
+    fs::write(
+        dir.join("mine.toml"),
+        r#"
+[llm]
+endpoint = "http://127.0.0.1:1/v1"
+model = "offline"
+api_key_env = "QFACTOR_E2E_MISSING_API_KEY"
+
+[eval]
+universe = "000300.SH"
+start_date = "2024-01-01"
+end_date = "2024-01-31"
+"#,
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qfactor"));
+    command
+        .current_dir(dir)
+        .env("QSUITE_DB", dir)
+        .env("QSUITE_DATA_ROOT", dir.join("market"))
+        .env_remove("QFACTOR_E2E_MISSING_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY")
+        .args(["mine", "--config", "mine.toml"]);
+    command
+}
+
+#[test]
+fn mine_dry_run_outputs_sanitized_prompts_without_leaks() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    let name = "csi300_leak_test";
+    run(
+        dir,
+        &[
+            "create",
+            "--name",
+            name,
+            "--desc",
+            "2018-01-01 沪深300 涨跌停",
+        ],
+        SPEC,
+        0,
+    );
+    run(dir, &["eval", name, "--start", "2023-12-05"], "", 0);
+    run(dir, &["status", name, "accepted"], "", 0);
+
+    let text = run_command(&mut mine_command(dir), &["--dry-run"], "", 0);
+    let json = run_command(&mut mine_command(dir), &["--dry-run", "--json"], "", 0);
+    let prompts: Value = serde_json::from_str(&json).unwrap();
+    let system = prompts["system"].as_str().unwrap();
+    let user = prompts["user"].as_str().unwrap();
+    assert!(!system.is_empty());
+    assert!(user.contains(r#""alias": "F001""#));
+    assert_eq!(
+        text,
+        format!("=== SYSTEM PROMPT ===\n{system}\n\n=== USER PROMPT ===\n{user}\n")
+    );
+    for output in [&text, &json] {
+        for forbidden in [
+            name,
+            "000300.SH",
+            "2018-01-01",
+            "2024-01-01",
+            "2024-01-31",
+            "沪深300",
+            "涨跌停",
+            "limit_up",
+            "is_st",
+        ] {
+            assert!(!output.contains(forbidden), "prompt leaked {forbidden:?}");
+        }
+    }
+}
+
+#[test]
+fn mine_missing_api_key_fails_cleanly() {
+    let tmp = Temp::new();
+    let error = run_command(&mut mine_command(&tmp.0), &[], "", 1);
+    assert_eq!(
+        error.trim(),
+        "invalid mining config: API key environment variable is missing or invalid"
+    );
+    assert!(!tmp.0.join("qsuite.db").exists());
+}
+
 #[test]
 fn database_defaults_to_current_directory() {
     let tmp = Temp::new();

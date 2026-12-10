@@ -1,3 +1,5 @@
+use std::{cell::RefCell, collections::VecDeque, io};
+
 use super::*;
 use qsuite_eval::{
     ConstraintStats, EvalSummaryConfig, ExecPriceMode, FactorEvalReport, IcSummary, NeutralizeMode,
@@ -122,6 +124,300 @@ fn config_rejects_malformed_and_out_of_range_settings() {
 
 const FORMULA: &str =
     "[params]\nw = 3\n[steps]\nprev = 'ts_delay(close, w)'\noutput = 'prev - open'";
+
+#[test]
+fn candidate_responses_accept_json_fences_and_prose() {
+    let json = serde_json::json!({"candidates": [
+        {"hypothesis": "Relative price", "expr_toml": FORMULA},
+        {"hypothesis": "Variant", "expr_toml": FORMULA, "parent_refs": ["F001"]},
+    ]});
+    for raw in [
+        json.to_string(),
+        format!("  ```json\n{json}\n``` \n"),
+        format!("```\n{json}\n```"),
+        format!("Here are the candidates:\n{json}\nThat is all."),
+    ] {
+        let candidates = parse_candidates_response(&raw).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].hypothesis, "Relative price");
+        assert_eq!(candidates[0].expr_toml, FORMULA);
+        assert!(candidates[0].parent_refs.is_empty());
+        assert_eq!(candidates[1].parent_refs, ["F001"]);
+    }
+    assert!(
+        parse_candidates_response(r#"{"candidates":[]}"#)
+            .unwrap()
+            .is_empty()
+    );
+    for raw in [
+        r#"{"candidates":[{"hypothesis":"empty","expr_toml":" \n "}]}"#,
+        r#"{"candidates":[{"expr_toml":"missing hypothesis"}]}"#,
+        r#"{"candidates": [}"#,
+        "[[]]",
+        "}{",
+    ] {
+        assert!(matches!(
+            parse_candidates_response(raw),
+            Err(LlmError::Parse(_))
+        ));
+    }
+}
+
+#[test]
+fn repair_responses_require_nonempty_expr_toml() {
+    let json = serde_json::json!({"expr_toml": FORMULA});
+    for raw in [
+        json.to_string(),
+        format!("```json\n{json}\n```"),
+        format!("Repaired formula: {json}\nEnd of response."),
+    ] {
+        assert_eq!(parse_repair_response(&raw).unwrap(), FORMULA);
+    }
+    for raw in [
+        r#"{"expr_toml": "#,
+        r#"{"expr_toml":7}"#,
+        r#"{"expr_toml":" \t "}"#,
+        r#"["not an object"]"#,
+        "{}",
+    ] {
+        assert!(matches!(
+            parse_repair_response(raw),
+            Err(LlmError::Parse(_))
+        ));
+    }
+}
+
+#[derive(Default)]
+struct MockProvider {
+    replies: RefCell<VecDeque<Result<CompletionResponse, LlmError>>>,
+    prompts: RefCell<Vec<String>>,
+}
+
+impl MockProvider {
+    fn new(replies: impl IntoIterator<Item = Result<CompletionResponse, LlmError>>) -> Self {
+        Self {
+            replies: RefCell::new(replies.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+}
+
+impl LlmProvider for MockProvider {
+    fn complete(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<CompletionResponse, LlmError> {
+        assert_eq!(system_prompt, "system prompt");
+        self.prompts.borrow_mut().push(user_prompt.into());
+        self.replies
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected repair call")
+    }
+}
+
+const BROKEN_SYNTAX: &str = "[steps";
+const BROKEN_TYPE: &str = "[steps]\noutput = 'ts_delay(close, open)'";
+
+fn usage(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
+    TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+    }
+}
+
+fn repair_reply(expr_toml: &str, usage: TokenUsage) -> CompletionResponse {
+    CompletionResponse {
+        content: serde_json::json!({"expr_toml": expr_toml}).to_string(),
+        usage,
+    }
+}
+
+#[test]
+fn valid_candidate_does_not_call_provider() {
+    let provider = MockProvider::default();
+    let result = check_with_auto_repair(&provider, "system prompt", FORMULA, 2).unwrap();
+    assert_eq!(result.spec, FactorSpec::parse_toml(FORMULA).unwrap());
+    assert_eq!(result.checked.spec, result.spec);
+    assert_eq!(result.expr_toml, FORMULA);
+    assert_eq!(result.repair_count, 0);
+    assert_eq!(result.usage, TokenUsage::default());
+}
+
+#[test]
+fn syntax_and_type_errors_can_be_repaired() {
+    for broken in [BROKEN_SYNTAX, BROKEN_TYPE] {
+        let provider = MockProvider::new([Ok(repair_reply(FORMULA, usage(7, 3)))]);
+        let result = check_with_auto_repair(&provider, "system prompt", broken, 1).unwrap();
+        assert_eq!(result.expr_toml, FORMULA);
+        assert_eq!(result.repair_count, 1);
+        assert_eq!(result.usage, usage(7, 3));
+        assert_eq!(result.usage.total(), 10);
+        let prompts = provider.prompts.borrow();
+        let (_, input) = prompts[0].split_once('\n').unwrap();
+        let input: serde_json::Value = serde_json::from_str(input).unwrap();
+        assert_eq!(input["expr_toml"], broken);
+        assert!(
+            input["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+    }
+}
+
+#[test]
+fn exhausted_repairs_report_final_error_and_total_usage() {
+    let provider = MockProvider::new([
+        Ok(repair_reply(BROKEN_SYNTAX, usage(7, 3))),
+        Ok(repair_reply(BROKEN_TYPE, usage(11, 5))),
+    ]);
+    let result = check_with_auto_repair(&provider, "system prompt", BROKEN_TYPE, 2);
+    let Err(CheckOrRepairFailure::TypeError {
+        message,
+        repair_count,
+        usage: tokens,
+    }) = result
+    else {
+        panic!("expected final type error, got {result:?}");
+    };
+    assert!(!message.is_empty());
+    assert_eq!(repair_count, 2);
+    assert_eq!(tokens, usage(18, 8));
+    let prompts = provider.prompts.borrow();
+    let (_, input) = prompts[1].split_once('\n').unwrap();
+    let input: serde_json::Value = serde_json::from_str(input).unwrap();
+    assert_eq!(input["expr_toml"], BROKEN_SYNTAX);
+
+    let result =
+        check_with_auto_repair(&MockProvider::default(), "system prompt", BROKEN_SYNTAX, 0);
+    assert!(matches!(
+        result,
+        Err(CheckOrRepairFailure::ParseError {
+            repair_count: 0,
+            usage: TokenUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn unsuccessful_repair_keeps_previous_count_and_accounts_for_received_tokens() {
+    let provider = MockProvider::new([
+        Ok(repair_reply(BROKEN_TYPE, usage(7, 3))),
+        Ok(CompletionResponse {
+            content: "no JSON object".into(),
+            usage: usage(11, 5),
+        }),
+    ]);
+    let result = check_with_auto_repair(&provider, "system prompt", BROKEN_SYNTAX, 3);
+    let Err(CheckOrRepairFailure::ParseError {
+        repair_count,
+        usage: tokens,
+        ..
+    }) = result
+    else {
+        panic!("expected repair response parse error, got {result:?}");
+    };
+    assert_eq!(repair_count, 1);
+    assert_eq!(tokens, usage(18, 8));
+    assert_eq!(provider.prompts.borrow().len(), 2);
+
+    let provider = MockProvider::new([
+        Ok(repair_reply(BROKEN_TYPE, usage(7, 3))),
+        Err(LlmError::Http("unavailable".into())),
+    ]);
+    let result = check_with_auto_repair(&provider, "system prompt", BROKEN_SYNTAX, 3);
+    let Err(CheckOrRepairFailure::TypeError {
+        message,
+        repair_count,
+        usage: tokens,
+    }) = result
+    else {
+        panic!("expected type error with repair request failure, got {result:?}");
+    };
+    assert!(message.contains("unavailable"));
+    assert_eq!(repair_count, 1);
+    assert_eq!(tokens, usage(7, 3));
+}
+
+#[test]
+fn client_rejects_missing_or_invalid_key_without_exposing_secret() {
+    let secret = "test-only-secret";
+    let cfg = LlmConfig {
+        api_key_env: format!("QSUITE_LLM_MISSING_KEY_{secret}_{}", std::process::id()),
+        ..MineConfig::parse_toml(CONFIG).unwrap().llm
+    };
+    let error = OpenAiCompatClient::from_config(cfg.clone()).err().unwrap();
+    assert!(matches!(error, LlmError::Config(_)));
+    assert!(!error.to_string().contains(secret));
+
+    let error = OpenAiCompatClient::with_api_key(cfg.clone(), " ".into())
+        .err()
+        .unwrap();
+    assert!(matches!(error, LlmError::Config(_)));
+    let client = OpenAiCompatClient::with_api_key(cfg, format!("{secret}\n")).unwrap();
+    let error = client.complete("system", "user").unwrap_err();
+    assert!(matches!(error, LlmError::Config(_)));
+    assert!(!error.to_string().contains(secret));
+}
+
+#[test]
+fn raw_http_trace_logging_is_disabled() {
+    assert!(log::STATIC_MAX_LEVEL < log::LevelFilter::Trace);
+}
+
+#[test]
+fn completion_endpoint_is_normalized() {
+    let expected = "https://example.invalid/v1/chat/completions";
+    for endpoint in [
+        "https://example.invalid/v1",
+        "https://example.invalid/v1///",
+        "https://example.invalid/v1/chat/completions/",
+        expected,
+    ] {
+        assert_eq!(client::normalize_endpoint(endpoint), expected);
+    }
+}
+
+#[test]
+fn completion_extracts_first_choice_and_defaults_missing_usage() {
+    let response = client::parse_completion(
+        br#"{
+        "choices": [{"message":{"content":"first"}}, {"message":{"content":"second"}}],
+        "usage": {"prompt_tokens": 9}
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(response.content, "first");
+    assert_eq!(response.usage, usage(9, 0));
+    let response =
+        client::parse_completion(br#"{"choices":[{"message":{"content":"ok"}}]}"#).unwrap();
+    assert_eq!(response.usage, TokenUsage::default());
+    assert!(matches!(
+        client::parse_completion(br#"{"choices":[]}"#),
+        Err(LlmError::Parse(_))
+    ));
+}
+
+#[test]
+fn retries_are_limited_to_transient_errors() {
+    for status in [429, 500, 503, 599] {
+        assert!(client::is_transient(&ureq::Error::StatusCode(status)));
+    }
+    for status in [400, 401, 404, 422] {
+        assert!(!client::is_transient(&ureq::Error::StatusCode(status)));
+    }
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionReset] {
+        assert!(client::is_transient(&io::Error::from(kind).into()));
+    }
+    assert!(!client::is_transient(
+        &io::Error::from(io::ErrorKind::PermissionDenied).into()
+    ));
+}
 
 fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
     FactorRecord {

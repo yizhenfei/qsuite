@@ -153,7 +153,7 @@ fn lazy_creation_and_version_checks() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
             .unwrap(),
-        2
+        CURRENT_DB_VERSION
     );
     assert_eq!(
         conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
@@ -184,7 +184,7 @@ fn lazy_creation_and_version_checks() {
                 error,
                 FactorStoreError::UnsupportedVersion {
                     found,
-                    supported: 2
+                    supported: CURRENT_DB_VERSION
                 }
             );
         }
@@ -257,7 +257,7 @@ fn legacy_v1_reads_and_migrates_on_write() {
     let fp = fingerprint("config");
     for _ in 0..2 {
         s.upsert_fingerprint(legacy.id, &fp).unwrap();
-        assert_eq!(db_version(), 2);
+        assert_eq!(db_version(), CURRENT_DB_VERSION);
         let preserved = s.find_factor_by_hash("legacy_hash").unwrap().unwrap();
         assert_eq!(preserved.id, legacy.id);
         assert_eq!(preserved.status, legacy.status);
@@ -577,4 +577,92 @@ fn leaderboard_and_related_evaluations() {
     );
     assert_eq!(parents[0].universe.as_deref(), Some("etfs"));
     assert_eq!(parents[1].ir.unwrap().to_bits(), 2.0_f64.to_bits());
+}
+
+#[test]
+fn v2_migrates_and_persists_mining_audit() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let conn = Connection::open(store.path()).unwrap();
+    conn.execute_batch(include_str!("schema.sql")).unwrap();
+    conn.execute_batch(include_str!("schema_v2.sql")).unwrap();
+    conn.pragma_update(None, "user_version", 2).unwrap();
+
+    assert!(store.list_mining_attempts(1).unwrap().is_empty());
+    assert!(matches!(
+        store.get_mining_run(1),
+        Err(FactorStoreError::NotFound(_))
+    ));
+    let run = store
+        .create_mining_run(CreateMiningRunInput {
+            model: "mock",
+            endpoint: "http://localhost",
+            config_hash: "hash",
+            config_toml: "config",
+        })
+        .unwrap();
+    assert_eq!(run.status, MiningRunStatus::Running);
+    assert_eq!(run.rounds_completed, 0);
+    assert_eq!(store.get_mining_run(run.id).unwrap(), run);
+    let migrated: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(migrated, 3);
+    assert!(
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name='idx_mining_attempts_run')",
+            [],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+
+    let input = |round_no, outcome| CreateMiningAttemptInput {
+        run_id: run.id,
+        round_no,
+        candidate_index: 0,
+        factor_id: None,
+        expr_hash: None,
+        hypothesis: Some("test"),
+        raw_expr_toml: "invalid TOML",
+        repair_count: 2,
+        outcome,
+        diagnostic_json: r#"{"error":"syntax"}"#,
+    };
+    let second = store
+        .record_mining_attempt(input(2, MiningOutcome::TypeError))
+        .unwrap();
+    let first = store
+        .record_mining_attempt(input(1, MiningOutcome::ParseError))
+        .unwrap();
+    assert_eq!(first.repair_count, 2);
+    assert_eq!(first.hypothesis.as_deref(), Some("test"));
+    assert_eq!(first.raw_expr_toml, "invalid TOML");
+    assert_eq!(first.diagnostic_json, r#"{"error":"syntax"}"#);
+    assert_eq!(store.list_mining_attempts(run.id).unwrap(), [first, second]);
+    let mut invalid = input(3, MiningOutcome::Accepted);
+    invalid.run_id += 1;
+    assert!(store.record_mining_attempt(invalid).is_err());
+
+    let updated = store
+        .update_mining_run(UpdateMiningRunInput {
+            run_id: run.id,
+            status: MiningRunStatus::Completed,
+            rounds_completed: 2,
+            total_generated: 2,
+            total_accepted: 0,
+            prompt_tokens: 200,
+            completion_tokens: 30,
+        })
+        .unwrap();
+    assert_eq!(updated.status, MiningRunStatus::Completed);
+    assert_eq!(updated.rounds_completed, 2);
+    assert_eq!(updated.total_generated, 2);
+    assert_eq!(
+        (updated.prompt_tokens, updated.completion_tokens),
+        (200, 30)
+    );
+    assert_eq!(updated.started_at, run.started_at);
+    assert_eq!(store.get_mining_run(run.id).unwrap(), updated);
 }

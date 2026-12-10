@@ -316,7 +316,7 @@ qfactor mine --config mine.toml --resume 3
 
 ### N1：截面 Rank 指纹与两阶段相关性去重引擎
 
-#### [ ] N1.1：`qsuite-eval` 截面 Rank 指纹提取与两阶段相关性计算
+#### [x] N1.1：`qsuite-eval` 截面 Rank 指纹提取与两阶段相关性计算
 
 - **目标**：在 `qsuite-eval` 中实现抽样 `i8` 指纹提取、批量粗筛点积与全量严格交集 Spearman 精算核心能力。
 - **范围**：
@@ -327,7 +327,7 @@ qfactor mine --config mine.toml --resume 3
     - 编写离线单元测试：验证 `i8` 量化与精确 Rank Corr 误差 `< 0.005`、反号因子相关度绝对值一致、低覆盖率回退触发与缺失值交集对齐正确性。
 - **验收**：离线单元测试覆盖上述全部边界场景，Workspace 静态检查与测试全绿。
 
-#### [ ] N1.2：`qsuite-factor-store` Schema v2 迁移与 `factor_fingerprints` 持久化
+#### [x] N1.2：`qsuite-factor-store` Schema v2 迁移与 `factor_fingerprints` 持久化
 
 - **目标**：将 `qsuite.db` 升级至 `user_version = 2`，支持 `factor_fingerprints` 表的 ZSTD 压缩读写与配置哈希隔离查询。
 - **范围**：
@@ -337,7 +337,7 @@ qfactor mine --config mine.toml --resume 3
     - 编写单元测试覆盖 v1 → v2 迁移幂等性、指纹往返读写与不同 `fp_config_hash` 隔离性。
 - **验收**：v1 旧库迁移测试与指纹读写测试通过，Workspace 静态检查与测试全绿。
 
-#### [ ] N1.3：`qfactor dedup` 子命令落地与存量因子库实测验收
+#### [x] N1.3：`qfactor dedup` 子命令落地与存量因子库实测验收
 
 - **目标**：在 `bins/qfactor` 暴露 `dedup build` / `dedup check` / `dedup audit` 三个离线命令，并在本地真实行情库完成端到端验收。
 - **范围**：
@@ -350,7 +350,7 @@ qfactor mine --config mine.toml --resume 3
 
 ### N2：复杂度约束、准入门槛引擎与信息防火墙
 
-#### [ ] N2.1：`qsuite-factor` AST 复杂度度量与 `qsuite-llm` 准入裁决引擎
+#### [x] N2.1：`qsuite-factor` AST 复杂度度量与 `qsuite-llm` 准入裁决引擎
 
 - **目标**：建立新库 crate `crates/qsuite-llm`，实现表达式复杂度检查（Gate 0）与配置化四维评测准入裁决（Gate 1）。
 - **范围**：
@@ -360,7 +360,7 @@ qfactor mine --config mine.toml --resume 3
     - 实现 `evaluate_gate1(&FactorEvalReport, universe_avg_size, &Gate1Config)`，覆盖四维硬门槛与 `detail_json` 分年度稳健性判定，并输出结构化失败原因枚举（供脱敏反馈使用）。
 - **验收**：单元测试覆盖各维度门槛边界、分年占比计算与反向因子翻转逻辑，Workspace 静态检查与测试全绿。
 
-#### [ ] N2.2：`qsuite-llm` 信息防火墙与脱敏上下文组装器
+#### [x] N2.2：`qsuite-llm` 信息防火墙与脱敏上下文组装器
 
 - **目标**：实现严格白名单的 Prompt 组装器、已有库匿名摘要生成器与相对化诊断反馈序列化器，确保零泄露。
 - **范围**：
@@ -374,7 +374,7 @@ qfactor mine --config mine.toml --resume 3
 
 ### N3：OpenAI-Compatible 客户端与 `qfactor mine` 研究闭环
 
-#### [ ] N3.1：`qsuite-llm` OpenAI-Compatible 客户端、响应解析与自动修复器
+#### [x] N3.1：`qsuite-llm` OpenAI-Compatible 客户端、响应解析与自动修复器
 
 - **目标**：基于 workspace 现有 `ureq` 实现兼容 DeepSeek 等模型的 HTTP 客户端、JSON 候选解析与语法错误自动修复循环。
 - **范围**：
@@ -384,7 +384,7 @@ qfactor mine --config mine.toml --resume 3
     - 编写全离线 Mock 测试覆盖正常生成、畸形 JSON 容错、报错自动修复成功与超次放弃。
 - **验收**：离线 Mock 测试覆盖全部异常分支，Workspace 静态检查与测试全绿。
 
-#### [ ] N3.2：`qsuite-factor-store` 挖掘审计表与 `qsuite-llm` 研究循环编排器
+#### [x] N3.2：`qsuite-factor-store` 挖掘审计表与 `qsuite-llm` 研究循环编排器
 
 - **目标**：落地 `mining_runs` / `mining_attempts` 持久化与完整的 `MineOrchestrator` 闭环调度（含预算控制、早停与断点续跑）。
 - **范围**：
@@ -392,7 +392,7 @@ qfactor mine --config mine.toml --resume 3
   - `crates/qsuite-llm/src/orchestrator.rs`：串联 `Prompt → LLM → Gate 0 (复杂度 + expr_hash) → Gate 1 (Train 评测 + auto_flip_sign) → Gate 2 (两阶段去重 + 可选替换) → 入库与反馈`，支持最大轮数、最大入库数、Token 预算上限与连续无进展早停。
 - **验收**：使用 Mock LLM + 最小离线行情夹具完成完整多轮闭环集成测试（覆盖语法修复、重复拦截、Gate 1 淘汰、Gate 2 撞车、成功入库与断点续跑），Workspace 静态检查与测试全绿。
 
-#### [ ] N3.3：`qfactor mine` CLI 接入、`--dry-run` 防火墙审计与实盘模型联调
+#### [x] N3.3：`qfactor mine` CLI 接入、`--dry-run` 防火墙审计与实盘模型联调
 
 - **目标**：在 `bins/qfactor` 中接入 `qfactor mine` 子命令，完成 `--dry-run` 审计与 DeepSeek API 的端到端小规模联调验收。
 - **范围**：

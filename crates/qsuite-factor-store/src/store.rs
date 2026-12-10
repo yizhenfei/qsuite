@@ -8,6 +8,7 @@ use std::{
 
 mod eval;
 mod fingerprint;
+pub(crate) mod mining;
 
 #[derive(Debug, Clone)]
 pub struct FactorStore {
@@ -113,6 +114,9 @@ impl FactorStore {
             }
             if v < 2 {
                 tx.execute_batch(include_str!("schema_v2.sql"))?;
+            }
+            if v < 3 {
+                tx.execute_batch(include_str!("schema_v3.sql"))?;
                 tx.pragma_update(None, "user_version", CURRENT_DB_VERSION)?;
             }
             tx.commit()?;
