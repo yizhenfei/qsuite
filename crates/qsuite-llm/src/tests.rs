@@ -30,7 +30,21 @@ fn config_defaults_and_conversion() {
     assert_eq!(cfg.llm.api_key_env, "QSUITE_DEEPSEEK_APIKEY");
     assert_eq!(cfg.llm.max_tokens, None);
     assert_eq!(cfg.gate0_complexity.max_ast_nodes, 64);
-    assert_eq!(cfg.gate1_quality.min_ic_periods, 200);
+    let quality = cfg.gate1_quality;
+    assert_eq!(quality.min_ic_periods, 200);
+    for (actual, expected) in [
+        (quality.min_rank_ic_mean, 0.015_f64),
+        (quality.min_rank_ic_ann_ir, 1.00),
+        (quality.min_rank_ic_t_stat, 2.00),
+        (quality.min_monotonicity_corr, 0.70),
+        (quality.min_ir, 0.80),
+        (quality.min_fitness, 0.25),
+        (quality.min_margin_bps, 2.0),
+        (quality.min_positive_year_ratio, 0.60),
+        (quality.max_single_year_pnl_share, 0.60),
+    ] {
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
     assert_eq!(cfg.gate2_dedup.sample_days, 60);
     assert_eq!(cfg.budget.max_total_tokens, 500_000);
 }
@@ -507,6 +521,8 @@ fn prompts_expose_only_anonymized_library_and_feedback() {
             "沪深300",
             "涨跌停",
             "limit_up",
+            "limit_down",
+            "has_price_limit",
             "is_st",
             "China",
             "A-share",
@@ -583,10 +599,22 @@ fn system_prompt_lists_supported_fields_functions_and_limits() {
     llm.exclude_market_specific_fields = false;
     let unfiltered = build_system_prompt(&llm, &gate0);
     let market_specific = ["limit_up", "limit_down", "has_price_limit", "is_st"];
-    let expected_fields = BuiltinField::ALL
-        .iter()
-        .map(|f| f.as_str())
-        .collect::<Vec<_>>();
+    let expected_fields = |exclude_market_specific: bool| {
+        BuiltinField::ALL
+            .iter()
+            .filter(|f| !exclude_market_specific || !market_specific.contains(&f.as_str()))
+            .map(|field| {
+                let ty = field.expr_type();
+                format!(
+                    "{}: {}<{}>",
+                    field.as_str(),
+                    ty.shape.as_str(),
+                    ty.value_type.as_str()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let field_line = |prompt: &str| {
         prompt
             .lines()
@@ -594,24 +622,22 @@ fn system_prompt_lists_supported_fields_functions_and_limits() {
             .unwrap()
             .to_owned()
     };
-    assert_eq!(field_line(&unfiltered), expected_fields.join(", "));
-    assert_eq!(
-        field_line(&filtered),
-        expected_fields
-            .into_iter()
-            .filter(|name| !market_specific.contains(name))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
-    let function_line = filtered
-        .lines()
-        .find_map(|line| line.strip_prefix("Allowed functions (name/arity): "))
+    assert_eq!(field_line(&unfiltered), expected_fields(false));
+    assert_eq!(field_line(&filtered), expected_fields(true));
+    assert!(filtered.contains("close: Panel<AdjPrice>"));
+    assert!(filtered.contains("cap: Panel<Amount>"));
+    let (_, functions) = filtered
+        .split_once("Allowed functions (name/arity):\n")
         .unwrap();
-    let functions = function_line.split(", ").collect::<Vec<_>>();
-    assert!(!functions.contains(&"pos/1"));
+    let (functions, typing) = functions.split_once("\n\nTyping rules:\n").unwrap();
+    let functions = functions.lines().collect::<Vec<_>>();
     assert_eq!(functions.len(), Op::ALL.len() - 1);
     for op in Op::ALL.iter().filter(|&&op| op != Op::Pos) {
-        assert!(functions.contains(&format!("{}/{}", op.func_name(), op.arity()).as_str()));
+        let expected = format!("{}/{}: {}", op.func_name(), op.arity(), op.type_rule());
+        assert!(functions.contains(&expected.as_str()));
+    }
+    for rule in qsuite_factor::dsl_typing_rules() {
+        assert!(typing.lines().any(|line| line == *rule), "{rule}");
     }
     assert!(filtered.contains("max_ast_nodes = 21, max_ast_depth = 7, max_params = 4"));
     assert!(filtered.contains(
@@ -738,20 +764,20 @@ fn boundary_report() -> FactorEvalReport {
     let date = "2018-01-01".parse().unwrap();
     let rank_ic = IcSummary {
         periods: 200,
-        mean: Some(0.02),
+        mean: Some(0.015),
         std: None,
         ir: None,
-        annualized_ir: Some(1.2),
-        t_stat: Some(2.5),
+        annualized_ir: Some(1.0),
+        t_stat: Some(2.0),
         win_rate: None,
     };
     let portfolio = PortfolioMetrics {
-        excess_pnl: 3.75,
+        excess_pnl: 4.5,
         total_excess_return: 0.0,
         ann_excess_return: 0.0,
         ann_raw_return: 0.0,
         ann_excess_vol: None,
-        ir: Some(1.0),
+        ir: Some(0.8),
         max_drawdown: 0.0,
         max_dd_days: 0,
         calmar: None,
@@ -760,10 +786,10 @@ fn boundary_report() -> FactorEvalReport {
         avg_pool_count: 70.0,
         one_sided_turnover: None,
         two_sided_turnover: Some(1.2),
-        margin_bps: Some(5.0),
-        fitness: Some(1.0),
+        margin_bps: Some(2.0),
+        fitness: Some(0.25),
     };
-    let yearly_breakdown = [2.0, 1.0, 1.0, -0.25]
+    let yearly_breakdown = [3.0, 1.0, 1.0, -0.25, -0.25]
         .into_iter()
         .enumerate()
         .map(|(i, excess_pnl)| YearlyMetrics {
@@ -783,7 +809,7 @@ fn boundary_report() -> FactorEvalReport {
             start_date: date,
             end_date: date,
             data_latest_date: date,
-            trading_days: 800,
+            trading_days: 1000,
             warmup_days: 0,
             universe: "000500.SH".into(),
             min_list_days: 60,
@@ -810,7 +836,7 @@ fn boundary_report() -> FactorEvalReport {
                 ir: None,
             }),
             top_bottom_spread_ann: 0.0,
-            monotonicity_corr: Some(0.8),
+            monotonicity_corr: Some(0.70),
         }),
         daily: vec![],
         ic_series: vec![],
@@ -823,10 +849,10 @@ fn gate1_includes_the_threshold_for_every_metric() {
     assert!(verdict.passed);
     assert!(verdict.failures.is_empty());
     assert_eq!(verdict.coverage_ratio.to_bits(), 0.70_f64.to_bits());
-    assert_eq!(verdict.positive_period_ratio.to_bits(), 0.75_f64.to_bits());
+    assert_eq!(verdict.positive_period_ratio.to_bits(), 0.60_f64.to_bits());
     assert_eq!(
         verdict.max_single_period_share.to_bits(),
-        0.50_f64.to_bits()
+        0.60_f64.to_bits()
     );
 }
 
@@ -840,15 +866,15 @@ fn gate1_reports_each_failed_threshold() {
         (HighExecutionFriction, |r| {
             r.constraints.limit_up_blocked_ratio = 0.0501
         }),
-        (WeakRankIc, |r| r.rank_ic.mean = Some(0.0199)),
-        (LowRankIcIr, |r| r.rank_ic.annualized_ir = Some(1.199)),
-        (LowRankIcTStat, |r| r.rank_ic.t_stat = Some(2.499)),
+        (WeakRankIc, |r| r.rank_ic.mean = Some(0.0149)),
+        (LowRankIcIr, |r| r.rank_ic.annualized_ir = Some(0.999)),
+        (LowRankIcTStat, |r| r.rank_ic.t_stat = Some(1.999)),
         (PoorMonotonicity, |r| {
-            r.quantiles.as_mut().unwrap().monotonicity_corr = Some(0.799)
+            r.quantiles.as_mut().unwrap().monotonicity_corr = Some(0.699)
         }),
-        (LowPortfolioIr, |r| r.portfolio.ir = Some(0.999)),
-        (LowFitness, |r| r.portfolio.fitness = Some(0.999)),
-        (LowTurnoverMargin, |r| r.portfolio.margin_bps = Some(4.999)),
+        (LowPortfolioIr, |r| r.portfolio.ir = Some(0.799)),
+        (LowFitness, |r| r.portfolio.fitness = Some(0.249)),
+        (LowTurnoverMargin, |r| r.portfolio.margin_bps = Some(1.999)),
         (HighTurnover, |r| {
             r.portfolio.two_sided_turnover = Some(1.201)
         }),
@@ -857,7 +883,7 @@ fn gate1_reports_each_failed_threshold() {
             r.yearly_breakdown[2].metrics.excess_pnl = 0.0;
         }),
         (SinglePeriodConcentration, |r| {
-            r.yearly_breakdown[0].metrics.excess_pnl = 2.001
+            r.yearly_breakdown[0].metrics.excess_pnl = 3.001
         }),
     ];
     for (failure, change) in cases {
@@ -903,17 +929,17 @@ fn flip_sign_requires_a_negative_ic_at_or_beyond_the_cutoff() {
     let mut report = boundary_report();
     let mut cfg = Gate1Config::default();
     for (mean, expected) in [
-        (Some(-0.021), true),
-        (Some(-0.020), true),
-        (Some(-0.019), false),
-        (Some(0.020), false),
+        (Some(-0.016), true),
+        (Some(-0.015), true),
+        (Some(-0.014), false),
+        (Some(0.015), false),
         (None, false),
         (Some(f64::NEG_INFINITY), false),
     ] {
         report.rank_ic.mean = mean;
         assert_eq!(should_flip_sign(&report, &cfg), expected);
     }
-    report.rank_ic.mean = Some(-0.020);
+    report.rank_ic.mean = Some(-0.015);
     cfg.auto_flip_sign = false;
     assert!(!should_flip_sign(&report, &cfg));
 }

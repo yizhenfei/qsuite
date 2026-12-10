@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use qsuite_factor::{BuiltinField, Op};
+use qsuite_factor::{Op, dsl_typing_rules};
 
 use crate::{
     AnonymizedLibrary, Gate0Config, LlmConfig, SanitizedFeedback, firewall::allowed_fields,
@@ -13,20 +13,35 @@ pub struct PromptBundle {
 
 pub fn build_system_prompt(cfg: &LlmConfig, gate0: &Gate0Config) -> String {
     let fields = allowed_fields(cfg.exclude_market_specific_fields)
-        .map(BuiltinField::as_str)
+        .map(|field| {
+            let ty = field.expr_type();
+            format!(
+                "{}: {}<{}>",
+                field.as_str(),
+                ty.shape.as_str(),
+                ty.value_type.as_str()
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let ops = Op::ALL
         .iter()
         .filter(|&&op| op != Op::Pos)
-        .map(|op| format!("{}/{}", op.func_name(), op.arity()))
+        .map(|op| format!("{}/{}: {}", op.func_name(), op.arity(), op.type_rule()))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join("\n");
+    let rules = dsl_typing_rules().join("\n");
     format!(
         r#"Propose cross-sectional daily equity ranking factors for blind testing. Use only the allowed fields and DSL operations. Return a numeric value per equity for each session, with higher values indicating higher rank.
 
 Allowed fields: {fields}
-Allowed functions (name/arity): {ops}
+Allowed functions (name/arity):
+{ops}
+
+Typing rules:
+T and U denote numeric value types. S, S1, and S2 denote Series or Panel, with Panel larger than Series.
+{rules}
+
 Complexity limits: max_ast_nodes = {}, max_ast_depth = {}, max_params = {}.
 
 Use an optional [params] table for numeric constants and a [steps] table for ordered expression strings. Each step can reference fields, parameters, and earlier steps. The final step must be named output.

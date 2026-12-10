@@ -23,4 +23,4 @@ pub use panel::{
 };
 pub use parser::parse_expr;
 pub use spec::{AstComplexity, FactorSpec, StepDef, measure_complexity};
-pub use typecheck::{CheckedFactor, ExprType, Shape, ValueType, check_factor};
+pub use typecheck::{CheckedFactor, ExprType, Shape, ValueType, check_factor, dsl_typing_rules};

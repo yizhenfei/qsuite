@@ -8,6 +8,16 @@ pub enum Shape {
     Series,
     Panel,
 }
+impl Shape {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scalar => "Scalar",
+            Self::Series => "Series",
+            Self::Panel => "Panel",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     Bool,
@@ -17,6 +27,19 @@ pub enum ValueType {
     Amount,
     Number,
 }
+impl ValueType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bool => "Bool",
+            Self::AdjPrice => "AdjPrice",
+            Self::RawPrice => "RawPrice",
+            Self::AdjVolume => "AdjVolume",
+            Self::Amount => "Amount",
+            Self::Number => "Number",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExprType {
     pub shape: Shape,
@@ -32,6 +55,10 @@ pub struct CheckedFactor {
 }
 
 impl BuiltinField {
+    pub fn expr_type(self) -> ExprType {
+        self.ty()
+    }
+
     fn ty(self) -> ExprType {
         use BuiltinField::*;
         let shape = if matches!(self, BenchClose | BenchAmount) {
@@ -104,6 +131,36 @@ fn integer_arg(expr: &Expr, params: &[(String, ParamValue)]) -> Option<i64> {
 }
 
 impl Op {
+    pub fn type_rule(self) -> &'static str {
+        use Op::*;
+        match self {
+            Pos | Neg | Abs => "(T) -> T",
+            Add | Sub | Max | Min => "(T, T) -> T",
+            Clip => "(T, T, T) -> T (constant lower bound <= upper bound)",
+            Mul => "(T, Number) -> T | (Number, T) -> T",
+            SafeDiv => "(T, T) -> Number | (T, Number) -> T",
+            Sign | Log1p | Sqrt => "(Number) -> Number",
+            Power => "(Number, Number) -> Number",
+            Gt | Ge | Lt | Le => "(T, T) | (T, literal 0) | (literal 0, T) -> Bool",
+            And | Or => "(Bool, Bool) -> Bool",
+            Not => "(Bool) -> Bool",
+            Where => "(Bool, T, T) | (Bool, T, literal 0) | (Bool, literal 0, T) -> T",
+            CsRank
+            | CsZscore
+            | CsScale
+            | CsIndNeutralizeSector
+            | CsIndNeutralizeIndustry
+            | ToRawNumber => "(Panel<numeric>) -> Panel<Number>",
+            TsDelay | TsDelta | TsMean | TsStd | TsMax | TsMin | TsDecayLinear => {
+                "(S<T>, int 1..=252) -> S<T>"
+            }
+            TsRet | TsRank | TsArgMax | TsArgMin => "(S<T>, int 1..=252) -> S<Number>",
+            TsProduct => "(S<Number>, int 1..=252) -> S<Number>",
+            TsCorr => "(S1<T>, S2<U>, int 1..=252) -> max(S1, S2)<Number>",
+            TsSma => "(S<T>, int n in 1..=252, int m in 1..=n) -> S<T>",
+        }
+    }
+
     pub(crate) fn rolling(self) -> bool {
         use Op::*;
         matches!(
@@ -124,6 +181,17 @@ impl Op {
         )
     }
 }
+
+pub fn dsl_typing_rules() -> &'static [&'static str] {
+    &[
+        "add/sub require identical numeric ValueType, including when one operand is literal 0. NEVER add a non-zero Number epsilon like 1e-6 to AdjPrice/RawPrice/Amount/AdjVolume.",
+        "div handles zero denominators safely as NaN, so epsilon guards like + 1e-6 are unnecessary.",
+        "AdjPrice (open/high/low/close/vwap) and RawPrice (raw_close/pre_close) are distinct types and cannot be added/subtracted; use ts_delay(close, 1) for prior adjusted close.",
+        "The final step named output must have Shape=Panel and a numeric ValueType (not Bool).",
+        "Window arguments for ts_* operators must be positive integer literals or integer [params].",
+    ]
+}
+
 impl Program {
     pub fn compile(
         spec: &FactorSpec,
