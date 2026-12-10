@@ -1,7 +1,9 @@
 use crate::{Failure, report};
 use clap::Args;
 use qsuite_factor_store::FactorStore;
-use qsuite_llm::{LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary};
+use qsuite_llm::{
+    LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary, RoundTiming,
+};
 use qsuite_store::DataStore;
 use serde_json::json;
 use std::{
@@ -40,6 +42,17 @@ impl From<LlmError> for Failure {
         };
         Self(code, error.to_string())
     }
+}
+
+fn fmt_sec(ms: u64) -> String {
+    format!("{}.{}s", ms / 1000, (ms % 1000) / 100)
+}
+
+#[rustfmt::skip]
+fn timing_breakdown(t: RoundTiming) -> String {
+    format!("llm={} repair={}[{}] ctx={} eval={} dedup={}",
+        fmt_sec(t.llm_ms), fmt_sec(t.repair_ms), t.repairs,
+        fmt_sec(t.ctx_ms), fmt_sec(t.eval_ms), fmt_sec(t.dedup_ms))
 }
 
 pub(super) fn run(
@@ -81,14 +94,16 @@ pub(super) fn run(
     let mut on_round = |round: &RoundSummary| {
         let _ = writeln!(
             err,
-            "round {}: {} generated, {} accepted | tokens in={} (cached={}) out={} total={}",
+            "round {}: {} generated, {} accepted | tokens in={} (cached={}) out={} total={} | time {} ({})",
             round.round_no,
             round.generated,
             round.accepted,
             round.usage.prompt_tokens,
             round.usage.cached_tokens,
             round.usage.completion_tokens,
-            round.usage.total()
+            round.usage.total(),
+            fmt_sec(round.timing.total_ms),
+            timing_breakdown(round.timing)
         );
     };
     let summary = orchestrator.run(&client, args.resume, Some(&mut on_round))?;
@@ -102,17 +117,18 @@ pub(super) fn run(
                 "total_generated": summary.total_generated,
                 "total_accepted": summary.total_accepted,
                 "usage": summary.usage,
+                "timing": summary.timing,
                 "stop_reason": summary.stop_reason,
             }),
         )?;
     } else {
         writeln!(
             out,
-            "RUN ID\tSTATUS\tROUNDS\tGENERATED\tACCEPTED\tIN\tCACHED\tOUT\tTOTAL\tSTOP REASON"
+            "RUN ID\tSTATUS\tROUNDS\tGENERATED\tACCEPTED\tIN\tCACHED\tOUT\tTOTAL\tTIME\tSTOP REASON"
         )?;
         writeln!(
             out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             summary.run_id,
             summary.status,
             summary.rounds_completed,
@@ -122,8 +138,11 @@ pub(super) fn run(
             summary.usage.cached_tokens,
             summary.usage.completion_tokens,
             summary.usage.total(),
+            fmt_sec(summary.timing.total_ms),
             summary.stop_reason
         )?;
+        let breakdown = timing_breakdown(summary.timing);
+        writeln!(err, "timing breakdown: {breakdown}")?;
     }
     Ok(())
 }

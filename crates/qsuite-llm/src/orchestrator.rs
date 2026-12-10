@@ -8,6 +8,41 @@ use qsuite_store::DataStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RoundTiming {
+    pub total_ms: u64,
+    pub llm_ms: u64,
+    pub repair_ms: u64,
+    pub ctx_ms: u64,
+    pub eval_ms: u64,
+    pub dedup_ms: u64,
+    pub repairs: usize,
+}
+
+impl RoundTiming {
+    pub fn add_assign(&mut self, other: RoundTiming) {
+        self.total_ms = self.total_ms.saturating_add(other.total_ms);
+        self.llm_ms = self.llm_ms.saturating_add(other.llm_ms);
+        self.repair_ms = self.repair_ms.saturating_add(other.repair_ms);
+        self.ctx_ms = self.ctx_ms.saturating_add(other.ctx_ms);
+        self.eval_ms = self.eval_ms.saturating_add(other.eval_ms);
+        self.dedup_ms = self.dedup_ms.saturating_add(other.dedup_ms);
+        self.repairs = self.repairs.saturating_add(other.repairs);
+    }
+}
+
+fn elapsed_ms(t: Instant) -> u64 {
+    t.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+fn timed<T>(ms: &mut u64, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = work();
+    *ms = ms.saturating_add(elapsed_ms(start));
+    result
+}
 
 #[derive(Debug, Default)]
 pub struct RoundSummary {
@@ -19,6 +54,7 @@ pub struct RoundSummary {
     pub hash_dup: usize,
     pub rejected_syntax: usize,
     pub usage: TokenUsage,
+    pub timing: RoundTiming,
 }
 
 #[derive(Debug)]
@@ -29,6 +65,7 @@ pub struct MineRunSummary {
     pub total_generated: usize,
     pub total_accepted: usize,
     pub usage: TokenUsage,
+    pub timing: RoundTiming,
     pub stop_reason: String,
 }
 
@@ -91,6 +128,7 @@ impl<'a> MineOrchestrator<'a> {
             cached_tokens: 0,
             completion_tokens: run.completion_tokens,
         };
+        let mut run_timing = RoundTiming::default();
         let result: Result<&str, LlmError> = (|| {
             save_run(store, &run, usage)?;
             let gate2 = &self.config.gate2_dedup;
@@ -128,20 +166,21 @@ impl<'a> MineOrchestrator<'a> {
                     _ => "",
                 };
                 if !reason.is_empty() { return Ok(reason); }
-                if !session.accepted.is_empty() { session.prepare(self.data_store, store, 0)?; }
+                let round_start = Instant::now();
+                let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
+                if !session.accepted.is_empty() { timed(&mut round.timing.ctx_ms, || session.prepare(self.data_store, store, 0))?; }
                 let library = AnonymizedLibrary::build(&session.accepted, llm.library_sample_limit);
                 let user = build_user_prompt(llm.batch_size, &library, &feedback);
-                let response = provider.complete(&system, &user)?;
+                let response = timed(&mut round.timing.llm_ms, || provider.complete(&system, &user))?;
                 usage.add_assign(response.usage);
                 let candidates = parse_candidates_response(&response.content)?;
-                let mut round = RoundSummary { round_no: run.rounds_completed + 1,
-                    generated: candidates.len(), usage: response.usage, ..Default::default() };
+                (round.generated, round.usage) = (candidates.len(), response.usage);
                 let mut items = Vec::with_capacity(round.generated);
                 run.total_generated += round.generated;
                 for (index, candidate) in candidates.iter().enumerate() {
                     if run.total_accepted >= budget.max_accepted || self.stop_flag.load(Ordering::Relaxed) { break; }
                     let (outcome, item) = self.process(&mut session, &library, &system, candidate,
-                        (run.id, round.round_no, index + offset), (&mut usage, &mut round.usage))?;
+                        (run.id, round.round_no, index + offset), (&mut usage, &mut round))?;
                     match outcome {
                         MiningOutcome::Accepted => {
                             round.accepted += 1;
@@ -160,6 +199,8 @@ impl<'a> MineOrchestrator<'a> {
                 feedback.drain(..feedback.len().saturating_sub(window));
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
+                round.timing.total_ms = elapsed_ms(round_start);
+                run_timing.add_assign(round.timing);
                 if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
             }
         })();
@@ -173,14 +214,14 @@ impl<'a> MineOrchestrator<'a> {
         saved?;
         Ok(MineRunSummary {
             run_id: run.id, status: run.status, rounds_completed: run.rounds_completed,
-            total_generated: run.total_generated, total_accepted: run.total_accepted, usage, stop_reason,
+            total_generated: run.total_generated, total_accepted: run.total_accepted, usage, stop_reason, timing: run_timing,
         })
     }
 
     fn process(
         &self, session: &mut MiningSession<'_>, library: &AnonymizedLibrary, system: &str,
         candidate: &GeneratedCandidate, position: (i64, usize, usize),
-        usage: (&mut TokenUsage, &mut TokenUsage),
+        accounting: (&mut TokenUsage, &mut RoundSummary),
     ) -> Result<(MiningOutcome, SanitizedAttemptFeedback), LlmError> {
         use MiningOutcome::*;
         let store = self.factor_store;
@@ -195,9 +236,11 @@ impl<'a> MineOrchestrator<'a> {
             Ok((outcome, feedback))
         };
         let preview = |outcome| SanitizedAttemptFeedback { expr_preview: raw.into(), outcome };
-        let (run_usage, round_usage) = usage;
-        let mut add_usage = |tokens| { run_usage.add_assign(tokens); round_usage.add_assign(tokens); };
-        let mut factor = match check_with_auto_repair(session.provider, system, raw, self.config.llm.max_repairs) {
+        let (run_usage, round) = accounting;
+        let timing = &mut round.timing;
+        let mut add_usage = |tokens| { run_usage.add_assign(tokens); round.usage.add_assign(tokens); };
+        let mut repair_ms = 0;
+        let mut factor = match timed(&mut repair_ms, || check_with_auto_repair(session.provider, system, raw, self.config.llm.max_repairs)) {
             Ok(factor) => factor,
             Err(error) => {
                 use CheckOrRepairFailure as Check;
@@ -205,6 +248,7 @@ impl<'a> MineOrchestrator<'a> {
                     Check::ParseError { message, repair_count, usage } => (ParseError, message, repair_count, usage),
                     Check::TypeError { message, repair_count, usage } => (TypeError, message, repair_count, usage),
                 };
+                if repairs > 0 { timing.repair_ms += repair_ms; timing.repairs += repairs; }
                 add_usage(tokens);
                 let feedback = preview(SanitizedOutcome::SyntaxOrTypeError { message: outcome.to_string() });
                 return audit(outcome, None, None, repairs, json!(message), feedback);
@@ -212,6 +256,7 @@ impl<'a> MineOrchestrator<'a> {
         };
         add_usage(factor.usage);
         let repairs = factor.repair_count;
+        if repairs > 0 { timing.repair_ms += repair_ms; timing.repairs += repairs; }
         let duplicate = |id, hash: &str| audit(HashDup, Some(id), Some(hash), repairs, Value::Null,
             preview(SanitizedOutcome::DuplicateHash));
         if let Err(failures) = check_gate0(&factor.spec, &self.config.gate0_complexity) {
@@ -221,21 +266,22 @@ impl<'a> MineOrchestrator<'a> {
         }
         let hash = &factor.checked.expr_hash;
         if let Some(existing) = store.find_factor_by_hash(hash)? { return duplicate(existing.id, hash); }
-        session.prepare(self.data_store, store, factor.checked.warmup_days)?;
+        timed(&mut timing.ctx_ms, || session.prepare(self.data_store, store, factor.checked.warmup_days))?;
         let ctx = &session.context.as_ref().expect("loaded context").1;
         let gate1 = &self.config.gate1_quality;
-        let mut report = ctx.evaluate(&factor.spec, &session.eval)?;
+        let mut report = timed(&mut timing.eval_ms, || ctx.evaluate(&factor.spec, &session.eval))?;
         if should_flip_sign(&report, gate1) {
             factor.expr_toml = negate_factor_toml(&factor.expr_toml)?;
             factor.spec = FactorSpec::parse_toml(&factor.expr_toml)?;
             let hash = check_factor(&factor.spec)?.expr_hash;
             if let Some(existing) = store.find_factor_by_hash(&hash)? { return duplicate(existing.id, &hash); }
-            report = ctx.evaluate(&factor.spec, &session.eval)?;
+            report = timed(&mut timing.eval_ms, || ctx.evaluate(&factor.spec, &session.eval))?;
         }
-        let panel = ctx.extract_neutralized_panel(&factor.spec, &session.eval)?;
+        let panel = timed(&mut timing.eval_ms, || ctx.extract_neutralized_panel(&factor.spec, &session.eval))?;
         let verdict = evaluate_gate1(&report, universe_size(report.portfolio.avg_pool_count, panel.coverage_ratio), gate1);
         let gate2 = &self.config.gate2_dedup;
         let mut conflict = None;
+        let dedup_start = Instant::now();
         let fingerprint = verdict.passed.then(|| ctx.fingerprint_from_panel(&panel, &session.eval, &session.fp));
         if let Some(fp) = &fingerprint {
             let cached: Vec<_> = session.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
@@ -248,8 +294,9 @@ impl<'a> MineOrchestrator<'a> {
                 { conflict = Some((hit.id, corr, spec)); }
             }
         }
+        timing.dedup_ms += elapsed_ms(dedup_start);
         let replace = if let Some((_, _, spec)) = conflict.as_ref().filter(|_| gate2.allow_replace) {
-            let old = ctx.evaluate(spec, &session.eval)?.portfolio;
+            let old = timed(&mut timing.eval_ms, || ctx.evaluate(spec, &session.eval))?.portfolio;
             should_replace_existing(&report, old.fitness, old.two_sided_turnover, gate2)
         } else { false };
         let parents: Vec<_> = candidate.parent_refs.iter().filter_map(|alias| library.resolve_alias(alias))
@@ -264,7 +311,7 @@ impl<'a> MineOrchestrator<'a> {
         let id = created.id;
         store.save_factor_eval(&id.to_string(), &report)?;
         let (outcome, detail, feedback) = if let Some(fp) = fingerprint.filter(|_| conflict.is_none() || replace) {
-            store.upsert_fingerprint(id, &fp)?;
+            timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
             let accepted = set_status(store, id, FactorStatus::Accepted, None)?;
             if let Some((old, _, _)) = &conflict {
                 set_status(store, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
