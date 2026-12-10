@@ -20,6 +20,30 @@ pub struct FactorSpec {
     pub steps: Vec<StepDef>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AstComplexity {
+    pub nodes: usize,
+    pub depth: usize,
+    pub params: usize,
+}
+
+pub fn measure_complexity(spec: &FactorSpec) -> AstComplexity {
+    let mut complexity = AstComplexity {
+        nodes: 0,
+        depth: 0,
+        params: spec.effective_params.len(),
+    };
+    let mut pending: Vec<_> = spec.steps.iter().map(|step| (&step.expr, 1)).collect();
+    while let Some((expr, depth)) = pending.pop() {
+        complexity.nodes += 1;
+        complexity.depth = complexity.depth.max(depth);
+        if let ExprKind::Call { args, .. } = &expr.kind {
+            pending.extend(args.iter().map(|arg| (arg, depth + 1)));
+        }
+    }
+    complexity
+}
+
 fn is_valid_ident(s: &str) -> bool {
     let mut bytes = s.bytes();
     let Some(first) = bytes.next() else {
@@ -253,6 +277,62 @@ output    = "-cs_rank(ts_decay_linear(where(cond, ratio, 0.0), window))"
         assert!(
             spec.with_param_overrides(&[("e".into(), "inf".into())])
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod complexity_tests {
+    use super::*;
+
+    #[test]
+    fn measures_step_trees_once_and_counts_effective_params() {
+        let mut spec = FactorSpec::parse_toml(
+            "[params]\nw = 3\nunused = 1.0\n[steps]\nprev = 'ts_delay(close, w)'\noutput = '-(prev - open)'",
+        )
+        .unwrap();
+        assert_eq!(
+            measure_complexity(&spec),
+            AstComplexity {
+                nodes: 7,
+                depth: 3,
+                params: 2
+            }
+        );
+        spec.effective_params.pop();
+        assert_eq!(measure_complexity(&spec).params, 1);
+    }
+
+    #[test]
+    fn depth_uses_the_deepest_step_and_does_not_expand_references() {
+        let mut spec =
+            FactorSpec::parse_toml("[steps]\nraw = '+abs(ts_delta(close, 2))'\noutput = 'raw'")
+                .unwrap();
+        assert_eq!(
+            measure_complexity(&spec),
+            AstComplexity {
+                nodes: 6,
+                depth: 4,
+                params: 0
+            }
+        );
+        spec.steps.remove(0);
+        assert_eq!(
+            measure_complexity(&spec),
+            AstComplexity {
+                nodes: 1,
+                depth: 1,
+                params: 0
+            }
+        );
+        spec.steps.clear();
+        assert_eq!(
+            measure_complexity(&spec),
+            AstComplexity {
+                nodes: 0,
+                depth: 0,
+                params: 0
+            }
         );
     }
 }

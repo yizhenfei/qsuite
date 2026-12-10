@@ -58,6 +58,8 @@ macro_rules! define_builtins {
         pub enum BuiltinField { $($variant),+ }
 
         impl BuiltinField {
+            pub const ALL: &[Self] = &[$(Self::$variant),+];
+
             pub fn from_ident(name: &str) -> Option<Self> {
                 match name { $($name => Some(Self::$variant),)+ _ => None }
             }
@@ -101,6 +103,12 @@ macro_rules! define_ops {
         pub enum Op { Pos, $($variant),+ }
 
         impl Op {
+            pub const ALL: &[Self] = &[Self::Pos, $(Self::$variant),+];
+
+            pub const fn func_name(self) -> &'static str {
+                match self { Self::Pos => "pos", $(Self::$variant => $func),+ }
+            }
+
             pub fn from_func_name(name: &str) -> Option<Self> {
                 match name { $($func => Some(Self::$variant),)+ _ => None }
             }
@@ -203,4 +211,36 @@ pub enum ExprKind {
     FloatLit(FloatBits),
     Ident(String),
     Call { op: Op, args: Vec<Expr> },
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn builtins_have_unique_parseable_metadata() {
+        assert_eq!(
+            BuiltinField::ALL.len(),
+            BuiltinField::CircCap.code() as usize + 1
+        );
+        for (code, &field) in BuiltinField::ALL.iter().enumerate() {
+            assert_eq!(field.code() as usize, code);
+            assert_eq!(BuiltinField::from_ident(field.as_str()), Some(field));
+        }
+    }
+
+    #[test]
+    fn ops_have_unique_metadata_and_callable_names_round_trip() {
+        assert_eq!(Op::ALL.len(), Op::ToRawNumber.code() as usize + 1);
+        for (code, &op) in Op::ALL.iter().enumerate() {
+            assert_eq!(op.code() as usize, code);
+            assert!((1..=3).contains(&op.arity()));
+            if op == Op::Pos {
+                assert_eq!(op.func_name(), "pos");
+                assert_eq!(Op::from_func_name("pos"), None);
+            } else {
+                assert_eq!(Op::from_func_name(op.func_name()), Some(op));
+            }
+        }
+    }
 }

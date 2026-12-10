@@ -7,6 +7,7 @@ members = [
     "crates/qsuite-factor",
     "crates/qsuite-eval",
     "crates/qsuite-factor-store",
+    "crates/qsuite-llm",
     "bins/qdata",
     "bins/qfactor",
 ]
@@ -41,6 +42,7 @@ qsuite-ingest = { path = "crates/qsuite-ingest" }
 qsuite-factor = { path = "crates/qsuite-factor" }
 qsuite-eval = { path = "crates/qsuite-eval" }
 qsuite-factor-store = { path = "crates/qsuite-factor-store" }
+qsuite-llm = { path = "crates/qsuite-llm" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
