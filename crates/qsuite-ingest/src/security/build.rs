@@ -5,12 +5,10 @@ use crate::{
 };
 use crate::{BROAD_INDICES, BaoStockTransport};
 use qsuite_core::SettlementCycle::{TPlus0, TPlus1};
+pub use qsuite_core::index_registry::{CSI300_INDEX_ID, CSI300_INDEX_NAME, CSI300_LIST_DATE_STR};
 use qsuite_core::{SecurityInfo, SecurityType::Stock, infer_stock_board};
 use qsuite_store::{DataStore, Manifest, validate_security_info_table};
 
-pub const CSI300_INDEX_ID: &str = "000300.SH";
-pub const CSI300_INDEX_NAME: &str = "沪深300";
-pub const CSI300_LIST_DATE_STR: &str = "2005-04-08";
 pub const SOHU_ETF_HISTORY_START: &str = "20040101";
 const SOHU_ETF_DIR: &str = "security_info/sohu/delisted_etf";
 const ENTITY: &str = "SecurityInfo";
@@ -19,8 +17,26 @@ type Profiles = BTreeMap<SecurityId, RawSecurityRecord>;
 type Result<T> = std::result::Result<T, IngestError>;
 
 pub fn csi300_list_date() -> TradeDate {
-    TradeDate::from_ymd(2005, 4, 8).expect("valid CSI 300 listing date")
+    CSI300_LIST_DATE_STR
+        .parse()
+        .expect("valid CSI 300 listing date")
 }
+pub fn broad_based_indices(cutoff: TradeDate) -> Result<Vec<SecurityInfo>> {
+    let mut rows = Vec::new();
+    for spec in BROAD_INDICES {
+        let listed = spec.list_trade_date();
+        if cutoff >= listed {
+            rows.push(SecurityInfo::index(
+                spec.security_id(),
+                spec.name,
+                listed,
+                None,
+            )?);
+        }
+    }
+    Ok(rows)
+}
+
 pub fn sohu_delisted_etf_rel(id: SecurityId) -> String {
     format!("{SOHU_ETF_DIR}/{id}.json")
 }
@@ -412,20 +428,17 @@ fn reconcile_with_patches(
             let cycle_of = |r: &&RawSecurityRecord| etf_class(r, name).settlement_cycle;
             let mut cycles = sources.values().map(cycle_of);
             let cycle = cycles.find(|c| *c == TPlus0).unwrap_or(TPlus1);
-            SecurityInfo::etf(id, name, listed, as_of(end.or(delisted)), cycle)?
+            SecurityInfo::etf_with_fee_type(
+                id,
+                name,
+                listed,
+                as_of(end.or(delisted)),
+                cycle,
+                etf_fee_type(id, name, cycle),
+            )?
         });
     }
-    for spec in BROAD_INDICES {
-        let listed = spec.list_trade_date();
-        if listed <= cutoff_date {
-            rows.push(SecurityInfo::index(
-                spec.security_id(),
-                spec.name,
-                listed,
-                None,
-            )?);
-        }
-    }
+    rows.extend(broad_based_indices(cutoff_date)?);
     rows.sort_by_key(|r| r.security_id);
     validate_security_info_table(&rows)?;
     Ok(rows)

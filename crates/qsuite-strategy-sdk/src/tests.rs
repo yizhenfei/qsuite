@@ -149,6 +149,7 @@ impl Default for TestContext {
                 fee_type: FeeType::Stock,
             }),
             bars: [BarView {
+                unit_nav: Price(PRICE_NONE),
                 symbol,
                 trade_date: DateInt(10),
                 pre_close: Price::from_yuan(4),
@@ -176,6 +177,7 @@ impl Default for TestContext {
                 unrealized_pnl: Money(0),
             }],
             history: [HistoryBar {
+                unit_nav: Price(PRICE_NONE),
                 trade_date: DateInt(9),
                 pre_close: Price::from_yuan(3),
                 open: Price::from_yuan(3),

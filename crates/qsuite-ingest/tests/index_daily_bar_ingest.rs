@@ -111,6 +111,20 @@ fn broad_index_registry_matches_listings_and_sources() {
             CsIndex,
             BaoStockCsIndexSina,
         ),
+        (
+            "000906.SH",
+            "中证800",
+            "2007-01-15",
+            CsIndex,
+            IndexConstituentSource::None,
+        ),
+        (
+            "000852.SH",
+            "中证1000",
+            "2014-10-17",
+            CsIndex,
+            IndexConstituentSource::None,
+        ),
     ];
     assert_eq!(BROAD_INDICES.len(), expected.len());
     for (spec, (id, name, date, daily_source, constituent_source)) in
@@ -125,6 +139,10 @@ fn broad_index_registry_matches_listings_and_sources() {
         assert_eq!(
             spec.constituent_enabled(),
             constituent_source == BaoStockCsIndexSina
+        );
+        assert_eq!(
+            has_index_constituent_sources(spec.security_id()),
+            spec.constituent_enabled()
         );
     }
     assert!(broad_index_spec("000001.SH".parse().unwrap()).is_none());
@@ -145,15 +163,16 @@ impl HttpTransport for BroadSources {
                 | "indexCode=000300&startDate=20050329&endDate=20091231" => CS,
                 "indexCode=000016&startDate=20090101&endDate=20100601"
                 | "indexCode=000300&startDate=20100101&endDate=20100601"
-                | "indexCode=000905&startDate=20070105&endDate=20100601" => SECOND_CHUNK,
+                | "indexCode=000905&startDate=20070105&endDate=20100601"
+                | "indexCode=000906&startDate=20070105&endDate=20100601" => SECOND_CHUNK,
                 _ => panic!("unexpected CSIndex URL {url}"),
             }
-        } else if ["000016", "000300", "000905"]
+        } else if ["000016", "000300", "000905", "000906"]
             .iter()
             .any(|code| url.contains(&format!("code=zs_{code}&")))
         {
             br#"[{"status":0,"hq":[]}]"#
-        } else if let Some(symbol) = ["sh000016", "sh000300", "sh000905"]
+        } else if let Some(symbol) = ["sh000016", "sh000300", "sh000905", "sh000906"]
             .into_iter()
             .find(|symbol| url.contains(&format!("param={symbol},")))
         {
@@ -198,11 +217,16 @@ fn fetch_csindex_chunks_then_merge_publish_and_verify() {
         },
         Arc::new(BroadSources),
     );
-    for (spec, (expected, chunks)) in BROAD_INDICES.iter().zip([
-        (16, &[(2004, 2008), (2009, 2010)][..]),
-        (14, &[(2005, 2009), (2010, 2010)][..]),
-        (9, &[(2007, 2010)][..]),
-    ]) {
+    for (spec, (expected, chunks)) in BROAD_INDICES
+        .iter()
+        .filter(|spec| spec.list_trade_date() <= cutoff)
+        .zip([
+            (16, &[(2004, 2008), (2009, 2010)][..]),
+            (14, &[(2005, 2009), (2010, 2010)][..]),
+            (9, &[(2007, 2010)][..]),
+            (9, &[(2007, 2010)][..]),
+        ])
+    {
         let index_id = spec.security_id();
         let report = fetch_index_daily_bar_raw(
             &client,
@@ -222,6 +246,7 @@ fn fetch_csindex_chunks_then_merge_publish_and_verify() {
     let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, launch(), cutoff]).unwrap();
     let mut securities: Vec<_> = BROAD_INDICES
         .iter()
+        .filter(|spec| spec.list_trade_date() <= cutoff)
         .map(|spec| {
             SecurityInfo::index(spec.security_id(), spec.name, spec.list_trade_date(), None)
                 .unwrap()
@@ -242,6 +267,7 @@ fn fetch_csindex_chunks_then_merge_publish_and_verify() {
             (id(), launch()),
             (id(), cutoff),
             ("000905.SH".parse().unwrap(), cutoff),
+            ("000906.SH".parse().unwrap(), cutoff),
         ],
     );
     assert_eq!((bars[2].pre_close, bars[2].close), (99.into(), 101.into()));
@@ -618,6 +644,14 @@ fn amount_thresholds_and_missing_previous_close() {
         reconcile(&[cs], &[sohu], &[], &mut audit),
         Err(IngestError::QuorumFailed { .. })
     ));
+    sohu.amount = Some(Decimal::from(1_000_000_000_000_i64));
+    for amount in [1_000_001_000_000_i64, 1_266_000_000_000_i64] {
+        cs.amount = Some(Decimal::from(amount));
+        assert_eq!(
+            Some(reconcile(&[cs], &[sohu], &[], &mut audit).unwrap().amount),
+            cs.amount
+        );
+    }
 }
 
 #[test]
@@ -652,5 +686,72 @@ fn calendar_bounds_and_previous_resolved_close() {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].pre_close, cs[0].close);
         assert_eq!(result[1].pre_close, first_vote.close);
+    }
+}
+
+#[test]
+fn csi_800_and_1000_build_with_daily_sources_only() {
+    use serde_json::json;
+
+    for (code, date) in [("000906", "2007-01-15"), ("000852", "2014-10-17")] {
+        let listed: TradeDate = date.parse().unwrap();
+        let security = broad_based_indices(listed)
+            .unwrap()
+            .into_iter()
+            .find(|sec| sec.security_id.code() == code)
+            .unwrap();
+        let index = security.security_id;
+        assert!(!has_index_constituent_sources(index));
+        let temp = Temp::new(code);
+        let store = &temp.0;
+        let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, listed]).unwrap();
+        store.publish_trading_calendar(&calendar).unwrap();
+        store.publish_security_info(&[security]).unwrap();
+        let cache = RawCache::new(store.raw_dir());
+        for (path, payload) in [
+            (
+                index_csindex_rel(index),
+                json!({"code": 200, "data": [{
+                    "tradeDate": date.replace('-', ""), "open": 100, "close": 101,
+                    "high": 102, "low": 99, "change": 1,
+                    "tradingVol": 100, "tradingValue": "0.0001"
+                }]}),
+            ),
+            (index_sohu_year_rel(index, listed.year()), json!({})),
+            (
+                index_tencent_year_rel(index, listed.year()),
+                json!({
+                    "code": 0, "data": { (format!("sh{code}")): {
+                        "day": [[date, "100", "101", "102", "101", "2"]]
+                    }}
+                }),
+            ),
+        ] {
+            cache
+                .write(
+                    &path,
+                    "fixture",
+                    200,
+                    &serde_json::to_vec(&payload).unwrap(),
+                )
+                .unwrap();
+        }
+        let mut audit = AuditLog::create(&store.logs_dir(), "build").unwrap();
+        let (bars, members, manifest) =
+            build_index_tables(store, listed, Some(&mut audit)).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].index_id, index);
+        assert_eq!(bars[0].trade_date, listed);
+        assert_eq!(bars[0].pre_close, Decimal::from(100));
+        assert_eq!(bars[0].close, Decimal::from(101));
+        assert_eq!(bars[0].low, Decimal::from(99));
+        assert_eq!(bars[0].volume, 100);
+        assert!(events(&audit).iter().any(|event| matches!(
+            event, AuditEvent::DiscrepancyResolved { key, majority_sources, dissenting_source, .. }
+            if key.ends_with("/low") && majority_sources == &["csindex"] && dissenting_source == "tencent"
+        )));
+        assert!(members.is_empty());
+        assert_eq!(store.verify_index_daily_bar().unwrap(), bars);
+        assert!(manifest.tables.index_constituent.is_none());
     }
 }

@@ -1,5 +1,6 @@
 use super::{
-    BroadIndexSpec, baostock::*, broad_index_spec, constituent_sources::*, prepare_index_daily_bars,
+    baostock::*, broad_index_spec, constituent_sources::*, has_index_constituent_sources,
+    prepare_index_daily_bars,
 };
 use crate::{AuditEvent, AuditLog, IngestError, RawCache};
 use qsuite_core::{
@@ -727,7 +728,7 @@ pub fn prepare_index_constituents_with_refs(
         .filter(|s| s.security_type == SecurityType::Index && s.list_date <= cutoff)
     {
         let id = sec.security_id;
-        if !broad_index_spec(id).is_none_or(BroadIndexSpec::constituent_enabled) {
+        if !has_index_constituent_sources(id) && broad_index_spec(id).is_some() {
             continue;
         }
         let kind = BaoStockIndexKind::from_index_id(id)
@@ -812,7 +813,11 @@ pub fn build_index_constituents(
     audit: Option<&mut AuditLog>,
 ) -> Result<(Vec<IndexConstituent>, Manifest), IngestError> {
     let rows = prepare_index_constituents(store, cutoff, audit)?;
-    let manifest = store.publish_index_constituent(&rows)?;
+    let manifest = if rows.is_empty() {
+        store.read_manifest()?
+    } else {
+        store.publish_index_constituent(&rows)?
+    };
     Ok((rows, manifest))
 }
 pub fn build_index_tables(
@@ -822,6 +827,10 @@ pub fn build_index_tables(
 ) -> Result<(Vec<IndexDailyBar>, Vec<IndexConstituent>, Manifest), IngestError> {
     let bars = prepare_index_daily_bars(store, cutoff, audit.as_deref_mut())?;
     let rows = prepare_index_constituents(store, cutoff, audit)?;
-    let manifest = store.publish_index_tables(&bars, &rows)?;
+    let manifest = if rows.is_empty() {
+        store.publish_index_daily_bar(&bars)?
+    } else {
+        store.publish_index_tables(&bars, &rows)?
+    };
     Ok((bars, rows, manifest))
 }

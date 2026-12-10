@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
-use qsuite_core::{CALENDAR_START_DATE, SecurityInfo, ShareCapital, TradeDate, TradingCalendar};
+use qsuite_core::{
+    CALENDAR_START_DATE, EtfNav, SecurityInfo, ShareCapital, TradeDate, TradingCalendar,
+};
 
 use crate::calendar::{
     CALENDAR_TABLE_STEM, read_trading_calendar_parquet, validate_trading_calendar,
     write_trading_calendar_parquet,
 };
 use crate::error::StoreError;
+use crate::etf_nav::*;
 use crate::index::*;
 use crate::industry::*;
 use crate::manifest::{
@@ -354,6 +357,13 @@ impl DataStore {
                     "cannot advance latest_trade_date via calendar-only publish while downstream tables exist".into(),
                 ));
             }
+            if existing.tables.etf_nav.is_some() {
+                self.validate_retained_etf_nav(
+                    &existing,
+                    calendar,
+                    &self.read_security_from_manifest(&existing)?,
+                )?;
+            }
             existing.tables
         } else {
             ManifestTables::default()
@@ -434,6 +444,20 @@ impl DataStore {
         Ok(())
     }
 
+    fn validate_retained_etf_nav(
+        &self,
+        manifest: &Manifest,
+        calendar: &TradingCalendar,
+        securities: &[SecurityInfo],
+    ) -> Result<(), StoreError> {
+        if let Some(entry) = &manifest.tables.etf_nav {
+            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            let rows = read_etf_nav_parquet(&self.root.join(&entry.path))?;
+            validate_etf_nav_against_refs(&rows, calendar, securities)?;
+        }
+        Ok(())
+    }
+
     pub fn publish_security_info(&self, rows: &[SecurityInfo]) -> Result<Manifest, StoreError> {
         validate_security_info_table(rows)?;
         let mut session = self.begin_publish()?;
@@ -444,6 +468,13 @@ impl DataStore {
             ));
         }
         self.validate_retained_industry(&manifest, rows)?;
+        if manifest.tables.etf_nav.is_some() {
+            self.validate_retained_etf_nav(
+                &manifest,
+                &self.read_calendar_from_manifest(&manifest)?,
+                rows,
+            )?;
+        }
         self.validate_retained_share_capital(&manifest, rows, manifest.latest_trade_date()?)?;
         manifest.tables.security_info = Some(session.stage_file(
             DATA_DIR,
@@ -481,14 +512,32 @@ impl DataStore {
         stage_share_capital
     );
 
+    referenced_table_methods!(
+        etf_nav,
+        EtfNav,
+        ETF_NAV_TABLE_STEM,
+        read_etf_nav,
+        verify_etf_nav,
+        publish_etf_nav,
+        read_etf_nav_parquet,
+        write_etf_nav_parquet,
+        validate_etf_nav_against_refs,
+        stage_etf_nav
+    );
+
     fn table_references(
         &self,
         manifest: &Manifest,
     ) -> Result<(TradingCalendar, Vec<SecurityInfo>), StoreError> {
-        Ok((
-            self.read_calendar_from_manifest(manifest)?,
-            self.read_security_from_manifest(manifest)?,
-        ))
+        let calendar = self.read_calendar_from_manifest(manifest)?;
+        let latest = manifest.latest_trade_date()?;
+        if calendar.last() != latest {
+            return Err(StoreError::InvariantViolation(format!(
+                "trading_calendar last date {} != manifest latest_trade_date {latest}",
+                calendar.last()
+            )));
+        }
+        Ok((calendar, self.read_security_from_manifest(manifest)?))
     }
 
     fn publish_with_refs(
@@ -944,6 +993,25 @@ impl DataStore {
         rows: SnapshotTables<'_>,
         share_capital: Option<&[ShareCapital]>,
         force: bool,
+        on_stage: impl FnMut(&str),
+    ) -> Result<Manifest, StoreError> {
+        self.publish_snapshot_with_optional_tables(
+            previous,
+            rows,
+            share_capital,
+            None,
+            force,
+            on_stage,
+        )
+    }
+
+    pub fn publish_snapshot_with_optional_tables(
+        &self,
+        previous: &Manifest,
+        rows: SnapshotTables<'_>,
+        share_capital: Option<&[ShareCapital]>,
+        etf_nav: Option<&[EtfNav]>,
+        force: bool,
         mut on_stage: impl FnMut(&str),
     ) -> Result<Manifest, StoreError> {
         let mut session = self.begin_publish()?;
@@ -982,11 +1050,27 @@ impl DataStore {
         } else {
             self.validate_retained_share_capital(&manifest, securities, calendar.last())?;
         }
+        if let Some(rows) = etf_nav {
+            on_stage(&format!("etf_nav (rows={})", rows.len()));
+            Self::stage_etf_nav(&mut session, &mut manifest, calendar, securities, rows)?;
+        } else {
+            self.validate_retained_etf_nav(&manifest, calendar, securities)?;
+        }
         if let Some((bars, members)) = rows.index {
             on_stage(&format!("index_daily_bar (rows={})", bars.len()));
             Self::stage_bars(&mut session, &mut manifest, calendar, securities, bars)?;
-            on_stage(&format!("index_constituent (rows={})", members.len()));
-            Self::stage_constituents(&mut session, &mut manifest, calendar, securities, members)?;
+            if members.is_empty() {
+                manifest.tables.index_constituent = None;
+            } else {
+                on_stage(&format!("index_constituent (rows={})", members.len()));
+                Self::stage_constituents(
+                    &mut session,
+                    &mut manifest,
+                    calendar,
+                    securities,
+                    members,
+                )?;
+            }
         } else {
             manifest.tables.index_daily_bar = None;
             manifest.tables.index_constituent = None;

@@ -3,6 +3,9 @@ use parquet::{
     arrow::{ArrowSchemaConverter, arrow_reader::ParquetRecordBatchReaderBuilder},
     basic::Compression,
 };
+use qsuite_core::index_registry::{
+    CSI300_INDEX_ID, broad_index_spec, has_index_constituent_sources,
+};
 use qsuite_core::*;
 use serde::Serialize;
 use std::{
@@ -209,6 +212,23 @@ impl DataStore {
                 );
             }
         }
+        if let Some(entry) = &t.etf_nav {
+            let nav = report.read(
+                root,
+                ETF_NAV_TABLE_STEM,
+                Some(entry),
+                false,
+                read_etf_nav_parquet,
+                Vec::len,
+            );
+            if let (Some(rows), Some(c), Some(s)) = (&nav, &cal, &securities) {
+                report.check(
+                    ETF_NAV_TABLE_STEM,
+                    "references",
+                    validate_etf_nav_against_refs(rows, c, s),
+                );
+            }
+        }
         let index_required = t.index_daily_bar.is_some()
             || t.index_constituent.is_some()
             || securities
@@ -223,11 +243,17 @@ impl DataStore {
             read_index_daily_bar_parquet,
             Vec::len,
         );
+        let constituents_required = securities.iter().flatten().any(|s| {
+            s.security_type == SecurityType::Index
+                && s.list_date <= latest
+                && (has_index_constituent_sources(s.security_id)
+                    || broad_index_spec(s.security_id).is_none())
+        });
         let members = report.read(
             root,
             "index_constituent",
             t.index_constituent.as_ref(),
-            index_required,
+            constituents_required,
             read_index_constituent_parquet,
             Vec::len,
         );
@@ -307,7 +333,7 @@ fn verify_constituent_counts(
     members: &[IndexConstituent],
     report: &mut VerifyReport,
 ) -> Result<(), StoreError> {
-    let index: SecurityId = "000300.SH".parse()?;
+    let index: SecurityId = CSI300_INDEX_ID.parse()?;
     let mut changes = HashMap::<TradeDate, i64>::new();
     let mut first = None;
     for r in members.iter().filter(|r| r.index_id == index) {

@@ -94,6 +94,24 @@ impl SecurityInfo {
         delist_date: Option<TradeDate>,
         settlement_cycle: SettlementCycle,
     ) -> Result<Self, CoreError> {
+        Self::etf_with_fee_type(
+            security_id,
+            display_name,
+            list_date,
+            delist_date,
+            settlement_cycle,
+            FeeType::Etf,
+        )
+    }
+
+    pub fn etf_with_fee_type(
+        security_id: SecurityId,
+        display_name: impl Into<String>,
+        list_date: TradeDate,
+        delist_date: Option<TradeDate>,
+        settlement_cycle: SettlementCycle,
+        fee_type: FeeType,
+    ) -> Result<Self, CoreError> {
         Self {
             security_id,
             security_type: SecurityType::Etf,
@@ -106,7 +124,7 @@ impl SecurityInfo {
             min_order_qty: Some(ETF_MIN_ORDER_QTY),
             order_qty_step: Some(ETF_ORDER_QTY_STEP),
             settlement_cycle: Some(settlement_cycle),
-            fee_type: Some(FeeType::Etf),
+            fee_type: Some(fee_type),
         }
         .validated()
     }
@@ -166,7 +184,7 @@ impl SecurityInfo {
                     && self.min_order_qty == Some(ETF_MIN_ORDER_QTY)
                     && self.order_qty_step == Some(ETF_ORDER_QTY_STEP)
                     && self.settlement_cycle.is_some()
-                    && self.fee_type == Some(FeeType::Etf)
+                    && matches!(self.fee_type, Some(FeeType::Etf | FeeType::MoneyMarketEtf))
             }
             SecurityType::Index => {
                 self.board == Board::Index

@@ -112,7 +112,7 @@ fn reconcile_stocks_etfs_index_quorum_and_cutoff_truncation() {
     };
     let rows = reconcile_security_info(&inputs, cutoff, Some(&mut log)).unwrap();
     let find = |code: &str| rows.iter().find(|r| r.security_id == id(code)).unwrap();
-    assert_eq!(rows.len(), 11);
+    assert_eq!(rows.len(), 13);
     for (code, board) in [
         ("600000.SH", Board::Main),
         ("000003.SZ", Board::Main),
@@ -137,6 +137,21 @@ fn reconcile_stocks_etfs_index_quorum_and_cutoff_truncation() {
     }
     assert_eq!(find("510010.SH").display_name, "黄金ETF");
     assert_eq!(find(CSI300_INDEX_ID).list_date, date(CSI300_LIST_DATE_STR));
+    for (code, name, listed) in [
+        ("000852.SH", "中证1000", "2014-10-17"),
+        ("000906.SH", "中证800", "2007-01-15"),
+    ] {
+        let index = find(code);
+        assert_eq!(index.security_type, SecurityType::Index);
+        assert_eq!(index.display_name, name);
+        assert_eq!(index.list_date, date(listed));
+        assert!(
+            !reconcile_security_info(&inputs, index.list_date.prev_day().unwrap(), None)
+                .unwrap()
+                .iter()
+                .any(|s| s.security_id == index.security_id)
+        );
+    }
     let events = fs::read_to_string(log.path())
         .unwrap()
         .lines()
@@ -275,7 +290,7 @@ fn offline_fetch_and_build_security_info_into_store() {
     }
     calendar(&store, cutoff);
     let (rows, manifest) = build_security_info(&store, cutoff, None).unwrap();
-    assert_eq!(manifest.tables.security_info.unwrap().row_count, 6);
+    assert_eq!(manifest.tables.security_info.unwrap().row_count, 8);
     assert_eq!(rows, store.verify_security_info().unwrap());
     assert_eq!(
         rows.iter()

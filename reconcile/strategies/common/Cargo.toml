@@ -1,0 +1,10 @@
+[package]
+name = "jq-strategy-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-strategy-sdk.workspace = true
+chrono.workspace = true
+rust_decimal.workspace = true

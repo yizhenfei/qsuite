@@ -24,6 +24,7 @@ struct SecurityHistory {
     raw: Vec<DailyBar>,
     history: Vec<HistoryBar>,
     factors: Vec<(TradeDate, i64)>,
+    benchmark_prior_close: Option<(TradeDate, Decimal)>,
     forward: OnceCell<Box<ForwardHistory>>,
     industry: Vec<SecurityIndustry>,
     capital: Vec<ShareCapital>,
@@ -36,6 +37,7 @@ impl SecurityHistory {
             raw: Vec::new(),
             history: Vec::new(),
             factors: Vec::new(),
+            benchmark_prior_close: None,
             forward: OnceCell::new(),
             industry: Vec::new(),
             capital: Vec::new(),
@@ -117,6 +119,7 @@ pub struct MarketView {
     actions: BTreeMap<TradeDate, Vec<CorporateAction>>,
     filtered: OnceCell<Box<FilteredMarket>>,
     latest_date: TradeDate,
+    benchmark_prior_index: Option<(Symbol, TradeDate, Decimal)>,
 }
 
 impl MarketView {
@@ -125,6 +128,16 @@ impl MarketView {
         start_date: TradeDate,
         end_date: TradeDate,
         lookback_days: usize,
+    ) -> Result<Self, BacktestError> {
+        Self::load_with_benchmark(store, start_date, end_date, lookback_days, None)
+    }
+
+    pub(crate) fn load_with_benchmark(
+        store: &DataStore,
+        start_date: TradeDate,
+        end_date: TradeDate,
+        lookback_days: usize,
+        benchmark: Option<SecurityId>,
     ) -> Result<Self, BacktestError> {
         validate_dates(start_date, end_date)?;
         let manifest = store.read_manifest()?;
@@ -137,6 +150,7 @@ impl MarketView {
         }
         let first = dates[start.saturating_sub(lookback_days)];
         let last = dates[end - 1];
+        let benchmark_prior_date = calendar.prev_trade_date(dates[start]);
         let mut securities: BTreeMap<_, _> = store
             .read_security_info()?
             .into_iter()
@@ -166,6 +180,49 @@ impl MarketView {
                     let history = security_mut(&mut securities, row.security_id)?;
                     history.history.push(history_bar(&row)?);
                     history.raw.push(row);
+                } else if Some(row.security_id) == benchmark
+                    && row.trade_date < first
+                    && row.trade_status == core::TradeStatus::Trading
+                {
+                    security_mut(&mut securities, row.security_id)?.benchmark_prior_close =
+                        Some((row.trade_date, row.close));
+                }
+            }
+        }
+        if manifest.tables.etf_nav.is_some() {
+            for row in store.read_etf_nav()? {
+                if (first..=last).contains(&row.trade_date) {
+                    let history = security_mut(&mut securities, row.security_id)?;
+                    if history.info.security_type == core::SecurityType::Etf
+                        && let Some(index) = history.row_on(row.trade_date)
+                    {
+                        history.history[index].unit_nav =
+                            Price(to_scaled_i64(row.unit_nav, PRICE_SCALE)?);
+                    }
+                }
+            }
+        }
+        if let Some(history) = benchmark.and_then(|id| securities.get_mut(&symbol(id)))
+            && history.info.security_type != core::SecurityType::Index
+            && history.benchmark_prior_close.is_none()
+            && !history
+                .raw
+                .iter()
+                .take_while(|bar| bar.trade_date < dates[start])
+                .any(|bar| bar.trade_status == core::TradeStatus::Trading)
+        {
+            for year in (history.info.list_date.year()..first.year()).rev() {
+                if let Some(row) = store
+                    .read_daily_bar_year(year)?
+                    .into_iter()
+                    .rev()
+                    .find(|row| {
+                        row.security_id == history.info.security_id
+                            && row.trade_status == core::TradeStatus::Trading
+                    })
+                {
+                    history.benchmark_prior_close = Some((row.trade_date, row.close));
+                    break;
                 }
             }
         }
@@ -188,11 +245,16 @@ impl MarketView {
             }
         }
         let mut indexes: BTreeMap<_, IndexHistory> = BTreeMap::new();
+        let mut benchmark_prior_index = None;
         if manifest.tables.index_daily_bar.is_some() {
             for row in store.read_index_daily_bar()? {
                 if (first..=last).contains(&row.trade_date) {
                     let view = index_bar(&row)?;
                     indexes.entry(view.symbol).or_default().bars.push(view);
+                } else if Some(row.index_id) == benchmark
+                    && Some(row.trade_date) == benchmark_prior_date
+                {
+                    benchmark_prior_index = Some((symbol(row.index_id), row.trade_date, row.close));
                 }
             }
         }
@@ -223,6 +285,7 @@ impl MarketView {
             actions,
             filtered: OnceCell::new(),
             latest_date: manifest.latest_trade_date()?,
+            benchmark_prior_index,
         })
     }
 
@@ -319,6 +382,48 @@ impl MarketView {
         Some(Decimal::new(bars[index].close.raw(), PRICE_SCALE))
     }
 
+    pub fn benchmark_value_on(&self, benchmark: Symbol, date: TradeDate) -> Option<Decimal> {
+        if let Some(close) = self.index_close_on(benchmark, date).or_else(|| {
+            self.benchmark_prior_index
+                .filter(|&(sym, day, _)| sym == benchmark && day == date)
+                .map(|(_, _, close)| close)
+        }) {
+            return Some(close);
+        }
+        let history = self.securities.get(&benchmark)?;
+        if date < history.info.list_date || history.info.delist_date.is_some_and(|end| date >= end)
+        {
+            return None;
+        }
+        let close = self.last_known_close(benchmark, date).or_else(|| {
+            history
+                .benchmark_prior_close
+                .filter(|&(day, _)| day <= date)
+                .map(|(_, close)| close)
+        })?;
+        close.checked_mul(Decimal::new(history.factor_on(date), ADJ_FACTOR_SCALE))
+    }
+
+    pub(crate) fn benchmark_initial_close(&self, benchmark: Symbol) -> Option<Decimal> {
+        let first = self.trading_days()[0];
+        if let Some(close) = self
+            .calendar
+            .prev_trade_date(first)
+            .and_then(|previous| self.benchmark_value_on(benchmark, previous))
+        {
+            return Some(close);
+        }
+        if let Some(bars) = self.indexes.get(&benchmark).map(|history| &history.bars)
+            && let Ok(index) = bars.binary_search_by_key(&date_int(first), |bar| bar.trade_date)
+        {
+            return Some(Decimal::new(bars[index].pre_close.raw(), PRICE_SCALE));
+        }
+        let history = self.securities.get(&benchmark)?;
+        let bar = self.raw_bar_on(benchmark, first)?;
+        bar.pre_close
+            .checked_mul(Decimal::new(history.factor_on(first), ADJ_FACTOR_SCALE))
+    }
+
     pub fn last_known_close(&self, sym: Symbol, up_to: TradeDate) -> Option<Decimal> {
         let bars = &self.securities.get(&sym)?.raw;
         let end = bars.partition_point(|bar| bar.trade_date <= up_to);
@@ -373,6 +478,7 @@ impl MarketView {
             fee_type: match info.fee_type? {
                 core::FeeType::Stock => FeeType::Stock,
                 core::FeeType::Etf => FeeType::Etf,
+                core::FeeType::MoneyMarketEtf => FeeType::MoneyMarketEtf,
             },
         })
     }
@@ -611,6 +717,7 @@ fn history_bar(row: &DailyBar) -> Result<HistoryBar, core::CoreError> {
         close: Price(scaled(row.close)?),
         volume: row.volume,
         amount: Money(scaled(row.amount)?),
+        unit_nav: Price(PRICE_NONE),
         trade_status: match row.trade_status {
             core::TradeStatus::Trading => TradeStatus::Trading,
             core::TradeStatus::Suspended => TradeStatus::Suspended,
@@ -638,6 +745,7 @@ fn visible_bar(
         high: price(bar.high),
         low: price(bar.low),
         close: price(bar.close),
+        unit_nav: price(bar.unit_nav),
         volume: if known { bar.volume } else { QTY_NONE },
         amount: if known { bar.amount } else { Money(MONEY_NONE) },
         trade_status: bar.trade_status,

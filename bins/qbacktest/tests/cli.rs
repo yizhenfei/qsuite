@@ -199,7 +199,10 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
     assert_eq!(report["config"]["min_commission"], "5");
     assert_eq!(report["config"]["etf_min_commission"], "5");
     assert_eq!(report["config"]["stamp_duty"], "Historical");
+    assert_eq!(report["config"]["dividend_tax"], "Statutory");
+    assert_eq!(report["metrics"]["total_dividend_tax"], "0");
     assert_eq!(report["config"]["transfer_fee_rate"], "0.00001");
+    assert_eq!(report["config"]["slippage_bps"], "0");
     assert_eq!(report["config"]["max_volume_ratio"], "0.10");
     assert_eq!(report["config"]["delist_recovery_ratio"], "1.0");
     assert!(report["config"]["benchmark"].is_null());
@@ -222,6 +225,10 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
         "1000000.1234",
         "--stamp-duty",
         "0.001",
+        "--dividend-tax",
+        "none",
+        "--slippage-bps",
+        "12.3",
         "--slippage-ticks",
         "1",
         "--lookback",
@@ -241,6 +248,8 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
     assert_eq!(saved["saved_run"]["name"], "first");
     assert_eq!(saved["config"]["initial_cash"], "1000000.1234");
     assert_eq!(saved["config"]["stamp_duty"]["Fixed"], "0.001");
+    assert_eq!(saved["config"]["dividend_tax"], "None");
+    assert_eq!(saved["config"]["slippage_bps"], "12.3");
     assert_eq!(saved["config"]["slippage_ticks"], 1);
     assert_eq!(saved["config"]["lookback_days"], 2);
     assert_eq!(saved["config"]["delist_recovery_ratio"], "0.5");

@@ -1,4 +1,5 @@
 use std::cell::LazyCell;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
@@ -7,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use qsuite_core::{SecurityId, SecurityInfo, SecurityType, TradeDate, TradingCalendar};
+use qsuite_ingest::etf_nav::{build_etf_nav, fetch_etf_nav_raw, prepare_etf_nav};
 use qsuite_ingest::index::*;
 use qsuite_ingest::industry::*;
 use qsuite_ingest::market::*;
@@ -41,7 +43,8 @@ pub fn default_http_client() -> HttpClient {
             EM_FUND_F10_HOST,
             Duration::from_millis(EM_FUND_F10_MIN_INTERVAL_MS),
         )
-        .with_domain_interval(EM_FUND_HOST, Duration::from_millis(500))
+        .with_domain_interval("api.fund.eastmoney.com", Duration::from_millis(100))
+        .with_domain_interval(EM_FUND_HOST, Duration::from_millis(100))
         .with_domain_interval(SSE_HOST, Duration::from_millis(SSE_MIN_INTERVAL_MS))
         .with_domain_interval(SZSE_HOST, Duration::from_millis(SZSE_MIN_INTERVAL_MS))
         .with_domain_interval(SW_HOST, Duration::from_millis(SW_MIN_INTERVAL_MS))
@@ -341,7 +344,7 @@ fn full_verify(
                         let _ = log_progress(
                             p,
                             format_args!(
-                                "[verify] snapshot checking 7 tables & cross-table invariants... ({}s)",
+                                "[verify] snapshot checking tables and cross-table invariants... ({}s)",
                                 started.elapsed().as_secs()
                             ),
                         );
@@ -445,19 +448,20 @@ fn listed_indices(
         Err(qsuite_store::StoreError::ManifestNotFound(_)) => false,
         Err(e) => return Err(e.into()),
     };
-    if !has_table {
-        return Ok(BROAD_INDICES
-            .iter()
-            .map(|spec| (spec.security_id(), spec.list_trade_date()))
-            .filter(|&(_, list)| list <= date)
-            .collect());
-    }
-    Ok(store
-        .read_security_info()?
+    let mut indices: BTreeMap<_, _> = broad_based_indices(date)?
         .into_iter()
-        .filter(|s| s.security_type == SecurityType::Index && s.list_date <= date)
         .map(|s| (s.security_id, s.list_date))
-        .collect())
+        .collect();
+    if has_table {
+        indices.extend(
+            store
+                .read_security_info()?
+                .into_iter()
+                .filter(|s| s.security_type == SecurityType::Index && s.list_date <= date)
+                .map(|s| (s.security_id, s.list_date)),
+        );
+    }
+    Ok(indices.into_iter().collect())
 }
 fn index_fetch(
     http: &HttpClient,
@@ -499,7 +503,7 @@ fn fetch_indices(
             }
         };
         fetch_index_daily_bar_raw_with_progress(http, cache, id, list, date, force, &mut progress)?;
-        if broad_index_spec(id).is_none_or(BroadIndexSpec::constituent_enabled) {
+        if has_index_constituent_sources(id) || broad_index_spec(id).is_none() {
             fetch_index_constituent_raw_with_progress(
                 http,
                 factory,
@@ -536,13 +540,24 @@ fn index_build(
 fn index_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     log_progress(out, format_args!("[verify] index"))?;
     let bars = store.verify_index_daily_bar()?;
-    let rows = store.verify_index_constituent()?;
+    let manifest = store.read_manifest()?;
+    let latest = manifest.latest_trade_date()?;
+    let constituents = if manifest.tables.index_constituent.is_some()
+        || store.read_security_info()?.iter().any(|s| {
+            s.security_type == SecurityType::Index
+                && s.list_date <= latest
+                && (has_index_constituent_sources(s.security_id)
+                    || broad_index_spec(s.security_id).is_none())
+        }) {
+        store.verify_index_constituent()?.len()
+    } else {
+        0
+    };
     log_progress(
         out,
         format_args!(
-            "[verify] index ok (bars={}, constituents={})",
+            "[verify] index ok (bars={}, constituents={constituents})",
             bars.len(),
-            rows.len()
         ),
     )?;
     Ok(())
@@ -924,6 +939,39 @@ fn share_capital_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     Ok(())
 }
 
+fn etf_nav_fetch(
+    http: &HttpClient,
+    store: &DataStore,
+    date: TradeDate,
+    force: bool,
+    securities: Option<&[SecurityInfo]>,
+    out: &mut impl Write,
+) -> RunResult {
+    log_progress(out, format_args!("[fetch] etf-nav cutoff={date}"))?;
+    fetch_etf_nav_raw(http, store, date, force, securities)?;
+    log_progress(out, format_args!("[fetch] etf-nav done"))?;
+    Ok(())
+}
+
+fn etf_nav_build(store: &DataStore, date: TradeDate, out: &mut impl Write) -> RunResult {
+    log_progress(out, format_args!("[build] etf-nav cutoff={date}"))?;
+    let rows = build_etf_nav(store, date)?;
+    log_progress(
+        out,
+        format_args!("[build] etf-nav done (rows={})", rows.len()),
+    )?;
+    Ok(())
+}
+
+fn etf_nav_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
+    let rows = store.verify_etf_nav()?;
+    log_progress(
+        out,
+        format_args!("[verify] etf-nav ok (rows={})", rows.len()),
+    )?;
+    Ok(())
+}
+
 /// Prepare against the new calendar without exposing its watermark to readers
 /// until the matching index, corporate actions and yearly partitions are ready.
 fn advance_snapshot(
@@ -1013,12 +1061,15 @@ fn advance_snapshot(
         if let Some((http, factory)) = fetch {
             industry_fetch_with_securities(http, factory, store, &securities, date, force, out)?;
             share_capital_fetch(http, store, date, force, Some(&securities), out)?;
+            etf_nav_fetch(http, store, date, force, Some(&securities), out)?;
         }
         let industry = industry.map_or_else(|| prepare_industry(audit, out), Ok)?;
         log_progress(out, format_args!("[build] share-capital cutoff={date}"))?;
         let share_capital =
             prepare_share_capital(&cache, &securities, date, calendar.last(), Some(audit))?;
-        let manifest = store.publish_snapshot_with_share_capital(
+        log_progress(out, format_args!("[build] etf-nav cutoff={date}"))?;
+        let etf_nav = prepare_etf_nav(&cache, &securities, date, &calendar)?;
+        let manifest = store.publish_snapshot_with_optional_tables(
             previous,
             qsuite_store::SnapshotTables {
                 calendar: &calendar,
@@ -1031,6 +1082,7 @@ fn advance_snapshot(
                 industry: Some(&industry),
             },
             Some(&share_capital),
+            Some(&etf_nav),
             rebuild,
             |detail| {
                 let _ = log_progress(out, format_args!("[build] staging {detail}"));
@@ -1074,6 +1126,10 @@ fn advance_snapshot(
             out,
             format_args!("[build] share-capital done (rows={})", share_capital.len()),
         )?;
+        log_progress(
+            out,
+            format_args!("[build] etf-nav done (rows={})", etf_nav.len()),
+        )?;
         drop(years);
         if sync {
             full_verify(store, audit, out, VerifyProgress::SameAsOut)?;
@@ -1116,6 +1172,10 @@ fn advance_snapshot(
                 out,
                 format_args!("[verify] share-capital ok (rows={})", share_capital.len()),
             )?;
+            log_progress(
+                out,
+                format_args!("[verify] etf-nav ok (rows={})", etf_nav.len()),
+            )?;
         }
         Ok(())
     })
@@ -1157,6 +1217,7 @@ fn dispatch<'a>(
             let sync = matches!(cli.command, Command::Sync { .. });
             if previous.tables.security_industry.is_some()
                 || previous.tables.share_capital.is_some()
+                || previous.tables.etf_nav.is_some()
                 || (previous.tables.has_other_tables_besides_calendar()
                     && (!sync || date != previous.latest_trade_date()?))
             {
@@ -1199,12 +1260,15 @@ fn dispatch<'a>(
                     force,
                     out,
                 )?;
-                share_capital_fetch(client(), &store, date, force, Some(&securities), out)
+                share_capital_fetch(client(), &store, date, force, Some(&securities), out)?;
+                etf_nav_fetch(client(), &store, date, force, Some(&securities), out)
             });
         }
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Industry);
         dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
         *selection(&mut cli.command).expect("dataset command") = Some(Dataset::ShareCapital);
+        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
+        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::EtfNav);
         if matches!(cli.command, Command::Sync { .. }) {
             dispatch(cli, now, client, factory, out, live_stderr)?;
             return with_audit(&store, "sync", &date.to_string(), |audit| {
@@ -1222,6 +1286,9 @@ fn dispatch<'a>(
         } => {
             let date = resolve(cutoff)?;
             with_audit(&store, "fetch", &date.to_string(), |_| {
+                if only == Some(Dataset::EtfNav) {
+                    return etf_nav_fetch(client(), &store, date, force, None, out);
+                }
                 if only == Some(Dataset::ShareCapital) {
                     return share_capital_fetch(client(), &store, date, force, None, out);
                 }
@@ -1259,6 +1326,9 @@ fn dispatch<'a>(
                 None
             };
             with_audit(&store, "build", &date.to_string(), |audit| {
+                if only == Some(Dataset::EtfNav) {
+                    return etf_nav_build(&store, date, out);
+                }
                 if only == Some(Dataset::ShareCapital) {
                     return share_capital_build(&store, date, audit, out);
                 }
@@ -1307,6 +1377,9 @@ fn dispatch<'a>(
                     };
                     return full_verify(&store, audit, out, progress);
                 }
+                if only == Some(Dataset::EtfNav) {
+                    return etf_nav_verify(&store, out);
+                }
                 if only == Some(Dataset::ShareCapital) {
                     return share_capital_verify(&store, out);
                 }
@@ -1346,6 +1419,11 @@ fn dispatch<'a>(
                 None
             };
             with_audit(&store, "sync", &date.to_string(), |audit| {
+                if only == Some(Dataset::EtfNav) {
+                    etf_nav_fetch(client(), &store, date, force, None, out)?;
+                    etf_nav_build(&store, date, out)?;
+                    return etf_nav_verify(&store, out);
+                }
                 if only == Some(Dataset::ShareCapital) {
                     share_capital_fetch(client(), &store, date, force, None, out)?;
                     share_capital_build(&store, date, audit, out)?;
@@ -1401,6 +1479,48 @@ fn dispatch<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_fetch_selection_includes_registrations_missing_from_legacy_security_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DataStore::new(tmp.path());
+        let cutoff: TradeDate = "2014-10-17".parse().unwrap();
+        let calendar =
+            TradingCalendar::new(vec![qsuite_core::CALENDAR_START_DATE, cutoff]).unwrap();
+        store.publish_trading_calendar(&calendar).unwrap();
+        let mut legacy: Vec<_> = broad_based_indices(cutoff)
+            .unwrap()
+            .into_iter()
+            .filter(|s| has_index_constituent_sources(s.security_id))
+            .collect();
+        legacy.insert(
+            0,
+            SecurityInfo::index(
+                "000001.SH".parse().unwrap(),
+                "上证指数",
+                calendar.first(),
+                None,
+            )
+            .unwrap(),
+        );
+        store.publish_security_info(&legacy).unwrap();
+
+        let indices = listed_indices(&store, cutoff).unwrap();
+        assert_eq!(
+            indices
+                .into_iter()
+                .map(|(id, _)| id.to_string())
+                .collect::<Vec<_>>(),
+            [
+                "000001.SH",
+                "000016.SH",
+                "000300.SH",
+                "000852.SH",
+                "000905.SH",
+                "000906.SH"
+            ],
+        );
+    }
 
     #[test]
     fn byte_units_and_rounding() {

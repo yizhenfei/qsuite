@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
 };
 
-use qsuite_core::{PRICE_SCALE, TradeDate};
+use qsuite_core::TradeDate;
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{
     AccountView, AdjustMode, BarView, DateInt, FillView, HistoryBar, IndexBarView, IndustryView,
@@ -53,11 +53,12 @@ impl BacktestEngine {
         log_writer: Option<&mut W>,
     ) -> Result<BacktestResult, BacktestError> {
         config.validate()?;
-        let market = MarketView::load(
+        let market = MarketView::load_with_benchmark(
             store,
             config.start_date,
             config.end_date,
             config.lookback_days,
+            config.benchmark,
         )?;
         let trading_days = market.trading_days().to_vec();
         let mut ctx = EngineContext {
@@ -85,7 +86,8 @@ impl BacktestEngine {
         let mut equity_curve = Vec::with_capacity(trading_days.len());
         let mut settlement_events = Vec::new();
         let benchmark = config.benchmark.map(symbol);
-        let mut benchmark_initial_close = None;
+        let benchmark_initial_close =
+            benchmark.and_then(|sym| ctx.market.benchmark_initial_close(sym));
         for (index, &date) in trading_days.iter().enumerate() {
             ctx.date = date;
             ctx.next_date = trading_days.get(index + 1).copied();
@@ -93,6 +95,7 @@ impl BacktestEngine {
                 &ctx.market,
                 date,
                 config.delist_recovery_ratio,
+                config.dividend_tax,
             )?);
             ctx.broker.start_day(date);
             ctx.today_fills.clear();
@@ -132,11 +135,6 @@ impl BacktestEngine {
                     .map(FillRecord::to_view),
             );
             ctx.refresh_orders();
-            if index == 0 {
-                benchmark_initial_close = benchmark
-                    .and_then(|sym| ctx.market.index_bar(sym))
-                    .map(|bar| Decimal::new(bar.pre_close.raw(), PRICE_SCALE));
-            }
             ctx.account.mark_to_market(&ctx.market, date);
             ctx.positions = ctx.account.position_views();
             let cash = ctx.account.available_cash + ctx.account.frozen_cash;
@@ -152,7 +150,7 @@ impl BacktestEngine {
                 market_value,
                 total_equity: cash + market_value,
                 daily_return: None,
-                benchmark_close: benchmark.and_then(|sym| ctx.market.index_close_on(sym, date)),
+                benchmark_close: benchmark.and_then(|sym| ctx.market.benchmark_value_on(sym, date)),
                 benchmark_nav: None,
                 drawdown: 0.0,
                 position_count: ctx.positions.len(),
@@ -180,6 +178,7 @@ impl BacktestEngine {
             config.risk_free_rate,
             benchmark_initial_close,
             &ctx.broker,
+            &settlement_events,
         );
         Ok(BacktestResult {
             strategy_meta,

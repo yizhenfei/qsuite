@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use qsuite_backtest::{BacktestConfig, StampDutyMode};
+use qsuite_backtest::{BacktestConfig, DividendTaxMode, StampDutyMode};
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_strategy_sdk::LogLevel;
 use rust_decimal::Decimal;
@@ -80,10 +80,17 @@ pub(crate) struct RunArgs {
     etf_min_commission: Decimal,
     #[arg(long, default_value = "historical", value_parser = stamp_duty)]
     stamp_duty: StampDutyMode,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "statutory|none",
+        default_value = "statutory"
+    )]
+    dividend_tax: DividendTaxArg,
     #[arg(long, default_value = "0.00001")]
     transfer_fee: Decimal,
-    #[arg(long, default_value_t = 0)]
-    slippage_bps: u32,
+    #[arg(long, value_name = "BPS", default_value = "0", value_parser = Decimal::from_str_exact)]
+    slippage_bps: Decimal,
     #[arg(long, default_value_t = 0)]
     slippage_ticks: u32,
     #[arg(long, default_value = "0.10")]
@@ -122,6 +129,10 @@ impl RunArgs {
             min_commission: self.min_commission,
             etf_min_commission: self.etf_min_commission,
             stamp_duty: self.stamp_duty,
+            dividend_tax: match self.dividend_tax {
+                DividendTaxArg::Statutory => DividendTaxMode::Statutory,
+                DividendTaxArg::None => DividendTaxMode::None,
+            },
             transfer_fee_rate: self.transfer_fee,
             slippage_bps: self.slippage_bps,
             slippage_ticks: self.slippage_ticks,
@@ -132,6 +143,12 @@ impl RunArgs {
             ..BacktestConfig::new(self.start, self.end)
         }
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DividendTaxArg {
+    Statutory,
+    None,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

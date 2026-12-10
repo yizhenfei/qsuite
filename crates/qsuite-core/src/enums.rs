@@ -78,7 +78,7 @@ impl Exchange {
 string_enum!("Market board or security category.", Board, { Main => "Main", ChiNext => "ChiNext", Star => "STAR", Etf => "ETF", Index => "Index" });
 string_enum!("Settlement cycle (`T+1` or `T+0`).", SettlementCycle, { TPlus1 => "T+1", TPlus0 => "T+0" });
 optional_parquet_enum!(SettlementCycle);
-string_enum!("Transaction fee schedule group.", FeeType, { Stock => "Stock", Etf => "ETF" });
+string_enum!("Transaction fee schedule group.", FeeType, { Stock => "Stock", Etf => "ETF", MoneyMarketEtf => "MoneyMarketEtf" });
 optional_parquet_enum!(FeeType);
 string_enum!("Daily trading status.", TradeStatus, { Trading => "Trading", Suspended => "Suspended" });
 string_enum!("Daily risk-warning status.", RiskStatus, { Normal => "Normal", St => "ST", Delisting => "Delisting" });
@@ -138,7 +138,11 @@ mod tests {
         assert_eq!(SettlementCycle::option_to_parquet_str(None), "");
         assert_eq!(SettlementCycle::option_from_parquet_str("").unwrap(), None);
 
-        for (v, s) in [(FeeType::Stock, "Stock"), (FeeType::Etf, "ETF")] {
+        for (v, s) in [
+            (FeeType::Stock, "Stock"),
+            (FeeType::Etf, "ETF"),
+            (FeeType::MoneyMarketEtf, "MoneyMarketEtf"),
+        ] {
             assert_eq!(FeeType::option_to_parquet_str(Some(v)), s);
             assert_eq!(FeeType::option_from_parquet_str(s).unwrap(), Some(v));
         }

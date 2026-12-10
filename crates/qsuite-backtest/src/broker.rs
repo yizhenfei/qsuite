@@ -135,6 +135,7 @@ impl Broker {
                     match order.side {
                         Side::Buy => account.apply_buy_fill(
                             security,
+                            date,
                             fill.qty,
                             fill.price,
                             fees,
@@ -278,13 +279,7 @@ fn prepare_fill<'a>(
         return Ok(Match::Reject(ZeroVolume));
     }
 
-    let offset = base * Decimal::new(i64::from(config.slippage_bps), 4)
-        + tick * Decimal::from(config.slippage_ticks);
-    let shifted = match order.side {
-        Side::Buy => base + offset,
-        Side::Sell => base - offset,
-    };
-    let mut price = round_to_tick_half_up(shifted, tick)?;
+    let mut price = slipped_price(config, base, tick, order.side)?;
     if bar.has_price_limit {
         price = price.clamp(bar.limit_down, bar.limit_up);
     }
@@ -311,6 +306,22 @@ fn prepare_fill<'a>(
     }
 
     Ok(Match::Fill(security, qty, price, value, fees))
+}
+
+fn slipped_price(
+    config: &BacktestConfig,
+    base: Decimal,
+    tick: Decimal,
+    side: Side,
+) -> Result<Decimal, CoreError> {
+    let bps_offset = base * config.slippage_bps / Decimal::from(10_000);
+    let tick_offset = tick * Decimal::from(config.slippage_ticks);
+    let offset = bps_offset + tick_offset;
+    let shifted = match side {
+        Side::Buy => base + offset,
+        Side::Sell => base - offset,
+    };
+    round_to_tick_half_up(shifted, tick)
 }
 
 fn open_matches(order: &OrderRecord, bar: &DailyBar) -> bool {
@@ -354,6 +365,12 @@ fn fees(
     let minimum = match fee_type {
         FeeType::Stock => config.min_commission,
         FeeType::Etf => config.etf_min_commission,
+        FeeType::MoneyMarketEtf => {
+            return Ok(FillFees {
+                slippage_cost,
+                ..FillFees::default()
+            });
+        }
     };
     let stamp_rate = match config.stamp_duty {
         StampDutyMode::Fixed(rate) => rate,
@@ -379,6 +396,51 @@ fn fees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_slippage_rounds_to_stock_and_etf_ticks() {
+        let date = "2024-01-04".parse().unwrap();
+        let config = BacktestConfig {
+            slippage_bps: Decimal::from_str_exact("12.3").unwrap(),
+            ..BacktestConfig::new(date, date)
+        };
+        for (base, tick, buy, sell) in [
+            ("10.00", "0.01", "10.01", "9.99"),
+            ("1.000", "0.001", "1.001", "0.999"),
+        ] {
+            let [base, tick, buy, sell] =
+                [base, tick, buy, sell].map(|value| Decimal::from_str_exact(value).unwrap());
+            assert_eq!(slipped_price(&config, base, tick, Side::Buy).unwrap(), buy);
+            assert_eq!(
+                slipped_price(&config, base, tick, Side::Sell).unwrap(),
+                sell
+            );
+        }
+    }
+
+    #[test]
+    fn money_market_etf_fills_only_charge_slippage() {
+        let date = "2024-01-04".parse().unwrap();
+        let config = BacktestConfig::new(date, date);
+        let slippage_cost = Decimal::ONE;
+        for side in [Side::Buy, Side::Sell] {
+            assert_eq!(
+                fees(
+                    &config,
+                    FeeType::MoneyMarketEtf,
+                    side,
+                    date,
+                    Decimal::from(1_000),
+                    slippage_cost
+                )
+                .unwrap(),
+                FillFees {
+                    slippage_cost,
+                    ..FillFees::default()
+                },
+            );
+        }
+    }
 
     #[test]
     fn participation_floors_precisely_for_large_volumes_and_high_precision_rates() {

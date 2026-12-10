@@ -9,11 +9,17 @@ use qsuite_strategy_sdk::{
 use rust_decimal::Decimal;
 
 use crate::{
-    BacktestError, MarketView,
+    BacktestError, DividendTaxMode, MarketView,
     config::validate_ratio,
     corporate_action::{DelistEvent, SettlementEvent, apply_corporate_action},
     sdk_raw, symbol,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PositionLot {
+    pub buy_date: TradeDate,
+    pub qty: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Position {
@@ -27,6 +33,7 @@ pub struct Position {
     pub avg_cost: Decimal,
     pub total_cost: Decimal,
     pub last_price: Decimal,
+    pub lots: Vec<PositionLot>,
 }
 
 impl Position {
@@ -42,7 +49,30 @@ impl Position {
             avg_cost: Decimal::ZERO,
             total_cost: Decimal::ZERO,
             last_price: Decimal::ZERO,
+            lots: Vec::new(),
         }
+    }
+
+    pub(crate) fn add_lot(&mut self, buy_date: TradeDate, qty: i64) {
+        if let Some(last) = self.lots.last_mut().filter(|lot| lot.buy_date == buy_date) {
+            last.qty += qty;
+        } else {
+            self.lots.push(PositionLot { buy_date, qty });
+        }
+    }
+
+    fn consume_lots(&mut self, mut remaining: i64) {
+        let mut exhausted = 0;
+        for lot in &mut self.lots {
+            let consumed = remaining.min(lot.qty);
+            lot.qty -= consumed;
+            remaining -= consumed;
+            exhausted += usize::from(lot.qty == 0);
+            if remaining == 0 {
+                break;
+            }
+        }
+        self.lots.drain(..exhausted);
     }
 
     pub fn market_value(&self) -> Decimal {
@@ -113,6 +143,7 @@ pub struct Account {
     pub frozen_cash: Decimal,
     pub total_commission: Decimal,
     pub total_stamp_duty: Decimal,
+    pub total_dividend_tax: Decimal,
     pub total_transfer_fee: Decimal,
     pub total_slippage_cost: Decimal,
     pub realized_pnl: Decimal,
@@ -129,6 +160,7 @@ impl Account {
             frozen_cash: Decimal::ZERO,
             total_commission: Decimal::ZERO,
             total_stamp_duty: Decimal::ZERO,
+            total_dividend_tax: Decimal::ZERO,
             total_transfer_fee: Decimal::ZERO,
             total_slippage_cost: Decimal::ZERO,
             realized_pnl: Decimal::ZERO,
@@ -182,6 +214,7 @@ impl Account {
     pub fn apply_buy_fill(
         &mut self,
         security: &SecurityInfo,
+        trade_date: TradeDate,
         qty: i64,
         price: Decimal,
         fees: FillFees,
@@ -212,6 +245,7 @@ impl Account {
             .total_qty
             .checked_add(qty)
             .ok_or(CoreError::DecimalOverflow)?;
+        position.add_lot(trade_date, qty);
         match settlement_cycle {
             SettlementCycle::TPlus0 => position.sellable_qty += qty,
             SettlementCycle::TPlus1 => position.today_bought_qty += qty,
@@ -261,6 +295,7 @@ impl Account {
             )?
         };
         position.total_qty -= qty;
+        position.consume_lots(qty);
         position.total_cost -= cost;
         position.last_price = price;
         position.update_avg_cost()?;
@@ -306,6 +341,7 @@ impl Account {
         market: &MarketView,
         today: TradeDate,
         delist_recovery_ratio: Decimal,
+        dividend_tax_mode: DividendTaxMode,
     ) -> Result<Vec<SettlementEvent>, BacktestError> {
         validate_ratio("delist_recovery_ratio", delist_recovery_ratio)?;
         if market.trading_days().binary_search(&today).is_err() {
@@ -369,8 +405,14 @@ impl Account {
         for action in market.corporate_actions_on(today) {
             let sym = symbol(action.security_id);
             if let Some(position) = account.positions.get_mut(&sym).filter(|p| p.total_qty > 0) {
-                let event =
-                    apply_corporate_action(position, &mut account.available_cash, market, action)?;
+                let event = apply_corporate_action(
+                    position,
+                    &mut account.available_cash,
+                    market,
+                    action,
+                    dividend_tax_mode,
+                )?;
+                account.total_dividend_tax += event.dividend_tax;
                 account.realized_pnl += event.realized_pnl;
                 if event.qty_after == 0 {
                     account.positions.remove(&sym);

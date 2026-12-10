@@ -34,6 +34,7 @@ fn minimal_store_requires_only_three_tables() {
     assert_eq!(market.history(sym, 5, AdjustMode::Forward).len(), 1);
     assert!(market.industry(sym).is_none());
     assert!(market.share_capital(sym).is_none());
+    assert!(market.bar(sym).unwrap().unit_nav_opt().is_none());
     assert!(market.index_constituents(index).is_empty());
     assert!(market.index_history(index, 1).is_empty());
     assert!(market.index_bar(index).is_none());
@@ -489,4 +490,120 @@ fn cross_section_filters_asset_lifecycle_regime_and_listing_age() {
         market.security_info(old).unwrap().delist_date,
         date_int(end)
     );
+}
+
+#[test]
+fn stock_and_etf_benchmarks_use_prior_close_and_effective_ex_date_factor() {
+    let prior = day("2023-12-29");
+    let ex = day("2024-01-02");
+    let suspended_day = day("2024-01-03");
+    let resumed = day("2024-01-04");
+    let etf = SecurityInfo::etf(id(ETF), "ETF", prior, None, SettlementCycle::TPlus0).unwrap();
+    let stock = stock();
+    let mut bars = Vec::new();
+    let mut actions = Vec::new();
+    for security in [&stock, &etf] {
+        let mut suspended = bar(security, suspended_day, "7", "7");
+        suspended.trade_status = TradeStatus::Suspended;
+        suspended.volume = 0;
+        suspended.amount = Decimal::ZERO;
+        bars.extend([
+            bar(security, prior, "10", "10"),
+            bar(security, ex, "8", "8"),
+            suspended,
+            bar(security, resumed, "8", "8.8"),
+        ]);
+        actions.push(qsuite_core::CorporateAction {
+            cash_dividend_per_unit: d("2"),
+            cum_adj_factor: d("1.25"),
+            ..action(security, ex, ActionKind::Ordinary)
+        });
+    }
+    let (_tmp, store) = fixture(
+        &[prior, ex, suspended_day, resumed],
+        vec![stock, etf],
+        bars,
+        actions,
+    );
+    for code in [STOCK, ETF] {
+        let market =
+            MarketView::load_with_benchmark(&store, ex, resumed, 0, Some(id(code))).unwrap();
+        let sym = Symbol::from_str(code);
+        assert_eq!(market.benchmark_initial_close(sym), Some(d("10")));
+        assert_eq!(market.benchmark_value_on(sym, ex), Some(d("10")));
+        assert_eq!(market.benchmark_value_on(sym, suspended_day), Some(d("10")));
+        assert_eq!(market.benchmark_value_on(sym, resumed), Some(d("11")));
+    }
+}
+
+#[test]
+fn etf_nav_is_visible_after_close_and_unadjusted_in_history() {
+    let prev = day("2024-01-02");
+    let today = day("2024-01-03");
+    let future = day("2024-01-04");
+    let sec = SecurityInfo::etf(id(ETF), "ETF", prev, None, SettlementCycle::TPlus1).unwrap();
+    let split = qsuite_core::CorporateAction {
+        share_multiplier: d("2"),
+        cum_adj_factor: d("2"),
+        ..action(&sec, today, ActionKind::Ordinary)
+    };
+    let (_tmp, store) = fixture(
+        &[prev, today, future],
+        vec![sec.clone()],
+        vec![
+            bar(&sec, prev, "10", "10"),
+            bar(&sec, today, "5", "5"),
+            bar(&sec, future, "5", "5"),
+        ],
+        vec![split],
+    );
+    let sym = Symbol::from_str(ETF);
+    let mut market = MarketView::load(&store, today, future, 1).unwrap();
+    market
+        .set_day_phase(today, TradingPhase::OnBarClose)
+        .unwrap();
+    assert_eq!(market.bar(sym).unwrap().unit_nav_opt(), None);
+
+    store
+        .publish_etf_nav(
+            &[(prev, "1.2345"), (today, "0.6789")].map(|(trade_date, nav)| qsuite_core::EtfNav {
+                security_id: sec.security_id,
+                trade_date,
+                unit_nav: d(nav),
+                acc_nav: d("3.1234"),
+            }),
+        )
+        .unwrap();
+    let mut market = MarketView::load(&store, today, future, 1).unwrap();
+    for (phase, visible) in [
+        (TradingPhase::BeforeTrading, false),
+        (TradingPhase::OnBarOpen, false),
+        (TradingPhase::OnBarClose, true),
+        (TradingPhase::AfterTrading, true),
+    ] {
+        market.set_day_phase(today, phase).unwrap();
+        let expected = visible.then_some(Price(6789));
+        assert_eq!(market.bar(sym).unwrap().unit_nav_opt(), expected);
+        assert_eq!(
+            market.all_bars(&SecurityFilter::all_tradable())[0].unit_nav_opt(),
+            expected
+        );
+        for mode in [AdjustMode::Raw, AdjustMode::Forward] {
+            let history = market.history(sym, 3, mode);
+            assert_eq!(history[0].trade_date, date_int(prev));
+            assert_eq!(history[0].unit_nav_opt(), Some(Price(12_345)));
+            assert_eq!(history.len(), 1 + usize::from(visible));
+            if visible {
+                assert_eq!(history[1].unit_nav_opt(), Some(Price(6789)));
+            }
+        }
+        assert_eq!(
+            market.history(sym, 3, AdjustMode::Forward)[0].close,
+            Price(50_000)
+        );
+    }
+    market
+        .set_day_phase(future, TradingPhase::OnBarClose)
+        .unwrap();
+    assert_eq!(market.bar(sym).unwrap().unit_nav_opt(), None);
 }

@@ -6,6 +6,8 @@ use qsuite_core::{Decimal, IndexDailyBar, SecurityId, SecurityType, TradeDate, T
 use qsuite_store::{DataStore, Manifest};
 use std::{collections::BTreeMap, fmt::Display};
 
+const SOHU_AMOUNT_CAP: i64 = 1_000_000_000_000;
+
 fn resolve_metric<T: Copy + Eq + Display>(
     key: &str,
     primary_label: &str,
@@ -197,11 +199,17 @@ fn reconcile_daily_bars(
         });
         let [primary, sohu, _] =
             rows.map(|b| b.and_then(|b| b.amount).filter(|&v| v >= Decimal::ZERO));
+        let sohu_capped = sohu == Some(Decimal::from(SOHU_AMOUNT_CAP)) && primary > sohu;
+        let sohu_unreliable = sohu_stale || sohu_capped;
         let amount_key = key("amount");
         let amount = match (primary, sohu) {
-            (Some(a), Some(b)) if !sohu_stale && (a - b).abs() <= Decimal::from(100_000_000) => b,
             (Some(a), Some(b))
-                if sohu_stale
+                if !sohu_unreliable && (a - b).abs() <= Decimal::from(100_000_000) =>
+            {
+                b
+            }
+            (Some(a), Some(b))
+                if sohu_unreliable
                     || (a - b)
                         .abs()
                         .checked_mul(100.into())

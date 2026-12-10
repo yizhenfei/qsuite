@@ -6,7 +6,7 @@ use qsuite_core::TradeDate;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Serialize};
 
-use crate::{DailyEquityRow, FillRecord, RejectStats, broker::Broker};
+use crate::{DailyEquityRow, FillRecord, RejectStats, SettlementEvent, broker::Broker};
 
 const DAYS_PER_YEAR: f64 = 252.0;
 
@@ -52,11 +52,11 @@ metrics_types! {
     sharpe_ratio: Option<f64>,
     sortino_ratio: Option<f64>,
     max_drawdown: f64,
-    #[serde(with = "optional_iso_date")]
+    #[serde(with = "optional_string")]
     max_drawdown_peak_date: Option<TradeDate>,
-    #[serde(with = "optional_iso_date")]
+    #[serde(with = "optional_string")]
     max_drawdown_trough_date: Option<TradeDate>,
-    #[serde(with = "optional_iso_date")]
+    #[serde(with = "optional_string")]
     max_drawdown_recovery_date: Option<TradeDate>,
     max_drawdown_days: usize,
     calmar_ratio: Option<f64>,
@@ -72,6 +72,8 @@ metrics_types! {
     total_commission: Decimal,
     #[serde(with = "exact_decimal")]
     total_stamp_duty: Decimal,
+    #[serde(default, with = "exact_decimal")]
+    total_dividend_tax: Decimal,
     #[serde(with = "exact_decimal")]
     total_transfer_fee: Decimal,
     #[serde(with = "exact_decimal")]
@@ -85,6 +87,7 @@ pub(crate) fn calculate(
     risk_free_rate: Decimal,
     benchmark_initial_close: Option<Decimal>,
     broker: &Broker,
+    settlement_events: &[SettlementEvent],
 ) -> BacktestMetrics {
     let mut previous_equity = initial_cash;
     let mut peak = initial_cash;
@@ -111,6 +114,12 @@ pub(crate) fn calculate(
     for &(date, pnl) in &broker.closed_trades {
         total.add_trade(pnl);
         activity.entry(date.year()).or_default().add_trade(pnl);
+    }
+    for event in settlement_events {
+        if let SettlementEvent::CorporateAction(action) = event {
+            total.dividend_tax += action.dividend_tax;
+            activity.entry(action.date.year()).or_default().dividend_tax += action.dividend_tax;
+        }
     }
     for order in &broker.orders {
         if let Some(date) = order.target_date {
@@ -169,6 +178,7 @@ struct Activity {
     loss: Decimal,
     commission: Decimal,
     stamp_duty: Decimal,
+    dividend_tax: Decimal,
     transfer_fee: Decimal,
     slippage_cost: Decimal,
     reject_stats: RejectStats,
@@ -276,6 +286,7 @@ fn summarize(
         annualized_turnover: avg_daily_turnover.map(|value| value * DAYS_PER_YEAR),
         total_commission: activity.commission,
         total_stamp_duty: activity.stamp_duty,
+        total_dividend_tax: activity.dividend_tax,
         total_transfer_fee: activity.transfer_fee,
         total_slippage_cost: activity.slippage_cost,
         reject_stats: activity.reject_stats,
@@ -475,22 +486,29 @@ macro_rules! string_serde {
 string_serde!(iso_date, TradeDate);
 string_serde!(exact_decimal, Decimal);
 
-mod optional_iso_date {
-    use super::TradeDate;
+pub(crate) mod optional_string {
+    use std::{fmt::Display, str::FromStr};
+
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-    pub fn serialize<S: Serializer>(
-        date: &Option<TradeDate>,
+    pub fn serialize<S: Serializer, T: Display>(
+        value: &Option<T>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        date.map(|date| date.to_string()).serialize(serializer)
+        value
+            .as_ref()
+            .map(ToString::to_string)
+            .serialize(serializer)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
+    pub fn deserialize<'de, D: Deserializer<'de>, T: FromStr>(
         deserializer: D,
-    ) -> Result<Option<TradeDate>, D::Error> {
+    ) -> Result<Option<T>, D::Error>
+    where
+        T::Err: Display,
+    {
         Option::<String>::deserialize(deserializer)?
-            .map(|date| date.parse().map_err(D::Error::custom))
+            .map(|value| value.parse().map_err(D::Error::custom))
             .transpose()
     }
 }
@@ -539,6 +557,7 @@ mod tests {
             Decimal::ZERO,
             None,
             &Broker::default(),
+            &[],
         );
         assert_eq!(metrics.trading_days, 1);
         assert_eq!(metrics.total_fills, 0);
@@ -572,6 +591,7 @@ mod tests {
                 Decimal::ZERO,
                 None,
                 &Broker::default(),
+                &[],
             );
             near(Some(m.max_drawdown), 0.325);
             assert_eq!(m.max_drawdown_peak_date, Some(equity[1].trade_date));
@@ -598,6 +618,7 @@ mod tests {
             Decimal::ZERO,
             None,
             &Broker::default(),
+            &[],
         );
         near(m.benchmark_total_return, 0.26);
         near(m.excess_return, 40.0 / 110.0 - 0.26);
@@ -622,6 +643,7 @@ mod tests {
             risk_free,
             Some(Decimal::ONE_HUNDRED),
             &Broker::default(),
+            &[],
         );
         let daily_target = 1.04_f64.powf(1.0 / 252.0) - 1.0;
         near(m.annualized_volatility, 0.1 * 252.0_f64.sqrt());
@@ -648,6 +670,7 @@ mod tests {
                 Decimal::ZERO,
                 None,
                 &broker,
+                &[],
             );
             assert_eq!(m.closed_trades, 1);
             assert_eq!(m.trade_win_rate, Some(win_rate));
