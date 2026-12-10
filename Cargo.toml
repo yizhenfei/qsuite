@@ -7,9 +7,15 @@ members = [
     "crates/qsuite-factor",
     "crates/qsuite-eval",
     "crates/qsuite-factor-store",
+    "crates/qsuite-strategy-sdk",
+    "crates/qsuite-backtest",
+    "crates/qsuite-backtest-store",
+    "crates/qsuite-plugin-loader",
     "bins/qdata",
     "bins/qfactor",
+    "bins/qbacktest",
 ]
+exclude = ["examples/etf-momentum"]
 
 [workspace.package]
 edition = "2024"
@@ -32,6 +38,7 @@ rust_decimal = { version = "1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+libloading = "0.8"
 toml = { version = "0.8", default-features = false, features = ["parse", "preserve_order"] }
 rusqlite = { version = "0.34", features = ["bundled"] }
 ureq = { version = "3", features = ["gzip","platform-verifier"] }
@@ -41,6 +48,10 @@ qsuite-ingest = { path = "crates/qsuite-ingest" }
 qsuite-factor = { path = "crates/qsuite-factor" }
 qsuite-eval = { path = "crates/qsuite-eval" }
 qsuite-factor-store = { path = "crates/qsuite-factor-store" }
+qsuite-strategy-sdk = { path = "crates/qsuite-strategy-sdk" }
+qsuite-backtest = { path = "crates/qsuite-backtest" }
+qsuite-backtest-store = { path = "crates/qsuite-backtest-store" }
+qsuite-plugin-loader = { path = "crates/qsuite-plugin-loader" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

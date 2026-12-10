@@ -1,0 +1,15 @@
+[package]
+name = "qsuite-strategy-sdk"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+float_arithmetic = "deny"
+float_cmp = "deny"
+float_cmp_const = "deny"

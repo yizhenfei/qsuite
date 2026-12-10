@@ -1,0 +1,304 @@
+use std::{
+    fmt::Write as _,
+    fs::{File, create_dir_all},
+    io::{self, BufWriter, Write},
+    path::Path,
+};
+
+use qsuite_core::PRICE_SCALE;
+use qsuite_strategy_sdk::{MONEY_NONE, PRICE_NONE};
+use rust_decimal::Decimal;
+use serde_json::json;
+
+use crate::{BacktestError, BacktestResult, StampDutyMode, metrics::format_percent};
+
+pub fn render_text_report(result: &BacktestResult) -> String {
+    let m = &result.metrics;
+    let meta = &result.strategy_meta;
+    let mut report = format!(
+        "{} v{}\n{}\nTrading range   {} to {} ({} days)\nData through    {}\nBenchmark       {}\n",
+        meta.name,
+        meta.version,
+        meta.description,
+        m.start_date,
+        m.end_date,
+        m.trading_days,
+        result.data_latest_date,
+        display(result.config.benchmark, "—"),
+    );
+    for (key, value) in &result.params {
+        let _ = writeln!(report, "Parameter       {key} = {value}");
+    }
+    let percent = |value: Option<f64>| value.map_or_else(|| "—".into(), format_percent);
+    let number = |value: Option<f64>| value.map_or_else(|| "—".into(), |n| format!("{n:.3}"));
+    let money = |value: Decimal| format!("{value:.4}");
+    let _ = writeln!(
+        report,
+        "\n{:<28} {:>16} {:>16}",
+        "Returns", "Total", "Annualized"
+    );
+    for (label, total, annualized) in [
+        ("Strategy", m.total_return, m.annualized_return),
+        (
+            "Benchmark",
+            m.benchmark_total_return,
+            m.benchmark_annualized_return,
+        ),
+        ("Excess", m.excess_return, m.annualized_excess_return),
+    ] {
+        let _ = writeln!(
+            report,
+            "{label:<28} {:>16} {:>16}",
+            percent(total),
+            percent(annualized)
+        );
+    }
+    for (title, values) in [
+        (
+            "Risk",
+            vec![
+                ("Annualized volatility", percent(m.annualized_volatility)),
+                ("Sharpe ratio", number(m.sharpe_ratio)),
+                ("Sortino ratio", number(m.sortino_ratio)),
+                ("Maximum drawdown", format_percent(m.max_drawdown)),
+                ("Drawdown peak", display(m.max_drawdown_peak_date, "—")),
+                ("Drawdown trough", display(m.max_drawdown_trough_date, "—")),
+                (
+                    "Drawdown recovery",
+                    display(m.max_drawdown_recovery_date, "—"),
+                ),
+                ("Drawdown trading days", m.max_drawdown_days.to_string()),
+                ("Calmar ratio", number(m.calmar_ratio)),
+                ("Information ratio", number(m.information_ratio)),
+            ],
+        ),
+        (
+            "Trades and costs",
+            vec![
+                ("Initial cash", money(m.initial_cash)),
+                ("Final equity", money(m.final_equity)),
+                ("Daily win rate", percent(m.daily_win_rate)),
+                ("Fills", m.total_fills.to_string()),
+                ("Closed trades", m.closed_trades.to_string()),
+                ("Trade win rate", percent(m.trade_win_rate)),
+                ("Profit/loss ratio", number(m.profit_loss_ratio)),
+                ("Average daily turnover", percent(m.avg_daily_turnover)),
+                ("Annualized turnover", percent(m.annualized_turnover)),
+                ("Commission", money(m.total_commission)),
+                ("Stamp duty", money(m.total_stamp_duty)),
+                ("Transfer fee", money(m.total_transfer_fee)),
+                ("Slippage cost", money(m.total_slippage_cost)),
+            ],
+        ),
+    ] {
+        let _ = writeln!(report, "\n{title}");
+        for (label, value) in values {
+            let _ = writeln!(report, "{label:<28} {value:>16}");
+        }
+    }
+    let _ = writeln!(report, "\nOrders");
+    let _ = writeln!(
+        report,
+        "{:<28} {:>16}",
+        "Rejected", m.reject_stats.total_rejected
+    );
+    for (reason, count) in m.reject_stats.breakdown() {
+        let _ = writeln!(report, "{reason:<28?} {count:>16}");
+    }
+    let _ = writeln!(
+        report,
+        "{:<28} {:>16}",
+        "Partially filled", m.reject_stats.partial_fill_count
+    );
+    let _ = writeln!(
+        report,
+        "\n{:<6} {:>6} {:>12} {:>12} {:>12} {:>12} {:>8}",
+        "Year", "Days", "Return", "Benchmark", "Excess", "Drawdown", "Fills"
+    );
+    for year in &m.yearly {
+        let _ = writeln!(
+            report,
+            "{:<6} {:>6} {:>12} {:>12} {:>12} {:>12} {:>8}",
+            year.year,
+            year.trading_days,
+            percent(year.total_return),
+            percent(year.benchmark_total_return),
+            percent(year.excess_return),
+            format_percent(year.max_drawdown),
+            year.total_fills
+        );
+    }
+    report
+}
+
+pub fn export_report_dir(result: &BacktestResult, dir: &Path) -> Result<(), BacktestError> {
+    create_dir_all(dir)?;
+    write_summary(result, dir)?;
+    export_equity_csv(&result.equity_curve, dir)?;
+    write_csv(
+        dir,
+        "trades.csv",
+        "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost",
+        result.fills.iter().map(|row| {
+            [
+                row.order_id.to_string(),
+                row.trade_date.to_string(),
+                row.symbol.to_string(),
+                format!("{:?}", row.side),
+                row.qty.to_string(),
+                fixed(row.price),
+                fixed(row.amount),
+                fixed(row.commission),
+                fixed(row.stamp_duty),
+                fixed(row.transfer_fee),
+                fixed(row.slippage_cost),
+            ]
+        }),
+    )?;
+    write_csv(
+        dir,
+        "orders.csv",
+        "order_id,submitted_date,submitted_phase,target_date,symbol,side,order_kind,limit_price,order_qty,filled_qty,avg_fill_price,status,reject_reason,tag",
+        result.orders.iter().map(|row| {
+            [
+                row.order_id.to_string(),
+                row.submitted_date.to_string(),
+                format!("{:?}", row.submitted_phase),
+                display(row.target_date, ""),
+                row.symbol.to_string(),
+                format!("{:?}", row.side),
+                format!("{:?}", row.order_kind),
+                row.limit_price.map_or_else(String::new, fixed),
+                row.order_qty.to_string(),
+                row.filled_qty.to_string(),
+                row.avg_fill_price.map_or_else(String::new, fixed),
+                format!("{:?}", row.status),
+                format!("{:?}", row.reject_reason),
+                row.tag.clone(),
+            ]
+        }),
+    )?;
+    write_csv(
+        dir,
+        "positions.csv",
+        "symbol,total_qty,sellable_qty,today_bought_qty,frozen_sell_qty,avg_cost,last_price,market_value,unrealized_pnl",
+        result.final_positions.iter().map(|row| {
+            let scaled = |raw, missing| {
+                if raw == missing {
+                    String::new()
+                } else {
+                    fixed(Decimal::new(raw, PRICE_SCALE))
+                }
+            };
+            [
+                row.symbol.to_string(),
+                row.total_qty.to_string(),
+                row.sellable_qty.to_string(),
+                row.today_bought_qty.to_string(),
+                row.frozen_sell_qty.to_string(),
+                scaled(row.avg_cost.raw(), PRICE_NONE),
+                scaled(row.last_price.raw(), PRICE_NONE),
+                scaled(row.market_value.raw(), MONEY_NONE),
+                scaled(row.unrealized_pnl.raw(), MONEY_NONE),
+            ]
+        }),
+    )?;
+    Ok(())
+}
+
+pub fn export_equity_csv(equity: &[crate::DailyEquityRow], dir: &Path) -> io::Result<()> {
+    write_csv(
+        dir,
+        "equity.csv",
+        "trade_date,cash,market_value,total_equity,daily_return,benchmark_close,benchmark_nav,drawdown,position_count,turnover_amount",
+        equity.iter().map(|row| {
+            [
+                row.trade_date.to_string(),
+                fixed(row.cash),
+                fixed(row.market_value),
+                fixed(row.total_equity),
+                display(row.daily_return, ""),
+                row.benchmark_close.map_or_else(String::new, fixed),
+                display(row.benchmark_nav, ""),
+                row.drawdown.to_string(),
+                row.position_count.to_string(),
+                fixed(row.turnover_amount),
+            ]
+        }),
+    )
+}
+
+pub fn report_summary(result: &BacktestResult) -> serde_json::Value {
+    let meta = &result.strategy_meta;
+    json!({
+        "strategy_meta": { "name": meta.name, "version": meta.version, "description": meta.description },
+        "data_latest_date": result.data_latest_date.to_string(),
+        "config": report_config(&result.config),
+        "params": result.params,
+        "metrics": result.metrics,
+    })
+}
+
+pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
+    let stamp_duty = match c.stamp_duty {
+        StampDutyMode::Historical => json!("Historical"),
+        StampDutyMode::Fixed(rate) => json!({"Fixed": rate.to_string()}),
+    };
+    json!({
+        "start_date": c.start_date.to_string(),
+        "end_date": c.end_date.to_string(),
+        "lookback_days": c.lookback_days,
+        "initial_cash": c.initial_cash.to_string(),
+        "benchmark": c.benchmark.map(|id| id.to_string()),
+        "commission_rate": c.commission_rate.to_string(),
+        "min_commission": c.min_commission.to_string(),
+        "etf_min_commission": c.etf_min_commission.to_string(),
+        "stamp_duty": stamp_duty,
+        "transfer_fee_rate": c.transfer_fee_rate.to_string(),
+        "slippage_bps": c.slippage_bps,
+        "slippage_ticks": c.slippage_ticks,
+        "max_volume_ratio": c.max_volume_ratio.to_string(),
+        "delist_recovery_ratio": c.delist_recovery_ratio.to_string(),
+        "log_level": if c.log_enabled { format!("{:?}", c.log_level) } else { "Off".into() },
+        "risk_free_rate": c.risk_free_rate.to_string(),
+    })
+}
+
+fn write_summary(result: &BacktestResult, dir: &Path) -> io::Result<()> {
+    let mut file = BufWriter::new(File::create(dir.join("summary.json"))?);
+    serde_json::to_writer_pretty(&mut file, &report_summary(result))?;
+    writeln!(file)?;
+    file.flush()
+}
+
+pub fn write_csv<const N: usize>(
+    dir: &Path,
+    name: &str,
+    header: &str,
+    rows: impl IntoIterator<Item = [String; N]>,
+) -> io::Result<()> {
+    let mut file = BufWriter::new(File::create(dir.join(name))?);
+    writeln!(file, "{header}")?;
+    for row in rows {
+        for (index, field) in row.iter().enumerate() {
+            if index > 0 {
+                file.write_all(b",")?;
+            }
+            if field.contains([',', '"', '\n', '\r']) {
+                write!(file, "\"{}\"", field.replace('"', "\"\""))?;
+            } else {
+                file.write_all(field.as_bytes())?;
+            }
+        }
+        writeln!(file)?;
+    }
+    file.flush()
+}
+
+fn display(value: Option<impl ToString>, missing: &str) -> String {
+    value.map_or_else(|| missing.to_owned(), |value| value.to_string())
+}
+
+fn fixed(value: Decimal) -> String {
+    format!("{value:.4}")
+}

@@ -1,0 +1,357 @@
+#![allow(unsafe_code)]
+
+use crate::{
+    context::{context_queries, lifecycle_callbacks, query_type},
+    types::write_prefix,
+    *,
+};
+use std::{
+    ffi::c_void,
+    mem::{MaybeUninit, align_of, size_of},
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr::null,
+    slice, str,
+};
+
+pub(crate) trait AbiLayout {
+    const FINGERPRINT: u64;
+}
+
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+
+pub(crate) const fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    let mut index = 0;
+    while index < bytes.len() {
+        hash = (hash ^ bytes[index] as u64).wrapping_mul(0x100000001b3);
+        index += 1;
+    }
+    hash
+}
+
+pub(crate) const fn hash_numbers(mut hash: u64, values: &[u64]) -> u64 {
+    let mut index = 0;
+    while index < values.len() {
+        hash = hash_bytes(hash, &values[index].to_le_bytes());
+        index += 1;
+    }
+    hash
+}
+
+macro_rules! struct_layout {
+    ($ty:ty; $($field:tt: $field_ty:ty),+ $(,)?) => {{
+        let mut hash = $crate::ffi::type_layout::<$ty>();
+        $(
+            hash = $crate::ffi::hash_bytes(hash, stringify!($field: $field_ty).as_bytes());
+            hash = $crate::ffi::hash_numbers(hash, &[std::mem::offset_of!($ty, $field) as u64]);
+        )+
+        hash
+    }};
+}
+pub(crate) use struct_layout;
+
+pub(crate) const fn type_layout<T>() -> u64 {
+    hash_numbers(FNV_OFFSET, &[size_of::<T>() as u64, align_of::<T>() as u64])
+}
+
+macro_rules! layout_hash {
+    ($($ty:ty),+ $(,)?) => {
+        hash_numbers(FNV_OFFSET, &[$(<$ty as AbiLayout>::FINGERPRINT),+])
+    };
+}
+pub const LAYOUT_HASH: u64 = layout_hash! {
+    Symbol, DateInt, Price, Money, SecurityFilter, SecurityInfoView, IndustryView, ShareCapitalView,
+    BarView, HistoryBar, IndexBarView, AccountView, PositionView, OrderRequest, OrderView, FillView,
+    TradingPhase, AdjustMode, Side, OrderKind, OrderStatus, RejectReason, LogLevel, SecurityType,
+    Exchange, Board, SettlementCycle, FeeType, TradeStatus, RiskStatus,
+    FfiSlice<u8>, FfiStr, FfiParam, FfiMetaOut, FfiErrorOut, HostVTable, HostContextHandle, PluginDescriptor,
+};
+
+macro_rules! descriptors {
+    ($($name:ident $(<$generic:ident>)? : $item:ty),+) => {
+        $(#[repr(C)]
+        #[derive(Clone, Copy)]
+        pub struct $name$(<$generic>)? {
+            pub ptr: *const $item,
+            pub len: usize,
+        }
+        impl$(<$generic>)? AbiLayout for $name$(<$generic>)? {
+            const FINGERPRINT: u64 = struct_layout!(Self; ptr: *const $item, len: usize);
+        }
+        impl$(<$generic>)? $name$(<$generic>)? {
+            const fn from_parts(ptr: *const $item, len: usize) -> Self {
+                Self { ptr, len }
+            }
+        })+
+    };
+}
+descriptors!(FfiSlice<T>: T, FfiStr: u8);
+
+impl<T> FfiSlice<T> {
+    pub const fn empty() -> Self {
+        Self::from_parts(null(), 0)
+    }
+    pub const fn from_slice(slice: &[T]) -> Self {
+        Self::from_parts(slice.as_ptr(), slice.len())
+    }
+    #[expect(
+        clippy::missing_safety_doc,
+        reason = "Caller supplies valid shared storage for the returned lifetime"
+    )]
+    pub unsafe fn as_slice<'a>(self) -> &'a [T] {
+        if self.len == 0 {
+            return &[];
+        }
+        unsafe { slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+impl FfiStr {
+    #[expect(clippy::should_implement_trait)]
+    pub fn from_str(text: &str) -> Self {
+        Self::from_parts(text.as_ptr(), text.len())
+    }
+    #[expect(
+        clippy::missing_safety_doc,
+        reason = "Caller supplies valid shared bytes for the returned lifetime"
+    )]
+    pub unsafe fn as_str<'a>(self) -> &'a str {
+        let bytes = unsafe { FfiSlice::from_parts(self.ptr, self.len).as_slice() };
+        str::from_utf8(bytes).expect("invalid FFI UTF-8")
+    }
+}
+
+macro_rules! ffi_structs {
+    ($(struct $name:ident { $($field:ident: $ty:ty),+ $(,)? })+) => {
+        $(
+            #[repr(C)] pub struct $name { $(pub $field: $ty),+ }
+            impl AbiLayout for $name {
+                const FINGERPRINT: u64 = struct_layout!(Self; $($field: $ty),+);
+            }
+        )+
+    };
+}
+ffi_structs! {
+    struct FfiParam { key: FfiStr, value: FfiStr }
+    struct FfiMetaOut {
+        name: [u8; 64], name_len: usize,
+        version: [u8; 32], version_len: usize,
+        description: [u8; 256], description_len: usize,
+    }
+    struct FfiErrorOut { buf: [u8; 512], len: usize }
+    struct HostContextHandle { ctx: *mut c_void, vtable: *const HostVTable }
+}
+impl FfiErrorOut {
+    pub fn write_str(&mut self, text: &str) {
+        self.len = write_prefix(&mut self.buf, text);
+    }
+    pub fn as_str(&self) -> &str {
+        self.buf
+            .get(..self.len)
+            .and_then(|bytes| str::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+}
+
+pub struct FfiContext<'a> {
+    handle: &'a mut HostContextHandle,
+}
+macro_rules! host_query {
+    (optional ($($input:ty),*) $output:ty) => {
+        unsafe extern "C" fn(*mut c_void, $($input,)* *mut $output) -> bool
+    };
+    (slice ($($input:ty),*) $output:ty) => {
+        unsafe extern "C" fn(*mut c_void, $($input),*) -> FfiSlice<$output>
+    };
+    ($mode:ident ($($input:ty),*) $output:ty) => {
+        unsafe extern "C" fn(*mut c_void, $($input),*) -> $output
+    };
+}
+macro_rules! read_query {
+    (optional $call:ident ($($arg:expr),*)) => {{
+        let mut out = MaybeUninit::uninit();
+        $call($($arg,)* out.as_mut_ptr()).then(|| out.assume_init())
+    }};
+    (slice $call:ident $args:tt) => { $call$args.as_slice() };
+    (date $call:ident $args:tt) => {{
+        let date = $call$args;
+        (date.0 != DATE_NONE).then_some(date)
+    }};
+    (value $call:ident $args:tt) => { $call$args };
+}
+macro_rules! define_host {
+    ($($name:ident($($arg:ident: $input:ty),*) -> $mode:ident $output:ty;)*) => {
+        #[repr(C)]
+        pub struct HostVTable {
+            $(pub $name: host_query!($mode ($($input),*) $output),)*
+            pub submit_order: unsafe extern "C" fn(*mut c_void, &OrderRequest, &mut OrderId, &mut FfiErrorOut) -> i32,
+            pub cancel_order: unsafe extern "C" fn(*mut c_void, OrderId, &mut FfiErrorOut) -> i32,
+            pub log: unsafe extern "C" fn(*mut c_void, LogLevel, FfiStr),
+        }
+        impl AbiLayout for HostVTable {
+            const FINGERPRINT: u64 = struct_layout!(Self;
+                $($name: host_query!($mode ($($input),*) $output),)*
+                submit_order: unsafe extern "C" fn(*mut c_void, &OrderRequest, &mut OrderId, &mut FfiErrorOut) -> i32,
+                cancel_order: unsafe extern "C" fn(*mut c_void, OrderId, &mut FfiErrorOut) -> i32,
+                log: unsafe extern "C" fn(*mut c_void, LogLevel, FfiStr)
+            );
+        }
+        impl StrategyContext for FfiContext<'_> {
+            $(fn $name(&self, $($arg: $input),*) -> query_type!($mode $output) {
+                unsafe {
+                    let call = (*self.handle.vtable).$name;
+                    read_query!($mode call (self.handle.ctx $(, $arg)*))
+                }
+            })*
+            fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId> {
+                let mut id = 0;
+                self.trade_call(|host, ctx, err| unsafe { (host.submit_order)(ctx, req, &mut id, err) })?;
+                Ok(id)
+            }
+            fn cancel_order(&mut self, id: OrderId) -> StrategyResult<()> {
+                self.trade_call(|host, ctx, err| unsafe { (host.cancel_order)(ctx, id, err) })
+            }
+            fn log(&mut self, level: LogLevel, message: &str) {
+                unsafe { ((*self.handle.vtable).log)(self.handle.ctx, level, FfiStr::from_str(message)) }
+            }
+        }
+    };
+}
+context_queries!(define_host);
+
+impl<'a> FfiContext<'a> {
+    #[expect(
+        clippy::missing_safety_doc,
+        reason = "Caller supplies a valid host and vtable for 'a; shared queries must preserve all borrowed views"
+    )]
+    pub unsafe fn new(handle: &'a mut HostContextHandle) -> Self {
+        Self { handle }
+    }
+
+    fn trade_call(
+        &mut self,
+        call: impl FnOnce(&HostVTable, *mut c_void, &mut FfiErrorOut) -> i32,
+    ) -> StrategyResult<()> {
+        let mut err = FfiErrorOut {
+            buf: [0; 512],
+            len: 0,
+        };
+        match call(unsafe { &*self.handle.vtable }, self.handle.ctx, &mut err) {
+            0 => Ok(()),
+            _ => Err(err.as_str().to_owned()),
+        }
+    }
+}
+
+fn guard<T>(call: impl FnOnce() -> T, on_panic: impl FnOnce(&str) -> T) -> T {
+    catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|payload| {
+        if let Some(message) = payload.downcast_ref::<String>() {
+            on_panic(message)
+        } else if let Some(message) = payload.downcast_ref::<&str>() {
+            on_panic(message)
+        } else {
+            std::mem::forget(payload);
+            on_panic("strategy panicked")
+        }
+    })
+}
+
+fn lifecycle_result(err: *mut FfiErrorOut, call: impl FnOnce() -> StrategyResult<()>) -> i32 {
+    let write = |code, message: &str| {
+        if !err.is_null() {
+            let mut out = FfiErrorOut {
+                buf: [0; 512],
+                len: 0,
+            };
+            out.write_str(message);
+            unsafe { err.write(out) };
+        }
+        code
+    };
+    guard(
+        || match call() {
+            Ok(()) => write(0, ""),
+            Err(message) => write(1, &message),
+        },
+        |message| write(2, message),
+    )
+}
+
+macro_rules! plugin_descriptor {
+    ($($callback:ident),+) => {
+        #[repr(C)]
+        pub struct PluginDescriptor {
+            pub abi_version: u32,
+            pub layout_hash: u64,
+            pub create: extern "C" fn() -> *mut c_void,
+            pub destroy: unsafe extern "C" fn(*mut c_void),
+            pub metadata: unsafe extern "C" fn(*const c_void, *mut FfiMetaOut),
+            pub init: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *const FfiParam, usize, *mut FfiErrorOut) -> i32,
+            $(pub $callback: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32,)+
+        }
+        impl AbiLayout for PluginDescriptor {
+            const FINGERPRINT: u64 = struct_layout!(Self;
+                abi_version: u32,
+                layout_hash: u64,
+                create: extern "C" fn() -> *mut c_void,
+                destroy: unsafe extern "C" fn(*mut c_void),
+                metadata: unsafe extern "C" fn(*const c_void, *mut FfiMetaOut),
+                init: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *const FfiParam, usize, *mut FfiErrorOut) -> i32,
+                $($callback: unsafe extern "C" fn(*mut c_void, *mut HostContextHandle, *mut FfiErrorOut) -> i32),+
+            );
+        }
+        pub fn make_plugin_descriptor<S: Strategy + Default>() -> PluginDescriptor {
+            extern "C" fn create<S: Strategy + Default>() -> *mut c_void {
+                guard(|| Box::into_raw(Box::new(S::default())).cast(), |_| std::ptr::null_mut())
+            }
+            unsafe extern "C" fn destroy<S: Strategy>(state: *mut c_void) {
+                guard(|| {
+                    if !state.is_null() { drop(unsafe { Box::from_raw(state.cast::<S>()) }); }
+                }, |_| ());
+            }
+            unsafe extern "C" fn metadata<S: Strategy>(state: *const c_void, out: *mut FfiMetaOut) {
+                let mut buffer = FfiMetaOut {
+                    name: [0; 64], name_len: 0, version: [0; 32], version_len: 0,
+                    description: [0; 256], description_len: 0,
+                };
+                if let Some(meta) = guard(|| Some(unsafe { &*state.cast::<S>() }.metadata()), |_| None) {
+                    buffer.name_len = write_prefix(&mut buffer.name, &meta.name);
+                    buffer.version_len = write_prefix(&mut buffer.version, &meta.version);
+                    buffer.description_len = write_prefix(&mut buffer.description, &meta.description);
+                }
+                unsafe { out.write(buffer) };
+            }
+            unsafe extern "C" fn init<S: Strategy>(state: *mut c_void, handle: *mut HostContextHandle, ptr: *const FfiParam, len: usize, err: *mut FfiErrorOut) -> i32 {
+                lifecycle_result(err, || unsafe {
+                    let params = FfiSlice { ptr, len }.as_slice().iter()
+                        .map(|param| (param.key.as_str().to_owned(), param.value.as_str().to_owned()))
+                        .collect();
+                    (&mut *state.cast::<S>()).init(&mut FfiContext::new(&mut *handle), &params)
+                })
+            }
+            $(unsafe extern "C" fn $callback<S: Strategy>(state: *mut c_void, handle: *mut HostContextHandle, err: *mut FfiErrorOut) -> i32 {
+                lifecycle_result(err, || unsafe {
+                    (&mut *state.cast::<S>()).$callback(&mut FfiContext::new(&mut *handle))
+                })
+            })+
+            PluginDescriptor {
+                abi_version: ABI_VERSION, layout_hash: LAYOUT_HASH, create: create::<S>,
+                destroy: destroy::<S>, metadata: metadata::<S>, init: init::<S>,
+                $($callback: $callback::<S>,)+
+            }
+        }
+    };
+}
+lifecycle_callbacks!(plugin_descriptor);
+
+#[macro_export]
+macro_rules! export_strategy {
+    ($strategy:ty $(,)?) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn qbt_plugin_entry() -> $crate::ffi::PluginDescriptor {
+            $crate::ffi::make_plugin_descriptor::<$strategy>()
+        }
+    };
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

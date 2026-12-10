@@ -1,0 +1,187 @@
+mod account;
+mod market;
+
+use std::{collections::BTreeMap, fs};
+
+use qsuite_core::{
+    ActionKind, Board, CALENDAR_START_DATE, CorporateAction, DailyBar, RiskStatus, SecurityId,
+    SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
+};
+use qsuite_store::{DataStore, Manifest};
+use rust_decimal::Decimal;
+use tempfile::TempDir;
+
+use crate::{BacktestConfig, BacktestError, StampDutyMode};
+
+const STOCK: &str = "600000.SH";
+const ETF: &str = "510300.SH";
+const INDEX: &str = "000300.SH";
+
+fn d(value: &str) -> Decimal {
+    value.parse().unwrap()
+}
+
+fn day(value: &str) -> TradeDate {
+    value.parse().unwrap()
+}
+
+fn id(value: &str) -> SecurityId {
+    value.parse().unwrap()
+}
+
+fn stock() -> SecurityInfo {
+    SecurityInfo::stock(id(STOCK), Board::Main, "stock", CALENDAR_START_DATE, None).unwrap()
+}
+
+fn bar(sec: &SecurityInfo, trade_date: TradeDate, pre_close: &str, close: &str) -> DailyBar {
+    let (pre_close, close) = (d(pre_close), d(close));
+    DailyBar {
+        security_id: sec.security_id,
+        trade_date,
+        pre_close,
+        open: pre_close,
+        high: pre_close.max(close),
+        low: pre_close.min(close),
+        close,
+        volume: 100,
+        amount: close * d("100"),
+        trade_status: TradeStatus::Trading,
+        risk_status: RiskStatus::Normal,
+        has_price_limit: false,
+        limit_up: Decimal::ZERO,
+        limit_down: Decimal::ZERO,
+    }
+}
+
+fn action(sec: &SecurityInfo, ex_date: TradeDate, action_kind: ActionKind) -> CorporateAction {
+    CorporateAction {
+        security_id: sec.security_id,
+        ex_date,
+        action_kind,
+        cash_dividend_per_unit: Decimal::ZERO,
+        share_multiplier: Decimal::ONE,
+        rights_ratio: Decimal::ZERO,
+        rights_price: Decimal::ZERO,
+        cum_adj_factor: Decimal::ONE,
+    }
+}
+
+fn fixture(
+    dates: &[TradeDate],
+    mut securities: Vec<SecurityInfo>,
+    bars: Vec<DailyBar>,
+    mut actions: Vec<CorporateAction>,
+) -> (TempDir, DataStore) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = DataStore::new(tmp.path());
+    let calendar = TradingCalendar::new(
+        std::iter::once(CALENDAR_START_DATE)
+            .chain(dates.iter().copied())
+            .collect(),
+    )
+    .unwrap();
+    store.publish_trading_calendar(&calendar).unwrap();
+    securities.sort_by_key(|sec| sec.security_id);
+    store.publish_security_info(&securities).unwrap();
+    let mut partitions: BTreeMap<i32, Vec<DailyBar>> = BTreeMap::new();
+    for row in bars {
+        partitions
+            .entry(row.trade_date.year())
+            .or_default()
+            .push(row);
+    }
+    for rows in partitions.values_mut() {
+        rows.sort_by_key(|row| (row.security_id, row.trade_date));
+    }
+    actions.sort_by_key(|row| (row.security_id, row.ex_date));
+    store
+        .publish_market_tables(&actions, &partitions, true)
+        .unwrap();
+    (tmp, store)
+}
+
+fn change_manifest(store: &DataStore, update: impl FnOnce(&mut Manifest)) {
+    let mut manifest = store.read_manifest().unwrap();
+    update(&mut manifest);
+    fs::write(
+        store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn config_defaults_and_validation() {
+    let config = BacktestConfig::new(day("2024-01-02"), day("2024-01-09"));
+    assert_eq!(config.lookback_days, 250);
+    assert_eq!(config.initial_cash, d("1000000"));
+    assert_eq!(config.benchmark, Some(id(INDEX)));
+    assert_eq!(config.commission_rate, d("0.00025"));
+    assert_eq!(config.min_commission, d("5"));
+    assert_eq!(config.etf_min_commission, d("5"));
+    assert_eq!(config.transfer_fee_rate, d("0.00001"));
+    assert_eq!(config.stamp_duty, StampDutyMode::Historical);
+    assert_eq!(config.slippage_bps, 0);
+    assert_eq!(config.slippage_ticks, 0);
+    assert_eq!(config.max_volume_ratio, d("0.10"));
+    assert_eq!(config.delist_recovery_ratio, Decimal::ONE);
+    assert_eq!(config.log_level, qsuite_strategy_sdk::LogLevel::Info);
+    config.validate().unwrap();
+    BacktestConfig {
+        lookback_days: 0,
+        benchmark: None,
+        max_volume_ratio: Decimal::ZERO,
+        delist_recovery_ratio: Decimal::ZERO,
+        stamp_duty: StampDutyMode::Fixed(Decimal::ZERO),
+        ..config.clone()
+    }
+    .validate()
+    .unwrap();
+    for invalid in [
+        BacktestConfig {
+            start_date: config.end_date.next_day().unwrap(),
+            ..config.clone()
+        },
+        BacktestConfig {
+            initial_cash: Decimal::ZERO,
+            ..config.clone()
+        },
+        BacktestConfig {
+            min_commission: d("-1"),
+            ..config.clone()
+        },
+        BacktestConfig {
+            etf_min_commission: d("-1"),
+            ..config.clone()
+        },
+        BacktestConfig {
+            commission_rate: d("-0.01"),
+            ..config.clone()
+        },
+        BacktestConfig {
+            transfer_fee_rate: d("1.01"),
+            ..config.clone()
+        },
+        BacktestConfig {
+            max_volume_ratio: d("1.01"),
+            ..config.clone()
+        },
+        BacktestConfig {
+            delist_recovery_ratio: d("-0.1"),
+            ..config.clone()
+        },
+        BacktestConfig {
+            stamp_duty: StampDutyMode::Fixed(d("1.01")),
+            ..config.clone()
+        },
+        BacktestConfig {
+            slippage_bps: 10_001,
+            ..config
+        },
+    ] {
+        assert!(matches!(
+            invalid.validate(),
+            Err(BacktestError::InvalidConfig(_))
+        ));
+    }
+}

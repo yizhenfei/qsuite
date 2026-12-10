@@ -1,0 +1,24 @@
+[package]
+name = "qsuite-backtest-store"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+qsuite-backtest.workspace = true
+qsuite-core.workspace = true
+rusqlite.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json.features = ["float_roundtrip"]
+
+[dev-dependencies]
+qsuite-factor-store.workspace = true
+qsuite-strategy-sdk.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

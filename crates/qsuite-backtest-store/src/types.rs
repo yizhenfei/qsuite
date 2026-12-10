@@ -1,0 +1,150 @@
+use std::{collections::BTreeMap, error::Error, str::FromStr};
+
+use qsuite_backtest::{BacktestMetrics, DailyEquityRow};
+use qsuite_core::TradeDate;
+use rusqlite::{Row, types::Type};
+use rust_decimal::Decimal;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BacktestRunSummary {
+    pub id: i64,
+    pub name: Option<String>,
+    pub strategy_name: String,
+    pub strategy_version: String,
+    pub strategy_description: String,
+    pub plugin_sha256: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub data_latest_date: String,
+    pub benchmark: Option<String>,
+    pub initial_cash: String,
+    pub final_equity: String,
+    pub config: Value,
+    pub params: BTreeMap<String, String>,
+    pub metrics: BacktestMetrics,
+    pub created_at: String,
+}
+
+impl BacktestRunSummary {
+    pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            strategy_name: row.get("strategy_name")?,
+            strategy_version: row.get("strategy_version")?,
+            strategy_description: row.get("strategy_description")?,
+            plugin_sha256: row.get("plugin_sha256")?,
+            start_date: row.get("start_date")?,
+            end_date: row.get("end_date")?,
+            data_latest_date: row.get("data_latest_date")?,
+            benchmark: row.get("benchmark")?,
+            initial_cash: row.get("initial_cash")?,
+            final_equity: row.get("final_equity")?,
+            config: json_column(row, "config_json")?,
+            params: json_column(row, "params_json")?,
+            metrics: json_column(row, "metrics_json")?,
+            created_at: row.get("created_at")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredBacktestRun {
+    pub summary: BacktestRunSummary,
+    pub equity_curve: Vec<DailyEquityRow>,
+    pub trades: Vec<StoredBacktestTrade>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredBacktestTrade {
+    pub order_id: u64,
+    pub trade_date: String,
+    pub security_id: String,
+    pub side: String,
+    pub qty: i64,
+    pub price: String,
+    pub amount: String,
+    pub commission: String,
+    pub stamp_duty: String,
+    pub transfer_fee: String,
+    pub slippage_cost: String,
+}
+
+impl StoredBacktestTrade {
+    pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            order_id: row.get("order_id")?,
+            trade_date: row.get("trade_date")?,
+            security_id: row.get("security_id")?,
+            side: row.get("side")?,
+            qty: row.get("qty")?,
+            price: row.get("price")?,
+            amount: row.get("amount")?,
+            commission: row.get("commission")?,
+            stamp_duty: row.get("stamp_duty")?,
+            transfer_fee: row.get("transfer_fee")?,
+            slippage_cost: row.get("slippage_cost")?,
+        })
+    }
+
+    pub(crate) fn csv_row(self) -> [String; 11] {
+        [
+            self.order_id.to_string(),
+            self.trade_date,
+            self.security_id,
+            self.side,
+            self.qty.to_string(),
+            self.price,
+            self.amount,
+            self.commission,
+            self.stamp_duty,
+            self.transfer_fee,
+            self.slippage_cost,
+        ]
+    }
+}
+
+pub(crate) fn equity_from_row(row: &Row<'_>) -> rusqlite::Result<DailyEquityRow> {
+    Ok(DailyEquityRow {
+        trade_date: text_column(row, "trade_date", str::parse::<TradeDate>)?,
+        cash: text_column(row, "cash", str::parse::<Decimal>)?,
+        market_value: text_column(row, "market_value", str::parse::<Decimal>)?,
+        total_equity: text_column(row, "total_equity", str::parse::<Decimal>)?,
+        daily_return: row.get("daily_return")?,
+        benchmark_close: row
+            .get::<_, Option<String>>("benchmark_close")?
+            .map(|value| Decimal::from_str(&value))
+            .transpose()
+            .map_err(|error| conversion_error(row, "benchmark_close", error))?,
+        benchmark_nav: row.get("benchmark_nav")?,
+        drawdown: row.get("drawdown")?,
+        position_count: row.get("position_count")?,
+        turnover_amount: text_column(row, "turnover_amount", str::parse::<Decimal>)?,
+    })
+}
+
+fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    text_column(row, column, |value| serde_json::from_str::<T>(value))
+}
+
+fn text_column<T, E: Error + Send + Sync + 'static>(
+    row: &Row<'_>,
+    column: &str,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> rusqlite::Result<T> {
+    let value: String = row.get(column)?;
+    parse(&value).map_err(|error| conversion_error(row, column, error))
+}
+
+fn conversion_error(
+    row: &Row<'_>,
+    column: &str,
+    error: impl Error + Send + Sync + 'static,
+) -> rusqlite::Error {
+    match row.as_ref().column_index(column) {
+        Ok(index) => rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error)),
+        Err(error) => error,
+    }
+}

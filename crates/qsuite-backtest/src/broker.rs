@@ -1,0 +1,392 @@
+use std::collections::BTreeMap;
+
+use qsuite_core::{
+    CoreError, DailyBar, FeeType, PRICE_SCALE, SecurityInfo, TradeDate, TradeStatus, round_half_up,
+    round_to_tick_half_up,
+};
+use qsuite_strategy_sdk::{
+    OrderId, OrderKind, OrderRequest, OrderStatus, Qty, RejectReason, Side, StrategyResult, Symbol,
+    TradingPhase, round_buy_qty,
+};
+use rust_decimal::Decimal;
+
+use crate::{
+    Account, BacktestConfig, BacktestError, FillFees, FillRecord, MarketView, OrderRecord,
+    StampDutyMode, account::amount,
+};
+
+#[derive(Default)]
+pub(crate) struct Broker {
+    pub orders: Vec<OrderRecord>,
+    pub fills: Vec<FillRecord>,
+    pub closed_trades: Vec<(TradeDate, Decimal)>,
+    pub day_orders: Vec<usize>,
+    pub pending: Vec<usize>,
+}
+
+impl Broker {
+    pub fn submit(
+        &mut self,
+        request: &OrderRequest,
+        date: TradeDate,
+        phase: TradingPhase,
+        next_date: Option<TradeDate>,
+    ) -> StrategyResult<OrderId> {
+        let target_date = match phase {
+            TradingPhase::BeforeTrading | TradingPhase::OnBarOpen => Some(date),
+            TradingPhase::OnBarClose => next_date,
+            _ => return Err(format!("{:?}", RejectReason::InvalidPhase)),
+        };
+        if request.qty <= 0 {
+            return Err("order quantity must be positive".into());
+        }
+        let limit_price = match request.order_kind {
+            OrderKind::Market => None,
+            OrderKind::Limit if request.limit_price.raw() > 0 => {
+                Some(Decimal::new(request.limit_price.raw(), PRICE_SCALE))
+            }
+            OrderKind::Limit => return Err("limit price must be positive".into()),
+        };
+        let index = self.orders.len();
+        let order_id = index as OrderId + 1;
+        self.orders.push(OrderRecord {
+            order_id,
+            submitted_date: date,
+            submitted_phase: phase,
+            target_date,
+            symbol: request.symbol,
+            side: request.side,
+            order_kind: request.order_kind,
+            limit_price,
+            order_qty: request.qty,
+            filled_qty: 0,
+            avg_fill_price: None,
+            status: OrderStatus::Pending,
+            reject_reason: RejectReason::None,
+            tag: request.tag_str().to_owned(),
+        });
+        self.pending.push(index);
+        if target_date == Some(date) {
+            self.day_orders.push(index);
+        }
+        Ok(order_id)
+    }
+
+    pub fn cancel(&mut self, order_id: OrderId) -> StrategyResult<()> {
+        let index = usize::try_from(order_id.checked_sub(1).ok_or("unknown order")?)
+            .map_err(|_| "unknown order")?;
+        let order = self.orders.get_mut(index).ok_or("unknown order")?;
+        if order.status != OrderStatus::Pending {
+            return Err("order is no longer active".into());
+        }
+        order.status = OrderStatus::Cancelled;
+        Ok(())
+    }
+
+    pub fn start_day(&mut self, date: TradeDate) {
+        self.day_orders.clear();
+        self.day_orders.extend(
+            self.pending
+                .iter()
+                .copied()
+                .filter(|&index| self.orders[index].target_date == Some(date)),
+        );
+    }
+
+    pub fn match_day(
+        &mut self,
+        market: &MarketView,
+        account: &mut Account,
+        config: &BacktestConfig,
+        date: TradeDate,
+    ) -> Result<Decimal, BacktestError> {
+        let mut filled_volume = BTreeMap::new();
+        let mut turnover = Decimal::ZERO;
+        let mut batches = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        // Within each auction, sells fund buys and each side keeps submission order.
+        // Opening orders run before intraday touches so later sale proceeds cannot fund opening buys.
+        for &index in &self.day_orders {
+            let order = &self.orders[index];
+            if order.status == OrderStatus::Pending {
+                let intraday = market
+                    .raw_bar_on(order.symbol, date)
+                    .is_some_and(|bar| order.limit_price.is_some() && !open_matches(order, bar));
+                let batch = 2 * usize::from(intraday) + usize::from(order.side == Side::Buy);
+                batches[batch].push(index);
+            }
+        }
+        for index in batches.into_iter().flatten() {
+            let order = &mut self.orders[index];
+            match prepare_fill(order, market, account, config, date, &filled_volume)? {
+                Match::Fill(security, qty, price, value, fees) => {
+                    let fill = FillRecord {
+                        order_id: order.order_id,
+                        trade_date: date,
+                        symbol: order.symbol,
+                        side: order.side,
+                        qty,
+                        price,
+                        amount: value,
+                        commission: fees.commission,
+                        stamp_duty: fees.stamp_duty,
+                        transfer_fee: fees.transfer_fee,
+                        slippage_cost: fees.slippage_cost,
+                    };
+                    match order.side {
+                        Side::Buy => account.apply_buy_fill(
+                            security,
+                            fill.qty,
+                            fill.price,
+                            fees,
+                            Decimal::ZERO,
+                        )?,
+                        Side::Sell => {
+                            let prior_pnl = account.realized_pnl;
+                            account.apply_sell_fill(
+                                fill.symbol,
+                                fill.qty,
+                                fill.price,
+                                fees,
+                                false,
+                            )?;
+                            self.closed_trades
+                                .push((date, account.realized_pnl - prior_pnl));
+                        }
+                    }
+                    if config.max_volume_ratio > Decimal::ZERO {
+                        *filled_volume.entry(fill.symbol).or_default() += fill.qty;
+                    }
+                    turnover += fill.amount;
+                    order.filled_qty = fill.qty;
+                    order.avg_fill_price = Some(fill.price);
+                    order.status = if fill.qty == order.order_qty {
+                        OrderStatus::Filled
+                    } else {
+                        OrderStatus::PartiallyFilled
+                    };
+                    self.fills.push(fill);
+                }
+                Match::Reject(reason) => {
+                    order.status = OrderStatus::Rejected;
+                    order.reject_reason = reason;
+                }
+                Match::Unfilled => order.status = OrderStatus::Cancelled,
+            }
+        }
+        self.pending
+            .retain(|&index| self.orders[index].target_date != Some(date));
+        Ok(turnover)
+    }
+
+    pub fn finish(&mut self) {
+        for index in self.pending.drain(..) {
+            if self.orders[index].status == OrderStatus::Pending {
+                self.orders[index].status = OrderStatus::Cancelled;
+            }
+        }
+    }
+}
+
+enum Match<'a> {
+    Fill(&'a SecurityInfo, Qty, Decimal, Decimal, FillFees),
+    Reject(RejectReason),
+    Unfilled,
+}
+
+fn prepare_fill<'a>(
+    order: &OrderRecord,
+    market: &'a MarketView,
+    account: &Account,
+    config: &BacktestConfig,
+    date: TradeDate,
+    filled_volume: &BTreeMap<Symbol, Qty>,
+) -> Result<Match<'a>, BacktestError> {
+    use RejectReason::*;
+
+    let Some(security) = market
+        .security_info_core(order.symbol)
+        .filter(|info| info.list_date <= date && info.delist_date.is_none_or(|end| end > date))
+    else {
+        return Ok(Match::Reject(NotListedOrDelisted));
+    };
+    let (Some(bar), Some(min_qty), Some(step), Some(tick), Some(fee_type)) = (
+        market.raw_bar_on(order.symbol, date),
+        security.min_order_qty.map(Qty::from),
+        security.order_qty_step.map(Qty::from),
+        security.tick_size,
+        security.fee_type,
+    ) else {
+        return Ok(Match::Reject(NotListedOrDelisted));
+    };
+    if bar.trade_status == TradeStatus::Suspended {
+        return Ok(Match::Reject(Suspended));
+    }
+    let qty = order.order_qty;
+    match order.side {
+        Side::Buy if round_buy_qty(qty, min_qty, step) != qty => {
+            return Ok(Match::Reject(InvalidLotSize));
+        }
+        Side::Sell => {
+            let sellable = account
+                .positions
+                .get(&order.symbol)
+                .map_or(0, |p| p.sellable_qty);
+            if qty > sellable {
+                return Ok(Match::Reject(InsufficientSellableQty));
+            }
+            if qty < sellable && qty % step != 0 {
+                return Ok(Match::Reject(InvalidLotSize));
+            }
+        }
+        Side::Buy => {}
+    }
+
+    if bar.has_price_limit
+        && order
+            .limit_price
+            .is_some_and(|p| p < bar.limit_down || p > bar.limit_up)
+    {
+        return Ok(Match::Reject(PriceOutOfLimit));
+    }
+    let base = base_price(order, bar);
+    if bar.has_price_limit {
+        match order.side {
+            Side::Buy if bar.low >= bar.limit_up || base.is_some_and(|p| p >= bar.limit_up) => {
+                return Ok(Match::Reject(LimitUpBlocked));
+            }
+            Side::Sell
+                if bar.high <= bar.limit_down || base.is_some_and(|p| p <= bar.limit_down) =>
+            {
+                return Ok(Match::Reject(LimitDownBlocked));
+            }
+            _ => {}
+        }
+    }
+    let Some(base) = base else {
+        return Ok(Match::Unfilled);
+    };
+
+    let mut qty = qty;
+    if config.max_volume_ratio > Decimal::ZERO {
+        let limit = participation_limit(bar.volume, config.max_volume_ratio);
+        qty = qty.min(limit - filled_volume.get(&order.symbol).copied().unwrap_or(0));
+        if order.side == Side::Buy {
+            qty = round_buy_qty(qty, min_qty, step);
+        }
+    }
+    if bar.volume <= 0 || qty <= 0 {
+        return Ok(Match::Reject(ZeroVolume));
+    }
+
+    let offset = base * Decimal::new(i64::from(config.slippage_bps), 4)
+        + tick * Decimal::from(config.slippage_ticks);
+    let shifted = match order.side {
+        Side::Buy => base + offset,
+        Side::Sell => base - offset,
+    };
+    let mut price = round_to_tick_half_up(shifted, tick)?;
+    if bar.has_price_limit {
+        price = price.clamp(bar.limit_down, bar.limit_up);
+    }
+    if price <= Decimal::ZERO {
+        return Ok(Match::Reject(PriceOutOfLimit));
+    }
+    let value = amount(qty, price)?;
+    let fees = fees(
+        config,
+        fee_type,
+        order.side,
+        date,
+        value,
+        amount(qty, (price - base).abs())?,
+    )?;
+    let cash_delta = match order.side {
+        Side::Buy => -value,
+        Side::Sell => value,
+    } - fees.commission
+        - fees.stamp_duty
+        - fees.transfer_fee;
+    if account.available_cash + cash_delta < Decimal::ZERO {
+        return Ok(Match::Reject(InsufficientCash));
+    }
+
+    Ok(Match::Fill(security, qty, price, value, fees))
+}
+
+fn open_matches(order: &OrderRecord, bar: &DailyBar) -> bool {
+    order.limit_price.is_none_or(|limit| match order.side {
+        Side::Buy => bar.open <= limit,
+        Side::Sell => bar.open >= limit,
+    })
+}
+
+fn base_price(order: &OrderRecord, bar: &DailyBar) -> Option<Decimal> {
+    if open_matches(order, bar) {
+        return Some(bar.open);
+    }
+    order.limit_price.filter(|&limit| match order.side {
+        Side::Buy => bar.low <= limit,
+        Side::Sell => bar.high >= limit,
+    })
+}
+
+fn participation_limit(volume: Qty, ratio: Decimal) -> Qty {
+    // Long multiplication computes the floor exactly even for 28-digit rates.
+    let mut digits = ratio.mantissa();
+    let mut product = 0;
+    let volume = i128::from(volume);
+    for _ in 0..ratio.scale() {
+        product = (product + volume * (digits % 10)) / 10;
+        digits /= 10;
+    }
+    (product + volume * digits) as Qty
+}
+
+fn fees(
+    config: &BacktestConfig,
+    fee_type: FeeType,
+    side: Side,
+    date: TradeDate,
+    value: Decimal,
+    slippage_cost: Decimal,
+) -> Result<FillFees, CoreError> {
+    let round = |value| round_half_up(value, PRICE_SCALE);
+    let minimum = match fee_type {
+        FeeType::Stock => config.min_commission,
+        FeeType::Etf => config.etf_min_commission,
+    };
+    let stamp_rate = match config.stamp_duty {
+        StampDutyMode::Fixed(rate) => rate,
+        StampDutyMode::Historical if date.to_ymd() < (2023, 8, 28) => Decimal::new(1, 3),
+        StampDutyMode::Historical => Decimal::new(5, 4),
+    };
+    Ok(FillFees {
+        commission: round((value * config.commission_rate).max(minimum))?,
+        stamp_duty: if fee_type == FeeType::Stock && side == Side::Sell {
+            round(value * stamp_rate)?
+        } else {
+            Decimal::ZERO
+        },
+        transfer_fee: if fee_type == FeeType::Stock {
+            round(value * config.transfer_fee_rate)?
+        } else {
+            Decimal::ZERO
+        },
+        slippage_cost,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn participation_floors_precisely_for_large_volumes_and_high_precision_rates() {
+        let ratio = Decimal::new(999, 3);
+        assert_eq!(participation_limit(1_000, ratio), 999);
+        assert_eq!(participation_limit(999, ratio), 998);
+        let almost_one = Decimal::ONE - Decimal::new(1, 28);
+        assert_eq!(participation_limit(i64::MAX, almost_one), i64::MAX - 1);
+        assert_eq!(participation_limit(i64::MAX, Decimal::ONE), i64::MAX);
+    }
+}

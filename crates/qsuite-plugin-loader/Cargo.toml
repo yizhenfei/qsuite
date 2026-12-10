@@ -1,0 +1,27 @@
+[package]
+name = "qsuite-plugin-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libloading.workspace = true
+qsuite-strategy-sdk.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+qsuite-backtest.workspace = true
+qsuite-core.workspace = true
+qsuite-store.workspace = true
+rust_decimal.workspace = true
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+float_arithmetic = "deny"
+float_cmp = "deny"
+float_cmp_const = "deny"

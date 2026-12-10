@@ -19,10 +19,10 @@ fn now() -> String {
 }
 fn version(conn: &Connection) -> Result<i32> {
     let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if found != 0 && found != CURRENT_DB_VERSION {
+    if !(0..=MAX_COMPAT_DB_VERSION).contains(&found) {
         return Err(FactorStoreError::UnsupportedVersion {
             found,
-            supported: CURRENT_DB_VERSION,
+            supported: MAX_COMPAT_DB_VERSION,
         });
     }
     Ok(found)

@@ -1,0 +1,379 @@
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+};
+
+use qsuite_core::{PRICE_SCALE, TradeDate};
+use qsuite_store::DataStore;
+use qsuite_strategy_sdk::{
+    AccountView, AdjustMode, BarView, DateInt, FillView, HistoryBar, IndexBarView, IndustryView,
+    LogLevel, OrderId, OrderRequest, OrderStatus, OrderView, PositionView, SecurityFilter,
+    SecurityInfoView, ShareCapitalView, Strategy, StrategyContext, StrategyMeta, StrategyResult,
+    Symbol, TradingPhase,
+};
+use rust_decimal::Decimal;
+
+use crate::{
+    Account, BacktestConfig, BacktestError, BacktestMetrics, DailyEquityRow, FillRecord,
+    MarketView, OrderRecord, SettlementEvent, StrategyLogEntry, broker::Broker, metrics, symbol,
+};
+
+#[derive(Debug, Clone)]
+pub struct BacktestResult {
+    pub strategy_meta: StrategyMeta,
+    pub config: BacktestConfig,
+    pub params: BTreeMap<String, String>,
+    pub data_latest_date: TradeDate,
+    pub metrics: BacktestMetrics,
+    pub equity_curve: Vec<DailyEquityRow>,
+    pub orders: Vec<OrderRecord>,
+    pub fills: Vec<FillRecord>,
+    pub final_positions: Vec<PositionView>,
+    pub settlement_events: Vec<SettlementEvent>,
+    pub logs: Vec<StrategyLogEntry>,
+}
+
+pub struct BacktestEngine;
+
+impl BacktestEngine {
+    pub fn run<S: Strategy>(
+        store: &DataStore,
+        config: BacktestConfig,
+        strategy: &mut S,
+        params: &BTreeMap<String, String>,
+    ) -> Result<BacktestResult, BacktestError> {
+        Self::run_with_log_writer(store, config, strategy, params, Some(&mut io::stderr()))
+    }
+
+    pub fn run_with_log_writer<S: Strategy, W: Write>(
+        store: &DataStore,
+        config: BacktestConfig,
+        strategy: &mut S,
+        params: &BTreeMap<String, String>,
+        log_writer: Option<&mut W>,
+    ) -> Result<BacktestResult, BacktestError> {
+        config.validate()?;
+        let market = MarketView::load(
+            store,
+            config.start_date,
+            config.end_date,
+            config.lookback_days,
+        )?;
+        let trading_days = market.trading_days().to_vec();
+        let mut ctx = EngineContext {
+            market,
+            date: trading_days[0],
+            next_date: None,
+            account: Account::new(config.initial_cash)?,
+            broker: Broker::default(),
+            positions: Vec::new(),
+            open_orders: Vec::new(),
+            today_orders: Vec::new(),
+            today_fills: Vec::new(),
+            logs: LogSink {
+                writer: log_writer.map(|writer| writer as &mut dyn Write),
+                entries: Vec::new(),
+                error: None,
+                level: config.log_enabled.then_some(config.log_level),
+            },
+        };
+        let strategy_meta = strategy.metadata();
+        ctx.phase(TradingPhase::Init)?;
+        let init = strategy.init(&mut ctx, params);
+        ctx.callback_result("init", init)?;
+
+        let mut equity_curve = Vec::with_capacity(trading_days.len());
+        let mut settlement_events = Vec::new();
+        let benchmark = config.benchmark.map(symbol);
+        let mut benchmark_initial_close = None;
+        for (index, &date) in trading_days.iter().enumerate() {
+            ctx.date = date;
+            ctx.next_date = trading_days.get(index + 1).copied();
+            settlement_events.extend(ctx.account.settle_before_trading(
+                &ctx.market,
+                date,
+                config.delist_recovery_ratio,
+            )?);
+            ctx.broker.start_day(date);
+            ctx.today_fills.clear();
+            ctx.refresh_orders();
+            ctx.positions = ctx.account.position_views();
+            ctx.phase(TradingPhase::BeforeTrading)?;
+            let pre_open = strategy.on_before_trading(&mut ctx);
+            ctx.callback_result("on_before_trading", pre_open)?;
+
+            ctx.phase(TradingPhase::OnBarOpen)?;
+            let open = strategy.on_bar_open(&mut ctx);
+            ctx.callback_result("on_bar_open", open)?;
+
+            ctx.phase(TradingPhase::OnBarClose)?;
+            let fill_start = ctx.broker.fills.len();
+            let matching = ctx
+                .broker
+                .match_day(&ctx.market, &mut ctx.account, &config, date);
+            for &order_index in &ctx.broker.day_orders {
+                let order = &ctx.broker.orders[order_index];
+                if order.status == OrderStatus::Rejected {
+                    ctx.logs.emit(
+                        date,
+                        TradingPhase::OnBarClose,
+                        LogLevel::Warn,
+                        format!(
+                            "order {} {} rejected: {:?}",
+                            order.order_id, order.symbol, order.reject_reason
+                        ),
+                    );
+                }
+            }
+            let turnover_amount = matching?;
+            ctx.today_fills.extend(
+                ctx.broker.fills[fill_start..]
+                    .iter()
+                    .map(FillRecord::to_view),
+            );
+            ctx.refresh_orders();
+            if index == 0 {
+                benchmark_initial_close = benchmark
+                    .and_then(|sym| ctx.market.index_bar(sym))
+                    .map(|bar| Decimal::new(bar.pre_close.raw(), PRICE_SCALE));
+            }
+            ctx.account.mark_to_market(&ctx.market, date);
+            ctx.positions = ctx.account.position_views();
+            let cash = ctx.account.available_cash + ctx.account.frozen_cash;
+            let market_value = ctx
+                .account
+                .positions
+                .values()
+                .map(crate::Position::market_value)
+                .sum::<Decimal>();
+            equity_curve.push(DailyEquityRow {
+                trade_date: date,
+                cash,
+                market_value,
+                total_equity: cash + market_value,
+                daily_return: None,
+                benchmark_close: benchmark.and_then(|sym| ctx.market.index_close_on(sym, date)),
+                benchmark_nav: None,
+                drawdown: 0.0,
+                position_count: ctx.positions.len(),
+                turnover_amount,
+            });
+
+            let close = strategy.on_bar_close(&mut ctx);
+            ctx.callback_result("on_bar_close", close)?;
+
+            ctx.phase(TradingPhase::AfterTrading)?;
+            let after = strategy.on_after_trading(&mut ctx);
+            ctx.callback_result("on_after_trading", after)?;
+        }
+
+        ctx.phase(TradingPhase::Finish)?;
+        ctx.broker.finish();
+        ctx.refresh_orders();
+        let finish = strategy.on_finish(&mut ctx);
+        ctx.callback_result("on_finish", finish)?;
+        ctx.logs.flush()?;
+
+        let metrics = metrics::calculate(
+            &mut equity_curve,
+            ctx.account.initial_cash,
+            config.risk_free_rate,
+            benchmark_initial_close,
+            &ctx.broker,
+        );
+        Ok(BacktestResult {
+            strategy_meta,
+            config,
+            params: params.clone(),
+            data_latest_date: ctx.market.data_latest_date(),
+            metrics,
+            equity_curve,
+            orders: ctx.broker.orders,
+            fills: ctx.broker.fills,
+            final_positions: ctx.positions,
+            settlement_events,
+            logs: ctx.logs.entries,
+        })
+    }
+}
+
+struct EngineContext<'a> {
+    market: MarketView,
+    date: TradeDate,
+    next_date: Option<TradeDate>,
+    account: Account,
+    broker: Broker,
+    positions: Vec<PositionView>,
+    open_orders: Vec<OrderView>,
+    today_orders: Vec<OrderView>,
+    today_fills: Vec<FillView>,
+    logs: LogSink<'a>,
+}
+
+impl EngineContext<'_> {
+    fn phase(&mut self, phase: TradingPhase) -> Result<(), BacktestError> {
+        self.market.set_day_phase(self.date, phase)
+    }
+
+    fn callback_result(
+        &mut self,
+        name: &str,
+        result: StrategyResult<()>,
+    ) -> Result<(), BacktestError> {
+        if let Err(message) = result {
+            let message = format!("callback {name} failed: {message}");
+            self.log(LogLevel::Error, &message);
+            let _ = self.logs.flush();
+            return Err(BacktestError::StrategyError(message));
+        }
+        Ok(())
+    }
+
+    fn refresh_orders(&mut self) {
+        self.open_orders.clear();
+        self.open_orders.extend(
+            self.broker
+                .pending
+                .iter()
+                .map(|&index| &self.broker.orders[index])
+                .filter(|order| order.status == OrderStatus::Pending)
+                .map(OrderRecord::to_view),
+        );
+        self.today_orders.clear();
+        self.today_orders.extend(
+            self.broker
+                .day_orders
+                .iter()
+                .map(|&index| self.broker.orders[index].to_view()),
+        );
+    }
+}
+
+struct LogSink<'a> {
+    writer: Option<&'a mut dyn Write>,
+    entries: Vec<StrategyLogEntry>,
+    error: Option<io::Error>,
+    level: Option<LogLevel>,
+}
+
+impl LogSink<'_> {
+    fn emit(&mut self, date: TradeDate, phase: TradingPhase, level: LogLevel, message: String) {
+        if self
+            .level
+            .is_none_or(|minimum| (level as u8) < minimum as u8)
+        {
+            return;
+        }
+        let entry = StrategyLogEntry {
+            trade_date: date,
+            phase,
+            level,
+            message,
+        };
+        if let Some(writer) = &mut self.writer
+            && let Err(error) = writeln!(writer, "{}", entry.format_line())
+        {
+            self.error.get_or_insert(error);
+        }
+        self.entries.push(entry);
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let result = self.writer.as_mut().map_or(Ok(()), |writer| writer.flush());
+        self.error.take().map_or(result, Err)
+    }
+}
+
+macro_rules! market_queries {
+    ($($name:ident($($arg:ident: $input:ty),*) -> $output:ty;)+) => {
+        $(fn $name(&self, $($arg: $input),*) -> $output {
+            self.market.$name($($arg),*)
+        })+
+    };
+}
+
+impl StrategyContext for EngineContext<'_> {
+    market_queries! {
+        current_date() -> DateInt;
+        trading_phase() -> TradingPhase;
+        trade_day_index() -> usize;
+        prev_trade_date(offset: usize) -> Option<DateInt>;
+        is_month_start() -> bool;
+        is_month_end() -> bool;
+        is_week_start() -> bool;
+        is_week_end() -> bool;
+        security_info(symbol: Symbol) -> Option<SecurityInfoView>;
+        all_securities(filter: &SecurityFilter) -> &[Symbol];
+        index_constituents(index_id: Symbol) -> &[Symbol];
+        industry(symbol: Symbol) -> Option<IndustryView>;
+        share_capital(symbol: Symbol) -> Option<ShareCapitalView>;
+        bar(symbol: Symbol) -> Option<BarView>;
+        all_bars(filter: &SecurityFilter) -> &[BarView];
+        history(symbol: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar];
+        index_bar(index_id: Symbol) -> Option<IndexBarView>;
+        index_history(index_id: Symbol, count: usize) -> &[IndexBarView];
+    }
+
+    fn account(&self) -> AccountView {
+        self.account.account_view()
+    }
+
+    fn position(&self, symbol: Symbol) -> Option<PositionView> {
+        self.positions
+            .binary_search_by_key(&symbol, |position| position.symbol)
+            .ok()
+            .map(|index| self.positions[index])
+    }
+
+    fn positions(&self) -> &[PositionView] {
+        &self.positions
+    }
+    fn open_orders(&self) -> &[OrderView] {
+        &self.open_orders
+    }
+    fn today_orders(&self) -> &[OrderView] {
+        &self.today_orders
+    }
+    fn today_fills(&self) -> &[FillView] {
+        &self.today_fills
+    }
+
+    fn submit_order(&mut self, request: &OrderRequest) -> StrategyResult<OrderId> {
+        let result = self
+            .broker
+            .submit(request, self.date, self.trading_phase(), self.next_date);
+        match &result {
+            Ok(_) => {
+                if let Some(order) = self.broker.orders.last() {
+                    let view = order.to_view();
+                    self.open_orders.push(view);
+                    if order.target_date == Some(self.date) {
+                        self.today_orders.push(view);
+                    }
+                }
+            }
+            Err(error) => self.log(
+                LogLevel::Error,
+                &format!("submit_order {}: {error}", request.symbol),
+            ),
+        }
+        result
+    }
+
+    fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()> {
+        let result = self.broker.cancel(order_id);
+        match &result {
+            Ok(()) => self.refresh_orders(),
+            Err(error) => self.log(
+                LogLevel::Error,
+                &format!("cancel_order {order_id}: {error}"),
+            ),
+        }
+        result
+    }
+
+    fn log(&mut self, level: LogLevel, message: &str) {
+        self.logs
+            .emit(self.date, self.trading_phase(), level, message.to_owned());
+    }
+}

@@ -1,0 +1,408 @@
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use qsuite_core::{
+    CALENDAR_START_DATE, DailyBar, RiskStatus, SecurityInfo, SettlementCycle, TradeDate,
+    TradeStatus, TradingCalendar,
+};
+use qsuite_store::DataStore;
+use qsuite_strategy_sdk::{ABI_VERSION, ffi::LAYOUT_HASH};
+use rust_decimal::Decimal;
+use serde_json::Value;
+
+const FIRST: &str = "510300.SH";
+const SECOND: &str = "510500.SH";
+
+fn build_plugin(target: &Path) -> PathBuf {
+    let manifest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/etf-momentum/Cargo.toml");
+    let output = Command::new(env!("CARGO"))
+        .args(["build", "--offline", "--locked", "--manifest-path"])
+        .arg(manifest)
+        .arg("--target-dir")
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    target.join("debug").join(format!(
+        "{}etf_momentum{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX,
+    ))
+}
+
+fn publish_market(path: &Path) {
+    let dates = [
+        "2024-01-31",
+        "2024-02-01",
+        "2024-02-02",
+        "2024-03-01",
+        "2024-03-04",
+    ]
+    .map(|date| date.parse::<TradeDate>().unwrap());
+    let calendar =
+        TradingCalendar::new(std::iter::once(CALENDAR_START_DATE).chain(dates).collect()).unwrap();
+    let data = DataStore::new(path);
+    data.publish_trading_calendar(&calendar).unwrap();
+    let securities = [FIRST, SECOND].map(|code| {
+        SecurityInfo::etf(
+            code.parse().unwrap(),
+            code,
+            CALENDAR_START_DATE,
+            None,
+            SettlementCycle::TPlus1,
+        )
+        .unwrap()
+    });
+    data.publish_security_info(&securities).unwrap();
+    let mut rows = Vec::new();
+    for (security, prices) in securities
+        .iter()
+        .zip([[10, 11, 11, 10, 10], [10, 10, 10, 12, 12]])
+    {
+        let mut pre_close = Decimal::from(prices[0]);
+        for (trade_date, price) in dates.into_iter().zip(prices) {
+            let close = Decimal::from(price);
+            rows.push(DailyBar {
+                security_id: security.security_id,
+                trade_date,
+                pre_close,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: 1_000_000,
+                amount: close * Decimal::from(1_000_000),
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+            });
+            pre_close = close;
+        }
+    }
+    data.publish_market_tables(&[], &BTreeMap::from([(2024, rows)]), true)
+        .unwrap();
+}
+
+struct Output {
+    code: u8,
+    stdout: String,
+    stderr: String,
+}
+
+impl Output {
+    fn success(self) -> Self {
+        assert_eq!(self.code, 0, "{}", self.stderr);
+        self
+    }
+
+    fn json(self) -> Value {
+        serde_json::from_str(&self.success().stdout).unwrap()
+    }
+
+    fn error(self, code: u8, message: &str) {
+        assert_eq!(self.code, code, "{}", self.stderr);
+        assert!(self.stdout.is_empty());
+        assert!(self.stderr.contains(message), "{}", self.stderr);
+    }
+}
+
+fn cli(args: &[&str]) -> Output {
+    let args = std::iter::once("qbacktest")
+        .chain(args.iter().copied())
+        .map(OsString::from);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = qbacktest::run_with_io(args, &mut out, &mut err);
+    Output {
+        code,
+        stdout: String::from_utf8(out).unwrap(),
+        stderr: String::from_utf8(err).unwrap(),
+    }
+}
+
+#[test]
+fn all_subcommands_round_trip_with_a_dynamic_strategy() {
+    let temp = tempfile::tempdir().unwrap();
+    let plugin = build_plugin(&temp.path().join("target"));
+    let plugin = plugin.to_str().unwrap();
+    let db = temp.path().join("database/qsuite.db");
+    let data = temp.path().join("market");
+    publish_market(&data);
+
+    let inspection = cli(&["inspect", plugin, "--format", "json"]).json();
+    assert_eq!(inspection["metadata"]["name"], "etf_momentum");
+    assert_eq!(inspection["abi_version"], ABI_VERSION);
+    assert_eq!(inspection["layout_hash"], LAYOUT_HASH);
+    let sha = inspection["sha256"].as_str().unwrap();
+    assert_eq!(sha.len(), 64);
+    assert!(cli(&["inspect", plugin]).success().stdout.contains(sha));
+
+    let params = temp.path().join("params.toml");
+    fs::write(
+        &params,
+        format!("lookback = 99\npool = \"{FIRST},{SECOND}\"\nflag = true\n"),
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "run",
+            plugin,
+            "--db",
+            db.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--start",
+            "2024-02-01",
+            "--end",
+            "2024-03-04",
+            "--params-file",
+            params.to_str().unwrap(),
+            "--param",
+            "lookback=2",
+            "--param",
+            "lookback=1",
+            "--format",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        cli(&args)
+    };
+
+    let report = run(&["--no-benchmark"]).success();
+    assert!(
+        report
+            .stderr
+            .contains("ETF momentum lookback: 1 trading days")
+    );
+    let report = report.json();
+    assert!(!db.exists());
+    assert!(report.get("saved_run").is_none());
+    assert_eq!(report["plugin_sha256"], sha);
+    assert_eq!(
+        report["params"],
+        serde_json::json!({"lookback": "1", "pool": format!("{FIRST},{SECOND}"), "flag": "true"})
+    );
+    assert_eq!(report["metrics"]["total_fills"], 3);
+    assert_eq!(report["config"]["lookback_days"], 250);
+    assert_eq!(report["config"]["commission_rate"], "0.00025");
+    assert_eq!(report["config"]["min_commission"], "5");
+    assert_eq!(report["config"]["etf_min_commission"], "5");
+    assert_eq!(report["config"]["stamp_duty"], "Historical");
+    assert_eq!(report["config"]["transfer_fee_rate"], "0.00001");
+    assert_eq!(report["config"]["max_volume_ratio"], "0.10");
+    assert_eq!(report["config"]["delist_recovery_ratio"], "1.0");
+    assert!(report["config"]["benchmark"].is_null());
+
+    let export = temp.path().join("reports/live");
+    let log = temp.path().join("logs/nested/strategy.log");
+    let saved = run(&[
+        "--benchmark",
+        "none",
+        "--save",
+        "--name",
+        "first",
+        "--export-dir",
+        export.to_str().unwrap(),
+        "--log-file",
+        log.to_str().unwrap(),
+        "--log-level",
+        "debug",
+        "--cash",
+        "1000000.1234",
+        "--stamp-duty",
+        "0.001",
+        "--slippage-ticks",
+        "1",
+        "--lookback",
+        "2",
+        "--delist-recovery-ratio",
+        "0.5",
+    ])
+    .success();
+    assert!(saved.stderr.is_empty());
+    assert!(
+        fs::read_to_string(log)
+            .unwrap()
+            .contains("ETF momentum lookback")
+    );
+    let saved = saved.json();
+    let first_id = saved["saved_run"]["id"].as_i64().unwrap().to_string();
+    assert_eq!(saved["saved_run"]["name"], "first");
+    assert_eq!(saved["config"]["initial_cash"], "1000000.1234");
+    assert_eq!(saved["config"]["stamp_duty"]["Fixed"], "0.001");
+    assert_eq!(saved["config"]["slippage_ticks"], 1);
+    assert_eq!(saved["config"]["lookback_days"], 2);
+    assert_eq!(saved["config"]["delist_recovery_ratio"], "0.5");
+    for file in [
+        "summary.json",
+        "equity.csv",
+        "trades.csv",
+        "orders.csv",
+        "positions.csv",
+    ] {
+        assert!(export.join(file).is_file(), "{file}");
+    }
+
+    let second = run(&["--no-benchmark", "--save", "--log-level", "off"]).success();
+    assert!(second.stderr.is_empty());
+    let second = second.json();
+    assert_eq!(second["config"]["log_level"], "Off");
+    assert!(second["saved_run"]["name"].is_null());
+    let second_id = second["saved_run"]["id"].as_i64().unwrap().to_string();
+    run(&[
+        "--no-benchmark",
+        "--save",
+        "--name",
+        "first",
+        "--log-level",
+        "warn",
+    ])
+    .error(2, "already exists");
+    run(&[
+        "--no-benchmark",
+        "--param",
+        "lookback=0",
+        "--log-level",
+        "off",
+    ])
+    .error(2, "lookback must be a positive number");
+
+    let manage = |tail: &[&str]| {
+        let mut args = vec!["--db", db.to_str().unwrap()];
+        args.extend_from_slice(tail);
+        cli(&args)
+    };
+    let list = manage(&["list", "--limit", "1", "--format", "json"]).json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], second["saved_run"]["id"]);
+    assert!(manage(&["list"]).success().stdout.contains("first"));
+    let first = manage(&["show", "first", "--format", "json"]).json();
+    assert_eq!(first["summary"]["id"], saved["saved_run"]["id"]);
+    assert_eq!(
+        first["summary"]["strategy_description"],
+        inspection["metadata"]["description"]
+    );
+    assert_eq!(first["equity_curve"].as_array().unwrap().len(), 4);
+    assert_eq!(first["trades"].as_array().unwrap().len(), 3);
+    assert!(first["equity_curve"][0]["cash"].is_string());
+    assert!(
+        manage(&["show", &first_id])
+            .success()
+            .stdout
+            .contains("Trading range")
+    );
+    let comparison = manage(&["compare", "first", &second_id, "--format", "json"]).json();
+    assert_eq!(comparison["run_a"]["name"], "first");
+    assert_eq!(comparison["run_b"]["id"], second["saved_run"]["id"]);
+    assert!(
+        manage(&["compare", "first", &second_id])
+            .success()
+            .stdout
+            .contains("Max drawdown")
+    );
+
+    let stored_export = temp.path().join("reports/saved");
+    manage(&[
+        "export",
+        &first_id,
+        "--out",
+        stored_export.to_str().unwrap(),
+    ])
+    .success();
+    for file in ["summary.json", "equity.csv", "trades.csv"] {
+        assert!(stored_export.join(file).is_file(), "{file}");
+    }
+    manage(&["delete", "first"]).success();
+    manage(&["show", &first_id]).error(2, "not found");
+    manage(&["compare", "first", &second_id]).error(2, "not found");
+    manage(&["export", "first", "--out", stored_export.to_str().unwrap()]).error(2, "not found");
+    manage(&["delete", "first"]).error(2, "not found");
+
+    let env_db = temp.path().join("env/qsuite.db");
+    let child = Command::new(env!("CARGO_BIN_EXE_qbacktest"))
+        .env("QSUITE_DB_PATH", &env_db)
+        .env("QSUITE_DATA_DIR", &data)
+        .args([
+            "run",
+            plugin,
+            "--start",
+            "2024-02-01",
+            "--end",
+            "2024-03-04",
+            "--no-benchmark",
+            "--save",
+            "--log-level",
+            "off",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(env_db.exists());
+    assert!(
+        String::from_utf8(child.stdout)
+            .unwrap()
+            .contains("Saved run")
+    );
+}
+
+#[test]
+fn reports_argument_plugin_and_storage_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let absent = temp.path().join("absent");
+    let absent = absent.to_str().unwrap();
+    cli(&["--help"]).success();
+    cli(&["--version"]).success();
+    cli(&["run", absent]).error(1, "--start");
+    cli(&["run", absent, "--start", "2024-1-01", "--end", "2024-01-02"]).error(1, "invalid value");
+    cli(&[
+        "run",
+        absent,
+        "--start",
+        "2024-01-03",
+        "--end",
+        "2024-01-02",
+    ])
+    .error(1, "start_date must be on or before end_date");
+    cli(&[
+        "run",
+        absent,
+        "--start",
+        "2024-01-01",
+        "--end",
+        "2024-01-02",
+        "--param",
+        "=value",
+    ])
+    .error(1, "expected KEY=VALUE");
+    cli(&[
+        "run",
+        absent,
+        "--start",
+        "2024-01-01",
+        "--end",
+        "2024-01-02",
+        "--name",
+        "trial",
+    ])
+    .error(1, "--save");
+    cli(&["inspect", absent]).error(2, "plugin file I/O error");
+
+    let bad_db = temp.path().join("invalid.db");
+    fs::write(&bad_db, "not a SQLite database").unwrap();
+    cli(&["--db", bad_db.to_str().unwrap(), "list"]).error(3, "not a database");
+}

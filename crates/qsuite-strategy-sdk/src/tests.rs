@@ -1,0 +1,860 @@
+use super::*;
+use std::{
+    collections::BTreeMap,
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+fn symbol() -> Symbol {
+    Symbol::from_str("600000.SH")
+}
+
+#[test]
+fn symbol_inline_ascii_and_checked_parsing() {
+    let sym = symbol();
+    assert_eq!(sym.bytes, *b"600000.SH\0\0\0");
+    assert_eq!(sym.len, 9);
+    assert_eq!(sym.as_str(), "600000.SH");
+    assert_eq!(sym.to_string(), "600000.SH");
+    assert_eq!(format!("{sym:?}"), r#"Symbol("600000.SH")"#);
+    assert_eq!("600000.SH".parse(), Ok(sym));
+    assert_eq!(Symbol::parse("ABCDEFGHIJKL").unwrap().len, 12);
+    for invalid in ["", "ABCDEFGHIJKLM", "股票", "SH\0", "SH A"] {
+        assert_eq!(Symbol::parse(invalid), None);
+        assert!(invalid.parse::<Symbol>().is_err());
+    }
+    assert_eq!(Symbol { len: 13, ..sym }.as_str(), "");
+    assert_eq!(
+        Symbol {
+            bytes: [0xff; 12],
+            ..sym
+        }
+        .as_str(),
+        ""
+    );
+}
+
+#[test]
+fn date_epoch_and_calendar_validation() {
+    assert_eq!(DateInt::from_ymd(1970, 1, 1), Some(DateInt(0)));
+    assert_eq!(DateInt::from_ymd(1969, 12, 31), Some(DateInt(-1)));
+    assert_eq!(DateInt::from_ymd(1970, 1, 2), Some(DateInt(1)));
+    let leap = DateInt::from_ymd(2000, 2, 29).unwrap();
+    assert_eq!(leap.0, 11_016);
+    assert_eq!(leap.to_ymd(), (2000, 2, 29));
+    assert_eq!(leap.format_iso(), "2000-02-29");
+    for (year, month, day) in [(1900, 2, 29), (2024, 4, 31), (2024, 0, 1), (2024, 1, 0)] {
+        assert_eq!(DateInt::from_ymd(year, month, day), None);
+    }
+}
+
+#[test]
+fn date_ymd_roundtrip_across_eras_and_offset_limits() {
+    for offset in [
+        i32::MIN + 1,
+        -865_626,
+        -719_469,
+        -719_468,
+        -1,
+        0,
+        1,
+        19_782,
+        i32::MAX,
+    ] {
+        let date = DateInt(offset);
+        let (year, month, day) = date.to_ymd();
+        assert_eq!(DateInt::from_ymd(year, month, day), Some(date));
+    }
+    assert!(DateInt::from_ymd(i32::MAX, 12, 31).is_none());
+    assert_eq!(
+        DateInt::from_ymd(-1, 1, 1).unwrap().format_iso(),
+        "-0001-01-01"
+    );
+    assert!(DateInt(DATE_NONE).is_none());
+    assert_eq!(DateInt(DATE_NONE).format_iso(), "");
+}
+
+#[test]
+fn fixed_point_conversions_and_tick_rounding() {
+    assert_eq!(Price::from_yuan(12).raw(), 120_000);
+    assert_eq!(Money::from_yuan(-7).raw(), -70_000);
+    assert_eq!(
+        Price::from_raw(123_400).to_f64().to_bits(),
+        12.34_f64.to_bits()
+    );
+    assert!(Money::from_yuan(i64::MAX).is_none());
+
+    let tick = Price(100);
+    for (raw, expected) in [
+        (0, 0),
+        (100, 100),
+        (149, 100),
+        (150, 200),
+        (-149, -100),
+        (-150, -200),
+    ] {
+        assert_eq!(Price(raw).round_to_tick(tick), Price(expected));
+    }
+    assert_eq!(Price(7).round_to_tick(Price(3)), Price(6));
+    assert_eq!(Price(8).round_to_tick(Price(3)), Price(9));
+    assert!(Price(PRICE_NONE).round_to_tick(tick).is_none());
+    assert!(Price(100).round_to_tick(Price(0)).is_none());
+    assert!(Price(i64::MAX).round_to_tick(Price(10)).is_none());
+}
+
+#[test]
+fn buy_quantity_obeys_minimum_and_step() {
+    assert_eq!(round_buy_qty(99, 100, 100), 0);
+    assert_eq!(round_buy_qty(100, 100, 100), 100);
+    assert_eq!(round_buy_qty(299, 100, 100), 200);
+    assert_eq!(round_buy_qty(199, 200, 1), 0);
+    assert_eq!(round_buy_qty(203, 200, 1), 203);
+    assert_eq!(round_buy_qty(23, 12, 5), 22);
+    assert_eq!(round_buy_qty(-10, 100, 100), 0);
+    assert_eq!(round_buy_qty(100, 100, 0), 0);
+    assert_eq!(round_buy_qty(i64::MAX, 1, i64::MAX), 1);
+}
+
+struct TestContext {
+    universe: [Symbol; 1],
+    security: Option<SecurityInfoView>,
+    bars: [BarView; 1],
+    positions: [PositionView; 1],
+    history: [HistoryBar; 1],
+    orders: Vec<OrderView>,
+    fills: Vec<FillView>,
+    equity: Money,
+    reject_submit: bool,
+    requests: Vec<OrderRequest>,
+    cancelled: Vec<OrderId>,
+    logs: Vec<(LogLevel, String)>,
+}
+
+impl Default for TestContext {
+    fn default() -> Self {
+        let symbol = symbol();
+        Self {
+            universe: [symbol],
+            security: Some(SecurityInfoView {
+                symbol,
+                security_type: SecurityType::Stock,
+                exchange: Exchange::Sse,
+                board: Board::Main,
+                list_date: DateInt(0),
+                delist_date: DateInt(DATE_NONE),
+                tick_size: Price(100),
+                min_order_qty: 100,
+                order_qty_step: 100,
+                settlement_cycle: SettlementCycle::T1,
+                fee_type: FeeType::Stock,
+            }),
+            bars: [BarView {
+                symbol,
+                trade_date: DateInt(10),
+                pre_close: Price::from_yuan(4),
+                open: Price::from_yuan(8),
+                high: Price(PRICE_NONE),
+                low: Price(PRICE_NONE),
+                close: Price::from_yuan(10),
+                volume: QTY_NONE,
+                amount: Money(MONEY_NONE),
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+                has_price_limit: false,
+                limit_up: Price(PRICE_NONE),
+                limit_down: Price(PRICE_NONE),
+            }],
+            positions: [PositionView {
+                symbol,
+                total_qty: 0,
+                sellable_qty: 0,
+                today_bought_qty: 0,
+                frozen_sell_qty: 0,
+                avg_cost: Price(PRICE_NONE),
+                last_price: Price(PRICE_NONE),
+                market_value: Money(0),
+                unrealized_pnl: Money(0),
+            }],
+            history: [HistoryBar {
+                trade_date: DateInt(9),
+                pre_close: Price::from_yuan(3),
+                open: Price::from_yuan(3),
+                high: Price::from_yuan(4),
+                low: Price::from_yuan(3),
+                close: Price::from_yuan(4),
+                volume: 100,
+                amount: Money::from_yuan(400),
+                trade_status: TradeStatus::Trading,
+            }],
+            orders: Vec::new(),
+            fills: Vec::new(),
+            equity: Money::from_yuan(10_000),
+            reject_submit: false,
+            requests: Vec::new(),
+            cancelled: Vec::new(),
+            logs: Vec::new(),
+        }
+    }
+}
+
+impl StrategyContext for TestContext {
+    fn current_date(&self) -> DateInt {
+        DateInt(10)
+    }
+    fn trading_phase(&self) -> TradingPhase {
+        TradingPhase::OnBarClose
+    }
+    fn trade_day_index(&self) -> usize {
+        5
+    }
+    fn prev_trade_date(&self, offset: usize) -> Option<DateInt> {
+        (offset == 1).then_some(DateInt(9))
+    }
+    fn is_month_start(&self) -> bool {
+        false
+    }
+    fn is_month_end(&self) -> bool {
+        true
+    }
+    fn is_week_start(&self) -> bool {
+        false
+    }
+    fn is_week_end(&self) -> bool {
+        true
+    }
+    fn security_info(&self, symbol: Symbol) -> Option<SecurityInfoView> {
+        self.security.filter(|info| info.symbol == symbol)
+    }
+    fn all_securities(&self, filter: &SecurityFilter) -> &[Symbol] {
+        if filter.security_type_mask & SecurityType::Stock as u8 != 0 {
+            &self.universe
+        } else {
+            &[]
+        }
+    }
+    fn index_constituents(&self, _: Symbol) -> &[Symbol] {
+        &self.universe
+    }
+    fn industry(&self, _: Symbol) -> Option<IndustryView> {
+        None
+    }
+    fn share_capital(&self, _: Symbol) -> Option<ShareCapitalView> {
+        None
+    }
+    fn bar(&self, symbol: Symbol) -> Option<BarView> {
+        self.bars.iter().find(|bar| bar.symbol == symbol).copied()
+    }
+    fn all_bars(&self, _: &SecurityFilter) -> &[BarView] {
+        &self.bars
+    }
+    fn history(&self, symbol: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar] {
+        if symbol == self.universe[0] && count == 1 && adj == AdjustMode::Raw {
+            &self.history
+        } else {
+            &[]
+        }
+    }
+    fn index_bar(&self, _: Symbol) -> Option<IndexBarView> {
+        None
+    }
+    fn index_history(&self, _: Symbol, _: usize) -> &[IndexBarView] {
+        &[]
+    }
+    fn account(&self) -> AccountView {
+        AccountView {
+            initial_cash: self.equity,
+            available_cash: self.equity,
+            frozen_cash: Money(0),
+            market_value: Money(0),
+            total_equity: self.equity,
+            realized_pnl: Money(0),
+            unrealized_pnl: Money(0),
+        }
+    }
+    fn position(&self, symbol: Symbol) -> Option<PositionView> {
+        self.positions
+            .iter()
+            .find(|position| position.symbol == symbol)
+            .copied()
+    }
+    fn positions(&self) -> &[PositionView] {
+        &self.positions
+    }
+    fn open_orders(&self) -> &[OrderView] {
+        &self.orders
+    }
+    fn today_orders(&self) -> &[OrderView] {
+        &self.orders
+    }
+    fn today_fills(&self) -> &[FillView] {
+        &self.fills
+    }
+    fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId> {
+        if self.reject_submit {
+            return Err("order rejected".into());
+        }
+        self.requests.push(*req);
+        Ok(42)
+    }
+    fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()> {
+        if order_id == 0 {
+            return Err("unknown order".into());
+        }
+        self.cancelled.push(order_id);
+        Ok(())
+    }
+    fn log(&mut self, level: LogLevel, message: &str) {
+        self.logs.push((level, message.to_owned()));
+    }
+}
+
+fn pending(symbol: Symbol, side: Side, qty: Qty, filled: Qty) -> OrderView {
+    OrderView {
+        order_id: 1,
+        symbol,
+        side,
+        order_kind: OrderKind::Market,
+        limit_price: Price(PRICE_NONE),
+        order_qty: qty,
+        filled_qty: filled,
+        avg_fill_price: Price(PRICE_NONE),
+        status: OrderStatus::PartiallyFilled,
+        reject_reason: RejectReason::None as u8,
+        tag: [0; 32],
+        tag_len: 0,
+    }
+}
+
+#[test]
+fn target_qty_accounts_for_open_orders_rounds_buys_and_allows_odd_lot_exit() {
+    let mut ctx = TestContext::default();
+    let sym = symbol();
+    ctx.positions[0].total_qty = 215;
+    ctx.orders = vec![
+        pending(sym, Side::Buy, 200, 100),
+        pending(sym, Side::Sell, 100, 60),
+        pending(Symbol::from_str("000001.SZ"), Side::Buy, 200, 100),
+    ];
+    assert_eq!(ctx.order_target_qty(sym, 275, OrderType::Market), Ok(None));
+    assert_eq!(ctx.order_target_qty(sym, 374, OrderType::Market), Ok(None));
+    let kind = OrderType::Limit {
+        price: Price::from_yuan(10),
+    };
+    assert_eq!(ctx.order_target_qty(sym, 550, kind), Ok(Some(42)));
+    assert_eq!(ctx.requests, [OrderRequest::new(sym, Side::Buy, 200, kind)]);
+    ctx.orders.clear();
+    assert_eq!(
+        ctx.order_target_qty(sym, 0, OrderType::Market),
+        Ok(Some(42))
+    );
+    assert_eq!(
+        ctx.requests[1],
+        OrderRequest::new(sym, Side::Sell, 215, OrderType::Market)
+    );
+    assert!(ctx.logs.is_empty());
+}
+
+#[test]
+fn target_value_uses_close_then_open_then_previous_close() {
+    let mut ctx = TestContext::default();
+    for expected in [400, 500, 1000] {
+        assert_eq!(
+            ctx.order_target_value(symbol(), Money::from_yuan(4_005), OrderType::Market),
+            Ok(Some(42))
+        );
+        assert_eq!(ctx.requests.last().unwrap().qty, expected);
+        if ctx.bars[0].close.is_none() {
+            ctx.bars[0].open = Price(PRICE_NONE);
+        } else {
+            ctx.bars[0].close = Price(PRICE_NONE);
+        }
+    }
+    ctx.bars[0].pre_close = Price(PRICE_NONE);
+    ctx.positions[0].total_qty = 15;
+    assert_eq!(
+        ctx.order_target_value(symbol(), Money(0), OrderType::Market),
+        Ok(Some(42))
+    );
+    assert_eq!(ctx.requests.last().unwrap().qty, 15);
+    assert_eq!(ctx.requests.last().unwrap().side, Side::Sell);
+}
+
+#[test]
+fn target_weight_uses_fixed_point_equity_with_wide_intermediate() {
+    let mut ctx = TestContext::default();
+    let sym = symbol();
+    assert_eq!(
+        ctx.order_target_weight_bps(sym, 0, OrderType::Market),
+        Ok(None)
+    );
+    assert_eq!(
+        ctx.order_target_weight_bps(sym, 2_500, OrderType::Market),
+        Ok(Some(42))
+    );
+    assert_eq!(ctx.requests[0].qty, 200);
+    ctx.equity = Money(i64::MAX);
+    ctx.bars[0].close = Price(i64::MAX / 100);
+    assert_eq!(
+        ctx.order_target_weight_bps(sym, 10_000, OrderType::Market),
+        Ok(Some(42))
+    );
+    assert_eq!(ctx.requests[1].qty, 100);
+}
+
+#[test]
+fn every_target_failure_logs_the_operation_symbol_and_reason_once() {
+    let mut ctx = TestContext {
+        reject_submit: true,
+        ..TestContext::default()
+    };
+    let sym = symbol();
+    let kind = OrderType::Market;
+    let results = [
+        (
+            "order_target_qty",
+            ctx.order_target_qty(sym, -1, kind),
+            "negative target quantity",
+        ),
+        (
+            "order_target_qty",
+            ctx.order_target_qty(sym, 100, kind),
+            "order rejected",
+        ),
+        (
+            "order_target_value",
+            ctx.order_target_value(sym, Money(-1), kind),
+            "negative target value",
+        ),
+        (
+            "order_target_value",
+            ctx.order_target_value(sym, Money::from_yuan(1_000), kind),
+            "order rejected",
+        ),
+        (
+            "order_target_weight_bps",
+            ctx.order_target_weight_bps(sym, 10_001, kind),
+            "weight outside",
+        ),
+        (
+            "order_target_weight_bps",
+            ctx.order_target_weight_bps(sym, 10_000, kind),
+            "order rejected",
+        ),
+    ];
+    assert_eq!(ctx.logs.len(), results.len());
+    for ((op, result, reason), (level, message)) in results.into_iter().zip(&ctx.logs) {
+        assert!(result.unwrap_err().contains(reason));
+        assert_eq!(*level, LogLevel::Error);
+        assert!(message.starts_with(&format!("{op} {sym}: ")));
+        assert!(message.contains(reason));
+    }
+
+    ctx.logs.clear();
+    ctx.security = None;
+    assert!(ctx.order_target_qty(sym, 100, kind).is_err());
+    ctx.bars[0].close = Price(PRICE_NONE);
+    ctx.bars[0].open = Price(PRICE_NONE);
+    ctx.bars[0].pre_close = Price(PRICE_NONE);
+    assert!(ctx.order_target_value(sym, Money(1), kind).is_err());
+    ctx.equity = Money(-1);
+    assert!(ctx.order_target_weight_bps(sym, 1_000, kind).is_err());
+    ctx.orders.push(pending(sym, Side::Sell, i64::MAX, 0));
+    assert!(ctx.order_target_qty(sym, i64::MAX, kind).is_err());
+    assert_eq!(
+        ctx.logs
+            .iter()
+            .map(|(_, message)| message.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "order_target_qty 600000.SH: missing security info",
+            "order_target_value 600000.SH: missing or invalid reference price",
+            "order_target_weight_bps 600000.SH: invalid total equity",
+            "order_target_qty 600000.SH: order quantity overflow",
+        ]
+    );
+}
+
+#[test]
+fn log_shorthands_work_on_trait_objects() {
+    let mut host = TestContext::default();
+    let ctx: &mut dyn StrategyContext = &mut host;
+    ctx.debug("debug");
+    ctx.info("info");
+    ctx.warn("warn");
+    ctx.error("error");
+    assert_eq!(
+        host.logs,
+        [
+            (LogLevel::Debug, "debug".into()),
+            (LogLevel::Info, "info".into()),
+            (LogLevel::Warn, "warn".into()),
+            (LogLevel::Error, "error".into()),
+        ]
+    );
+}
+
+macro_rules! host_return {
+    (optional ($($input:ty),*) $output:ty) => { bool };
+    (slice ($($input:ty),*) $output:ty) => { FfiSlice<$output> };
+    ($mode:ident ($($input:ty),*) $output:ty) => { $output };
+}
+
+macro_rules! host_test_query {
+    ($name:ident($($arg:ident: $input:ty),*) -> optional $output:ty) => {
+        unsafe extern "C" fn $name(ctx: *mut c_void, $($arg: $input,)* out: *mut $output) -> bool {
+            let host = unsafe { &*ctx.cast::<TestContext>() };
+            if let Some(result) = host.$name($($arg),*) {
+                unsafe { out.write(result) };
+                true
+            } else {
+                false
+            }
+        }
+    };
+    ($name:ident($($arg:ident: $input:ty),*) -> $mode:ident $output:ty) => {
+        unsafe extern "C" fn $name(ctx: *mut c_void, $($arg: $input),*) -> host_return!($mode ($($input),*) $output) {
+            let host = unsafe { &*ctx.cast::<TestContext>() };
+            host_test_query!(@map $mode host.$name($($arg),*))
+        }
+    };
+    (@map value $expr:expr) => { $expr };
+    (@map date $expr:expr) => { $expr.unwrap_or(DateInt(DATE_NONE)) };
+    (@map slice $expr:expr) => {{
+        let items = $expr;
+        if items.is_empty() { FfiSlice::empty() } else { FfiSlice::from_slice(items) }
+    }};
+}
+
+macro_rules! define_test_host {
+    ($($name:ident($($arg:ident: $input:ty),*) -> $mode:ident $output:ty;)*) => {
+        $(host_test_query!($name($($arg: $input),*) -> $mode $output);)*
+        static VTABLE: HostVTable = HostVTable {
+            $($name,)* submit_order, cancel_order, log,
+        };
+    };
+}
+context_queries!(define_test_host);
+
+unsafe extern "C" fn submit_order(
+    ctx: *mut c_void,
+    req: &OrderRequest,
+    id: &mut OrderId,
+    err: &mut FfiErrorOut,
+) -> i32 {
+    match unsafe { &mut *ctx.cast::<TestContext>() }.submit_order(req) {
+        Ok(result) => {
+            *id = result;
+            0
+        }
+        Err(message) => {
+            err.write_str(&message);
+            1
+        }
+    }
+}
+
+unsafe extern "C" fn cancel_order(ctx: *mut c_void, id: OrderId, err: &mut FfiErrorOut) -> i32 {
+    match unsafe { &mut *ctx.cast::<TestContext>() }.cancel_order(id) {
+        Ok(()) => 0,
+        Err(message) => {
+            err.write_str(&message);
+            1
+        }
+    }
+}
+
+unsafe extern "C" fn log(ctx: *mut c_void, level: LogLevel, text: FfiStr) {
+    unsafe { &mut *ctx.cast::<TestContext>() }.log(level, unsafe { text.as_str() });
+}
+
+fn error_buffer() -> FfiErrorOut {
+    FfiErrorOut {
+        buf: [0; 512],
+        len: 0,
+    }
+}
+
+#[test]
+fn ffi_context_roundtrips_queries_trades_and_logs() {
+    let mut host = TestContext::default();
+    let sym = symbol();
+    host.orders.push(pending(sym, Side::Buy, 250, 150));
+    host.fills.push(FillView {
+        order_id: 1,
+        trade_date: DateInt(10),
+        symbol: sym,
+        side: Side::Buy,
+        qty: 150,
+        price: Price::from_yuan(10),
+        amount: Money::from_yuan(1_500),
+        commission: Money(0),
+        stamp_duty: Money(0),
+        transfer_fee: Money(0),
+    });
+
+    let mut handle = HostContextHandle {
+        ctx: ptr::from_mut(&mut host).cast(),
+        vtable: &VTABLE,
+    };
+    let native = unsafe { &*handle.ctx.cast::<TestContext>() };
+    let history_ptr = native.history.as_ptr();
+    let order_ptr = native.orders.as_ptr();
+    let fill_ptr = native.fills.as_ptr();
+    let mut ctx = unsafe { FfiContext::new(&mut handle) };
+    assert_eq!(ctx.current_date(), DateInt(10));
+    assert_eq!(ctx.trading_phase(), TradingPhase::OnBarClose);
+    assert_eq!(ctx.trade_day_index(), 5);
+    assert_eq!(ctx.prev_trade_date(1), Some(DateInt(9)));
+    assert_eq!(ctx.prev_trade_date(2), None);
+    assert!(!ctx.is_month_start());
+    assert!(ctx.is_month_end());
+    assert!(!ctx.is_week_start());
+    assert!(ctx.is_week_end());
+    assert_eq!(ctx.security_info(sym).unwrap().min_order_qty, 100);
+    assert_eq!(ctx.all_securities(&SecurityFilter::stocks_only()), [sym]);
+    assert!(ctx.all_securities(&SecurityFilter::etfs_only()).is_empty());
+    assert_eq!(ctx.index_constituents(sym), [sym]);
+    assert!(ctx.industry(sym).is_none());
+    assert!(ctx.share_capital(sym).is_none());
+    assert_eq!(
+        ctx.bar(sym),
+        ctx.all_bars(&SecurityFilter::default()).first().copied()
+    );
+    assert_eq!(ctx.bar(sym).unwrap().volume_opt(), None);
+    let history = ctx.history(sym, 1, AdjustMode::Raw);
+    assert_eq!(ctx.history(sym, 1, AdjustMode::Forward), []);
+    assert_eq!(history.as_ptr(), history_ptr);
+    assert!(ctx.index_bar(sym).is_none());
+    assert!(ctx.index_history(sym, 1).is_empty());
+    assert_eq!(ctx.account().total_equity, Money::from_yuan(10_000));
+    assert_eq!(ctx.position(sym), ctx.positions().first().copied());
+    assert_eq!(ctx.open_orders().as_ptr(), order_ptr);
+    assert_eq!(ctx.today_orders().as_ptr(), order_ptr);
+    assert_eq!(ctx.today_fills().as_ptr(), fill_ptr);
+    let req = OrderRequest::new(sym, Side::Sell, 50, OrderType::Market).with_tag("调仓");
+    assert_eq!(ctx.submit_order(&req), Ok(42));
+    assert_eq!(ctx.cancel_order(42), Ok(()));
+    assert_eq!(ctx.cancel_order(0), Err("unknown order".into()));
+    ctx.warn("撤单");
+    assert_eq!(host.requests, [req]);
+    assert_eq!(host.cancelled, [42]);
+    assert_eq!(host.logs, [(LogLevel::Warn, "撤单".into())]);
+}
+
+#[derive(Default)]
+struct TestStrategy {
+    initialized: bool,
+}
+
+impl Strategy for TestStrategy {
+    fn metadata(&self) -> StrategyMeta {
+        StrategyMeta {
+            name: "测试".into(),
+            version: "0.1.0".into(),
+            description: "标".repeat(100),
+        }
+    }
+
+    fn init(
+        &mut self,
+        ctx: &mut dyn StrategyContext,
+        params: &BTreeMap<String, String>,
+    ) -> StrategyResult<()> {
+        self.initialized = params.get("标的").is_some_and(|value| value == "600000.SH");
+        ctx.info("initialized");
+        Ok(())
+    }
+
+    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        if !self.initialized {
+            return Err("missing parameters".into());
+        }
+        ctx.order_target_qty(symbol(), 200, OrderType::Market)?;
+        Ok(())
+    }
+
+    fn on_bar_close(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+        Err("strategy error".into())
+    }
+
+    fn on_after_trading(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+        panic!("strategy panic");
+    }
+
+    fn on_finish(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+        struct PanickingPayload;
+        impl Drop for PanickingPayload {
+            fn drop(&mut self) {
+                panic!("panic in payload destructor");
+            }
+        }
+        std::panic::panic_any(PanickingPayload);
+    }
+}
+
+crate::export_strategy!(TestStrategy);
+
+#[test]
+fn layout_hash_is_deterministic_and_tracks_field_order() {
+    #[repr(C)]
+    struct First {
+        a: u64,
+        b: u64,
+    }
+    #[repr(C)]
+    struct Second {
+        b: u64,
+        a: u64,
+    }
+    const FIRST: u64 = struct_layout!(First; a: u64, b: u64);
+    const SECOND: u64 = struct_layout!(Second; b: u64, a: u64);
+    assert_ne!(FIRST, SECOND);
+    assert_eq!(hash_bytes(FNV_OFFSET, b"hello"), 0xa430d84680aabd0b);
+    assert_ne!(qbt_plugin_entry().layout_hash, 0);
+    assert_eq!(qbt_plugin_entry().layout_hash, LAYOUT_HASH);
+    assert_eq!(
+        make_plugin_descriptor::<TestStrategy>().layout_hash,
+        LAYOUT_HASH
+    );
+}
+
+#[test]
+fn export_strategy_dispatches_metadata_init_and_callbacks() {
+    let entry: extern "C" fn() -> PluginDescriptor = qbt_plugin_entry;
+    let plugin = entry();
+    assert_eq!(plugin.abi_version, ABI_VERSION);
+    assert_eq!(plugin.layout_hash, LAYOUT_HASH);
+
+    let state = (plugin.create)();
+    assert!(!state.is_null());
+    let mut meta = MaybeUninit::<FfiMetaOut>::uninit();
+    unsafe { (plugin.metadata)(state, meta.as_mut_ptr()) };
+    let meta = unsafe { meta.assume_init() };
+    assert_eq!(&meta.name[..meta.name_len], "测试".as_bytes());
+    assert_eq!(&meta.version[..meta.version_len], b"0.1.0");
+    assert_eq!(
+        str::from_utf8(&meta.description[..meta.description_len]).unwrap(),
+        "标".repeat(85)
+    );
+
+    let mut host = TestContext::default();
+    let mut handle = HostContextHandle {
+        ctx: ptr::from_mut(&mut host).cast(),
+        vtable: &VTABLE,
+    };
+    let param = FfiParam {
+        key: FfiStr::from_str("标的"),
+        value: FfiStr::from_str("600000.SH"),
+    };
+    let mut err = error_buffer();
+    assert_eq!(
+        unsafe { (plugin.on_bar_open)(state, &mut handle, &mut err) },
+        1
+    );
+    assert_eq!(err.as_str(), "missing parameters");
+    assert_eq!(
+        unsafe { (plugin.init)(state, &mut handle, &param, 1, &mut err) },
+        0
+    );
+    assert_eq!(err.as_str(), "");
+    assert_eq!(
+        unsafe { (plugin.on_before_trading)(state, &mut handle, &mut err) },
+        0
+    );
+    assert_eq!(
+        unsafe { (plugin.on_bar_open)(state, &mut handle, &mut err) },
+        0
+    );
+    assert_eq!(host.logs, [(LogLevel::Info, "initialized".into())]);
+    assert_eq!(host.requests[0].qty, 200);
+    unsafe { (plugin.destroy)(state) };
+}
+
+#[test]
+fn ffi_callbacks_distinguish_errors_and_panics() {
+    let plugin = qbt_plugin_entry();
+    let state = (plugin.create)();
+    let mut host = TestContext::default();
+    let mut handle = HostContextHandle {
+        ctx: ptr::from_mut(&mut host).cast(),
+        vtable: &VTABLE,
+    };
+    let mut err = MaybeUninit::<FfiErrorOut>::uninit();
+
+    assert_eq!(
+        unsafe { (plugin.init)(state, &mut handle, ptr::null(), 0, err.as_mut_ptr()) },
+        0
+    );
+    let mut err = unsafe { err.assume_init() };
+    assert_eq!(err.as_str(), "");
+    assert_eq!(
+        unsafe { (plugin.on_bar_close)(state, &mut handle, &mut err) },
+        1
+    );
+    assert_eq!(err.as_str(), "strategy error");
+    assert_eq!(
+        unsafe { (plugin.on_after_trading)(state, &mut handle, &mut err) },
+        2
+    );
+    assert_eq!(err.as_str(), "strategy panic");
+    assert_eq!(
+        unsafe { (plugin.on_finish)(state, &mut handle, &mut err) },
+        2
+    );
+    assert_eq!(err.as_str(), "strategy panicked");
+    unsafe { (plugin.destroy)(state) };
+}
+
+#[test]
+fn ffi_guards_construction_metadata_and_destruction_panics() {
+    struct PanicsOnCreate;
+    impl Default for PanicsOnCreate {
+        fn default() -> Self {
+            panic!("create panic");
+        }
+    }
+    impl Strategy for PanicsOnCreate {
+        fn metadata(&self) -> StrategyMeta {
+            unreachable!();
+        }
+    }
+    assert!((make_plugin_descriptor::<PanicsOnCreate>().create)().is_null());
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Default)]
+    struct PanicsOnMetadataAndDrop;
+    impl Strategy for PanicsOnMetadataAndDrop {
+        fn metadata(&self) -> StrategyMeta {
+            panic!("metadata panic");
+        }
+    }
+    impl Drop for PanicsOnMetadataAndDrop {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+            panic!("destroy panic");
+        }
+    }
+    let plugin = make_plugin_descriptor::<PanicsOnMetadataAndDrop>();
+    let state = (plugin.create)();
+    assert!(!state.is_null());
+    let mut meta = MaybeUninit::<FfiMetaOut>::uninit();
+    unsafe { (plugin.metadata)(state, meta.as_mut_ptr()) };
+    let meta = unsafe { meta.assume_init() };
+    assert_eq!(
+        (meta.name_len, meta.version_len, meta.description_len),
+        (0, 0, 0)
+    );
+    unsafe { (plugin.destroy)(state) };
+    assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn ffi_error_buffer_truncates_at_utf8_boundary_and_clears() {
+    let mut err = error_buffer();
+    let message = "标".repeat(200);
+    err.write_str(&message);
+    assert_eq!(err.len, 510);
+    assert_eq!(err.as_str(), &message[..510]);
+    err.write_str("");
+    assert_eq!(err.as_str(), "");
+}

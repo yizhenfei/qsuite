@@ -154,18 +154,23 @@ fn lazy_creation_and_version_checks() {
         "wal"
     );
     conn.execute_batch("PRAGMA user_version=2").unwrap();
-    for error in [
-        s.get_factor("a").unwrap_err(),
-        status(s, "a", FactorStatus::Rejected).unwrap_err(),
-    ] {
-        assert_eq!(error.exit_code(), 3);
-        assert_eq!(
-            error,
-            FactorStoreError::UnsupportedVersion {
-                found: 2,
-                supported: 1
-            }
-        );
+    assert_eq!(s.get_factor("a").unwrap().name.as_deref(), Some("a"));
+    status(s, "a", FactorStatus::Rejected).unwrap();
+    for found in [-1, 3] {
+        conn.pragma_update(None, "user_version", found).unwrap();
+        for error in [
+            s.get_factor("a").unwrap_err(),
+            status(s, "a", FactorStatus::Rejected).unwrap_err(),
+        ] {
+            assert_eq!(error.exit_code(), 3);
+            assert_eq!(
+                error,
+                FactorStoreError::UnsupportedVersion {
+                    found,
+                    supported: 2,
+                }
+            );
+        }
     }
     conn.execute_batch("PRAGMA user_version=0").unwrap();
     assert!(s.list_factors(&Default::default()).unwrap().is_empty());

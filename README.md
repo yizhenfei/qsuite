@@ -19,6 +19,8 @@ QSuite 是使用 Rust 开发的量化研究与交易软件。
 - [因子评测设计](docs/design/factor-eval.md)
 - [因子存储与命令行工具 qfactor 设计](docs/design/factor-store.md)
 - [因子定向优化设计](docs/design/factor-optimize.md)
+- [回测引擎与命令行工具 qbacktest 设计](docs/design/backtest.md)
+- [策略回调函数与 SDK API 设计](docs/design/strategy-sdk.md)
 - [本地行情数据与聚宽交叉对账设计](docs/design/jq-reconcile.md)
 
 ## 工具与维护

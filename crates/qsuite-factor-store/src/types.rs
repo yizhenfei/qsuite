@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
 pub const CURRENT_DB_VERSION: i32 = 1;
+pub const MAX_COMPAT_DB_VERSION: i32 = 2;
 
 macro_rules! controlled_enum {
     ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {

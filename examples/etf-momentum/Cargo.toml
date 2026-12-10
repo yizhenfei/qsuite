@@ -1,0 +1,13 @@
+[package]
+name = "etf-momentum"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qsuite-strategy-sdk = { path = "../../crates/qsuite-strategy-sdk" }

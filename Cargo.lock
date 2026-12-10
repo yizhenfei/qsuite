@@ -816,6 +816,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -994,6 +1004,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "qbacktest"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "qsuite-backtest",
+ "qsuite-backtest-store",
+ "qsuite-core",
+ "qsuite-plugin-loader",
+ "qsuite-store",
+ "qsuite-strategy-sdk",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "qdata"
 version = "0.1.0"
 dependencies = [
@@ -1021,6 +1049,35 @@ dependencies = [
  "qsuite-store",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "qsuite-backtest"
+version = "0.1.0"
+dependencies = [
+ "qsuite-core",
+ "qsuite-store",
+ "qsuite-strategy-sdk",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "qsuite-backtest-store"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "qsuite-backtest",
+ "qsuite-core",
+ "qsuite-factor-store",
+ "qsuite-strategy-sdk",
+ "rusqlite",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1086,6 +1143,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qsuite-plugin-loader"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "qsuite-backtest",
+ "qsuite-core",
+ "qsuite-store",
+ "qsuite-strategy-sdk",
+ "rust_decimal",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "qsuite-store"
 version = "0.1.0"
 dependencies = [
@@ -1099,6 +1170,10 @@ dependencies = [
  "sha2",
  "tempfile",
 ]
+
+[[package]]
+name = "qsuite-strategy-sdk"
+version = "0.1.0"
 
 [[package]]
 name = "quick-xml"
@@ -1616,6 +1691,7 @@ dependencies = [
  "serde",
  "serde_spanned",
  "toml_datetime 0.6.11",
+ "toml_write",
  "winnow 0.7.15",
 ]
 
@@ -1639,6 +1715,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow 1.0.5",
 ]
+
+[[package]]
+name = "toml_write"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "twox-hash"
