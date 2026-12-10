@@ -4,7 +4,9 @@ use qsuite_backtest::{
     BacktestConfig, BacktestMetrics, BacktestResult, DailyEquityRow, FillRecord,
 };
 use qsuite_core::TradeDate;
-use qsuite_factor_store::{CreateFactorInput, FactorSource, FactorStore};
+use qsuite_factor_store::{
+    CURRENT_DB_VERSION, CreateFactorInput, FactorSource, FactorStore, MAX_COMPAT_DB_VERSION,
+};
 use qsuite_strategy_sdk::{Side, StrategyMeta, Symbol};
 use rusqlite::Connection;
 use rust_decimal::Decimal;
@@ -148,15 +150,48 @@ fn initializes_v2_and_interoperates_with_factor_store() {
     let backtests = BacktestStore::open(&path).unwrap();
     assert_eq!(user_version(&path), 2);
     assert!(backtests.list_runs(None).unwrap().is_empty());
+    backtests
+        .save_run(Some("trial"), "test-hash", &result())
+        .unwrap();
+    let before = backtests.get_run("trial").unwrap();
     let factors = FactorStore::new(&path);
-    let factor_id = create_factor(&factors, "price", "[steps]\noutput = 'close'", &[]);
-    assert_eq!(factors.get_factor("price").unwrap().id, factor_id);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO factors (name, expr_toml, expr_hash, status, source, created_at, updated_at)
+         VALUES ('legacy', '[steps]', 'legacy_hash', 'accepted', 'manual', '2025-01-02', '2025-01-02')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        factors
+            .list_accepted_fingerprints("config")
+            .unwrap()
+            .is_empty()
+    );
+    let missing = factors.list_missing_fingerprint_factors("config").unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].id, factors.get_factor("legacy").unwrap().id);
+    let has_fingerprints = || {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema
+                            WHERE type = 'table' AND name = 'factor_fingerprints')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(!has_fingerprints());
     assert_eq!(user_version(&path), 2);
 
-    let conn = Connection::open(&path).unwrap();
-    let v1_path = root.path().join("v1.db");
+    let factor_id = create_factor(&factors, "price", "[steps]\noutput = 'close'", &[]);
+    assert_eq!(factors.get_factor("price").unwrap().id, factor_id);
+    assert!(has_fingerprints());
+    assert_eq!(user_version(&path), CURRENT_DB_VERSION);
+    assert_eq!(backtests.get_run("trial").unwrap(), before);
+
+    let factor_path = root.path().join("factor.db");
     create_factor(
-        &FactorStore::new(&v1_path),
+        &FactorStore::new(&factor_path),
         "price",
         "[steps]\noutput = 'close'",
         &[],
@@ -180,7 +215,7 @@ fn initializes_v2_and_interoperates_with_factor_store() {
     };
     assert_eq!(
         factor_schema(&conn),
-        factor_schema(&Connection::open(v1_path).unwrap())
+        factor_schema(&Connection::open(factor_path).unwrap())
     );
     assert_eq!(
         conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
@@ -193,14 +228,24 @@ fn initializes_v2_and_interoperates_with_factor_store() {
 fn migrates_v1_losslessly_and_both_stores_can_write_afterward() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("qsuite.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(include_str!("../../qsuite-factor-store/src/schema.sql"))
+        .unwrap();
+    conn.execute_batch(
+        "ALTER TABLE factor_evals DROP COLUMN benchmark;
+         PRAGMA user_version = 1;
+         INSERT INTO factors (id, name, expr_toml, expr_hash, status, source, created_at, updated_at)
+         VALUES (1, 'price', '[steps]
+         output = ''close''', 'price_hash', 'draft', 'manual', '2025-01-02', '2025-01-02'),
+                (2, 'volume', '[steps]
+         output = ''volume''', 'volume_hash', 'draft', 'manual', '2025-01-02', '2025-01-02');
+         INSERT INTO factor_parents (child_id, parent_id) VALUES (2, 1);",
+    )
+    .unwrap();
+
     let factors = FactorStore::new(&path);
-    let price_id = create_factor(&factors, "price", "[steps]\noutput = 'close'", &[]);
-    let volume_id = create_factor(
-        &factors,
-        "volume",
-        "[steps]\noutput = 'volume'",
-        &["price".into()],
-    );
+    let price_id = factors.get_factor("price").unwrap().id;
+    let volume_id = factors.get_factor("volume").unwrap().id;
     let before = serde_json::to_value(factors.get_factor("volume").unwrap()).unwrap();
     assert_eq!(user_version(&path), 1);
 
@@ -235,7 +280,39 @@ fn migrates_v1_losslessly_and_both_stores_can_write_afterward() {
             .summary,
         saved
     );
-    assert_eq!(user_version(&path), 2);
+    assert_eq!(user_version(&path), CURRENT_DB_VERSION);
+}
+
+#[test]
+fn initializes_backtests_in_factor_v2_and_v3_databases() {
+    for version in [2, CURRENT_DB_VERSION] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("qsuite.db");
+        let factors = FactorStore::new(&path);
+        create_factor(&factors, "price", "[steps]\noutput = 'close'", &[]);
+        let before = serde_json::to_value(factors.get_factor("price").unwrap()).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        if version == 2 {
+            conn.execute_batch(
+                "DROP TABLE mining_attempts;
+                 DROP TABLE mining_runs;
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        assert_eq!(user_version(&path), version);
+        let store = BacktestStore::open(&path).unwrap();
+        assert!(store.list_runs(None).unwrap().is_empty());
+        let saved = store
+            .save_run(Some("trial"), "test-hash", &result())
+            .unwrap();
+        assert_eq!(store.get_run("trial").unwrap().summary, saved);
+        assert_eq!(
+            serde_json::to_value(factors.get_factor("price").unwrap()).unwrap(),
+            before
+        );
+        assert_eq!(user_version(&path), version);
+    }
 }
 
 #[test]
@@ -326,11 +403,14 @@ fn rejects_unsupported_versions() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("qsuite.db");
     let conn = Connection::open(&path).unwrap();
-    for found in [-1, 3] {
+    for found in [-1, MAX_COMPAT_DB_VERSION + 1] {
         conn.pragma_update(None, "user_version", found).unwrap();
         assert!(matches!(
             BacktestStore::open(&path),
-            Err(BacktestStoreError::UnsupportedVersion { found: version, supported: 2 })
+            Err(BacktestStoreError::UnsupportedVersion {
+                found: version,
+                supported: MAX_COMPAT_DB_VERSION,
+            })
                 if version == found
         ));
         assert_eq!(user_version(&path), found);

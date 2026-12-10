@@ -1,0 +1,177 @@
+use crate::LlmError;
+use qsuite_core::TradeDate;
+use qsuite_eval::{EvalConfig, NeutralizeMode, UniverseSpec};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MineConfig {
+    pub llm: LlmConfig,
+    pub eval: MineEvalConfig,
+    #[serde(default)]
+    pub gate0_complexity: Gate0Config,
+    #[serde(default)]
+    pub gate1_quality: Gate1Config,
+    #[serde(default)]
+    pub gate2_dedup: Gate2Config,
+    #[serde(default)]
+    pub budget: BudgetConfig,
+}
+
+macro_rules! section {
+    ($name:ident, $section:literal, $($field:ident: $ty:ty = $value:expr $(=> |$input:ident| $valid:expr)?,)+) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name { $(pub $field: $ty,)* }
+        impl $name {
+            fn validate(&self) -> Result<(), LlmError> {
+                $($(
+                    let $input = &self.$field;
+                    if !($valid) {
+                        return Err(LlmError::Config(concat!($section, ".", stringify!($field)).into()));
+                    }
+                )?)*
+                Ok(())
+            }
+        }
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $($field: $value,)* }
+            }
+        }
+    };
+}
+
+section! { LlmConfig, "llm",
+    endpoint: String = String::new() => |v| !v.trim().is_empty(),
+    model: String = String::new() => |v| !v.trim().is_empty(),
+    api_key_env: String = "QSUITE_DEEPSEEK_APIKEY".into() => |v| !v.trim().is_empty(),
+    temperature: f64 = 0.7 => |v| (0.0..=2.0).contains(v),
+    max_tokens: Option<u32> = None => |v| v.is_none_or(|n| n > 0),
+    timeout_secs: u64 = 120 => |v| *v > 0,
+    max_retries: usize = 3,
+    batch_size: usize = 6 => |v| *v > 0,
+    max_repairs: usize = 2,
+    exclude_market_specific_fields: bool = true,
+    library_sample_limit: usize = 40,
+    feedback_window_rounds: usize = 3,
+}
+
+section! { MineEvalConfig, "eval",
+    start_date: String = String::new(),
+    end_date: Option<String> = None,
+    universe: String = "000500.SH".into(),
+    min_list_days: i32 = 60 => |v| *v >= 0,
+    neutralize: Option<String> = Some("sector".into()),
+    exec_price: String = "open".into(),
+    truncation: f64 = 0.08 => |v| (0.0..=0.5).contains(v),
+    decay: usize = 0 => |v| *v <= 60,
+    booksize: f64 = 10_000_000.0 => |v| v.is_finite() && *v > 0.0,
+    ic_horizon: usize = 1 => |v| (1..=60).contains(v),
+}
+
+section! { Gate0Config, "gate0_complexity",
+    max_ast_nodes: usize = 64 => |v| *v > 0,
+    max_ast_depth: usize = 10 => |v| *v > 0,
+    max_params: usize = 6,
+}
+
+section! { Gate1Config, "gate1_quality",
+    auto_flip_sign: bool = true,
+    min_coverage_ratio: f64 = 0.70 => |v| (0.0..=1.0).contains(v),
+    min_ic_periods: usize = 200,
+    max_limit_up_blocked_ratio: f64 = 0.05 => |v| (0.0..=1.0).contains(v),
+    min_rank_ic_mean: f64 = 0.015 => |v| (0.0..=1.0).contains(v),
+    min_rank_ic_ann_ir: f64 = 1.00 => |v| v.is_finite(),
+    min_rank_ic_t_stat: f64 = 2.00 => |v| v.is_finite(),
+    min_monotonicity_corr: f64 = 0.70 => |v| (-1.0..=1.0).contains(v),
+    min_ir: f64 = 0.80 => |v| v.is_finite(),
+    min_fitness: f64 = 0.25 => |v| v.is_finite(),
+    min_margin_bps: f64 = 2.0 => |v| v.is_finite(),
+    max_two_sided_turnover: Option<f64> = Some(1.20) => |v| v.is_none_or(nonnegative),
+    min_positive_year_ratio: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
+    max_single_year_pnl_share: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
+}
+
+section! { Gate2Config, "gate2_dedup",
+    max_abs_rank_corr: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
+    coarse_margin: f64 = 0.10 => |v| (0.0..=1.0).contains(v),
+    sample_days: usize = 60 => |v| *v > 0,
+    low_coverage_fallback: f64 = 0.50 => |v| (0.0..=1.0).contains(v),
+    allow_replace: bool = false,
+    replace_min_fitness_gain: f64 = 0.20 => |v| nonnegative(*v),
+    replace_max_turnover_ratio: f64 = 1.10 => |v| nonnegative(*v),
+}
+
+section! { BudgetConfig, "budget",
+    max_rounds: usize = 10 => |v| *v > 0,
+    max_accepted: usize = 20 => |v| *v > 0,
+    max_total_tokens: u64 = 500_000 => |v| *v > 0,
+    patience_rounds: usize = 5 => |v| *v > 0,
+}
+
+fn nonnegative(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
+
+impl MineEvalConfig {
+    pub fn to_eval_config(&self) -> Result<EvalConfig, LlmError> {
+        self.validate()?;
+        let date = |value: &str, field: &str| {
+            value
+                .parse::<TradeDate>()
+                .map_err(|_| LlmError::Config(field.into()))
+        };
+        let start = date(&self.start_date, "eval.start_date")?;
+        let end = self.end_date.as_deref().map(|v| date(v, "eval.end_date"));
+        let eval = EvalConfig {
+            end: end.transpose()?,
+            universe: self.universe.parse()?,
+            neutralize: self.neutralize.as_deref().map(str::parse).transpose()?,
+            exec_price: self.exec_price.parse()?,
+            min_list_days: self.min_list_days,
+            truncation: self.truncation,
+            decay: self.decay,
+            booksize: self.booksize,
+            ic_horizon: self.ic_horizon,
+            ..EvalConfig::new(start)
+        };
+        if eval.end.is_some_and(|end| end < eval.start) {
+            return Err(LlmError::Config("eval.end_date precedes start_date".into()));
+        }
+        if eval.universe == UniverseSpec::AllEtf
+            && matches!(
+                eval.neutralize,
+                Some(NeutralizeMode::Sector | NeutralizeMode::Industry)
+            )
+        {
+            return Err(LlmError::Config("eval.neutralize for all-etf".into()));
+        }
+        Ok(eval)
+    }
+}
+
+impl MineConfig {
+    pub fn parse_toml(raw: &str) -> Result<Self, LlmError> {
+        let config: Self = toml::from_str(raw).map_err(|e| LlmError::Config(e.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+    pub fn validate(&self) -> Result<(), LlmError> {
+        self.llm.validate()?;
+        self.eval.to_eval_config()?;
+        self.gate0_complexity.validate()?;
+        self.gate1_quality.validate()?;
+        self.gate2_dedup.validate()?;
+        if self.gate2_dedup.coarse_margin > self.gate2_dedup.max_abs_rank_corr {
+            return Err(LlmError::Config("gate2_dedup.coarse_margin".into()));
+        }
+        self.budget.validate()
+    }
+    pub fn config_hash(&self) -> String {
+        let mut json = serde_json::to_value(self).expect("serializable mining config");
+        json.sort_all_objects();
+        format!("{:x}", Sha256::digest(json.to_string()))
+    }
+}

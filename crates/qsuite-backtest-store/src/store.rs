@@ -15,7 +15,8 @@ use crate::{
     types::equity_from_row,
 };
 
-const DB_VERSION: i32 = 2;
+const BACKTEST_DB_VERSION: i32 = 2;
+const MAX_COMPAT_DB_VERSION: i32 = 3;
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
 #[derive(Debug)]
@@ -34,11 +35,14 @@ impl BacktestStore {
             "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
         )?;
 
-        if version(&conn)? < DB_VERSION {
+        if version(&conn)? < BACKTEST_DB_VERSION || !has_backtest_tables(&conn)? {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if version(&tx)? < DB_VERSION {
+            let v = version(&tx)?;
+            if v < BACKTEST_DB_VERSION || !has_backtest_tables(&tx)? {
                 tx.execute_batch(include_str!("schema_v2.sql"))?;
-                tx.pragma_update(None, "user_version", DB_VERSION)?;
+            }
+            if v < BACKTEST_DB_VERSION {
+                tx.pragma_update(None, "user_version", BACKTEST_DB_VERSION)?;
             }
             tx.commit()?;
         }
@@ -212,13 +216,22 @@ impl BacktestStore {
 
 fn version(conn: &Connection) -> Result<i32> {
     let found = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !(0..=DB_VERSION).contains(&found) {
+    if !(0..=MAX_COMPAT_DB_VERSION).contains(&found) {
         return Err(BacktestStoreError::UnsupportedVersion {
             found,
-            supported: DB_VERSION,
+            supported: MAX_COMPAT_DB_VERSION,
         });
     }
     Ok(found)
+}
+
+fn has_backtest_tables(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*) = 3 FROM sqlite_schema WHERE type = 'table'
+         AND name IN ('backtest_runs', 'backtest_equity', 'backtest_trades')",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn resolve(conn: &Connection, target: &str) -> Result<BacktestRunSummary> {

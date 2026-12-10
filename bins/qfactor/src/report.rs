@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-enum Align {
+pub(super) enum Align {
     Left,
     Right,
 }
@@ -149,7 +149,7 @@ fn display_width(s: &str) -> usize {
         .sum()
 }
 
-fn write_table(
+pub(super) fn write_table(
     out: &mut dyn Write,
     headers: &[(&str, Align)],
     rows: &[Vec<String>],

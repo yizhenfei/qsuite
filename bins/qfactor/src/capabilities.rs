@@ -18,7 +18,7 @@ struct Capabilities {
     data_store: DataStoreReport,
     factor_dsl: FactorDsl,
     eval_options: EvalOptions,
-    commands: [&'static str; 7],
+    commands: [&'static str; 9],
 }
 
 #[derive(Serialize)]
@@ -219,6 +219,8 @@ pub(super) fn write(cli: &Cli, out: &mut dyn Write, json: bool) -> io::Result<()
             "show",
             "status",
             "capabilities",
+            "dedup",
+            "mine",
         ],
     };
     if json {

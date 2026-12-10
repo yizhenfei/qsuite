@@ -1,5 +1,6 @@
 use qsuite_factor_store::{
-    CreateFactorInput, FactorEvalSummary, FactorSource, FactorStore, ListFactorsQuery,
+    CURRENT_DB_VERSION, CreateFactorInput, FactorEvalSummary, FactorSource, FactorStore,
+    ListFactorsQuery,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -67,6 +68,11 @@ fn legacy_v1_evaluations_are_readable_before_and_after_idempotent_migration() {
     };
     check_eval("000300.SH");
     assert_eq!(benchmark_columns(&conn), 0);
+    let user_version = || {
+        conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+            .unwrap()
+    };
+    assert_eq!(user_version(), 1);
 
     let open_rw = |name, expr_toml| {
         store
@@ -81,14 +87,21 @@ fn legacy_v1_evaluations_are_readable_before_and_after_idempotent_migration() {
     };
     open_rw("first", "[steps]\noutput = 'close'");
     assert_eq!(benchmark_columns(&conn), 1);
+    assert_eq!(user_version(), CURRENT_DB_VERSION);
     check_eval("000300.SH");
     conn.execute("UPDATE factor_evals SET benchmark='000852.SH'", [])
         .unwrap();
     open_rw("second", "[steps]\noutput = 'open'");
     assert_eq!(benchmark_columns(&conn), 1);
     check_eval("000852.SH");
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |row| row.get(0))
+    assert_eq!(user_version(), CURRENT_DB_VERSION);
+
+    conn.execute_batch("ALTER TABLE factor_evals DROP COLUMN benchmark")
         .unwrap();
-    assert_eq!(version, 1);
+    check_eval("000300.SH");
+    assert_eq!(benchmark_columns(&conn), 0);
+    open_rw("third", "[steps]\noutput = 'high'");
+    assert_eq!(benchmark_columns(&conn), 1);
+    assert_eq!(user_version(), CURRENT_DB_VERSION);
+    check_eval("000300.SH");
 }

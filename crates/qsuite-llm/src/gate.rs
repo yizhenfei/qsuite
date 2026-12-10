@@ -1,0 +1,167 @@
+#![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
+
+use crate::{Gate0Config, Gate1Config, Gate2Config, LlmError};
+use qsuite_eval::FactorEvalReport;
+use qsuite_factor::{AstComplexity, FactorSpec, measure_complexity};
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate0Failure {
+    TooManyNodes { actual: usize, max: usize },
+    TooDeep { actual: usize, max: usize },
+    TooManyParams { actual: usize, max: usize },
+}
+
+pub fn check_gate0(
+    spec: &FactorSpec,
+    cfg: &Gate0Config,
+) -> Result<AstComplexity, Vec<Gate0Failure>> {
+    let complexity = measure_complexity(spec);
+    let mut failures = Vec::new();
+    macro_rules! check {
+        ($field:ident, $limit:ident, $reason:ident) => {
+            let (actual, max) = (complexity.$field, cfg.$limit);
+            if actual > max {
+                failures.push(Gate0Failure::$reason { actual, max });
+            }
+        };
+    }
+    check!(nodes, max_ast_nodes, TooManyNodes);
+    check!(depth, max_ast_depth, TooDeep);
+    check!(params, max_params, TooManyParams);
+    failures.is_empty().then_some(complexity).ok_or(failures)
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gate1Failure {
+    LowCoverage,
+    InsufficientPeriods,
+    HighExecutionFriction,
+    WeakRankIc,
+    LowRankIcIr,
+    LowRankIcTStat,
+    PoorMonotonicity,
+    LowPortfolioIr,
+    LowFitness,
+    LowTurnoverMargin,
+    HighTurnover,
+    UnstablePeriods,
+    SinglePeriodConcentration,
+}
+
+#[derive(Debug, Clone)]
+pub struct Gate1Verdict {
+    pub passed: bool,
+    pub coverage_ratio: f64,
+    pub positive_period_ratio: f64,
+    pub max_single_period_share: f64,
+    pub failures: Vec<Gate1Failure>,
+}
+
+pub fn evaluate_gate1(
+    report: &FactorEvalReport,
+    universe_avg_size: f64,
+    cfg: &Gate1Config,
+) -> Gate1Verdict {
+    let p = &report.portfolio;
+    let ic = &report.rank_ic;
+    let coverage = p.avg_pool_count / universe_avg_size;
+    let coverage_valid =
+        valid_nonnegative(coverage) && universe_avg_size.is_finite() && universe_avg_size > 0.0;
+    let coverage_ratio = if coverage_valid { coverage } else { 0.0 };
+    let (mut positive, mut total, mut largest) = (0, 0.0, 0.0_f64);
+    let years = &report.yearly_breakdown;
+    let yearly_valid = !years.is_empty() && years.iter().all(|y| y.excess_pnl.is_finite());
+    for pnl in years.iter().map(|y| y.excess_pnl).filter(|&pnl| pnl > 0.0) {
+        positive += 1;
+        total += pnl;
+        largest = largest.max(pnl);
+    }
+    let positive_period_ratio = if yearly_valid {
+        positive as f64 / years.len() as f64
+    } else {
+        0.0
+    };
+    let share_valid = yearly_valid && total.is_finite() && total > 0.0;
+    let max_single_period_share = if share_valid { largest / total } else { 1.0 };
+    let at_least = |v: Option<f64>, min| v.is_some_and(|x| x.is_finite() && x >= min);
+    let at_most = |v: Option<f64>, max| v.is_some_and(|x| x.is_finite() && x <= max);
+    let monotonicity = report.quantiles.as_ref().and_then(|q| q.monotonicity_corr);
+    let turnover_ok = cfg
+        .max_two_sided_turnover
+        .is_none_or(|max| at_most(p.two_sided_turnover, max));
+    let mut failures = Vec::new();
+    macro_rules! check {
+        ($($reason:ident: $passed:expr,)*) => {
+            $(if !($passed) {
+                failures.push(Gate1Failure::$reason);
+            })*
+        };
+    }
+    let blocked = report.constraints.limit_up_blocked_ratio;
+    check! {
+        LowCoverage: coverage_valid && coverage_ratio >= cfg.min_coverage_ratio,
+        InsufficientPeriods: ic.periods >= cfg.min_ic_periods,
+        HighExecutionFriction: at_most(Some(blocked), cfg.max_limit_up_blocked_ratio),
+        WeakRankIc: at_least(ic.mean, cfg.min_rank_ic_mean),
+        LowRankIcIr: at_least(ic.annualized_ir, cfg.min_rank_ic_ann_ir),
+        LowRankIcTStat: at_least(ic.t_stat, cfg.min_rank_ic_t_stat),
+        PoorMonotonicity: at_least(monotonicity, cfg.min_monotonicity_corr),
+        LowPortfolioIr: at_least(p.ir, cfg.min_ir),
+        LowFitness: at_least(p.fitness, cfg.min_fitness),
+        LowTurnoverMargin: at_least(p.margin_bps, cfg.min_margin_bps),
+        HighTurnover: turnover_ok,
+        UnstablePeriods: yearly_valid && positive_period_ratio >= cfg.min_positive_year_ratio,
+        SinglePeriodConcentration: share_valid && max_single_period_share <= cfg.max_single_year_pnl_share,
+    }
+    Gate1Verdict {
+        passed: failures.is_empty(),
+        coverage_ratio,
+        positive_period_ratio,
+        max_single_period_share,
+        failures,
+    }
+}
+
+pub fn should_flip_sign(report: &FactorEvalReport, cfg: &Gate1Config) -> bool {
+    let mean = report.rank_ic.mean;
+    cfg.auto_flip_sign && mean.is_some_and(|m| m.is_finite() && m <= -cfg.min_rank_ic_mean)
+}
+
+pub fn negate_factor_toml(raw_toml: &str) -> Result<String, LlmError> {
+    let mut table: toml::Table =
+        toml::from_str(raw_toml).map_err(|e| LlmError::Parse(e.to_string()))?;
+    let output = table
+        .get_mut("steps")
+        .and_then(|steps| steps.get_mut("output"))
+        .ok_or_else(|| LlmError::Parse("missing [steps].output".into()))?;
+    let expression = output
+        .as_str()
+        .ok_or_else(|| LlmError::Parse("output must be a string".into()))?;
+    *output = toml::Value::String(format!("-({expression})"));
+    let negated = toml::to_string(&table).map_err(|e| LlmError::Parse(e.to_string()))?;
+    FactorSpec::parse_toml(&negated)?;
+    Ok(negated)
+}
+
+pub fn should_replace_existing(
+    new_report: &FactorEvalReport,
+    old_fitness: Option<f64>,
+    old_turnover: Option<f64>,
+    cfg: &Gate2Config,
+) -> bool {
+    let p = &new_report.portfolio;
+    let (gain, ratio) = (cfg.replace_min_fitness_gain, cfg.replace_max_turnover_ratio);
+    cfg.allow_replace
+        && p.fitness.zip(old_fitness).is_some_and(|(new, old)| {
+            new.is_finite() && old.is_finite() && old > 0.0 && new >= old * (1.0 + gain)
+        })
+        && p.two_sided_turnover
+            .zip(old_turnover)
+            .is_some_and(|(new, old)| {
+                valid_nonnegative(new) && valid_nonnegative(old) && new <= old * ratio
+            })
+}
+
+fn valid_nonnegative(value: f64) -> bool {
+    value.is_finite() && value >= 0.0
+}
