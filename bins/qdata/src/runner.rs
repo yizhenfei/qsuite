@@ -446,9 +446,10 @@ fn listed_indices(
         Err(e) => return Err(e.into()),
     };
     if !has_table {
-        return Ok((csi300_list_date() <= date)
-            .then_some((CSI300_INDEX_ID.parse()?, csi300_list_date()))
-            .into_iter()
+        return Ok(BROAD_INDICES
+            .iter()
+            .map(|spec| (spec.security_id(), spec.list_trade_date()))
+            .filter(|&(_, list)| list <= date)
             .collect());
     }
     Ok(store
@@ -498,16 +499,18 @@ fn fetch_indices(
             }
         };
         fetch_index_daily_bar_raw_with_progress(http, cache, id, list, date, force, &mut progress)?;
-        fetch_index_constituent_raw_with_progress(
-            http,
-            factory,
-            cache,
-            id,
-            list,
-            date,
-            force,
-            &mut progress,
-        )?;
+        if broad_index_spec(id).is_none_or(BroadIndexSpec::constituent_enabled) {
+            fetch_index_constituent_raw_with_progress(
+                http,
+                factory,
+                cache,
+                id,
+                list,
+                date,
+                force,
+                &mut progress,
+            )?;
+        }
     }
     writeln!(out, "[fetch] index done")?;
     Ok(())

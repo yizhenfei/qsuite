@@ -42,6 +42,7 @@ impl FactorStore {
             end_date => c.end_date.to_string(),
             trading_days => c.trading_days,
             universe => c.universe,
+            benchmark => c.benchmark,
             min_list_days => c.min_list_days,
             neutralize => c.neutralize.to_string(),
             exec_price => c.exec_price.to_string(),

@@ -33,6 +33,7 @@ CREATE TABLE factor_evals (
     end_date                 TEXT NOT NULL,
     trading_days             INTEGER NOT NULL,
     universe                 TEXT NOT NULL,
+    benchmark                TEXT NOT NULL DEFAULT '000300.SH',
     min_list_days            INTEGER NOT NULL,
     neutralize               TEXT NOT NULL,
     exec_price               TEXT NOT NULL,

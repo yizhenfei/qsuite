@@ -67,6 +67,7 @@ pub struct EvalConfig {
     pub start: TradeDate,
     pub end: Option<TradeDate>,
     pub universe: UniverseSpec,
+    pub benchmark: Option<SecurityId>,
     pub min_list_days: i32,
     pub neutralize: Option<NeutralizeMode>,
     pub exec_price: ExecPriceMode,
@@ -83,6 +84,7 @@ impl EvalConfig {
             start,
             end: None,
             universe: "000300.SH".parse().expect("valid index"),
+            benchmark: None,
             min_list_days: 60,
             neutralize: None,
             exec_price: ExecPriceMode::Open,
@@ -93,6 +95,14 @@ impl EvalConfig {
             quantiles: true,
             param_overrides: vec![],
         }
+    }
+    pub fn resolved_benchmark(&self) -> SecurityId {
+        self.benchmark.unwrap_or_else(|| match self.universe {
+            UniverseSpec::Index(id) => id,
+            _ => qsuite_factor::DEFAULT_BENCHMARK_INDEX
+                .parse()
+                .expect("valid default benchmark"),
+        })
     }
     pub(crate) fn mode(&self) -> Result<NeutralizeMode, EvalError> {
         let mode = self

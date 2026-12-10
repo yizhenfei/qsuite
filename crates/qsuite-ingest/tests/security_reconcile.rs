@@ -112,7 +112,7 @@ fn reconcile_stocks_etfs_index_quorum_and_cutoff_truncation() {
     };
     let rows = reconcile_security_info(&inputs, cutoff, Some(&mut log)).unwrap();
     let find = |code: &str| rows.iter().find(|r| r.security_id == id(code)).unwrap();
-    assert_eq!(rows.len(), 9);
+    assert_eq!(rows.len(), 11);
     for (code, board) in [
         ("600000.SH", Board::Main),
         ("000003.SZ", Board::Main),
@@ -173,12 +173,19 @@ fn reconcile_stocks_etfs_index_quorum_and_cutoff_truncation() {
             .delist_date,
         None
     );
-    let before_index = reconcile_security_info(&inputs, date("2005-04-07"), None).unwrap();
+    let before_index = reconcile_security_info(&inputs, date("2004-01-01"), None).unwrap();
     assert!(
         before_index
             .iter()
             .all(|r| r.security_type != SecurityType::Index)
     );
+    let early_indices: Vec<_> = reconcile_security_info(&inputs, date("2005-04-07"), None)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.security_type == SecurityType::Index)
+        .map(|r| r.security_id)
+        .collect();
+    assert_eq!(early_indices, [id("000016.SH")]);
     assert!(
         reconcile_security_info(&inputs, csi300_list_date(), None)
             .unwrap()
@@ -268,7 +275,7 @@ fn offline_fetch_and_build_security_info_into_store() {
     }
     calendar(&store, cutoff);
     let (rows, manifest) = build_security_info(&store, cutoff, None).unwrap();
-    assert_eq!(manifest.tables.security_info.unwrap().row_count, 4);
+    assert_eq!(manifest.tables.security_info.unwrap().row_count, 6);
     assert_eq!(rows, store.verify_security_info().unwrap());
     assert_eq!(
         rows.iter()

@@ -1,9 +1,9 @@
 use super::*;
-use crate::BaoStockTransport;
 use crate::market::{MarketPatchSet, etf_archive, is_etf_id, special};
 use crate::{
     AuditEvent, AuditLog, QuorumPolicy, SOHU_HOST, SourceVote, parse_sohu_dates, resolve_quorum,
 };
+use crate::{BROAD_INDICES, BaoStockTransport};
 use qsuite_core::SettlementCycle::{TPlus0, TPlus1};
 use qsuite_core::{SecurityInfo, SecurityType::Stock, infer_stock_board};
 use qsuite_store::{DataStore, Manifest, validate_security_info_table};
@@ -415,10 +415,16 @@ fn reconcile_with_patches(
             SecurityInfo::etf(id, name, listed, as_of(end.or(delisted)), cycle)?
         });
     }
-    let listed = csi300_list_date();
-    if cutoff_date >= listed {
-        let id = CSI300_INDEX_ID.parse()?;
-        rows.push(SecurityInfo::index(id, CSI300_INDEX_NAME, listed, None)?);
+    for spec in BROAD_INDICES {
+        let listed = spec.list_trade_date();
+        if listed <= cutoff_date {
+            rows.push(SecurityInfo::index(
+                spec.security_id(),
+                spec.name,
+                listed,
+                None,
+            )?);
+        }
     }
     rows.sort_by_key(|r| r.security_id);
     validate_security_info_table(&rows)?;

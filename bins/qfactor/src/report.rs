@@ -387,10 +387,11 @@ pub fn batch_evaluation(
 ) -> io::Result<()> {
     writeln!(
         out,
-        "[Batch Evaluation]\nperiod: {}..{}\nuniverse: {}\nneutralize: {}\nexec_price: {}\nfactors: {}\nmax_warmup_days: {}",
+        "[Batch Evaluation]\nperiod: {}..{}\nuniverse: {}\nbenchmark: {}\nneutralize: {}\nexec_price: {}\nfactors: {}\nmax_warmup_days: {}",
         c.start_date,
         c.end_date,
         c.universe,
+        c.benchmark,
         c.neutralize,
         c.exec_price,
         results.len(),
@@ -542,12 +543,13 @@ pub fn evaluation(
     }
     writeln!(
         out,
-        "period: {}..{}\ntrading_days: {}\nwarmup_days: {}\nuniverse: {}\nexec_price: {}\nneutralize: {}\ntruncation: {}\ndecay: {}\nbooksize: {}",
+        "period: {}..{}\ntrading_days: {}\nwarmup_days: {}\nuniverse: {}\nbenchmark: {}\nexec_price: {}\nneutralize: {}\ntruncation: {}\ndecay: {}\nbooksize: {}",
         c.start_date,
         c.end_date,
         c.trading_days,
         c.warmup_days,
         c.universe,
+        c.benchmark,
         c.exec_price,
         c.neutralize,
         c.truncation,
@@ -779,6 +781,7 @@ pub fn detail(out: &mut dyn Write, d: &FactorDetail) -> io::Result<()> {
             ("Booksize", Right),
             ("IC horizon", Right),
             ("Overrides", Left),
+            ("Benchmark", Left),
         ][..],
         &METRICS,
     ]
@@ -797,6 +800,7 @@ pub fn detail(out: &mut dyn Write, d: &FactorDetail) -> io::Result<()> {
                 e.booksize.to_string(),
                 e.ic_horizon.to_string(),
                 e.param_overrides_json.to_string(),
+                e.benchmark.to_string(),
             ];
             row.extend(scores(Some(e)));
             row

@@ -53,6 +53,8 @@ pub struct EvalSummaryConfig {
     pub trading_days: usize,
     pub warmup_days: usize,
     pub universe: String,
+    #[serde(default = "default_benchmark_string")]
+    pub benchmark: String,
     pub min_list_days: i32,
     pub neutralize: NeutralizeMode,
     pub exec_price: ExecPriceMode,
@@ -62,6 +64,10 @@ pub struct EvalSummaryConfig {
     pub ic_horizon: usize,
     pub quantiles: bool,
 }
+fn default_benchmark_string() -> String {
+    qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorEvalReport {
     pub expr_hash: String,
@@ -83,6 +89,7 @@ fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Valu
         c.end_date.to_string(),
         c.data_latest_date.to_string(),
         &c.universe,
+        &c.benchmark,
         c.min_list_days,
         c.neutralize,
         c.exec_price,
@@ -234,6 +241,7 @@ fn build_report(
         trading_days: sim.daily.len(),
         warmup_days: checked.warmup_days,
         universe: config.universe.to_string(),
+        benchmark: context.benchmark.to_string(),
         min_list_days: config.min_list_days,
         neutralize: context.mode,
         exec_price: config.exec_price,

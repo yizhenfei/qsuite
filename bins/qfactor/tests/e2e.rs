@@ -56,7 +56,11 @@ fn fixture(root: &Path) {
         .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
         .unwrap();
     let index_id = "000300.SH".parse().unwrap();
-    let mut info = vec![SecurityInfo::index(index_id, "CSI 300", first, None).unwrap()];
+    let benchmark_id = "000852.SH".parse().unwrap();
+    let mut info = vec![
+        SecurityInfo::index(index_id, "CSI 300", first, None).unwrap(),
+        SecurityInfo::index(benchmark_id, "CSI 1000", first, None).unwrap(),
+    ];
     let mut ids = (0..10).map(|i| format!("60000{i}.SH")).collect::<Vec<_>>();
     ids.extend(
         [
@@ -161,18 +165,20 @@ fn fixture(root: &Path) {
     store.publish_security_info(&info).unwrap();
     store.publish_security_industry(&industries).unwrap();
     let p = "3000".parse().unwrap();
-    let index_bars = dates
-        .iter()
-        .map(|&trade_date| IndexDailyBar {
-            index_id,
-            trade_date,
-            open: p,
-            high: p,
-            low: p,
-            close: p,
-            pre_close: p,
-            volume: 1000,
-            amount: "3000000".parse().unwrap(),
+    let index_bars = [index_id, benchmark_id]
+        .into_iter()
+        .flat_map(|index_id| {
+            dates.iter().map(move |&trade_date| IndexDailyBar {
+                index_id,
+                trade_date,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                pre_close: p,
+                volume: 1000,
+                amount: "3000000".parse().unwrap(),
+            })
         })
         .collect::<Vec<_>>();
     store
@@ -341,7 +347,10 @@ fn capabilities_json_with_data_store() {
     assert!(data["schema_version"].is_u64());
     assert!(data["generated_at"].is_string());
     assert_eq!(data["available_index_universes"], json!(["000300.SH"]));
-    assert_eq!(data["available_benchmarks"], json!(["000300.SH"]));
+    assert_eq!(
+        data["available_benchmarks"],
+        json!(["000300.SH", "000852.SH"])
+    );
     assert_eq!(
         data["tables"],
         json!({
@@ -364,7 +373,10 @@ fn capabilities_json_with_data_store() {
     assert_eq!(data["available"], true);
     assert_eq!(data["tables"]["index_constituent"], true);
     assert_eq!(data["available_index_universes"], json!([]));
-    assert_eq!(data["available_benchmarks"], json!(["000300.SH"]));
+    assert_eq!(
+        data["available_benchmarks"],
+        json!(["000300.SH", "000852.SH"])
+    );
 }
 
 #[test]
@@ -760,6 +772,33 @@ fn lifecycle() {
         0,
     );
     assert_eq!(detail("alpha_v2")["factor"]["status"], "accepted");
+}
+
+#[test]
+fn benchmark_override_is_reported_and_archived_separately() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    run(dir, &["create"], SPEC, 0);
+    let eval = ["eval", "1", "--start", "2023-12-05"];
+    let linked = run(dir, &eval, "", 0);
+    assert!(linked.contains("benchmark: 000300.SH"));
+    let overridden = [eval.as_slice(), &["--benchmark", "000852.SH"]].concat();
+    for _ in 0..2 {
+        let output = run(dir, &overridden, "", 0);
+        assert!(output.contains("universe: 000300.SH\nbenchmark: 000852.SH"));
+    }
+
+    let show = run(dir, &["show", "1"], "", 0);
+    assert!(show.contains("Benchmark"));
+    assert!(show.contains("000852.SH"));
+    let detail: Value = serde_json::from_str(&run(dir, &["show", "1", "--json"], "", 0)).unwrap();
+    let evals = detail["evals"].as_array().unwrap();
+    assert_eq!(evals.len(), 2);
+    assert_eq!(evals[0]["benchmark"], "000852.SH");
+    assert_eq!(evals[1]["benchmark"], "000300.SH");
+    assert!(evals.iter().all(|eval| eval["universe"] == "000300.SH"));
+    assert_ne!(evals[0]["eval_config_hash"], evals[1]["eval_config_hash"]);
 }
 
 #[test]

@@ -135,13 +135,25 @@ pub struct FactorDetail {
     pub evals: Vec<FactorEvalSummary>,
 }
 
+fn default_benchmark() -> String {
+    qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
+}
+
 macro_rules! eval_summary {
     ($($field:ident : $ty:ty),+ $(,)?) => {
         #[derive(Debug, Clone, Serialize, Deserialize)]
-        pub struct FactorEvalSummary { $(pub $field: $ty),+ }
+        pub struct FactorEvalSummary {
+            #[serde(default = "default_benchmark")]
+            pub benchmark: String,
+            $(pub $field: $ty),+
+        }
         impl FactorEvalSummary {
             pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-                Ok(Self { $($field: row.get(stringify!($field))?),+ })
+                let benchmark = match row.get("benchmark") {
+                    Err(rusqlite::Error::InvalidColumnName(_)) => default_benchmark(),
+                    result => result?,
+                };
+                Ok(Self { benchmark, $($field: row.get(stringify!($field))?),+ })
             }
         }
     }

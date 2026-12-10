@@ -126,7 +126,10 @@ fn offline_v1_lifecycle() {
     assert_eq!(limits("600002", "2026-07-06"), (9.into(), 11.into()));
     assert_eq!(bar("600002", "2026-07-06").risk_status, RiskStatus::St);
     for code in ["300001", "688001"] {
-        for day in &sources::DAYS[10..15] {
+        for &day in sources::DAYS
+            .iter()
+            .filter(|&&day| ("2026-06-26"..="2026-07-02").contains(&day))
+        {
             assert!(!bar(code, day).has_price_limit);
         }
         assert_eq!(limits(code, "2026-07-03"), (n("8.02"), n("12.04")));
@@ -249,23 +252,51 @@ fn offline_v1_lifecycle() {
         && a.cum_adj_factor.scale() == 10));
     let index_bars = store.read_index_daily_bar().unwrap();
     assert_eq!(index_bars.last().unwrap().trade_date, date("2026-12-31"));
-    assert!(
-        index_bars
+    for spec in qsuite_ingest::BROAD_INDICES {
+        let actual: Vec<_> = index_bars
             .iter()
-            .all(|b| b.index_id.to_string() == "000300.SH" && b.close == 100.into())
+            .filter(|b| b.index_id == spec.security_id())
+            .map(|b| (b.trade_date, b.close))
+            .collect();
+        let expected: Vec<_> = sources::DAYS
+            .iter()
+            .filter(|&&d| d >= spec.list_date && d <= "2026-12-31")
+            .map(|d| (date(d), 100.into()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    let members = store.verify_index_constituent().unwrap();
+    let indices: std::collections::BTreeSet<_> =
+        members.iter().map(|row| row.index_id.to_string()).collect();
+    assert_eq!(
+        indices,
+        ["000016.SH", "000300.SH", "000905.SH"]
+            .map(String::from)
+            .into()
     );
-    let members = store.read_index_constituent().unwrap();
-    let active = |day: &str| {
+    let active = |index: &str, day: &str| {
+        let index: SecurityId = index.parse().unwrap();
         members
             .iter()
-            .filter(|r| r.is_active_on(date(day)))
+            .filter(|r| r.index_id == index && r.is_active_on(date(day)))
             .map(|r| r.security_id.to_string())
             .collect::<Vec<_>>()
     };
-    assert_eq!(active("2005-07-01"), ["600001.SH"]);
-    assert_eq!(active("2025-09-01"), ["600000.SH", "600001.SH"]);
-    assert_eq!(active("2025-09-03"), ["600000.SH"]);
-    assert_eq!(active("2025-09-08"), ["600000.SH", "600002.SH"]);
+    assert_eq!(active("000300.SH", "2005-07-01"), ["600001.SH"]);
+    assert_eq!(
+        active("000300.SH", "2025-09-01"),
+        ["600000.SH", "600001.SH"]
+    );
+    assert_eq!(active("000300.SH", "2025-09-03"), ["600000.SH"]);
+    assert_eq!(
+        active("000300.SH", "2025-09-08"),
+        ["600000.SH", "600002.SH"]
+    );
+    assert_eq!(active("000016.SH", "2005-04-08"), ["600000.SH"]);
+    assert!(active("000905.SH", "2006-01-04").is_empty());
+    assert_eq!(active("000905.SH", "2007-01-15"), ["600001.SH"]);
+    assert!(active("000905.SH", "2025-09-03").is_empty());
+    assert_eq!(active("000905.SH", "2025-09-08"), ["600002.SH"]);
     let industry = store.read_security_industry().unwrap();
     let hist: Vec<_> = industry
         .iter()
