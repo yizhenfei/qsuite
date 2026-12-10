@@ -28,7 +28,7 @@ fn config_defaults_and_conversion() {
     assert!(eval.quantiles && eval.param_overrides.is_empty());
     assert_eq!(eval.ic_horizon, 1);
     assert_eq!(cfg.llm.api_key_env, "QSUITE_DEEPSEEK_APIKEY");
-    assert_eq!(cfg.llm.max_tokens, 8192);
+    assert_eq!(cfg.llm.max_tokens, None);
     assert_eq!(cfg.gate0_complexity.max_ast_nodes, 64);
     assert_eq!(cfg.gate1_quality.min_ic_periods, 200);
     assert_eq!(cfg.gate2_dedup.sample_days, 60);

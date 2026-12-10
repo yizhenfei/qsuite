@@ -103,17 +103,19 @@ impl LlmProvider for OpenAiCompatClient {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
             .map_err(|_| LlmError::Config("API key is invalid for an HTTP header".into()))?;
         authorization.set_sensitive(true);
-        let body = json!({
+        let mut payload = json!({
             "model": self.cfg.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": self.cfg.temperature,
-            "max_tokens": self.cfg.max_tokens,
             "response_format": {"type": "json_object"},
-        })
-        .to_string();
+        });
+        if let Some(max_tokens) = self.cfg.max_tokens {
+            payload["max_tokens"] = json!(max_tokens);
+        }
+        let body = payload.to_string();
 
         let mut attempt = 0;
         loop {
