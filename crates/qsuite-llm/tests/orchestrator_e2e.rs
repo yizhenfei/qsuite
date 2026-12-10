@@ -152,6 +152,7 @@ impl LlmProvider for MockProvider {
             usage: TokenUsage {
                 prompt_tokens: 12,
                 cached_tokens: 0,
+                prompt_cache_miss_tokens: None,
                 completion_tokens: 3,
             },
         })

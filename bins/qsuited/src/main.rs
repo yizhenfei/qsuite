@@ -1,0 +1,75 @@
+mod config;
+
+use clap::Parser;
+use config::{Args, Config};
+use qsuite_jobs::JobManager;
+use qsuited::http::build_router;
+use std::future::IntoFuture as _;
+use tokio::sync::watch;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load(Args::parse())?;
+    let manager = JobManager::new(config.jobs)?;
+    if let Some(settings) = config.pricing_parser_llm
+        && manager.store().parser_settings()?.is_none()
+    {
+        manager.store().set_parser_settings(settings)?;
+    }
+    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let signal = async {
+        #[cfg(unix)]
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = sigterm.recv() => Ok(()),
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    };
+
+    manager.recover_running_jobs()?;
+    let (shutdown, receiver) = watch::channel(false);
+    let mut server_shutdown = receiver.clone();
+    let mut scheduler = tokio::spawn({
+        let manager = manager.clone();
+        let receiver = receiver.clone();
+        async move { manager.run_scheduler(receiver).await }
+    });
+    let pricing = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_pricing_checker(receiver).await }
+    });
+
+    eprintln!("qsuited listening on {}", listener.local_addr()?);
+    let server = axum::serve(listener, build_router(manager, config.web_dir))
+        .with_graceful_shutdown(async move {
+            let _ = server_shutdown.wait_for(|stopping| *stopping).await;
+        })
+        .into_future();
+    tokio::pin!(server);
+
+    let mut server_result = None;
+    let mut scheduler_result = None;
+    let mut signal_result = Ok(());
+    tokio::select! {
+        result = &mut server => server_result = Some(result),
+        result = &mut scheduler => scheduler_result = Some(result),
+        result = signal => signal_result = result,
+    }
+    shutdown.send_replace(true);
+    let server_result = match server_result {
+        Some(result) => result,
+        None => server.await,
+    };
+    let scheduler_result = match scheduler_result {
+        Some(result) => result,
+        None => scheduler.await,
+    };
+    pricing.await?;
+    signal_result?;
+    server_result?;
+    scheduler_result??;
+    Ok(())
+}

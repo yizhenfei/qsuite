@@ -1,0 +1,282 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import type { Job, JobStatus, PriceRates, TierRule, Weekday } from '../api/types';
+
+type IconName = 'brand' | 'columns' | 'grip' | 'up' | 'down';
+
+export function Icon({ name, size = 13 }: { name: IconName; size?: number }) {
+  const paths: Record<IconName, ReactNode> = {
+    brand: <><path d="M4 19L20 5" /><path d="M9 5h11v11" /></>,
+    columns: <><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M9 3v18m6-18v18" /></>,
+    grip: <path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" />,
+    up: <path d="M12 19V5m-6 6 6-6 6 6" />,
+    down: <path d="M12 5v14m-6-6 6 6 6-6" />,
+  };
+  return (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none"
+      stroke="currentColor" strokeWidth={name === 'brand' || name === 'grip' ? 3 : 2}
+      strokeLinecap="round" strokeLinejoin="round">
+      {paths[name]}
+    </svg>
+  );
+}
+
+export type Notify = (message: string, tone?: 'green' | 'amber' | 'red' | 'muted') => void;
+
+type Reader<T> = (signal: AbortSignal) => Promise<T>;
+
+export function useQuery<T>(
+  read: Reader<T>,
+  { refresh = 0, interval, enabled = true }: { refresh?: number; interval?: number; enabled?: boolean } = {},
+) {
+  const [snapshot, setSnapshot] = useState<{ read: Reader<T>; data?: T; error?: string }>();
+  const [retryCount, setRetryCount] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+
+    async function load() {
+      try {
+        const data = await read(controller.signal);
+        if (!controller.signal.aborted) setSnapshot({ read, data });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setSnapshot((previous) => ({
+            read,
+            data: previous?.read === read ? previous.data : undefined,
+            error: errorMessage(error),
+          }));
+        }
+      } finally {
+        if (!controller.signal.aborted && interval !== undefined) {
+          timer = window.setTimeout(load, interval);
+        }
+      }
+    }
+
+    void load();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [read, refresh, interval, enabled, retryCount]);
+
+  const data = snapshot?.read === read ? snapshot.data : undefined;
+  const error = snapshot?.read === read ? snapshot.error : undefined;
+  return {
+    data, error, loading: data === undefined && !error,
+    retry: () => setRetryCount((count) => count + 1),
+    update: (apply: (current: T) => T) => setSnapshot((previous) =>
+      previous?.read === read && previous.data !== undefined ? { read, data: apply(previous.data) } : previous),
+  };
+}
+
+export function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function ErrorText({ message, retry }: { message?: string; retry?: () => void }) {
+  if (!message) return null;
+  return (
+    <div className="error-text" role="alert">
+      <span>{message}</span>
+      {retry && <button type="button" className="text-button" onClick={retry}>重试</button>}
+    </div>
+  );
+}
+
+export function Empty({ children }: { children: ReactNode }) {
+  return <div className="empty-state">{children}</div>;
+}
+
+export function Pagination({ page, hasNext, onChange }: {
+  page: number;
+  hasNext: boolean;
+  onChange: (page: number) => void;
+}) {
+  if (!page && !hasNext) return null;
+  return (
+    <nav className="pagination" aria-label="分页">
+      <button type="button" className="button" disabled={!page} onClick={() => onChange(page - 1)}>上一页</button>
+      <span className="mono muted">{page + 1}</span>
+      <button type="button" className="button" disabled={!hasNext} onClick={() => onChange(page + 1)}>下一页</button>
+    </nav>
+  );
+}
+
+export function Dialog({ title, children, onClose, busy, drawer, wide }: {
+  title: ReactNode;
+  children: ReactNode;
+  onClose: () => void;
+  busy?: boolean;
+  drawer?: boolean;
+  wide?: boolean;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useEffect(() => {
+    const dialog = ref.current!;
+    const trigger = document.activeElement;
+    dialog.showModal();
+    return () => {
+      dialog.close();
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
+    };
+  }, []);
+
+  return (
+    <dialog ref={ref} className={drawer ? 'dialog drawer' : wide ? 'dialog dialog-wide' : 'dialog'}
+      aria-labelledby={titleId}
+      onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
+      onClick={(event) => {
+        if (event.target !== event.currentTarget || busy) return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < bounds.left || event.clientX > bounds.right ||
+            event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
+      }}>
+      <div className="dialog-panel">
+        <header className="dialog-header">
+          <h2 id={titleId}>{title}</h2>
+          <button type="button" className="text-button muted" onClick={onClose} disabled={busy}>关闭</button>
+        </header>
+        {children}
+      </div>
+    </dialog>
+  );
+}
+
+export const jobStatusLabels: Record<JobStatus, string> = {
+  running: '运行中', queued: '排队中', completed: '成本熔断', cancelled: '已取消', failed: '失败',
+};
+
+const jobStatusTone: Record<JobStatus, string> = {
+  running: 'green', queued: 'muted', completed: 'amber', cancelled: 'muted', failed: 'red',
+};
+
+export function JobState({ job }: { job: Job }) {
+  return (
+    <span className={`job-state ${jobStatusTone[job.status]}`} title={job.error_message ?? job.stop_reason ?? undefined}>
+      {job.status === 'running' && <span className="dot live" aria-hidden="true" />}
+      {jobStatusLabels[job.status]}
+    </span>
+  );
+}
+
+export const rateFields = {
+  input_cache_hit_per_1m: 'Cache Hit',
+  input_cache_miss_per_1m: 'Cache Miss',
+  output_per_1m: 'Output',
+} satisfies Record<keyof PriceRates, string>;
+
+export const weekdays = {
+  mon: '周一', tue: '周二', wed: '周三', thu: '周四', fri: '周五', sat: '周六', sun: '周日',
+} satisfies Record<Weekday, string>;
+
+export const weekdayOrder = Object.keys(weekdays) as Weekday[];
+
+export function tierLabel(tier: string) {
+  return tier === 'peak' ? '忙时' : tier === 'off_peak' ? '闲时' : tier;
+}
+
+export function timeZoneLabel(offset: number) {
+  const minutes = Math.abs(offset);
+  const remainder = minutes % 60;
+  return `UTC${offset < 0 ? '−' : '+'}${Math.floor(minutes / 60)}${remainder ? `:${String(remainder).padStart(2, '0')}` : ''}`;
+}
+
+export function weekdayLabel(days: Weekday[]) {
+  const ordered = weekdayOrder.filter((day) => days.includes(day));
+  if (ordered.length === 7) return '每天';
+  if (ordered.join(',') === 'mon,tue,wed,thu,fri') return '周一至周五';
+  if (ordered.join(',') === 'sat,sun') return '周末';
+  return ordered.map((day) => weekdays[day]).join('、');
+}
+
+export function describeRule(rule: TierRule) {
+  const windows = rule.windows.map(({ start, end }) => `${start}–${end}${end < start ? '（次日）' : ''}`);
+  return `${weekdayLabel(rule.weekdays)} ${windows.join(', ')}${rule.exclude_cn_holidays ? '（法定节假日除外）' : ''}`;
+}
+
+const timestamp = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+
+export function dateLabel(value: string | null, timeOnly = false) {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : (timeOnly ? clock : timestamp).format(date);
+}
+
+export function durationLabel(seconds: number) {
+  if (!seconds) return '0m';
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainder = seconds % 60;
+  return [hours && `${hours}h`, minutes && `${minutes}m`, remainder && `${remainder}s`].filter(Boolean).join(' ');
+}
+
+function decimalParts(value: string) {
+  const [whole, fraction = ''] = value.split('.');
+  return { units: BigInt(whole + fraction), precision: fraction.length };
+}
+
+function scaledCompare(left: string, right: string, leftMultiplier: bigint, rightMultiplier: bigint) {
+  const a = decimalParts(left);
+  const b = decimalParts(right);
+  const precision = Math.max(a.precision, b.precision);
+  return a.units * leftMultiplier * 10n ** BigInt(precision - a.precision)
+    > b.units * rightMultiplier * 10n ** BigInt(precision - b.precision);
+}
+
+export function currencySymbol(currency: string) {
+  const code = currency.trim().toUpperCase();
+  return code === 'CNY' ? '¥' : code === 'USD' ? '$' : `${currency} `;
+}
+
+export function decimalText(value: string, minimum = 2) {
+  const [whole, fraction = ''] = value.split('.');
+  const padded = fraction.replace(/0+$/, '').padEnd(minimum, '0');
+  return padded ? `${whole}.${padded}` : whole;
+}
+
+export function money(value: string, currency: string, minimum = 2) {
+  return currencySymbol(currency) + decimalText(value, minimum);
+}
+
+export function averageMoney(value: string, count: number, currency: string) {
+  const { units, precision } = decimalParts(value);
+  const divisor = BigInt(count) * 10n ** BigInt(precision);
+  const cents = (units * 200n + divisor) / (2n * divisor);
+  return `${currencySymbol(currency)}${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`;
+}
+
+export function decimalInput(value: string, positive = false) {
+  const trimmed = value.trim();
+  if (!/^[0-9]+(?:\.[0-9]+)?$/.test(trimmed)) return false;
+  return !positive || decimalParts(trimmed).units > 0n;
+}
+
+export function MarginalCost({ job }: { job: Job }) {
+  const { cost_per_factor, window_cost, window_accepted } = job.window;
+  if (job.status === 'queued') return <span className="muted">—</span>;
+  if (cost_per_factor === null) {
+    return decimalParts(window_cost).units > 0n ? <strong className="red">∞</strong> : <span className="muted">热身中</span>;
+  }
+  const accepted = BigInt(window_accepted);
+  const limit = job.max_cost_per_factor;
+  const exceeded = scaledCompare(window_cost, limit, 1n, accepted);
+  const nearLimit = scaledCompare(window_cost, limit, 5n, 4n * accepted);
+  const display = accepted > 0n ? averageMoney(window_cost, window_accepted, job.currency) : money(cost_per_factor, job.currency);
+  return <span className={exceeded ? 'red strong' : nearLimit ? 'amber' : 'green'}
+    title={`近 ${durationLabel(job.window_secs)} · ${money(cost_per_factor, job.currency)}`}>{display}</span>;
+}
+
+export function Costs({ job, marginal = false }: { job: Job; marginal?: boolean }) {
+  const limit = marginal ? job.max_cost_per_factor : job.max_total_cost;
+  return (
+    <span className="mono nowrap">
+      {marginal ? <MarginalCost job={job} /> : money(job.total_cost, job.currency)}
+      <span className="muted"> / {limit === null ? '—' : money(limit, job.currency)}</span>
+    </span>
+  );
+}

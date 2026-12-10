@@ -1,0 +1,19 @@
+[Unit]
+Description=QSuite job scheduler and web API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qsuite
+Group=qsuite
+WorkingDirectory=/var/lib/qsuite
+ExecStart=/usr/local/bin/qsuited --config /etc/qsuite/qsuited.toml
+Restart=always
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=90
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

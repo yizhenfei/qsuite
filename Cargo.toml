@@ -12,6 +12,9 @@ members = [
     "crates/qsuite-backtest-store",
     "crates/qsuite-plugin-loader",
     "crates/qsuite-llm",
+    "crates/qsuite-pricing",
+    "crates/qsuite-jobs",
+    "bins/qsuited",
     "bins/qdata",
     "bins/qfactor",
     "bins/qbacktest",
@@ -32,10 +35,10 @@ arrow-array = "60"
 arrow-schema = "60"
 encoding_rs = "0.8"
 flate2 = "1"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
-rust_decimal = { version = "1", default-features = false, features = ["std"] }
+rust_decimal = { version = "1", default-features = false, features = ["std", "serde-with-str"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -54,6 +57,15 @@ qsuite-backtest = { path = "crates/qsuite-backtest" }
 qsuite-backtest-store = { path = "crates/qsuite-backtest-store" }
 qsuite-plugin-loader = { path = "crates/qsuite-plugin-loader" }
 qsuite-llm = { path = "crates/qsuite-llm" }
+qsuite-pricing = { path = "crates/qsuite-pricing" }
+qsuite-jobs = { path = "crates/qsuite-jobs" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time", "io-util", "signal", "fs"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+ctrlc = { version = "3", features = ["termination"] }
+thiserror = "2"
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

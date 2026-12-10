@@ -1,0 +1,1139 @@
+use crate::{JobsError, Result};
+use chrono::{DateTime, SecondsFormat, Utc};
+use qsuite_pricing::{
+    ModelPriceSchedule, ParserLlmConfig, PricingDiffItem, default_deepseek_schedules,
+    diff_schedules,
+};
+use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+
+const SCHEMA: &str = include_str!("schema.sql");
+
+pub struct Store {
+    db: Mutex<Connection>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub const ALL: [Self; 5] = [
+        Self::Queued,
+        Self::Running,
+        Self::Completed,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+}
+
+fn default_window_secs() -> u64 {
+    3600
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostPolicy {
+    pub pricing_model: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub max_cost_per_factor: Decimal,
+    #[serde(default = "default_window_secs")]
+    pub window_secs: u64,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub max_total_cost: Option<Decimal>,
+}
+
+#[derive(Deserialize)]
+pub struct SubmitMiningJobRequest {
+    pub title: Option<String>,
+    pub config_toml: Option<String>,
+    pub config_path: Option<PathBuf>,
+    #[serde(flatten)]
+    pub cost_policy: CostPolicy,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Job {
+    pub id: i64,
+    pub kind: String,
+    pub status: JobStatus,
+    pub title: String,
+    pub stop_reason: Option<String>,
+    pub config_toml_path: PathBuf,
+    #[serde(flatten)]
+    pub cost_policy: CostPolicy,
+    pub currency: String,
+    pub total_rounds: u64,
+    pub total_generated: u64,
+    pub total_accepted: u64,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub total_cost: Decimal,
+    pub active_secs: u64,
+    pub waves_completed: u64,
+    pub consecutive_failures: u64,
+    pub current_run_id: Option<i64>,
+    pub current_pid: Option<u32>,
+    pub log_path: PathBuf,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub updated_at: String,
+    pub window: WindowSnapshot,
+    #[serde(skip)]
+    pub(crate) active_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WindowSnapshot {
+    #[serde(with = "rust_decimal::serde::str")]
+    pub window_cost: Decimal,
+    pub window_accepted: u64,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub cost_per_factor: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoundMetrics {
+    pub id: i64,
+    pub job_id: i64,
+    pub wave_no: u64,
+    pub run_id: i64,
+    pub round_no: u64,
+    pub recorded_at: String,
+    pub generated: u64,
+    pub accepted: u64,
+    pub gate1_failed: u64,
+    pub gate2_dup: u64,
+    pub hash_dup: u64,
+    pub rejected_syntax: u64,
+    pub input_cache_hit_tokens: u64,
+    pub input_cache_miss_tokens: u64,
+    pub output_tokens: u64,
+    pub pricing_tier: String,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub round_cost: Decimal,
+    pub currency: String,
+    pub active_ms: u64,
+    pub timing: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PricingSource {
+    pub id: i64,
+    #[serde(flatten)]
+    pub input: PricingSourceInput,
+    pub last_checked_at: Option<String>,
+    pub last_verified_at: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_interval() -> u64 {
+    86400
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricingSourceInput {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub auto_sync_enabled: bool,
+    #[serde(default = "default_interval")]
+    pub sync_interval_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelPricing {
+    pub source_id: Option<i64>,
+    pub updated_at: String,
+    #[serde(flatten)]
+    pub schedule: ModelPriceSchedule,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MaintenanceEvent {
+    pub id: i64,
+    pub event_type: String,
+    pub status: String,
+    pub title: String,
+    pub summary: String,
+    pub source_id: Option<i64>,
+    pub payload: EventPayload,
+    pub resolution_note: Option<String>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventPayload {
+    pub before: Vec<ModelPriceSchedule>,
+    pub after: Vec<ModelPriceSchedule>,
+    pub diffs: Vec<PricingDiffItem>,
+}
+
+pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
+    time.to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+fn now() -> String {
+    timestamp(Utc::now())
+}
+
+fn decode_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+fn json_field<T: DeserializeOwned>(row: &Row<'_>, field: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(&row.get::<_, String>(field)?).map_err(decode_error)
+}
+
+fn decimal_field(row: &Row<'_>, field: &str) -> rusqlite::Result<Decimal> {
+    Decimal::from_str_exact(&row.get::<_, String>(field)?).map_err(decode_error)
+}
+
+fn many<T>(
+    db: &Connection,
+    sql: &str,
+    args: impl Params,
+    map: fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut statement = db.prepare(sql)?;
+    Ok(statement
+        .query_map(args, map)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
+    let status: String = row.get("status")?;
+    let status = JobStatus::ALL
+        .into_iter()
+        .find(|value| value.as_str() == status)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let active_ms = row.get::<_, u64>("active_ms")?;
+    Ok(Job {
+        id: row.get("id")?,
+        kind: row.get("kind")?,
+        status,
+        title: row.get("title")?,
+        stop_reason: row.get("stop_reason")?,
+        config_toml_path: PathBuf::from(row.get::<_, String>("config_toml_path")?),
+        cost_policy: CostPolicy {
+            pricing_model: row.get("pricing_model")?,
+            max_cost_per_factor: decimal_field(row, "max_cost_per_factor")?,
+            max_total_cost: row
+                .get::<_, Option<String>>("max_total_cost")?
+                .as_deref()
+                .map(Decimal::from_str_exact)
+                .transpose()
+                .map_err(decode_error)?,
+            window_secs: row.get("window_secs")?,
+        },
+        currency: row.get("currency")?,
+        total_rounds: row.get("total_rounds")?,
+        total_generated: row.get("total_generated")?,
+        total_accepted: row.get("total_accepted")?,
+        total_cost: decimal_field(row, "total_cost")?,
+        active_secs: row.get("active_secs")?,
+        active_ms,
+        waves_completed: row.get("waves_completed")?,
+        consecutive_failures: row.get("consecutive_failures")?,
+        current_run_id: row.get("current_run_id")?,
+        current_pid: row.get("current_pid")?,
+        log_path: PathBuf::from(row.get::<_, String>("log_path")?),
+        error_message: row.get("error_message")?,
+        created_at: row.get("created_at")?,
+        started_at: row.get("started_at")?,
+        finished_at: row.get("finished_at")?,
+        updated_at: row.get("updated_at")?,
+        window: WindowSnapshot::default(),
+    })
+}
+
+fn round_row(row: &Row<'_>) -> rusqlite::Result<RoundMetrics> {
+    Ok(RoundMetrics {
+        id: row.get("id")?,
+        job_id: row.get("job_id")?,
+        wave_no: row.get("wave_no")?,
+        run_id: row.get("run_id")?,
+        round_no: row.get("round_no")?,
+        recorded_at: row.get("recorded_at")?,
+        generated: row.get("generated")?,
+        accepted: row.get("accepted")?,
+        gate1_failed: row.get("gate1_failed")?,
+        gate2_dup: row.get("gate2_dup")?,
+        hash_dup: row.get("hash_dup")?,
+        rejected_syntax: row.get("rejected_syntax")?,
+        input_cache_hit_tokens: row.get("input_cache_hit_tokens")?,
+        input_cache_miss_tokens: row.get("input_cache_miss_tokens")?,
+        output_tokens: row.get("output_tokens")?,
+        pricing_tier: row.get("pricing_tier")?,
+        round_cost: decimal_field(row, "round_cost")?,
+        currency: row.get("currency")?,
+        active_ms: row.get("active_ms")?,
+        timing: json_field(row, "timing_json")?,
+    })
+}
+
+fn source_row(row: &Row<'_>) -> rusqlite::Result<PricingSource> {
+    Ok(PricingSource {
+        id: row.get("id")?,
+        input: PricingSourceInput {
+            name: row.get("name")?,
+            url: row.get("url")?,
+            auto_sync_enabled: row.get("auto_sync_enabled")?,
+            sync_interval_secs: row.get("sync_interval_secs")?,
+        },
+        last_checked_at: row.get("last_checked_at")?,
+        last_verified_at: row.get("last_verified_at")?,
+        last_error: row.get("last_error")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn model_row(row: &Row<'_>) -> rusqlite::Result<ModelPricing> {
+    Ok(ModelPricing {
+        schedule: json_field(row, "tiers_json")?,
+        source_id: row.get("source_id")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn event_row(row: &Row<'_>) -> rusqlite::Result<MaintenanceEvent> {
+    Ok(MaintenanceEvent {
+        id: row.get("id")?,
+        event_type: row.get("event_type")?,
+        status: row.get("status")?,
+        title: row.get("title")?,
+        summary: row.get("summary")?,
+        source_id: row.get("source_id")?,
+        payload: json_field(row, "payload_json")?,
+        resolution_note: row.get("resolution_note")?,
+        created_at: row.get("created_at")?,
+        resolved_at: row.get("resolved_at")?,
+    })
+}
+
+fn find_job(db: &Connection, id: i64) -> Result<Job> {
+    db.query_row("SELECT * FROM jobs WHERE id = ?1", [id], job_row)
+        .optional()?
+        .ok_or(JobsError::NotFound("job"))
+}
+
+fn find_source(db: &Connection, id: i64) -> Result<PricingSource> {
+    db.query_row(
+        "SELECT * FROM pricing_sources WHERE id = ?1",
+        [id],
+        source_row,
+    )
+    .optional()?
+    .ok_or(JobsError::NotFound("pricing source"))
+}
+
+fn find_model(db: &Connection, model: &str) -> Result<ModelPricing> {
+    db.query_row(
+        "SELECT * FROM model_pricing WHERE model = ?1",
+        [model],
+        model_row,
+    )
+    .optional()?
+    .ok_or(JobsError::NotFound("pricing model"))
+}
+
+fn find_event(db: &Connection, id: i64) -> Result<MaintenanceEvent> {
+    db.query_row(
+        "SELECT * FROM maintenance_events WHERE id = ?1",
+        [id],
+        event_row,
+    )
+    .optional()?
+    .ok_or(JobsError::NotFound("maintenance event"))
+}
+
+fn checked_add(left: Decimal, right: Decimal) -> Result<Decimal> {
+    left.checked_add(right)
+        .ok_or_else(|| JobsError::Invalid("cost exceeds Decimal range".into()))
+}
+
+fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
+    let window_start = job
+        .active_ms
+        .saturating_sub(job.cost_policy.window_secs.saturating_mul(1000));
+    let mut statement = db.prepare(
+        "SELECT round_cost, accepted FROM mining_round_metrics WHERE job_id = ?1 AND active_ms >= ?2",
+    )?;
+    let mut rows = statement.query(params![job.id, window_start])?;
+    let mut snapshot = WindowSnapshot::default();
+    while let Some(row) = rows.next()? {
+        snapshot.window_cost =
+            checked_add(snapshot.window_cost, decimal_field(row, "round_cost")?)?;
+        snapshot.window_accepted += row.get::<_, u64>("accepted")?;
+    }
+    if snapshot.window_accepted > 0 {
+        snapshot.cost_per_factor =
+            Some(snapshot.window_cost / Decimal::from(snapshot.window_accepted));
+    }
+    Ok(snapshot)
+}
+
+impl Store {
+    pub fn open(state_dir: &Path, seed_defaults: bool) -> Result<Self> {
+        std::fs::create_dir_all(state_dir.join("configs"))?;
+        std::fs::create_dir_all(state_dir.join("logs"))?;
+        let path = state_dir.join("qsuited.db");
+        if !path.exists() {
+            #[cfg(unix)]
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).write(true).truncate(false);
+            #[cfg(unix)]
+            options.mode(0o600);
+            options.open(&path)?;
+        }
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(Duration::from_millis(5000))?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+        if version == 0 {
+            tx.execute_batch(SCHEMA)?;
+            if seed_defaults && tx.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM pricing_sources) AND NOT EXISTS (SELECT 1 FROM model_pricing)",
+                [], |row| row.get::<_, bool>(0),
+            )? {
+                let id = insert_source(&tx, &PricingSourceInput {
+                    name: "DeepSeek Official".into(),
+                    url: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing".into(),
+                    auto_sync_enabled: true,
+                    sync_interval_secs: default_interval(),
+                })?;
+                for schedule in default_deepseek_schedules() {
+                    write_model(&tx, &schedule, Some(id))?;
+                }
+            }
+            tx.pragma_update(None, "user_version", 1)?;
+        }
+        tx.commit()?;
+        Ok(Self { db: Mutex::new(db) })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().expect("qsuited database mutex")
+    }
+
+    pub(crate) fn submit(
+        &self,
+        state_dir: &Path,
+        req: &SubmitMiningJobRequest,
+        config: Option<&str>,
+        path: Option<&Path>,
+    ) -> Result<Job> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let policy = &req.cost_policy;
+        let model = find_model(&tx, &policy.pricing_model)?;
+        tx.execute(
+            "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
+                              max_total_cost, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                req.title.as_deref().unwrap_or(&policy.pricing_model),
+                policy.pricing_model,
+                model.schedule.currency,
+                policy.max_cost_per_factor.to_string(),
+                policy.window_secs,
+                policy.max_total_cost.map(|cost| cost.to_string()),
+                now(),
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        let config_path = path.map_or_else(
+            || state_dir.join("configs").join(format!("job_{id}.toml")),
+            Path::to_path_buf,
+        );
+        let log_path = state_dir.join("logs").join(format!("job_{id}.log"));
+        tx.execute(
+            "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE id = ?3",
+            params![path_text(&config_path)?, path_text(&log_path)?, id],
+        )?;
+        if let Some(config) = config {
+            use std::io::Write as _;
+            let mut file = tempfile::NamedTempFile::new_in(state_dir.join("configs"))?;
+            file.write_all(config.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(&config_path).map_err(|error| error.error)?;
+        }
+        let job = find_job(&tx, id)?;
+        tx.commit()?;
+        Ok(job)
+    }
+
+    pub fn list_jobs(
+        &self,
+        status: Option<JobStatus>,
+        limit: u32,
+        offset: u64,
+    ) -> Result<Vec<Job>> {
+        let db = self.lock();
+        let mut jobs = many(
+            &db,
+            "SELECT * FROM jobs WHERE (?1 IS NULL OR status = ?1) ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            params![status.map(JobStatus::as_str), limit.min(1000), offset],
+            job_row,
+        )?;
+        for job in &mut jobs {
+            job.window = window_snapshot(&db, job)?;
+        }
+        Ok(jobs)
+    }
+
+    pub fn get_job(&self, id: i64) -> Result<Job> {
+        let db = self.lock();
+        let mut job = find_job(&db, id)?;
+        job.window = window_snapshot(&db, &job)?;
+        Ok(job)
+    }
+
+    pub fn job_counts(&self) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
+        let db = self.lock();
+        JobStatus::ALL
+            .into_iter()
+            .map(|status| {
+                let count = db.query_row(
+                    "SELECT count(*) FROM jobs WHERE status = ?1",
+                    [status.as_str()],
+                    |row| row.get(0),
+                )?;
+                Ok((status, count))
+            })
+            .collect()
+    }
+
+    pub(crate) fn recover_running_jobs(&self) -> Result<Vec<PathBuf>> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let paths = many(
+            &tx,
+            "SELECT log_path FROM jobs WHERE status = 'running'",
+            [],
+            |row| Ok(PathBuf::from(row.get::<_, String>(0)?)),
+        )?;
+        tx.execute("UPDATE jobs SET status = 'queued', current_pid = NULL, updated_at = ?1 WHERE status = 'running'", [now()])?;
+        tx.commit()?;
+        Ok(paths)
+    }
+
+    pub(crate) fn claim_job(&self) -> Result<Option<Job>> {
+        self.lock().query_row(
+            "UPDATE jobs SET status = 'running', started_at = coalesce(started_at, ?1), updated_at = ?1
+             WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+             RETURNING *", [now()], job_row,
+        ).optional().map_err(Into::into)
+    }
+
+    pub(crate) fn request_cancel(&self, id: i64) -> Result<Job> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let job = find_job(&tx, id)?;
+        match job.status {
+            JobStatus::Queued => {
+                tx.execute(
+                    "UPDATE jobs SET status = 'cancelled', stop_reason = 'user_stopped',
+                    updated_at = ?2, finished_at = ?2 WHERE id = ?1",
+                    params![id, now()],
+                )?;
+            }
+            JobStatus::Running if job.stop_reason.is_none() => {
+                tx.execute(
+                    "UPDATE jobs SET stop_reason = 'user_stopped', updated_at = ?2 WHERE id = ?1",
+                    params![id, now()],
+                )?;
+            }
+            JobStatus::Running if job.stop_reason.as_deref() == Some("user_stopped") => {}
+            _ => {
+                return Err(JobsError::Conflict(
+                    "job is already stopped or stopping".into(),
+                ));
+            }
+        }
+        let job = find_job(&tx, id)?;
+        tx.commit()?;
+        Ok(job)
+    }
+
+    pub(crate) fn set_pid(&self, id: i64, pid: Option<u32>) -> Result<()> {
+        self.lock().execute(
+            "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, pid, now()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_run(&self, id: i64, run_id: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, run_id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn record_round(
+        &self,
+        round: &mut RoundMetrics,
+        price: impl FnOnce(&ModelPriceSchedule, &mut RoundMetrics) -> Result<()>,
+    ) -> Result<Option<String>> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let mut job = find_job(&tx, round.job_id)?;
+        let model = find_model(&tx, &job.cost_policy.pricing_model)?;
+        price(&model.schedule, round)?;
+        let inserted = tx.execute(
+            "INSERT INTO mining_round_metrics(job_id, wave_no, run_id, round_no, recorded_at,
+                generated, accepted, gate1_failed, gate2_dup, hash_dup, rejected_syntax, input_cache_hit_tokens,
+                input_cache_miss_tokens, output_tokens, pricing_tier, round_cost, currency, active_ms, timing_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+             ON CONFLICT(job_id, wave_no, run_id, round_no) DO NOTHING",
+            params![round.job_id, round.wave_no, round.run_id, round.round_no, round.recorded_at, round.generated,
+                round.accepted, round.gate1_failed, round.gate2_dup, round.hash_dup, round.rejected_syntax,
+                round.input_cache_hit_tokens, round.input_cache_miss_tokens, round.output_tokens, round.pricing_tier,
+                round.round_cost.to_string(), round.currency, round.active_ms, round.timing.to_string()],
+        )?;
+        if inserted == 0 {
+            return Ok(job.stop_reason);
+        }
+        job.total_cost = checked_add(job.total_cost, round.round_cost)?;
+        job.active_ms = round.active_ms;
+        job.window = window_snapshot(&tx, &job)?;
+        let policy = &job.cost_policy;
+        if job.stop_reason.is_none() {
+            if policy
+                .max_total_cost
+                .is_some_and(|max| job.total_cost >= max)
+            {
+                job.stop_reason = Some("total_cost_exceeded".into());
+            } else if job.active_ms / 1000 >= policy.window_secs
+                && (job.window.window_accepted == 0
+                    || policy
+                        .max_cost_per_factor
+                        .checked_mul(Decimal::from(job.window.window_accepted))
+                        .is_some_and(|max_window_cost| job.window.window_cost > max_window_cost))
+            {
+                job.stop_reason = Some("marginal_cost_exceeded".into());
+            }
+        }
+        tx.execute(
+            "UPDATE jobs SET current_run_id = ?2, total_rounds = total_rounds + 1,
+             total_generated = total_generated + ?3, total_accepted = total_accepted + ?4,
+             total_cost = ?5, active_ms = ?6, stop_reason = ?7, updated_at = ?8 WHERE id = ?1",
+            params![
+                job.id,
+                round.run_id,
+                round.generated,
+                round.accepted,
+                job.total_cost.to_string(),
+                job.active_ms,
+                job.stop_reason,
+                now()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(job.stop_reason)
+    }
+
+    pub(crate) fn finish_child(&self, id: i64, active_ms: u64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE jobs SET current_pid = NULL, active_ms = max(active_ms, ?2),
+            updated_at = ?3 WHERE id = ?1",
+            params![id, active_ms, now()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn complete_wave(&self, id: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE jobs SET waves_completed = waves_completed + 1, current_run_id = NULL,
+            consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE id = ?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn record_failure(&self, id: i64, message: &str) -> Result<u64> {
+        Ok(self.lock().query_row(
+            "UPDATE jobs SET consecutive_failures = consecutive_failures + 1,
+            error_message = ?2, updated_at = ?3 WHERE id = ?1 RETURNING consecutive_failures",
+            params![id, message, now()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn stop_job(&self, id: i64, error: Option<&str>) -> Result<()> {
+        self.lock().execute(
+            "UPDATE jobs SET
+            status = CASE WHEN stop_reason = 'user_stopped' THEN 'cancelled'
+                WHEN stop_reason IS NOT NULL AND ?2 IS NULL THEN 'completed' ELSE 'failed' END,
+            current_pid = NULL, error_message = ?2, finished_at = ?3, updated_at = ?3
+            WHERE id = ?1 AND status = 'running'",
+            params![id, error, now()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn execution_state(&self, id: i64) -> Result<Job> {
+        find_job(&self.lock(), id)
+    }
+
+    pub fn metrics(
+        &self,
+        id: i64,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+        limit: u32,
+        offset: u64,
+    ) -> Result<Vec<RoundMetrics>> {
+        let db = self.lock();
+        find_job(&db, id)?;
+        many(
+            &db,
+            "SELECT * FROM mining_round_metrics WHERE job_id = ?1
+            AND (?2 IS NULL OR recorded_at >= ?2) AND (?3 IS NULL OR recorded_at <= ?3)
+            ORDER BY id DESC LIMIT ?4 OFFSET ?5",
+            params![
+                id,
+                from.map(timestamp),
+                to.map(timestamp),
+                limit.min(1000),
+                offset
+            ],
+            round_row,
+        )
+    }
+
+    pub fn get_source(&self, id: i64) -> Result<PricingSource> {
+        find_source(&self.lock(), id)
+    }
+
+    pub fn list_sources(&self) -> Result<Vec<PricingSource>> {
+        many(
+            &self.lock(),
+            "SELECT * FROM pricing_sources ORDER BY id",
+            [],
+            source_row,
+        )
+    }
+
+    pub fn create_source(&self, input: &PricingSourceInput) -> Result<PricingSource> {
+        validate_source(input)?;
+        let db = self.lock();
+        find_source(&db, insert_source(&db, input)?)
+    }
+
+    pub fn update_source(&self, id: i64, input: &PricingSourceInput) -> Result<PricingSource> {
+        validate_source(input)?;
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let previous = find_source(&tx, id)?;
+        tx.execute(
+            "UPDATE pricing_sources SET name = ?2, url = ?3, auto_sync_enabled = ?4,
+            sync_interval_secs = ?5, updated_at = ?6,
+            last_checked_at = CASE WHEN url = ?3 THEN last_checked_at END,
+            last_verified_at = CASE WHEN url = ?3 THEN last_verified_at END,
+            last_error = CASE WHEN url = ?3 THEN last_error END WHERE id = ?1",
+            params![
+                id,
+                input.name,
+                input.url,
+                input.auto_sync_enabled,
+                input.sync_interval_secs,
+                now()
+            ],
+        )?;
+        if previous.input.url != input.url {
+            supersede_pending(&tx, id, "pricing source URL changed")?;
+        }
+        let source = find_source(&tx, id)?;
+        tx.commit()?;
+        Ok(source)
+    }
+
+    pub fn delete_source(&self, id: i64) -> Result<()> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        supersede_pending(&tx, id, "pricing source deleted")?;
+        require_row(
+            tx.execute("DELETE FROM pricing_sources WHERE id = ?1", [id])?,
+            "pricing source",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_model(&self, model: &str) -> Result<ModelPricing> {
+        find_model(&self.lock(), model)
+    }
+
+    pub fn list_models(&self) -> Result<Vec<ModelPricing>> {
+        many(
+            &self.lock(),
+            "SELECT * FROM model_pricing ORDER BY model",
+            [],
+            model_row,
+        )
+    }
+
+    pub fn create_model(&self, schedule: &ModelPriceSchedule) -> Result<ModelPricing> {
+        schedule.validate()?;
+        let db = self.lock();
+        if model_exists(&db, &schedule.model)? {
+            return Err(JobsError::Conflict("pricing model already exists".into()));
+        }
+        write_model(&db, schedule, None)?;
+        find_model(&db, &schedule.model)
+    }
+
+    pub fn update_model(&self, model: &str, schedule: &ModelPriceSchedule) -> Result<ModelPricing> {
+        if model != schedule.model {
+            return Err(JobsError::Invalid(
+                "URL and body model names must match".into(),
+            ));
+        }
+        schedule.validate()?;
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let previous = find_model(&tx, model)?;
+        if previous.schedule.currency != schedule.currency {
+            ensure_model_idle(&tx, model)?;
+        }
+        write_model(&tx, schedule, previous.source_id)?;
+        let updated = find_model(&tx, model)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn delete_model(&self, model: &str) -> Result<()> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        ensure_model_idle(&tx, model)?;
+        require_row(
+            tx.execute("DELETE FROM model_pricing WHERE model = ?1", [model])?,
+            "pricing model",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn parser_settings(&self) -> Result<Option<ParserLlmConfig>> {
+        parser_settings(&self.lock())
+    }
+
+    pub fn set_parser_settings(&self, mut cfg: ParserLlmConfig) -> Result<ParserLlmConfig> {
+        validate_url(&cfg.endpoint)?;
+        if cfg.model.trim().is_empty() || cfg.api_key.trim().is_empty() {
+            return Err(JobsError::Invalid(
+                "parser model and API key are required".into(),
+            ));
+        }
+        let db = self.lock();
+        if let Some(existing) = parser_settings(&db)?
+            && cfg.api_key == existing.masked().api_key
+        {
+            cfg.api_key = existing.api_key;
+        }
+        if cfg.api_key.starts_with("sk-***") {
+            return Err(JobsError::Invalid("a parser API key is required".into()));
+        }
+        db.execute("INSERT INTO settings(key, value_json, updated_at) VALUES ('pricing_parser_llm', ?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![serde_json::to_string(&cfg)?, now()])?;
+        Ok(cfg.masked())
+    }
+
+    pub(crate) fn sync_error(&self, source: &PricingSource, error: &str) -> Result<()> {
+        self.lock().execute(
+            "UPDATE pricing_sources SET last_error = ?2, last_checked_at = ?3,
+            updated_at = ?3 WHERE id = ?1 AND url = ?4",
+            params![source.id, error, now(), source.input.url],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn record_check(
+        &self,
+        source: &PricingSource,
+        after: Vec<ModelPriceSchedule>,
+    ) -> Result<MaintenanceEvent> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let current = find_source(&tx, source.id)?;
+        if current.input.url != source.input.url {
+            return Err(JobsError::Conflict(
+                "pricing source URL changed during sync".into(),
+            ));
+        }
+        let before = source_schedules(&tx, source.id)?;
+        let diffs = diff_schedules(&before, &after);
+        let verified = diffs.is_empty();
+        supersede_pending(&tx, source.id, "new pricing check completed")?;
+        let checked_at = now();
+        tx.execute(
+            "UPDATE pricing_sources SET last_checked_at = ?2, updated_at = ?2, last_error = NULL,
+             last_verified_at = CASE WHEN ?3 THEN ?2 ELSE last_verified_at END WHERE id = ?1",
+            params![source.id, checked_at, verified],
+        )?;
+        let (event_type, status, title, summary) = if verified {
+            (
+                "pricing_check",
+                "verified",
+                "Pricing verified",
+                "Published pricing matches active schedules",
+            )
+        } else {
+            (
+                "pricing_change",
+                "pending",
+                "Pricing change",
+                "Published pricing differs from active schedules",
+            )
+        };
+        tx.execute("INSERT INTO maintenance_events(event_type, status, title, summary, source_id,
+            payload_json, created_at, resolved_at) VALUES (?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN ?7 END)",
+            params![event_type, status, title, summary, source.id,
+                serde_json::to_string(&EventPayload { before, after, diffs })?, checked_at, verified])?;
+        let event = find_event(&tx, tx.last_insert_rowid())?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    pub fn list_events(
+        &self,
+        status: Option<&str>,
+        limit: u32,
+        offset: u64,
+    ) -> Result<Vec<MaintenanceEvent>> {
+        if status.is_some_and(|value| {
+            !["pending", "verified", "approved", "rejected", "superseded"].contains(&value)
+        }) {
+            return Err(JobsError::Invalid(
+                "invalid maintenance event status".into(),
+            ));
+        }
+        many(
+            &self.lock(),
+            "SELECT * FROM maintenance_events WHERE (?1 IS NULL OR status = ?1)
+            ORDER BY id DESC LIMIT ?2 OFFSET ?3",
+            params![status, limit.min(1000), offset],
+            event_row,
+        )
+    }
+
+    pub fn pending_count(&self) -> Result<u64> {
+        Ok(self.lock().query_row(
+            "SELECT count(*) FROM maintenance_events WHERE status = 'pending'",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn approve_event(&self, id: i64) -> Result<MaintenanceEvent> {
+        self.resolve_event(id, true)
+    }
+
+    pub fn reject_event(&self, id: i64) -> Result<MaintenanceEvent> {
+        self.resolve_event(id, false)
+    }
+
+    fn resolve_event(&self, id: i64, approve: bool) -> Result<MaintenanceEvent> {
+        let mut db = self.lock();
+        let tx = db.transaction()?;
+        let event = find_event(&tx, id)?;
+        if event.status != "pending" {
+            return Err(JobsError::Conflict(
+                "maintenance event is already resolved".into(),
+            ));
+        }
+        if approve {
+            apply_event(&tx, &event)?;
+        }
+        tx.execute(
+            "UPDATE maintenance_events SET status = ?2, resolved_at = ?3 WHERE id = ?1",
+            params![id, if approve { "approved" } else { "rejected" }, now()],
+        )?;
+        let event = find_event(&tx, id)?;
+        tx.commit()?;
+        Ok(event)
+    }
+}
+
+fn path_text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| JobsError::Invalid("path must be UTF-8".into()))
+}
+
+fn require_row(changed: usize, resource: &'static str) -> Result<()> {
+    if changed == 0 {
+        Err(JobsError::NotFound(resource))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_url(url: &str) -> Result<()> {
+    let parsed = url.parse::<ureq::http::Uri>();
+    if !parsed.is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+    }) {
+        return Err(JobsError::Invalid(
+            "expected an HTTP or HTTPS URL without embedded credentials".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_source(input: &PricingSourceInput) -> Result<()> {
+    if input.name.trim().is_empty()
+        || input.sync_interval_secs == 0
+        || input.sync_interval_secs > i64::MAX as u64
+    {
+        return Err(JobsError::Invalid(
+            "source name and a positive sync interval are required".into(),
+        ));
+    }
+    validate_url(&input.url)
+}
+
+fn insert_source(db: &Connection, input: &PricingSourceInput) -> Result<i64> {
+    db.execute("INSERT INTO pricing_sources(name, url, auto_sync_enabled, sync_interval_secs, created_at, updated_at)
+        VALUES (?1,?2,?3,?4,?5,?5)",
+        params![input.name, input.url, input.auto_sync_enabled, input.sync_interval_secs, now()])?;
+    Ok(db.last_insert_rowid())
+}
+
+fn write_model(
+    db: &Connection,
+    schedule: &ModelPriceSchedule,
+    source_id: Option<i64>,
+) -> Result<()> {
+    db.execute("INSERT INTO model_pricing(model, source_id, currency, timezone_offset_minutes, tiers_json, updated_at)
+        VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(model) DO UPDATE SET
+        source_id = excluded.source_id, currency = excluded.currency, timezone_offset_minutes = excluded.timezone_offset_minutes,
+        tiers_json = excluded.tiers_json, updated_at = excluded.updated_at",
+        params![schedule.model, source_id, schedule.currency, schedule.timezone_offset_minutes,
+            serde_json::to_string(schedule)?, now()])?;
+    Ok(())
+}
+
+fn model_exists(db: &Connection, model: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM model_pricing WHERE model = ?1)",
+        [model],
+        |row| row.get(0),
+    )?)
+}
+
+fn ensure_model_idle(db: &Connection, model: &str) -> Result<()> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE pricing_model = ?1 AND status IN ('queued','running'))",
+        [model], |row| row.get(0))? {
+        return Err(JobsError::Conflict(format!("pricing model {model} is in use by a queued or running job")));
+    }
+    Ok(())
+}
+
+fn parser_settings(db: &Connection) -> Result<Option<ParserLlmConfig>> {
+    Ok(db
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'pricing_parser_llm'",
+            [],
+            |row| json_field(row, "value_json"),
+        )
+        .optional()?)
+}
+
+fn source_schedules(db: &Connection, id: i64) -> Result<Vec<ModelPriceSchedule>> {
+    many(
+        db,
+        "SELECT tiers_json FROM model_pricing WHERE source_id = ?1 ORDER BY model",
+        [id],
+        |row| json_field(row, "tiers_json"),
+    )
+}
+
+fn supersede_pending(tx: &Transaction<'_>, source_id: i64, note: &str) -> Result<()> {
+    tx.execute("UPDATE maintenance_events SET status = 'superseded', resolved_at = ?2, resolution_note = ?3
+        WHERE source_id = ?1 AND status = 'pending'", params![source_id, now(), note])?;
+    Ok(())
+}
+
+fn apply_event(tx: &Transaction<'_>, event: &MaintenanceEvent) -> Result<()> {
+    let source_id = event
+        .source_id
+        .ok_or(JobsError::NotFound("pricing source"))?;
+    let current = source_schedules(tx, source_id)?;
+    if !diff_schedules(&event.payload.before, &current).is_empty() {
+        return Err(JobsError::Conflict(
+            "active pricing changed since this check; sync again".into(),
+        ));
+    }
+    for before in &current {
+        if !event
+            .payload
+            .after
+            .iter()
+            .any(|after| after.model == before.model)
+        {
+            ensure_model_idle(tx, &before.model)?;
+            tx.execute(
+                "DELETE FROM model_pricing WHERE model = ?1",
+                [&before.model],
+            )?;
+        }
+    }
+    for after in &event.payload.after {
+        if !event
+            .payload
+            .diffs
+            .iter()
+            .any(|diff| diff.model == after.model)
+        {
+            continue;
+        }
+        let currency: Option<String> = tx
+            .query_row(
+                "SELECT currency FROM model_pricing WHERE model = ?1",
+                [&after.model],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if currency.is_some_and(|currency| currency != after.currency) {
+            ensure_model_idle(tx, &after.model)?;
+        }
+        write_model(tx, after, Some(source_id))?;
+    }
+    Ok(())
+}

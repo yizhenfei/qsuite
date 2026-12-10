@@ -1,0 +1,471 @@
+use axum::{
+    Json, Router,
+    extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
+    http::{StatusCode, request::Parts},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::{DateTime, Utc};
+use qsuite_jobs::{
+    CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, SubmitMiningJobRequest,
+};
+use qsuite_pricing::{ModelPriceSchedule, ParserLlmConfig};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
+use std::path::PathBuf;
+use tower::ServiceExt as _;
+use tower_http::services::{ServeDir, ServeFile};
+
+const SETUP: &str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>QSuite</title><h1>QSuite daemon is running</h1><p>Build the web console into <code>web/dist</code>, or set <code>--web-dir</code> to a compiled console. The API is available at <a href=\"/api/health\">/api/health</a>.</p></html>";
+
+pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
+    let api = Router::new()
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/status", get(status))
+        .route("/jobs", get(list_jobs).post(submit_job))
+        .route("/jobs/{id}", get(get_job))
+        .route("/jobs/{id}/metrics", get(metrics))
+        .route("/jobs/{id}/cancel", post(cancel))
+        .route("/jobs/{id}/logs", get(logs))
+        .route("/settings/pricing-parser", get(get_parser).put(put_parser))
+        .route("/pricing/sources", get(list_sources).post(create_source))
+        .route(
+            "/pricing/sources/{id}",
+            get(get_source).put(update_source).delete(delete_source),
+        )
+        .route("/pricing/sources/{id}/sync", post(sync_source))
+        .route("/pricing/models", get(list_models).post(create_model))
+        .route(
+            "/pricing/models/{model}",
+            get(get_model).put(update_model).delete(delete_model),
+        )
+        .route("/maintenance/events", get(list_events))
+        .route("/maintenance/events/{id}/approve", post(approve_event))
+        .route("/maintenance/events/{id}/reject", post(reject_event))
+        .method_not_allowed_fallback(|| async {
+            ApiError(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "method not allowed".into(),
+            )
+        })
+        .fallback(|| async { ApiError::from(JobsError::NotFound("API route")) })
+        .with_state(manager);
+
+    let index = web_dir.join("index.html");
+    let fallback = get(move |request: Request| {
+        let index = index.clone();
+        async move {
+            if tokio::fs::metadata(&index)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
+                ServeFile::new(index)
+                    .oneshot(request)
+                    .await
+                    .expect("infallible static service")
+                    .into_response()
+            } else {
+                Html(SETUP).into_response()
+            }
+        }
+    });
+    Router::new()
+        .nest("/api", api)
+        .fallback_service(ServeDir::new(web_dir).fallback(fallback))
+}
+
+struct ApiError(StatusCode, &'static str, String);
+
+impl From<JobsError> for ApiError {
+    fn from(error: JobsError) -> Self {
+        let (status, code) = match &error {
+            JobsError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+            JobsError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            JobsError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            JobsError::External(_)
+            | JobsError::Pricing(
+                qsuite_pricing::PricingError::Fetch(_) | qsuite_pricing::PricingError::Llm(_),
+            ) => (StatusCode::BAD_GATEWAY, "external_error"),
+            JobsError::Pricing(qsuite_pricing::PricingError::Invalid(_)) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "invalid_pricing")
+            }
+            JobsError::Database(_) | JobsError::Io(_) | JobsError::Json(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+            }
+        };
+        let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
+            eprintln!("qsuited API: {error}");
+            "internal service error".into()
+        } else {
+            error.to_string()
+        };
+        Self(status, code, message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(json!({"error": {"code": self.1, "message": self.2}})),
+        )
+            .into_response()
+    }
+}
+
+struct ApiJson<T>(T);
+struct ApiQuery<T>(T);
+struct ApiPath<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        Json::<T>::from_request(request, state)
+            .await
+            .map(|Json(body)| Self(body))
+            .map_err(|error| {
+                ApiError(
+                    error.status(),
+                    "invalid_json",
+                    "invalid JSON request body".into(),
+                )
+            })
+    }
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for ApiQuery<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        Query::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Query(query)| Self(query))
+            .map_err(|error| ApiError(error.status(), "invalid_query", error.body_text()))
+    }
+}
+
+impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ApiPath<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        Path::<T>::from_request_parts(parts, state)
+            .await
+            .map(|Path(path)| Self(path))
+            .map_err(|error| ApiError(error.status(), "invalid_path", error.body_text()))
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> qsuite_jobs::Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| {
+            eprintln!("qsuited API task: {error}");
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "internal service error".into(),
+            )
+        })?
+        .map_err(Into::into)
+}
+
+fn default_limit() -> u32 {
+    100
+}
+fn log_limit() -> u64 {
+    16 * 1024
+}
+
+#[derive(Deserialize)]
+struct JobsQuery {
+    status: Option<JobStatus>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u64,
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    status: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u64,
+}
+
+#[derive(Deserialize)]
+struct MetricsQuery {
+    #[serde(alias = "start", alias = "start_at")]
+    from: Option<DateTime<Utc>>,
+    #[serde(alias = "end", alias = "end_at")]
+    to: Option<DateTime<Utc>>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u64,
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    #[serde(default)]
+    offset: u64,
+    #[serde(default = "log_limit")]
+    limit: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SubmitBody {
+    Nested {
+        title: Option<String>,
+        config_toml: Option<String>,
+        config_path: Option<PathBuf>,
+        cost_policy: CostPolicy,
+    },
+    Flat(SubmitMiningJobRequest),
+}
+
+async fn status(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(move || manager.status()).await?))
+}
+
+async fn list_jobs(
+    State(manager): State<JobManager>,
+    ApiQuery(query): ApiQuery<JobsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || {
+            manager
+                .store()
+                .list_jobs(query.status, query.limit, query.offset)
+        })
+        .await?,
+    ))
+}
+
+async fn submit_job(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<SubmitBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let req = match body {
+        SubmitBody::Nested {
+            title,
+            config_toml,
+            config_path,
+            cost_policy,
+        } => SubmitMiningJobRequest {
+            title,
+            config_toml,
+            config_path,
+            cost_policy,
+        },
+        SubmitBody::Flat(req) => req,
+    };
+    let job = blocking(move || manager.submit_mining_job(req)).await?;
+    Ok((StatusCode::CREATED, Json(job)))
+}
+
+async fn get_job(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    #[derive(serde::Serialize)]
+    struct Detail {
+        #[serde(flatten)]
+        job: qsuite_jobs::Job,
+        config_toml: Option<String>,
+    }
+    Ok(Json(
+        blocking(move || {
+            let job = manager.store().get_job(id)?;
+            let config_toml = manager.public_mining_config(&job);
+            Ok(Detail { job, config_toml })
+        })
+        .await?,
+    ))
+}
+
+async fn metrics(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+    ApiQuery(query): ApiQuery<MetricsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if query.from.zip(query.to).is_some_and(|(from, to)| from > to) {
+        return Err(JobsError::Invalid("metrics start time follows end time".into()).into());
+    }
+    Ok(Json(
+        blocking(move || {
+            manager
+                .store()
+                .metrics(id, query.from, query.to, query.limit, query.offset)
+        })
+        .await?,
+    ))
+}
+
+async fn cancel(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(move || manager.cancel_job(id)).await?))
+}
+
+async fn logs(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+    ApiQuery(query): ApiQuery<LogQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        manager.read_logs(id, query.offset, query.limit).await?,
+    ))
+}
+
+async fn get_parser(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || {
+            Ok(manager
+                .store()
+                .parser_settings()?
+                .map(|settings| settings.masked()))
+        })
+        .await?,
+    ))
+}
+
+async fn put_parser(
+    State(manager): State<JobManager>,
+    ApiJson(cfg): ApiJson<ParserLlmConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().set_parser_settings(cfg)).await?,
+    ))
+}
+
+async fn list_sources(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().list_sources()).await?,
+    ))
+}
+
+async fn get_source(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().get_source(id)).await?,
+    ))
+}
+
+async fn create_source(
+    State(manager): State<JobManager>,
+    ApiJson(input): ApiJson<PricingSourceInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(blocking(move || manager.store().create_source(&input)).await?),
+    ))
+}
+
+async fn update_source(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(input): ApiJson<PricingSourceInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().update_source(id, &input)).await?,
+    ))
+}
+
+async fn delete_source(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    blocking(move || manager.store().delete_source(id)).await?;
+    Ok(Json(json!({"id": id, "deleted": true})))
+}
+
+async fn sync_source(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(manager.sync_pricing_source(id).await?))
+}
+
+async fn list_models(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(move || manager.store().list_models()).await?))
+}
+
+async fn get_model(
+    State(manager): State<JobManager>,
+    ApiPath(model): ApiPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().get_model(&model)).await?,
+    ))
+}
+
+async fn create_model(
+    State(manager): State<JobManager>,
+    ApiJson(schedule): ApiJson<ModelPriceSchedule>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(blocking(move || manager.store().create_model(&schedule)).await?),
+    ))
+}
+
+async fn update_model(
+    State(manager): State<JobManager>,
+    ApiPath(model): ApiPath<String>,
+    ApiJson(schedule): ApiJson<ModelPriceSchedule>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().update_model(&model, &schedule)).await?,
+    ))
+}
+
+async fn delete_model(
+    State(manager): State<JobManager>,
+    ApiPath(model): ApiPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let deleted = model.clone();
+    blocking(move || manager.store().delete_model(&model)).await?;
+    Ok(Json(json!({"model": deleted, "deleted": true})))
+}
+
+async fn list_events(
+    State(manager): State<JobManager>,
+    ApiQuery(query): ApiQuery<EventsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || {
+            manager
+                .store()
+                .list_events(query.status.as_deref(), query.limit, query.offset)
+        })
+        .await?,
+    ))
+}
+
+async fn approve_event(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().approve_event(id)).await?,
+    ))
+}
+
+async fn reject_event(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().reject_event(id)).await?,
+    ))
+}

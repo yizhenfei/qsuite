@@ -1,0 +1,25 @@
+[package]
+name = "qsuite-jobs"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+qsuite-core.workspace = true
+qsuite-llm.workspace = true
+qsuite-pricing.workspace = true
+qsuite-store.workspace = true
+rusqlite.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml = { workspace = true, features = ["display"] }
+ureq.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

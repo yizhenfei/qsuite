@@ -1,5 +1,9 @@
 /target/
+/web/node_modules/
+/web/dist/
 .DS_Store
 qsuite.db
 qsuite.db-shm
 qsuite.db-wal
+qsuited.toml
+.qsuited/
