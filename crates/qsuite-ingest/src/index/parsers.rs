@@ -78,18 +78,29 @@ pub fn parse_csindex_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, Ingest
         let close = decimal(&r["close"])?;
         let change = &r["change"];
         let amount = &r["tradingValue"];
+        let opt_price = |v: &Value| {
+            if v.is_null() {
+                Ok(Decimal::ZERO)
+            } else {
+                decimal(v)
+            }
+        };
         Ok(RawIndexBar {
             trade_date: date(&r["tradeDate"])?,
-            open: decimal(&r["open"])?,
+            open: opt_price(&r["open"])?,
             close,
-            high: decimal(&r["high"])?,
-            low: decimal(&r["low"])?,
+            high: opt_price(&r["high"])?,
+            low: opt_price(&r["low"])?,
             pre_close: if change.is_null() {
                 None
             } else {
                 previous(close, decimal(change)?)
             },
-            volume: volume(&r["tradingVol"], 1)?,
+            volume: if r["tradingVol"].is_null() {
+                -1
+            } else {
+                volume(&r["tradingVol"], 1)?
+            },
             amount: (!amount.is_null())
                 .then(|| scaled(amount, 100_000_000))
                 .transpose()?,

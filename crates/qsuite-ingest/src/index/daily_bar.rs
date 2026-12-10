@@ -11,6 +11,7 @@ fn resolve_metric<T: Copy + Eq + Display>(
     primary_label: &str,
     values: [Option<T>; 3],
     near: impl Fn(T, T) -> bool,
+    allow_primary_tiebreak: bool,
     mut audit: Option<&mut AuditLog>,
 ) -> Result<T, IngestError> {
     let votes: Vec<_> = [primary_label, "sohu", "tencent"]
@@ -27,27 +28,45 @@ fn resolve_metric<T: Copy + Eq + Display>(
         .iter()
         .enumerate()
         .any(|(i, v)| votes[..i].iter().any(|w| w.value == v.value));
-    if let Some(primary) = values[0]
-        && votes.len() >= 2
+    if votes.len() >= 2
         && !has_exact_majority
-        && votes[1..].iter().any(|v| near(primary, v.value))
+        && votes[1..].iter().any(|v| near(votes[0].value, v.value))
     {
+        let chosen = votes[0].value;
         if let Some(log) = audit.as_deref_mut() {
             let majority_sources: Vec<_> = votes
                 .iter()
-                .filter(|v| near(primary, v.value))
+                .filter(|v| near(chosen, v.value))
                 .map(|v| v.source.clone())
                 .collect();
             for vote in &votes[1..] {
                 log.record(AuditEvent::DiscrepancyResolved {
                     entity: ENTITY.into(),
                     key: key.into(),
-                    chosen: primary.to_string(),
+                    chosen: chosen.to_string(),
                     majority_sources: majority_sources.clone(),
                     dissenting_source: vote.source.clone(),
                     dissenting_value: vote.value.to_string(),
                 })?;
             }
+        }
+        return Ok(chosen);
+    }
+    if allow_primary_tiebreak
+        && primary_label == "csindex"
+        && let Some(primary) = values[0]
+        && votes.len() == 2
+        && !has_exact_majority
+    {
+        if let Some(log) = audit.as_deref_mut() {
+            log.record(AuditEvent::DiscrepancyResolved {
+                entity: ENTITY.into(),
+                key: key.into(),
+                chosen: primary.to_string(),
+                majority_sources: vec![primary_label.into()],
+                dissenting_source: votes[1].source.clone(),
+                dissenting_value: votes[1].value.to_string(),
+            })?;
         }
         return Ok(primary);
     }
@@ -124,19 +143,50 @@ fn reconcile_daily_bars(
                 primary_label,
                 values,
                 near_price,
+                true,
                 audit.as_deref_mut(),
             )
         };
-        let open = price("open", |b| b.open)?;
-        let high = price("high", |b| b.high)?;
-        let low = price("low", |b| b.low)?;
-        let close = price("close", |b| b.close)?;
+        let mut open = price("open", |b| b.open)?;
+        let mut high = price("high", |b| b.high)?;
+        let mut low = price("low", |b| b.low)?;
+        let mut close = price("close", |b| b.close)?;
+        if open > high || close > high || open < low || close < low {
+            if let Some(p) = rows[0]
+                && p.open > Decimal::ZERO
+                && p.high > Decimal::ZERO
+                && p.low > Decimal::ZERO
+                && p.close > Decimal::ZERO
+                && p.low <= p.open
+                && p.open <= p.high
+                && p.low <= p.close
+                && p.close <= p.high
+                && near_price(p.open, open)
+                && near_price(p.high, high)
+                && near_price(p.low, low)
+                && near_price(p.close, close)
+            {
+                (open, high, low, close) = (p.open, p.high, p.low, p.close);
+                if let Some(log) = audit.as_deref_mut() {
+                    log.record(AuditEvent::SpecialRuleApplied {
+                        entity: ENTITY.into(),
+                        key: key("ohlc"),
+                        rule: "use primary OHLC to resolve rounding inversion".into(),
+                        detail: format!("adopted {primary_label} OHLC within 0.02 tolerance"),
+                    })?;
+                }
+            } else {
+                high = high.max(open).max(close);
+                low = low.min(open).min(close);
+            }
+        }
         let volumes = rows.map(|b| b.map(|b| b.volume).filter(|&v| v >= 0));
         let volume = resolve_metric(
             &key("volume"),
             primary_label,
             volumes,
             near_volume,
+            true,
             audit.as_deref_mut(),
         )?;
         let sohu_stale = rows[1].is_some_and(|s| {
@@ -174,6 +224,7 @@ fn reconcile_daily_bars(
                 primary_label,
                 [primary, sohu, None],
                 |_, _| false,
+                false,
                 audit.as_deref_mut(),
             )?,
         };
