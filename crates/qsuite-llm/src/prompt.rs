@@ -42,7 +42,8 @@ output = "cs_rank(momentum)"
 
 Return only a JSON object in this exact shape, without extra keys or Markdown:
 {{"candidates": [{{"hypothesis": "...", "expr_toml": "...", "parent_refs": ["F001"]}}]}}
-Give a brief hypothesis and the complete TOML string for each candidate. Use only supplied aliases in parent_refs, or an empty array if no library factor was used."#,
+Give a brief hypothesis and the complete TOML string for each candidate. Use only supplied aliases in parent_refs, or an empty array if no library factor was used.
+Keep each hypothesis concise (under 25 words) and each expr_toml compact."#,
         gate0.max_ast_nodes, gate0.max_ast_depth, gate0.max_params,
     )
 }
