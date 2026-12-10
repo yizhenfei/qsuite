@@ -11,6 +11,7 @@ members = [
     "crates/qsuite-backtest",
     "crates/qsuite-backtest-store",
     "crates/qsuite-plugin-loader",
+    "crates/qsuite-llm",
     "bins/qdata",
     "bins/qfactor",
     "bins/qbacktest",
@@ -52,6 +53,7 @@ qsuite-strategy-sdk = { path = "crates/qsuite-strategy-sdk" }
 qsuite-backtest = { path = "crates/qsuite-backtest" }
 qsuite-backtest-store = { path = "crates/qsuite-backtest-store" }
 qsuite-plugin-loader = { path = "crates/qsuite-plugin-loader" }
+qsuite-llm = { path = "crates/qsuite-llm" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

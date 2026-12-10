@@ -1,4 +1,6 @@
 mod capabilities;
+mod dedup;
+mod mine;
 mod report;
 use clap::{
     Args, Parser, Subcommand,
@@ -70,6 +72,8 @@ enum Command {
         source: FactorSource,
     },
     Eval(EvalArgs),
+    Dedup(dedup::DedupArgs),
+    Mine(mine::MineArgs),
     List {
         #[arg(long)]
         status: Option<FactorStatus>,
@@ -222,7 +226,7 @@ pub fn run_with_io<R: Read, W: Write, E: Write>(
             return 1;
         }
     };
-    match execute(cli, stdin, stdin_is_tty, stdout) {
+    match execute(cli, stdin, stdin_is_tty, stdout, stderr) {
         Ok(()) => 0,
         Err(Failure(code, message)) => {
             let _ = writeln!(stderr, "{message}");
@@ -239,7 +243,13 @@ fn resolve_db_path(db_dir: &Path) -> PathBuf {
     }
 }
 
-fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Result<(), Failure> {
+fn execute(
+    cli: Cli,
+    stdin: &mut dyn Read,
+    tty: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Failure> {
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
     match cli.command {
         Command::Check {
@@ -278,6 +288,21 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 })?;
             report::record(out, &factor)?;
         }
+        Command::Dedup(args) => dedup::run(
+            args,
+            &FactorStore::new(resolve_db_path(&cli.db)),
+            &DataStore::new(cli.data_root),
+            stdin,
+            tty,
+            out,
+        )?,
+        Command::Mine(args) => mine::run(
+            args,
+            &DataStore::new(cli.data_root),
+            &FactorStore::new(resolve_db_path(&cli.db)),
+            out,
+            err,
+        )?,
         Command::Eval(a) => {
             let started = Instant::now();
             let config = EvalConfig {

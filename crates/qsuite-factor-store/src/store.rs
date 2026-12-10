@@ -7,6 +7,8 @@ use std::{
 };
 
 mod eval;
+mod fingerprint;
+pub(crate) mod mining;
 
 #[derive(Debug, Clone)]
 pub struct FactorStore {
@@ -27,25 +29,12 @@ fn version(conn: &Connection) -> Result<i32> {
     }
     Ok(found)
 }
-fn ensure_factor_evals_benchmark_column(conn: &mut Connection) -> Result<()> {
-    let has_benchmark = |conn: &Connection| {
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('factor_evals') WHERE name='benchmark')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-    };
-    if !has_benchmark(conn)? {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !has_benchmark(&tx)? {
-            tx.execute(
-                "ALTER TABLE factor_evals ADD COLUMN benchmark TEXT NOT NULL DEFAULT '000300.SH'",
-                [],
-            )?;
-        }
-        tx.commit()?;
-    }
-    Ok(())
+fn has_benchmark_column(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('factor_evals') WHERE name='benchmark')",
+        [],
+        |row| row.get(0),
+    )
 }
 fn resolve(conn: &Connection, raw: &str) -> Result<i64> {
     let id = match TargetRef::parse(raw)? {
@@ -74,9 +63,9 @@ fn record(conn: &Connection, id: i64) -> Result<FactorRecord> {
         description: r.get("description")?,
         expr_toml: r.get("expr_toml")?,
         expr_hash: r.get("expr_hash")?,
-        status: stored_enum(r.get("status")?)?,
+        status: parse_stored(r.get("status")?)?,
         status_note: r.get("status_note")?,
-        source: stored_enum(r.get("source")?)?,
+        source: parse_stored(r.get("source")?)?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         parent_ids: parents
@@ -84,10 +73,13 @@ fn record(conn: &Connection, id: i64) -> Result<FactorRecord> {
             .collect::<rusqlite::Result<_>>()?,
     })
 }
-fn stored_enum<T: std::str::FromStr<Err = FactorStoreError>>(value: String) -> Result<T> {
+fn parse_stored<T: std::str::FromStr>(value: String) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
     value
-        .parse()
-        .map_err(|e: FactorStoreError| FactorStoreError::Storage(e.to_string()))
+        .parse::<T>()
+        .map_err(|e| FactorStoreError::Storage(e.to_string()))
 }
 fn check_name(conn: &Connection, name: Option<&str>, skip: i64) -> Result<()> {
     if let Some(name) = name
@@ -121,15 +113,25 @@ impl FactorStore {
         conn.execute_batch(
             "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
         )?;
-        if version(&conn)? == 0 {
+        if version(&conn)? < CURRENT_DB_VERSION || !has_benchmark_column(&conn)? {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if version(&tx)? == 0 {
+            let v = version(&tx)?;
+            if v == 0 {
                 tx.execute_batch(include_str!("schema.sql"))?;
+            }
+            if v < CURRENT_DB_VERSION {
+                tx.execute_batch(include_str!("schema_v2.sql"))?;
+                tx.execute_batch(include_str!("schema_v3.sql"))?;
                 tx.pragma_update(None, "user_version", CURRENT_DB_VERSION)?;
+            }
+            if !has_benchmark_column(&tx)? {
+                tx.execute(
+                    "ALTER TABLE factor_evals ADD COLUMN benchmark TEXT NOT NULL DEFAULT '000300.SH'",
+                    [],
+                )?;
             }
             tx.commit()?;
         }
-        ensure_factor_evals_benchmark_column(&mut conn)?;
         Ok(conn)
     }
     fn open_ro_if_exists(&self) -> Result<Option<Connection>> {

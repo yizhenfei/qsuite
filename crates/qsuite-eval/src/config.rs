@@ -97,12 +97,15 @@ impl EvalConfig {
         }
     }
     pub fn resolved_benchmark(&self) -> SecurityId {
-        self.benchmark.unwrap_or_else(|| match self.universe {
+        self.benchmark.unwrap_or_else(|| self.default_benchmark())
+    }
+    pub(crate) fn default_benchmark(&self) -> SecurityId {
+        match self.universe {
             UniverseSpec::Index(id) => id,
             _ => qsuite_factor::DEFAULT_BENCHMARK_INDEX
                 .parse()
                 .expect("valid default benchmark"),
-        })
+        }
     }
     pub(crate) fn mode(&self) -> Result<NeutralizeMode, EvalError> {
         let mode = self

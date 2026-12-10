@@ -1046,6 +1046,7 @@ dependencies = [
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-store",
+ "qsuite-llm",
  "qsuite-store",
  "serde",
  "serde_json",
@@ -1115,6 +1116,7 @@ name = "qsuite-factor-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "flate2",
  "qsuite-core",
  "qsuite-eval",
  "qsuite-factor",
@@ -1140,6 +1142,24 @@ dependencies = [
  "toml",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "qsuite-llm"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "log",
+ "qsuite-core",
+ "qsuite-eval",
+ "qsuite-factor",
+ "qsuite-factor-store",
+ "qsuite-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+ "ureq",
 ]
 
 [[package]]

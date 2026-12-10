@@ -8,6 +8,22 @@ fn formula(expr: &str) -> FactorSpec {
 }
 
 #[test]
+fn builtin_typing_metadata_matches_the_typechecker() {
+    for &field in BuiltinField::ALL {
+        let spec = FactorSpec::parse_toml(&format!(
+            "[steps]\nvalue = '{}'\noutput = 'close'",
+            field.as_str()
+        ))
+        .unwrap();
+        let checked = check_factor(&spec).unwrap();
+        assert_eq!(field.expr_type(), checked.step_types[0].1, "{field:?}");
+    }
+    for &op in Op::ALL {
+        assert!(!op.type_rule().trim().is_empty(), "{op:?}");
+    }
+}
+
+#[test]
 fn reject_incompatible_units_shapes_and_windows() {
     // A valid, independent output prevents final-output validation from hiding
     // a missed error in the expression under test.
