@@ -8,11 +8,12 @@ use std::{collections::BTreeMap, fmt::Display};
 
 fn resolve_metric<T: Copy + Eq + Display>(
     key: &str,
+    primary_label: &str,
     values: [Option<T>; 3],
     near: impl Fn(T, T) -> bool,
     mut audit: Option<&mut AuditLog>,
 ) -> Result<T, IngestError> {
-    let votes: Vec<_> = ["csindex", "sohu", "tencent"]
+    let votes: Vec<_> = [primary_label, "sohu", "tencent"]
         .into_iter()
         .zip(values)
         .filter_map(|(source, v)| {
@@ -26,29 +27,29 @@ fn resolve_metric<T: Copy + Eq + Display>(
         .iter()
         .enumerate()
         .any(|(i, v)| votes[..i].iter().any(|w| w.value == v.value));
-    if let Some(cs) = values[0]
+    if let Some(primary) = values[0]
         && votes.len() >= 2
         && !has_exact_majority
-        && votes[1..].iter().any(|v| near(cs, v.value))
+        && votes[1..].iter().any(|v| near(primary, v.value))
     {
         if let Some(log) = audit.as_deref_mut() {
             let majority_sources: Vec<_> = votes
                 .iter()
-                .filter(|v| near(cs, v.value))
+                .filter(|v| near(primary, v.value))
                 .map(|v| v.source.clone())
                 .collect();
             for vote in &votes[1..] {
                 log.record(AuditEvent::DiscrepancyResolved {
                     entity: ENTITY.into(),
                     key: key.into(),
-                    chosen: cs.to_string(),
+                    chosen: primary.to_string(),
                     majority_sources: majority_sources.clone(),
                     dissenting_source: vote.source.clone(),
                     dissenting_value: vote.value.to_string(),
                 })?;
             }
         }
-        return Ok(cs);
+        return Ok(primary);
     }
     let policy = if votes.len() == 1 {
         QuorumPolicy::AllowSingleFallback
@@ -65,13 +66,40 @@ pub fn reconcile_index_daily_bars(
     list_date: TradeDate,
     delist_date: Option<TradeDate>,
     calendar: &TradingCalendar,
-    csindex: &[RawIndexBar],
+    primary: &[RawIndexBar],
     sohu: &[RawIndexBar],
     tencent: &[RawIndexBar],
     cutoff_date: TradeDate,
+    audit: Option<&mut AuditLog>,
+) -> Result<Vec<IndexDailyBar>, IngestError> {
+    let label = match primary_daily_source(index_id) {
+        IndexDailySource::CsIndex => "csindex",
+        IndexDailySource::EastMoney => "eastmoney",
+    };
+    reconcile_daily_bars(
+        index_id,
+        list_date,
+        delist_date,
+        calendar,
+        label,
+        [primary, sohu, tencent],
+        cutoff_date,
+        audit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_daily_bars(
+    index_id: SecurityId,
+    list_date: TradeDate,
+    delist_date: Option<TradeDate>,
+    calendar: &TradingCalendar,
+    primary_label: &str,
+    sources: [&[RawIndexBar]; 3],
+    cutoff_date: TradeDate,
     mut audit: Option<&mut AuditLog>,
 ) -> Result<Vec<IndexDailyBar>, IngestError> {
-    let maps = [csindex, sohu, tencent].map(|rows| {
+    let maps = sources.map(|rows| {
         rows.iter()
             .map(|b| (b.trade_date, b))
             .collect::<BTreeMap<_, _>>()
@@ -91,23 +119,36 @@ pub fn reconcile_index_daily_bars(
         let near_volume = |a: i64, b| a.abs_diff(b) <= a.unsigned_abs().max(1_000_000) / 1000;
         let mut price = |field, get: fn(&RawIndexBar) -> Decimal| {
             let values = rows.map(|b| b.map(get).filter(|&v| v > Decimal::ZERO));
-            resolve_metric(&key(field), values, near_price, audit.as_deref_mut())
+            resolve_metric(
+                &key(field),
+                primary_label,
+                values,
+                near_price,
+                audit.as_deref_mut(),
+            )
         };
         let open = price("open", |b| b.open)?;
         let high = price("high", |b| b.high)?;
         let low = price("low", |b| b.low)?;
         let close = price("close", |b| b.close)?;
         let volumes = rows.map(|b| b.map(|b| b.volume).filter(|&v| v >= 0));
-        let volume = resolve_metric(&key("volume"), volumes, near_volume, audit.as_deref_mut())?;
+        let volume = resolve_metric(
+            &key("volume"),
+            primary_label,
+            volumes,
+            near_volume,
+            audit.as_deref_mut(),
+        )?;
         let sohu_stale = rows[1].is_some_and(|s| {
             s.close
                 .checked_sub(close)
                 .is_some_and(|d| d.abs() > Decimal::new(2, 2))
                 || (s.volume >= 0 && !near_volume(volume, s.volume))
         });
-        let [cs, sohu, _] = rows.map(|b| b.and_then(|b| b.amount).filter(|&v| v >= Decimal::ZERO));
+        let [primary, sohu, _] =
+            rows.map(|b| b.and_then(|b| b.amount).filter(|&v| v >= Decimal::ZERO));
         let amount_key = key("amount");
-        let amount = match (cs, sohu) {
+        let amount = match (primary, sohu) {
             (Some(a), Some(b)) if !sohu_stale && (a - b).abs() <= Decimal::from(100_000_000) => b,
             (Some(a), Some(b))
                 if sohu_stale
@@ -121,7 +162,7 @@ pub fn reconcile_index_daily_bars(
                         entity: ENTITY.into(),
                         key: amount_key,
                         chosen: a.to_string(),
-                        majority_sources: vec!["csindex".into()],
+                        majority_sources: vec![primary_label.into()],
                         dissenting_source: "sohu".into(),
                         dissenting_value: b.to_string(),
                     })?;
@@ -130,7 +171,8 @@ pub fn reconcile_index_daily_bars(
             }
             _ => resolve_metric(
                 &amount_key,
-                [cs, sohu, None],
+                primary_label,
+                [primary, sohu, None],
                 |_, _| false,
                 audit.as_deref_mut(),
             )?,
@@ -188,7 +230,16 @@ pub fn prepare_index_daily_bars_with_refs(
     let mut bars = Vec::new();
     for sec in indices.filter(|s| s.list_date <= cutoff_date) {
         let id = sec.security_id;
-        let cs = parse_csindex_daily_bars(&read(index_csindex_rel(id))?)?;
+        let (label, primary) = match primary_daily_source(id) {
+            IndexDailySource::CsIndex => (
+                "csindex",
+                read_csindex_chunks(&cache, id, sec.list_date, cutoff_date)?,
+            ),
+            IndexDailySource::EastMoney => (
+                "eastmoney",
+                parse_eastmoney_index_daily_bars(&read(index_eastmoney_rel(id))?)?,
+            ),
+        };
         let mut sohu = Vec::new();
         let mut tencent = Vec::new();
         for year in sec.list_date.year()..=cutoff_date.year() {
@@ -197,14 +248,13 @@ pub fn prepare_index_daily_bars_with_refs(
             let tencent_bytes = read(index_tencent_year_rel(id, year))?;
             tencent.extend(parse_tencent_index_daily_bars(id, &tencent_bytes)?);
         }
-        bars.extend(reconcile_index_daily_bars(
+        bars.extend(reconcile_daily_bars(
             id,
             sec.list_date,
             sec.delist_date,
             calendar,
-            &cs,
-            &sohu,
-            &tencent,
+            label,
+            [&primary, &sohu, &tencent],
             cutoff_date,
             audit.as_deref_mut(),
         )?);
@@ -212,6 +262,38 @@ pub fn prepare_index_daily_bars_with_refs(
     bars.sort_by_key(|b| (b.index_id, b.trade_date));
     Ok(bars)
 }
+
+fn read_csindex_chunks(
+    cache: &RawCache,
+    id: SecurityId,
+    list_date: TradeDate,
+    cutoff_date: TradeDate,
+) -> Result<Vec<RawIndexBar>, IngestError> {
+    let legacy_rel = index_csindex_rel(id);
+    let mut legacy = None;
+    let mut rows = Vec::new();
+    for (start, end) in csindex_chunk_ranges(list_date, cutoff_date) {
+        let rel = index_csindex_chunk_rel(id, start, end);
+        if !cache.data_path(&rel).try_exists()? && cache.data_path(&legacy_rel).try_exists()? {
+            let legacy_rows = match &legacy {
+                Some(rows) => rows,
+                None => legacy.insert(parse_csindex_daily_bars(
+                    &cache.read_verified(&legacy_rel)?.0,
+                )?),
+            };
+            rows.extend(legacy_rows.iter().copied().filter(|bar| {
+                let year = bar.trade_date.year();
+                (start == list_date.year() || year >= start) && year <= end
+            }));
+        } else {
+            rows.extend(parse_csindex_daily_bars(&cache.read_verified(&rel)?.0)?);
+        }
+    }
+    rows.sort_by_key(|bar| bar.trade_date);
+    rows.dedup_by_key(|bar| bar.trade_date);
+    Ok(rows)
+}
+
 pub fn build_index_daily_bars(
     store: &DataStore,
     cutoff_date: TradeDate,

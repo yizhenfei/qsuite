@@ -249,12 +249,25 @@ fn offline_v1_lifecycle() {
         && a.cum_adj_factor.scale() == 10));
     let index_bars = store.read_index_daily_bar().unwrap();
     assert_eq!(index_bars.last().unwrap().trade_date, date("2026-12-31"));
-    assert!(
-        index_bars
+    for spec in qsuite_ingest::BROAD_INDICES {
+        let actual: Vec<_> = index_bars
             .iter()
-            .all(|b| b.index_id.to_string() == "000300.SH" && b.close == 100.into())
-    );
+            .filter(|b| b.index_id == spec.security_id())
+            .map(|b| (b.trade_date, b.close))
+            .collect();
+        let expected: Vec<_> = sources::DAYS
+            .iter()
+            .filter(|&&d| d >= spec.list_date && d <= "2026-12-31")
+            .map(|d| (date(d), 100.into()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
     let members = store.read_index_constituent().unwrap();
+    assert!(
+        members
+            .iter()
+            .all(|row| row.index_id.to_string() == "000300.SH")
+    );
     let active = |day: &str| {
         members
             .iter()

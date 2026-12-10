@@ -197,8 +197,8 @@ impl HttpTransport for Sources {
                     &["SHH", "600002", "20250908"],
                 ]),
             });
-        } else if url.contains("index-perf?indexCode=000300") {
-            json!({"code":"200","data":DAYS.iter().filter(|d|**d>="2005-04-08").map(|d|json!({"tradeDate":d.replace('-',""),"open":100,"high":100,"low":100,"close":100,"change":0,"tradingVol":100,"tradingValue":"0.0001"})).collect::<Vec<_>>()}).to_string()
+        } else if let Some(response) = index::daily_response(url, headers, DAYS) {
+            return Ok(response);
         } else if url.contains("000300") || url.contains("queryAnnouncementById") {
             return index::IndexSources.get(url, headers);
         } else if let Some(rest) =

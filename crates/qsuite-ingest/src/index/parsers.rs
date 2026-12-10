@@ -21,13 +21,17 @@ pub struct RawIndexBar {
 pub(crate) fn decimal(value: &Value) -> Result<Decimal, IngestError> {
     let s = match value {
         Value::Number(n) => n.to_string(),
-        Value::String(s) => s.trim().to_owned(),
+        Value::String(s) => return decimal_text(s),
         _ => return Err(invalid(format!("expected decimal, got {value}"))),
     };
+    decimal_text(&s)
+}
+fn decimal_text(s: &str) -> Result<Decimal, IngestError> {
+    let s = s.trim();
     if s.contains(['e', 'E']) {
         Decimal::from_scientific(&s.to_ascii_lowercase()).map_err(|e| invalid(e.to_string()))
     } else {
-        Ok(parse_decimal_exact(&s)?)
+        Ok(parse_decimal_exact(s)?)
     }
 }
 fn scaled(value: &Value, factor: i64) -> Result<Decimal, IngestError> {
@@ -42,7 +46,10 @@ fn previous(close: Decimal, change: Decimal) -> Option<Decimal> {
     close.checked_sub(change).filter(|v| *v > Decimal::ZERO)
 }
 fn date(v: &Value) -> Result<TradeDate, IngestError> {
-    parse_date_opt(v.as_str().unwrap_or_default())?.ok_or_else(|| invalid("missing trade date"))
+    date_text(v.as_str().unwrap_or_default())
+}
+fn date_text(s: &str) -> Result<TradeDate, IngestError> {
+    parse_date_opt(s)?.ok_or_else(|| invalid("missing trade date"))
 }
 fn parse_rows(
     rows: &[Value],
@@ -86,6 +93,34 @@ pub fn parse_csindex_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, Ingest
             amount: (!amount.is_null())
                 .then(|| scaled(amount, 100_000_000))
                 .transpose()?,
+        })
+    })
+}
+pub fn parse_eastmoney_index_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, IngestError> {
+    let root: Value = serde_json::from_slice(bytes)?;
+    let rows = root["data"]["klines"]
+        .as_array()
+        .ok_or_else(|| invalid("missing EastMoney klines"))?;
+    parse_rows(rows, |row| {
+        let line = row
+            .as_str()
+            .ok_or_else(|| invalid("expected EastMoney kline string"))?;
+        let fields: Vec<_> = line.split(',').collect();
+        let [date, open, close, high, low, lots, amount] = fields.as_slice() else {
+            return Err(invalid("expected seven EastMoney kline fields"));
+        };
+        let shares = decimal_text(lots)?
+            .checked_mul(100.into())
+            .ok_or_else(|| invalid("unit conversion overflow"))?;
+        Ok(RawIndexBar {
+            trade_date: date_text(date)?,
+            pre_close: None,
+            open: decimal_text(open)?,
+            high: decimal_text(high)?,
+            low: decimal_text(low)?,
+            close: decimal_text(close)?,
+            volume: to_scaled_i64(shares, 0)?,
+            amount: Some(decimal_text(amount)?),
         })
     })
 }

@@ -1,4 +1,6 @@
-use super::{baostock::*, constituent_sources::*, prepare_index_daily_bars};
+use super::{
+    BroadIndexSpec, baostock::*, broad_index_spec, constituent_sources::*, prepare_index_daily_bars,
+};
 use crate::{AuditEvent, AuditLog, IngestError, RawCache};
 use qsuite_core::{
     Exchange, IndexConstituent, IndexDailyBar, SecurityId, SecurityInfo, SecurityType, TradeDate,
@@ -613,6 +615,9 @@ pub fn prepare_index_constituents_with_refs(
         .filter(|s| s.security_type == SecurityType::Index && s.list_date <= cutoff)
     {
         let id = sec.security_id;
+        if !broad_index_spec(id).is_none_or(BroadIndexSpec::constituent_enabled) {
+            continue;
+        }
         let current = parse_csindex_cons_xls(&read(index_cons_xls_rel(id))?)?;
         let mut notices = Vec::new();
         for n in NOTICES {
