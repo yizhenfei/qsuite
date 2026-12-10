@@ -46,7 +46,7 @@ macro_rules! section {
 section! { LlmConfig, "llm",
     endpoint: String = String::new() => |v| !v.trim().is_empty(),
     model: String = String::new() => |v| !v.trim().is_empty(),
-    api_key_env: String = "DEEPSEEK_API_KEY".into() => |v| !v.trim().is_empty(),
+    api_key_env: String = "QSUITE_DEEPSEEK_APIKEY".into() => |v| !v.trim().is_empty(),
     temperature: f64 = 0.7 => |v| (0.0..=2.0).contains(v),
     max_tokens: u32 = 4096 => |v| *v > 0,
     timeout_secs: u64 = 120 => |v| *v > 0,

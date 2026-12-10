@@ -239,7 +239,7 @@ end_date = "2024-01-31"
         .env("QSUITE_DB", dir)
         .env("QSUITE_DATA_ROOT", dir.join("market"))
         .env_remove("QFACTOR_E2E_MISSING_API_KEY")
-        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("QSUITE_DEEPSEEK_APIKEY")
         .args(["mine", "--config", "mine.toml"]);
     command
 }

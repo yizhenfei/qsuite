@@ -301,7 +301,7 @@ qfactor dedup audit --universe 000500.SH --start 2018-01-01 --end 2022-12-31 --t
 # 1. 防火墙审计模式：仅打印脱敏后的 Prompt，不发起网络请求
 qfactor mine --config mine.toml --dry-run
 
-# 2. 启动自动挖掘循环（API Key 仅从环境变量读取，如 DEEPSEEK_API_KEY / LLM_API_KEY）
+# 2. 启动自动挖掘循环（API Key 仅从环境变量读取，默认 QSUITE_DEEPSEEK_APIKEY）
 qfactor mine --config mine.toml --max-rounds 20 --max-accepted 10
 
 # 3. 中断后续跑指定会话

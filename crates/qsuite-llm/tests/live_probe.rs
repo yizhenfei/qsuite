@@ -2,9 +2,10 @@ use qsuite_llm::{LlmConfig, LlmProvider, OpenAiCompatClient, parse_candidates_re
 use std::env;
 
 #[test]
-#[ignore = "requires DEEPSEEK_API_KEY and network access"]
+#[ignore = "requires QSUITE_DEEPSEEK_APIKEY and network access"]
 fn deepseek_live_completion_probe() {
-    let api_key = env::var("DEEPSEEK_API_KEY").expect("set DEEPSEEK_API_KEY for the live probe");
+    let api_key =
+        env::var("QSUITE_DEEPSEEK_APIKEY").expect("set QSUITE_DEEPSEEK_APIKEY for the live probe");
     let config = LlmConfig {
         endpoint: env::var("DEEPSEEK_BASE_URL")
             .unwrap_or_else(|_| "https://api.deepseek.com/v1".into()),
