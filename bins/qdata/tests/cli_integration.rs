@@ -265,7 +265,7 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
         assert!(!output.contains("calendar"));
         assert!(output.contains("security done"));
     }
-    assert!(run(&["verify", "--only", "security"]).contains("security ok (rows=4)"));
+    assert!(run(&["verify", "--only", "security"]).contains("security ok (rows=6)"));
     assert!(run(&["status"]).contains("security_info: path="));
 }
 
@@ -299,7 +299,10 @@ impl HttpTransport for AllSources {
         if let Some(response) = equity_fixture(url, "1990-12-19") {
             return Ok(response);
         }
-        let body = if url.contains("000300") || url.contains("queryAnnouncementById") {
+        let body = if ["000300", "000852", "000906", "queryAnnouncementById"]
+            .iter()
+            .any(|pattern| url.contains(pattern))
+        {
             return index::IndexSources.get(url, headers);
         } else if url == SSE_STOCK_MAIN_URL {
             r#"{"result":[{"A_STOCK_CODE":"600000","SEC_NAME_CN":"A","LIST_DATE":"19901219"},{"A_STOCK_CODE":"600001","SEC_NAME_CN":"B","LIST_DATE":"19901219"}]}"#.to_owned()
@@ -387,7 +390,7 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
         if stage != "verify" {
             args.extend(["--until", until]);
         }
-        assert!(run(&args).contains("bars=4, constituents=3"));
+        assert!(run(&args).contains("bars=6, constituents=3"));
     }
     assert_eq!(calls.get(), 1);
     let status = run(&["status"]);

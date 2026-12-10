@@ -44,11 +44,11 @@ fn previous(close: Decimal, change: Decimal) -> Option<Decimal> {
 fn date(v: &Value) -> Result<TradeDate, IngestError> {
     parse_date_opt(v.as_str().unwrap_or_default())?.ok_or_else(|| invalid("missing trade date"))
 }
-fn parse_rows(
-    rows: &[Value],
+fn parse_rows<'a>(
+    rows: impl IntoIterator<Item = &'a Value>,
     parse: impl Fn(&Value) -> Result<RawIndexBar, IngestError>,
 ) -> Result<Vec<RawIndexBar>, IngestError> {
-    let mut bars = rows.iter().map(parse).collect::<Result<Vec<_>, _>>()?;
+    let mut bars = rows.into_iter().map(parse).collect::<Result<Vec<_>, _>>()?;
     bars.sort_by_key(|b| b.trade_date);
     bars.dedup();
     if let Some(pair) = bars.windows(2).find(|p| p[0].trade_date == p[1].trade_date) {
@@ -67,6 +67,11 @@ pub fn parse_csindex_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, Ingest
     let rows = root["data"]
         .as_array()
         .ok_or_else(|| invalid("missing CSIndex data"))?;
+    let rows = rows.iter().filter(|row| {
+        !["open", "high", "low", "close", "tradingVol"]
+            .iter()
+            .any(|field| row.get(*field).is_some_and(Value::is_null))
+    });
     parse_rows(rows, |r| {
         let close = decimal(&r["close"])?;
         let change = &r["change"];
@@ -203,6 +208,29 @@ pub fn parse_tencent_index_daily_bars(
             amount: None,
         })
     })
+}
+
+#[cfg(test)]
+mod csindex_tests {
+    use super::*;
+
+    #[test]
+    fn skips_null_ohlc_and_volume_but_keeps_optional_fields() {
+        let raw = br#"{"code":200,"data":[
+            {"tradeDate":"20260105","open":null,"high":null,"low":null,"close":100,
+             "change":null,"tradingVol":1000,"tradingValue":1},
+            {"tradeDate":"20260106","open":100,"high":101,"low":99,"close":100,
+             "change":0,"tradingVol":null,"tradingValue":1},
+            {"tradeDate":"20260107","open":100,"high":101,"low":99,"close":100,
+             "change":null,"tradingVol":1000,"tradingValue":null}
+        ]}"#;
+        let [bar]: [RawIndexBar; 1] = parse_csindex_daily_bars(raw).unwrap().try_into().unwrap();
+        assert_eq!(bar.trade_date, "2026-01-07".parse().unwrap());
+        assert_eq!(bar.close, Decimal::from(100));
+        assert_eq!(bar.volume, 1000);
+        assert_eq!(bar.pre_close, None);
+        assert_eq!(bar.amount, None);
+    }
 }
 
 #[cfg(test)]

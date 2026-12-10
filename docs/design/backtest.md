@@ -124,8 +124,9 @@ $$P_{\text{adj}}(t; T) = P_{\text{raw}}(t) \times \frac{F(t)}{F(T)}$$
 
 ### 5.3 滑点与真实税费模型
 
-- **滑点**：支持固定基点（`slippage_bps`，默认 `0`）或固定跳数（`slippage_ticks`）。买入向上偏移、卖出向下偏移，偏移后按 `tick_size` 执行 `ROUND_HALF_UP` 舍入；若 `has_price_limit == true`，最终成交价截断在 `[limit_down, limit_up]` 内。
-- **佣金**：$\max(\text{amount} \times \text{commission\_rate},\ \text{min\_commission})$，默认费率 `0.00025`（万分之 2.5），股票最低 `5.00` 元，ETF 最低佣金独立可配（默认 `5.00` 元，可设为 `0`）。
+- **滑点**：支持小数基点（`slippage_bps: Decimal`，默认 `0`，可配置如 `12.3`）或固定跳数（`slippage_ticks`）。买入向上偏移、卖出向下偏移，偏移后按 `tick_size` 执行 `ROUND_HALF_UP` 舍入；若 `has_price_limit == true`，最终成交价截断在 `[limit_down, limit_up]` 内。
+- **佣金**：$\max(\text{amount} \times \text{commission\_rate},\ \text{min\_commission})$，默认费率 `0.00025`（万分之 2.5），股票最低 `5.00` 元，普通 ETF 最低佣金独立可配（默认 `5.00` 元，可设为 `0`）；**货币 ETF（`FeeType::MoneyMarketEtf`）免佣金、免印花税、免过户费**。
+- **红利税**：股票（`FeeType::Stock`）现金分红默认按中国 A 股法定差异化税率（`DividendTaxMode::Statutory`）依持仓 FIFO 批次自然日持有期代扣（$\le 30$ 日 20%、$31\sim 365$ 日 10%、$> 365$ 日免税）；ETF 派现免税；可通过 `--dividend-tax none` 切换税前口径。
 - **印花税**：仅 `FeeType::Stock` 卖出方向收取；`FeeType::Etf` 恒为 `0`。支持 `Historical`（默认：2023-08-28 前千分之 1、2023-08-28 起万分之 5）与 `Fixed(rate)` 两种模式。
 - **过户费**：仅 `FeeType::Stock` 双向收取，默认 `0.00001`（十万分之 1）；`FeeType::Etf` 恒为 `0`。
 
@@ -160,13 +161,14 @@ qbacktest run <strategy.dylib|.so> [OPTIONS]
     --start <YYYY-MM-DD>          回测起始日期
     --end <YYYY-MM-DD>            回测结束日期
     --cash <AMOUNT>               初始资金（默认 1000000）
-    --benchmark <INDEX_ID>        业绩基准指数（默认 000300.SH）
+    --benchmark <SECURITY_ID>     业绩基准（默认 000300.SH；优先查指数日线，缺失时自动回退查个股/ETF 复权净值）
     --commission <RATE>           佣金费率（默认 0.00025）
     --min-commission <AMOUNT>     最低佣金（默认 5）
     --etf-min-commission <AMOUNT> ETF 最低佣金（默认 5）
     --stamp-duty <historical|RATE> 印花税模式（默认 historical）
+    --dividend-tax <statutory|none> 红利税模式（默认 statutory，按 A 股法定持有期代扣）
     --transfer-fee <RATE>         过户费率（默认 0.00001）
-    --slippage-bps <BPS>          滑点基点（默认 0）
+    --slippage-bps <DECIMAL>      滑点基点，支持小数如 12.3（默认 0）
     --max-volume-ratio <RATIO>    单日成交量占比上限（默认 0.10，0 为不限）
     --param <KEY=VALUE>           透传策略自定义参数（可重复）
     --params-file <FILE.toml>     从 TOML 文件加载策略参数

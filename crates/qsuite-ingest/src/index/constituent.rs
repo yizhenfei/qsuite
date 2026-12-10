@@ -608,10 +608,11 @@ pub fn prepare_index_constituents_with_refs(
     let cache = RawCache::new(store.raw_dir());
     let read = |rel: String| cache.read_verified(&rel).map(|r| r.0);
     let mut rows = Vec::new();
-    for sec in securities
-        .iter()
-        .filter(|s| s.security_type == SecurityType::Index && s.list_date <= cutoff)
-    {
+    for sec in securities.iter().filter(|s| {
+        s.security_type == SecurityType::Index
+            && s.list_date <= cutoff
+            && has_index_constituent_sources(s.security_id)
+    }) {
         let id = sec.security_id;
         let current = parse_csindex_cons_xls(&read(index_cons_xls_rel(id))?)?;
         let mut notices = Vec::new();
@@ -687,7 +688,11 @@ pub fn build_index_constituents(
     audit: Option<&mut AuditLog>,
 ) -> Result<(Vec<IndexConstituent>, Manifest), IngestError> {
     let rows = prepare_index_constituents(store, cutoff, audit)?;
-    let manifest = store.publish_index_constituent(&rows)?;
+    let manifest = if rows.is_empty() {
+        store.read_manifest()?
+    } else {
+        store.publish_index_constituent(&rows)?
+    };
     Ok((rows, manifest))
 }
 pub fn build_index_tables(
@@ -697,6 +702,10 @@ pub fn build_index_tables(
 ) -> Result<(Vec<IndexDailyBar>, Vec<IndexConstituent>, Manifest), IngestError> {
     let bars = prepare_index_daily_bars(store, cutoff, audit.as_deref_mut())?;
     let rows = prepare_index_constituents(store, cutoff, audit)?;
-    let manifest = store.publish_index_tables(&bars, &rows)?;
+    let manifest = if rows.is_empty() {
+        store.publish_index_daily_bar(&bars)?
+    } else {
+        store.publish_index_tables(&bars, &rows)?
+    };
     Ok((bars, rows, manifest))
 }

@@ -645,7 +645,7 @@ fn slippage_rounds_combined_offset_and_clamps_at_price_limits() {
     let result = strategy.run(
         &store,
         BacktestConfig {
-            slippage_bps: 10,
+            slippage_bps: Decimal::from(10),
             slippage_ticks: 2,
             ..config(&days)
         },

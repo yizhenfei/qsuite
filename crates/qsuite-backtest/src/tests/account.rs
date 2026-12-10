@@ -3,11 +3,26 @@ use qsuite_strategy_sdk::{Money, Price, Symbol};
 use rust_decimal::Decimal;
 
 use super::{ETF, STOCK, action, bar, d, day, fixture, id, stock};
-use crate::{Account, CorporateActionEvent, FillFees, MarketView, SettlementEvent};
+use crate::{
+    Account, CorporateActionEvent, DividendTaxMode, FillFees, MarketView, SettlementEvent,
+};
 
-fn buy(account: &mut Account, security: &SecurityInfo, qty: i64, price: &str) {
+fn buy(
+    account: &mut Account,
+    security: &SecurityInfo,
+    date: qsuite_core::TradeDate,
+    qty: i64,
+    price: &str,
+) {
     account
-        .apply_buy_fill(security, qty, d(price), FillFees::default(), Decimal::ZERO)
+        .apply_buy_fill(
+            security,
+            date,
+            qty,
+            d(price),
+            FillFees::default(),
+            Decimal::ZERO,
+        )
         .unwrap();
 }
 
@@ -39,9 +54,9 @@ fn apply_action(
     );
     let market = MarketView::load(&store, first, ex, 0).unwrap();
     let mut account = Account::new(d(cash)).unwrap();
-    buy(&mut account, sec, qty, "10");
+    buy(&mut account, sec, first, qty, "10");
     let events = account
-        .settle_before_trading(&market, ex, Decimal::ONE)
+        .settle_before_trading(&market, ex, Decimal::ONE, DividendTaxMode::None)
         .unwrap();
     let [SettlementEvent::CorporateAction(event)] = events.as_slice() else {
         panic!("expected one corporate action: {events:?}");
@@ -50,7 +65,7 @@ fn apply_action(
     assert_pnl_identity(&account);
     assert!(
         account
-            .settle_before_trading(&market, ex, Decimal::ONE)
+            .settle_before_trading(&market, ex, Decimal::ONE, DividendTaxMode::None)
             .unwrap()
             .is_empty()
     );
@@ -81,12 +96,12 @@ fn fills_reservations_fees_and_partial_sell_cost() {
     let before = account.clone();
     assert!(
         account
-            .apply_buy_fill(&sec, 1000, d("10"), fees, d("100"))
+            .apply_buy_fill(&sec, first, 1000, d("10"), fees, d("100"))
             .is_err()
     );
     assert_eq!(account, before);
     account
-        .apply_buy_fill(&sec, 3, d("10"), fees, d("40"))
+        .apply_buy_fill(&sec, first, 3, d("10"), fees, d("40"))
         .unwrap();
     assert_eq!(account.frozen_cash, d("60"));
     assert_eq!(account.available_cash, d("908.7555"));
@@ -101,7 +116,7 @@ fn fills_reservations_fees_and_partial_sell_cost() {
             .is_err()
     );
     account
-        .settle_before_trading(&market, next, Decimal::ONE)
+        .settle_before_trading(&market, next, Decimal::ONE, DividendTaxMode::None)
         .unwrap();
     account.freeze_shares(sym, 2).unwrap();
     account.unfreeze_shares(sym, 1).unwrap();
@@ -150,13 +165,13 @@ fn t1_unlock_is_once_per_day_and_t0_is_immediately_sellable() {
     let market = MarketView::load(&store, first, next, 0).unwrap();
     let mut account = Account::new(d("100")).unwrap();
     account
-        .settle_before_trading(&market, first, Decimal::ONE)
+        .settle_before_trading(&market, first, Decimal::ONE, DividendTaxMode::None)
         .unwrap();
-    buy(&mut account, &stock, 4, "10");
-    buy(&mut account, &etf, 3, "10");
+    buy(&mut account, &stock, first, 4, "10");
+    buy(&mut account, &etf, first, 3, "10");
     let (a, b) = (Symbol::from_str(STOCK), Symbol::from_str(ETF));
     account
-        .settle_before_trading(&market, first, Decimal::ONE)
+        .settle_before_trading(&market, first, Decimal::ONE, DividendTaxMode::None)
         .unwrap();
     assert_eq!(account.positions[&a].today_bought_qty, 4);
     assert_eq!(account.positions[&a].sellable_qty, 0);
@@ -166,14 +181,14 @@ fn t1_unlock_is_once_per_day_and_t0_is_immediately_sellable() {
         .apply_sell_fill(b, 2, d("10"), FillFees::default(), false)
         .unwrap();
     account
-        .settle_before_trading(&market, next, Decimal::ONE)
+        .settle_before_trading(&market, next, Decimal::ONE, DividendTaxMode::None)
         .unwrap();
     assert_eq!(account.positions[&a].today_bought_qty, 0);
     assert_eq!(account.positions[&a].sellable_qty, 4);
     assert_eq!(account.positions[&b].sellable_qty, 1);
     assert!(
         account
-            .settle_before_trading(&market, first, Decimal::ONE)
+            .settle_before_trading(&market, first, Decimal::ONE, DividendTaxMode::None)
             .is_err()
     );
     assert_pnl_identity(&account);
@@ -213,15 +228,15 @@ fn delist_uses_last_traded_close_and_funds_same_day_rights() {
         [("0.125", 1, "1.2513", "-8.7487"), ("0", 0, "0", "-10")]
     {
         let mut account = Account::new(d("20")).unwrap();
-        buy(&mut account, &old, 1, "10");
-        buy(&mut account, &new, 1, "10");
+        buy(&mut account, &old, first, 1, "10");
+        buy(&mut account, &new, first, 1, "10");
         account.mark_to_market(&market, suspended_day);
         assert_eq!(
             account.positions[&Symbol::from_str(STOCK)].last_price,
             d("10.01")
         );
         let events = account
-            .settle_before_trading(&market, today, d(ratio))
+            .settle_before_trading(&market, today, d(ratio), DividendTaxMode::None)
             .unwrap();
         let [
             SettlementEvent::Delist(event),
@@ -355,6 +370,16 @@ fn discounted_rights_use_original_shares_and_cash_after_dividend() {
         assert_eq!(event.qty_after, 11 + subscribed);
         let position = &account.positions[&Symbol::from_str(STOCK)];
         assert_eq!(position.sellable_qty, 11 + subscribed);
+        assert_eq!(position.lots[0].qty, 11);
+        if subscribed > 0 {
+            assert_eq!(
+                position.lots[1],
+                crate::PositionLot {
+                    buy_date: today,
+                    qty: subscribed
+                }
+            );
+        }
         assert_eq!(position.total_cost, d("95") + d(cost));
         assert_eq!(account.available_cash, d(initial) - d("95") - d(cost));
     }
@@ -395,11 +420,11 @@ fn failed_preopen_settlement_leaves_account_unchanged() {
     );
     let market = MarketView::load(&store, first, today, 0).unwrap();
     let mut account = Account::new(d("100")).unwrap();
-    buy(&mut account, &sec, 1, "10");
+    buy(&mut account, &sec, first, 1, "10");
     let before = account.clone();
     assert!(
         account
-            .settle_before_trading(&market, today, Decimal::ONE)
+            .settle_before_trading(&market, today, Decimal::ONE, DividendTaxMode::None)
             .is_err()
     );
     assert_eq!(account, before);
@@ -437,17 +462,158 @@ fn share_reform_uses_preceding_daily_close_even_during_suspension() {
     );
     let market = MarketView::load(&store, first, today, 0).unwrap();
     let mut account = Account::new(d("10")).unwrap();
-    buy(&mut account, &sec, 1, "10");
+    buy(&mut account, &sec, first, 1, "10");
     account
-        .settle_before_trading(&market, previous, Decimal::ONE)
+        .settle_before_trading(&market, previous, Decimal::ONE, DividendTaxMode::None)
         .unwrap();
     let events = account
-        .settle_before_trading(&market, today, Decimal::ONE)
+        .settle_before_trading(&market, today, Decimal::ONE, DividendTaxMode::None)
         .unwrap();
     let [SettlementEvent::CorporateAction(event)] = events.as_slice() else {
         panic!("expected one corporate action");
     };
     assert_eq!(event.cash_in_lieu, d("2.6667"));
     assert_eq!(account.available_cash, d("4.6667"));
+    assert_pnl_identity(&account);
+}
+
+#[test]
+fn statutory_dividend_tax_uses_calendar_day_boundaries_and_exempts_etfs() {
+    use qsuite_core::{FeeType, TradeDate};
+
+    let ex = day("2025-01-02");
+    for (fee_type, mode, days, expected_tax) in [
+        (FeeType::Stock, DividendTaxMode::Statutory, 30, "0.1001"),
+        (FeeType::Stock, DividendTaxMode::Statutory, 31, "0.0500"),
+        (FeeType::Stock, DividendTaxMode::Statutory, 365, "0.0500"),
+        (FeeType::Stock, DividendTaxMode::Statutory, 366, "0"),
+        (FeeType::Stock, DividendTaxMode::None, 30, "0"),
+        (FeeType::Etf, DividendTaxMode::Statutory, 30, "0"),
+        (FeeType::MoneyMarketEtf, DividendTaxMode::Statutory, 30, "0"),
+    ] {
+        let bought = TradeDate::from_days_since_epoch(ex.days_since_epoch() - days).unwrap();
+        let sec = if fee_type == FeeType::Stock {
+            stock()
+        } else {
+            SecurityInfo::etf_with_fee_type(
+                id(ETF),
+                "ETF",
+                bought,
+                None,
+                SettlementCycle::TPlus0,
+                fee_type,
+            )
+            .unwrap()
+        };
+        let action = CorporateAction {
+            cash_dividend_per_unit: d("0.50025"),
+            ..action(&sec, ex, ActionKind::Ordinary)
+        };
+        let (_tmp, store) = fixture(
+            &[bought, ex],
+            vec![sec.clone()],
+            vec![bar(&sec, bought, "10", "10"), bar(&sec, ex, "9.5", "9.5")],
+            vec![action],
+        );
+        let market = MarketView::load(&store, bought, ex, 0).unwrap();
+        let mut account = Account::new(d("100")).unwrap();
+        account
+            .apply_buy_fill(&sec, bought, 1, d("10"), FillFees::default(), Decimal::ZERO)
+            .unwrap();
+        let events = account
+            .settle_before_trading(&market, ex, Decimal::ONE, mode)
+            .unwrap();
+        let [SettlementEvent::CorporateAction(event)] = events.as_slice() else {
+            panic!("expected one corporate action: {events:?}");
+        };
+        let tax = d(expected_tax);
+        let net = d("0.5003") - tax;
+        assert_eq!(event.cash_dividend, d("0.5003"));
+        assert_eq!(event.dividend_tax, tax);
+        assert_eq!(account.total_dividend_tax, tax);
+        assert_eq!(account.available_cash, d("90") + net);
+        assert_eq!(event.total_cost_after, d("10") - net);
+        assert_pnl_identity(&account);
+    }
+}
+
+#[test]
+fn fifo_partial_sale_and_split_preserve_lot_dates_for_dividend_tax() {
+    use crate::PositionLot;
+
+    let dates = [
+        day("2023-12-30"),
+        day("2024-02-01"),
+        day("2024-12-30"),
+        day("2025-01-02"),
+        day("2025-01-03"),
+    ];
+    let [old, middle, recent, sell_day, ex] = dates;
+    let sec = stock();
+    let action = CorporateAction {
+        cash_dividend_per_unit: d("0.12345"),
+        share_multiplier: d("1.5"),
+        ..action(&sec, ex, ActionKind::Ordinary)
+    };
+    let mut bars = dates[..4]
+        .iter()
+        .map(|&day| bar(&sec, day, "10", "10"))
+        .collect::<Vec<_>>();
+    bars.push(bar(&sec, ex, "6.58", "6.58"));
+    let (_tmp, store) = fixture(&dates, vec![sec.clone()], bars, vec![action]);
+    let market = MarketView::load(&store, old, ex, 0).unwrap();
+    let sym = Symbol::from_str(STOCK);
+    let mut account = Account::new(d("1000")).unwrap();
+    let mode = DividendTaxMode::Statutory;
+    for bought in [old, middle, recent, recent] {
+        account
+            .settle_before_trading(&market, bought, Decimal::ONE, mode)
+            .unwrap();
+        account
+            .apply_buy_fill(&sec, bought, 5, d("10"), FillFees::default(), Decimal::ZERO)
+            .unwrap();
+    }
+    account
+        .settle_before_trading(&market, sell_day, Decimal::ONE, mode)
+        .unwrap();
+    account
+        .apply_sell_fill(sym, 7, d("10"), FillFees::default(), false)
+        .unwrap();
+    assert_eq!(
+        account.positions[&sym].lots,
+        [
+            PositionLot {
+                buy_date: middle,
+                qty: 3
+            },
+            PositionLot {
+                buy_date: recent,
+                qty: 10
+            },
+        ]
+    );
+    let events = account
+        .settle_before_trading(&market, ex, Decimal::ONE, mode)
+        .unwrap();
+    let [SettlementEvent::CorporateAction(event)] = events.as_slice() else {
+        panic!("expected one corporate action: {events:?}");
+    };
+    assert_eq!(event.cash_dividend, d("1.6049"));
+    assert_eq!(event.dividend_tax, d("0.2839"));
+    assert_eq!(account.total_dividend_tax, d("0.2839"));
+    assert_eq!(account.positions[&sym].total_qty, 19);
+    assert_eq!(
+        account.positions[&sym].lots,
+        [
+            PositionLot {
+                buy_date: middle,
+                qty: 4
+            },
+            PositionLot {
+                buy_date: recent,
+                qty: 15
+            },
+        ]
+    );
     assert_pnl_identity(&account);
 }

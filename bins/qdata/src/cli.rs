@@ -14,6 +14,7 @@ pub enum Dataset {
     Market,
     Industry,
     ShareCapital,
+    EtfNav,
 }
 
 impl Dataset {
@@ -25,6 +26,7 @@ impl Dataset {
             Self::Market => "market",
             Self::Industry => "industry",
             Self::ShareCapital => "share-capital",
+            Self::EtfNav => "etf-nav",
         }
     }
 }

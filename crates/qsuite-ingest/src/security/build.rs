@@ -11,6 +11,11 @@ use qsuite_store::{DataStore, Manifest, validate_security_info_table};
 pub const CSI300_INDEX_ID: &str = "000300.SH";
 pub const CSI300_INDEX_NAME: &str = "沪深300";
 pub const CSI300_LIST_DATE_STR: &str = "2005-04-08";
+const BROAD_BASED_INDICES: [(&str, &str, &str); 3] = [
+    (CSI300_INDEX_ID, CSI300_INDEX_NAME, CSI300_LIST_DATE_STR),
+    ("000906.SH", "中证800", "2007-01-15"),
+    ("000852.SH", "中证1000", "2014-10-17"),
+];
 pub const SOHU_ETF_HISTORY_START: &str = "20040101";
 const SOHU_ETF_DIR: &str = "security_info/sohu/delisted_etf";
 const ENTITY: &str = "SecurityInfo";
@@ -21,6 +26,17 @@ type Result<T> = std::result::Result<T, IngestError>;
 pub fn csi300_list_date() -> TradeDate {
     TradeDate::from_ymd(2005, 4, 8).expect("valid CSI 300 listing date")
 }
+pub fn broad_based_indices(cutoff: TradeDate) -> Result<Vec<SecurityInfo>> {
+    let mut rows = Vec::new();
+    for (id, name, date) in BROAD_BASED_INDICES {
+        let listed = date.parse()?;
+        if cutoff >= listed {
+            rows.push(SecurityInfo::index(id.parse()?, name, listed, None)?);
+        }
+    }
+    Ok(rows)
+}
+
 pub fn sohu_delisted_etf_rel(id: SecurityId) -> String {
     format!("{SOHU_ETF_DIR}/{id}.json")
 }
@@ -412,14 +428,17 @@ fn reconcile_with_patches(
             let cycle_of = |r: &&RawSecurityRecord| etf_class(r, name).settlement_cycle;
             let mut cycles = sources.values().map(cycle_of);
             let cycle = cycles.find(|c| *c == TPlus0).unwrap_or(TPlus1);
-            SecurityInfo::etf(id, name, listed, as_of(end.or(delisted)), cycle)?
+            SecurityInfo::etf_with_fee_type(
+                id,
+                name,
+                listed,
+                as_of(end.or(delisted)),
+                cycle,
+                etf_fee_type(id, name, cycle),
+            )?
         });
     }
-    let listed = csi300_list_date();
-    if cutoff_date >= listed {
-        let id = CSI300_INDEX_ID.parse()?;
-        rows.push(SecurityInfo::index(id, CSI300_INDEX_NAME, listed, None)?);
-    }
+    rows.extend(broad_based_indices(cutoff_date)?);
     rows.sort_by_key(|r| r.security_id);
     validate_security_info_table(&rows)?;
     Ok(rows)

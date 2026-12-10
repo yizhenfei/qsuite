@@ -90,6 +90,7 @@ fn offline_v1_lifecycle() {
         "security_info",
         "security_industry",
         "share_capital: path=",
+        "etf_nav: path=",
         "daily_bar",
         "corporate_action",
         "index_daily_bar",
@@ -101,6 +102,14 @@ fn offline_v1_lifecycle() {
     }
     let bars = store.verify_daily_bar().unwrap();
     assert_eq!(store.verify_share_capital().unwrap().len(), 6);
+    let nav = store.verify_etf_nav().unwrap();
+    let nav_sync = run(&["sync", "--only", "etf-nav", "--until", "2026-12-31"]);
+    assert!(nav_sync.contains("[fetch] etf-nav done"));
+    assert!(nav_sync.contains(&format!("[verify] etf-nav ok (rows={})", nav.len())));
+    assert!(nav.iter().any(|r| r.security_id.code() == "510300"
+        && r.trade_date == date("2026-06-26")
+        && r.unit_nav == n("1.2345")
+        && r.acc_nav == r.unit_nav));
     let bar = |id: &str, day: &str| {
         bars.iter()
             .find(|b| b.security_id.code() == id && b.trade_date == date(day))
@@ -249,12 +258,12 @@ fn offline_v1_lifecycle() {
         && a.cum_adj_factor.scale() == 10));
     let index_bars = store.read_index_daily_bar().unwrap();
     assert_eq!(index_bars.last().unwrap().trade_date, date("2026-12-31"));
-    assert!(
-        index_bars
-            .iter()
-            .all(|b| b.index_id.to_string() == "000300.SH" && b.close == 100.into())
-    );
+    assert!(index_bars.iter().all(|b| b.close == 100.into()));
+    for code in ["000300", "000852", "000906"] {
+        assert!(index_bars.iter().any(|b| b.index_id.code() == code));
+    }
     let members = store.read_index_constituent().unwrap();
+    assert!(members.iter().all(|m| m.index_id.code() == "000300"));
     let active = |day: &str| {
         members
             .iter()

@@ -1,35 +1,98 @@
 use qsuite_core::{CALENDAR_START_DATE, SecurityId, TradeDate};
 use qsuite_strategy_sdk::LogLevel;
 use rust_decimal::Decimal;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+use crate::metrics::{exact_decimal, iso_date, optional_string};
 
 use crate::{BacktestError, sdk_raw};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StampDutyMode {
     #[default]
     Historical,
-    Fixed(Decimal),
+    Fixed(#[serde(with = "exact_decimal")] Decimal),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DividendTaxMode {
+    #[default]
+    Statutory,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct BacktestConfig {
+    #[serde(with = "iso_date")]
     pub start_date: TradeDate,
+    #[serde(with = "iso_date")]
     pub end_date: TradeDate,
     pub lookback_days: usize,
+    #[serde(with = "exact_decimal")]
     pub initial_cash: Decimal,
+    #[serde(default, with = "optional_string")]
     pub benchmark: Option<SecurityId>,
+    #[serde(with = "exact_decimal")]
     pub commission_rate: Decimal,
+    #[serde(with = "exact_decimal")]
     pub min_commission: Decimal,
+    #[serde(with = "exact_decimal")]
     pub etf_min_commission: Decimal,
     pub stamp_duty: StampDutyMode,
+    #[serde(default)]
+    pub dividend_tax: DividendTaxMode,
+    #[serde(with = "exact_decimal")]
     pub transfer_fee_rate: Decimal,
-    pub slippage_bps: u32,
+    #[serde(with = "exact_decimal")]
+    pub slippage_bps: Decimal,
     pub slippage_ticks: u32,
+    #[serde(with = "exact_decimal")]
     pub max_volume_ratio: Decimal,
+    #[serde(with = "exact_decimal")]
     pub delist_recovery_ratio: Decimal,
+    #[serde(with = "LogLevelSerde")]
     pub log_level: LogLevel,
+    #[serde(default = "logging_enabled")]
     pub log_enabled: bool,
+    #[serde(with = "exact_decimal")]
     pub risk_free_rate: Decimal,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "LogLevel")]
+enum LogLevelSerde {
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+const fn logging_enabled() -> bool {
+    true
+}
+
+impl Serialize for BacktestConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        BacktestConfig::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BacktestConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("log_level").and_then(serde_json::Value::as_str) == Some("Off") {
+            value["log_level"] = "Error".into();
+            value["log_enabled"] = false.into();
+        }
+        if let Some(number) = value
+            .get("slippage_bps")
+            .and_then(serde_json::Value::as_number)
+        {
+            value["slippage_bps"] = number.to_string().into();
+        }
+        BacktestConfig::deserialize(value).map_err(D::Error::custom)
+    }
 }
 
 impl Default for BacktestConfig {
@@ -44,8 +107,9 @@ impl Default for BacktestConfig {
             min_commission: Decimal::from(5),
             etf_min_commission: Decimal::from(5),
             stamp_duty: StampDutyMode::Historical,
+            dividend_tax: DividendTaxMode::default(),
             transfer_fee_rate: Decimal::new(1, 5),
-            slippage_bps: 0,
+            slippage_bps: Decimal::ZERO,
             slippage_ticks: 0,
             max_volume_ratio: Decimal::new(10, 2),
             delist_recovery_ratio: Decimal::ONE,
@@ -93,9 +157,9 @@ impl BacktestConfig {
         if let StampDutyMode::Fixed(rate) = self.stamp_duty {
             validate_ratio("fixed stamp duty", rate)?;
         }
-        if self.slippage_bps > 10_000 {
+        if !(Decimal::ZERO..Decimal::from(10_000)).contains(&self.slippage_bps) {
             return Err(BacktestError::InvalidConfig(
-                "slippage_bps must be at most 10000".into(),
+                "slippage_bps must be greater than or equal to 0 and less than 10000".into(),
             ));
         }
         if self.risk_free_rate <= -Decimal::ONE {

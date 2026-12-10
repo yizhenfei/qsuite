@@ -37,6 +37,8 @@ pub struct ManifestTables {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_capital: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etf_nav: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corporate_action: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_daily_bar: Option<TableEntry>,
@@ -109,6 +111,7 @@ impl Manifest {
             self.tables.security_info.as_ref(),
             self.tables.security_industry.as_ref(),
             self.tables.share_capital.as_ref(),
+            self.tables.etf_nav.as_ref(),
             self.tables.corporate_action.as_ref(),
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
@@ -134,6 +137,7 @@ impl Manifest {
             self.tables.security_info.as_ref(),
             self.tables.security_industry.as_ref(),
             self.tables.share_capital.as_ref(),
+            self.tables.etf_nav.as_ref(),
             self.tables.corporate_action.as_ref(),
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
@@ -158,6 +162,7 @@ impl ManifestTables {
         self.security_info.is_some()
             || self.security_industry.is_some()
             || self.share_capital.is_some()
+            || self.etf_nav.is_some()
             || self.corporate_action.is_some()
             || self.index_daily_bar.is_some()
             || self.index_constituent.is_some()
@@ -198,7 +203,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_manifest_omits_share_capital() {
+    fn legacy_manifest_omits_optional_tables() {
         let legacy = serde_json::json!({
             "schema_version": 1,
             "generated_at": "2024-01-02T00:00:00Z",
@@ -216,6 +221,7 @@ mod tests {
         let manifest: Manifest = serde_json::from_value(legacy.clone()).unwrap();
         manifest.validate_header().unwrap();
         assert!(manifest.tables.share_capital.is_none());
+        assert!(manifest.tables.etf_nav.is_none());
         assert_eq!(serde_json::to_value(manifest).unwrap(), legacy);
     }
 }

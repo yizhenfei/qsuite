@@ -197,10 +197,21 @@ impl HttpTransport for Sources {
                     &["SHH", "600002", "20250908"],
                 ]),
             });
-        } else if url.contains("index-perf?indexCode=000300") {
-            json!({"code":"200","data":DAYS.iter().filter(|d|**d>="2005-04-08").map(|d|json!({"tradeDate":d.replace('-',""),"open":100,"high":100,"low":100,"close":100,"change":0,"tradingVol":100,"tradingValue":"0.0001"})).collect::<Vec<_>>()}).to_string()
+        } else if let Some(body) = index::index_daily_response(url, DAYS) {
+            return Ok(HttpResponse {
+                url: url.into(),
+                status: 200,
+                body,
+            });
         } else if url.contains("000300") || url.contains("queryAnnouncementById") {
             return index::IndexSources.get(url, headers);
+        } else if url.starts_with("https://api.fund.eastmoney.com/f10/lsjz?") {
+            assert!(headers.contains(&("Referer", "https://fundf10.eastmoney.com/")));
+            json!({"ErrCode":0,"TotalCount":2,"Data":{"LSJZList":[
+                {"FSRQ":"2026-06-29","DWJZ":"1.2356","LJJZ":"2.3456"},
+                {"FSRQ":"2026-06-26","DWJZ":"1.2345","LJJZ":""}
+            ]}})
+            .to_string()
         } else if let Some(rest) =
             url.strip_prefix("https://finance.sina.com.cn/realstock/company/")
         {

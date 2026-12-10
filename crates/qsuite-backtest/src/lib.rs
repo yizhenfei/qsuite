@@ -9,8 +9,8 @@ pub mod metrics;
 pub mod order;
 pub mod report;
 
-pub use account::{Account, FillFees, Position};
-pub use config::{BacktestConfig, StampDutyMode};
+pub use account::{Account, FillFees, Position, PositionLot};
+pub use config::{BacktestConfig, DividendTaxMode, StampDutyMode};
 pub use corporate_action::{CorporateActionEvent, DelistEvent, SettlementEvent};
 pub use engine::{BacktestEngine, BacktestResult};
 pub use error::BacktestError;

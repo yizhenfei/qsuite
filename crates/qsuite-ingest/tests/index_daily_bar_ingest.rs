@@ -417,6 +417,12 @@ fn amount_thresholds_and_missing_previous_close() {
         reconcile(&[cs], &[sohu], &[], &mut audit),
         Err(IngestError::QuorumFailed { .. })
     ));
+    cs.amount = Some(Decimal::from(1_266_000_000_000_i64));
+    sohu.amount = Some(Decimal::from(1_000_000_000_000_i64));
+    assert_eq!(
+        Some(reconcile(&[cs], &[sohu], &[], &mut audit).unwrap().amount),
+        cs.amount
+    );
 }
 
 #[test]
@@ -451,5 +457,72 @@ fn calendar_bounds_and_previous_resolved_close() {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].pre_close, cs[0].close);
         assert_eq!(result[1].pre_close, first_vote.close);
+    }
+}
+
+#[test]
+fn csi_800_and_1000_build_with_daily_sources_only() {
+    use serde_json::json;
+
+    for (code, date) in [("000906", "2007-01-15"), ("000852", "2014-10-17")] {
+        let listed: TradeDate = date.parse().unwrap();
+        let security = broad_based_indices(listed)
+            .unwrap()
+            .into_iter()
+            .find(|sec| sec.security_id.code() == code)
+            .unwrap();
+        let index = security.security_id;
+        assert!(!has_index_constituent_sources(index));
+        let temp = Temp::new(code);
+        let store = &temp.0;
+        let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, listed]).unwrap();
+        store.publish_trading_calendar(&calendar).unwrap();
+        store.publish_security_info(&[security]).unwrap();
+        let cache = RawCache::new(store.raw_dir());
+        for (path, payload) in [
+            (
+                index_csindex_rel(index),
+                json!({"code": 200, "data": [{
+                    "tradeDate": date.replace('-', ""), "open": 100, "close": 101,
+                    "high": 102, "low": 99, "change": 1,
+                    "tradingVol": 100, "tradingValue": "0.0001"
+                }]}),
+            ),
+            (index_sohu_year_rel(index, listed.year()), json!({})),
+            (
+                index_tencent_year_rel(index, listed.year()),
+                json!({
+                    "code": 0, "data": { (format!("sh{code}")): {
+                        "day": [[date, "100", "101", "102", "101", "2"]]
+                    }}
+                }),
+            ),
+        ] {
+            cache
+                .write(
+                    &path,
+                    "fixture",
+                    200,
+                    &serde_json::to_vec(&payload).unwrap(),
+                )
+                .unwrap();
+        }
+        let mut audit = AuditLog::create(&store.logs_dir(), "build").unwrap();
+        let (bars, members, manifest) =
+            build_index_tables(store, listed, Some(&mut audit)).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].index_id, index);
+        assert_eq!(bars[0].trade_date, listed);
+        assert_eq!(bars[0].pre_close, Decimal::from(100));
+        assert_eq!(bars[0].close, Decimal::from(101));
+        assert_eq!(bars[0].low, Decimal::from(99));
+        assert_eq!(bars[0].volume, 100);
+        assert!(events(&audit).iter().any(|event| matches!(
+            event, AuditEvent::DiscrepancyResolved { key, majority_sources, dissenting_source, .. }
+            if key.ends_with("/low") && majority_sources == &["csindex"] && dissenting_source == "tencent"
+        )));
+        assert!(members.is_empty());
+        assert_eq!(store.verify_index_daily_bar().unwrap(), bars);
+        assert!(manifest.tables.index_constituent.is_none());
     }
 }

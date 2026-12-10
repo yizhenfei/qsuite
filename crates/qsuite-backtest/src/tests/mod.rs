@@ -11,7 +11,7 @@ use qsuite_store::{DataStore, Manifest};
 use rust_decimal::Decimal;
 use tempfile::TempDir;
 
-use crate::{BacktestConfig, BacktestError, StampDutyMode};
+use crate::{BacktestConfig, BacktestError, DividendTaxMode, StampDutyMode};
 
 const STOCK: &str = "600000.SH";
 const ETF: &str = "510300.SH";
@@ -121,7 +121,7 @@ fn config_defaults_and_validation() {
     assert_eq!(config.etf_min_commission, d("5"));
     assert_eq!(config.transfer_fee_rate, d("0.00001"));
     assert_eq!(config.stamp_duty, StampDutyMode::Historical);
-    assert_eq!(config.slippage_bps, 0);
+    assert_eq!(config.slippage_bps, Decimal::ZERO);
     assert_eq!(config.slippage_ticks, 0);
     assert_eq!(config.max_volume_ratio, d("0.10"));
     assert_eq!(config.delist_recovery_ratio, Decimal::ONE);
@@ -175,7 +175,11 @@ fn config_defaults_and_validation() {
             ..config.clone()
         },
         BacktestConfig {
-            slippage_bps: 10_001,
+            slippage_bps: d("-0.1"),
+            ..config.clone()
+        },
+        BacktestConfig {
+            slippage_bps: Decimal::from(10_000),
             ..config
         },
     ] {
@@ -184,4 +188,20 @@ fn config_defaults_and_validation() {
             Err(BacktestError::InvalidConfig(_))
         ));
     }
+}
+
+#[test]
+fn old_run_config_defaults_to_statutory_dividend_tax() {
+    let mut config = crate::report::report_config(&BacktestConfig::default());
+    config.as_object_mut().unwrap().remove("dividend_tax");
+    config["log_level"] = "Off".into();
+    config["slippage_bps"] = 10.into();
+    let restored: BacktestConfig = serde_json::from_value(config).unwrap();
+    assert_eq!(restored.dividend_tax, DividendTaxMode::Statutory);
+    assert_eq!(restored.slippage_bps, Decimal::TEN);
+    assert!(!restored.log_enabled);
+    assert_eq!(
+        serde_json::from_value::<BacktestConfig>(serde_json::to_value(&restored).unwrap()).unwrap(),
+        restored
+    );
 }

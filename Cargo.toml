@@ -15,7 +15,7 @@ members = [
     "bins/qfactor",
     "bins/qbacktest",
 ]
-exclude = ["examples/etf-momentum"]
+exclude = ["examples/etf-momentum", "reconcile/strategies"]
 
 [workspace.package]
 edition = "2024"

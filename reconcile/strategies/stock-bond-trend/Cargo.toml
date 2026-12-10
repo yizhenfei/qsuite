@@ -1,0 +1,13 @@
+[package]
+name = "jq-stock-bond-trend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+qsuite-strategy-sdk.workspace = true
+jq-strategy-common.workspace = true
+rust_decimal.workspace = true

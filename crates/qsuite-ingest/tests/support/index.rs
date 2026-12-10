@@ -23,27 +23,8 @@ impl HttpTransport for IndexSources {
             b"<tr><td>600000</td><td>2005-04-08</td><td>2005-06-30</td></tr>".to_vec()
         } else if url == sina_history_component_url("000300", 2) {
             b"<table></table>".to_vec()
-        } else if url.contains("index-perf?indexCode=000300") {
-            let rows=BAR_DATES.map(|d|format!(r#"{{"tradeDate":"{}","open":100,"high":100,"low":100,"close":100,"change":0,"tradingVol":100,"tradingValue":"0.0001"}}"#,d.replace('-',"")));
-            format!(r#"{{"code":"200","data":[{}]}}"#, rows.join(",")).into_bytes()
-        } else if url.contains("code=zs_000300") {
-            let rows = BAR_DATES
-                .iter()
-                .filter(|d| url.contains(&format!("start={}0101", &d[..4])))
-                .map(|d| format!(r#"["{d}","100","100","0","0","100","100","1","1"]"#))
-                .collect::<Vec<_>>();
-            format!(r#"[{{"status":0,"hq":[{}]}}]"#, rows.join(",")).into_bytes()
-        } else if url.contains("param=sh000300") {
-            let rows = BAR_DATES
-                .iter()
-                .filter(|d| url.contains(&format!("day,{}-01-01", &d[..4])))
-                .map(|d| format!(r#"["{d}","100","100","100","100","1"]"#))
-                .collect::<Vec<_>>();
-            format!(
-                r#"{{"code":0,"data":{{"sh000300":{{"day":[{}]}}}}}}"#,
-                rows.join(",")
-            )
-            .into_bytes()
+        } else if let Some(body) = index_daily_response(url, &BAR_DATES) {
+            body
         } else {
             panic!("unexpected index URL {url}")
         };
@@ -53,6 +34,40 @@ impl HttpTransport for IndexSources {
             body,
         })
     }
+}
+pub fn index_daily_response(url: &str, dates: &[&str]) -> Option<Vec<u8>> {
+    for code in ["000300", "000852", "000906"] {
+        if url.contains(&format!("index-perf?indexCode={code}")) {
+            let rows = dates.iter().map(|d| format!(
+                r#"{{"tradeDate":"{}","open":100,"high":100,"low":100,"close":100,"change":0,"tradingVol":100,"tradingValue":"0.0001"}}"#,
+                d.replace('-', ""),
+            )).collect::<Vec<_>>();
+            return Some(format!(r#"{{"code":"200","data":[{}]}}"#, rows.join(",")).into_bytes());
+        }
+        if url.contains(&format!("code=zs_{code}")) {
+            let rows = dates
+                .iter()
+                .filter(|d| url.contains(&format!("start={}0101", &d[..4])))
+                .map(|d| format!(r#"["{d}","100","100","0","0","100","100","1","1"]"#))
+                .collect::<Vec<_>>();
+            return Some(format!(r#"[{{"status":0,"hq":[{}]}}]"#, rows.join(",")).into_bytes());
+        }
+        if url.contains(&format!("param=sh{code}")) {
+            let rows = dates
+                .iter()
+                .filter(|d| url.contains(&format!("day,{}-01-01", &d[..4])))
+                .map(|d| format!(r#"["{d}","100","100","100","100","1"]"#))
+                .collect::<Vec<_>>();
+            return Some(
+                format!(
+                    r#"{{"code":0,"data":{{"sh{code}":{{"day":[{}]}}}}}}"#,
+                    rows.join(","),
+                )
+                .into_bytes(),
+            );
+        }
+    }
+    None
 }
 pub struct FixedBaoStock;
 impl BaoStockTransport for FixedBaoStock {

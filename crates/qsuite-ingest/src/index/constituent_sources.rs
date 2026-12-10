@@ -249,6 +249,12 @@ impl HistoryPages {
         Ok(pages)
     }
 }
+pub fn has_index_constituent_sources(id: SecurityId) -> bool {
+    id == crate::CSI300_INDEX_ID
+        .parse()
+        .expect("valid CSI 300 security ID")
+}
+
 pub type BaoStockFactory<'a> = dyn FnMut() -> Result<Box<dyn BaoStockTransport>, IngestError> + 'a;
 pub fn default_baostock_transport() -> Result<Box<dyn BaoStockTransport>, IngestError> {
     Ok(Box::new(TcpBaoStockClient::connect_default()?))
@@ -331,7 +337,7 @@ fn fetch_raw(
     mut progress: impl FnMut(IndexConstituentFetchProgress<'_>),
     mut year_fetch: impl FnMut(i32, TradeDate, TradeDate) -> Result<Vec<BaoStockSnapshot>, IngestError>,
 ) -> Result<IndexConstituentFetchReport, IngestError> {
-    if cutoff < list || id.to_string() != crate::CSI300_INDEX_ID {
+    if cutoff < list || !has_index_constituent_sources(id) {
         return Err(invalid(format!(
             "unsupported constituent range for {id} through {cutoff}"
         )));

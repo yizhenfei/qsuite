@@ -35,6 +35,7 @@ fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
         ("security_info", t.security_info),
         ("security_industry", t.security_industry),
         ("share_capital", t.share_capital),
+        ("etf_nav", t.etf_nav),
         ("corporate_action", t.corporate_action),
         ("index_daily_bar", t.index_daily_bar),
         ("index_constituent", t.index_constituent),

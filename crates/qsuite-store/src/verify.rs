@@ -11,6 +11,8 @@ use std::{
     path::Path,
 };
 
+const CSI300_INDEX_ID: &str = "000300.SH";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TableSummary {
     pub name: String,
@@ -209,6 +211,23 @@ impl DataStore {
                 );
             }
         }
+        if let Some(entry) = &t.etf_nav {
+            let nav = report.read(
+                root,
+                ETF_NAV_TABLE_STEM,
+                Some(entry),
+                false,
+                read_etf_nav_parquet,
+                Vec::len,
+            );
+            if let (Some(rows), Some(c), Some(s)) = (&nav, &cal, &securities) {
+                report.check(
+                    ETF_NAV_TABLE_STEM,
+                    "references",
+                    validate_etf_nav_against_refs(rows, c, s),
+                );
+            }
+        }
         let index_required = t.index_daily_bar.is_some()
             || t.index_constituent.is_some()
             || securities
@@ -223,11 +242,17 @@ impl DataStore {
             read_index_daily_bar_parquet,
             Vec::len,
         );
+        let csi300: SecurityId = CSI300_INDEX_ID.parse()?;
+        let constituents_required = securities.iter().flatten().any(|s| {
+            s.security_type == SecurityType::Index
+                && s.security_id == csi300
+                && s.list_date <= latest
+        });
         let members = report.read(
             root,
             "index_constituent",
             t.index_constituent.as_ref(),
-            index_required,
+            constituents_required,
             read_index_constituent_parquet,
             Vec::len,
         );
@@ -307,7 +332,7 @@ fn verify_constituent_counts(
     members: &[IndexConstituent],
     report: &mut VerifyReport,
 ) -> Result<(), StoreError> {
-    let index: SecurityId = "000300.SH".parse()?;
+    let index: SecurityId = CSI300_INDEX_ID.parse()?;
     let mut changes = HashMap::<TradeDate, i64>::new();
     let mut first = None;
     for r in members.iter().filter(|r| r.index_id == index) {

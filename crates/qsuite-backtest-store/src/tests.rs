@@ -57,6 +57,7 @@ fn result() -> BacktestResult {
         total_commission: decimal("5.0000"),
         total_stamp_duty: Decimal::ZERO,
         total_transfer_fee: decimal("0.0100"),
+        total_dividend_tax: Decimal::ZERO,
         total_slippage_cost: Decimal::ZERO,
         reject_stats: Default::default(),
         yearly: Vec::new(),

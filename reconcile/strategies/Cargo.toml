@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["common", "ma-cross", "asset-momentum", "size-rotation", "low-vol", "rebound", "vic-123", "vic-2b", "msnr", "wave-two", "main-wave", "etf30", "gold-breakout", "breakout-55", "sector-wave", "etf-pulse", "all-weather", "stock-bond-trend", "core3", "core3-bruni", "csi300-pullback", "industry-reversal", "etf-discount"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+rust-version = "1.89"
+
+[workspace.dependencies]
+qsuite-strategy-sdk = { path = "../../crates/qsuite-strategy-sdk" }
+jq-strategy-common = { path = "common" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+rust_decimal = { version = "1", default-features = false, features = ["std"] }

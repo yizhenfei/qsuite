@@ -31,6 +31,8 @@ pub use market::*;
 pub mod industry;
 pub use industry::*;
 
+pub mod etf_nav;
+pub use etf_nav::*;
 pub mod share_capital;
 pub use share_capital::*;
 
