@@ -1,11 +1,13 @@
 use crate::*;
 use qsuite_eval::{
-    EvalConfig, EvalContext, FactorFingerprint, FingerprintConfig, coarse_screen, exact_rank_corr,
+    EvalConfig, EvalContext, FactorEvalReport, FactorFingerprint, FingerprintConfig,
+    NeutralizedPanel, coarse_screen, exact_rank_corr,
 };
 use qsuite_factor::{FactorSpec, check_factor};
 use qsuite_factor_store::*;
 use qsuite_store::DataStore;
 use serde_json::{Value, json};
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -83,7 +85,27 @@ struct MiningSession<'a> {
     fp: FingerprintConfig,
     context: Option<(usize, EvalContext)>,
     fingerprints: Vec<(i64, FactorFingerprint)>,
+    panels: HashMap<i64, NeutralizedPanel>,
     accepted: Vec<FactorRecord>,
+}
+
+enum Precheck {
+    Rejected(RejectedCandidate),
+    Ready(Box<PendingCandidate>),
+}
+
+type AttemptOutcome = (MiningOutcome, SanitizedAttemptFeedback);
+type RejectedCandidate = (AttemptOutcome, Option<i64>, Option<String>, usize, Value);
+type QualityEvaluation = (
+    FactorEvalReport,
+    Gate1Verdict,
+    Option<(NeutralizedPanel, FactorFingerprint)>,
+);
+
+struct PendingCandidate {
+    factor: CheckedCandidate,
+    flipped_hash: Option<String>,
+    evaluation: Option<Result<QualityEvaluation, LlmError>>,
 }
 
 #[rustfmt::skip]
@@ -139,6 +161,7 @@ impl<'a> MineOrchestrator<'a> {
                     low_coverage_fallback: gate2.low_coverage_fallback,
                 },
                 context: None, fingerprints: Vec::new(), accepted: self.accepted()?,
+                panels: HashMap::new(),
             };
             let llm = &self.config.llm;
             let window = llm.feedback_window_rounds;
@@ -168,7 +191,6 @@ impl<'a> MineOrchestrator<'a> {
                 if !reason.is_empty() { return Ok(reason); }
                 let round_start = Instant::now();
                 let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
-                if !session.accepted.is_empty() { timed(&mut round.timing.ctx_ms, || session.prepare(self.data_store, store, 0))?; }
                 let library = AnonymizedLibrary::build(&session.accepted, llm.library_sample_limit);
                 let user = build_user_prompt(llm.batch_size, &library, &feedback);
                 let response = timed(&mut round.timing.llm_ms, || provider.complete(&system, &user))?;
@@ -177,10 +199,34 @@ impl<'a> MineOrchestrator<'a> {
                 (round.generated, round.usage) = (candidates.len(), response.usage);
                 let mut items = Vec::with_capacity(round.generated);
                 run.total_generated += round.generated;
+                let mut staged = Vec::with_capacity(round.generated);
                 for (index, candidate) in candidates.iter().enumerate() {
+                    if self.stop_flag.load(Ordering::Relaxed) { break; }
+                    let stage = self.precheck(session.provider, &system, &candidate.expr_toml, (&mut usage, &mut round));
+                    let failed = stage.is_err();
+                    staged.push((index, candidate, stage));
+                    if failed { break; }
+                }
+                let survivors: Vec<_> = staged.iter_mut().filter_map(|(index, candidate, stage)| match stage {
+                    Ok(Precheck::Ready(pending)) => Some((*index, *candidate, pending.as_mut())),
+                    _ => None,
+                }).collect();
+                let warmup = survivors.iter().map(|(_, _, pending)| pending.factor.checked.warmup_days).max();
+                let mut context_error = warmup.and_then(|days| timed(&mut round.timing.ctx_ms, || session.prepare(self.data_store, store, days)).err());
+                if warmup.is_some() && context_error.is_none() {
+                    let ctx = &session.context.as_ref().expect("loaded context").1;
+                    let (eval, fp, gate1) = (&session.eval, &session.fp, &self.config.gate1_quality);
+                    timed(&mut round.timing.eval_ms, || std::thread::scope(|scope| {
+                        let universe_avg = ctx.avg_universe_size();
+                        for (_, _, pending) in survivors {
+                            scope.spawn(move || pending.evaluation = Some(Self::evaluate_candidate(pending, ctx, eval, fp, gate1, universe_avg)));
+                        }
+                    }));
+                }
+                for (index, candidate, stage) in staged {
                     if run.total_accepted >= budget.max_accepted || self.stop_flag.load(Ordering::Relaxed) { break; }
-                    let (outcome, item) = self.process(&mut session, &library, &system, candidate,
-                        (run.id, round.round_no, index + offset), (&mut usage, &mut round))?;
+                    let (outcome, item) = self.process(&mut session, &library, candidate,
+                        (run.id, round.round_no, index + offset), (stage?, &mut context_error), &mut round.timing)?;
                     match outcome {
                         MiningOutcome::Accepted => {
                             round.accepted += 1;
@@ -218,15 +264,13 @@ impl<'a> MineOrchestrator<'a> {
         })
     }
 
-    fn process(
-        &self, session: &mut MiningSession<'_>, library: &AnonymizedLibrary, system: &str,
-        candidate: &GeneratedCandidate, position: (i64, usize, usize),
-        accounting: (&mut TokenUsage, &mut RoundSummary),
-    ) -> Result<(MiningOutcome, SanitizedAttemptFeedback), LlmError> {
-        use MiningOutcome::*;
+    fn auditor<'c>(
+        &self, candidate: &'c GeneratedCandidate, position: (i64, usize, usize),
+    ) -> impl Fn(MiningOutcome, Option<i64>, Option<&str>, usize, Value, SanitizedAttemptFeedback)
+        -> Result<AttemptOutcome, LlmError> + use<'a, 'c> {
         let store = self.factor_store;
         let raw = candidate.expr_toml.as_str();
-        let audit = |outcome, factor_id, expr_hash: Option<&str>, repair_count, detail, feedback| {
+        move |outcome, factor_id, expr_hash: Option<&str>, repair_count, detail, feedback| {
             store.record_mining_attempt(CreateMiningAttemptInput {
                 run_id: position.0, round_no: position.1, candidate_index: position.2,
                 factor_id, expr_hash, hypothesis: Some(&candidate.hypothesis),
@@ -234,13 +278,24 @@ impl<'a> MineOrchestrator<'a> {
                 diagnostic_json: &json!({"detail": detail, "feedback": feedback}).to_string(),
             })?;
             Ok((outcome, feedback))
+        }
+    }
+
+    fn precheck(
+        &self, provider: &dyn LlmProvider, system: &str, raw: &str,
+        accounting: (&mut TokenUsage, &mut RoundSummary),
+    ) -> Result<Precheck, LlmError> {
+        use MiningOutcome::*;
+        let store = self.factor_store;
+        let audit = |outcome, id, hash: Option<&str>, repairs, detail, feedback| {
+            Ok(Precheck::Rejected(((outcome, feedback), id, hash.map(str::to_owned), repairs, detail)))
         };
         let preview = |outcome| SanitizedAttemptFeedback { expr_preview: raw.into(), outcome };
         let (run_usage, round) = accounting;
         let timing = &mut round.timing;
         let mut add_usage = |tokens| { run_usage.add_assign(tokens); round.usage.add_assign(tokens); };
         let mut repair_ms = 0;
-        let mut factor = match timed(&mut repair_ms, || check_with_auto_repair(session.provider, system, raw, self.config.llm.max_repairs)) {
+        let factor = match timed(&mut repair_ms, || check_with_auto_repair(provider, system, raw, self.config.llm.max_repairs)) {
             Ok(factor) => factor,
             Err(error) => {
                 use CheckOrRepairFailure as Check;
@@ -266,30 +321,67 @@ impl<'a> MineOrchestrator<'a> {
         }
         let hash = &factor.checked.expr_hash;
         if let Some(existing) = store.find_factor_by_hash(hash)? { return duplicate(existing.id, hash); }
-        timed(&mut timing.ctx_ms, || session.prepare(self.data_store, store, factor.checked.warmup_days))?;
-        let ctx = &session.context.as_ref().expect("loaded context").1;
-        let gate1 = &self.config.gate1_quality;
-        let mut report = timed(&mut timing.eval_ms, || ctx.evaluate(&factor.spec, &session.eval))?;
+        Ok(Precheck::Ready(Box::new(PendingCandidate { factor, flipped_hash: None, evaluation: None })))
+    }
+
+    fn evaluate_candidate(
+        pending: &mut PendingCandidate, ctx: &EvalContext, eval: &EvalConfig, fp: &FingerprintConfig,
+        gate1: &Gate1Config, universe_avg: f64,
+    ) -> Result<QualityEvaluation, LlmError> {
+        let factor = &mut pending.factor;
+        let mut report = ctx.evaluate(&factor.spec, eval)?;
         if should_flip_sign(&report, gate1) {
             factor.expr_toml = negate_factor_toml(&factor.expr_toml)?;
             factor.spec = FactorSpec::parse_toml(&factor.expr_toml)?;
             let hash = check_factor(&factor.spec)?.expr_hash;
-            if let Some(existing) = store.find_factor_by_hash(&hash)? { return duplicate(existing.id, &hash); }
-            report = timed(&mut timing.eval_ms, || ctx.evaluate(&factor.spec, &session.eval))?;
+            pending.flipped_hash = Some(hash);
+            report = ctx.evaluate(&factor.spec, eval)?;
         }
-        let panel = timed(&mut timing.eval_ms, || ctx.extract_neutralized_panel(&factor.spec, &session.eval))?;
-        let verdict = evaluate_gate1(&report, universe_size(report.portfolio.avg_pool_count, panel.coverage_ratio), gate1);
+        let verdict = evaluate_gate1(&report, universe_avg, gate1);
+        let panel_and_fp = if verdict.passed {
+            let panel = ctx.extract_neutralized_panel(&factor.spec, eval)?;
+            let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
+            Some((panel, fingerprint))
+        } else { None };
+        Ok((report, verdict, panel_and_fp))
+    }
+
+    fn process(
+        &self, session: &mut MiningSession<'_>, library: &AnonymizedLibrary, candidate: &GeneratedCandidate,
+        position: (i64, usize, usize), (stage, context_error): (Precheck, &mut Option<LlmError>), timing: &mut RoundTiming,
+    ) -> Result<AttemptOutcome, LlmError> {
+        use MiningOutcome::*;
+        let store = self.factor_store;
+        let raw = candidate.expr_toml.as_str();
+        let audit = self.auditor(candidate, position);
+        let preview = |outcome| SanitizedAttemptFeedback { expr_preview: raw.into(), outcome };
+        let PendingCandidate { factor, flipped_hash, evaluation } = match stage {
+            Precheck::Rejected(((outcome, feedback), id, hash, repairs, detail)) =>
+                return audit(outcome, id, hash.as_deref(), repairs, detail, feedback),
+            Precheck::Ready(pending) => *pending,
+        };
+        let repairs = factor.repair_count;
+        let duplicate = |id, hash: &str| audit(HashDup, Some(id), Some(hash), repairs, Value::Null,
+            preview(SanitizedOutcome::DuplicateHash));
+        for hash in std::iter::once(factor.checked.expr_hash.as_str()).chain(flipped_hash.as_deref()) {
+            if let Some(existing) = store.find_factor_by_hash(hash)? { return duplicate(existing.id, hash); }
+        }
+        if let Some(error) = context_error.take() { return Err(error); }
+        let (report, verdict, panel_and_fp) = evaluation.expect("evaluated candidate")?;
+        let ctx = &session.context.as_ref().expect("loaded context").1;
         let gate2 = &self.config.gate2_dedup;
         let mut conflict = None;
         let dedup_start = Instant::now();
-        let fingerprint = verdict.passed.then(|| ctx.fingerprint_from_panel(&panel, &session.eval, &session.fp));
-        if let Some(fp) = &fingerprint {
+        if let Some((panel, fp)) = &panel_and_fp {
             let cached: Vec<_> = session.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
             for hit in coarse_screen(fp, &cached, gate2.max_abs_rank_corr, &session.fp)? {
                 let old = session.accepted.iter().find(|r| r.id == hit.id).expect("cached accepted factor");
                 let spec = FactorSpec::parse_toml(&old.expr_toml)?;
-                let other = ctx.extract_neutralized_panel(&spec, &session.eval)?;
-                let corr = exact_rank_corr(hit.id, &panel, &other)?.abs_mean_rank_corr;
+                let other = match session.panels.entry(hit.id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(ctx.extract_neutralized_panel(&spec, &session.eval)?),
+                };
+                let corr = exact_rank_corr(hit.id, panel, other)?.abs_mean_rank_corr;
                 if corr >= gate2.max_abs_rank_corr && conflict.as_ref().is_none_or(|(_, best, _)| corr > *best)
                 { conflict = Some((hit.id, corr, spec)); }
             }
@@ -310,16 +402,18 @@ impl<'a> MineOrchestrator<'a> {
         };
         let id = created.id;
         store.save_factor_eval(&id.to_string(), &report)?;
-        let (outcome, detail, feedback) = if let Some(fp) = fingerprint.filter(|_| conflict.is_none() || replace) {
+        let (outcome, detail, feedback) = if let Some((panel, fp)) = panel_and_fp.filter(|_| conflict.is_none() || replace) {
             timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
             let accepted = set_status(store, id, FactorStatus::Accepted, None)?;
             if let Some((old, _, _)) = &conflict {
                 set_status(store, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
                 session.accepted.retain(|r| r.id != *old);
                 session.fingerprints.retain(|(other, _)| other != old);
+                session.panels.remove(old);
             }
             session.accepted.push(accepted);
             session.fingerprints.push((id, fp));
+            session.panels.insert(id, panel);
             let next = AnonymizedLibrary::build(&session.accepted, self.config.llm.library_sample_limit);
             let alias = next.alias_for_id(id).unwrap_or_default().into();
             (Accepted, json!({"replaced": conflict.map(|(old, _, _)| old)}), preview(SanitizedOutcome::Accepted { alias }))
@@ -364,6 +458,7 @@ impl MiningSession<'_> {
             self.fingerprints.push((id, fp));
         }
         self.context = Some((max_warmup, ctx));
+        self.panels.clear();
         Ok(())
     }
 }
@@ -382,9 +477,4 @@ fn set_status(store: &FactorStore, id: i64, new_status: FactorStatus, status_not
     store.update_factor_status(UpdateStatusInput {
         target: &id.to_string(), new_status, status_note, name: None, description: None,
     }).map_err(Into::into)
-}
-
-#[allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
-fn universe_size(avg_pool_count: f64, coverage: f64) -> f64 {
-    avg_pool_count / coverage
 }

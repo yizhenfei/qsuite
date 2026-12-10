@@ -460,6 +460,8 @@ impl EvalContext {
         let mut mask = vec![true; cells];
         mask[2 * n + 4..4 * n].fill(false);
         let latest = *dates.last().unwrap();
+        let end = c.end.unwrap_or(latest);
+        let stop = dates.partition_point(|&date| date <= end);
         let panel = MarketPanel {
             eval_start_idx,
             dates: dates.clone(),
@@ -500,8 +502,8 @@ impl EvalContext {
             NeutralizeMode::Industry => vec![Some(0), Some(1), Some(1), None, None],
             NeutralizeMode::Market | NeutralizeMode::None => vec![None; n],
         };
-        let eval_dates = dates[start..].to_vec();
-        let obs_dates = dates[eval_start_idx..dates.len() - 2].to_vec();
+        let eval_dates = dates[start..stop].to_vec();
+        let obs_dates = dates[eval_start_idx..stop - 2].to_vec();
         Self {
             latest,
             obs_groups: vec![groups; obs_dates.len()],
@@ -528,6 +530,9 @@ impl EvalContext {
         self.panel.securities.len()
     }
 
+    pub(crate) fn sample_observation_range(&self) -> std::ops::Range<usize> {
+        self.first..self.obs_dates.len().min(self.obs_groups.len())
+    }
     pub(crate) fn observation_mask_count(&self, observation: usize) -> usize {
         let row = self.panel.eval_start_idx + observation;
         (0..self.security_count())

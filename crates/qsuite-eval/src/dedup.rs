@@ -205,6 +205,13 @@ pub fn exact_rank_corr(
 }
 
 impl EvalContext {
+    pub fn avg_universe_size(&self) -> f64 {
+        let window = self.sample_observation_range();
+        let days = window.len();
+        let total: usize = window.map(|day| self.observation_mask_count(day)).sum();
+        total as f64 / days.max(1) as f64
+    }
+
     pub fn fingerprint_config_hash(
         &self,
         config: &EvalConfig,
@@ -329,6 +336,47 @@ mod tests {
         assert!(
             (actual - expected).abs() < tolerance,
             "{actual} differs from {expected} by at least {tolerance}"
+        );
+    }
+
+    #[test]
+    fn average_universe_size_matches_coverage_adjusted_pool_count_for_one_day() {
+        let mut config = config();
+        config.decay = 3;
+        config.end = Some("2024-01-05".parse().unwrap());
+        let ctx = EvalContext::fingerprint_fixture(&config);
+        let spec = FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap();
+        let report = ctx.evaluate(&spec, &config).unwrap();
+        let panel = ctx.extract_neutralized_panel(&spec, &config).unwrap();
+        assert_eq!(
+            ctx.avg_universe_size(),
+            report.portfolio.avg_pool_count / panel.coverage_ratio
+        );
+    }
+
+    #[test]
+    fn average_universe_size_counts_empty_mask_dates() {
+        let mut config = config();
+        config.decay = 3;
+        let ctx = EvalContext::fingerprint_fixture(&config);
+        let spec = FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap();
+        let report = ctx.evaluate(&spec, &config).unwrap();
+        let panel = ctx.extract_neutralized_panel(&spec, &config).unwrap();
+        near(ctx.avg_universe_size(), 2.0, 1e-12);
+        near(
+            report.portfolio.avg_pool_count / panel.coverage_ratio,
+            4.0,
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn average_universe_size_is_zero_for_an_empty_window() {
+        let mut config = config();
+        config.start = "2024-01-06".parse().unwrap();
+        assert_eq!(
+            EvalContext::fingerprint_fixture(&config).avg_universe_size(),
+            0.0
         );
     }
 
