@@ -1031,3 +1031,340 @@ fn benchmark_open_loads_index_open_and_preserves_missing_dates() {
     }
     assert!(panel.bench_open[5].is_nan());
 }
+
+#[test]
+fn tushare_field_ratios_typecheck_as_numbers() {
+    for expr in [
+        "margin_balance / circ_cap",
+        "mf_main_net_amount / amount",
+        "fin_equity / cap",
+        "fin_ocf_ttm / fin_net_profit_ttm",
+        "short_volume / volume",
+    ] {
+        assert_eq!(
+            check_factor(&formula(expr)).unwrap().output_type,
+            ExprType {
+                shape: Shape::Panel,
+                value_type: ValueType::Number,
+            },
+            "{expr}"
+        );
+    }
+}
+
+fn tushare_values(panel: &MarketPanel, expr: &str, security: SecurityId) -> Vec<f64> {
+    let output = evaluate_on_panel(
+        &check_factor(&formula(expr)).unwrap(),
+        panel,
+        &UniverseMask::all_trading(panel),
+    )
+    .unwrap();
+    let col = output
+        .securities
+        .iter()
+        .position(|&id| id == security)
+        .unwrap();
+    output
+        .values
+        .chunks_exact(output.securities.len())
+        .map(|row| row[col])
+        .collect()
+}
+
+#[test]
+fn tushare_fields_are_nan_when_optional_tables_are_absent() {
+    let fixture = market_fixture();
+    let panel =
+        MarketPanel::load(&fixture.store, fixture.dates[0], fixture.dates[5], 0, None).unwrap();
+    let mask = UniverseMask::all_trading(&panel);
+    for field in BuiltinField::ALL
+        .iter()
+        .filter(|field| field.dataset().is_some())
+    {
+        let checked = check_factor(&formula(field.as_str())).unwrap();
+        let output = evaluate_on_panel(&checked, &panel, &mask).unwrap();
+        assert_eq!(
+            output.values.len(),
+            panel.dates.len() * panel.securities.len()
+        );
+        assert!(
+            output.values.iter().all(|value| value.is_nan()),
+            "{field:?}"
+        );
+    }
+}
+
+fn financial_report(
+    security_id: SecurityId,
+    end_date: &str,
+    ann_date: TradeDate,
+    revenue: i64,
+    net_profit: i64,
+) -> FinancialReport {
+    FinancialReport {
+        security_id,
+        end_date: end_date.parse().unwrap(),
+        ann_date,
+        update_flag: 0,
+        comp_type: 1,
+        total_revenue: Some((revenue + 100).into()),
+        revenue: Some(revenue.into()),
+        oper_cost: None,
+        operate_profit: None,
+        n_income: None,
+        n_income_attr_p: Some(net_profit.into()),
+        profit_dedt: None,
+        rd_exp: None,
+        total_assets: None,
+        total_liab: None,
+        equity_attr_p: Some(revenue.into()),
+        total_cur_assets: None,
+        total_cur_liab: None,
+        money_cap: None,
+        inventories: None,
+        accounts_receiv: None,
+        n_cashflow_act: Some((revenue * 2).into()),
+        n_cashflow_inv_act: None,
+        capex: None,
+        roe: None,
+        roe_dt: None,
+        roa: None,
+        grossprofit_margin: None,
+    }
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn financial_projection_activates_reports_and_restatements_on_ann_date() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let [id, other, ..] = fixture.ids;
+    let prior = financial_report(id, "1990-03-31", dates[1], 10, 0);
+    let latest = financial_report(id, "1990-06-30", dates[2], 30, 0);
+    let prior_restatement = FinancialReport {
+        ann_date: dates[4],
+        update_flag: 1,
+        revenue: Some(12.into()),
+        ..prior.clone()
+    };
+    let latest_restatement = FinancialReport {
+        ann_date: dates[5],
+        update_flag: 1,
+        revenue: Some(35.into()),
+        equity_attr_p: Some(35.into()),
+        ..latest.clone()
+    };
+    let other_report = financial_report(other, "1990-06-30", dates[1], 90, 0);
+    fixture
+        .store
+        .publish_financial_report(&[
+            prior,
+            prior_restatement,
+            latest,
+            latest_restatement,
+            other_report,
+        ])
+        .unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
+
+    let equity = tushare_values(&panel, "fin_equity", id);
+    assert!(equity[0].is_nan());
+    assert_eq!(equity[1..], [10.0, 30.0, 30.0, 30.0, 35.0]);
+
+    let sq = tushare_values(&panel, "fin_revenue_sq", id);
+    assert!(sq[0].is_nan());
+    assert_eq!(sq[1..], [10.0, 20.0, 20.0, 18.0, 23.0]);
+    assert!(
+        tushare_values(&panel, "fin_revenue_ttm", id)
+            .iter()
+            .all(|v| v.is_nan())
+    );
+
+    let other_equity = tushare_values(&panel, "fin_equity", other);
+    assert_eq!(other_equity[3], 90.0);
+    assert!(other_equity[5].is_nan());
+    assert!(
+        tushare_values(&panel, "fin_revenue_sq", other)
+            .iter()
+            .all(|v| v.is_nan())
+    );
+}
+
+#[test]
+#[allow(clippy::float_arithmetic, clippy::float_cmp)]
+fn financial_projection_computes_sq_ttm_and_yoy_across_quarters() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let id = fixture.ids[0];
+    let prior_dates = ["1988-03-31", "1988-06-30", "1988-09-30", "1988-12-31"];
+    let current_dates = ["1989-03-31", "1989-06-30", "1989-09-30", "1989-12-31"];
+    let prior_revenue = [10, 30, 30, 70];
+    let prior_profit = [-10, -25, -5, 10];
+    let current_revenue = [15, 42, 75, 131];
+    let current_profit = [-5, -15, 5, 35];
+    let mut reports = Vec::new();
+    for q in 0..4 {
+        reports.push(financial_report(
+            id,
+            prior_dates[q],
+            dates[0],
+            prior_revenue[q],
+            prior_profit[q],
+        ));
+    }
+    for q in 0..4 {
+        reports.push(financial_report(
+            id,
+            current_dates[q],
+            dates[q + 1],
+            current_revenue[q],
+            current_profit[q],
+        ));
+    }
+    fixture.store.publish_financial_report(&reports).unwrap();
+
+    let panel = MarketPanel::load(&fixture.store, dates[1], dates[4], 0, None).unwrap();
+    for (expr, expected) in [
+        ("fin_revenue_sq", [15.0, 27.0, 33.0, 56.0]),
+        ("fin_revenue_ttm", [75.0, 82.0, 115.0, 131.0]),
+        ("fin_ocf_sq", [30.0, 54.0, 66.0, 112.0]),
+        ("fin_ocf_ttm", [150.0, 164.0, 230.0, 262.0]),
+        ("fin_net_profit_sq", [-5.0, -10.0, 20.0, 30.0]),
+        ("fin_net_profit_ttm", [15.0, 20.0, 20.0, 35.0]),
+        ("fin_revenue_yoy", [0.5, 0.35, f64::NAN, 0.4]),
+        ("fin_net_profit_yoy", [0.5, 1.0 / 3.0, 0.0, 1.0]),
+    ] {
+        for (actual, expected) in tushare_values(&panel, expr, id).into_iter().zip(expected) {
+            assert!(
+                if expected.is_nan() {
+                    actual.is_nan()
+                } else {
+                    (actual - expected).abs() < 1e-12
+                },
+                "{expr}: {actual} != {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn tushare_daily_fields_load_on_demand_and_use_existing_volume_adjustment() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let [id, other, ..] = fixture.ids;
+    let daily_basic = DailyBasic {
+        security_id: id,
+        trade_date: dates[2],
+        turnover_rate: Some(Decimal::new(5807, 6)),
+        turnover_rate_f: None,
+        pe: None,
+        pe_ttm: None,
+        pb: None,
+        ps: None,
+        ps_ttm: None,
+        dv_ratio: None,
+        dv_ttm: None,
+        free_share: Some(1000),
+    };
+    let manifest = fixture
+        .store
+        .publish_daily_basic(
+            &[(
+                1990,
+                vec![
+                    daily_basic.clone(),
+                    DailyBasic {
+                        security_id: other,
+                        trade_date: dates[3],
+                        ..daily_basic
+                    },
+                ],
+            )]
+            .into(),
+        )
+        .unwrap();
+    let daily_path = &manifest.tables.daily_basic.unwrap().partitions[0].path;
+    let margin = MarginTrading {
+        security_id: id,
+        trade_date: dates[1],
+        margin_balance: 900.into(),
+        margin_buy: 100.into(),
+        margin_repay: None,
+        short_balance: None,
+        short_volume: 10,
+        short_sell_volume: 2,
+        short_repay_volume: None,
+    };
+    fixture
+        .store
+        .publish_margin_trading(
+            &[(
+                1990,
+                vec![
+                    margin.clone(),
+                    MarginTrading {
+                        trade_date: dates[2],
+                        short_volume: 24,
+                        ..margin
+                    },
+                ],
+            )]
+            .into(),
+        )
+        .unwrap();
+    let flow = MoneyFlow {
+        security_id: id,
+        trade_date: dates[2],
+        buy_sm_vol: 0,
+        sell_sm_vol: 0,
+        buy_md_vol: 0,
+        sell_md_vol: 0,
+        buy_elg_vol: 20,
+        buy_lg_vol: 10,
+        sell_elg_vol: 15,
+        sell_lg_vol: 3,
+        buy_sm_amount: Decimal::ZERO,
+        sell_sm_amount: Decimal::ZERO,
+        buy_md_amount: Decimal::ZERO,
+        sell_md_amount: Decimal::ZERO,
+        buy_elg_amount: 500.into(),
+        buy_lg_amount: 250.into(),
+        sell_elg_amount: 150.into(),
+        sell_lg_amount: 200.into(),
+        net_mf_vol: -5,
+        net_mf_amount: Decimal::new(-40, 0),
+    };
+    fixture
+        .store
+        .publish_money_flow(&[(1990, vec![flow])].into())
+        .unwrap();
+
+    let panel = MarketPanel::load(&fixture.store, dates[1], dates[3], 0, None).unwrap();
+    assert_eq!(tushare_values(&panel, "free_cap", id)[1], 12_000.0);
+    assert!(tushare_values(&panel, "free_cap", other)[2].is_nan());
+    assert_eq!(tushare_values(&panel, "turnover_rate", id)[1], 0.005807);
+    assert_eq!(tushare_values(&panel, "margin_balance", id)[1], 900.0);
+    assert_eq!(tushare_values(&panel, "short_volume", id)[1], 24.0);
+    assert_eq!(tushare_values(&panel, "short_volume / volume", id)[1], 0.24);
+    assert_eq!(
+        tushare_values(&panel, "ts_delay(short_volume, 1)", id)[1],
+        20.0
+    );
+    assert_eq!(tushare_values(&panel, "mf_main_net_amount", id)[1], 400.0);
+    assert_eq!(
+        tushare_values(&panel, "mf_main_net_vol / volume", id)[1],
+        0.12
+    );
+    assert_eq!(tushare_values(&panel, "mf_net_vol", id)[1], -5.0);
+
+    std::fs::remove_file(fixture.store.root().join(daily_path)).unwrap();
+    assert_eq!(tushare_values(&panel, "close", id)[1], 12.0);
+    assert_eq!(tushare_values(&panel, "margin_balance", id)[1], 900.0);
+    let mask = UniverseMask::all_trading(&panel);
+    let unused = FactorSpec::parse_toml("[steps]\nunused = 'free_cap'\noutput = 'close'").unwrap();
+    assert!(evaluate_on_panel(&check_factor(&unused).unwrap(), &panel, &mask).is_ok());
+    assert!(
+        evaluate_on_panel(&check_factor(&formula("free_cap")).unwrap(), &panel, &mask).is_err()
+    );
+}

@@ -4,6 +4,8 @@ use qsuite_store::DataStore;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+pub(crate) mod tushare;
+
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoolVal {
@@ -57,6 +59,7 @@ impl UniverseMask {
 }
 #[derive(Debug, Clone)]
 pub struct MarketPanel {
+    pub dataset_store: Option<DataStore>,
     pub dates: Vec<TradeDate>,
     pub eval_start_idx: usize,
     pub latest_trade_date: TradeDate,
@@ -185,6 +188,7 @@ impl MarketPanel {
             .checked_mul(securities.len())
             .ok_or_else(|| FactorError::DataError("panel size overflow".into()))?;
         let mut panel = Self {
+            dataset_store: Some(store.clone()),
             dates,
             securities,
             eval_start_idx: start - load,

@@ -41,7 +41,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }

@@ -11,8 +11,8 @@ pub use calendar::TradingCalendar;
 pub use date::{CALENDAR_START_DATE, TradeDate};
 pub use decimal::{
     ADJ_FACTOR_SCALE, DECIMAL_PRECISION, DIVIDEND_SCALE, Decimal, MAX_ABS_RAW, PRICE_SCALE,
-    from_scaled_i64, mul_div_round_half_up, parse_decimal_exact, round_half_up,
-    round_to_tick_half_up, to_scaled_i64,
+    RATIO_SCALE, from_scaled_i64, mul_div_round_half_up, parse_decimal_exact,
+    parse_decimal_flexible, round_half_up, round_to_tick_half_up, to_scaled_i64,
 };
 pub use enums::{Board, Exchange, FeeType, RiskStatus, SecurityType, SettlementCycle, TradeStatus};
 pub use error::CoreError;
@@ -35,3 +35,12 @@ pub mod etf_nav;
 pub use etf_nav::*;
 pub mod share_capital;
 pub use share_capital::*;
+
+pub mod daily_basic;
+pub mod financial;
+pub mod margin;
+pub mod money_flow;
+pub use daily_basic::DailyBasic;
+pub use financial::FinancialReport;
+pub use margin::MarginTrading;
+pub use money_flow::MoneyFlow;

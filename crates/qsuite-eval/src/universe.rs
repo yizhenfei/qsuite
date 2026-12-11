@@ -554,6 +554,7 @@ impl EvalContext {
         let end = c.end.unwrap_or(latest);
         let stop = dates.partition_point(|&date| date <= end);
         let panel = MarketPanel {
+            dataset_store: None,
             eval_start_idx,
             dates: dates.clone(),
             securities,

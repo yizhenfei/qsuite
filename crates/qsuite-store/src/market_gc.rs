@@ -350,9 +350,16 @@ fn collect_gc(
             let data = store.data_dir();
             if optional_metadata(&data)?.is_some_and(|meta| meta.is_dir()) {
                 directories.push(data);
-                let daily_bar = store.daily_bar_dir();
-                if optional_metadata(&daily_bar)?.is_some_and(|meta| meta.is_dir()) {
-                    directories.push(daily_bar);
+                for rel in [
+                    crate::DAILY_BAR_DIR,
+                    crate::DAILY_BASIC_DIR,
+                    crate::MARGIN_TRADING_DIR,
+                    crate::MONEY_FLOW_DIR,
+                ] {
+                    let partition_dir = store.root().join(rel);
+                    if optional_metadata(&partition_dir)?.is_some_and(|meta| meta.is_dir()) {
+                        directories.push(partition_dir);
+                    }
                 }
             }
             plan.stale_staging = stale_staging_dirs(store, &references, min_age, now)?;

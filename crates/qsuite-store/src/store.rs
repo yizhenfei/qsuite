@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use qsuite_core::{
-    CALENDAR_START_DATE, EtfNav, SecurityInfo, ShareCapital, TradeDate, TradingCalendar,
+    CALENDAR_START_DATE, DailyBasic, EtfNav, FinancialReport, MarginTrading, MoneyFlow,
+    SecurityInfo, ShareCapital, TradeDate, TradingCalendar,
 };
 use qsuite_storage::{StorageError, fs::atomic_write_bytes};
 
@@ -13,13 +14,15 @@ use crate::calendar::{
     CALENDAR_TABLE_STEM, read_trading_calendar_parquet, validate_trading_calendar,
     write_trading_calendar_parquet,
 };
+use crate::dataset_codec::{DailyDataset, SecurityReferences, validate_daily_refs, validate_year};
 use crate::error::StoreError;
 use crate::etf_nav::*;
+use crate::financial::*;
 use crate::index::*;
 use crate::industry::*;
 use crate::manifest::{
-    CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, TableEntry, hash_and_size_file,
-    immutable_rel_path,
+    CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, PartitionedTableManifest, TableEntry,
+    hash_and_size_file, immutable_rel_path,
 };
 use crate::market_gc::{
     archive_previous_manifest, gc_legacy, optional_metadata, validate_publish_references,
@@ -114,9 +117,17 @@ fn share_capital_refs(
     validate_share_capital_against_refs(rows, securities, calendar.last())
 }
 
+fn financial_refs(
+    rows: &[FinancialReport],
+    calendar: &TradingCalendar,
+    securities: &[SecurityInfo],
+) -> Result<(), StoreError> {
+    validate_financial_refs(rows, &SecurityReferences::new(securities), calendar.last())
+}
+
 macro_rules! referenced_table_methods {
     ($field:ident, $row:ty, $stem:ident, $read:ident, $verify:ident, $publish:ident,
-     $decode:ident, $write:ident, $validate:ident, $stage:ident) => {
+     $decode:ident, $write:ident, $validate:ident, $visibility:vis $stage:ident) => {
         pub fn $read(&self) -> Result<Vec<$row>, StoreError> {
             let manifest = self.read_manifest()?;
             let entry = manifest.tables.$field.ok_or_else(|| missing_table($stem))?;
@@ -138,7 +149,7 @@ macro_rules! referenced_table_methods {
             Ok(rows)
         }
 
-        fn $stage(
+        $visibility fn $stage(
             session: &mut PublishSession<'_>,
             manifest: &mut Manifest,
             calendar: &TradingCalendar,
@@ -153,6 +164,43 @@ macro_rules! referenced_table_methods {
 
         pub fn $publish(&self, rows: &[$row]) -> Result<Manifest, StoreError> {
             self.publish_with_refs(|s, m, c, refs| Self::$stage(s, m, c, refs, rows))
+        }
+    };
+}
+
+macro_rules! partitioned_table_methods {
+    ($field:ident, $row:ty, $read:ident, $read_range:ident, $stage:ident, $publish:ident) => {
+        pub fn $read(&self, year: i32) -> Result<Vec<$row>, StoreError> {
+            self.$read_range(year, year)
+        }
+
+        pub fn $read_range(&self, start_year: i32, end_year: i32) -> Result<Vec<$row>, StoreError> {
+            let manifest = self.read_manifest()?;
+            let table = manifest
+                .tables
+                .$field
+                .as_ref()
+                .ok_or_else(|| missing_table(<$row>::NAME))?;
+            self.read_dataset_years::<$row>(table, start_year..=end_year)
+        }
+
+        pub fn $stage(
+            session: &mut PublishSession<'_>,
+            manifest: &mut Manifest,
+            calendar: &TradingCalendar,
+            securities: &[SecurityInfo],
+            rows_by_year: &BTreeMap<i32, Vec<$row>>,
+        ) -> Result<(), StoreError> {
+            manifest.tables.$field =
+                Some(session.stage_dataset(calendar, securities, rows_by_year)?);
+            Ok(())
+        }
+
+        pub fn $publish(
+            &self,
+            rows_by_year: &BTreeMap<i32, Vec<$row>>,
+        ) -> Result<Manifest, StoreError> {
+            self.publish_with_refs(|s, m, c, refs| Self::$stage(s, m, c, refs, rows_by_year))
         }
     };
 }
@@ -346,6 +394,13 @@ impl DataStore {
                     &self.read_security_from_manifest(&existing)?,
                 )?;
             }
+            if existing.tables.has_tushare_tables() {
+                self.validate_retained_tushare(
+                    &existing,
+                    calendar,
+                    &self.read_security_from_manifest(&existing)?,
+                )?;
+            }
             existing.tables
         } else {
             ManifestTables::default()
@@ -440,6 +495,36 @@ impl DataStore {
         Ok(())
     }
 
+    fn validate_retained_tushare(
+        &self,
+        manifest: &Manifest,
+        calendar: &TradingCalendar,
+        securities: &[SecurityInfo],
+    ) -> Result<(), StoreError> {
+        if !manifest.tables.has_tushare_tables() {
+            return Ok(());
+        }
+        let tables = &manifest.tables;
+        let securities = SecurityReferences::new(securities);
+        let refs = Some((calendar, &securities));
+        use crate::verify::validate_daily_snapshot;
+        if let Some(table) = &tables.daily_basic {
+            validate_daily_snapshot::<DailyBasic>(&self.root, table, refs)?;
+        }
+        if let Some(table) = &tables.margin_trading {
+            validate_daily_snapshot::<MarginTrading>(&self.root, table, refs)?;
+        }
+        if let Some(table) = &tables.money_flow {
+            validate_daily_snapshot::<MoneyFlow>(&self.root, table, refs)?;
+        }
+        if let Some(entry) = &tables.financial_report {
+            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            let rows = read_financial_report_parquet(&self.root.join(&entry.path))?;
+            validate_financial_refs(&rows, &securities, calendar.last())?;
+        }
+        Ok(())
+    }
+
     pub fn publish_security_info(&self, rows: &[SecurityInfo]) -> Result<Manifest, StoreError> {
         validate_security_info_table(rows)?;
         let mut session = self.begin_publish()?;
@@ -458,6 +543,13 @@ impl DataStore {
             )?;
         }
         self.validate_retained_share_capital(&manifest, rows, manifest.latest_trade_date()?)?;
+        if manifest.tables.has_tushare_tables() {
+            self.validate_retained_tushare(
+                &manifest,
+                &self.read_calendar_from_manifest(&manifest)?,
+                rows,
+            )?;
+        }
         manifest.tables.security_info = Some(session.stage_file(
             DATA_DIR,
             SECURITY_INFO_TABLE_STEM,
@@ -506,6 +598,62 @@ impl DataStore {
         validate_etf_nav_against_refs,
         stage_etf_nav
     );
+
+    referenced_table_methods!(
+        financial_report,
+        FinancialReport,
+        FINANCIAL_REPORT_TABLE_STEM,
+        read_financial_report,
+        verify_financial_report,
+        publish_financial_report,
+        read_financial_report_parquet,
+        write_financial_report_parquet,
+        financial_refs,
+        pub stage_financial_report
+    );
+
+    partitioned_table_methods!(
+        daily_basic,
+        DailyBasic,
+        read_daily_basic_year,
+        read_daily_basic_range,
+        stage_daily_basic,
+        publish_daily_basic
+    );
+    partitioned_table_methods!(
+        margin_trading,
+        MarginTrading,
+        read_margin_trading_year,
+        read_margin_trading_range,
+        stage_margin_trading,
+        publish_margin_trading
+    );
+    partitioned_table_methods!(
+        money_flow,
+        MoneyFlow,
+        read_money_flow_year,
+        read_money_flow_range,
+        stage_money_flow,
+        publish_money_flow
+    );
+
+    fn read_dataset_years<T: DailyDataset>(
+        &self,
+        table: &PartitionedTableManifest,
+        years: std::ops::RangeInclusive<i32>,
+    ) -> Result<Vec<T>, StoreError> {
+        table.validate_partitions(T::NAME)?;
+        let mut rows = Vec::new();
+        for part in table
+            .partitions
+            .iter()
+            .filter(|part| years.contains(&part.year))
+        {
+            verify_file_integrity(&self.root, &part.path, part.byte_size, &part.sha256)?;
+            rows.extend(read_dataset_partition::<T>(&self.root, part)?);
+        }
+        Ok(rows)
+    }
 
     fn table_references(
         &self,
@@ -628,6 +776,38 @@ pub struct PublishSession<'a> {
 }
 
 impl<'a> PublishSession<'a> {
+    fn stage_dataset<T: DailyDataset>(
+        &mut self,
+        calendar: &TradingCalendar,
+        securities: &[SecurityInfo],
+        rows_by_year: &BTreeMap<i32, Vec<T>>,
+    ) -> Result<PartitionedTableManifest, StoreError> {
+        let securities = SecurityReferences::new(securities);
+        let mut partitions = Vec::new();
+        let mut latest = None;
+        for (&year, rows) in rows_by_year {
+            validate_year(year, rows)?;
+            validate_daily_refs(rows, calendar, &securities)?;
+            latest = latest.max(rows.iter().map(|row| row.key().1).max());
+            let entry =
+                self.stage_file(T::DIR, &format!("{year:04}"), rows.len() as u64, |path| {
+                    T::write(path, rows)
+                })?;
+            partitions.push(YearPartition {
+                year,
+                path: entry.path,
+                row_count: entry.row_count,
+                byte_size: entry.byte_size,
+                sha256: entry.sha256,
+            });
+        }
+        Ok(PartitionedTableManifest {
+            row_count: partitions.iter().map(|part| part.row_count).sum(),
+            partitions,
+            latest_trade_date: latest.map(|date| date.to_string()),
+        })
+    }
+
     /// Writes a candidate Parquet artifact into `.staging/`, hashes it, and prepares its immutable target.
     pub fn stage_file(
         &mut self,
@@ -706,6 +886,24 @@ impl Drop for PublishSession<'_> {
 use crate::{DailyBarManifest, YearPartition, market::*};
 use qsuite_core::{CorporateAction, DailyBar};
 use std::collections::BTreeMap;
+
+pub(crate) fn read_dataset_partition<T: DailyDataset>(
+    root: &Path,
+    part: &YearPartition,
+) -> Result<Vec<T>, StoreError> {
+    let rows = T::read(&root.join(&part.path))?;
+    validate_year(part.year, &rows)?;
+    if rows.len() as u64 != part.row_count {
+        return Err(StoreError::InvariantViolation(format!(
+            "{} row_count for {} expected {}, found {}",
+            T::NAME,
+            part.path,
+            part.row_count,
+            rows.len()
+        )));
+    }
+    Ok(rows)
+}
 
 pub(crate) fn daily_manifest(manifest: &Manifest) -> Result<&DailyBarManifest, StoreError> {
     let daily = manifest
@@ -1089,6 +1287,8 @@ impl DataStore {
             if candidate.tables.security_industry.is_some() {
                 on_stage("snapshot_cross_table_verify");
                 self.inspect_snapshot(candidate)?.into_checked()?;
+            } else {
+                self.validate_retained_tushare(candidate, calendar, securities)?;
             }
             Ok(())
         })

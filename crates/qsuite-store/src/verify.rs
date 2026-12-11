@@ -1,4 +1,8 @@
 use crate::*;
+use crate::{
+    dataset_codec::{DailyDataset, SecurityReferences, validate_daily_refs},
+    store::read_dataset_partition,
+};
 use parquet::{
     arrow::{ArrowSchemaConverter, arrow_reader::ParquetRecordBatchReaderBuilder},
     basic::Compression,
@@ -229,6 +233,37 @@ impl DataStore {
                 );
             }
         }
+        let tushare_securities = securities
+            .as_deref()
+            .filter(|_| t.has_tushare_tables())
+            .map(SecurityReferences::new);
+        let daily_refs = cal.as_ref().zip(tushare_securities.as_ref());
+        if let Some(table) = &t.daily_basic {
+            verify_daily_dataset::<DailyBasic>(root, table, daily_refs, &mut report);
+        }
+        if let Some(table) = &t.margin_trading {
+            verify_daily_dataset::<MarginTrading>(root, table, daily_refs, &mut report);
+        }
+        if let Some(table) = &t.money_flow {
+            verify_daily_dataset::<MoneyFlow>(root, table, daily_refs, &mut report);
+        }
+        if let Some(entry) = &t.financial_report {
+            let financial = report.read(
+                root,
+                FINANCIAL_REPORT_TABLE_STEM,
+                Some(entry),
+                false,
+                read_financial_report_parquet,
+                Vec::len,
+            );
+            if let (Some(rows), Some(refs)) = (&financial, &tushare_securities) {
+                report.check(
+                    FINANCIAL_REPORT_TABLE_STEM,
+                    "references",
+                    validate_financial_refs(rows, refs, latest),
+                );
+            }
+        }
         let index_required = t.index_daily_bar.is_some()
             || t.index_constituent.is_some()
             || securities
@@ -325,6 +360,43 @@ impl DataStore {
         }
         Ok(report)
     }
+}
+
+fn verify_daily_dataset<T: DailyDataset>(
+    root: &Path,
+    table: &PartitionedTableManifest,
+    refs: Option<(&TradingCalendar, &SecurityReferences)>,
+    report: &mut VerifyReport,
+) {
+    report.tables.push(TableSummary {
+        name: T::NAME.into(),
+        row_count: table.row_count,
+        byte_size: table.partitions.iter().map(|p| p.byte_size).sum(),
+        partitions: table.partitions.len(),
+    });
+    report.check(
+        T::NAME,
+        "partitions",
+        validate_daily_snapshot::<T>(root, table, refs),
+    );
+}
+
+pub(crate) fn validate_daily_snapshot<T: DailyDataset>(
+    root: &Path,
+    table: &PartitionedTableManifest,
+    refs: Option<(&TradingCalendar, &SecurityReferences)>,
+) -> Result<(), StoreError> {
+    table.validate_partitions(T::NAME)?;
+    let mut latest = None;
+    for part in &table.partitions {
+        check_physical_layout(&root.join(&part.path))?;
+        let rows = read_dataset_partition::<T>(root, part)?;
+        if let Some((calendar, securities)) = refs {
+            validate_daily_refs(&rows, calendar, securities)?;
+        }
+        latest = latest.max(rows.iter().map(|row| row.key().1).max());
+    }
+    table.validate_latest(T::NAME, latest)
 }
 
 fn verify_constituent_counts(
