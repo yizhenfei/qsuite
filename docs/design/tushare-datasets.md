@@ -94,7 +94,7 @@
 | `short_sell_volume` | `INT64` | 融券卖出量（股/份，`>= 0`） |
 | `short_repay_volume` | `INT64`（可空） | 融券偿还量（股/份，`>= 0`；无 Token 降级深交所官方时允许为空） |
 
-> **发布延迟语义（重要）**：交易所两融明细在次一交易日开盘前（约 `08:30~09:00`）才对外公布。因此 `qdata sync --include-today` 在当日 `15:30` 盘后执行时，允许 `MarginTrading` 的最新日期滞后于 `DailyBar` 最多 **1 个交易日**（在 `manifest.json` 单独记录各扩展表的 `latest_trade_date` 并记入审计日志），不阻断主行情同步。
+> **覆盖一致性与发布延迟语义（重要）**：所有日频扩展表默认必须与 `manifest.latest_trade_date` 严格对齐，且在各自客观起始日至最新交易日之间无整日断层；若盘后运行 `qdata sync --include-today` 时两融（通常次晨公布）等扩展表尚未发布，默认直接报错拒绝通过。仅当用户显式传入 `--allow-coverage-lag`（适用于 `qdata fetch` / `verify` / `sync`）时，才允许尾部暂缺并跳过严格覆盖对齐检查。
 
 ### 2.3 `MoneyFlow`（个股四档资金流向）
 

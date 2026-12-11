@@ -51,7 +51,7 @@ pub fn fetch(
     options: FetchOptions,
     mut progress: impl FnMut(FetchProgress),
 ) -> Result<(), IngestError> {
-    let FetchOptions { cutoff, force } = options;
+    let FetchOptions { cutoff, force, .. } = options;
     let periods: Vec<_> = periods(cutoff).collect();
     let mut total_rows = 0;
     for (idx, &period) in periods.iter().enumerate() {

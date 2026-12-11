@@ -352,6 +352,7 @@ fn daily_builds_convert_exact_units_and_clamp_dirty_values() {
     let options = FetchOptions {
         cutoff: day,
         force: false,
+        allow_coverage_lag: false,
     };
     daily_basic::fetch(&mut client, &cache, &calendar, options, &mut audit, |_| {}).unwrap();
     margin::fetch(&mut client, &cache, &calendar, options, &mut audit, |_| {}).unwrap();
@@ -414,11 +415,29 @@ fn daily_freeze_requires_a_marker_and_publication_lag_stays_refreshable() {
         FetchOptions {
             cutoff: history,
             force: false,
+            allow_coverage_lag: false,
         },
         &mut audit,
         |_| {},
     )
     .unwrap();
+    let mut strict_refresh = client(|request: &Value| {
+        assert_eq!(request["params"]["trade_date"], "20100401");
+        Ok(reply(200, page(&[], json!([]), None)))
+    });
+    daily_basic::fetch(
+        &mut strict_refresh,
+        &cache,
+        &calendar,
+        FetchOptions {
+            cutoff,
+            force: false,
+            allow_coverage_lag: false,
+        },
+        &mut audit,
+        |_| {},
+    )
+    .unwrap_err();
     let mut refresh = client(|request: &Value| {
         assert_eq!(request["params"]["trade_date"], "20100401");
         Ok(reply(200, page(&[], json!([]), None)))
@@ -426,6 +445,7 @@ fn daily_freeze_requires_a_marker_and_publication_lag_stays_refreshable() {
     let options = FetchOptions {
         cutoff,
         force: false,
+        allow_coverage_lag: true,
     };
     for _ in 0..2 {
         daily_basic::fetch(&mut refresh, &cache, &calendar, options, &mut audit, |_| {}).unwrap();
@@ -449,12 +469,27 @@ fn daily_freeze_requires_a_marker_and_publication_lag_stays_refreshable() {
         FetchOptions {
             cutoff: date("2010-04-04"),
             force: false,
+            allow_coverage_lag: true,
         },
         &mut audit,
         |_| {},
     )
     .unwrap_err();
     let margin_calendar = TradingCalendar::new(vec![cutoff]).unwrap();
+    let mut margin_strict = scripted([Ok(reply(200, page(&[], json!([]), None)))]);
+    margin::fetch(
+        &mut margin_strict,
+        &cache,
+        &margin_calendar,
+        FetchOptions {
+            cutoff: date("2010-04-04"),
+            force: false,
+            allow_coverage_lag: false,
+        },
+        &mut audit,
+        |_| {},
+    )
+    .unwrap_err();
     let mut margin_client = scripted([Ok(reply(200, page(&[], json!([]), None)))]);
     margin::fetch(
         &mut margin_client,
@@ -463,6 +498,7 @@ fn daily_freeze_requires_a_marker_and_publication_lag_stays_refreshable() {
         FetchOptions {
             cutoff: date("2010-04-04"),
             force: false,
+            allow_coverage_lag: true,
         },
         &mut audit,
         |_| {},
@@ -632,6 +668,7 @@ fn financial_build_enforces_pit_and_keeps_distinct_restatements() {
         FetchOptions {
             cutoff,
             force: false,
+            allow_coverage_lag: false,
         },
         |_| {},
     )
@@ -675,6 +712,7 @@ fn financial_fetch_refreshes_six_periods_even_if_the_oldest_is_over_540_days() {
     let options = FetchOptions {
         cutoff,
         force: false,
+        allow_coverage_lag: false,
     };
     financial::fetch(&mut all, &cache, options, |_| {}).unwrap();
     assert_eq!(

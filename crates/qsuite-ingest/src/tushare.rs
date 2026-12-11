@@ -101,6 +101,7 @@ pub struct Completion {
 pub struct FetchOptions {
     pub cutoff: TradeDate,
     pub force: bool,
+    pub allow_coverage_lag: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -147,7 +148,11 @@ impl DailyEndpoint {
         audit: &mut AuditLog,
         mut progress: impl FnMut(FetchProgress),
     ) -> Result<(), IngestError> {
-        let FetchOptions { cutoff, force } = options;
+        let FetchOptions {
+            cutoff,
+            force,
+            allow_coverage_lag,
+        } = options;
         let dates: Vec<_> = self.dates(calendar, cutoff).collect();
         let mut total_rows = 0;
         let previous = self
@@ -173,17 +178,21 @@ impl DailyEndpoint {
                 )?,
             };
             if done.total_rows == 0 {
-                if date < cutoff && Some(date) != previous {
+                let tail_allowed = allow_coverage_lag
+                    && (date == cutoff || (self.delayed && Some(date) == previous));
+                if !tail_allowed {
                     return Err(api_error(
                         self.name,
-                        format!("empty historical data for {date}"),
+                        format!(
+                            "empty data for {date} (pass --allow-coverage-lag to allow unpublished tail dates)"
+                        ),
                     ));
                 }
                 audit.record(AuditEvent::SpecialRuleApplied {
                     entity: self.name.into(),
                     key: date.to_string(),
                     rule: "publication_pending".into(),
-                    detail: "Tushare returned zero rows".into(),
+                    detail: "Tushare returned zero rows (allowed by --allow-coverage-lag)".into(),
                 })?;
             }
             total_rows += done.total_rows;

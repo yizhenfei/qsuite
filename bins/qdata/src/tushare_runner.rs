@@ -11,7 +11,7 @@ use qsuite_ingest::{
     AuditLog, RawCache, SINA_CALENDAR_REL, daily_basic, financial, margin, money_flow,
 };
 use qsuite_storage::config::TushareConfig;
-use qsuite_store::{DataStore, Manifest, StoreError};
+use qsuite_store::{DataStore, Manifest, StoreError, VerifyOptions};
 
 use crate::runner::{RunResult, with_audit};
 use crate::{Command, Dataset, resolve_cutoff_date};
@@ -54,24 +54,26 @@ pub(crate) fn extension(
     config: TushareConfig,
     now: DateTime<Utc>,
 ) -> Result<Option<Extension>, Box<dyn std::error::Error>> {
-    let (operation, only, cutoff, force) = match command {
+    let (operation, only, cutoff, force, allow_coverage_lag) = match command {
         Command::Fetch {
             only,
             cutoff,
             force,
-        } => (Operation::Fetch, *only, cutoff, *force),
+            allow_coverage_lag,
+        } => (Operation::Fetch, *only, cutoff, *force, *allow_coverage_lag),
         Command::Build {
             only,
             cutoff,
             force,
             ..
-        } => (Operation::Build, *only, cutoff, *force),
+        } => (Operation::Build, *only, cutoff, *force, false),
         Command::Sync {
             only,
             cutoff,
             force,
+            allow_coverage_lag,
             ..
-        } => (Operation::Sync, *only, cutoff, *force),
+        } => (Operation::Sync, *only, cutoff, *force, *allow_coverage_lag),
         _ => return Ok(None),
     };
     if only.is_some_and(|dataset| table_name(dataset).is_none()) {
@@ -94,7 +96,11 @@ pub(crate) fn extension(
     let cutoff = resolve_cutoff_date(now, cutoff.include_today, cutoff.until)?;
     Ok(Some(Extension {
         operation,
-        options: FetchOptions { cutoff, force },
+        options: FetchOptions {
+            cutoff,
+            force,
+            allow_coverage_lag,
+        },
         only,
         client,
         configured,
@@ -229,7 +235,14 @@ impl Extension {
                     }
                 }
                 if matches!(self.operation, Operation::Sync) {
-                    verify(store, datasets, out)?;
+                    verify(
+                        store,
+                        datasets,
+                        VerifyOptions {
+                            allow_coverage_lag: self.options.allow_coverage_lag,
+                        },
+                        out,
+                    )?;
                 }
                 Ok(())
             },
@@ -301,7 +314,12 @@ fn row_count(manifest: &Manifest, dataset: Dataset) -> Option<u64> {
     Some(table.row_count)
 }
 
-pub(crate) fn verify(store: &DataStore, datasets: &[Dataset], out: &mut impl Write) -> RunResult {
+pub(crate) fn verify(
+    store: &DataStore,
+    datasets: &[Dataset],
+    options: VerifyOptions,
+    out: &mut impl Write,
+) -> RunResult {
     let manifest = store.read_manifest()?;
     let names: Vec<_> = datasets
         .iter()
@@ -314,7 +332,7 @@ pub(crate) fn verify(store: &DataStore, datasets: &[Dataset], out: &mut impl Wri
                 })
         })
         .collect::<Result<_, _>>()?;
-    let report = store.verify_all_report()?;
+    let report = store.verify_all_report_with_options(options)?;
     let issues: Vec<_> = report
         .issues
         .iter()

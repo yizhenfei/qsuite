@@ -145,16 +145,43 @@ impl VerifyReport {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VerifyOptions {
+    pub allow_coverage_lag: bool,
+}
+
 impl DataStore {
     pub fn verify_all(&self) -> Result<VerifyReport, StoreError> {
-        self.verify_all_report()?.into_checked()
+        self.verify_all_with_options(VerifyOptions::default())
+    }
+
+    pub fn verify_all_with_options(
+        &self,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport, StoreError> {
+        self.verify_all_report_with_options(options)?.into_checked()
     }
 
     pub fn verify_all_report(&self) -> Result<VerifyReport, StoreError> {
-        self.inspect_snapshot(&self.verify_manifest_files()?)
+        self.verify_all_report_with_options(VerifyOptions::default())
+    }
+
+    pub fn verify_all_report_with_options(
+        &self,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport, StoreError> {
+        self.inspect_snapshot_with_options(&self.verify_manifest_files()?, options)
     }
 
     pub(crate) fn inspect_snapshot(&self, manifest: &Manifest) -> Result<VerifyReport, StoreError> {
+        self.inspect_snapshot_with_options(manifest, VerifyOptions::default())
+    }
+
+    pub(crate) fn inspect_snapshot_with_options(
+        &self,
+        manifest: &Manifest,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport, StoreError> {
         let latest = manifest.latest_trade_date()?;
         let mut report = VerifyReport {
             latest_trade_date: latest,
@@ -239,13 +266,13 @@ impl DataStore {
             .map(SecurityReferences::new);
         let daily_refs = cal.as_ref().zip(tushare_securities.as_ref());
         if let Some(table) = &t.daily_basic {
-            verify_daily_dataset::<DailyBasic>(root, table, daily_refs, &mut report);
+            verify_daily_dataset::<DailyBasic>(root, table, daily_refs, options, &mut report);
         }
         if let Some(table) = &t.margin_trading {
-            verify_daily_dataset::<MarginTrading>(root, table, daily_refs, &mut report);
+            verify_daily_dataset::<MarginTrading>(root, table, daily_refs, options, &mut report);
         }
         if let Some(table) = &t.money_flow {
-            verify_daily_dataset::<MoneyFlow>(root, table, daily_refs, &mut report);
+            verify_daily_dataset::<MoneyFlow>(root, table, daily_refs, options, &mut report);
         }
         if let Some(entry) = &t.financial_report {
             let financial = report.read(
@@ -366,6 +393,7 @@ fn verify_daily_dataset<T: DailyDataset>(
     root: &Path,
     table: &PartitionedTableManifest,
     refs: Option<(&TradingCalendar, &SecurityReferences)>,
+    options: VerifyOptions,
     report: &mut VerifyReport,
 ) {
     report.tables.push(TableSummary {
@@ -377,7 +405,7 @@ fn verify_daily_dataset<T: DailyDataset>(
     report.check(
         T::NAME,
         "partitions",
-        validate_daily_snapshot::<T>(root, table, refs),
+        validate_daily_snapshot::<T>(root, table, refs, options),
     );
 }
 
@@ -385,6 +413,7 @@ pub(crate) fn validate_daily_snapshot<T: DailyDataset>(
     root: &Path,
     table: &PartitionedTableManifest,
     refs: Option<(&TradingCalendar, &SecurityReferences)>,
+    options: VerifyOptions,
 ) -> Result<(), StoreError> {
     table.validate_partitions(T::NAME)?;
     let mut latest = None;
@@ -402,7 +431,9 @@ pub(crate) fn validate_daily_snapshot<T: DailyDataset>(
         }
     }
     table.validate_latest(T::NAME, latest)?;
-    if let Some((calendar, _)) = refs {
+    if !options.allow_coverage_lag
+        && let Some((calendar, _)) = refs
+    {
         validate_daily_date_coverage::<T>(calendar, &covered, latest)?;
     }
     Ok(())

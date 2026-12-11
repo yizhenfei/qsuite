@@ -23,7 +23,7 @@ use qsuite_ingest::{
     fetch_calendar_raw_with_progress,
 };
 use qsuite_storage::config;
-use qsuite_store::{DataStore, Manifest};
+use qsuite_store::{DataStore, Manifest, VerifyOptions};
 
 use crate::{Cli, Command, CutoffArgs, Dataset, resolve_cutoff_date, status::status};
 
@@ -324,6 +324,7 @@ impl VerifyProgress<'_> {
 fn full_verify(
     store: &DataStore,
     audit: Option<&mut AuditLog>,
+    options: VerifyOptions,
     out: &mut impl Write,
     mut progress: VerifyProgress<'_>,
 ) -> RunResult {
@@ -344,7 +345,7 @@ fn full_verify(
     let result = std::thread::scope(|scope| {
         let (tx, rx) = std::sync::mpsc::channel();
         scope.spawn(move || {
-            let _ = tx.send(store.verify_all());
+            let _ = tx.send(store.verify_all_with_options(options));
         });
         let started = Instant::now();
         loop {
@@ -1143,7 +1144,13 @@ fn advance_snapshot(
         )?;
         drop(years);
         if sync {
-            full_verify(store, Some(audit), out, VerifyProgress::SameAsOut)?;
+            full_verify(
+                store,
+                Some(audit),
+                VerifyOptions::default(),
+                out,
+                VerifyProgress::SameAsOut,
+            )?;
             log_progress(
                 out,
                 format_args!(
@@ -1203,9 +1210,17 @@ fn dispatch<'a>(
     let layout = config::resolve_layout(location, config_file.paths)?;
     let store = DataStore::new(layout.market_dir());
     match cli.command {
-        Command::Verify { only } if layout.market_read_only => {
-            verify_command(&store, only, out, live_stderr, false)
-        }
+        Command::Verify {
+            only,
+            allow_coverage_lag,
+        } if layout.market_read_only => verify_command(
+            &store,
+            only,
+            VerifyOptions { allow_coverage_lag },
+            out,
+            live_stderr,
+            false,
+        ),
         command => {
             if !matches!(command, Command::Verify { .. } | Command::Status) {
                 layout.require_writable_market()?;
@@ -1255,6 +1270,7 @@ fn run_command<'a>(
         cutoff,
         force,
         patch_dir,
+        ..
     } = &command
     {
         let patches = load_market_patches(patch_dir.as_deref())?;
@@ -1363,10 +1379,19 @@ fn run_command<'a>(
             live_stderr,
         )?;
         *selection(&mut command).expect("dataset command") = Some(Dataset::EtfNav);
-        if matches!(command, Command::Sync { .. }) {
+        if let Command::Sync {
+            allow_coverage_lag, ..
+        } = command
+        {
             run_command(command, store, now, client, factory, out, live_stderr)?;
             return with_audit(store, "sync", &date.to_string(), |audit| {
-                full_verify(store, Some(audit), out, VerifyProgress::SameAsOut)
+                full_verify(
+                    store,
+                    Some(audit),
+                    VerifyOptions { allow_coverage_lag },
+                    out,
+                    VerifyProgress::SameAsOut,
+                )
             });
         }
     }
@@ -1376,6 +1401,7 @@ fn run_command<'a>(
             only,
             cutoff,
             force,
+            ..
         } => {
             let date = resolve(cutoff)?;
             with_audit(store, "fetch", &date.to_string(), |_| {
@@ -1448,12 +1474,23 @@ fn run_command<'a>(
                 Ok(())
             })
         }
-        Command::Verify { only } => verify_command(store, only, out, live_stderr, true),
+        Command::Verify {
+            only,
+            allow_coverage_lag,
+        } => verify_command(
+            store,
+            only,
+            VerifyOptions { allow_coverage_lag },
+            out,
+            live_stderr,
+            true,
+        ),
         Command::Sync {
             only,
             cutoff,
             force,
             patch_dir,
+            ..
         } => {
             let date = resolve(cutoff)?;
             let patches = if only == Some(Dataset::Market) {
@@ -1522,6 +1559,7 @@ fn run_command<'a>(
 fn verify_command(
     store: &DataStore,
     only: Option<Dataset>,
+    options: VerifyOptions,
     out: &mut impl Write,
     live_stderr: bool,
     audit_enabled: bool,
@@ -1534,12 +1572,12 @@ fn verify_command(
             } else {
                 VerifyProgress::None
             };
-            return full_verify(store, audit, out, progress);
+            return full_verify(store, audit, options, out, progress);
         }
         if let Some(dataset) =
             only.filter(|dataset| crate::tushare_runner::table_name(*dataset).is_some())
         {
-            return crate::tushare_runner::verify(store, &[dataset], out);
+            return crate::tushare_runner::verify(store, &[dataset], options, out);
         }
         if only == Some(Dataset::EtfNav) {
             return etf_nav_verify(store, out);

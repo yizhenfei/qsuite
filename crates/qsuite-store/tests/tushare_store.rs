@@ -642,4 +642,17 @@ fn verifier_rejects_missing_trading_date_within_coverage_window() {
         .publish_daily_basic(&BTreeMap::from([(2015, gap_rows)]))
         .unwrap();
     assert_issue(&store, "daily_basic", "missing 1 trading date(s)");
+    let relaxed = store
+        .verify_all_report_with_options(VerifyOptions {
+            allow_coverage_lag: true,
+        })
+        .unwrap();
+    assert!(
+        !relaxed
+            .issues
+            .iter()
+            .any(|issue| issue.table == "daily_basic"),
+        "expected allow_coverage_lag=true to skip daily_basic coverage gap check: {:?}",
+        relaxed.issues
+    );
 }

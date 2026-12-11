@@ -41,7 +41,7 @@ pub mod share_capital;
 pub use share_capital::*;
 
 pub mod verify;
-pub use verify::{TableSummary, VerifyIssue, VerifyReport};
+pub use verify::{TableSummary, VerifyIssue, VerifyOptions, VerifyReport};
 
 pub mod daily_basic;
 mod dataset_codec;

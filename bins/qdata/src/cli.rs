@@ -66,6 +66,9 @@ pub enum Command {
         cutoff: CutoffArgs,
         #[arg(long)]
         force: bool,
+        /// Allow extended daily datasets to lag behind cutoff_date when not yet published.
+        #[arg(long)]
+        allow_coverage_lag: bool,
     },
     /// Build a snapshot from cached sources.
     Build {
@@ -82,6 +85,9 @@ pub enum Command {
     Verify {
         #[arg(long, value_enum)]
         only: Option<Dataset>,
+        /// Skip strict date-coverage alignment checks on extended daily datasets.
+        #[arg(long)]
+        allow_coverage_lag: bool,
     },
     /// Show the current manifest and raw cache usage.
     Status,
@@ -100,5 +106,8 @@ pub enum Command {
         force: bool,
         #[arg(long, value_name = "PATH")]
         patch_dir: Option<PathBuf>,
+        /// Allow extended daily datasets to lag behind latest_trade_date and skip strict coverage alignment checks.
+        #[arg(long)]
+        allow_coverage_lag: bool,
     },
 }

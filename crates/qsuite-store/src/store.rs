@@ -507,15 +507,18 @@ impl DataStore {
         let tables = &manifest.tables;
         let securities = SecurityReferences::new(securities);
         let refs = Some((calendar, &securities));
-        use crate::verify::validate_daily_snapshot;
+        use crate::verify::{VerifyOptions, validate_daily_snapshot};
+        let options = VerifyOptions {
+            allow_coverage_lag: true,
+        };
         if let Some(table) = &tables.daily_basic {
-            validate_daily_snapshot::<DailyBasic>(&self.root, table, refs)?;
+            validate_daily_snapshot::<DailyBasic>(&self.root, table, refs, options)?;
         }
         if let Some(table) = &tables.margin_trading {
-            validate_daily_snapshot::<MarginTrading>(&self.root, table, refs)?;
+            validate_daily_snapshot::<MarginTrading>(&self.root, table, refs, options)?;
         }
         if let Some(table) = &tables.money_flow {
-            validate_daily_snapshot::<MoneyFlow>(&self.root, table, refs)?;
+            validate_daily_snapshot::<MoneyFlow>(&self.root, table, refs, options)?;
         }
         if let Some(entry) = &tables.financial_report {
             verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
