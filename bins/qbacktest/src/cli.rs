@@ -94,6 +94,8 @@ pub(crate) struct RunArgs {
     delist_recovery_ratio: Decimal,
     #[arg(long = "param", value_name = "KEY=VALUE", value_parser = parameter)]
     pub params: Vec<(String, String)>,
+    #[arg(long = "factor", value_name = "ID_OR_NAME")]
+    pub factors: Vec<String>,
     #[arg(long)]
     pub params_file: Option<PathBuf>,
     #[arg(long, default_value = "text")]

@@ -1,6 +1,6 @@
 use qsuite_core::*;
 use qsuite_eval::{EvalConfig, EvalContext, EvalError, ExecPriceMode, evaluate_factor_report};
-use qsuite_factor::FactorSpec;
+use qsuite_factor::{FactorSpec, check_factor, evaluate_on_panel_from};
 use qsuite_store::DataStore;
 use std::{
     fs,
@@ -144,6 +144,61 @@ fn shared_context_matches_individual_reports() {
         serde_json::to_vec(&evaluate_factor_report(&store, &fast, &config).unwrap()).unwrap(),
         serde_json::to_vec(&context.evaluate(&fast, &config).unwrap()).unwrap(),
     );
+}
+
+#[test]
+fn signal_matrix_matches_factor_report_and_checks_observation_shape() {
+    let (_fixture, store, dates) = fixture();
+    let mut config = EvalConfig::new(dates[5]);
+    config.decay = 2;
+    let spec = FactorSpec::parse_toml("[steps]\noutput = 'ts_delta(close, 2)'").unwrap();
+    let checked = check_factor(&spec).unwrap();
+    let context = EvalContext::load(&store, &config, checked.warmup_days).unwrap();
+    let panel = context.panel();
+    let mask = context.mask();
+    let first = panel.eval_start_idx;
+    let history = evaluate_on_panel_from(&checked, panel, mask, 0).unwrap();
+    let output = evaluate_on_panel_from(&checked, panel, mask, first).unwrap();
+    assert_eq!(history.dates, panel.dates);
+    assert_eq!(output.dates, panel.dates[first..]);
+    let n = panel.securities.len();
+    assert!(
+        history.values[first * n..]
+            .iter()
+            .zip(&output.values)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+    assert_eq!(
+        &output.dates[..context.obs_dates().len()],
+        context.obs_dates()
+    );
+    assert_eq!(context.eval_dates(), &dates[5..]);
+    assert!(
+        evaluate_on_panel_from(&checked, panel, mask, panel.dates.len())
+            .unwrap()
+            .values
+            .is_empty()
+    );
+    assert!(evaluate_on_panel_from(&checked, panel, mask, panel.dates.len() + 1).is_err());
+
+    let signal = &output.values[..context.obs_dates().len() * n];
+    let report = context
+        .evaluate_signal_matrix(signal, &checked.expr_hash, checked.warmup_days, &config)
+        .unwrap();
+    let factor_report = context.evaluate(&spec, &config).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&report).unwrap(),
+        serde_json::to_vec(&factor_report).unwrap()
+    );
+    assert!(matches!(
+        context.evaluate_signal_matrix(&output.values, "signal", 0, &config),
+        Err(EvalError::InvalidConfig(_))
+    ));
+    config.decay = 3;
+    assert!(matches!(
+        context.evaluate_signal_matrix(signal, "signal", 0, &config),
+        Err(EvalError::InvalidConfig(_))
+    ));
 }
 
 #[test]

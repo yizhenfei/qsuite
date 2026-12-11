@@ -48,9 +48,18 @@ pub struct PortfolioMetrics {
 pub struct YearlyMetrics {
     pub year: i32,
     pub trading_days: usize,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "deserialize_yearly_portfolio")]
     pub metrics: PortfolioMetrics,
 }
+
+fn deserialize_yearly_portfolio<'de, D>(deserializer: D) -> Result<PortfolioMetrics, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let metrics = serde_json::Value::deserialize(deserializer)?;
+    serde_json::from_value(metrics).map_err(serde::de::Error::custom)
+}
+
 impl std::ops::Deref for YearlyMetrics {
     type Target = PortfolioMetrics;
     fn deref(&self) -> &Self::Target {

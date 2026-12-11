@@ -59,7 +59,7 @@ macro_rules! layout_hash {
     };
 }
 pub const LAYOUT_HASH: u64 = layout_hash! {
-    Symbol, DateInt, Price, Money, SecurityFilter, SecurityInfoView, IndustryView, ShareCapitalView,
+    Symbol, FactorView, DateInt, Price, Money, SecurityFilter, SecurityInfoView, IndustryView, ShareCapitalView,
     BarView, HistoryBar, IndexBarView, AccountView, PositionView, OrderRequest, OrderView, FillView,
     TradingPhase, AdjustMode, Side, OrderKind, OrderStatus, RejectReason, LogLevel, SecurityType,
     Exchange, Board, SettlementCycle, FeeType, TradeStatus, RiskStatus,
@@ -137,7 +137,15 @@ ffi_structs! {
         description: [u8; 256], description_len: usize,
     }
     struct FfiErrorOut { buf: [u8; 512], len: usize }
-    struct HostContextHandle { ctx: *mut c_void, vtable: *const HostVTable }
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HostContextHandle {
+    pub ctx: *mut c_void,
+    pub vtable: *const HostVTable,
+}
+impl AbiLayout for HostContextHandle {
+    const FINGERPRINT: u64 = struct_layout!(Self; ctx: *mut c_void, vtable: *const HostVTable);
 }
 impl FfiErrorOut {
     pub fn write_str(&mut self, text: &str) {
@@ -185,13 +193,17 @@ macro_rules! define_host {
             pub submit_order: unsafe extern "C" fn(*mut c_void, &OrderRequest, &mut OrderId, &mut FfiErrorOut) -> i32,
             pub cancel_order: unsafe extern "C" fn(*mut c_void, OrderId, &mut FfiErrorOut) -> i32,
             pub log: unsafe extern "C" fn(*mut c_void, LogLevel, FfiStr),
+            pub factor: unsafe extern "C" fn(HostContextHandle, FfiStr, Symbol, *mut f64) -> bool,
+            pub factors: unsafe extern "C" fn(HostContextHandle, FfiStr) -> FfiSlice<FactorView>,
         }
         impl AbiLayout for HostVTable {
             const FINGERPRINT: u64 = struct_layout!(Self;
                 $($name: host_query!($mode ($($input),*) $output),)*
                 submit_order: unsafe extern "C" fn(*mut c_void, &OrderRequest, &mut OrderId, &mut FfiErrorOut) -> i32,
                 cancel_order: unsafe extern "C" fn(*mut c_void, OrderId, &mut FfiErrorOut) -> i32,
-                log: unsafe extern "C" fn(*mut c_void, LogLevel, FfiStr)
+                log: unsafe extern "C" fn(*mut c_void, LogLevel, FfiStr),
+                factor: unsafe extern "C" fn(HostContextHandle, FfiStr, Symbol, *mut f64) -> bool,
+                factors: unsafe extern "C" fn(HostContextHandle, FfiStr) -> FfiSlice<FactorView>
             );
         }
         impl StrategyContext for FfiContext<'_> {
@@ -201,6 +213,18 @@ macro_rules! define_host {
                     read_query!($mode call (self.handle.ctx $(, $arg)*))
                 }
             })*
+            fn factor(&self, name: &str, symbol: Symbol) -> Option<f64> {
+                unsafe {
+                    let call = (*self.handle.vtable).factor;
+                    read_query!(optional call (*self.handle, FfiStr::from_str(name), symbol))
+                }
+            }
+            fn factors(&self, name: &str) -> &[FactorView] {
+                unsafe {
+                    let call = (*self.handle.vtable).factors;
+                    read_query!(slice call (*self.handle, FfiStr::from_str(name)))
+                }
+            }
             fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId> {
                 let mut id = 0;
                 self.trade_call(|host, ctx, err| unsafe { (host.submit_order)(ctx, req, &mut id, err) })?;

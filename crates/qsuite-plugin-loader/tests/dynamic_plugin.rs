@@ -14,7 +14,7 @@ use qsuite_core::{
 };
 use qsuite_plugin_loader::{DynamicStrategy, PluginLoadError, inspect_plugin};
 use qsuite_store::DataStore;
-use qsuite_strategy_sdk::{ABI_VERSION, Side, Strategy, ffi::LAYOUT_HASH};
+use qsuite_strategy_sdk::{ABI_VERSION, FactorView, Side, Strategy, Symbol, ffi::LAYOUT_HASH};
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -325,7 +325,17 @@ impl Write for LogWriter {
 fn calls_failing_and_panicking_plugins_and_flushes_error_log() {
     let temp = tempfile::tempdir().unwrap();
     let path = fixture_plugin(temp.path(), &[]);
-    let (store, config) = backtest_data(&temp.path().join("market"));
+    let (store, mut config) = backtest_data(&temp.path().join("market"));
+    config.factors.insert(
+        "动量".into(),
+        BTreeMap::from([(
+            "2024-01-31".parse().unwrap(),
+            vec![FactorView {
+                symbol: Symbol::from_str(FIRST),
+                value: 0.75,
+            }],
+        )]),
+    );
     for (mode, message) in [
         ("error", "strategy error: 停止"),
         ("panic", "strategy panic: 停止"),
@@ -362,7 +372,7 @@ fn rejects_abi_and_layout_mismatches_before_instantiation() {
     assert!(matches!(
         inspect_plugin(path),
         Err(PluginLoadError::AbiMismatch { expected, found })
-            if expected == ABI_VERSION && found == ABI_VERSION + 1
+            if expected == ABI_VERSION && found == 1
     ));
     let (_root, path) = invalid_plugin("wrong-layout");
     assert!(matches!(

@@ -6,10 +6,10 @@ use std::{
 use qsuite_core::TradeDate;
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{
-    AccountView, AdjustMode, BarView, DateInt, FillView, HistoryBar, IndexBarView, IndustryView,
-    LogLevel, OrderId, OrderRequest, OrderStatus, OrderView, PositionView, SecurityFilter,
-    SecurityInfoView, ShareCapitalView, Strategy, StrategyContext, StrategyMeta, StrategyResult,
-    Symbol, TradingPhase,
+    AccountView, AdjustMode, BarView, DateInt, FactorView, FillView, HistoryBar, IndexBarView,
+    IndustryView, LogLevel, OrderId, OrderRequest, OrderStatus, OrderView, PositionView,
+    SecurityFilter, SecurityInfoView, ShareCapitalView, Strategy, StrategyContext, StrategyMeta,
+    StrategyResult, Symbol, TradingPhase,
 };
 use rust_decimal::Decimal;
 
@@ -47,12 +47,15 @@ impl BacktestEngine {
 
     pub fn run_with_log_writer<S: Strategy, W: Write>(
         store: &DataStore,
-        config: BacktestConfig,
+        mut config: BacktestConfig,
         strategy: &mut S,
         params: &BTreeMap<String, String>,
         log_writer: Option<&mut W>,
     ) -> Result<BacktestResult, BacktestError> {
         config.validate()?;
+        for daily in config.factors.values_mut().flat_map(BTreeMap::values_mut) {
+            daily.sort_by_key(|factor| factor.symbol);
+        }
         let market = MarketView::load_with_benchmark(
             store,
             config.start_date,
@@ -63,6 +66,7 @@ impl BacktestEngine {
         let trading_days = market.trading_days().to_vec();
         let mut ctx = EngineContext {
             market,
+            factors: &config.factors,
             date: trading_days[0],
             next_date: None,
             account: Account::new(config.initial_cash)?,
@@ -182,7 +186,6 @@ impl BacktestEngine {
         );
         Ok(BacktestResult {
             strategy_meta,
-            config,
             params: params.clone(),
             data_latest_date: ctx.market.data_latest_date(),
             metrics,
@@ -192,12 +195,14 @@ impl BacktestEngine {
             final_positions: ctx.positions,
             settlement_events,
             logs: ctx.logs.entries,
+            config,
         })
     }
 }
 
 struct EngineContext<'a> {
     market: MarketView,
+    factors: &'a BTreeMap<String, BTreeMap<TradeDate, Vec<FactorView>>>,
     date: TradeDate,
     next_date: Option<TradeDate>,
     account: Account,
@@ -311,6 +316,27 @@ impl StrategyContext for EngineContext<'_> {
         history(symbol: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar];
         index_bar(index_id: Symbol) -> Option<IndexBarView>;
         index_history(index_id: Symbol, count: usize) -> &[IndexBarView];
+    }
+
+    fn factor(&self, name: &str, symbol: Symbol) -> Option<f64> {
+        let factors = self.factors(name);
+        factors
+            .binary_search_by_key(&symbol, |factor| factor.symbol)
+            .ok()
+            .map(|index| factors[index].value)
+    }
+
+    fn factors(&self, name: &str) -> &[FactorView] {
+        let obs_date = match self.trading_phase() {
+            TradingPhase::BeforeTrading | TradingPhase::OnBarOpen => {
+                self.market.previous_session(1)
+            }
+            TradingPhase::OnBarClose | TradingPhase::AfterTrading => Some(self.date),
+            TradingPhase::Init | TradingPhase::Finish => None,
+        };
+        obs_date
+            .and_then(|date| self.factors.get(name)?.get(&date))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn account(&self) -> AccountView {

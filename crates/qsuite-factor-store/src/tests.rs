@@ -176,6 +176,7 @@ fn lazy_creation_and_version_checks() {
         ("table", "mining_runs"),
         ("table", "mining_attempts"),
         ("index", "idx_mining_attempts_run"),
+        ("table", "factor_lgbm_specs"),
     ] {
         assert!(
             conn.query_row(
@@ -208,8 +209,8 @@ fn lazy_creation_and_version_checks() {
 
     let found = i64::from(i32::MAX) + 1;
     conn.execute(
-        "UPDATE schema_migrations SET version = ?1 WHERE namespace = 'factor' AND version = 3",
-        [found],
+        "UPDATE schema_migrations SET version = ?1 WHERE namespace = 'factor' AND version = ?2",
+        rusqlite::params![found, CURRENT_DB_VERSION],
     )
     .unwrap();
     for error in [
@@ -221,7 +222,7 @@ fn lazy_creation_and_version_checks() {
             error,
             FactorStoreError::UnsupportedVersion {
                 found,
-                supported: 3
+                supported: i64::from(CURRENT_DB_VERSION)
             }
         );
     }
@@ -744,7 +745,9 @@ fn v2_migrates_and_persists_mining_audit() {
     conn.execute_batch(
         "DROP TABLE mining_attempts;
          DROP TABLE mining_runs;
-         DELETE FROM schema_migrations WHERE namespace = 'factor' AND version = 3;",
+         DROP TABLE factor_lgbm_specs;
+         ALTER TABLE factors DROP COLUMN kind;
+         DELETE FROM schema_migrations WHERE namespace = 'factor' AND version > 2;",
     )
     .unwrap();
 
@@ -831,6 +834,202 @@ fn v2_migrates_and_persists_mining_audit() {
     );
     assert_eq!(updated.started_at, run.started_at);
     assert_eq!(store.get_mining_run(run.id).unwrap(), updated);
+}
+
+#[test]
+fn migrates_v3_and_archives_lgbm_factor() {
+    use qsuite_combine::{
+        CombineConfig, CombineFactorMeta, CombineReport, FeatureImportanceRow, FoldSummary,
+        StoredModelArtifact,
+    };
+
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let query = ListFactorsQuery {
+        kind: Some(FactorKind::Lgbm),
+        ..Default::default()
+    };
+    assert!(store.list_factors(&query).unwrap().is_empty());
+    assert!(!fixture.dir.exists());
+
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let mut conn = Connection::open(store.path()).unwrap();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..3]).unwrap();
+    conn.execute(
+        "INSERT INTO factors (id, name, expr_toml, expr_hash, status, source, created_at, updated_at)
+         VALUES (7, 'legacy', 'legacy definition', 'legacy_hash', 'draft',
+                 'manual', '2025-01-02', '2025-01-02')",
+        [],
+    ).unwrap();
+
+    let legacy = store.get_factor("legacy").unwrap();
+    assert_eq!(legacy.kind, FactorKind::Expr);
+    assert_eq!(factor_version(&conn), 4);
+    assert!(store.list_factors(&query).unwrap().is_empty());
+    let momentum = create(store, "momentum", "open", &[]).unwrap();
+    let mut eval = report(&legacy, "000300.SH");
+    eval.expr_hash = "combined".into();
+    let date = eval.config.start_date;
+    let combo = CombineReport {
+        combo_hash: "combined".into(),
+        factors: vec![
+            CombineFactorMeta {
+                id: Some(legacy.id),
+                name: "legacy".into(),
+                expr_hash: legacy.expr_hash.clone(),
+                warmup_days: 1,
+            },
+            CombineFactorMeta {
+                id: Some(momentum.id),
+                name: "momentum".into(),
+                expr_hash: momentum.expr_hash.clone(),
+                warmup_days: 5,
+            },
+        ],
+        combine_config: CombineConfig {
+            train_window: 20,
+            ..Default::default()
+        },
+        eval,
+        folds: vec![FoldSummary {
+            fold_index: 0,
+            train_start: date,
+            train_end: date,
+            valid_start: Some(date),
+            valid_end: Some(date),
+            pred_start: date,
+            pred_end: date,
+            train_samples: 12,
+            valid_samples: 6,
+            pred_samples: 7,
+            iterations_run: 8,
+            best_iteration: 4,
+            best_valid_loss: Some(0.25),
+        }],
+        feature_importance: vec![FeatureImportanceRow {
+            factor_id: Some(legacy.id),
+            name: "legacy".into(),
+            expr_hash: legacy.expr_hash.clone(),
+            gain: 10.0,
+            gain_share: 1.0,
+            split: 5.0,
+            split_share: 1.0,
+        }],
+        fold_models: Vec::new(),
+        oos_predicted_cells: 7,
+    };
+
+    let parents = [legacy.id, momentum.id];
+    let snapshots = [
+        LgbmInputFactorSnapshot {
+            id: Some(legacy.id),
+            name: "legacy".into(),
+            expr_hash: legacy.expr_hash,
+            warmup_days: 1,
+            expr_toml: legacy.expr_toml,
+        },
+        LgbmInputFactorSnapshot {
+            id: Some(momentum.id),
+            name: "momentum".into(),
+            expr_hash: momentum.expr_hash,
+            warmup_days: 5,
+            expr_toml: momentum.expr_toml,
+        },
+    ];
+    let artifacts = [StoredModelArtifact {
+        fold_index: 0,
+        pred_start: date,
+        pred_end: date,
+        best_iteration: 4,
+        model_path: "archive/fold_0.txt".into(),
+        sha256: "checksum".into(),
+    }];
+    let input = |name, parent_ids, report| CreateLgbmFactorInput {
+        name,
+        description: Some("walk forward"),
+        parent_ids,
+        train_min_list_days: 30,
+        input_factors: &snapshots,
+        model_artifacts: &artifacts,
+        report,
+    };
+
+    assert!(matches!(
+        store.create_lgbm_factor(input(Some("Invalid"), &parents, &combo)),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.create_lgbm_factor(input(Some("missing_parent"), &[999], &combo)),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let (factor, eval_id) = store
+        .create_lgbm_factor(input(Some("lgbm_v1"), &parents, &combo))
+        .unwrap();
+    assert_eq!(factor.kind, FactorKind::Lgbm);
+    assert_eq!(factor.status, FactorStatus::Evaluated);
+    assert_eq!(factor.source, FactorSource::Manual);
+    assert_eq!(factor.parent_ids, parents);
+    assert!(factor.expr_toml.is_empty());
+    let listed = store.list_factors(&query).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].factor.id, factor.id);
+    assert_eq!(listed[0].eval.as_ref().unwrap().id, eval_id);
+
+    let detail = store.get_factor_detail("lgbm_v1").unwrap();
+    assert_eq!(detail.factor.description.as_deref(), Some("walk forward"));
+    assert!(detail.parents.iter().all(|p| p.kind == FactorKind::Expr));
+    assert_eq!(
+        store.get_factor_detail("legacy").unwrap().children[0].kind,
+        FactorKind::Lgbm
+    );
+    let spec = detail.lgbm_spec.unwrap();
+    assert_eq!(spec.oos_predicted_cells, 7);
+    assert_eq!(spec.train_universe, combo.eval.config.universe);
+    assert_eq!(spec.train_benchmark, combo.eval.config.benchmark);
+    assert_eq!(spec.train_min_list_days, 30);
+    assert_eq!(spec.combine_config.train_window, 20);
+    assert_eq!(spec.input_factors[1].expr_toml, snapshots[1].expr_toml);
+    assert_eq!(spec.model_artifacts, artifacts);
+    assert_eq!(spec.folds, combo.folds);
+    assert_eq!(spec.feature_importance, combo.feature_importance);
+
+    assert!(matches!(
+        store.create_lgbm_factor(input(Some("lgbm_v1"), &parents, &combo)),
+        Err(FactorStoreError::DuplicateName { existing_id, .. }) if existing_id == factor.id
+    ));
+    assert!(matches!(
+        store.create_lgbm_factor(input(None, &parents, &combo)),
+        Err(FactorStoreError::DuplicateExprHash { existing_id, .. }) if existing_id == factor.id
+    ));
+    let lgbm_parent = [factor.id];
+    assert!(matches!(
+        store.create_lgbm_factor(input(None, &lgbm_parent, &combo)),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    status(store, "lgbm_v1", FactorStatus::Accepted).unwrap();
+    let mut refreshed_report = combo.eval.clone();
+    refreshed_report.eval_config_hash = "different_config".into();
+    let (evaluated, refreshed) = store
+        .save_factor_eval("lgbm_v1", &refreshed_report)
+        .unwrap();
+    assert_eq!(evaluated.status, FactorStatus::Accepted);
+    assert_ne!(refreshed, eval_id);
+    assert_eq!(store.get_factor_detail("lgbm_v1").unwrap().evals.len(), 2);
+
+    let mismatched = CombineReport {
+        combo_hash: "mismatch".into(),
+        ..combo.clone()
+    };
+    assert!(
+        store
+            .create_lgbm_factor(input(Some("bad_eval"), &parents, &mismatched))
+            .is_err()
+    );
+    assert!(matches!(
+        store.get_factor("bad_eval"),
+        Err(FactorStoreError::NotFound(_))
+    ));
+    assert_eq!(store.list_factors(&query).unwrap().len(), 1);
 }
 
 fn mining_run(store: &FactorStore) -> i64 {

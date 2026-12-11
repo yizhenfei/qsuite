@@ -9,15 +9,18 @@ rust-version.workspace = true
 clap.workspace = true
 chrono.workspace = true
 ctrlc.workspace = true
+qsuite-combine.workspace = true
 qsuite-core.workspace = true
 qsuite-eval.workspace = true
 qsuite-factor.workspace = true
 qsuite-factor-store.workspace = true
+qsuite-lgbm.workspace = true
 qsuite-llm.workspace = true
 qsuite-storage.workspace = true
 qsuite-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

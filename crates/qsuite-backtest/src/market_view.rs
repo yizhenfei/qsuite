@@ -329,9 +329,13 @@ impl MarketView {
     }
 
     pub fn prev_trade_date(&self, offset: usize) -> Option<DateInt> {
+        self.previous_session(offset).map(date_int)
+    }
+
+    pub(crate) fn previous_session(&self, offset: usize) -> Option<TradeDate> {
         self.day
             .checked_sub(offset)
-            .map(|index| date_int(self.calendar.dates()[index]))
+            .map(|index| self.calendar.dates()[index])
     }
 
     pub fn is_month_start(&self) -> bool {

@@ -1,7 +1,7 @@
 use clap::Parser;
 use qsuite_jobs::JobsConfig;
 use qsuite_pricing::ParserLlmConfig;
-use qsuite_storage::{PathsConfig, StorageError, StorageSettings, config};
+use qsuite_storage::{LightgbmConfig, PathsConfig, StorageError, StorageSettings, config};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -38,6 +38,8 @@ struct ConfigFile {
     scheduler: Scheduler,
     pricing_parser_llm: Option<ParserLlmConfig>,
     storage: StorageSettings,
+    #[allow(dead_code)]
+    lightgbm: LightgbmConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -166,6 +168,7 @@ mod tests {
             "[scheduler]\nunknown = true",
             "[pricing_parser_llm]\nendpoint = 'https://parser.example.test/v1'\nmodel = 'parser'\napi_key = 'parser-key'\nunknown = true",
             "[storage]\nunknown = true",
+            "[lightgbm]\nunknown = true",
         ] {
             let error = toml::from_str::<ConfigFile>(raw).err().unwrap();
             assert!(error.message().contains("unknown field"), "{raw}: {error}");

@@ -1,0 +1,225 @@
+# LightGBM 因子组合设计
+
+本文档定义 QSuite 基于 LightGBM C API 的多因子非线性组合模块（`crates/qsuite-lgbm`、`crates/qsuite-combine`）、统一因子表扩展（`factors.kind = 'expr' | 'lgbm'` 与 `factor_lgbm_specs`）、全折模型归档、`qfactor combine` 命令行规范，以及 `qbacktest` 中策略访问因子的统一接口。单因子表达式求值遵循[因子表达与计算设计](factor-compute.md)，样本外评测口径遵循[因子评测设计](factor-eval.md)，因子库与 CLI 基础约定遵循[因子存储与命令行工具 qfactor 设计](factor-store.md)。
+
+## 设计状态与变更约定
+
+本文档记录 LightGBM 因子组合与统一因子抽象的正式工程方案。后续若需扩展其他模型类型（如 `linear`、`mlp`）或调整数据库表结构与策略 SDK 接口，应先更新本文档并与用户确认，再推进代码实现。
+
+## 1. 核心领域抽象与 Workspace 模块划分
+
+从领域模型上看，**公式因子与 LightGBM 组合因子本质上是同一种抽象（`Factor`）**：对外均为“在任意交易区间产出每日截面打分矩阵 `[obs_date × security_id → f64]` 的可复用资产”，共享统一的 ID、名称、状态流转（`draft` / `evaluated` / `accepted` / `rejected`）、演化谱系（`factor_parents` DAG）、评测记录（`factor_evals`）与回测挂载入口；差异仅在于底层实现方式（`kind = 'expr'` 为 DSL 公式求值，`kind = 'lgbm'` 为全折 LightGBM 模型按日推理）。
+
+首期约定：LightGBM 组合因子的输入仅限已注册的**公式因子（`kind = 'expr'`）**，不嵌套组合其他 `lgbm` 因子。
+
+| Crate 路径 | 类型 | `unsafe_code` 策略 | 职责说明 |
+| --- | --- | --- | --- |
+| `crates/qsuite-lgbm` | Library | `allow`（唯一豁免） | 通过 `libloading` 运行期动态加载 `lib_lightgbm`，提供零泄漏 RAII Safe API（`Dataset`、`Booster`、早停、批量预测、特征重要性及模型文本序列化/重载）。 |
+| `crates/qsuite-combine` | Library | `forbid` | 批量计算输入公式因子矩阵、执行每日独立截面预处理、构建无未来函数远期收益/排名标签、调度 Walk-Forward 滚动训练并导出每折模型文本；同时提供回测/实盘共用的组合选折推理（`predict_combo_signals`）与单因子求值（`compute_factor_signals`）。 |
+| `crates/qsuite-eval` | Library | `forbid` | 在 `EvalContext` 上新增 `evaluate_signal_matrix` 入口，将组合推理产出的 `[obs_days × securities]` 矩阵送入标准六步模拟与指标统计链路，确保与公式因子评测 100% 同口径。 |
+| `crates/qsuite-factor-store` | Library | `forbid` | 推进 Schema 至 v4：在统一 `factors` 表新增 `kind` 列（`expr` \| `lgbm`），新增 1:1 实现扩展表 `factor_lgbm_specs`；组合因子的输入关系复用 `factor_parents`，样本外及后续评测成绩复用 `factor_evals`。 |
+| `bins/qfactor` | Binary | `forbid` | 新增 `qfactor combine` 命令训练并注册 `kind = 'lgbm'` 因子；`qfactor list / show / status / eval` 统一支持 `expr` 与 `lgbm` 两类因子。 |
+| `crates/qsuite-strategy-sdk` / `qsuite-plugin-loader` / `qsuite-backtest` / `bins/qbacktest` | Library + Binary | 保持现有隔离 | SDK 升级至 ABI v2，提供零拷贝、按阶段防未来函数的 `ctx.factors(name)` / `ctx.factor(name, symbol)`；`qbacktest run` 通过 `--factor <id_or_name>` 挂载任意因子（按 `kind` 自动分派公式求值或 LightGBM 选折推理）。 |
+
+**浮点隔离边界**：特征矩阵、标签与 LightGBM 训练/推理天然使用 IEEE-754 浮点数（`f32` / `f64`）。`qsuite-lgbm` 与 `qsuite-combine` 仅在数值/模型子模块局部声明 `#[allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]`，不触碰行情存储或回测资金记账路径。
+
+## 2. `crates/qsuite-lgbm`：LightGBM C API 运行期动态加载封装
+
+### 2.1 动态库发现与配置加载（`libloading`）
+
+为避免编译期强绑定本机 C 库路径或引入自定义构建环境变量，`qsuite-lgbm` 不在编译期硬链接 `lib_lightgbm`，而是通过 workspace 已有的 `libloading` 在运行期按需动态加载共享库并解析 C API 符号。库路径按以下优先级定位：
+
+1. **QSuite 统一配置文件**：在 `qsuited.toml`（通过 `--config`、`~/.config/qsuite/qsuited.toml` 或系统路径加载）中配置：
+   ```toml
+   [lightgbm]
+   library_path = "/opt/homebrew/opt/lightgbm/lib/lib_lightgbm.dylib"
+   ```
+   `library_path` 既可直接指向共享库文件（`lib_lightgbm.dylib` / `lib_lightgbm.so`），也可指向包含该共享库的目录。显式配置后仅加载指定路径，失败时直接报错而不静默回退；
+2. **默认自动探测**（未配置 `library_path` 时）：先尝试系统默认动态链接器搜索名（macOS `lib_lightgbm.dylib` / Linux `lib_lightgbm.so`），再依次探测平台标准目录：
+   - macOS（arm64 / x86_64）：`/opt/homebrew/opt/lightgbm/lib`、`/opt/homebrew/lib`、`/usr/local/opt/lightgbm/lib`、`/usr/local/lib`；
+   - Linux（x86_64）：`/usr/local/lib`、`/usr/lib/x86_64-linux-gnu`、`/usr/lib64`、`/usr/lib`。
+
+若均无法加载，返回结构化运行期错误并提示安装 LightGBM 或在配置文件 `[lightgbm].library_path` 中指定路径。`library_path` 属于运行环境路径，不参与因子定义指纹计算。
+
+### 2.2 最小化 C API 绑定清单
+
+仅绑定 LightGBM 4.x 官方稳定 C API 中必需的函数（对应 `LightGBM/c_api.h`）：
+
+- `LGBM_GetLastError`
+- `LGBM_DatasetCreateFromMat`（`C_API_DTYPE_FLOAT32 = 0`，`is_row_major = 1`）
+- `LGBM_DatasetSetField`（设置 `"label"`）
+- `LGBM_DatasetGetNumData`、`LGBM_DatasetGetNumFeature`、`LGBM_DatasetFree`
+- `LGBM_BoosterCreate`、`LGBM_BoosterAddValidData`、`LGBM_BoosterUpdateOneIter`
+- `LGBM_BoosterGetEvalCounts`、`LGBM_BoosterGetEval`
+- `LGBM_BoosterPredictForMat`（`C_API_PREDICT_NORMAL = 0`）
+- `LGBM_BoosterFeatureImportance`（`C_API_FEATURE_IMPORTANCE_SPLIT = 0`，`C_API_FEATURE_IMPORTANCE_GAIN = 1`）
+- `LGBM_BoosterSaveModelToString`、`LGBM_BoosterLoadModelFromString`
+- `LGBM_BoosterGetNumFeature`、`LGBM_BoosterFree`
+
+### 2.3 Safe API 与资源管理
+
+- `RawApi` 持有 `libloading::Library` 与全部函数指针，通过 `Arc<RawApi>` 由 `Dataset` 与 `Booster` 共享，确保任意句柄存活期间动态库不会被卸载；
+- `Dataset` 与 `Booster` 均在 `Drop` 中释放底层句柄；所有 C API 调用统一检查返回码 `!= 0`，失败时通过 `LGBM_GetLastError()` 转为结构化 `LgbmError::Native(String)`；
+- 早停（Early Stopping）在 Rust 侧显式循环 `update_one_iter()` 实现：当提供验证集且 `early_stopping_rounds > 0` 时，每轮读取验证集第一项 metric，记录最小误差与 `best_iteration`（1-based）；连续 `early_stopping_rounds` 轮无严格改善则提前停止，推理与模型导出均显式使用 `best_iteration`。
+
+## 3. `crates/qsuite-combine`：Walk-Forward 训练与推理引擎
+
+### 3.1 时间轴与严格防未来函数（No Look-Ahead Bias）
+
+设用户指定的样本外评测区间为 `[eval_start, eval_end]`，开市交易日共 $M$ 天（$M \ge 2$）。遵循 `qsuite-eval` 的 `Delay = 1` 规则，持仓交易日 $t \in [0, M-2]$ 对应的信号观察日为 $t - 1$（当 `decay > 1` 时，`EvalContext` 向前额外取 `decay - 1` 个观察日作为衰减预热，均纳入样本外预测区间 `oos_obs_dates`）。
+
+对于任意历史观察日 $d$：
+
+1. **特征对齐**：所有输入公式因子在同一 `MarketPanel` 与 `UniverseMask` 上一次性求值，在观察日 $d$ 收盘得到特征向量 $x_{d, i} \in \mathbb{R}^F$。
+2. **标签对齐（远期收益）**：复用 `qsuite-eval` 一致的执行价口径（`open` 或 `vwap`）与停牌/退市回退规则，观察日 $d$ 的信号在 $d + 1$ 建仓、持有 $H = \text{label\_horizon} \ge 1$ 个交易日至 $d + 1 + H$ 结算：
+   $$r^{(H)}_{d, i} = \frac{P_{\text{exec}}(d + 1 + H,\ i)}{P_{\text{exec}}(d + 1,\ i)} - 1.0$$
+3. **标签变换（`LabelMode`）**：
+   - `cs_rank`（默认）：将当日有效样本的 $r^{(H)}_{d, i}$ 映射为截面百分位排名并居中至 $[-0.5, 0.5]$（样本数 $< 2$ 时跳过当日），天然免疫 A 股极端涨跌停并直接对齐选股排序目标；
+   - `excess_return`：在观察日 $d$ 的有效样本集合内减去当日截面等权均值 $\bar{r}^{(H)}_d$（适合配合 `--objective huber` 保留收益幅度信息）。
+4. **强制双侧隔离期（Embargo / Purge Gap）**：
+   - 观察日 $d$ 的标签在交易日 $d + 1 + H$ 才完全揭晓。设当前滚动折的预测起始观察日为 $d_{\text{pred\_start}}$，强制要求隔离期：
+     $$E = \text{embargo\_days} \ge H + 1 \quad (\text{默认取 } H + 1)$$
+   - 若 `valid_window` $= V > 0$：
+     - 验证集观察日：$[d_{\text{pred\_start}} - E - V + 1,\ d_{\text{pred\_start}} - E]$；
+     - 训练集观察日截止于 $d_{\text{train\_end}} = d_{\text{val\_start}} - E$；
+   - 若 `valid_window == 0`：
+     - 训练集观察日截止于 $d_{\text{train\_end}} = d_{\text{pred\_start}} - E$；
+   - 窗口类型（`WindowMode`）：
+     - `rolling`（默认）：训练集取 $[d_{\text{train\_end}} - W + 1,\ d_{\text{train\_end}}]$，共 $W = \text{train\_window}$ 个交易日；
+     - `expanding`：训练集从面板最早可用观察日起至 $d_{\text{train\_end}}$（至少包含 $W$ 个交易日）；
+   - 预测窗口：每折模型预测 $[d_{\text{pred\_start}},\ \min(d_{\text{pred\_start}} + R - 1,\ d_{\text{oos\_end}})]$（步长 $R = \text{retrain\_every}$），并按 `best_iteration` 导出模型文本归档。
+
+### 3.2 特征预处理与缺失值约定
+
+特征预处理（`FeaturePreprocess`）严格在**单个观察日截面内**独立计算，绝不跨时间泄漏：
+
+- `none`：直接使用原始因子值；
+- `cs_zscore`（默认）：在当日可投资股票池截面内执行 $3\times 1.4826 \times \text{MAD}$ 缩尾后做截面 Z-Score 标准化（标准差 $\le 10^{-12}$ 时置 `0.0`）；
+- `cs_rank`：在当日可投资股票池截面内计算百分位排名并映射至 $[-0.5, 0.5]$。
+
+非有限值（`NaN` / `Inf`）统一转为 `f32::NAN` 交由 LightGBM 原生缺失值分支处理；训练/验证样本仅纳入当日在 `UniverseMask` 内、`risk_status == Normal` 且标签有限的证券。
+
+### 3.3 LightGBM 默认超参
+
+首期支持回归目标（`objective`：`regression` / `huber`，默认 `regression`），默认保守防过拟合超参均可由 CLI 覆盖：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `objective` | `regression` | 损失函数：`regression`（L2）或 `huber` |
+| `num_boost_round` | `100` | 最大迭代树数（偏保守上限，防低信噪比过拟合） |
+| `early_stopping_rounds` | `30` | 验证集早停耐心轮数（`valid_window == 0` 时不启用） |
+| `learning_rate` | `0.05` | 学习率 |
+| `num_leaves` | `15` | 单棵树最大叶子数 |
+| `max_depth` | `5` | 最大树深（`-1` 表示不限） |
+| `min_data_in_leaf` | `50` | 叶节点最小样本数 |
+| `feature_fraction` | `0.8` | 列采样比例 |
+| `bagging_fraction` | `0.8` | 行采样比例 |
+| `bagging_freq` | `1` | 行采样频率 |
+| `lambda_l1` | `0.0` | L1 正则化系数 |
+| `lambda_l2` | `1.0` | L2 正则化系数 |
+| `seed` | `42` | 随机种子（配合 `deterministic=true` 保证完全可复现） |
+| `num_threads` | `0` | LightGBM 线程数（`0` 自动选择） |
+
+### 3.4 全折模型归档与按日选折推理
+
+为实现**研究、回测与未来实盘共用同一套模型资产与推理路径**（不生成仅用于回测的中间打分 Parquet）：
+
+1. **归档位置**：`StorageLayout::models_artifacts_dir()` 指向 `<home_dir>/artifacts/models/`。每折模型文本通过 `atomic_write_bytes` 原子写入 `<home_dir>/artifacts/models/<spec_hash[..16]>/fold_<fold_index>.txt`，并记录相对路径与 SHA-256。
+2. **按观察日选折规则**（`select_fold_index`）：在任意区间 `[start, end]`（实际加载观察日 `[prev_trade_date(start) ..= end]`）推理时，对每个观察日 `obs_date`：
+   - 若 `obs_date < first_fold.pred_start`（更久远的历史）：使用**最旧一折（fold 0）**；
+   - 若 `obs_date > last_fold.pred_end`（更新的行情 / 未来实盘）：使用**最新一折（last fold）**；
+   - 否则选择满足 `pred_start <= obs_date <= pred_end` 的折（若两折间存在间隔则回退取最近的前一折）。
+3. **推理校验**：加载归档模型文件前强制校验 SHA-256，防止磁盘文件损坏或篡改；加载后按折缓存 `Booster` 实例，对当日可投资证券批量预测。
+
+## 4. 数据库存储扩展（SQLite Schema v4）
+
+在 `crates/qsuite-factor-store` 中通过迁移 `version = 4`（`schema_v4.sql`）将 LightGBM 组合因子纳入**统一因子主表体系**，复用 `factors`、`factor_parents` 与 `factor_evals`：
+
+1. **扩展 `factors` 表**：
+   - 新增 `kind TEXT NOT NULL DEFAULT 'expr' CHECK (kind IN ('expr', 'lgbm'))`；
+   - 存量公式因子自动保持 `kind = 'expr'`，`expr_toml` 存放 DSL 公式，`expr_hash` 存放规范化公式哈希；
+   - `kind = 'lgbm'` 因子：`expr_toml` 为空字符串 `""`，`expr_hash` 存放组合定义指纹 `combo_hash`（由有序输入因子哈希、Walk-Forward 与 LightGBM 配置及训练股票池口径计算的 SHA-256），确保全表唯一约束继续有效。
+2. **复用 `factor_parents` 与 `factor_evals`**：
+   - `qfactor combine` 注册 `kind = 'lgbm'` 因子时，自动将所有输入公式因子的 `id` 写入 `factor_parents`（作为该组合因子的父节点）；
+   - 训练完的样本外评测报告直接通过 `factor_evals` 持久化，状态自动置为 `evaluated`；后续对该组合因子执行 `qfactor eval` 换区间或换评测口径时，新评测记录同样写入 `factor_evals`。
+3. **新增 1:1 实现扩展表 `factor_lgbm_specs`**：
+   ```sql
+   CREATE TABLE factor_lgbm_specs (
+       factor_id               INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
+       train_universe          TEXT NOT NULL,
+       train_benchmark         TEXT NOT NULL,
+       train_min_list_days     INTEGER NOT NULL,
+       train_start_date        TEXT NOT NULL,
+       train_end_date          TEXT NOT NULL,
+       combine_config_json     TEXT NOT NULL,
+       input_factors_json      TEXT NOT NULL, -- 输入因子元数据与完整 expr_toml 快照
+       model_artifacts_json    TEXT NOT NULL, -- 每折 fold_index, pred_start, pred_end, best_iteration, model_path, sha256
+       folds_json              TEXT NOT NULL, -- 每折训练/验证/预测样本数与早停 loss 摘要
+       feature_importance_json TEXT NOT NULL, -- 跨折平均 gain / split 重要性排名
+       oos_predicted_cells     INTEGER NOT NULL
+   );
+   ```
+
+## 5. `qfactor` 命令行接口规范
+
+### 5.1 训练并注册组合因子：`qfactor combine`
+
+```bash
+qfactor combine [TARGETS...] [OPTIONS]
+```
+
+- **输入因子池**（仅限 `kind = 'expr'` 的公式因子；若显式传入 `lgbm` 因子直接报错，按 `--status` 或 `--all` 批量选取时自动仅筛选 `expr` 因子；至少需要 2 个因子）：
+  - 位置参数 `TARGETS...`：按因子 ID 或名称指定；
+  - `--status <draft|evaluated|accepted|rejected>`：按状态批量选取公式因子；
+  - `--all`：选取库中全部公式因子。
+- **元数据与保存**：`--name <NAME>`、`--desc <DESC>`、`--no-save`（试跑不入库也不写模型文件）。
+- **评测窗口与口径**（与 `qfactor eval` 对齐）：`--start`（必填）、`--end`、`--universe`（默认 `000300.SH`）、`--benchmark`、`--min-list-days`、`--neutralize`、`--exec-price`、`--truncation`、`--decay`、`--booksize`、`--ic-horizon`、`--no-quantiles`。
+- **Walk-Forward 与标签参数**：`--window-mode`、`--train-window`、`--valid-window`、`--retrain-every`、`--embargo-days`、`--label-horizon`、`--label-mode`、`--preprocess`。
+- **LightGBM 超参**：`--objective`、`--num-boost-round`、`--early-stopping-rounds`、`--learning-rate`、`--num-leaves`、`--max-depth`、`--min-data-in-leaf`、`--feature-fraction`、`--bagging-fraction`、`--bagging-freq`、`--lambda-l1`、`--lambda-l2`、`--seed`、`--num-threads`。
+- **报告导出**：`--json <PATH>`、`--daily-csv <PATH>`、`--ic-csv <PATH>`。
+
+### 5.2 统一管理命令（无需独立的 `combine list / show`）
+
+- **`qfactor list [--kind <expr|lgbm>] ...`**：在同一排行榜中展示公式因子与 LightGBM 组合因子（新增 `Kind` 列），支持按 `ir` / `fitness` / `rank_ic_ir` 同台排序。
+- **`qfactor show <id_or_name> [--json]`**：统一展示因子元数据、父子谱系与历次 `factor_evals`；若为 `lgbm` 因子，额外展示训练配置、归档折模型数、分折摘要与特征重要性排名。
+- **`qfactor status <id_or_name> <status>`**：与公式因子完全一致的生命周期管理。
+- **`qfactor eval <id_or_name> ...`**：支持对已注册的 `lgbm` 因子直接发起评测（按归档全折模型在目标区间选折推理，再送入 `EvalContext::evaluate_signal_matrix` 并写入 `factor_evals`）。
+
+## 6. `qbacktest` 与策略 SDK（ABI v2）因子访问集成
+
+### 6.1 策略 SDK 接口（`qsuite-strategy-sdk`）
+
+- `ABI_VERSION` 升级至 `2`（`LAYOUT_HASH` 纳入 `FactorView` 与新增 vtable 条目）。
+- 新增零拷贝 `#[repr(C)]` 视图类型：
+  ```rust
+  #[repr(C)]
+  #[derive(Debug, Clone, Copy, PartialEq)]
+  pub struct FactorView {
+      pub symbol: Symbol,
+      pub value: f64,
+  }
+  ```
+  `value` 仅用于策略排序、筛选与权重构造，下单价格与账户账本仍 100% 维持定点零浮点。
+- `StrategyContext` 新增两个零拷贝查询方法：
+  - `factor(&self, name: &str, symbol: Symbol) -> Option<f64>`：按因子名称（或挂载时传入的 ID 字符串）与证券代码查询当日可见因子值；
+  - `factors(&self, name: &str) -> &[FactorView]`：按因子名称（或挂载时传入的 ID 字符串）查询当日可见的全截面因子值只读切片（按 `symbol` 升序排列）。
+- **严格防未来函数阶段可见性**：
+  - `BeforeTrading` / `OnBarOpen`：返回 `obs_date = prev_trade_date`（$T - 1$ 收盘）的因子值（与 `Delay = 1` 严格一致）；
+  - `OnBarClose` / `AfterTrading`：返回 `obs_date = current_date`（$T$ 收盘）的因子值（此时下单由撮合引擎排队至 $T + 1$ 撮合）；
+  - `Init` / `Finish`：返回 `None` / `&[]`。
+
+### 6.2 `qbacktest` 命令行挂载
+
+`qbacktest run` 新增可重复选项 `--factor <FACTOR_ID_OR_NAME>`（无需前缀与别名映射）：
+
+```bash
+qbacktest run ./libtopn.dylib \
+  --start 2023-01-03 --end 2024-12-31 \
+  --factor lgbm_hs300_v1 \
+  --factor vol_20d
+```
+
+引擎在回测启动前从 `qsuite.db` 解析对应因子：
+- 若 `factor.kind == 'expr'`：使用 `qsuite-combine::compute_factor_signals` 在回测区间内实时求值；
+- 若 `factor.kind == 'lgbm'`：读取 `factor_lgbm_specs` 中的输入因子快照与全折模型文件（校验 SHA-256），按 3.4 节选折规则调用 `predict_combo_signals` 实时推理；
+- 将产出的按日因子切片注入 `BacktestConfig.factors`，策略代码通过 `ctx.factors("<id_or_name>")` / `ctx.factor("<id_or_name>", symbol)` 零拷贝访问（若策略需动态切换因子，通过策略自身的 `--param` / `--params-file` 传入因子名即可）。

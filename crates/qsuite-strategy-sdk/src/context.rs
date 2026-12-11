@@ -73,6 +73,8 @@ macro_rules! declare_context {
     ($($name:ident($($arg:ident: $input:ty),*) -> $mode:ident $output:ty;)*) => {
         pub trait StrategyContext {
             $(fn $name(&self, $($arg: $input),*) -> query_type!($mode $output);)*
+            fn factor(&self, name: &str, symbol: Symbol) -> Option<f64>;
+            fn factors(&self, name: &str) -> &[FactorView];
             fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId>;
             fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()>;
             fn log(&mut self, level: LogLevel, message: &str);

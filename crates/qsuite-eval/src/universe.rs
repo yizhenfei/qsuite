@@ -4,7 +4,8 @@ use crate::{
 };
 use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradeStatus};
 use qsuite_factor::{
-    BoolVal, CheckedFactor, MarketPanel, PanelFilter, UniverseMask, evaluate_on_panel_with_timing,
+    BoolVal, CheckedFactor, MarketPanel, PanelFilter, PanelLoadTiming, UniverseMask,
+    evaluate_on_panel_with_timing,
 };
 use qsuite_store::DataStore;
 use std::time::Instant;
@@ -167,6 +168,22 @@ fn base_member(
         }
 }
 impl EvalContext {
+    pub fn panel(&self) -> &MarketPanel {
+        &self.panel
+    }
+
+    pub fn mask(&self) -> &UniverseMask {
+        &self.mask
+    }
+
+    pub fn obs_dates(&self) -> &[TradeDate] {
+        &self.obs_dates
+    }
+
+    pub fn eval_dates(&self) -> &[TradeDate] {
+        &self.eval_dates
+    }
+
     pub fn load(
         store: &DataStore,
         config: &EvalConfig,
@@ -184,13 +201,30 @@ impl EvalContext {
     }
 }
 
-fn load_snapshot(
+pub fn load_signal_panel(
+    store: &DataStore,
+    start: TradeDate,
+    end: TradeDate,
+    universe: &UniverseSpec,
+    benchmark: Option<SecurityId>,
+    min_list_days: i32,
+    max_warmup_days: usize,
+) -> Result<(MarketPanel, UniverseMask), EvalError> {
+    let mut config = EvalConfig::new(start);
+    config.end = Some(end);
+    config.universe = universe.clone();
+    config.benchmark = benchmark;
+    config.min_list_days = min_list_days;
+    let (panel, mask, _, _, _) = load_panel_and_mask(store, &config, max_warmup_days, true)?;
+    Ok((panel, mask))
+}
+
+fn load_panel_and_mask(
     store: &DataStore,
     c: &EvalConfig,
     max_warmup_days: usize,
-) -> Result<(EvalContext, ContextLoadTiming), EvalError> {
-    let started = Instant::now();
-    let mode = c.mode()?;
+    for_signals: bool,
+) -> Result<(MarketPanel, UniverseMask, PanelLoadTiming, u64, u64), EvalError> {
     let stage = Instant::now();
     let manifest = store.read_manifest()?;
     let latest = manifest.latest_trade_date()?;
@@ -205,6 +239,11 @@ fn load_snapshot(
     let dates = calendar.dates();
     let start = dates.partition_point(|d| *d < c.start);
     let stop = dates.partition_point(|d| *d <= end);
+    let obs_start = if for_signals {
+        start.saturating_sub(1)
+    } else {
+        start.saturating_sub(c.decay.max(1))
+    };
     let benchmark = c.resolved_benchmark();
     let securities = store.read_security_info()?;
     let find_index = |id| {
@@ -232,32 +271,38 @@ fn load_snapshot(
         let listed_stop = index.delist_date.map_or(eval_dates.len(), |delist| {
             eval_dates.partition_point(|&d| d < delist)
         });
-        if listed_start >= listed_stop || manifest.tables.index_constituent.is_none() {
+        let listed_dates = eval_dates
+            .get(listed_start..listed_stop)
+            .unwrap_or_default();
+        if !for_signals && (listed_dates.is_empty() || manifest.tables.index_constituent.is_none())
+        {
             return Err(no_active_constituents());
         }
-        let listed_dates = &eval_dates[listed_start..listed_stop];
         let mut has_active_constituents = false;
-        for m in store
-            .read_index_constituent()?
-            .into_iter()
-            .filter(|m| m.index_id == id)
-        {
+        let constituents = if manifest.tables.index_constituent.is_some() {
+            store.read_index_constituent()?
+        } else {
+            Vec::new()
+        };
+        for m in constituents.into_iter().filter(|m| m.index_id == id) {
             if !has_active_constituents {
                 let day = listed_dates.partition_point(|&d| d < m.in_date);
                 has_active_constituents = listed_dates.get(day).is_some_and(|&d| m.is_active_on(d));
             }
             membership.entry(m.security_id).or_default().push(m);
         }
-        if !has_active_constituents {
+        if !for_signals && !has_active_constituents {
             return Err(no_active_constituents());
         }
     }
-    if stop - start < 2 || start == 0 {
+    if for_signals && obs_start >= stop {
+        return Err(EvalError::DataError("no observation dates in range".into()));
+    }
+    if !for_signals && (stop - start < 2 || start == 0) {
         return Err(EvalError::DataError(
             "evaluation requires two trading dates and a prior observation".into(),
         ));
     }
-    let obs_start = start.saturating_sub(c.decay.max(1));
     let (security_type, allowed_securities) = match &c.universe {
         UniverseSpec::Index(_) => {
             let first = dates[obs_start.saturating_sub(max_warmup_days)];
@@ -306,6 +351,28 @@ fn load_snapshot(
     }
     let mask = UniverseMask::new(panel.dates.len(), n, mask)?;
     let build_universe_mask_us = dur_us(stage.elapsed());
+    Ok((
+        panel,
+        mask,
+        panel_timing,
+        load_metadata_us,
+        build_universe_mask_us,
+    ))
+}
+
+fn load_snapshot(
+    store: &DataStore,
+    c: &EvalConfig,
+    max_warmup_days: usize,
+) -> Result<(EvalContext, ContextLoadTiming), EvalError> {
+    let started = Instant::now();
+    let mode = c.mode()?;
+    let (panel, mask, panel_timing, load_metadata_us, build_universe_mask_us) =
+        load_panel_and_mask(store, c, max_warmup_days, false)?;
+    let eval_start = panel.dates.partition_point(|date| *date < c.start);
+    let latest = panel.latest_trade_date;
+    let benchmark = c.resolved_benchmark();
+    let n = panel.securities.len();
     let mut industries = HashMap::<SecurityId, Vec<_>>::new();
     let stage = Instant::now();
     if mode.grouped() {
@@ -350,8 +417,8 @@ fn load_snapshot(
         0
     };
     let stage = Instant::now();
-    let first = start - obs_start - 1;
-    let exec_start = panel.eval_start_idx + first + 1;
+    let first = eval_start - panel.eval_start_idx - 1;
+    let exec_start = eval_start;
     let initial_price_history = (0..n)
         .map(|col| {
             let has_close = |row: usize| {
@@ -406,10 +473,11 @@ fn load_snapshot(
         }
     }
     let build_prices_limits_us = dur_us(stage.elapsed());
+    let eval_dates = panel.dates[eval_start..].to_vec();
     Ok((
         EvalContext {
             latest,
-            eval_dates: dates[start..stop].to_vec(),
+            eval_dates,
             obs_dates,
             panel,
             mask,
@@ -594,7 +662,27 @@ impl EvalContext {
         let (output, expr_timing) =
             evaluate_on_panel_with_timing(checked, &self.panel, &self.mask)?;
         let stage = Instant::now();
-        let n = self.panel.securities.len();
+        let len = self.obs_dates.len() * self.security_count();
+        let values = output.values.get(..len).ok_or_else(|| {
+            EvalError::DataError("factor output does not cover the observation dates".into())
+        })?;
+        let sample = self.build_sample_from_values(values, checked.warmup_days)?;
+        Ok((sample, expr_timing.into(), dur_us(stage.elapsed())))
+    }
+
+    pub(crate) fn build_sample_from_values(
+        &self,
+        signal_values: &[f64],
+        warmup_days: usize,
+    ) -> Result<Sample<'_>, EvalError> {
+        let n = self.security_count();
+        let expected = self.obs_dates.len() * n;
+        if signal_values.len() != expected {
+            return Err(EvalError::InvalidConfig(format!(
+                "signal matrix has {} values, expected {expected}",
+                signal_values.len()
+            )));
+        }
         let observations = self
             .obs_dates
             .iter()
@@ -602,7 +690,7 @@ impl EvalContext {
             .enumerate()
             .map(|(o, (&date, groups))| {
                 let row = self.panel.eval_start_idx + o;
-                let signal = output.values[o * n..(o + 1) * n].to_vec();
+                let signal = signal_values[o * n..(o + 1) * n].to_vec();
                 let members = (0..n)
                     .filter(|&i| {
                         investable(
@@ -622,18 +710,14 @@ impl EvalContext {
                 }
             })
             .collect();
-        let sample = Sample {
+        Ok(Sample {
             observations,
             first: self.first,
             dates: Cow::Borrowed(&self.eval_dates),
             prices: Cow::Borrowed(&self.prices),
             limits: Cow::Borrowed(&self.limits),
             initial_price_history: &self.initial_price_history,
-            load_row: self
-                .panel
-                .eval_start_idx
-                .saturating_sub(checked.warmup_days),
-        };
-        Ok((sample, expr_timing.into(), dur_us(stage.elapsed())))
+            load_row: self.panel.eval_start_idx.saturating_sub(warmup_days),
+        })
     }
 }

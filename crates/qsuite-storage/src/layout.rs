@@ -51,6 +51,7 @@ impl StorageLayout {
             &self.strategies_dir(),
             &self.factors_artifacts_dir(),
             &self.backtests_artifacts_dir(),
+            &self.models_artifacts_dir(),
             &self.jobs_dir(),
             &self.log_dir,
             &self.cache_dir,
@@ -99,6 +100,10 @@ impl StorageLayout {
         self.artifacts_dir().join("backtests")
     }
 
+    pub fn models_artifacts_dir(&self) -> PathBuf {
+        self.artifacts_dir().join("models")
+    }
+
     pub fn jobs_dir(&self) -> PathBuf {
         self.home_dir.join("jobs")
     }
@@ -145,6 +150,7 @@ mod tests {
             "artifacts/strategies",
             "artifacts/factors",
             "artifacts/backtests",
+            "artifacts/models",
             "jobs",
             "cache",
         ] {

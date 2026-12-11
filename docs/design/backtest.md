@@ -172,6 +172,7 @@ qbacktest run <strategy.dylib|.so> [OPTIONS]
     --max-volume-ratio <RATIO>    单日成交量占比上限（默认 0.10，0 为不限）
     --param <KEY=VALUE>           透传策略自定义参数（可重复）
     --params-file <FILE.toml>     从 TOML 文件加载策略参数
+    --factor <ID_OR_NAME>         挂载因子库中的公式因子或 LightGBM 组合因子（可重复，策略内按名称或 ID 查询）
     --format <text|json>          终端输出格式（默认 text）
     --log-level <off|error|warn|info|debug> 策略日志级别（默认 info）
     --log-file <FILE>             可选：将策略日志写入指定文件（未指定时输出至 stderr）

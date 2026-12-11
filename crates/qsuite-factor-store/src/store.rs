@@ -10,6 +10,7 @@ use std::{
 
 mod eval;
 mod fingerprint;
+mod lgbm;
 pub(crate) mod mining;
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "mining_runs_and_attempts",
         sql: include_str!("schema_v3.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 4,
+        name: "factor_lgbm_specs",
+        sql: include_str!("schema_v4.sql"),
     },
 ];
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
@@ -89,6 +96,7 @@ fn record(conn: &Connection, id: i64) -> Result<FactorRecord> {
     )?;
     Ok(FactorRecord {
         id,
+        kind: parse_stored(r.get("kind")?)?,
         name: r.get("name")?,
         description: r.get("description")?,
         expr_toml: r.get("expr_toml")?,
@@ -124,6 +132,20 @@ fn check_name(conn: &Connection, name: Option<&str>, skip: i64) -> Result<()> {
         return Err(FactorStoreError::DuplicateName {
             existing_id,
             name: name.into(),
+        });
+    }
+    Ok(())
+}
+fn check_hash(conn: &Connection, hash: &str) -> Result<()> {
+    if let Some(existing_id) = conn
+        .query_row("SELECT id FROM factors WHERE expr_hash=?1", [hash], |r| {
+            r.get(0)
+        })
+        .optional()?
+    {
+        return Err(FactorStoreError::DuplicateExprHash {
+            existing_id,
+            expr_hash: hash.into(),
         });
     }
     Ok(())
@@ -187,17 +209,7 @@ impl FactorStore {
         let mut conn = self.open_rw()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let hash = checked.expr_hash;
-        if let Some(existing_id) = tx
-            .query_row("SELECT id FROM factors WHERE expr_hash=?1", [&hash], |r| {
-                r.get(0)
-            })
-            .optional()?
-        {
-            return Err(FactorStoreError::DuplicateExprHash {
-                existing_id,
-                expr_hash: hash,
-            });
-        }
+        check_hash(&tx, &hash)?;
         check_name(&tx, input.name, 0)?;
         let parents = input
             .parents

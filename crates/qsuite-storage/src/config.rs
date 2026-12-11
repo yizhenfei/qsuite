@@ -24,6 +24,12 @@ pub struct PathsConfig {
     pub backup_dir: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LightgbmConfig {
+    pub library_path: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageSettings {
@@ -79,6 +85,7 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
 struct SharedConfig {
     paths: PathsConfig,
     storage: StorageSettings,
+    lightgbm: LightgbmConfig,
 }
 
 pub fn load<T: DeserializeOwned + Default>(
@@ -244,9 +251,17 @@ pub fn resolve_with_settings(
     cli_config: Option<PathBuf>,
     cli_home: Option<PathBuf>,
 ) -> Result<(StorageLayout, StorageSettings)> {
+    resolve_with_settings_and_lightgbm(cli_config, cli_home)
+        .map(|(layout, settings, _)| (layout, settings))
+}
+
+pub fn resolve_with_settings_and_lightgbm(
+    cli_config: Option<PathBuf>,
+    cli_home: Option<PathBuf>,
+) -> Result<(StorageLayout, StorageSettings, LightgbmConfig)> {
     let (config, path) = load::<SharedConfig>(cli_config)?;
     let layout = resolve_layout(cli_home, path, config.paths)?;
-    Ok((layout, config.storage))
+    Ok((layout, config.storage, config.lightgbm))
 }
 
 #[cfg(test)]

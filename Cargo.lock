@@ -1478,7 +1478,11 @@ dependencies = [
  "clap",
  "qsuite-backtest",
  "qsuite-backtest-store",
+ "qsuite-combine",
  "qsuite-core",
+ "qsuite-eval",
+ "qsuite-factor",
+ "qsuite-factor-store",
  "qsuite-plugin-loader",
  "qsuite-storage",
  "qsuite-store",
@@ -1486,6 +1490,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
 ]
@@ -1514,16 +1519,19 @@ dependencies = [
  "chrono",
  "clap",
  "ctrlc",
+ "qsuite-combine",
  "qsuite-core",
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-store",
+ "qsuite-lgbm",
  "qsuite-llm",
  "qsuite-storage",
  "qsuite-store",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -1555,6 +1563,22 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "qsuite-combine"
+version = "0.1.0"
+dependencies = [
+ "qsuite-core",
+ "qsuite-eval",
+ "qsuite-factor",
+ "qsuite-lgbm",
+ "qsuite-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]
@@ -1593,6 +1617,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "flate2",
+ "qsuite-combine",
  "qsuite-core",
  "qsuite-eval",
  "qsuite-factor",
@@ -1644,6 +1669,15 @@ dependencies = [
  "toml",
  "tracing",
  "ureq",
+]
+
+[[package]]
+name = "qsuite-lgbm"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "serde",
+ "thiserror",
 ]
 
 [[package]]
