@@ -68,10 +68,46 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
   line-height: 1;
   margin-right: -.24em;
 }
-.top-nav { display: flex; gap: 4px; overflow-x: auto; padding: 2px; white-space: nowrap; }
+.top-nav { position: relative; display: flex; gap: 4px; overflow: visible; padding: 2px; white-space: nowrap; }
+.nav-group { position: relative; }
 .nav-tab, .filter { color: var(--muted); font-weight: 500; }
 .nav-tab { display: inline-flex; align-items: center; gap: 6px; border-radius: 6px; padding: 6px 10px; }
 .nav-tab:hover, .filter:hover, .selected { color: var(--text); background: var(--raised); }
+.nav-chevron { flex: none; transition: transform 150ms ease; }
+.nav-chevron.open { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) { .nav-chevron { transition: none; } }
+.nav-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  min-width: 168px;
+  border: 1px solid rgb(255 255 255 / 8%);
+  border-radius: 8px;
+  background: var(--raised);
+  box-shadow: 0 16px 40px #0007;
+  padding: 4px;
+  display: grid;
+  gap: 2px;
+}
+.nav-dropdown-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  color: var(--muted);
+}
+.nav-dropdown-item:hover, .nav-dropdown-item[aria-current="page"] {
+  color: var(--text);
+  background: rgb(255 255 255 / 6%);
+}
+.topbar-breadcrumb { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+@media (max-width: 639px) {
+  .topbar-breadcrumb { display: none; }
+  .nav-group:last-child .nav-dropdown { right: 0; left: auto; }
+}
 .pending-badge { border-radius: 20px; padding: 0 6px; background: rgb(245 166 35 / 16%); color: var(--amber); font-weight: 600; }
 .console { width: 100%; padding: 24px 20px 16px; }
 .view { display: grid; min-width: 0; gap: 12px; }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from './api/client';
 import JobsView from './components/JobsView';
 import MaintenanceView from './components/MaintenanceView';
@@ -9,16 +9,28 @@ import type { Notify } from './components/ui';
 const views = {
   jobs: '挖掘任务',
   maintenance: '维护事件',
-  pricing: '模型报价',
+  pricing: '模型配置',
 };
 type View = keyof typeof views;
 
+type NavGroup = 'factor' | 'maintenance';
+const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
+  { id: 'factor', label: '因子', items: ['jobs'] },
+  { id: 'maintenance', label: '维护任务', items: ['maintenance', 'pricing'] },
+];
+
 export default function App() {
   const [view, setView] = useState<View>('jobs');
+  const [openGroup, setOpenGroup] = useState<NavGroup | null>(null);
+  const navRef = useRef<HTMLElement>(null);
   const [revision, setRevision] = useState(0);
   const [toast, setToast] = useState<{ message: string; tone: NonNullable<Parameters<Notify>[1]> }>();
   const status = useQuery(api.status, { refresh: revision, interval: view === 'jobs' ? 3000 : 15000 });
   const pending = status.data?.pending_maintenance_events ?? 0;
+  const activeGroup = navGroups.find((group) => group.items.includes(view));
+  const pendingBadge = pending > 0 && (
+    <span className="pending-badge mono" aria-label={`${pending} 条待确认`}>{pending}</span>
+  );
   const refreshStatus = () => setRevision((value) => value + 1);
   const notify: Notify = (message, tone = 'green') => setToast({ message, tone });
 
@@ -28,6 +40,31 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [toast]);
 
+  useEffect(() => {
+    if (!openGroup) return;
+
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      if (event.target instanceof Node && !navRef.current?.contains(event.target)) {
+        setOpenGroup(null);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const nav = navRef.current;
+      if (nav?.contains(document.activeElement)) {
+        nav.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')?.focus();
+      }
+      setOpenGroup(null);
+    };
+
+    document.addEventListener('pointerdown', closeOnOutsidePointer);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', closeOnOutsidePointer);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [openGroup]);
+
   return (
     <>
       <header className="topbar">
@@ -36,17 +73,48 @@ export default function App() {
           <span className="brand-divider" aria-hidden="true" />
           <span className="brand-name">QSUITE</span>
         </div>
-        <nav className="top-nav" aria-label="主导航">
-          {(Object.keys(views) as View[]).map((item) => (
-            <button type="button" key={item} aria-current={view === item ? 'page' : undefined}
-              className={`nav-tab ${view === item ? 'selected' : ''}`} onClick={() => setView(item)}>
-              {views[item]}
-              {item === 'maintenance' && pending > 0 && (
-                <span className="pending-badge mono" aria-label={`${pending} 条待确认`}>{pending}</span>
-              )}
-            </button>
-          ))}
+        <nav className="top-nav" aria-label="主导航" ref={navRef}>
+          {navGroups.map((group) => {
+            const isOpen = openGroup === group.id;
+            return (
+              <div className="nav-group" key={group.id}>
+                <button type="button"
+                  id={`nav-trigger-${group.id}`}
+                  className={`nav-tab ${isOpen || activeGroup === group ? 'selected' : ''}`}
+                  aria-haspopup="menu" aria-expanded={isOpen}
+                  onClick={() => setOpenGroup(isOpen ? null : group.id)}>
+                  {group.label}
+                  {group.id === 'maintenance' && pendingBadge}
+                  <svg className={`nav-chevron ${isOpen ? 'open' : ''}`} aria-hidden="true"
+                    width="12" height="12" viewBox="0 0 12 12" fill="none">
+                    <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" strokeWidth="1.5"
+                      strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </button>
+                {isOpen && (
+                  <div className="nav-dropdown" role="menu" aria-labelledby={`nav-trigger-${group.id}`}>
+                    {group.items.map((item) => (
+                      <button type="button" key={item} className="nav-dropdown-item" role="menuitem"
+                        aria-current={view === item ? 'page' : undefined}
+                        onClick={() => {
+                          setView(item);
+                          setOpenGroup(null);
+                        }}>
+                        {views[item]}
+                        {item === 'maintenance' && pendingBadge}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </nav>
+        <div className="topbar-breadcrumb">
+          <span className="muted">{activeGroup?.label}</span>
+          <span className="muted" aria-hidden="true">/</span>
+          <span>{views[view]}</span>
+        </div>
       </header>
       <main className="console">
         <ErrorText message={status.error && `服务状态 · ${status.error}`} retry={status.retry} />
