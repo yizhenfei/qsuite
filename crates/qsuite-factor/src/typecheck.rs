@@ -75,11 +75,19 @@ impl BuiltinField {
             AdjOpen | AdjHigh | AdjLow | AdjClose | AdjVwap | BenchOpen | BenchClose => {
                 ValueType::AdjPrice
             }
-            Amount | BenchAmount | Cap | CircCap => ValueType::Amount,
+            Amount | BenchAmount | Cap | CircCap | FreeCap | MarginBalance | MarginBuy
+            | MarginRepay | ShortBalance | MfBuyElgAmount | MfSellElgAmount | MfBuyLgAmount
+            | MfSellLgAmount | MfNetAmount | MfMainNetAmount | FinTotalAssets | FinTotalLiab
+            | FinEquity | FinCurAssets | FinCurLiab | FinMoneyCap | FinRevenueTtm
+            | FinNetProfitTtm | FinProfitDedtTtm | FinOcfTtm | FinRdExpTtm | FinCapexTtm
+            | FinRevenueSq | FinNetProfitSq | FinOcfSq => ValueType::Amount,
             RawClose | PreClose | LimitUp | LimitDown => ValueType::RawPrice,
             HasPriceLimit | IsSt => ValueType::Bool,
-            ListDays => ValueType::Number,
-            AdjVolume => ValueType::AdjVolume,
+            ListDays | TurnoverRate | TurnoverRateF | Pe | PeTtm | Pb | Ps | PsTtm | DvRatio
+            | DvTtm | FinRevenueYoy | FinNetProfitYoy | FinRoe | FinRoeDt | FinRoa
+            | FinGrossMargin => ValueType::Number,
+            AdjVolume | ShortVolume | ShortSellVolume | ShortRepayVolume | MfNetVol
+            | MfMainNetVol => ValueType::AdjVolume,
         };
         ExprType { shape, value_type }
     }

@@ -8,6 +8,7 @@ use crate::error::CoreError;
 pub const DECIMAL_PRECISION: u32 = 18;
 /// Scale for prices, amounts, and tick sizes (`DECIMAL(18, 4)`).
 pub const PRICE_SCALE: u32 = 4;
+pub const RATIO_SCALE: u32 = 6;
 /// Scale for per-unit dividends and share multipliers (`DECIMAL(18, 8)`).
 pub const DIVIDEND_SCALE: u32 = 8;
 /// Scale for cumulative adjustment factors (`DECIMAL(18, 10)`).
@@ -40,6 +41,19 @@ pub fn parse_decimal_exact(s: &str) -> Result<Decimal, CoreError> {
         return Err(CoreError::InvalidDecimal(s.to_owned()));
     }
     Decimal::from_str_exact(s)
+        .map(normalize_zero)
+        .map_err(|_| CoreError::InvalidDecimal(s.to_owned()))
+}
+
+pub fn parse_decimal_flexible(s: &str) -> Result<Decimal, CoreError> {
+    if let Ok(decimal) = parse_decimal_exact(s) {
+        return Ok(decimal);
+    }
+    let Some((coefficient, _)) = s.split_once(['e', 'E']) else {
+        return Err(CoreError::InvalidDecimal(s.to_owned()));
+    };
+    parse_decimal_exact(coefficient)?;
+    Decimal::from_scientific(s)
         .map(normalize_zero)
         .map_err(|_| CoreError::InvalidDecimal(s.to_owned()))
 }
@@ -139,6 +153,24 @@ pub fn from_scaled_i64(raw: i64, scale: u32) -> Result<Decimal, CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flexible_decimal_parsing() {
+        for (literal, expected) in [
+            ("1.23e-5", "0.0000123"),
+            ("-7.3E+2", "-730"),
+            ("1.2", "1.2"),
+        ] {
+            assert_eq!(
+                parse_decimal_flexible(literal),
+                parse_decimal_exact(expected)
+            );
+        }
+        assert!(parse_decimal_flexible("-0e-5").unwrap().is_sign_positive());
+        for invalid in ["1_0e2", "1e", " 1e2", "1e-99", "NaN"] {
+            assert!(parse_decimal_flexible(invalid).is_err());
+        }
+    }
 
     #[test]
     fn exact_parsing_and_parquet_scaling() {

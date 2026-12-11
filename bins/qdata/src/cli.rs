@@ -14,6 +14,11 @@ pub enum Dataset {
     Industry,
     ShareCapital,
     EtfNav,
+    DailyBasic,
+    Margin,
+    #[value(name = "moneyflow")]
+    MoneyFlow,
+    Financial,
 }
 
 impl Dataset {
@@ -26,6 +31,10 @@ impl Dataset {
             Self::Industry => "industry",
             Self::ShareCapital => "share-capital",
             Self::EtfNav => "etf-nav",
+            Self::DailyBasic => "daily-basic",
+            Self::Margin => "margin",
+            Self::MoneyFlow => "moneyflow",
+            Self::Financial => "financial",
         }
     }
 }

@@ -1,3 +1,4 @@
+use crate::panel::tushare;
 use crate::typecheck::{Instruction, Program};
 use crate::{
     BoolVal, BuiltinField, CheckedFactor, ExprType, FactorError, FactorSpec, MarketPanel, Op,
@@ -37,7 +38,7 @@ enum Data<'a> {
     Boolean(Cow<'a, [BoolVal]>),
 }
 impl<'a> Data<'a> {
-    fn field(f: BuiltinField, p: &'a MarketPanel) -> Self {
+    fn field(f: BuiltinField, p: &'a MarketPanel, datasets: &'a tushare::Columns) -> Self {
         use BuiltinField::*;
         Self::Numeric(Cow::Borrowed(match f {
             AdjOpen => &p.adj_open,
@@ -59,6 +60,7 @@ impl<'a> Data<'a> {
             CircCap => &p.circ_cap,
             IsSt => return Self::Boolean(Cow::Borrowed(&p.is_st)),
             HasPriceLimit => return Self::Boolean(Cow::Borrowed(&p.has_price_limit)),
+            field => &datasets[&field],
         }))
     }
     fn numbers(&self) -> &[f64] {
@@ -318,11 +320,20 @@ fn evaluate_on_panel_from_with_timing(
         }
     }
     let compile = stage.elapsed();
+    let fields = p
+        .nodes
+        .iter()
+        .zip(&uses)
+        .filter_map(|(node, &uses)| match node.instruction {
+            Instruction::Field(field) if uses > 0 => Some(field),
+            _ => None,
+        });
+    let stage = Instant::now();
+    let datasets = tushare::load(panel, fields)?;
     let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
     let mut pool = Pool::default();
     let mut executed_nodes = 0;
     let mut op_timings: Vec<OpTiming> = Vec::new();
-    let stage = Instant::now();
     for (id, node) in p.nodes.iter().enumerate() {
         if uses[id] == 0 {
             continue;
@@ -339,7 +350,7 @@ fn evaluate_on_panel_from_with_timing(
                 v.push(value.number());
                 Data::Numeric(Cow::Owned(v))
             }
-            Instruction::Field(f) => Data::field(*f, panel),
+            Instruction::Field(f) => Data::field(*f, panel, &datasets),
             Instruction::Call(op, ids) => {
                 let call = Instant::now();
                 let inputs: Vec<_> = ids

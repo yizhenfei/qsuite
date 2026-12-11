@@ -47,6 +47,14 @@ pub struct ManifestTables {
     pub index_constituent: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_bar: Option<DailyBarManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_basic: Option<PartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_trading: Option<PartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub money_flow: Option<PartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub financial_report: Option<TableEntry>,
 }
 
 /// Integrity metadata for a single-file Parquet table.
@@ -63,6 +71,53 @@ pub struct TableEntry {
 pub struct DailyBarManifest {
     pub row_count: u64,
     pub partitions: Vec<YearPartition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionedTableManifest {
+    pub row_count: u64,
+    pub partitions: Vec<YearPartition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_trade_date: Option<String>,
+}
+
+impl PartitionedTableManifest {
+    pub(crate) fn validate_partitions(&self, table: &str) -> Result<(), StoreError> {
+        if !self
+            .partitions
+            .iter()
+            .map(|part| part.year)
+            .is_sorted_by(|a, b| a < b)
+            || self
+                .partitions
+                .iter()
+                .try_fold(0_u64, |sum, part| sum.checked_add(part.row_count))
+                != Some(self.row_count)
+        {
+            return Err(StoreError::InvariantViolation(format!(
+                "invalid {table} partition metadata"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_latest(
+        &self,
+        table: &str,
+        actual: Option<TradeDate>,
+    ) -> Result<(), StoreError> {
+        let expected = self
+            .latest_trade_date
+            .as_deref()
+            .map(str::parse)
+            .transpose()?;
+        if actual != expected {
+            return Err(StoreError::InvariantViolation(format!(
+                "{table} latest_trade_date {actual:?} differs from manifest {expected:?}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Metadata for a single calendar-year partition of `DailyBar`.
@@ -106,28 +161,10 @@ impl Manifest {
 
     /// Returns all relative file paths referenced by this snapshot.
     pub fn referenced_paths(&self) -> Vec<&str> {
-        let mut paths = Vec::new();
-        for entry in [
-            self.tables.trading_calendar.as_ref(),
-            self.tables.security_info.as_ref(),
-            self.tables.security_industry.as_ref(),
-            self.tables.share_capital.as_ref(),
-            self.tables.etf_nav.as_ref(),
-            self.tables.corporate_action.as_ref(),
-            self.tables.index_daily_bar.as_ref(),
-            self.tables.index_constituent.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            paths.push(entry.path.as_str());
-        }
-        if let Some(daily) = &self.tables.daily_bar {
-            for part in &daily.partitions {
-                paths.push(part.path.as_str());
-            }
-        }
-        paths
+        self.referenced_files()
+            .into_iter()
+            .map(|(path, _, _)| path)
+            .collect()
     }
 
     /// Returns metadata tuples `(path, byte_size, sha256)` for every referenced file.
@@ -142,16 +179,36 @@ impl Manifest {
             self.tables.corporate_action.as_ref(),
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
+            self.tables.financial_report.as_ref(),
         ]
         .into_iter()
         .flatten()
         {
             files.push((entry.path.as_str(), entry.byte_size, entry.sha256.as_str()));
         }
-        if let Some(daily) = &self.tables.daily_bar {
-            for part in &daily.partitions {
-                files.push((part.path.as_str(), part.byte_size, part.sha256.as_str()));
-            }
+        for part in [
+            self.tables
+                .daily_bar
+                .as_ref()
+                .map(|table| &table.partitions),
+            self.tables
+                .daily_basic
+                .as_ref()
+                .map(|table| &table.partitions),
+            self.tables
+                .margin_trading
+                .as_ref()
+                .map(|table| &table.partitions),
+            self.tables
+                .money_flow
+                .as_ref()
+                .map(|table| &table.partitions),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        {
+            files.push((part.path.as_str(), part.byte_size, part.sha256.as_str()));
         }
         files
     }
@@ -168,6 +225,14 @@ impl ManifestTables {
             || self.index_daily_bar.is_some()
             || self.index_constituent.is_some()
             || self.daily_bar.is_some()
+            || self.has_tushare_tables()
+    }
+
+    pub(crate) fn has_tushare_tables(&self) -> bool {
+        self.daily_basic.is_some()
+            || self.margin_trading.is_some()
+            || self.money_flow.is_some()
+            || self.financial_report.is_some()
     }
 }
 
@@ -216,6 +281,16 @@ mod tests {
                     "row_count": 2,
                     "byte_size": 100,
                     "sha256": "digest"
+                },
+                "daily_bar": {
+                    "row_count": 1,
+                    "partitions": [{
+                        "year": 2024,
+                        "path": "data/daily_bar/2024.parquet",
+                        "row_count": 1,
+                        "byte_size": 200,
+                        "sha256": "bar_digest"
+                    }]
                 }
             }
         });
@@ -223,6 +298,10 @@ mod tests {
         manifest.validate_header().unwrap();
         assert!(manifest.tables.share_capital.is_none());
         assert!(manifest.tables.etf_nav.is_none());
+        assert!(manifest.tables.daily_basic.is_none());
+        assert!(manifest.tables.margin_trading.is_none());
+        assert!(manifest.tables.money_flow.is_none());
+        assert!(manifest.tables.financial_report.is_none());
         assert_eq!(serde_json::to_value(manifest).unwrap(), legacy);
     }
 }

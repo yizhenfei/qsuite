@@ -13,7 +13,7 @@ pub use calendar::{
 pub use error::StoreError;
 pub use manifest::{
     CURRENT_SCHEMA_VERSION, DailyBarManifest, HASH_PREFIX_LEN, Manifest, ManifestTables,
-    TableEntry, YearPartition, hash_and_size_file, immutable_rel_path,
+    PartitionedTableManifest, TableEntry, YearPartition, hash_and_size_file, immutable_rel_path,
 };
 pub use market_gc::{
     GcReport, gc_unreferenced_parquet, preview_unreferenced_parquet, validate_market_manifest,
@@ -42,3 +42,13 @@ pub use share_capital::*;
 
 pub mod verify;
 pub use verify::{TableSummary, VerifyIssue, VerifyReport};
+
+pub mod daily_basic;
+mod dataset_codec;
+pub mod financial;
+pub mod margin;
+pub mod money_flow;
+pub use daily_basic::*;
+pub use financial::*;
+pub use margin::*;
+pub use money_flow::*;

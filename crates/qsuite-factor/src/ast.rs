@@ -51,8 +51,16 @@ pub enum ParamValue {
     Float(FloatBits),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dataset {
+    DailyBasic,
+    MarginTrading,
+    MoneyFlow,
+    FinancialReport,
+}
+
 macro_rules! define_builtins {
-    ($(($variant:ident, $name:literal)),+ $(,)?) => {
+    ($(($variant:ident, $name:literal $(, $dataset:ident)?)),+ $(,)?) => {
         /// Built-in market and index fields exposed to factor expressions.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum BuiltinField { $($variant),+ }
@@ -71,8 +79,16 @@ macro_rules! define_builtins {
             pub const fn code(self) -> u8 {
                 self as u8
             }
+
+            pub(crate) const fn dataset(self) -> Option<Dataset> {
+                match self {
+                    $(Self::$variant => define_builtins!(@dataset $($dataset)?),)+
+                }
+            }
         }
     };
+    (@dataset) => { None };
+    (@dataset $dataset:ident) => { Some(Dataset::$dataset) };
 }
 
 define_builtins!(
@@ -95,6 +111,52 @@ define_builtins!(
     (Cap, "cap"),
     (CircCap, "circ_cap"),
     (BenchOpen, "bench_open"),
+    (TurnoverRate, "turnover_rate", DailyBasic),
+    (TurnoverRateF, "turnover_rate_f", DailyBasic),
+    (Pe, "pe", DailyBasic),
+    (PeTtm, "pe_ttm", DailyBasic),
+    (Pb, "pb", DailyBasic),
+    (Ps, "ps", DailyBasic),
+    (PsTtm, "ps_ttm", DailyBasic),
+    (DvRatio, "dv_ratio", DailyBasic),
+    (DvTtm, "dv_ttm", DailyBasic),
+    (FreeCap, "free_cap", DailyBasic),
+    (MarginBalance, "margin_balance", MarginTrading),
+    (MarginBuy, "margin_buy", MarginTrading),
+    (MarginRepay, "margin_repay", MarginTrading),
+    (ShortBalance, "short_balance", MarginTrading),
+    (ShortVolume, "short_volume", MarginTrading),
+    (ShortSellVolume, "short_sell_volume", MarginTrading),
+    (ShortRepayVolume, "short_repay_volume", MarginTrading),
+    (MfBuyElgAmount, "mf_buy_elg_amount", MoneyFlow),
+    (MfSellElgAmount, "mf_sell_elg_amount", MoneyFlow),
+    (MfBuyLgAmount, "mf_buy_lg_amount", MoneyFlow),
+    (MfSellLgAmount, "mf_sell_lg_amount", MoneyFlow),
+    (MfNetAmount, "mf_net_amount", MoneyFlow),
+    (MfMainNetAmount, "mf_main_net_amount", MoneyFlow),
+    (MfNetVol, "mf_net_vol", MoneyFlow),
+    (MfMainNetVol, "mf_main_net_vol", MoneyFlow),
+    (FinTotalAssets, "fin_total_assets", FinancialReport),
+    (FinTotalLiab, "fin_total_liab", FinancialReport),
+    (FinEquity, "fin_equity", FinancialReport),
+    (FinCurAssets, "fin_cur_assets", FinancialReport),
+    (FinCurLiab, "fin_cur_liab", FinancialReport),
+    (FinMoneyCap, "fin_money_cap", FinancialReport),
+    (FinRevenueTtm, "fin_revenue_ttm", FinancialReport),
+    (FinNetProfitTtm, "fin_net_profit_ttm", FinancialReport),
+    (FinProfitDedtTtm, "fin_profit_dedt_ttm", FinancialReport),
+    (FinOcfTtm, "fin_ocf_ttm", FinancialReport),
+    (FinRdExpTtm, "fin_rd_exp_ttm", FinancialReport),
+    (FinCapexTtm, "fin_capex_ttm", FinancialReport),
+    (FinRevenueSq, "fin_revenue_sq", FinancialReport),
+    (FinNetProfitSq, "fin_net_profit_sq", FinancialReport),
+    (FinOcfSq, "fin_ocf_sq", FinancialReport),
+    (FinRevenueYoy, "fin_revenue_yoy", FinancialReport),
+    (FinNetProfitYoy, "fin_net_profit_yoy", FinancialReport),
+    (FinRoe, "fin_roe", FinancialReport),
+    (FinRoeDt, "fin_roe_dt", FinancialReport),
+    (FinRoa, "fin_roa", FinancialReport),
+    (FinGrossMargin, "fin_gross_margin", FinancialReport),
 );
 
 macro_rules! define_ops {
@@ -260,7 +322,7 @@ mod metadata_tests {
     fn builtins_have_unique_parseable_metadata() {
         assert_eq!(
             BuiltinField::ALL.len(),
-            BuiltinField::BenchOpen.code() as usize + 1
+            BuiltinField::FinGrossMargin.code() as usize + 1
         );
         for (code, &field) in BuiltinField::ALL.iter().enumerate() {
             assert_eq!(field.code() as usize, code);

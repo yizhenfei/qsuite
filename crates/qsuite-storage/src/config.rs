@@ -88,11 +88,52 @@ pub struct ConfigFile {
     pub paths: PathsConfig,
     pub storage: StorageSettings,
     pub lightgbm: LightgbmConfig,
+    pub tushare: Option<TushareConfig>,
     pub server: ServerConfig,
     pub binaries: BinariesConfig,
     pub llm: MiningLlmConfig,
     pub scheduler: SchedulerConfig,
     pub pricing_parser_llm: Option<PricingParserConfig>,
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TushareConfig {
+    pub token: Option<String>,
+    pub min_interval_ms: Option<u64>,
+    pub page_limit: Option<usize>,
+}
+
+impl Default for TushareConfig {
+    fn default() -> Self {
+        Self {
+            token: None,
+            min_interval_ms: Some(130),
+            page_limit: Some(5000),
+        }
+    }
+}
+
+impl std::fmt::Debug for TushareConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TushareConfig")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("min_interval_ms", &self.min_interval_ms)
+            .field("page_limit", &self.page_limit)
+            .finish()
+    }
+}
+
+impl TushareConfig {
+    pub fn resolve_token(&self) -> Option<String> {
+        let env_token = env::var("TUSHARE_TOKEN").ok();
+        [env_token.as_deref(), self.token.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|token| !token.is_empty())
+            .map(str::to_owned)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -300,6 +341,58 @@ pub fn resolve_with_settings_and_lightgbm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tushare_config_parsing_and_redaction() {
+        assert!(toml::from_str::<ConfigFile>("").unwrap().tushare.is_none());
+        let parse = |raw| toml::from_str::<ConfigFile>(raw).unwrap().tushare.unwrap();
+        let defaults = parse("[tushare]");
+        assert_eq!(defaults, TushareConfig::default());
+        assert_eq!(defaults.min_interval_ms, Some(130));
+        assert_eq!(defaults.page_limit, Some(5000));
+        let config =
+            parse("[tushare]\ntoken = 'private-value'\nmin_interval_ms = 200\npage_limit = 3000");
+        assert_eq!(config.token.as_deref(), Some("private-value"));
+        assert_eq!(config.min_interval_ms, Some(200));
+        assert_eq!(config.page_limit, Some(3000));
+        let debug = format!("{config:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("private-value"));
+    }
+
+    #[test]
+    fn tushare_token_resolution() {
+        const CHILD: &str = "QSUITE_TEST_TUSHARE_TOKEN_EXPECTED";
+        if let Ok(expected) = env::var(CHILD) {
+            let mut config = TushareConfig {
+                token: Some(" file-token \t".into()),
+                ..Default::default()
+            };
+            assert_eq!(config.resolve_token().as_deref(), Some(expected.as_str()));
+            if expected == "file-token" {
+                config.token = Some(" \t".into());
+                assert_eq!(config.resolve_token(), None);
+                config.token = None;
+                assert_eq!(config.resolve_token(), None);
+            }
+            return;
+        }
+        for (value, expected) in [
+            (Some(" env-token \t"), "env-token"),
+            (Some(" \t"), "file-token"),
+            (None, "file-token"),
+        ] {
+            let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+            cmd.args(["--exact", "config::tests::tushare_token_resolution"])
+                .env(CHILD, expected)
+                .env_remove("TUSHARE_TOKEN");
+            if let Some(value) = value {
+                cmd.env("TUSHARE_TOKEN", value);
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{:?}", output);
+        }
+    }
 
     #[test]
     fn config_discovery_uses_the_first_present_file() {

@@ -1,0 +1,248 @@
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::Utc;
+use qsuite_core::{
+    Decimal, SecurityId, SecurityInfo, SecurityType, TradeDate, TradingCalendar,
+    parse_decimal_flexible, round_half_up, to_scaled_i64,
+};
+use qsuite_store::{DataStore, Manifest, PartitionedTableManifest, PublishSession, StoreError};
+use serde_json::Value;
+
+use crate::tushare::{DailyEndpoint, read_pages};
+use crate::{AuditEvent, AuditLog, IngestError, RawCache};
+
+pub(crate) fn securities(rows: &[SecurityInfo], include_etfs: bool) -> HashSet<SecurityId> {
+    rows.iter()
+        .filter(|row| {
+            row.security_type == SecurityType::Stock
+                || (include_etfs && row.security_type == SecurityType::Etf)
+        })
+        .map(|row| row.security_id)
+        .collect()
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Row<'a> {
+    pub(crate) fields: &'a [String],
+    pub(crate) values: &'a [Value],
+}
+
+impl Row<'_> {
+    pub(crate) fn value(&self, field: &str) -> Option<&Value> {
+        self.fields
+            .iter()
+            .position(|name| name == field)
+            .and_then(|idx| self.values.get(idx))
+    }
+
+    pub(crate) fn security_id(&self) -> Option<SecurityId> {
+        self.value("ts_code")?.as_str()?.parse().ok()
+    }
+
+    pub(crate) fn date(&self, field: &str) -> Option<TradeDate> {
+        let value = self.value(field)?;
+        let text = match value {
+            Value::String(text) => text,
+            Value::Number(number) => number.as_str(),
+            _ => return None,
+        };
+        if text.len() == 8 && text.bytes().all(|b| b.is_ascii_digit()) {
+            return TradeDate::from_ymd(
+                text[..4].parse().ok()?,
+                text[4..6].parse().ok()?,
+                text[6..].parse().ok()?,
+            )
+            .ok();
+        }
+        text.parse().ok()
+    }
+
+    pub(crate) fn int(&self, field: &str) -> Option<i32> {
+        match self.value(field)? {
+            Value::String(s) => s.parse().ok(),
+            Value::Number(n) => n.as_str().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_missing(&self, field: &str) -> bool {
+        self.value(field)
+            .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Warnings(Vec<(&'static str, &'static str)>);
+
+impl Warnings {
+    fn convert<T>(
+        &mut self,
+        row: Row<'_>,
+        field: &'static str,
+        multiplier: Decimal,
+        nonnegative: bool,
+        required: bool,
+        normalize: impl FnOnce(Decimal) -> Option<T>,
+    ) -> Option<T> {
+        if row.is_missing(field) {
+            if required {
+                self.0.push((field, "missing required value"));
+            }
+            return None;
+        }
+        let value = match row.value(field)? {
+            Value::Number(n) => parse_decimal_flexible(n.as_str()).ok(),
+            Value::String(s) => parse_decimal_flexible(s.trim()).ok(),
+            _ => None,
+        };
+        if nonnegative && value.is_some_and(|v| v < Decimal::ZERO) {
+            self.0.push((field, "negative value"));
+            return None;
+        }
+        let result = value
+            .and_then(|v| v.checked_mul(multiplier))
+            .and_then(normalize);
+        if result.is_none() {
+            self.0.push((field, "invalid or out-of-range value"));
+        }
+        result
+    }
+
+    pub(crate) fn decimal(
+        &mut self,
+        row: Row<'_>,
+        field: &'static str,
+        scale: u32,
+        multiplier: Decimal,
+        nonnegative: bool,
+        required: bool,
+    ) -> Option<Decimal> {
+        self.convert(row, field, multiplier, nonnegative, required, |value| {
+            let rounded = round_half_up(value, scale).ok()?;
+            to_scaled_i64(rounded, scale).ok()?;
+            Some(rounded)
+        })
+    }
+
+    pub(crate) fn shares(
+        &mut self,
+        row: Row<'_>,
+        field: &'static str,
+        multiplier: i64,
+        nonnegative: bool,
+        required: bool,
+    ) -> Option<i64> {
+        self.convert(
+            row,
+            field,
+            Decimal::from(multiplier),
+            nonnegative,
+            required,
+            |value| {
+                let rounded = round_half_up(value, 0).ok()?;
+                i64::try_from(rounded.mantissa()).ok()
+            },
+        )
+    }
+
+    pub(crate) fn record(
+        self,
+        audit: &mut AuditLog,
+        entity: &str,
+        key: String,
+    ) -> Result<(), IngestError> {
+        if !self.0.is_empty() {
+            audit.record(AuditEvent::SpecialRuleApplied {
+                entity: entity.into(),
+                key,
+                rule: "tushare_dirty_numeric".into(),
+                detail: self
+                    .0
+                    .into_iter()
+                    .map(|(field, reason)| format!("{field}: {reason}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+type Stage<T> = fn(
+    &mut PublishSession<'_>,
+    &mut Manifest,
+    &TradingCalendar,
+    &[SecurityInfo],
+    &BTreeMap<i32, Vec<T>>,
+) -> Result<(), StoreError>;
+
+pub(crate) struct DailyBuild<T> {
+    pub(crate) endpoint: DailyEndpoint,
+    pub(crate) include_etfs: bool,
+    pub(crate) entry: fn(&mut Manifest) -> &mut Option<PartitionedTableManifest>,
+    pub(crate) stage: Stage<T>,
+    pub(crate) convert: fn(SecurityId, TradeDate, Row<'_>, &mut Warnings) -> T,
+}
+
+impl<T> DailyBuild<T> {
+    pub(crate) fn build(
+        self,
+        store: &DataStore,
+        cutoff: TradeDate,
+        audit: &mut AuditLog,
+    ) -> Result<Manifest, IngestError> {
+        let cache = RawCache::new(store.raw_dir());
+        let mut session = store.begin_publish()?;
+        let mut manifest = store.read_manifest()?;
+        let calendar = store.read_trading_calendar()?;
+        let refs = store.read_security_info()?;
+        let allowed = securities(&refs, self.include_etfs);
+        let mut dates = self
+            .endpoint
+            .dates(&calendar, cutoff.min(manifest.latest_trade_date()?))
+            .peekable();
+        let mut result = PartitionedTableManifest {
+            row_count: 0,
+            partitions: Vec::new(),
+            latest_trade_date: None,
+        };
+        while let Some(year) = dates.peek().map(|date| date.year()) {
+            let mut rows = BTreeMap::new();
+            while let Some(date) = dates.next_if(|date| date.year() == year) {
+                read_pages(&cache, &self.endpoint.key(date), |page| {
+                    for values in &page.items {
+                        let row = Row {
+                            fields: &page.fields,
+                            values,
+                        };
+                        let Some(id) = row.security_id().filter(|id| allowed.contains(id)) else {
+                            continue;
+                        };
+                        if row.date("trade_date") != Some(date) {
+                            continue;
+                        }
+                        let mut warnings = Warnings::default();
+                        let converted = (self.convert)(id, date, row, &mut warnings);
+                        warnings.record(audit, self.endpoint.name, format!("{id}/{date}"))?;
+                        rows.insert((id, date), converted);
+                    }
+                    Ok(())
+                })?;
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let year_rows = BTreeMap::from([(year, rows.into_values().collect())]);
+            (self.stage)(&mut session, &mut manifest, &calendar, &refs, &year_rows)?;
+            let mut entry = (self.entry)(&mut manifest)
+                .take()
+                .expect("stage sets daily table entry");
+            result.row_count += entry.row_count;
+            result.partitions.append(&mut entry.partitions);
+            result.latest_trade_date = entry.latest_trade_date;
+        }
+        *(self.entry)(&mut manifest) = Some(result);
+        manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        Ok(session.commit(manifest)?)
+    }
+}

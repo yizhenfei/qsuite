@@ -27,7 +27,7 @@ use qsuite_store::{DataStore, Manifest};
 
 use crate::{Cli, Command, CutoffArgs, Dataset, resolve_cutoff_date, status::status};
 
-type RunResult = Result<(), Box<dyn Error>>;
+pub(crate) type RunResult = Result<(), Box<dyn Error>>;
 
 pub fn default_http_client() -> HttpClient {
     HttpClient::new(HttpConfig::default())
@@ -204,7 +204,7 @@ fn log_progress(out: &mut (impl Write + ?Sized), args: fmt::Arguments<'_>) -> io
     out.flush()
 }
 
-fn with_audit(
+pub(crate) fn with_audit(
     store: &DataStore,
     command: &str,
     cutoff_date: &str,
@@ -1199,7 +1199,8 @@ fn dispatch<'a>(
     out: &mut impl Write,
     live_stderr: bool,
 ) -> RunResult {
-    let layout = config::resolve(cli.config)?;
+    let (config_file, location) = config::load(cli.config)?;
+    let layout = config::resolve_layout(location, config_file.paths)?;
     let store = DataStore::new(layout.market_dir());
     match cli.command {
         Command::Verify { only } if layout.market_read_only => {
@@ -1208,6 +1209,18 @@ fn dispatch<'a>(
         command => {
             if !matches!(command, Command::Verify { .. } | Command::Status) {
                 layout.require_writable_market()?;
+            }
+            let extension = crate::tushare_runner::extension(
+                &command,
+                config_file.tushare.unwrap_or_default(),
+                now,
+            )?;
+            if let Some(extension) = extension {
+                if extension.explicit() {
+                    return extension.run(&store, out, live_stderr);
+                }
+                run_command(command, &store, now, client, factory, out, live_stderr)?;
+                return extension.run(&store, out, live_stderr);
             }
             run_command(command, &store, now, client, factory, out, live_stderr)
         }
@@ -1522,6 +1535,11 @@ fn verify_command(
                 VerifyProgress::None
             };
             return full_verify(store, audit, out, progress);
+        }
+        if let Some(dataset) =
+            only.filter(|dataset| crate::tushare_runner::table_name(*dataset).is_some())
+        {
+            return crate::tushare_runner::verify(store, &[dataset], out);
         }
         if only == Some(Dataset::EtfNav) {
             return etf_nav_verify(store, out);
