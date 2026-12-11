@@ -58,13 +58,13 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
   background: var(--base);
 }
 .brand { display: flex; flex: none; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; letter-spacing: -.025em; }
-.brand-mark { display: grid; width: 20px; height: 20px; place-items: center; border-radius: 4px; color: var(--base); background: var(--red); }
+.brand-mark { display: block; flex: none; color: var(--text); }
 .top-nav { display: flex; gap: 4px; overflow-x: auto; padding: 2px; white-space: nowrap; }
 .nav-tab, .filter { color: var(--muted); font-weight: 500; }
 .nav-tab { display: inline-flex; align-items: center; gap: 6px; border-radius: 6px; padding: 6px 10px; }
 .nav-tab:hover, .filter:hover, .selected { color: var(--text); background: var(--raised); }
 .pending-badge { border-radius: 20px; padding: 0 6px; background: rgb(245 166 35 / 16%); color: var(--amber); font-weight: 600; }
-.console { max-width: 1280px; margin: 0 auto; padding: 28px 16px 16px; }
+.console { width: 100%; padding: 24px 20px 16px; }
 .view { display: grid; min-width: 0; gap: 12px; }
 .view > * { min-width: 0; }
 .toolbar, .toolbar-actions, .filter-list, .row-buttons { display: flex; align-items: center; }
