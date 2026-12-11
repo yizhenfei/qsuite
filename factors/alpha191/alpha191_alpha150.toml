@@ -1,0 +1,5 @@
+[params]
+
+[steps]
+typical_price = "(close + high + low) / 3.0"
+output = "to_raw_number(typical_price) * to_raw_number(volume)"

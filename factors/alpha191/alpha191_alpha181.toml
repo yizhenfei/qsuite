@@ -1,0 +1,11 @@
+[params]
+window = 20
+
+[steps]
+returns = "ts_ret(close, 1)"
+centered_return = "returns - ts_mean(returns, window)"
+benchmark_delta = "to_raw_number(bench_close - ts_mean(bench_close, window))"
+benchmark_squared = "benchmark_delta * benchmark_delta"
+numerator = "ts_mean(centered_return - benchmark_squared, window) * 20.0"
+denominator = "ts_mean(benchmark_squared * benchmark_delta, window) * 20.0"
+output = "numerator / denominator"

@@ -20,6 +20,7 @@ pub fn sw_list_url(level: IndustryLevel, page: usize) -> String {
     let (size, kind) = match level {
         IndustryLevel::Sector => (50, "%E4%B8%80"),
         IndustryLevel::Industry => (200, "%E4%BA%8C"),
+        IndustryLevel::Subindustry => (500, "%E4%B8%89"),
     };
     format!(
         "{SW_BASE}/current/?page={page}&page_size={size}&indextype={kind}%E7%BA%A7%E8%A1%8C%E4%B8%9A"

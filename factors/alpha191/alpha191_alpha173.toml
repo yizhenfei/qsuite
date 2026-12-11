@@ -1,0 +1,12 @@
+[params]
+sma_n = 13
+sma_m = 2
+
+[steps]
+smooth_close = "ts_sma(close, sma_n, sma_m)"
+smooth_close_twice = "ts_sma(smooth_close, sma_n, sma_m)"
+log_close = "log1p(to_raw_number(close) - 1.0)"
+smooth_log = "ts_sma(log_close, sma_n, sma_m)"
+smooth_log_twice = "ts_sma(smooth_log, sma_n, sma_m)"
+smooth_log_thrice = "ts_sma(smooth_log_twice, sma_n, sma_m)"
+output = "to_raw_number(3.0 * smooth_close - 2.0 * smooth_close_twice) + smooth_log_thrice"

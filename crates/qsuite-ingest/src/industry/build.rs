@@ -438,11 +438,66 @@ fn intervals(
             in_date: date,
             out_date: None,
             sector,
+            subindustry: industry.clone(),
             industry,
         });
     }
     Ok(rows)
 }
+fn append_with_subindustries(
+    rows: &mut Vec<SecurityIndustry>,
+    segments: impl IntoIterator<Item = SecurityIndustry>,
+    timelines: Option<&BTreeMap<IndustrySource, Timeline>>,
+    cutoff: TradeDate,
+    audit: &mut Option<&mut AuditLog>,
+) -> Result<()> {
+    let Some(timelines) = timelines else {
+        rows.extend(segments);
+        return Ok(());
+    };
+    let dates: BTreeSet<_> = timelines
+        .values()
+        .flat_map(|t| t.keys().flatten().copied())
+        .filter(|&d| d <= cutoff)
+        .collect();
+    for mut segment in segments {
+        let end = segment.out_date;
+        let changes = dates
+            .range((
+                std::ops::Bound::Excluded(segment.in_date),
+                std::ops::Bound::Unbounded,
+            ))
+            .copied()
+            .take_while(|&date| end.is_none_or(|end| date < end));
+        for date in std::iter::once(segment.in_date).chain(changes) {
+            let votes = timelines
+                .iter()
+                .filter_map(|(&source, timeline)| {
+                    let (_, name) = timeline.range(..=Some(date)).next_back()?;
+                    Some((source, name.as_str()))
+                })
+                .collect::<Vec<_>>();
+            let key = format!("{}/{date}", segment.security_id);
+            let name = vote(&votes, &key, IndustryLevel::Subindustry, audit)?
+                .unwrap_or_else(|| segment.industry.clone());
+            if date == segment.in_date {
+                segment.subindustry = name;
+            } else if segment.subindustry != name {
+                let next = SecurityIndustry {
+                    in_date: date,
+                    subindustry: name,
+                    ..segment.clone()
+                };
+                segment.out_date = Some(date);
+                rows.push(segment);
+                segment = next;
+            }
+        }
+        rows.push(segment);
+    }
+    Ok(())
+}
+
 pub fn reconcile_security_industry(
     securities: &[SecurityInfo],
     inputs: &IndustryInputs,
@@ -450,6 +505,7 @@ pub fn reconcile_security_industry(
     mut audit: Option<&mut AuditLog>,
 ) -> Result<Vec<SecurityIndustry>> {
     let mut evidence = BTreeMap::<SecurityId, Evidence>::new();
+    let mut subindustries = BTreeMap::<SecurityId, BTreeMap<IndustrySource, Timeline>>::new();
     let stocks: BTreeMap<_, _> = securities
         .iter()
         .filter(|s| s.security_type == SecurityType::Stock && s.list_date <= cutoff)
@@ -461,11 +517,19 @@ pub fn reconcile_security_industry(
         .filter(|r| stocks.contains_key(&r.security_id))
     {
         let name = normalize(&r.name)?;
-        let t = evidence
-            .entry(r.security_id)
-            .or_default()
-            .entry((r.level, r.source))
-            .or_default();
+        let t = if r.level == IndustryLevel::Subindustry {
+            subindustries
+                .entry(r.security_id)
+                .or_default()
+                .entry(r.source)
+                .or_default()
+        } else {
+            evidence
+                .entry(r.security_id)
+                .or_default()
+                .entry((r.level, r.source))
+                .or_default()
+        };
         if let Some(old) = t.insert(r.effective_date, name.clone())
             && old != name
         {
@@ -491,7 +555,13 @@ pub fn reconcile_security_industry(
                         row.out_date = Some(row.out_date.map_or(end, |date| date.min(end)));
                     }
                 }
-                rows.extend(segments);
+                append_with_subindustries(
+                    &mut rows,
+                    segments,
+                    subindustries.get(&id),
+                    cutoff,
+                    &mut audit,
+                )?;
                 continue;
             }
         }
@@ -509,13 +579,20 @@ pub fn reconcile_security_industry(
                     .map(|p| ("baostock.CSRC", p))
             });
         if let Some((source, (sector, industry))) = fallback {
-            rows.push(SecurityIndustry {
-                security_id: id,
-                in_date: s.list_date,
-                out_date: s.delist_date,
-                sector: sector.into(),
-                industry: industry.into(),
-            });
+            append_with_subindustries(
+                &mut rows,
+                [SecurityIndustry {
+                    security_id: id,
+                    in_date: s.list_date,
+                    out_date: s.delist_date,
+                    sector: sector.into(),
+                    industry: industry.into(),
+                    subindustry: industry.into(),
+                }],
+                subindustries.get(&id),
+                cutoff,
+                &mut audit,
+            )?;
             record(
                 &mut audit,
                 AuditEvent::SingleSourceFallback {

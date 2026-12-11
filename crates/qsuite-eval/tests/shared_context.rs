@@ -52,6 +52,7 @@ fn fixture() -> (Fixture, DataStore, [TradeDate; 9]) {
             security_id: id,
             sector: (i % 2).to_string(),
             industry: (i % 3).to_string(),
+            subindustry: (i % 3).to_string(),
             in_date: dates[0],
             out_date: None,
         });

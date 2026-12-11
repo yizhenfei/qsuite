@@ -1,0 +1,15 @@
+[params]
+adv_window = 20
+corr_window = 5
+argmin_window = 30
+
+[steps]
+adv20 = "ts_mean(amount, adv_window)"
+close_location = "((close - low) - (high - close)) / (high - low)"
+volume_rank = "cs_rank(close_location * volume)"
+neutral_rank = "cs_ind_neutralize_subindustry(cs_ind_neutralize_subindustry(volume_rank))"
+close_corr = "ts_corr(close, cs_rank(adv20), corr_window)"
+argmin_rank = "cs_rank(ts_argmin(close, argmin_window))"
+neutral_corr = "cs_ind_neutralize_subindustry(close_corr - argmin_rank)"
+volume_ratio = "to_raw_number(volume) / to_raw_number(adv20)"
+output = "-((1.5 * cs_scale(neutral_rank) - cs_scale(neutral_corr)) * volume_ratio)"

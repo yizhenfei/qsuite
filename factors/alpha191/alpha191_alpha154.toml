@@ -1,0 +1,9 @@
+[params]
+min_window = 16
+volume_window = 180
+corr_window = 18
+
+[steps]
+vwap_spread = "to_raw_number(vwap - ts_min(vwap, min_window))"
+volume_corr = "ts_corr(vwap, ts_mean(volume, volume_window), corr_window)"
+output = "where(vwap_spread < volume_corr, 1.0, 0.0)"

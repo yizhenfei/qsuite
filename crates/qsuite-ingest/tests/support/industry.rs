@@ -7,7 +7,12 @@ impl HttpTransport for IndustrySources {
             r#"{"data":{"count":1,"results":[{"swindexcode":"801780","swindexname":"银行"}]}}"#
         } else if url == sw_list_url(IndustryLevel::Industry, 1) {
             r#"{"data":{"count":1,"results":[{"swindexcode":"801784","swindexname":"股份制银行Ⅱ"}]}}"#
-        } else if url == sw_components_url("801780", 1) || url == sw_components_url("801784", 1) {
+        } else if url == sw_list_url(IndustryLevel::Subindustry, 1) {
+            r#"{"data":{"count":1,"results":[{"swindexcode":"857111","swindexname":"全国性股份制银行Ⅲ"}]}}"#
+        } else if ["801780", "801784", "857111"]
+            .iter()
+            .any(|code| url == sw_components_url(code, 1))
+        {
             r#"{"data":{"count":1,"next":"http://invalid","results":[{"stockcode":"600000","stockname":"浦发银行","beginningdate":"2021-12-13T08:00:00+08:00"}]}}"#
         } else if url == format!("{SINA_BASE}.getHQNodes") {
             r#"["行情中心",[["申万二级",[["股份制银行Ⅱ","","sw2_480300"]],"","sw2_hy","cn"],["银行","","sw_yx"]]]"#

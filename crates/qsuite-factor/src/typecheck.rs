@@ -66,13 +66,15 @@ pub struct CheckedFactor {
 impl BuiltinField {
     pub fn expr_type(self) -> ExprType {
         use BuiltinField::*;
-        let shape = if matches!(self, BenchClose | BenchAmount) {
+        let shape = if matches!(self, BenchOpen | BenchClose | BenchAmount) {
             Shape::Series
         } else {
             Shape::Panel
         };
         let value_type = match self {
-            AdjOpen | AdjHigh | AdjLow | AdjClose | AdjVwap | BenchClose => ValueType::AdjPrice,
+            AdjOpen | AdjHigh | AdjLow | AdjClose | AdjVwap | BenchOpen | BenchClose => {
+                ValueType::AdjPrice
+            }
             Amount | BenchAmount | Cap | CircCap => ValueType::Amount,
             RawClose | PreClose | LimitUp | LimitDown => ValueType::RawPrice,
             HasPriceLimit | IsSt => ValueType::Bool,
@@ -155,10 +157,10 @@ impl Op {
             | CsScale
             | CsIndNeutralizeSector
             | CsIndNeutralizeIndustry
-            | ToRawNumber => "(Panel<numeric>) -> Panel<Number>",
-            TsDelay | TsDelta | TsMean | TsStd | TsMax | TsMin | TsDecayLinear => {
-                "(S<T>, int 1..=252) -> S<T>"
-            }
+            | CsIndNeutralizeSubindustry => "(Panel<numeric>) -> Panel<Number>",
+            ToRawNumber => "(S<numeric>) -> S<Number>",
+            TsDelay | TsDelta | TsMean | TsStd | TsMax | TsMin | TsDecayLinear | TsWma
+            | TsSumacMax | TsSumacMin => "(S<T>, int 1..=252) -> S<T>",
             TsRet | TsRank | TsArgMax | TsArgMin => "(S<T>, int 1..=252) -> S<Number>",
             TsProduct => "(S<Number>, int 1..=252) -> S<Number>",
             TsCorr => "(S1<T>, S2<U>, int 1..=252) -> max(S1, S2)<Number>",
@@ -177,6 +179,9 @@ impl Op {
                 | TsMax
                 | TsMin
                 | TsDecayLinear
+                | TsWma
+                | TsSumacMax
+                | TsSumacMin
                 | TsRet
                 | TsRank
                 | TsCorr
@@ -319,14 +324,19 @@ impl Program {
             SafeDiv if numeric && first == vt(1) => Number,
             SafeDiv if numeric && vt(1) == Number => first,
             Sign | Log1p | Sqrt if first == Number => Number,
-            ToRawNumber if shape == Shape::Panel && numeric => Number,
+            ToRawNumber if matches!(shape, Shape::Panel | Shape::Series) && numeric => Number,
             Power if first == Number && vt(1) == Number => Number,
             Gt | Ge | Lt | Le if aligned(0, 1).is_some() => Bool,
             And | Or if first == Bool && vt(1) == Bool => Bool,
             Not if first == Bool => Bool,
             Where if first == Bool => aligned(1, 2)
                 .ok_or_else(|| err("where branches require compatible numeric units"))?,
-            CsRank | CsZscore | CsScale | CsIndNeutralizeSector | CsIndNeutralizeIndustry
+            CsRank
+            | CsZscore
+            | CsScale
+            | CsIndNeutralizeSector
+            | CsIndNeutralizeIndustry
+            | CsIndNeutralizeSubindustry
                 if shape == Shape::Panel && numeric =>
             {
                 Number

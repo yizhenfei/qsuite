@@ -1,0 +1,11 @@
+[params]
+window = 250
+
+[steps]
+close_delta = "ts_delta(close, 1)"
+lagged_delta = "ts_delta(ts_delay(close, 1), 1)"
+delta_corr = "ts_corr(close_delta, lagged_delta, window)"
+numerator = "cs_ind_neutralize_subindustry(delta_corr * close_delta / close)"
+returns = "close_delta / ts_delay(close, 1)"
+squared_return_sum = "ts_mean(returns * returns, window) * 250.0"
+output = "numerator / squared_return_sum"

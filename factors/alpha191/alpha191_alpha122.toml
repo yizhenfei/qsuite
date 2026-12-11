@@ -1,0 +1,10 @@
+[params]
+sma_n = 13
+sma_m = 2
+
+[steps]
+log_close = "log1p(to_raw_number(close) - 1.0)"
+smooth_first = "ts_sma(log_close, sma_n, sma_m)"
+smooth_second = "ts_sma(smooth_first, sma_n, sma_m)"
+smooth_third = "ts_sma(smooth_second, sma_n, sma_m)"
+output = "ts_delta(smooth_third, 1) / ts_delay(smooth_third, 1)"

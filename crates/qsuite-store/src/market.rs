@@ -280,7 +280,7 @@ pub(crate) fn scan_daily_bar_parquet(
     path: &Path,
     mut on_batch: impl FnMut(RawDailyBarBatch<'_>) -> Result<(), StoreError>,
 ) -> Result<u64, StoreError> {
-    scan_parquet_batches(path, daily_bar_schema(), |batch| {
+    scan_parquet_batches(path, &[daily_bar_schema()], |batch| {
         on_batch(RawDailyBarBatch {
             security_id: column(batch, "security_id")?,
             trade_date: column(batch, "trade_date")?,

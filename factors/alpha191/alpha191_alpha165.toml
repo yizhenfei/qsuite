@@ -1,0 +1,7 @@
+[params]
+window = 48
+
+[steps]
+centered_close = "close - ts_mean(close, window)"
+cumulative_range = "ts_sumac_max(centered_close, window) - ts_sumac_min(centered_close, window)"
+output = "cumulative_range / ts_std(close, window)"

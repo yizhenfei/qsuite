@@ -1,0 +1,10 @@
+[params]
+sma_n = 15
+sma_m = 2
+
+[steps]
+midpoint = "(high + low) / 2.0"
+midpoint_delta = "to_raw_number(ts_delta(midpoint, 1))"
+price_range = "to_raw_number(high - low)"
+volume_raw = "to_raw_number(volume)"
+output = "ts_sma(midpoint_delta * price_range / volume_raw, sma_n, sma_m)"

@@ -1,0 +1,9 @@
+[params]
+volume_window = 20
+
+[steps]
+negative_return = "-ts_ret(close, 1)"
+mean_volume = "to_raw_number(ts_mean(volume, volume_window))"
+vwap_raw = "to_raw_number(vwap)"
+close_from_high = "to_raw_number(high - close)"
+output = "cs_rank(negative_return * mean_volume * vwap_raw * close_from_high)"

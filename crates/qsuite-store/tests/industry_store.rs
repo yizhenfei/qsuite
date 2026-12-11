@@ -1,4 +1,7 @@
+use arrow_array::{Date32Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
 use parquet::{
+    arrow::ArrowWriter,
     basic::{Compression, LogicalType, Type},
     file::reader::{FileReader, SerializedFileReader},
 };
@@ -6,7 +9,10 @@ use qsuite_core::*;
 use qsuite_store::*;
 use std::{
     fs::{self, File},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,6 +26,7 @@ fn row(start: &str, end: Option<&str>) -> SecurityIndustry {
         out_date: end.map(date),
         sector: "银行".into(),
         industry: "股份制银行".into(),
+        subindustry: "全国性股份制银行".into(),
     }
 }
 fn refs() -> Vec<SecurityInfo> {
@@ -71,6 +78,11 @@ fn rejects_invalid_intervals_names_and_references() {
         r.industry = i.into();
         assert!(r.validate().is_err());
     }
+    for name in ["", " 未分类", "银行 ", "未分类", "其他"] {
+        let mut r = a.clone();
+        r.subindustry = name.into();
+        assert!(r.validate().is_err());
+    }
     assert!(row("2000-01-01", Some("2000-01-01")).validate().is_err());
     for rows in [
         vec![b.clone(), a.clone()],
@@ -109,13 +121,14 @@ fn physical_schema_publish_verify_tamper_gc() {
     let file = SerializedFileReader::new(File::open(&path).unwrap()).unwrap();
     let meta = file.metadata();
     let schema = meta.file_metadata().schema_descr();
-    assert_eq!(schema.num_columns(), 5);
+    assert_eq!(schema.num_columns(), 6);
     for (n, (name, physical, logical, nullable)) in [
         ("security_id", Type::BYTE_ARRAY, LogicalType::String, false),
         ("in_date", Type::INT32, LogicalType::Date, false),
         ("out_date", Type::INT32, LogicalType::Date, true),
         ("sector", Type::BYTE_ARRAY, LogicalType::String, false),
         ("industry", Type::BYTE_ARRAY, LogicalType::String, false),
+        ("subindustry", Type::BYTE_ARRAY, LogicalType::String, false),
     ]
     .into_iter()
     .enumerate()
@@ -144,4 +157,34 @@ fn physical_schema_publish_verify_tamper_gc() {
     assert_eq!(report.pruned_manifests, 1);
     assert!(!path.exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn reads_legacy_parquet_with_industry_as_subindustry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("security_industry.parquet");
+    let mut expected = row("2000-01-01", None);
+    expected.subindustry = expected.industry.clone();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("security_id", DataType::Utf8, false),
+        Field::new("in_date", DataType::Date32, false),
+        Field::new("out_date", DataType::Date32, true),
+        Field::new("sector", DataType::Utf8, false),
+        Field::new("industry", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec![expected.security_id.to_string()])),
+            Arc::new(Date32Array::from(vec![expected.in_date.days_since_epoch()])),
+            Arc::new(Date32Array::from(vec![None])),
+            Arc::new(StringArray::from(vec![expected.sector.as_str()])),
+            Arc::new(StringArray::from(vec![expected.industry.as_str()])),
+        ],
+    )
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    assert_eq!(read_security_industry_parquet(&path).unwrap(), [expected]);
 }

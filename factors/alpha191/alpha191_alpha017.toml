@@ -1,0 +1,8 @@
+[params]
+max_window = 15
+delta_window = 5
+
+[steps]
+vwap_rank = "cs_rank(vwap - ts_max(vwap, max_window))"
+close_delta = "to_raw_number(ts_delta(close, delta_window))"
+output = "power(vwap_rank, close_delta)"

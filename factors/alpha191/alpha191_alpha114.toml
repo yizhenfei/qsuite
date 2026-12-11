@@ -1,0 +1,10 @@
+[params]
+mean_window = 5
+delay_window = 2
+
+[steps]
+normalized_range = "(high - low) / ts_mean(close, mean_window)"
+range_rank = "cs_rank(ts_delay(normalized_range, delay_window))"
+volume_rank = "cs_rank(cs_rank(volume))"
+vwap_spread = "to_raw_number(vwap - close)"
+output = "(range_rank * volume_rank) / (normalized_range / vwap_spread)"

@@ -122,6 +122,7 @@ fn snapshot_verifies_normal_s_stock_limits_from_2007_01_08() {
         out_date: None,
         sector: "金融".into(),
         industry: "银行".into(),
+        subindustry: "银行".into(),
     }];
     let bar = |date, up, down| DailyBar {
         security_id: id,
@@ -354,6 +355,7 @@ fn five_action_kinds_verify_reference_and_factor_invariants() {
         out_date: None,
         sector: "银行".into(),
         industry: "国有大型银行".into(),
+        subindustry: "国有大型银行".into(),
     }];
     store
         .publish_snapshot(
@@ -413,6 +415,7 @@ fn exchange_reference_price_reset_in_snapshot_verification() {
         out_date: None,
         sector: "工业".into(),
         industry: "电气设备".into(),
+        subindustry: "电气设备".into(),
     }];
     let bar = |trade_date, pre: i64, close: i64, trade_status| {
         let pre_close = Decimal::new(pre, 2);

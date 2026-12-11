@@ -1,6 +1,6 @@
 use crate::{
     COL_IN_DATE, COL_OUT_DATE, COL_SECURITY_ID, StoreError,
-    security_info::{column, optional, read_rows, write_columns},
+    security_info::{column, optional, read_rows_with_schemas, write_columns},
 };
 use arrow_array::{Date32Array, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -10,16 +10,21 @@ use std::{collections::HashSet, path::Path, sync::Arc};
 pub const SECURITY_INDUSTRY_TABLE_STEM: &str = "security_industry";
 pub const COL_SECTOR: &str = "sector";
 pub const COL_INDUSTRY: &str = "industry";
+pub const COL_SUBINDUSTRY: &str = "subindustry";
 
-fn schema() -> Schema {
+fn schema(include_subindustry: bool) -> Schema {
     use DataType::{Date32, Utf8};
-    Schema::new(vec![
+    let mut fields = vec![
         Field::new(COL_SECURITY_ID, Utf8, false),
         Field::new(COL_IN_DATE, Date32, false),
         Field::new(COL_OUT_DATE, Date32, true),
         Field::new(COL_SECTOR, Utf8, false),
         Field::new(COL_INDUSTRY, Utf8, false),
-    ])
+    ];
+    if include_subindustry {
+        fields.push(Field::new(COL_SUBINDUSTRY, Utf8, false));
+    }
+    Schema::new(fields)
 }
 
 pub fn validate_security_industry_table(rows: &[SecurityIndustry]) -> Result<(), StoreError> {
@@ -66,7 +71,7 @@ pub fn write_security_industry_parquet(
     validate_security_industry_table(rows)?;
     write_columns(
         path,
-        schema(),
+        schema(true),
         vec![
             Arc::new(StringArray::from_iter_values(
                 rows.iter().map(|r| r.security_id.to_string()),
@@ -84,19 +89,27 @@ pub fn write_security_industry_parquet(
             Arc::new(StringArray::from_iter_values(
                 rows.iter().map(|r| &r.industry),
             )),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| &r.subindustry),
+            )),
         ],
     )
 }
 pub fn read_security_industry_parquet(path: &Path) -> Result<Vec<SecurityIndustry>, StoreError> {
-    read_rows(
+    read_rows_with_schemas(
         path,
-        schema(),
+        &[schema(true), schema(false)],
         |batch, rows| {
             let ids = column::<StringArray>(batch, COL_SECURITY_ID)?;
             let starts = column::<Date32Array>(batch, COL_IN_DATE)?;
             let ends = column::<Date32Array>(batch, COL_OUT_DATE)?;
             let sectors = column::<StringArray>(batch, COL_SECTOR)?;
             let industries = column::<StringArray>(batch, COL_INDUSTRY)?;
+            let subindustries = if batch.column_by_name(COL_SUBINDUSTRY).is_some() {
+                column::<StringArray>(batch, COL_SUBINDUSTRY)?
+            } else {
+                industries
+            };
             for i in 0..batch.num_rows() {
                 rows.push(SecurityIndustry {
                     security_id: ids.value(i).parse()?,
@@ -106,6 +119,7 @@ pub fn read_security_industry_parquet(path: &Path) -> Result<Vec<SecurityIndustr
                         .transpose()?,
                     sector: sectors.value(i).into(),
                     industry: industries.value(i).into(),
+                    subindustry: subindustries.value(i).into(),
                 });
             }
             Ok(())

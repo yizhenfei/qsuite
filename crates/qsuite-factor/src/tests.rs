@@ -71,6 +71,10 @@ fn reject_incompatible_units_shapes_and_windows() {
         "ts_mean(close,253)",
         "ts_mean(close,2.0)",
         "ts_mean(1,2)",
+        "ts_wma(close,0)",
+        "ts_sumac_max(close,253)",
+        "ts_sumac_min(is_st,2)",
+        "cs_ind_neutralize_subindustry(bench_open)",
         "cs_rank(bench_amount)",
         "cs_rank(is_st)",
         "where(is_st,is_st,is_st)",
@@ -127,14 +131,29 @@ fn market_cap_fields_typecheck_as_panel_amounts() {
 }
 
 #[test]
-fn to_raw_number_requires_a_numeric_panel() {
-    for input in ["is_st", "1.0", "bench_close"] {
+fn to_raw_number_requires_a_numeric_series_or_panel() {
+    for input in ["is_st", "1.0"] {
         let spec = FactorSpec::parse_toml(&format!(
             "[steps]\nbad = 'to_raw_number({input})'\noutput = 'list_days'"
         ))
         .unwrap();
         assert!(
             matches!(check_factor(&spec), Err(FactorError::TypeError { step, .. }) if step == "bad"),
+            "{input}"
+        );
+    }
+    for input in ["bench_close", "bench_open", "bench_amount"] {
+        let spec = FactorSpec::parse_toml(&format!(
+            "[steps]\ns = 'to_raw_number({input})'\noutput = 'list_days + s'"
+        ))
+        .unwrap();
+        let checked = check_factor(&spec).unwrap();
+        assert_eq!(
+            checked.output_type,
+            ExprType {
+                shape: Shape::Panel,
+                value_type: ValueType::Number,
+            },
             "{input}"
         );
     }
@@ -377,9 +396,9 @@ fn market_fixture_with_first_stock_closes(first_stock_closes: [i32; 6]) -> Marke
                 ids[3],
                 date,
                 10.into(),
+                8.into(),
                 10.into(),
-                10.into(),
-                10.into(),
+                8.into(),
                 10.into(),
                 100,
                 1000.into(),
@@ -417,6 +436,7 @@ fn market_panel_and_point_in_time_returns() {
     assert_eq!(p.securities.len(), 3);
     assert_eq!(p.sector_group, vec![None; dates.len() * 3]);
     assert_eq!(p.industry_group, vec![None; dates.len() * 3]);
+    assert_eq!(p.subindustry_group, vec![None; dates.len() * 3]);
     assert!(p.cap.iter().chain(&p.circ_cap).all(|value| value.is_nan()));
     assert!(p.bench_close[5].is_nan());
     let col = |id| {
@@ -558,6 +578,7 @@ fn filtered_market_panel_preserves_selected_columns() {
     assert_eq!(timing.daily_bar_rows, 16);
 
     for (actual, expected) in [
+        (&filtered.bench_open, &unfiltered.bench_open),
         (&filtered.bench_close, &unfiltered.bench_close),
         (&filtered.bench_amount, &unfiltered.bench_amount),
     ] {
@@ -824,6 +845,9 @@ fn rolling_extrema_and_product_in_factor_expressions() {
         .unwrap();
     for (expr, expected) in [
         ("ts_argmax(close, 2)", 2.),
+        ("ts_wma(bench_open, 2) / close", 8. / 24.),
+        ("ts_sumac_max(close, 2) / close", (20. + 24.) / 24.),
+        ("ts_sumac_min(-close, 2) / close", (-20. - 24.) / 24.),
         ("ts_argmin(close, 2)", 1.),
         ("ts_argmax(list_days, 2)", 2.),
         ("ts_argmin(list_days, 2)", 1.),
@@ -841,22 +865,25 @@ fn industry_neutralization_uses_point_in_time_groups_and_adjustment() {
     let fixture = market_fixture();
     let dates = &fixture.dates;
     let [first, second, etf, _] = fixture.ids;
-    let assignment = |security_id, in_date, out_date, industry: &str| SecurityIndustry {
-        security_id,
-        in_date,
-        out_date,
-        sector: "Shared".into(),
-        industry: industry.into(),
-    };
+    let assignment =
+        |security_id, in_date, out_date, industry: &str, subindustry: &str| SecurityIndustry {
+            security_id,
+            in_date,
+            out_date,
+            sector: "Shared".into(),
+            industry: industry.into(),
+            subindustry: subindustry.into(),
+        };
     fixture
         .store
         .publish_security_industry(&[
-            assignment(first, dates[0], Some(dates[2]), "Original"),
-            assignment(first, dates[2], None, "New"),
-            assignment(second, dates[0], None, "Original"),
+            assignment(first, dates[0], Some(dates[1]), "Original", "First"),
+            assignment(first, dates[1], Some(dates[2]), "Original", "Together"),
+            assignment(first, dates[2], None, "New", "New"),
+            assignment(second, dates[0], None, "Original", "Together"),
         ])
         .unwrap();
-    let panel = MarketPanel::load(&fixture.store, dates[1], dates[3], 1, None).unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[3], 0, None).unwrap();
     let universe = UniverseMask::all_trading(&panel);
     let evaluate = |expr| {
         let checked = check_factor(&formula(expr)).unwrap();
@@ -886,6 +913,31 @@ fn industry_neutralization_uses_point_in_time_groups_and_adjustment() {
     assert_row(&industry, dates[1], [Some(1.5), Some(-1.5), None]);
     assert_row(&industry, dates[2], [Some(0.), Some(0.), None]);
 
+    let subindustry = evaluate("cs_ind_neutralize_subindustry(close)");
+    assert_row(&subindustry, dates[0], [Some(0.), Some(0.), None]);
+    assert_row(&subindustry, dates[1], [Some(1.5), Some(-1.5), None]);
+    assert_row(&subindustry, dates[2], [Some(0.), Some(0.), None]);
+    assert_row(&subindustry, dates[3], [Some(0.), None, None]);
+
     let delta = evaluate("cs_ind_neutralize_sector(ts_delta(close, 1))");
     assert_row(&delta, dates[2], [Some(-0.5), Some(0.5), None]);
+}
+
+#[test]
+fn benchmark_open_loads_index_open_and_preserves_missing_dates() {
+    assert_eq!(
+        BuiltinField::BenchOpen.expr_type(),
+        ExprType {
+            shape: Shape::Series,
+            value_type: ValueType::AdjPrice,
+        }
+    );
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
+    for (&open, &close) in panel.bench_open[..5].iter().zip(&panel.bench_close[..5]) {
+        assert_eq!(open.to_bits(), 8_f64.to_bits());
+        assert_eq!(close.to_bits(), 10_f64.to_bits());
+    }
+    assert!(panel.bench_open[5].is_nan());
 }

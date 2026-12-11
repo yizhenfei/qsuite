@@ -264,7 +264,13 @@ fn raw_fetch_build_cache_and_force() {
     let rows = prepare_security_industry(&cache, &refs, day, None).unwrap();
     assert_eq!(rows[0].in_date, refs[0].list_date);
     assert_eq!(rows[0].industry, "股份制银行");
-    assert_eq!(rows[1].industry, "普钢");
+    let change = d("2021-12-13");
+    assert_eq!(rows[0].subindustry, "股份制银行");
+    assert_eq!(rows[0].out_date, Some(change));
+    assert_eq!(rows[1].in_date, change);
+    assert_eq!(rows[1].subindustry, "全国性股份制银行");
+    assert_eq!(rows[2].industry, "普钢");
+    assert_eq!(rows[2].subindustry, "普钢");
     fetch_industry_raw(&http, &mut factory, &cache, &refs, day, true).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 2 * n);
     assert_eq!(bao.load(Ordering::Relaxed), 2);
@@ -308,7 +314,9 @@ fn optional_baostock_session_error_preserves_strict_cache_validation() {
     assert!(!cache.data_path(path).exists() && !cache.meta_path(path).exists());
     let mut audit = AuditLog::create(&tmp.0, "build").unwrap();
     let rows = prepare_security_industry(&cache, &refs, day, Some(&mut audit)).unwrap();
-    assert_eq!(rows.len(), refs.len());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].subindustry, "全国性股份制银行");
+    assert_eq!(rows[2].subindustry, rows[2].industry);
     let log = fs::read_to_string(audit.path()).unwrap();
     assert!(log.contains(r#""rule":"optional_baostock_csrc_absent""#));
 
@@ -331,6 +339,12 @@ fn optional_baostock_session_error_preserves_strict_cache_validation() {
 #[test]
 fn catalog_sizes_and_paged_memberships() {
     use serde_json::json;
+    assert_eq!(
+        sw_list_url(IndustryLevel::Subindustry, 2),
+        format!(
+            "{SW_BASE}/current/?page=2&page_size=500&indextype=%E4%B8%89%E7%BA%A7%E8%A1%8C%E4%B8%9A"
+        )
+    );
     for (count, level) in [
         (31, IndustryLevel::Sector),
         (124, IndustryLevel::Industry),
@@ -402,8 +416,51 @@ fn catalog_sizes_and_paged_memberships() {
     let mut audit = AuditLog::create(&tmp.0, "build").unwrap();
     let rows = prepare_security_industry(&cache, &refs, date, Some(&mut audit)).unwrap();
     assert_eq!(rows[0].industry, "股份制银行");
-    assert_eq!(rows[1].industry, "普钢");
+    assert!(cache.is_valid("industry/sw/subindustry_1.json"));
+    assert_eq!(rows[1].subindustry, "全国性股份制银行");
+    assert_eq!(rows[2].industry, "普钢");
     let log = fs::read_to_string(audit.path()).unwrap();
     assert!(log.contains(r#""dissenting_source":"eastmoney""#));
     assert!(log.contains(r#""source":"eastmoney.EM2016""#));
+}
+
+#[test]
+fn subindustry_history_splits_intervals_only_when_the_assignment_changes() {
+    use IndustryLevel::*;
+    let refs = [stock("600000.SH")];
+    let security_id = refs[0].security_id;
+    let mut inputs = IndustryInputs::default();
+    for (level, effective_date, name) in [
+        (Sector, None, "银行"),
+        (Industry, None, "股份制银行"),
+        (Subindustry, Some(d("2020-01-01")), "全国性股份制银行Ⅲ"),
+        (Subindustry, Some(d("2021-01-01")), "全国性股份制银行"),
+        (Subindustry, Some(d("2022-01-01")), "地方性股份制银行"),
+        (Subindustry, Some(d("2025-01-01")), "未来分类"),
+    ] {
+        inputs.observations.push(Observation {
+            security_id,
+            source: IndustrySource::Sw,
+            level,
+            name: name.into(),
+            effective_date,
+        });
+    }
+    let rows = reconcile_security_industry(&refs, &inputs, d("2024-01-01"), None).unwrap();
+    let assignments = rows
+        .iter()
+        .map(|row| {
+            assert_eq!(row.sector, "银行");
+            assert_eq!(row.industry, "股份制银行");
+            (row.in_date, row.out_date, row.subindustry.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        assignments,
+        [
+            (refs[0].list_date, Some(d("2020-01-01")), "股份制银行"),
+            (d("2020-01-01"), Some(d("2022-01-01")), "全国性股份制银行"),
+            (d("2022-01-01"), None, "地方性股份制银行"),
+        ]
+    );
 }

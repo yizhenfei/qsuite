@@ -1,0 +1,12 @@
+[params]
+max_window = 5
+adv_window = 40
+corr_window = 5
+rank_window = 3
+
+[steps]
+adv40 = "ts_mean(amount, adv_window)"
+neutral_adv = "cs_ind_neutralize_subindustry(adv40)"
+close_rank = "cs_rank(close - ts_max(close, max_window))"
+corr_rank = "ts_rank(ts_corr(neutral_adv, low, corr_window), rank_window)"
+output = "-power(close_rank, corr_rank)"

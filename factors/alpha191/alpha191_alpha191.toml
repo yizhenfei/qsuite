@@ -1,0 +1,8 @@
+[params]
+volume_window = 20
+corr_window = 5
+
+[steps]
+volume_corr = "ts_corr(ts_mean(volume, volume_window), low, corr_window)"
+midpoint = "to_raw_number((high + low) / 2.0)"
+output = "volume_corr + midpoint - to_raw_number(close)"

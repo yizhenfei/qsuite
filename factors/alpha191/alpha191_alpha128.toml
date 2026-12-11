@@ -1,0 +1,10 @@
+[params]
+sum_window = 14
+
+[steps]
+typical_price = "(high + low + close) / 3.0"
+price_change = "ts_delta(typical_price, 1)"
+money_flow = "to_raw_number(typical_price) * to_raw_number(volume)"
+positive_flow = "ts_mean(where(price_change > 0, money_flow, 0.0), sum_window) * 14.0"
+negative_flow = "ts_mean(where(price_change < 0, money_flow, 0.0), sum_window) * 14.0"
+output = "100.0 - 100.0 / (1.0 + positive_flow / negative_flow)"

@@ -1,0 +1,9 @@
+[params]
+mean_window = 7
+delay_window = 5
+corr_window = 230
+
+[steps]
+price_spread = "to_raw_number(ts_mean(close, mean_window) - close)"
+delayed_close = "ts_delay(close, delay_window)"
+output = "price_spread + ts_corr(vwap, delayed_close, corr_window)"

@@ -94,6 +94,7 @@ define_builtins!(
     (BenchAmount, "bench_amount"),
     (Cap, "cap"),
     (CircCap, "circ_cap"),
+    (BenchOpen, "bench_open"),
 );
 
 macro_rules! define_ops {
@@ -187,6 +188,16 @@ define_ops!(
     ),
     (TsSma, "ts_sma", 3, "time_series", "x, n, m"),
     (ToRawNumber, "to_raw_number", 1, "conversion", "x"),
+    (TsWma, "ts_wma", 2, "time_series", "x, d"),
+    (TsSumacMax, "ts_sumac_max", 2, "time_series", "x, d"),
+    (TsSumacMin, "ts_sumac_min", 2, "time_series", "x, d"),
+    (
+        CsIndNeutralizeSubindustry,
+        "cs_ind_neutralize_subindustry",
+        1,
+        "cross_sectional",
+        "x"
+    ),
 );
 
 /// Abstract syntax tree node annotated with byte offset in the step expression.
@@ -242,7 +253,7 @@ mod metadata_tests {
     fn builtins_have_unique_parseable_metadata() {
         assert_eq!(
             BuiltinField::ALL.len(),
-            BuiltinField::CircCap.code() as usize + 1
+            BuiltinField::BenchOpen.code() as usize + 1
         );
         for (code, &field) in BuiltinField::ALL.iter().enumerate() {
             assert_eq!(field.code() as usize, code);
@@ -252,7 +263,10 @@ mod metadata_tests {
 
     #[test]
     fn ops_have_unique_metadata_and_callable_names_round_trip() {
-        assert_eq!(Op::ALL.len(), Op::ToRawNumber.code() as usize + 1);
+        assert_eq!(
+            Op::ALL.len(),
+            Op::CsIndNeutralizeSubindustry.code() as usize + 1
+        );
         for (code, &op) in Op::ALL.iter().enumerate() {
             assert_eq!(op.code() as usize, code);
             assert!((1..=3).contains(&op.arity()));

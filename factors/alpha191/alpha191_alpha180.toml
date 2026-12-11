@@ -1,0 +1,9 @@
+[params]
+volume_window = 20
+delta_window = 7
+rank_window = 60
+
+[steps]
+close_delta = "ts_delta(close, delta_window)"
+price_term = "-ts_rank(abs(close_delta), rank_window) * sign(to_raw_number(close_delta))"
+output = "where(ts_mean(volume, volume_window) < volume, price_term, -to_raw_number(volume))"

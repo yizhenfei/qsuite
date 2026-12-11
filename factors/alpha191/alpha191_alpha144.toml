@@ -1,0 +1,9 @@
+[params]
+window = 20
+
+[steps]
+down_day = "close < ts_delay(close, 1)"
+return_per_amount = "abs(ts_ret(close, 1)) / to_raw_number(amount)"
+down_sum = "ts_mean(where(down_day, return_per_amount, 0.0), window) * 20.0"
+down_count = "ts_mean(where(down_day, 1.0, 0.0), window) * 20.0"
+output = "down_sum / down_count"
