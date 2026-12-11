@@ -5,7 +5,17 @@ export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'su
 export type FactorKind = 'expr' | 'lgbm';
 export type FactorStatus = 'draft' | 'evaluated' | 'accepted' | 'rejected';
 export type FactorSource = 'manual' | 'llm';
-export type FactorSort = 'id' | 'ir' | 'fitness' | 'rank_ic_ir' | 'created_at' | 'updated_at';
+export type FactorSort =
+  | 'id'
+  | 'ir'
+  | 'fitness'
+  | 'rank_ic_ir'
+  | 'ann_excess_return'
+  | 'max_drawdown'
+  | 'two_sided_turnover'
+  | 'created_at'
+  | 'updated_at';
+export type FactorSortOrder = 'asc' | 'desc';
 
 export interface FactorQuery {
   status?: FactorStatus;
@@ -14,6 +24,7 @@ export interface FactorQuery {
   universe?: string;
   q?: string;
   sort?: FactorSort;
+  order?: FactorSortOrder;
   limit?: number;
   offset?: number;
 }

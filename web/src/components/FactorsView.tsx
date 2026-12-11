@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { FactorPage, FactorQuery, FactorStatus } from '../api/types';
+import type { FactorPage, FactorQuery, FactorSort, FactorSortOrder, FactorStatus } from '../api/types';
 import FactorDrawer, { FactorKindPill, FactorState, factorName, factorSources, factorStatuses,
   irTone, metric, percent, returnTone } from './FactorDrawer';
 import { Empty, ErrorText, Pagination, dateLabel, useQuery } from './ui';
@@ -8,11 +8,28 @@ import type { Notify } from './ui';
 
 const pageSize = 50;
 const statusFilters: (FactorStatus | 'total')[] = ['total', 'accepted', 'evaluated', 'draft', 'rejected'];
-const headings = ['ID', '因子名称 / 描述', '类型', '状态', '股票池', 'IR', 'Fitness', 'RankIC IR',
-  '年化超额', '最大回撤', '双边换手', '来源', '更新时间'];
+const columns: { label: string; numeric?: boolean; sort?: FactorSort; defaultOrder?: FactorSortOrder }[] = [
+  { label: 'ID', numeric: true, sort: 'id', defaultOrder: 'asc' },
+  { label: '因子名称 / 描述' },
+  { label: '类型' },
+  { label: '状态' },
+  { label: '股票池' },
+  { label: 'IR', numeric: true, sort: 'ir', defaultOrder: 'desc' },
+  { label: 'Fitness', numeric: true, sort: 'fitness', defaultOrder: 'desc' },
+  { label: 'RankIC IR', numeric: true, sort: 'rank_ic_ir', defaultOrder: 'desc' },
+  { label: '年化超额', numeric: true, sort: 'ann_excess_return', defaultOrder: 'desc' },
+  { label: '最大回撤', numeric: true, sort: 'max_drawdown', defaultOrder: 'desc' },
+  { label: '双边换手', numeric: true, sort: 'two_sided_turnover', defaultOrder: 'desc' },
+  { label: '来源' },
+  { label: '更新时间', sort: 'updated_at', defaultOrder: 'desc' },
+];
 
 export default function FactorsView({ notify }: { notify: Notify }) {
-  const [filters, setFilters] = useState<FactorQuery & { offset: number }>({ sort: 'fitness', offset: 0 });
+  const [filters, setFilters] = useState<FactorQuery & { sort: FactorSort; order: FactorSortOrder; offset: number }>({
+    sort: 'fitness',
+    order: 'desc',
+    offset: 0,
+  });
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<number>();
   const [revision, setRevision] = useState(0);
@@ -23,6 +40,15 @@ export default function FactorsView({ notify }: { notify: Notify }) {
 
   function changeFilters(changes: FactorQuery) {
     setFilters((current) => ({ ...current, ...changes, offset: 0 }));
+  }
+
+  function toggleSort(sort: FactorSort, defaultOrder: FactorSortOrder) {
+    setFilters((current) => ({
+      ...current,
+      sort,
+      order: current.sort === sort ? (current.order === 'desc' ? 'asc' : 'desc') : defaultOrder,
+      offset: 0,
+    }));
   }
 
   useEffect(() => {
@@ -82,21 +108,32 @@ export default function FactorsView({ notify }: { notify: Notify }) {
           <option value="">全部股票池</option>
           {universes.map((universe) => <option key={universe} value={universe}>{universe}</option>)}
         </select>
-        <select aria-label="排序" value={filters.sort}
-          onChange={(event) => changeFilters({ sort: event.target.value as FactorQuery['sort'] })}>
-          <option value="fitness">按 Fitness</option><option value="ir">按 IR</option>
-          <option value="rank_ic_ir">按 RankIC IR</option><option value="updated_at">按更新时间</option>
-          <option value="created_at">按创建时间</option><option value="id">按 ID</option>
-        </select>
       </div>
 
       <ErrorText message={error && `因子列表 · ${error}`} retry={retry} />
       <div className="surface table-scroll" aria-busy={loading}>
         <table className="data-table factor-table" aria-label="因子列表">
-          <thead><tr>{headings.map((label, index) => <th key={label} scope="col"
-            className={index === 0 || (index >= 5 && index <= 10) ? 'numeric' : undefined}>{label}</th>)}</tr></thead>
+          <thead><tr>{columns.map((col) => {
+            const active = col.sort === filters.sort;
+            const ariaSort = col.sort
+              ? (active ? (filters.order === 'asc' ? 'ascending' : 'descending') : 'none')
+              : undefined;
+            return (
+              <th key={col.label} scope="col" className={col.numeric ? 'numeric' : undefined} aria-sort={ariaSort}>
+                {col.sort ? (
+                  <button type="button" className={`sort-header ${active ? 'active' : ''}`}
+                    onClick={() => toggleSort(col.sort!, col.defaultOrder ?? 'desc')}>
+                    <span>{col.label}</span>
+                    <span className="sort-indicator mono" aria-hidden="true">
+                      {active ? (filters.order === 'asc' ? '↑' : '↓') : '↕'}
+                    </span>
+                  </button>
+                ) : col.label}
+              </th>
+            );
+          })}</tr></thead>
           <tbody>
-            {!items.length && <tr><td colSpan={headings.length}><Empty>
+            {!items.length && <tr><td colSpan={columns.length}><Empty>
               {loading ? '正在加载因子…' : error ? '因子列表暂不可用' : '暂无匹配的因子'}
             </Empty></td></tr>}
             {items.map(({ factor, eval: evaluation }) => (

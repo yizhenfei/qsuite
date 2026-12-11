@@ -409,10 +409,24 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 
 .factor-filters {
   display: grid;
-  grid-template-columns: minmax(220px, 2fr) repeat(4, minmax(110px, 1fr));
+  grid-template-columns: minmax(220px, 2fr) repeat(3, minmax(110px, 1fr));
   gap: 8px;
   padding: 8px;
 }
+.sort-header {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  white-space: nowrap;
+}
+.sort-header:hover { color: var(--text); }
+.sort-header.active { color: var(--text); }
+.sort-indicator { opacity: .38; font-size: 11px; }
+.sort-header:hover .sort-indicator { opacity: .75; }
+.sort-header.active .sort-indicator { opacity: 1; color: var(--blue); }
 .factor-search { position: relative; }
 .factor-search input { padding-right: 34px; }
 .factor-search .icon-button { position: absolute; inset: 50% 6px auto auto; transform: translateY(-50%); font-size: 16px; }

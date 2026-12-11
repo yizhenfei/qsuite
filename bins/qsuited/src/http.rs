@@ -7,8 +7,9 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use qsuite_factor_store::{
-    FactorFullDetail, FactorKind, FactorPage, FactorSortField, FactorSource, FactorStatus,
-    FactorStore, FactorStoreError, ListFactorsQuery, MiningMessageRecord, UpdateFactorInput,
+    FactorFullDetail, FactorKind, FactorPage, FactorSortField, FactorSortOrder, FactorSource,
+    FactorStatus, FactorStore, FactorStoreError, ListFactorsQuery, MiningMessageRecord,
+    UpdateFactorInput,
 };
 use qsuite_jobs::{
     CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, ServiceStatus,
@@ -219,6 +220,7 @@ struct ListFactorsParams {
     universe: Option<String>,
     q: Option<String>,
     sort: Option<FactorSortField>,
+    order: Option<FactorSortOrder>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -251,6 +253,7 @@ async fn list_factors(
             .map(str::to_owned),
         query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
         sort: params.sort.unwrap_or(FactorSortField::UpdatedAt),
+        order: params.order,
         limit,
         offset: params.offset.unwrap_or(0),
         ..Default::default()

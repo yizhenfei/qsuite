@@ -69,13 +69,29 @@ impl FactorStore {
             return Ok(FactorPage::default());
         };
         let tx = conn.transaction()?;
+        let direction = match query.order.unwrap_or(match query.sort {
+            FactorSortField::Id => FactorSortOrder::Asc,
+            _ => FactorSortOrder::Desc,
+        }) {
+            FactorSortOrder::Asc => "ASC",
+            FactorSortOrder::Desc => "DESC",
+        };
         let order = match query.sort {
-            FactorSortField::Id => "f.id",
-            FactorSortField::Ir => "e.ir DESC NULLS LAST, f.id",
-            FactorSortField::Fitness => "e.fitness DESC NULLS LAST, f.id",
-            FactorSortField::RankIcIr => "e.rank_ic_ir DESC NULLS LAST, f.id",
-            FactorSortField::CreatedAt => "f.created_at DESC, f.id DESC",
-            FactorSortField::UpdatedAt => "f.updated_at DESC, f.id DESC",
+            FactorSortField::Id => format!("f.id {direction}"),
+            FactorSortField::Ir => format!("e.ir {direction} NULLS LAST, f.id"),
+            FactorSortField::Fitness => format!("e.fitness {direction} NULLS LAST, f.id"),
+            FactorSortField::RankIcIr => format!("e.rank_ic_ir {direction} NULLS LAST, f.id"),
+            FactorSortField::AnnExcessReturn => {
+                format!("e.ann_excess_return {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::MaxDrawdown => {
+                format!("e.max_drawdown {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::TwoSidedTurnover => {
+                format!("e.two_sided_turnover {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
+            FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
         };
         let sql = format!(
             "SELECT f.id AS listed_id,e.* {FACTOR_LIST_FILTERS} ORDER BY {order} LIMIT ?8 OFFSET ?7"

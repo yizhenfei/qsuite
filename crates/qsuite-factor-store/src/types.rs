@@ -28,7 +28,20 @@ macro_rules! controlled_enum {
 controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm");
 controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
 controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm");
-controlled_enum!(FactorSortField, "snake_case", Id => "id", Ir => "ir", Fitness => "fitness", RankIcIr => "rank_ic_ir", CreatedAt => "created_at", UpdatedAt => "updated_at");
+controlled_enum!(
+    FactorSortField,
+    "snake_case",
+    Id => "id",
+    Ir => "ir",
+    Fitness => "fitness",
+    RankIcIr => "rank_ic_ir",
+    AnnExcessReturn => "ann_excess_return",
+    MaxDrawdown => "max_drawdown",
+    TwoSidedTurnover => "two_sided_turnover",
+    CreatedAt => "created_at",
+    UpdatedAt => "updated_at"
+);
+controlled_enum!(FactorSortOrder, "lowercase", Asc => "asc", Desc => "desc");
 
 pub fn validate_factor_name(name: &str) -> Result<(), FactorStoreError> {
     let mut bytes = name.bytes();
@@ -115,6 +128,7 @@ pub struct ListFactorsQuery {
     pub since: Option<String>,
     pub query: Option<String>,
     pub sort: FactorSortField,
+    pub order: Option<FactorSortOrder>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -128,6 +142,7 @@ impl Default for ListFactorsQuery {
             since: None,
             query: None,
             sort: FactorSortField::Id,
+            order: None,
             limit: 50,
             offset: 0,
         }
