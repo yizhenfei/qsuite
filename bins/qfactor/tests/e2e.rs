@@ -1,6 +1,7 @@
 use qsuite_core::*;
 use qsuite_factor::{BuiltinField, Op};
 use qsuite_store::DataStore;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -544,6 +545,83 @@ fn database_argument_overrides_environment() {
     assert!(tmp.0.join("other_dir/qsuite.db").is_file());
     assert!(!tmp.0.join("qsuite.db").exists());
 }
+#[test]
+fn list_timestamp_orders_and_filters() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    let midnight = "2025-01-02T00:00:00Z";
+    let latest_creation = "2025-01-03T00:00:01Z";
+    let latest_update = "2025-01-04T00:00:00Z";
+    let factors = [
+        ("a", "close", "manual", latest_creation, latest_update),
+        ("b", "open", "llm", midnight, midnight),
+        ("c", "high", "llm", midnight, latest_update),
+        (
+            "d",
+            "low",
+            "manual",
+            "2025-01-01T23:59:59Z",
+            "2025-01-03T00:00:00Z",
+        ),
+    ];
+    for (name, field, source, ..) in factors {
+        run(
+            dir,
+            &["create", "--name", name, "--source", source],
+            &format!("[steps]\noutput = '{field}'\n"),
+            0,
+        );
+    }
+    let conn = Connection::open(dir.join("qsuite.db")).unwrap();
+    for (name, _, _, created_at, updated_at) in factors {
+        assert_eq!(
+            conn.execute(
+                "UPDATE factors SET created_at=?1, updated_at=?2 WHERE name=?3",
+                [created_at, updated_at, name],
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    let list_ids = |args: &[&str]| {
+        let mut command = vec!["list", "--json"];
+        command.extend_from_slice(args);
+        let items: Vec<Value> = serde_json::from_str(&run(dir, &command, "", 0)).unwrap();
+        items
+            .iter()
+            .map(|row| row["factor"]["id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(list_ids(&["--sort", "created_at"]), [1, 3, 2, 4]);
+    assert_eq!(list_ids(&["--sort", "updated_at"]), [3, 1, 4, 2]);
+    assert_eq!(list_ids(&["--source", "manual"]), [1, 4]);
+    assert_eq!(list_ids(&["--source", "llm"]), [2, 3]);
+    assert_eq!(list_ids(&["--since", "2025-01-02"]), [1, 2, 3]);
+    assert_eq!(list_ids(&["--since", "2025-01-02T19:00:01-05:00"]), [1]);
+
+    let report = run(
+        dir,
+        &["list", "--sort", "created_at", "--limit", "1"],
+        "",
+        0,
+    );
+    let mut lines = report.lines();
+    assert!(lines.next().unwrap().contains("CREATED"));
+    assert!(lines.any(|line| line.contains(latest_creation)));
+}
+
+#[test]
+fn list_rejects_invalid_since_without_a_database() {
+    let tmp = Temp::new();
+    let error = run(&tmp.0, &["list", "--since", "2025-1-02"], "", 1);
+    assert_eq!(
+        error.trim(),
+        "invalid since \"2025-1-02\" (expected YYYY-MM-DD or RFC3339)"
+    );
+    assert!(!tmp.0.join("qsuite.db").exists());
+}
+
 #[test]
 fn interactive_and_argument_handling() {
     struct Unread;

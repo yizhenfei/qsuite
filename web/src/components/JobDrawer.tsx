@@ -44,7 +44,10 @@ function RoundDetails({ id }: { id: number }) {
                   <td className="numeric muted" title={tokens.join(' / ')}>
                     {tokens.map((value) => compactTokens.format(value).toLowerCase()).join(' / ')}
                   </td>
-                  <td className={`numeric ${round.accepted ? 'green strong' : 'muted'}`}>+{round.accepted}/{round.generated}</td>
+                  <td className={`numeric ${round.accepted ? 'green strong' : 'muted'}`}
+                    title={`语法/G0 ${round.rejected_syntax} · Hash重复 ${round.hash_dup} · Gate1 ${round.gate1_failed} · Gate2 ${round.gate2_dup}`}>
+                    +{round.accepted}/{round.generated}
+                  </td>
                   <td className="numeric">{money(round.round_cost, round.currency, 4)}</td>
                 </tr>
               );

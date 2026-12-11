@@ -87,6 +87,10 @@ pub struct Job {
     pub total_rounds: u64,
     pub total_generated: u64,
     pub total_accepted: u64,
+    pub total_rejected_syntax: u64,
+    pub total_hash_dup: u64,
+    pub total_gate1_failed: u64,
+    pub total_gate2_dup: u64,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_cost: Decimal,
     pub active_secs: u64,
@@ -255,6 +259,10 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         total_rounds: row.get("total_rounds")?,
         total_generated: row.get("total_generated")?,
         total_accepted: row.get("total_accepted")?,
+        total_rejected_syntax: 0,
+        total_hash_dup: 0,
+        total_gate1_failed: 0,
+        total_gate2_dup: 0,
         total_cost: decimal_field(row, "total_cost")?,
         active_secs: row.get("active_secs")?,
         active_ms,
@@ -506,6 +514,7 @@ impl Store {
         )?;
         for job in &mut jobs {
             job.window = window_snapshot(&db, job)?;
+            fill_gate_totals(&db, job)?;
         }
         Ok(jobs)
     }
@@ -514,6 +523,7 @@ impl Store {
         let db = self.lock();
         let mut job = find_job(&db, id)?;
         job.window = window_snapshot(&db, &job)?;
+        fill_gate_totals(&db, &mut job)?;
         Ok(job)
     }
 
@@ -647,7 +657,8 @@ impl Store {
         tx.execute(
             "UPDATE jobs SET current_run_id = ?2, total_rounds = total_rounds + 1,
              total_generated = total_generated + ?3, total_accepted = total_accepted + ?4,
-             total_cost = ?5, active_ms = ?6, stop_reason = ?7, updated_at = ?8 WHERE id = ?1",
+             total_cost = ?5, active_ms = ?6, stop_reason = ?7,
+             error_message = NULL, updated_at = ?8 WHERE id = ?1",
             params![
                 job.id,
                 round.run_id,
@@ -1135,5 +1146,22 @@ fn apply_event(tx: &Transaction<'_>, event: &MaintenanceEvent) -> Result<()> {
         }
         write_model(tx, after, Some(source_id))?;
     }
+    Ok(())
+}
+
+fn fill_gate_totals(db: &Connection, job: &mut Job) -> Result<()> {
+    let (rejected_syntax, hash_dup, gate1_failed, gate2_dup): (u64, u64, u64, u64) = db.query_row(
+        "SELECT COALESCE(SUM(rejected_syntax), 0),
+                COALESCE(SUM(hash_dup), 0),
+                COALESCE(SUM(gate1_failed), 0),
+                COALESCE(SUM(gate2_dup), 0)
+         FROM mining_round_metrics WHERE job_id = ?1",
+        [job.id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    job.total_rejected_syntax = rejected_syntax;
+    job.total_hash_dup = hash_dup;
+    job.total_gate1_failed = gate1_failed;
+    job.total_gate2_dup = gate2_dup;
     Ok(())
 }

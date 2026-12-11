@@ -274,9 +274,9 @@ export function MarginalCost({ job }: { job: Job }) {
 export function Costs({ job, marginal = false }: { job: Job; marginal?: boolean }) {
   const limit = marginal ? job.max_cost_per_factor : job.max_total_cost;
   return (
-    <span className="mono nowrap">
-      {marginal ? <MarginalCost job={job} /> : money(job.total_cost, job.currency)}
-      <span className="muted"> / {limit === null ? '—' : money(limit, job.currency)}</span>
+    <span className="mono nowrap" title={marginal ? undefined : money(job.total_cost, job.currency)}>
+      {marginal ? <MarginalCost job={job} /> : averageMoney(job.total_cost, 1, job.currency)}
+      <span className="muted"> / {limit === null ? '—' : averageMoney(limit, 1, job.currency)}</span>
     </span>
   );
 }

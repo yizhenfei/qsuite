@@ -417,7 +417,7 @@ impl JobManager {
                 continue;
             }
             let message = format!("qfactor exited with {}", exit.status);
-            if exit.status.code() == Some(1) {
+            if matches!(exit.status.code(), Some(1 | 2)) {
                 return self.store().stop_job(id, Some(&message));
             }
             let failures = self.store().record_failure(id, &message)?;

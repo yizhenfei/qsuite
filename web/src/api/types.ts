@@ -36,6 +36,10 @@ export interface Job extends CostPolicy {
   total_rounds: number;
   total_generated: number;
   total_accepted: number;
+  total_rejected_syntax: number;
+  total_hash_dup: number;
+  total_gate1_failed: number;
+  total_gate2_dup: number;
   total_cost: Decimal;
   active_secs: number;
   waves_completed: number;

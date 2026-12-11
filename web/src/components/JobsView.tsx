@@ -18,9 +18,14 @@ const columnSpecs = {
   status: { label: '状态', numeric: false, visible: true },
   rounds: { label: '轮次', numeric: true, visible: true },
   marginal: { label: '近 1h 边际成本 / 上限', numeric: true, visible: true },
+  generated: { label: '总生成', numeric: true, visible: true },
   accepted: { label: '有效因子', numeric: true, visible: true },
+  gate1_failed: { label: 'Gate1 拦截', numeric: true, visible: true },
+  gate2_dup: { label: 'Gate2 去重', numeric: true, visible: true },
+  hash_dup: { label: 'Hash 重复', numeric: true, visible: false },
+  rejected_syntax: { label: '语法 / G0', numeric: true, visible: false },
   cost: { label: '累计花费 / 上限', numeric: true, visible: true },
-  average: { label: '平均单因子成本', numeric: true, visible: false },
+  average: { label: '平均单因子成本', numeric: true, visible: true },
   model: { label: '模型', numeric: false, visible: false },
   duration: { label: '活跃时长', numeric: true, visible: false },
 };
@@ -28,7 +33,7 @@ type Column = { key: keyof typeof columnSpecs; visible: boolean };
 const defaults = (Object.keys(columnSpecs) as Column['key'][]).map((key) => ({
   key, visible: columnSpecs[key].visible,
 }));
-const storageKey = 'qsuite.jobs.columns.v1';
+const storageKey = 'qsuite.jobs.columns.v2';
 
 function savedColumns(): Column[] {
   try {
@@ -134,7 +139,17 @@ function renderCell(job: Job, key: Column['key']): ReactNode {
     case 'status': return <JobState job={job} />;
     case 'rounds': return <span className="mono">{job.total_rounds}</span>;
     case 'marginal': return <span title={`近 ${durationLabel(job.window_secs)} 边际成本 / 上限`}><Costs job={job} marginal /></span>;
-    case 'accepted': return <span className={`mono ${job.total_accepted ? 'green' : 'muted'}`}>+{job.total_accepted}</span>;
+    case 'generated': return <span className="mono">{job.total_generated}</span>;
+    case 'accepted': return (
+      <span className={`mono ${job.total_accepted ? 'green' : 'muted'}`}
+        title={`总生成 ${job.total_generated} · 通过 ${job.total_accepted} · 语法/G0 ${job.total_rejected_syntax} · Hash重复 ${job.total_hash_dup} · Gate1 ${job.total_gate1_failed} · Gate2 ${job.total_gate2_dup}`}>
+        +{job.total_accepted}
+      </span>
+    );
+    case 'gate1_failed': return <span className="mono muted">{job.total_gate1_failed}</span>;
+    case 'gate2_dup': return <span className="mono muted">{job.total_gate2_dup}</span>;
+    case 'hash_dup': return <span className="mono muted">{job.total_hash_dup}</span>;
+    case 'rejected_syntax': return <span className="mono muted">{job.total_rejected_syntax}</span>;
     case 'cost': return <Costs job={job} />;
     case 'average': return <span className="mono muted">{job.total_accepted ? averageMoney(job.total_cost, job.total_accepted, job.currency) : '—'}</span>;
     case 'model': return <span className="mono muted">{job.pricing_model}</span>;

@@ -79,6 +79,14 @@ enum Command {
         status: Option<FactorStatus>,
         #[arg(long)]
         universe: Option<String>,
+        #[arg(long, value_name = "manual|llm")]
+        source: Option<FactorSource>,
+        #[arg(
+            long,
+            value_name = "TIMESTAMP",
+            help = "Include factors created at or after a YYYY-MM-DD date or RFC3339 timestamp"
+        )]
+        since: Option<String>,
         #[arg(long, default_value = "id")]
         sort: FactorSortField,
         #[arg(long, default_value_t = 50)]
@@ -235,11 +243,18 @@ pub fn run_with_io<R: Read, W: Write, E: Write>(
     }
 }
 
-fn resolve_db_path(db_dir: &Path) -> PathBuf {
-    if db_dir.as_os_str().is_empty() {
+fn resolve_db_path(db_path: &Path) -> PathBuf {
+    if db_path.as_os_str().is_empty() {
         PathBuf::from(DEFAULT_DB_DIR).join(DB_FILE_NAME)
+    } else if db_path.is_file()
+        || db_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| matches!(ext, "db" | "sqlite" | "sqlite3"))
+    {
+        db_path.to_path_buf()
     } else {
-        db_dir.join(DB_FILE_NAME)
+        db_path.join(DB_FILE_NAME)
     }
 }
 
@@ -375,6 +390,8 @@ fn execute(
         Command::List {
             status,
             universe,
+            source,
+            since,
             sort,
             limit,
             json,
@@ -383,6 +400,8 @@ fn execute(
                 FactorStore::new(resolve_db_path(&cli.db)).list_factors(&ListFactorsQuery {
                     status,
                     universe,
+                    source,
+                    since,
                     sort,
                     limit,
                 })?;
@@ -455,9 +474,8 @@ fn evaluate_batch(
         store
             .list_factors(&ListFactorsQuery {
                 status: args.status,
-                universe: None,
-                sort: FactorSortField::Id,
                 limit: usize::MAX,
+                ..Default::default()
             })?
             .into_iter()
             .map(|item| item.factor)

@@ -590,6 +590,125 @@ fn leaderboard_and_related_evaluations() {
 }
 
 #[test]
+fn lists_factors_by_timestamp_and_filters_by_source_and_since() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let midnight = "2025-01-02T00:00:00Z";
+    let latest_creation = "2025-01-03T00:00:01Z";
+    let latest_update = "2025-01-04T00:00:00Z";
+    for (name, expr, source, created_at, updated_at) in [
+        (
+            "a",
+            "close",
+            FactorSource::Manual,
+            latest_creation,
+            latest_update,
+        ),
+        ("b", "open", FactorSource::Llm, midnight, midnight),
+        ("c", "high", FactorSource::Llm, midnight, latest_update),
+        (
+            "d",
+            "low",
+            FactorSource::Manual,
+            "2025-01-01T23:59:59Z",
+            "2025-01-03T00:00:00Z",
+        ),
+    ] {
+        let factor = store
+            .create_factor(CreateFactorInput {
+                expr_toml: &formula("signal", expr),
+                name: Some(name),
+                description: None,
+                parents: &[],
+                source,
+            })
+            .unwrap();
+        Connection::open(store.path())
+            .unwrap()
+            .execute(
+                "UPDATE factors SET created_at=?1, updated_at=?2 WHERE id=?3",
+                rusqlite::params![created_at, updated_at, factor.id],
+            )
+            .unwrap();
+    }
+    let ids = |query| {
+        store
+            .list_factors(&query)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.factor.id)
+            .collect::<Vec<_>>()
+    };
+    for (sort, expected) in [
+        (FactorSortField::CreatedAt, [1, 3, 2, 4]),
+        (FactorSortField::UpdatedAt, [3, 1, 4, 2]),
+    ] {
+        assert_eq!(
+            ids(ListFactorsQuery {
+                sort,
+                ..Default::default()
+            }),
+            expected
+        );
+    }
+    for (source, expected) in [(FactorSource::Manual, [1, 4]), (FactorSource::Llm, [2, 3])] {
+        assert_eq!(
+            ids(ListFactorsQuery {
+                source: Some(source),
+                ..Default::default()
+            }),
+            expected
+        );
+    }
+    assert_eq!(
+        ids(ListFactorsQuery {
+            since: Some("2025-01-02".into()),
+            ..Default::default()
+        }),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        ids(ListFactorsQuery {
+            since: Some("2025-01-03T08:00:01.500+08:00".into()),
+            ..Default::default()
+        }),
+        [1]
+    );
+    assert_eq!(
+        ids(ListFactorsQuery {
+            source: Some(FactorSource::Llm),
+            since: Some("2025-01-02".into()),
+            sort: FactorSortField::CreatedAt,
+            limit: 1,
+            ..Default::default()
+        }),
+        [3]
+    );
+}
+
+#[test]
+fn rejects_invalid_since_without_a_database() {
+    let fixture = Fixture::new();
+    for since in [
+        "",
+        "2025-1-02",
+        "2025-01-2 ",
+        "2025-02-29",
+        "2025-01-02T00:00:00",
+    ] {
+        let result = fixture.store.list_factors(&ListFactorsQuery {
+            since: Some(since.into()),
+            ..Default::default()
+        });
+        assert!(
+            matches!(result, Err(FactorStoreError::InvalidInput(_))),
+            "{since:?}: {result:?}"
+        );
+    }
+    assert!(!fixture.dir.exists());
+}
+
+#[test]
 fn v2_migrates_and_persists_mining_audit() {
     let fixture = Fixture::new();
     let store = &fixture.store;
