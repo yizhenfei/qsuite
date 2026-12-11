@@ -291,7 +291,8 @@ input:not([type='checkbox']), select, textarea {
   color: var(--text);
   padding: 6px 10px;
 }
-.dialog-body input:not([type='checkbox']), .dialog-body select { padding: 7px 10px; margin-top: 4px; }
+.dialog-body input:not([type='checkbox']), .dialog-body select, .dialog-body textarea { padding: 7px 10px; margin-top: 4px; }
+.dialog-body textarea { resize: vertical; }
 .dialog-body input[readonly] { color: var(--muted); }
 input::placeholder, textarea::placeholder { color: var(--muted); }
 input:focus, select:focus, textarea:focus { outline: none; border-color: rgb(255 255 255 / 28%); }

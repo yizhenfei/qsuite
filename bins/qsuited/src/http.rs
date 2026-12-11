@@ -372,6 +372,8 @@ enum SubmitBody {
         title: Option<String>,
         config_toml: Option<String>,
         config_path: Option<PathBuf>,
+        #[serde(default)]
+        extra_prompt: Option<String>,
         cost_policy: CostPolicy,
     },
     Flat(SubmitMiningJobRequest),
@@ -476,11 +478,13 @@ async fn submit_job(
             title,
             config_toml,
             config_path,
+            extra_prompt,
             cost_policy,
         } => SubmitMiningJobRequest {
             title,
             config_toml,
             config_path,
+            extra_prompt,
             cost_policy,
         },
         SubmitBody::Flat(req) => req,

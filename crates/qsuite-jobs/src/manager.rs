@@ -246,14 +246,25 @@ impl JobManager {
                 ));
             }
         };
-        config
+        let llm = config
             .get_mut("llm")
             .and_then(toml::Value::as_table_mut)
-            .expect("validated llm table")
-            .insert(
-                "model".into(),
-                toml::Value::String(policy.pricing_model.clone()),
+            .expect("validated llm table");
+        llm.insert(
+            "model".into(),
+            toml::Value::String(policy.pricing_model.clone()),
+        );
+        if let Some(extra_prompt) = req
+            .extra_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            llm.insert(
+                "extra_prompt".into(),
+                toml::Value::String(extra_prompt.to_owned()),
             );
+        }
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
         let job = self.store().submit(self.layout(), &req, &snapshot)?;

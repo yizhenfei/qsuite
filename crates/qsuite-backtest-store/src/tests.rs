@@ -260,6 +260,7 @@ fn concurrent_readers_and_stores_share_one_database() {
                             title: Some(title.clone()),
                             config_toml: Some("[llm]".into()),
                             config_path: None,
+                            extra_prompt: None,
                             cost_policy: CostPolicy {
                                 pricing_model: "deepseek-flash".into(),
                                 max_cost_per_factor: Decimal::ONE,

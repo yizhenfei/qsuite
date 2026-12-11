@@ -229,6 +229,7 @@ export interface CostPolicy {
 
 export type SubmitJob = {
   title?: string;
+  extra_prompt?: string;
   cost_policy: Omit<CostPolicy, 'max_total_cost'> & { max_total_cost?: Decimal };
 } & ({ config_toml: string } | { config_path: string });
 

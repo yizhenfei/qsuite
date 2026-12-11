@@ -140,6 +140,8 @@ pub struct SubmitMiningJobRequest {
     pub title: Option<String>,
     pub config_toml: Option<String>,
     pub config_path: Option<PathBuf>,
+    #[serde(default)]
+    pub extra_prompt: Option<String>,
     #[serde(flatten)]
     pub cost_policy: CostPolicy,
 }

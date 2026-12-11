@@ -71,6 +71,7 @@ fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMining
         title: Some("Mining test".into()),
         config_toml: Some(CONFIG.into()),
         config_path: None,
+        extra_prompt: None,
         cost_policy: CostPolicy {
             pricing_model: "deepseek-flash".into(),
             max_cost_per_factor: Decimal::ONE,
@@ -138,6 +139,7 @@ fn file_submissions_keep_an_independent_config_snapshot() {
         .submit_mining_job(SubmitMiningJobRequest {
             config_toml: None,
             config_path: Some(source.clone()),
+            extra_prompt: Some("  优先探索成交量结构因子  ".into()),
             ..mining_request(3600, None)
         })
         .unwrap();
@@ -148,6 +150,7 @@ fn file_submissions_keep_an_independent_config_snapshot() {
 
     let snapshot = fs::read_to_string(&job.config_toml_path).unwrap();
     assert!(snapshot.contains("model = \"deepseek-flash\""));
+    assert!(snapshot.contains("extra_prompt = \"优先探索成交量结构因子\""));
     let public = manager.public_mining_config(&job).unwrap();
     assert!(public.contains("api_key = \"***\""));
     assert!(!public.contains("inline-test-secret"));

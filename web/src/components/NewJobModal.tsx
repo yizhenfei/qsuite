@@ -7,7 +7,6 @@ import { Dialog, ErrorText, currencySymbol, decimalInput, errorMessage, useQuery
 const template = `[llm]
 endpoint = "https://api.deepseek.com/v1"
 batch_size = 6
-# extra_prompt = "优先组合库内使用次数较少的字段与算子"
 
 [eval]
 start_date = "2020-01-01"
@@ -19,6 +18,7 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
   const [chosenModel, setChosenModel] = useState<string>();
+  const [extraPrompt, setExtraPrompt] = useState('');
   const [toml, setToml] = useState(template);
   const [mode, setMode] = useState<'inline' | 'path'>('inline');
   const [path, setPath] = useState('');
@@ -49,6 +49,7 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
     try {
       const job = await api.submitJob({
         title: title.trim() || undefined,
+        extra_prompt: extraPrompt.trim() || undefined,
         ...config,
         cost_policy: {
           pricing_model: model,
@@ -84,6 +85,10 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
             <label>时间窗口（分钟）<input className="mono" type="number" min={1} step={1} required value={minutes} onChange={(event) => setMinutes(event.target.value)} /></label>
             <label>总费用上限{units}（可选）<input className="mono" inputMode="decimal" value={total} onChange={(event) => setTotal(event.target.value)} placeholder="不限" /></label>
           </div>
+          <label>额外提示词（extra_prompt，可选）
+            <textarea rows={3} value={extraPrompt} onChange={(event) => setExtraPrompt(event.target.value)}
+              placeholder="例如：优先组合库内使用次数较少的字段与算子，避免与已有反转因子高度相关" />
+          </label>
           <div className="config-input">
             <div className="config-heading">
               <label htmlFor={mode === 'inline' ? 'mining-toml' : 'mining-path'}>qfactor mine TOML 配置（模型以上方选择为准，无需写 model）</label>
