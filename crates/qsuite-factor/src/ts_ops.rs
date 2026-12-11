@@ -1,5 +1,5 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
-use crate::Op;
+use crate::{BoolVal, Op};
 
 pub(crate) fn sma_panel(input: &[f64], width: usize, n: usize, m: usize, out: &mut [f64]) {
     if width == 0 || input.is_empty() {
@@ -142,6 +142,47 @@ pub(crate) fn rolling(
             (xy / xx.sqrt() / yy.sqrt()).clamp(-1.0, 1.0)
         }
         _ => unreachable!(),
+    }
+}
+
+pub(crate) fn regbeta_if(
+    t: usize,
+    d: usize,
+    y: impl Fn(usize) -> f64,
+    x: impl Fn(usize) -> f64,
+    cond: impl Fn(usize) -> BoolVal,
+) -> f64 {
+    if t + 1 < d || !y(t).is_finite() {
+        return f64::NAN;
+    }
+    let samples = (t + 1 - d..=t).filter_map(|k| {
+        if cond(k) != BoolVal::True {
+            return None;
+        }
+        let (xk, yk) = (x(k), y(k));
+        (xk.is_finite() && yk.is_finite()).then_some((xk, yk))
+    });
+    let Some((base_x, base_y)) = samples.clone().next() else {
+        return f64::NAN;
+    };
+    let (n, sx, sy) = samples
+        .clone()
+        .fold((0, 0.0, 0.0), |(n, sx, sy), (xk, yk)| {
+            (n + 1, sx + (xk - base_x), sy + (yk - base_y))
+        });
+    if n < 2 {
+        return f64::NAN;
+    }
+    let (mx, my) = (sx / n as f64, sy / n as f64);
+    let (sxx, sxy) = samples.fold((0.0, 0.0), |(sxx, sxy), (xk, yk)| {
+        let (dx, dy) = (xk - base_x - mx, yk - base_y - my);
+        (sxx + dx * dx, sxy + dx * dy)
+    });
+    let beta = sxy / sxx;
+    if sxx <= 1e-24 || !beta.is_finite() {
+        f64::NAN
+    } else {
+        beta
     }
 }
 

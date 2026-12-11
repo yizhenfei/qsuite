@@ -198,6 +198,13 @@ define_ops!(
         "cross_sectional",
         "x"
     ),
+    (
+        TsRegBetaIf,
+        "ts_regbeta_if",
+        4,
+        "time_series",
+        "y, x, cond, d"
+    ),
 );
 
 /// Abstract syntax tree node annotated with byte offset in the step expression.
@@ -263,13 +270,10 @@ mod metadata_tests {
 
     #[test]
     fn ops_have_unique_metadata_and_callable_names_round_trip() {
-        assert_eq!(
-            Op::ALL.len(),
-            Op::CsIndNeutralizeSubindustry.code() as usize + 1
-        );
+        assert_eq!(Op::ALL.len(), Op::TsRegBetaIf.code() as usize + 1);
         for (code, &op) in Op::ALL.iter().enumerate() {
             assert_eq!(op.code() as usize, code);
-            assert!((1..=3).contains(&op.arity()));
+            assert!((1..=4).contains(&op.arity()));
             if op == Op::Pos {
                 assert_eq!(op.func_name(), "pos");
                 assert_eq!(Op::from_func_name("pos"), None);

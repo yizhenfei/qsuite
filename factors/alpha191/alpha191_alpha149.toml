@@ -1,0 +1,8 @@
+[params]
+window = 252
+
+[steps]
+stock_ret = "ts_ret(close, 1)"
+bench_ret = "ts_ret(bench_close, 1)"
+bench_down = "bench_close < ts_delay(bench_close, 1)"
+output = "ts_regbeta_if(stock_ret, bench_ret, bench_down, window)"

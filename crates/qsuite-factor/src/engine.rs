@@ -206,6 +206,18 @@ fn execute_call(
         let m = args[2].number(0, 0) as usize;
         out.resize(len, f64::NAN);
         ts_ops::sma_panel(args[0].data.numbers(), width, n, m, &mut out);
+    } else if op == TsRegBetaIf {
+        let window = args[3].number(0, 0) as usize;
+        out.extend((0..len).map(|k| {
+            let (t, i) = (k / width, k % width);
+            ts_ops::regbeta_if(
+                t,
+                window,
+                |day| args[0].number(day, i),
+                |day| args[1].number(day, i),
+                |day| args[2].boolean(day, i),
+            )
+        }));
     } else {
         out.extend((0..len).map(|k| {
             let (t, i) = (k / width, k % width);

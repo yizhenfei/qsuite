@@ -514,7 +514,7 @@ fn capabilities_text_summary() {
         "Index universes = 000300.SH",
         "circ_cap",
         "bench_open",
-        "time_series = 17",
+        "time_series = 18",
         "cross_sectional = 6",
         "Syntax operators (",
     ] {

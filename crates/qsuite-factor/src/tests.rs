@@ -826,6 +826,96 @@ fn ts_sma_matches_observation_day_forward_adjusted_prices_and_ranks() {
 }
 
 #[test]
+fn ts_regbeta_if_typechecking() {
+    let checked = check_factor(&formula(
+        "ts_regbeta_if(list_days, to_raw_number(bench_close), bench_close < bench_open, 252)",
+    ))
+    .unwrap();
+    assert_eq!(
+        checked.output_type,
+        ExprType {
+            shape: Shape::Panel,
+            value_type: ValueType::Number,
+        }
+    );
+    assert_eq!(checked.warmup_days, 252);
+
+    for args in [
+        "close, to_raw_number(bench_close), is_st, 2",
+        "is_st, is_st, is_st, 2",
+        "close, bench_close, bench_open, 2",
+        "1, list_days, is_st, 2",
+        "list_days, 1, is_st, 2",
+        "close, bench_close, 1 < 2, 2",
+        "close, bench_close, is_st, 1",
+        "close, bench_close, is_st, 253",
+        "close, bench_close, is_st, 2.0",
+    ] {
+        let spec = FactorSpec::parse_toml(&format!(
+            "[steps]\nbad = 'ts_regbeta_if({args})'\noutput = 'list_days'"
+        ))
+        .unwrap();
+        assert!(
+            matches!(check_factor(&spec), Err(FactorError::TypeError { step, .. }) if step == "bad"),
+            "{args}"
+        );
+    }
+}
+
+#[test]
+fn alpha191_alpha149_checks() {
+    let spec = FactorSpec::parse_toml(include_str!(
+        "../../../factors/alpha191/alpha191_alpha149.toml"
+    ))
+    .unwrap();
+    let checked = check_factor(&spec).unwrap();
+    assert_eq!(checked.warmup_days, 253);
+}
+
+#[test]
+fn ts_regbeta_if_filters_samples_and_handles_invalid_windows() {
+    use BoolVal::{False, Missing, True};
+
+    let x = [1., 3., f64::INFINITY, 5., 7., 9.];
+    let y = [5., 9., 100., f64::NAN, 100., 100.];
+    let cond = [True, True, True, True, Missing, False];
+    let eval = |t, d, x: &[f64], cond: &[BoolVal]| {
+        ts_ops::regbeta_if(t, d, |day| y[day], |day| x[day], |day| cond[day])
+    };
+
+    assert_eq!(eval(5, 6, &x, &cond).to_bits(), 2.0_f64.to_bits());
+    assert!(eval(5, 5, &x, &cond).is_nan());
+    assert!(eval(5, 6, &[1.0; 6], &cond).is_nan());
+    assert!(eval(1, 3, &x, &cond).is_nan());
+    assert!(eval(3, 4, &x, &[True, True, True, False, Missing, False]).is_nan());
+}
+
+#[test]
+fn ts_regbeta_if_broadcasts_benchmark_inputs() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let mut panel = MarketPanel::load(&fixture.store, dates[0], dates[2], 0, None).unwrap();
+    let width = panel.securities.len();
+    panel.bench_close.copy_from_slice(&[1., 3., 9.]);
+    panel.bench_open.fill(4.);
+    for (row, value) in panel.list_days.chunks_exact_mut(width).zip([5., 9., 100.]) {
+        row.fill(value);
+    }
+    let checked = check_factor(&formula(
+        "ts_regbeta_if(list_days, to_raw_number(bench_close), bench_close < bench_open, 3)",
+    ))
+    .unwrap();
+    let universe = UniverseMask::all_trading(&panel);
+    let output = evaluate_on_panel(&checked, &panel, &universe).unwrap();
+    assert!(output.values[..2 * width].iter().all(|v| v.is_nan()));
+    assert!(
+        output.values[2 * width..]
+            .iter()
+            .all(|v| v.to_bits() == 2.0_f64.to_bits())
+    );
+}
+
+#[test]
 #[allow(clippy::float_arithmetic)]
 fn rolling_extrema_and_product_in_factor_expressions() {
     assert!(matches!(

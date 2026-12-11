@@ -165,6 +165,7 @@ impl Op {
             TsProduct => "(S<Number>, int 1..=252) -> S<Number>",
             TsCorr => "(S1<T>, S2<U>, int 1..=252) -> max(S1, S2)<Number>",
             TsSma => "(S<T>, int n in 1..=252, int m in 1..=n) -> S<T>",
+            TsRegBetaIf => "(S1<T>, S2<T>, S3<Bool>, int 2..=252) -> max(S1, S2, S3)<Number>",
         }
     }
 
@@ -369,6 +370,33 @@ impl Program {
                     (5 * n as usize).div_ceil(m as usize).min(252)
                 };
                 first
+            }
+            TsRegBetaIf => {
+                if !numeric
+                    || first != vt(1)
+                    || ty(0).shape == Shape::Scalar
+                    || ty(1).shape == Shape::Scalar
+                {
+                    return Err(err(
+                        "ts_regbeta_if y and x require matching numeric series or panels",
+                    ));
+                }
+                if vt(2) != Bool || ty(2).shape == Shape::Scalar {
+                    return Err(err(
+                        "ts_regbeta_if condition requires a Boolean series or panel",
+                    ));
+                }
+                let d = integer_arg(&args[3], params)
+                    .filter(|d| (2..=252).contains(d))
+                    .ok_or_else(|| {
+                        FactorError::ty(
+                            step,
+                            args[3].offset,
+                            "ts_regbeta_if window requires an integer literal or parameter in 2..=252",
+                        )
+                    })?;
+                warmup += d as usize;
+                Number
             }
             op if op.rolling() => {
                 if op == TsProduct && first != Number {
