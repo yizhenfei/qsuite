@@ -1,0 +1,455 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use chrono::{NaiveDateTime, TimeDelta, Utc};
+use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
+use qsuite_store::{
+    DataStore, GcReport, LOCK_FILE, LegacyGcReport, Manifest, StoreError, gc_unreferenced_parquet,
+    preview_unreferenced_parquet, validate_market_manifest,
+};
+
+const HISTORY: &str = "manifest.history";
+const MIN_AGE: Duration = Duration::from_secs(86_400);
+
+fn publish(store: &DataStore, date: &str) -> Manifest {
+    let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, date.parse().unwrap()]).unwrap();
+    store.publish_trading_calendar(&calendar).unwrap()
+}
+
+fn file(store: &DataStore, manifest: &Manifest) -> PathBuf {
+    store
+        .root()
+        .join(&manifest.tables.trading_calendar.as_ref().unwrap().path)
+}
+
+fn set_mtime(path: &Path, seconds: u64) {
+    File::open(path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
+}
+
+fn archive_path(history: &Path, archived: &[u8]) -> PathBuf {
+    fs::read_dir(history)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| fs::read(path).unwrap() == archived)
+        .unwrap()
+}
+
+#[test]
+fn archives_original_bytes_on_every_replacement_with_sortable_utc_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+    let manifest = publish(&store, "1990-12-20");
+    let canonical = fs::read(store.manifest_path()).unwrap();
+    let mut original = canonical.clone();
+    original.extend_from_slice(b" \n\t");
+    fs::write(store.manifest_path(), &original).unwrap();
+    let before = Utc::now();
+    for _ in 0..3 {
+        store
+            .begin_publish()
+            .unwrap()
+            .commit(manifest.clone())
+            .unwrap();
+        assert_eq!(fs::read(store.manifest_path()).unwrap(), canonical);
+    }
+    let after = Utc::now() + TimeDelta::nanoseconds(2);
+
+    let mut paths: Vec<_> = fs::read_dir(root.join(HISTORY))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(paths.len(), 3);
+    let mut timestamps = Vec::new();
+    for (path, bytes) in paths.iter().zip([&original, &canonical, &canonical]) {
+        assert_eq!(path.extension().unwrap(), "json");
+        assert_eq!(&fs::read(path).unwrap(), bytes);
+        let stamp = path.file_stem().unwrap().to_str().unwrap();
+        let time = NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S%.9fZ")
+            .unwrap()
+            .and_utc();
+        assert!((before..=after).contains(&time));
+        timestamps.push(time);
+    }
+    assert!(timestamps.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let report = gc_unreferenced_parquet(root, 2, Duration::ZERO).unwrap();
+    assert_eq!(report.pruned_manifests, 1);
+    assert_eq!(report.deleted_parquet_files, 0);
+    assert!(!paths[0].exists());
+    assert!(paths[1].is_file() && paths[2].is_file());
+}
+
+#[test]
+fn archives_superseded_manifests_and_reclaims_only_expired_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+    let oldest = publish(&store, "1990-12-20");
+    let oldest_bytes = fs::read(store.manifest_path()).unwrap();
+    let history = root.join(HISTORY);
+    assert!(!history.exists());
+    let retained = publish(&store, "1990-12-21");
+    let retained_bytes = fs::read(store.manifest_path()).unwrap();
+    let current = publish(&store, "1990-12-24");
+    let oldest_archive = archive_path(&history, &oldest_bytes);
+    let retained_archive = archive_path(&history, &retained_bytes);
+    set_mtime(&oldest_archive, 20);
+    set_mtime(&retained_archive, 10);
+
+    let oldest_file = file(&store, &oldest);
+    let retained_file = file(&store, &retained);
+    set_mtime(&oldest_file, 10);
+    set_mtime(&retained_file, 10);
+    set_mtime(&file(&store, &current), 10);
+
+    let orphan = root.join("orphan.parquet");
+    let partition_orphan = store.daily_bar_dir().join("orphan.parquet");
+    let recent = store.data_dir().join("recent.parquet");
+    let patch = root.join("patches/year/market/patch.parquet");
+    let note = patch.with_extension("json");
+    fs::create_dir_all(patch.parent().unwrap()).unwrap();
+    for path in [&orphan, &partition_orphan, &recent, &patch, &note] {
+        fs::write(path, b"data").unwrap();
+        set_mtime(path, 10);
+    }
+    File::open(&recent)
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
+    let expired_size = fs::metadata(&oldest_file).unwrap().len();
+    let report = GcReport {
+        deleted_parquet_files: 4,
+        freed_bytes: expired_size + 12,
+        pruned_manifests: 1,
+    };
+    assert_eq!(
+        preview_unreferenced_parquet(root, 1, MIN_AGE).unwrap(),
+        report
+    );
+    assert!(oldest_file.is_file() && oldest_archive.is_file() && orphan.is_file());
+    assert_eq!(gc_unreferenced_parquet(root, 1, MIN_AGE).unwrap(), report);
+    for path in [
+        &oldest_file,
+        &oldest_archive,
+        &orphan,
+        &partition_orphan,
+        &patch,
+    ] {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in [
+        &retained_file,
+        &retained_archive,
+        &recent,
+        &note,
+        &file(&store, &current),
+    ] {
+        assert!(path.is_file(), "{}", path.display());
+    }
+    assert_eq!(validate_market_manifest(root).unwrap(), current);
+    assert_eq!(
+        gc_unreferenced_parquet(root, 1, MIN_AGE).unwrap(),
+        GcReport::default()
+    );
+}
+
+#[test]
+fn invalid_current_manifest_leaves_orphans_and_history_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+    let previous = publish(&store, "1990-12-20");
+    let current = publish(&store, "1990-12-21");
+    let history = root.join(HISTORY);
+    let archived = fs::read_dir(&history)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let archived_bytes = fs::read(&archived).unwrap();
+    let old_file = file(&store, &previous);
+    set_mtime(&old_file, 10);
+    let orphan = store.data_dir().join("orphan.parquet");
+    fs::write(&orphan, b"orphan").unwrap();
+    set_mtime(&orphan, 10);
+    let lock = root.join(LOCK_FILE);
+    fs::remove_file(&lock).unwrap();
+    let manifest_path = store.manifest_path();
+    let current_bytes = fs::read(&manifest_path).unwrap();
+    let current_file = file(&store, &current);
+    let current_file_bytes = fs::read(&current_file).unwrap();
+
+    let assert_closed = || {
+        let before = fs::read(&manifest_path).ok();
+        assert!(validate_market_manifest(root).is_err());
+        assert!(preview_unreferenced_parquet(root, 0, MIN_AGE).is_err());
+        assert!(gc_unreferenced_parquet(root, 0, MIN_AGE).is_err());
+        assert!(store.gc(MIN_AGE).is_err());
+        assert!(!lock.exists());
+        assert_eq!(fs::read_dir(&history).unwrap().count(), 1);
+        assert_eq!(fs::read(&archived).unwrap(), archived_bytes);
+        assert_eq!(fs::read(&manifest_path).ok(), before);
+        assert_eq!(fs::read(&orphan).unwrap(), b"orphan");
+        assert!(old_file.is_file());
+    };
+    fs::remove_file(&manifest_path).unwrap();
+    assert_closed();
+    fs::write(&manifest_path, b"{").unwrap();
+    assert_closed();
+    let mut bad = current.clone();
+    bad.schema_version += 1;
+    fs::write(&manifest_path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    assert_closed();
+    bad = current;
+    let active_entry = bad.tables.trading_calendar.as_mut().unwrap();
+    active_entry.path = format!("data/../{}", active_entry.path);
+    fs::write(&manifest_path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    assert_closed();
+    let mut unknown_table: serde_json::Value = serde_json::from_slice(&current_bytes).unwrap();
+    unknown_table["tables"]["unknown"] = unknown_table["tables"]["trading_calendar"].clone();
+    fs::write(&manifest_path, serde_json::to_vec(&unknown_table).unwrap()).unwrap();
+    assert_closed();
+    fs::write(&manifest_path, current_bytes).unwrap();
+    fs::remove_file(&current_file).unwrap();
+    assert_closed();
+    let mut corrupted = current_file_bytes;
+    corrupted[0] ^= 1;
+    fs::write(&current_file, &corrupted).unwrap();
+    assert_closed();
+    assert_eq!(fs::read(&current_file).unwrap(), corrupted);
+}
+
+#[test]
+fn invalid_histories_are_pruned_and_older_valid_histories_fill_the_retention_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+    let older = publish(&store, "1990-12-20");
+    let older_bytes = fs::read(store.manifest_path()).unwrap();
+    let newer = publish(&store, "1990-12-21");
+    let newer_bytes = fs::read(store.manifest_path()).unwrap();
+    let corrupt = publish(&store, "1990-12-24");
+    let corrupt_bytes = fs::read(store.manifest_path()).unwrap();
+    let current = publish(&store, "1990-12-25");
+    let history = root.join(HISTORY);
+    let older_archive = history.join("legacy-digest.json");
+    fs::rename(archive_path(&history, &older_bytes), &older_archive).unwrap();
+    set_mtime(&older_archive, 10);
+    let newer_archive = archive_path(&history, &newer_bytes);
+    let corrupt_archive = archive_path(&history, &corrupt_bytes);
+    let older_file = file(&store, &older);
+    let newer_file = file(&store, &newer);
+    let corrupt_file = file(&store, &corrupt);
+    let mut corrupt_data = fs::read(&corrupt_file).unwrap();
+    corrupt_data[0] ^= 1;
+    fs::write(&corrupt_file, &corrupt_data).unwrap();
+    for path in [&older_file, &newer_file, &corrupt_file] {
+        set_mtime(path, 10);
+    }
+    let malformed = history.join("99991231T000000.000000000Z.json");
+    fs::write(&malformed, b"{").unwrap();
+    let unsafe_reference = history.join("99991230T000000.000000000Z.json");
+    let mut escaping = older;
+    escaping.tables.trading_calendar.as_mut().unwrap().path = "../outside.parquet".into();
+    fs::write(&unsafe_reference, serde_json::to_vec(&escaping).unwrap()).unwrap();
+    let invalid_path = history.join("99991229T000000.000000000Z.json");
+    escaping.tables.trading_calendar.as_mut().unwrap().path = "data/invalid\0.parquet".into();
+    fs::write(&invalid_path, serde_json::to_vec(&escaping).unwrap()).unwrap();
+
+    let report = GcReport {
+        deleted_parquet_files: 1,
+        freed_bytes: corrupt_data.len() as u64,
+        pruned_manifests: 4,
+    };
+    assert_eq!(
+        preview_unreferenced_parquet(root, 2, MIN_AGE).unwrap(),
+        report
+    );
+    assert!(malformed.is_file() && corrupt_archive.is_file() && corrupt_file.is_file());
+    assert_eq!(gc_unreferenced_parquet(root, 2, MIN_AGE).unwrap(), report);
+    for path in [
+        &malformed,
+        &unsafe_reference,
+        &invalid_path,
+        &corrupt_archive,
+        &corrupt_file,
+    ] {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    for path in [&older_archive, &newer_archive, &older_file, &newer_file] {
+        assert!(path.is_file(), "{}", path.display());
+    }
+    assert_eq!(validate_market_manifest(root).unwrap(), current);
+}
+
+#[test]
+fn legacy_gc_preserves_archives_and_referenced_parquet() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+    let previous = publish(&store, "1990-12-20");
+    let previous_bytes = fs::read(store.manifest_path()).unwrap();
+    let previous_file = file(&store, &previous);
+    let archived_stage = store.staging_dir().join("archived");
+    let staged_file = archived_stage.join("calendar.parquet");
+    fs::create_dir(&archived_stage).unwrap();
+    fs::copy(&previous_file, &staged_file).unwrap();
+    let mut staged = previous.clone();
+    staged.tables.trading_calendar.as_mut().unwrap().path =
+        ".staging/archived/calendar.parquet".into();
+    store.begin_publish().unwrap().commit(staged).unwrap();
+    let staged_bytes = fs::read(store.manifest_path()).unwrap();
+    let current = publish(&store, "1990-12-21");
+    let archive = archive_path(&root.join(HISTORY), &previous_bytes);
+    let staged_archive = archive_path(&root.join(HISTORY), &staged_bytes);
+    let orphan = store.data_dir().join("orphan.parquet");
+    let patch = root.join("patch.parquet");
+    let stale_stage = store.staging_dir().join("stale");
+    fs::write(&orphan, b"orphan").unwrap();
+    fs::write(&patch, b"patch").unwrap();
+    fs::create_dir(&stale_stage).unwrap();
+    for path in [
+        &orphan,
+        &patch,
+        &previous_file,
+        &stale_stage,
+        &archived_stage,
+    ] {
+        set_mtime(path, 10);
+    }
+
+    let report = store.gc(MIN_AGE).unwrap();
+    assert_eq!(
+        report,
+        LegacyGcReport {
+            removed_files: 1,
+            reclaimed_bytes: 6
+        }
+    );
+    assert_eq!(fs::read(&archive).unwrap(), previous_bytes);
+    assert_eq!(fs::read(&staged_archive).unwrap(), staged_bytes);
+    assert!(previous_file.is_file() && patch.is_file());
+    assert!(staged_file.is_file());
+    assert!(!orphan.exists());
+    assert!(!stale_stage.exists());
+    assert_eq!(validate_market_manifest(root).unwrap(), current);
+    assert_eq!(
+        store
+            .begin_publish()
+            .unwrap()
+            .commit(previous.clone())
+            .unwrap(),
+        previous
+    );
+}
+
+#[test]
+fn preview_leaves_a_legacy_store_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+    let current = publish(&store, "1990-12-20");
+    fs::remove_file(root.join(LOCK_FILE)).unwrap();
+    let orphan = store.daily_bar_dir().join("orphan.parquet");
+    fs::write(&orphan, b"orphan").unwrap();
+    set_mtime(&orphan, 10);
+    assert_eq!(validate_market_manifest(root).unwrap(), current);
+    assert_eq!(
+        preview_unreferenced_parquet(root, 5, MIN_AGE)
+            .unwrap()
+            .deleted_parquet_files,
+        1
+    );
+    assert!(!root.join(LOCK_FILE).exists());
+    assert!(!root.join(HISTORY).exists());
+    assert!(orphan.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn sweeps_regular_entries_and_skips_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = DataStore::new(root);
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target.parquet");
+    fs::write(&target, b"outside").unwrap();
+    set_mtime(&target, 10);
+    let previous = publish(&store, "1990-12-20");
+    let current = publish(&store, "1990-12-21");
+
+    let parquet_link = store.data_dir().join("linked.parquet");
+    symlink(&target, &parquet_link).unwrap();
+    let history_link = root.join(HISTORY).join("linked.json");
+    symlink(&target, &history_link).unwrap();
+    fs::remove_dir(store.daily_bar_dir()).unwrap();
+    symlink(outside.path(), store.daily_bar_dir()).unwrap();
+    let linked_root = outside.path().join("linked-market");
+    symlink(root, &linked_root).unwrap();
+    assert!(gc_unreferenced_parquet(&linked_root.join("."), 0, MIN_AGE).is_err());
+    let old_file = file(&store, &previous);
+    set_mtime(&old_file, 10);
+
+    let report = gc_unreferenced_parquet(root, 0, MIN_AGE).unwrap();
+    assert_eq!(report.deleted_parquet_files, 1);
+    assert_eq!(report.pruned_manifests, 1);
+    assert!(parquet_link.is_symlink() && history_link.is_symlink());
+    assert!(store.daily_bar_dir().is_symlink() && target.is_file());
+    assert!(!old_file.exists());
+
+    let active = file(&store, &current);
+    fs::copy(&active, &target).unwrap();
+    fs::remove_file(&active).unwrap();
+    symlink(&target, &active).unwrap();
+    assert!(validate_market_manifest(root).is_err());
+    assert!(gc_unreferenced_parquet(root, 0, MIN_AGE).is_err());
+    assert!(active.is_symlink() && target.is_file());
+}
+
+#[test]
+fn publisher_excludes_gc_in_another_process() {
+    const LOCK_TEST_ROOT: &str = "QSUITE_MARKET_GC_LOCK_TEST_ROOT";
+    if let Some(root) = std::env::var_os(LOCK_TEST_ROOT) {
+        let root = Path::new(&root);
+        assert!(matches!(
+            gc_unreferenced_parquet(root, 0, MIN_AGE),
+            Err(StoreError::LockBusy(_))
+        ));
+        assert!(matches!(
+            preview_unreferenced_parquet(root, 0, MIN_AGE),
+            Err(StoreError::LockBusy(_))
+        ));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let manifest = publish(&store, "1990-12-20");
+    let session = store.begin_publish().unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "publisher_excludes_gc_in_another_process"])
+        .env(LOCK_TEST_ROOT, dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stdout)
+    );
+    drop(session);
+    assert_eq!(validate_market_manifest(dir.path()).unwrap(), manifest);
+    assert_eq!(
+        gc_unreferenced_parquet(dir.path(), 0, MIN_AGE).unwrap(),
+        GcReport::default()
+    );
+}

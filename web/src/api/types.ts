@@ -1,6 +1,6 @@
 export type Decimal = string;
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded';
+export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';
 
 type PathSource = 'cli' | 'env' | 'config' | 'derived';
 
@@ -23,6 +23,9 @@ export interface StorageStatus {
   backup_free_bytes: number | null;
   db_size_bytes: number | null;
   wal_size_bytes: number | null;
+  last_backup_at?: string | null;
+  last_quick_check_at?: string | null;
+  active_alerts?: JsonValue[];
 }
 
 export interface ServiceStatus {
@@ -185,6 +188,12 @@ export interface PricingDiff {
   new_value: string;
 }
 
+export interface PricingEventPayload {
+  before: ModelSchedule[];
+  after: ModelSchedule[];
+  diffs: PricingDiff[];
+}
+
 export interface MaintenanceEvent {
   id: number;
   event_type: string;
@@ -192,11 +201,7 @@ export interface MaintenanceEvent {
   title: string;
   summary: string;
   source_id: number | null;
-  payload: {
-    before: ModelSchedule[];
-    after: ModelSchedule[];
-    diffs: PricingDiff[];
-  };
+  payload: PricingEventPayload | JsonValue;
   resolution_note: string | null;
   created_at: string;
   resolved_at: string | null;

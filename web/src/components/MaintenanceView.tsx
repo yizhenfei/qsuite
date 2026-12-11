@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { api } from '../api/client';
-import type { EventStatus, MaintenanceEvent, ModelSchedule, PriceRates, PricingDiff, TierRule } from '../api/types';
+import type { EventStatus, MaintenanceEvent, ModelSchedule, PriceRates, PricingDiff, PricingEventPayload, TierRule } from '../api/types';
 import {
   Empty, ErrorText, Pagination, dateLabel, decimalText, errorMessage, money, rateFields,
   tierLabel, timeZoneLabel, useQuery, weekdayOrder, weekdays,
@@ -8,7 +8,7 @@ import {
 import type { Notify } from './ui';
 
 const filters = {
-  pending: '待确认', verified: '自动核验', approved: '已生效', rejected: '已驳回', superseded: '已取代', all: '全部',
+  pending: '待确认', verified: '自动核验', approved: '已生效', rejected: '已驳回', superseded: '已取代', resolved: '已解决', all: '全部',
 };
 type Filter = keyof typeof filters;
 const pageSize = 30;
@@ -120,8 +120,13 @@ function DiffValue({ value, diff, schedule, rate }: {
   return value;
 }
 
-function DiffTable({ event }: { event: MaintenanceEvent }) {
-  const { diffs, before, after } = event.payload;
+function isPricingPayload(payload: MaintenanceEvent['payload']): payload is PricingEventPayload {
+  return payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+    && Array.isArray(payload.before) && Array.isArray(payload.after) && Array.isArray(payload.diffs);
+}
+
+function DiffTable({ payload }: { payload: PricingEventPayload }) {
+  const { diffs, before, after } = payload;
   const indexSchedules = (schedules: ModelSchedule[]) => new Map(schedules.map((schedule) => [
     schedule.model, { ...schedule, override_rules: canonicalRules(schedule) },
   ]));
@@ -204,23 +209,33 @@ export default function MaintenanceView({ refreshStatus, notify }: { refreshStat
       {!items.length && <div className="surface"><Empty>
         {events.loading ? '正在加载事件…' : events.error ? '维护事件暂不可用' : '暂无事件'}
       </Empty></div>}
-      {items.map((event) => (
-        <article className="surface event-card" key={event.id} aria-busy={resolving === event.id}>
-          <header className="event-header">
-            <div className="event-title">
-              <span className="mono muted">#{event.id}</span><h2>{event.title}</h2>
-              <time className="mono muted" title={event.created_at} dateTime={event.created_at}>{dateLabel(event.created_at)}</time>
-            </div>
-            {event.status === 'pending' ? (
-              <div className="row-buttons">
-                <button type="button" className="button muted" disabled={resolving !== undefined} onClick={() => void resolve(event.id, 'reject')}>驳回</button>
-                <button type="button" className="button success" disabled={resolving !== undefined} onClick={() => void resolve(event.id, 'approve')}>确认生效</button>
+      {items.map((event) => {
+        const isPricingChange = event.event_type === 'pricing_change';
+        const pricingPayload = isPricingChange && isPricingPayload(event.payload) ? event.payload : undefined;
+        const resolutionNote = !isPricingChange && event.event_type !== 'pricing_check' && event.resolution_note;
+        return (
+          <article className="surface event-card" key={event.id} aria-busy={resolving === event.id}>
+            <header className="event-header">
+              <div className="event-title">
+                <span className="mono muted">#{event.id}</span><h2>{event.title}</h2>
+                <time className="mono muted" title={event.created_at} dateTime={event.created_at}>{dateLabel(event.created_at)}</time>
               </div>
-            ) : event.status === 'verified' ? <span className="green">自动核验 · 无需确认</span> : <span className="muted">{filters[event.status]}</span>}
-          </header>
-          {event.payload.diffs.length ? <DiffTable event={event} /> : <div className="event-summary muted">{event.summary}</div>}
-        </article>
-      ))}
+              {isPricingChange && event.status === 'pending' ? (
+                <div className="row-buttons">
+                  <button type="button" className="button muted" disabled={resolving !== undefined} onClick={() => void resolve(event.id, 'reject')}>驳回</button>
+                  <button type="button" className="button success" disabled={resolving !== undefined} onClick={() => void resolve(event.id, 'approve')}>确认生效</button>
+                </div>
+              ) : event.status === 'verified' ? <span className="green">自动核验 · 无需确认</span> : <span className="muted">{filters[event.status]}</span>}
+            </header>
+            {pricingPayload?.diffs.length ? <DiffTable payload={pricingPayload} /> : (
+              <div className="event-summary muted">
+                {event.summary}
+                {resolutionNote && <div>{resolutionNote}</div>}
+              </div>
+            )}
+          </article>
+        );
+      })}
       <Pagination page={page} hasNext={(events.data?.length ?? 0) > pageSize} onChange={setPage} />
     </section>
   );

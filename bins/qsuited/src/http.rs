@@ -8,14 +8,15 @@ use axum::{
 use chrono::{DateTime, Utc};
 use qsuite_jobs::{
     CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, ServiceStatus,
-    SubmitMiningJobRequest,
+    SubmitMiningJobRequest, maintenance::maintenance_timestamps,
 };
 use qsuite_pricing::ModelPriceSchedule;
-use qsuite_storage::{StorageLayout, fs::disk_usage};
+use qsuite_storage::fs::disk_usage;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::ErrorKind,
     path::{Path as FsPath, PathBuf},
 };
 use tower::ServiceExt as _;
@@ -101,7 +102,7 @@ impl From<JobsError> for ApiError {
             | JobsError::Json(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
         let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
-            eprintln!("qsuited API: {error}");
+            tracing::error!(%error, "API request failed");
             "internal service error".into()
         } else {
             error.to_string()
@@ -169,7 +170,7 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| {
-            eprintln!("qsuited API task: {error}");
+            tracing::error!(%error, "API task failed");
             ApiError(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
@@ -248,17 +249,20 @@ async fn status(State(manager): State<JobManager>) -> Result<impl IntoResponse, 
         blocking(move || {
             Ok(StatusResponse {
                 service: manager.status()?,
-                storage: storage_status(manager.layout()),
+                storage: storage_status(&manager)?,
             })
         })
         .await?,
     ))
 }
 
-fn storage_status(layout: &StorageLayout) -> Value {
+fn storage_status(manager: &JobManager) -> qsuite_jobs::Result<Value> {
+    let layout = manager.layout();
     let probe_disk = |path: &FsPath| {
         disk_usage(path)
-            .inspect_err(|error| eprintln!("qsuited warning: {error}"))
+            .inspect_err(
+                |error| tracing::warn!(path = %path.display(), %error, "disk probe failed"),
+            )
             .ok()
     };
     let home_disk = probe_disk(&layout.home_dir);
@@ -266,8 +270,9 @@ fn storage_status(layout: &StorageLayout) -> Value {
     let db_path = layout.db_path();
     let mut wal_path = db_path.as_os_str().to_owned();
     wal_path.push("-wal");
+    let timestamps = maintenance_timestamps(layout);
 
-    json!({
+    Ok(json!({
         "home_dir": layout.home_dir.to_string_lossy(),
         "home_source": layout.home_source,
         "market_dir": layout.market_dir().to_string_lossy(),
@@ -284,21 +289,24 @@ fn storage_status(layout: &StorageLayout) -> Value {
         "home_free_bytes": home_disk.map(|disk| disk.free_bytes),
         "home_free_percent": home_disk.map(|disk| disk.free_percent),
         "backup_free_bytes": backup_disk.map(|disk| disk.free_bytes),
-        "db_size_bytes": file_size(&db_path),
-        "wal_size_bytes": file_size(FsPath::new(&wal_path)),
-    })
+        "backup_free_percent": backup_disk.map(|disk| disk.free_percent),
+        "db_size_bytes": file_size(&db_path, None),
+        "wal_size_bytes": file_size(FsPath::new(&wal_path), Some(0)),
+        "last_backup_at": timestamps.last_backup_at,
+        "last_quick_check_at": timestamps.last_quick_check_at,
+        "active_alerts": manager.store().active_storage_alerts()?,
+    }))
 }
 
-fn file_size(path: &FsPath) -> Option<u64> {
-    fs::metadata(path)
-        .inspect_err(|error| {
-            eprintln!(
-                "qsuited warning: could not read size of {}: {error}",
-                path.display()
-            );
-        })
-        .ok()
-        .map(|metadata| metadata.len())
+fn file_size(path: &FsPath, missing: Option<u64>) -> Option<u64> {
+    match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.len()),
+        Err(error) if error.kind() == ErrorKind::NotFound => missing,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not read file size");
+            None
+        }
+    }
 }
 
 async fn list_jobs(

@@ -10,7 +10,8 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use qsuite_core::{CALENDAR_START_DATE, TradeDate, TradingCalendar};
 use qsuite_store::{
-    CURRENT_SCHEMA_VERSION, DataStore, HASH_PREFIX_LEN, StoreError, read_trading_calendar_parquet,
+    CURRENT_SCHEMA_VERSION, DataStore, HASH_PREFIX_LEN, StoreError, gc_unreferenced_parquet,
+    read_trading_calendar_parquet,
 };
 
 struct TempRoot {
@@ -150,13 +151,13 @@ fn route_b_atomic_abort_preservation_and_gc() {
     assert_eq!(store.verify_trading_calendar().unwrap(), c2);
 
     // Age gate protects recent unreferenced files; zero min_age reclaims v1 immediately.
-    let skipped = store.gc(Duration::from_secs(3600)).unwrap();
-    assert_eq!(skipped.removed_files, 0);
+    let skipped = gc_unreferenced_parquet(store.root(), 0, Duration::from_secs(3600)).unwrap();
+    assert_eq!(skipped.deleted_parquet_files, 0);
     assert!(tmp.path().join(&p1_rel).is_file());
 
-    let cleaned = store.gc(Duration::ZERO).unwrap();
-    assert_eq!(cleaned.removed_files, 1);
-    assert!(cleaned.reclaimed_bytes > 0);
+    let cleaned = gc_unreferenced_parquet(store.root(), 0, Duration::ZERO).unwrap();
+    assert_eq!(cleaned.deleted_parquet_files, 1);
+    assert!(cleaned.freed_bytes > 0);
     assert!(!tmp.path().join(&p1_rel).exists());
     assert!(tmp.path().join(&p2_rel).is_file());
     assert_eq!(store.verify_trading_calendar().unwrap(), c2);

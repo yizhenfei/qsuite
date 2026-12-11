@@ -12,7 +12,7 @@ use rusqlite::{
     Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeStruct};
 use std::{
     fs,
     io::{self, ErrorKind},
@@ -23,12 +23,20 @@ use std::{
 };
 
 const NAMESPACE: &str = "jobs";
-pub const JOBS_MIGRATIONS: &[Migration] = &[Migration {
-    namespace: NAMESPACE,
-    version: 1,
-    name: "init_jobs",
-    sql: include_str!("schema.sql"),
-}];
+pub const JOBS_MIGRATIONS: &[Migration] = &[
+    Migration {
+        namespace: NAMESPACE,
+        version: 1,
+        name: "init_jobs",
+        sql: include_str!("schema.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 2,
+        name: "storage_alerts",
+        sql: include_str!("storage_alerts.sql"),
+    },
+];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
 
@@ -39,6 +47,12 @@ pub struct Store {
     writer: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
     reader_available: Condvar,
+}
+
+pub(crate) struct TerminalJobLog {
+    pub id: i64,
+    pub path: PathBuf,
+    pub finished_at: Option<String>,
 }
 
 struct Reader<'a> {
@@ -246,14 +260,30 @@ pub struct MaintenanceEvent {
     pub payload: EventPayload,
     pub resolution_note: Option<String>,
     pub created_at: String,
+    pub updated_at: String,
     pub resolved_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct EventPayload {
     pub before: Vec<ModelPriceSchedule>,
     pub after: Vec<ModelPriceSchedule>,
     pub diffs: Vec<PricingDiffItem>,
+    #[serde(skip)]
+    pub storage: Option<serde_json::Value>,
+}
+
+impl Serialize for EventPayload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if let Some(storage) = &self.storage {
+            return storage.serialize(serializer);
+        }
+        let mut pricing = serializer.serialize_struct("EventPayload", 3)?;
+        pricing.serialize_field("before", &self.before)?;
+        pricing.serialize_field("after", &self.after)?;
+        pricing.serialize_field("diffs", &self.diffs)?;
+        pricing.end()
+    }
 }
 
 pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
@@ -388,6 +418,13 @@ fn model_row(row: &Row<'_>) -> rusqlite::Result<ModelPricing> {
 }
 
 fn event_row(row: &Row<'_>) -> rusqlite::Result<MaintenanceEvent> {
+    let is_storage_alert: bool = row.get("is_storage_alert")?;
+    let created_at: String = row.get("created_at")?;
+    let resolved_at: Option<String> = row.get("resolved_at")?;
+    let updated_at = row
+        .get::<_, Option<String>>("updated_at")?
+        .or_else(|| resolved_at.clone())
+        .unwrap_or_else(|| created_at.clone());
     Ok(MaintenanceEvent {
         id: row.get("id")?,
         event_type: row.get("event_type")?,
@@ -395,10 +432,18 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<MaintenanceEvent> {
         title: row.get("title")?,
         summary: row.get("summary")?,
         source_id: row.get("source_id")?,
-        payload: json_field(row, "payload_json")?,
+        payload: if is_storage_alert {
+            EventPayload {
+                storage: Some(json_field(row, "payload_json")?),
+                ..EventPayload::default()
+            }
+        } else {
+            json_field(row, "payload_json")?
+        },
         resolution_note: row.get("resolution_note")?,
-        created_at: row.get("created_at")?,
-        resolved_at: row.get("resolved_at")?,
+        created_at,
+        updated_at,
+        resolved_at,
     })
 }
 
@@ -742,13 +787,13 @@ impl Store {
             .collect()
     }
 
-    pub(crate) fn recover_running_jobs(&self) -> Result<Vec<PathBuf>> {
+    pub(crate) fn recover_running_jobs(&self) -> Result<Vec<(i64, PathBuf)>> {
         self.write(move |tx| {
             let paths = many(
                 tx,
-                "SELECT log_path FROM jobs WHERE status = 'running'",
+                "SELECT id, log_path FROM jobs WHERE status = 'running'",
                 [],
-                |row| Ok(PathBuf::from(row.get::<_, String>(0)?)),
+                |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
             )?;
             tx.execute("UPDATE jobs SET status = 'queued', current_pid = NULL, updated_at = ?1 WHERE status = 'running'", [now()])?;
             Ok(paths)
@@ -930,6 +975,22 @@ impl Store {
 
     pub(crate) fn execution_state(&self, id: i64) -> Result<Job> {
         find_job(&self.read(), id)
+    }
+
+    pub(crate) fn terminal_job_logs(&self) -> Result<Vec<TerminalJobLog>> {
+        many(
+            &self.read(),
+            "SELECT id, log_path, finished_at FROM jobs
+             WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY id",
+            [],
+            |row| {
+                Ok(TerminalJobLog {
+                    id: row.get(0)?,
+                    path: PathBuf::from(row.get::<_, String>(1)?),
+                    finished_at: row.get(2)?,
+                })
+            },
+        )
     }
 
     pub fn metrics(
@@ -1127,12 +1188,63 @@ impl Store {
                 )
             };
             tx.execute("INSERT INTO maintenance_events(event_type, status, title, summary, source_id,
-                payload_json, created_at, resolved_at) VALUES (?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN ?7 END)",
+                payload_json, created_at, updated_at, resolved_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?7,CASE WHEN ?8 THEN ?7 END)",
                 params![event_type, status, title, summary, source.id,
-                    serde_json::to_string(&EventPayload { before, after, diffs })?, checked_at, verified])?;
+                    serde_json::to_string(&EventPayload { before, after, diffs, storage: None })?, checked_at, verified])?;
             let event = find_event(tx, tx.last_insert_rowid())?;
             Ok(event)
         })
+    }
+
+    pub fn upsert_storage_alert(
+        &self,
+        event_type: &str,
+        title: &str,
+        summary: &str,
+        payload_json: &str,
+    ) -> Result<()> {
+        if event_type.trim().is_empty() {
+            return Err(JobsError::Invalid("storage alert type is required".into()));
+        }
+        serde_json::from_str::<serde_json::Value>(payload_json)?;
+        let [event_type, title, summary, payload_json] =
+            [event_type, title, summary, payload_json].map(str::to_owned);
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT INTO maintenance_events(event_type, status, title, summary, payload_json,
+                    created_at, updated_at, is_storage_alert)
+                 VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?5, 1)
+                 ON CONFLICT(event_type) WHERE is_storage_alert = 1 AND status = 'pending'
+                 DO UPDATE SET title = excluded.title, summary = excluded.summary,
+                    payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                params![event_type, title, summary, payload_json, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn resolve_storage_alert(&self, event_type: &str, resolution_note: &str) -> Result<()> {
+        let event_type = event_type.to_owned();
+        let resolution_note = resolution_note.to_owned();
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE maintenance_events SET status = 'resolved', resolution_note = ?2,
+                    resolved_at = ?3, updated_at = ?3
+                 WHERE event_type = ?1 AND is_storage_alert = 1 AND status = 'pending'",
+                params![event_type, resolution_note, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn active_storage_alerts(&self) -> Result<Vec<MaintenanceEvent>> {
+        many(
+            &self.read(),
+            "SELECT * FROM maintenance_events WHERE is_storage_alert = 1 AND status = 'pending'
+             ORDER BY updated_at DESC, id DESC",
+            [],
+            event_row,
+        )
     }
 
     pub fn list_events(
@@ -1142,7 +1254,15 @@ impl Store {
         offset: u64,
     ) -> Result<Vec<MaintenanceEvent>> {
         if status.is_some_and(|value| {
-            !["pending", "verified", "approved", "rejected", "superseded"].contains(&value)
+            ![
+                "pending",
+                "verified",
+                "approved",
+                "rejected",
+                "superseded",
+                "resolved",
+            ]
+            .contains(&value)
         }) {
             return Err(JobsError::Invalid(
                 "invalid maintenance event status".into(),
@@ -1181,11 +1301,17 @@ impl Store {
                     "maintenance event is already resolved".into(),
                 ));
             }
+            if event.payload.storage.is_some() {
+                return Err(JobsError::Conflict(
+                    "storage alerts resolve automatically".into(),
+                ));
+            }
             if approve {
                 apply_event(tx, &event)?;
             }
             tx.execute(
-                "UPDATE maintenance_events SET status = ?2, resolved_at = ?3 WHERE id = ?1",
+                "UPDATE maintenance_events SET status = ?2, resolved_at = ?3, updated_at = ?3
+                 WHERE id = ?1",
                 params![id, if approve { "approved" } else { "rejected" }, now()],
             )?;
             let event = find_event(tx, id)?;
@@ -1282,7 +1408,7 @@ fn source_schedules(db: &Connection, id: i64) -> Result<Vec<ModelPriceSchedule>>
 }
 
 fn supersede_pending(tx: &Transaction<'_>, source_id: i64, note: &str) -> Result<()> {
-    tx.execute("UPDATE maintenance_events SET status = 'superseded', resolved_at = ?2, resolution_note = ?3
+    tx.execute("UPDATE maintenance_events SET status = 'superseded', resolved_at = ?2, updated_at = ?2, resolution_note = ?3
         WHERE source_id = ?1 AND status = 'pending'", params![source_id, now(), note])?;
     Ok(())
 }

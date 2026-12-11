@@ -8,10 +8,12 @@ use std::{net::SocketAddr, path::PathBuf};
 #[derive(Parser)]
 #[command(version, about = "Run the QSuite job scheduler and web API")]
 pub struct Args {
-    #[arg(long)]
+    #[arg(long, global = true)]
     config: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     home: Option<PathBuf>,
+    #[command(subcommand)]
+    pub storage: Option<crate::storage_cli::Command>,
     #[arg(long)]
     bind: Option<SocketAddr>,
     #[arg(long)]

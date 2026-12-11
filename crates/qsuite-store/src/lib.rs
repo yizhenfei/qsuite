@@ -3,6 +3,7 @@
 mod calendar;
 mod error;
 mod manifest;
+mod market_gc;
 mod store;
 
 pub use calendar::{
@@ -14,8 +15,11 @@ pub use manifest::{
     CURRENT_SCHEMA_VERSION, DailyBarManifest, HASH_PREFIX_LEN, Manifest, ManifestTables,
     TableEntry, YearPartition, hash_and_size_file, immutable_rel_path,
 };
+pub use market_gc::{
+    GcReport, gc_unreferenced_parquet, preview_unreferenced_parquet, validate_market_manifest,
+};
 pub use store::{
-    DAILY_BAR_DIR, DATA_DIR, DataStore, GcReport, LOCK_FILE, LOGS_DIR, MANIFEST_FILE,
+    DAILY_BAR_DIR, DATA_DIR, DataStore, LOCK_FILE, LOGS_DIR, LegacyGcReport, MANIFEST_FILE,
     PublishSession, RAW_DIR, STAGING_DIR, SnapshotTables,
 };
 

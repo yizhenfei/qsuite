@@ -136,15 +136,26 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
     let status = run(&["status"]);
     assert!(status.contains("trading_calendar: path="));
     assert!(status.contains("raw_cache: payloads=3 meta=3 total_bytes="));
+    let prior_calendar = store
+        .read_manifest()
+        .unwrap()
+        .tables
+        .trading_calendar
+        .unwrap();
+    let prior_calendar_path = store.root().join(prior_calendar.path);
     assert!(
         run(&["build", "--only", "calendar", "--until", "1990-12-20"])
             .contains("latest_trade_date=1990-12-20 rows=2")
     );
+    let orphan = store.data_dir().join("orphan.parquet");
+    fs::copy(&prior_calendar_path, &orphan).unwrap();
     assert!(
         run(&["gc", "--min-age-secs", "0"])
             .split_whitespace()
             .any(|s| s == "removed_files=1")
     );
+    assert!(!orphan.exists());
+    assert!(prior_calendar_path.is_file());
     let sync_out = run(&["sync", "--only", "calendar", "--until", "1990-12-21"]);
     assert!(sync_out.contains("fetched=2 skipped_frozen=1 rows=3 latest_trade_date=1990-12-21"));
     assert!(!sync_out.contains("calendar/sina_klc_td_sh.txt"));

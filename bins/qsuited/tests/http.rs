@@ -3,10 +3,11 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
-use qsuite_jobs::{JobManager, JobsConfig};
+use chrono::{DateTime, TimeDelta, Utc};
+use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{ParserLlmConfig, default_deepseek_schedules};
-use qsuite_storage::{PathSource, StorageLayout};
+use qsuite_storage::{PathSource, StorageLayout, StorageSettings};
 use qsuited::http::build_router;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
@@ -269,6 +270,9 @@ async fn status_reports_storage_even_when_a_disk_probe_fails() {
     assert!(storage["backup_free_bytes"].as_u64().is_some());
     assert!(storage["db_size_bytes"].as_u64().unwrap() > 0);
     assert!(storage["wal_size_bytes"].as_u64().is_some());
+    assert_eq!(storage.get("last_backup_at"), Some(&Value::Null));
+    assert_eq!(storage.get("last_quick_check_at"), Some(&Value::Null));
+    assert_eq!(storage["active_alerts"], json!([]));
 
     fs::rename(
         &layout.backup_dir,
@@ -281,6 +285,84 @@ async fn status_reports_storage_even_when_a_disk_probe_fails() {
     assert_eq!(storage.get("backup_free_bytes"), Some(&Value::Null));
     assert!(storage["home_free_bytes"].as_u64().is_some());
     assert!(storage["db_size_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn status_reports_manual_backups_and_pending_storage_alerts() {
+    let (dir, manager, router) = fixture(None, None);
+    let now = "2026-12-06T19:15:00Z".parse::<DateTime<Utc>>().unwrap();
+    let destination = dir.path().join("manual.db");
+    backup_now(
+        manager.layout(),
+        &StorageSettings::default(),
+        now,
+        Some(&destination),
+    )
+    .unwrap();
+    manager
+        .store()
+        .upsert_storage_alert(
+            "disk_low_space",
+            "Low disk space",
+            "Backup volume is below the threshold",
+            r#"{"free_bytes":12}"#,
+        )
+        .unwrap();
+
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["storage"]["last_backup_at"], json!(now));
+    assert_eq!(status["pending_maintenance_events"], 1);
+    let active = status["storage"]["active_alerts"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["event_type"], "disk_low_space");
+    assert_eq!(active[0]["status"], "pending");
+
+    manager
+        .store()
+        .resolve_storage_alert("disk_low_space", "Backup volume recovered")
+        .unwrap();
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["pending_maintenance_events"], 0);
+    assert_eq!(status["storage"]["active_alerts"], json!([]));
+}
+
+#[tokio::test]
+async fn archived_gzip_logs_preserve_http_byte_offsets() {
+    let (_dir, manager, router) = fixture(None, None);
+    let job_id = submit(&router).await;
+    let cancelled = manager.cancel_job(job_id).unwrap();
+    let finished_at = cancelled
+        .finished_at
+        .unwrap()
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    let log_path = manager.layout().job_log_path(job_id);
+    let content = "first\n终态日志\nlast\n";
+    fs::write(&log_path, content).unwrap();
+    let url = format!("/api/jobs/{job_id}/logs");
+    let before = get(&router, &format!("{url}?offset=6&limit=2")).await;
+
+    let report = maintain_job_logs(
+        manager.store(),
+        &StorageSettings::default(),
+        finished_at + TimeDelta::days(4),
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.compressed_logs, 1);
+    assert!(report.failures.is_empty());
+    assert!(!log_path.exists());
+    assert!(log_path.with_extension("log.gz").is_file());
+    let after = get(&router, &format!("{url}?offset=6&limit=2")).await;
+    assert_eq!(after, before);
+    assert_eq!(after["content"], "终");
+    assert_eq!(after["offset"], 6);
+    assert_eq!(after["next_offset"], 9);
+    assert_eq!(after["file_size"], content.len());
+    assert_eq!(after["eof"], false);
+    let tail = get(&router, &format!("{url}?offset=9")).await;
+    assert_eq!(tail["content"], "态日志\nlast\n");
+    assert_eq!(tail["eof"], true);
 }
 
 #[tokio::test]

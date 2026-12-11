@@ -10,8 +10,8 @@ use qsuite_core::{
     SettlementCycle, TradingCalendar,
 };
 use qsuite_store::{
-    COL_TICK_SIZE, DataStore, StoreError, read_security_info_parquet, write_security_info_parquet,
-    write_trading_calendar_parquet,
+    COL_TICK_SIZE, DataStore, StoreError, gc_unreferenced_parquet, read_security_info_parquet,
+    write_security_info_parquet, write_trading_calendar_parquet,
 };
 
 struct TempDir(PathBuf);
@@ -183,7 +183,8 @@ fn publish_read_verify_tamper_and_gc() {
     let active = dir.0.join(updated.tables.security_info.unwrap().path);
     assert_ne!(active, old_path);
     assert!(old_path.is_file());
-    assert_eq!(store.gc(Duration::ZERO).unwrap().removed_files, 1);
+    let report = gc_unreferenced_parquet(store.root(), 0, Duration::ZERO).unwrap();
+    assert_eq!(report.deleted_parquet_files, 1);
     assert!(!old_path.exists());
     assert_eq!(store.verify_security_info().unwrap(), rows);
     let calendar_path = dir.0.join(original.tables.trading_calendar.unwrap().path);

@@ -1,6 +1,8 @@
 use crate::{
     Job, JobStatus, JobsConfig, JobsError, MaintenanceEvent, Result, RoundMetrics, Store,
-    SubmitMiningJobRequest, store::timestamp,
+    SubmitMiningJobRequest,
+    job_logs::{self, RollingLog},
+    store::timestamp,
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
@@ -16,15 +18,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    io::Write,
     path::Path,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 use tokio::{
-    fs::{File, OpenOptions},
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::{Notify, watch},
     task::JoinSet,
@@ -33,6 +33,7 @@ use tokio::{
 
 const FETCH_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_KEY_ENV: &str = "QSUITE_DEEPSEEK_APIKEY";
+const CHILD_LOG_DRAIN_IDLE: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub struct JobManager {
@@ -129,8 +130,21 @@ impl WaveCommand {
     }
 }
 
+async fn write_child_log(log: &RollingLog, wave: &WaveCommand, text: &str) -> Result<()> {
+    let mut line = wave.scrub(text.to_owned());
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    log.write(line).await
+}
+
 impl JobManager {
     pub fn new(cfg: JobsConfig) -> Result<Self> {
+        if cfg.storage.job_log_max_bytes == 0 {
+            return Err(JobsError::Invalid(
+                "job_log_max_bytes must be positive".into(),
+            ));
+        }
         if cfg.max_concurrent_jobs == 0 || cfg.retry_backoff_secs.is_empty() {
             return Err(JobsError::Invalid(
                 "scheduler needs a positive concurrency limit and at least one retry delay".into(),
@@ -264,19 +278,18 @@ impl JobManager {
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
         let paths = self.store().recover_running_jobs()?;
-        for path in &paths {
-            let logged = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut file| {
-                    writeln!(file, "[qsuited] Daemon restart: requeued job for recovery")
-                });
-            if let Err(error) = logged {
-                eprintln!(
-                    "qsuited could not log recovery for {}: {error}",
-                    path.display()
-                );
+        for (id, path) in &paths {
+            let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
+            if let Err(error) = log.write_if(
+                b"[qsuited] Daemon restart: requeued job for recovery\n",
+                || {
+                    Ok(matches!(
+                        self.store().execution_state(*id)?.status,
+                        JobStatus::Queued | JobStatus::Running
+                    ))
+                },
+            ) {
+                tracing::warn!(job_id = id, path = %path.display(), %error, "could not log job recovery");
             }
         }
         if !paths.is_empty() {
@@ -286,47 +299,11 @@ impl JobManager {
     }
 
     pub async fn read_logs(&self, job_id: i64, offset: u64, limit: u64) -> Result<LogChunk> {
-        let job = self.execution_state(job_id).await?;
-        let mut file = match File::open(job.log_path).await {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(LogChunk {
-                    content: String::new(),
-                    offset: 0,
-                    next_offset: 0,
-                    file_size: 0,
-                    eof: true,
-                });
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let file_size = file.metadata().await?.len();
-        let offset = offset.min(file_size);
-        let length = limit.min(256 * 1024).min(file_size - offset);
-        file.seek(std::io::SeekFrom::Start(offset)).await?;
-        let mut bytes = Vec::new();
-        if length > 0 {
-            file.take((length + 3).min(file_size - offset))
-                .read_to_end(&mut bytes)
-                .await?;
-            let mut end = (length as usize).min(bytes.len());
-            if let Err(error) = std::str::from_utf8(&bytes[..end])
-                && error.error_len().is_none()
-            {
-                while end < bytes.len() && bytes[end] & 0b1100_0000 == 0b1000_0000 {
-                    end += 1;
-                }
-            }
-            bytes.truncate(end);
-        }
-        let next_offset = offset + bytes.len() as u64;
-        Ok(LogChunk {
-            content: String::from_utf8_lossy(&bytes).into_owned(),
-            offset,
-            next_offset,
-            file_size,
-            eof: next_offset >= file_size,
+        self.blocking(move |manager| {
+            let job = manager.store().execution_state(job_id)?;
+            job_logs::read_logs(&job.log_path, offset, limit)
         })
+        .await
     }
 
     pub async fn run_scheduler(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
@@ -375,11 +352,7 @@ impl JobManager {
     async fn run_job_inner(&self, claimed: Job, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let mut cancellation = self.inner.cancellation.subscribe();
         let id = claimed.id;
-        let mut log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&claimed.log_path)
-            .await?;
+        let log = RollingLog::new(claimed.log_path, self.inner.cfg.storage.job_log_max_bytes);
         loop {
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
@@ -397,15 +370,9 @@ impl JobManager {
                 "[qsuited] {:?} {:?}\n",
                 self.inner.cfg.qfactor_bin, wave.log_args
             ));
-            log.write_all(line.as_bytes()).await?;
+            log.write(line).await?;
             let exit = self
-                .run_wave(
-                    &job,
-                    &wave,
-                    &mut log,
-                    shutdown.clone(),
-                    cancellation.clone(),
-                )
+                .run_wave(&job, &wave, &log, shutdown.clone(), cancellation.clone())
                 .await?;
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
@@ -432,7 +399,7 @@ impl JobManager {
             };
             let delays = &self.inner.cfg.retry_backoff_secs;
             let delay = delays[failures.saturating_sub(1).min((delays.len() - 1) as u64) as usize];
-            log.write_all(format!("[qsuited] {message}; retrying in {delay}s\n").as_bytes())
+            log.write(format!("[qsuited] {message}; retrying in {delay}s\n"))
                 .await?;
             tokio::select! {
                 _ = sleep(Duration::from_secs(delay)) => {}
@@ -510,14 +477,14 @@ impl JobManager {
         &self,
         job: &Job,
         wave: &WaveCommand,
-        log: &mut File,
+        log: &RollingLog,
         mut shutdown: watch::Receiver<bool>,
         mut cancellation: watch::Receiver<()>,
     ) -> Result<WaveExit> {
         let mut child = Command::new(&self.inner.cfg.qfactor_bin)
             .args(&wave.args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
@@ -527,8 +494,11 @@ impl JobManager {
         self.blocking(move |manager| manager.store().set_pid(id, pid))
             .await?;
         let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         let mut bytes = Vec::new();
+        let mut stdout_bytes = Vec::new();
         let mut stderr_open = true;
+        let mut stdout_open = true;
         let mut exited: Option<(ExitStatus, Instant)> = None;
         let mut deadline = None;
         let mut failure = None;
@@ -539,22 +509,19 @@ impl JobManager {
                 signalled = true;
             }
             loop {
-                if let Some((status, _)) = exited && !stderr_open {
+                if let Some((status, _)) = exited && !stderr_open && !stdout_open {
                     return failure.take().map_or(Ok(WaveExit { status, interrupted: signalled }), Err);
                 }
                 tokio::select! {
                     result = stderr.read_until(b'\n', &mut bytes), if stderr_open => {
                         if result? == 0 {
                             stderr_open = false;
-                            continue;
+                            if bytes.is_empty() {
+                                continue;
+                            }
                         }
                         let text = String::from_utf8_lossy(&bytes);
-                        let line = wave.scrub(text.to_string());
-                        log.write_all(line.as_bytes()).await?;
-                        if !line.ends_with('\n') {
-                            log.write_all(b"\n").await?;
-                        }
-                        log.flush().await?;
+                        write_child_log(log, wave, &text).await?;
                         let mut stop = false;
                         if failure.is_none() {
                             let at = exited.map(|(_, at)| at).unwrap_or_else(Instant::now);
@@ -565,16 +532,32 @@ impl JobManager {
                             }
                         }
                         bytes.clear();
+                        if exited.is_some() {
+                            deadline = Some(Instant::now() + CHILD_LOG_DRAIN_IDLE);
+                        }
                         if (stop || failure.is_some()) && !signalled && exited.is_none() {
                             deadline = Some(self.signal_child(&mut child).await);
                             signalled = true;
+                        }
+                    }
+                    result = stdout.read_until(b'\n', &mut stdout_bytes), if stdout_open => {
+                        if result? == 0 {
+                            stdout_open = false;
+                            if stdout_bytes.is_empty() {
+                                continue;
+                            }
+                        }
+                        write_child_log(log, wave, &String::from_utf8_lossy(&stdout_bytes)).await?;
+                        stdout_bytes.clear();
+                        if exited.is_some() {
+                            deadline = Some(Instant::now() + CHILD_LOG_DRAIN_IDLE);
                         }
                     }
                     result = child.wait(), if exited.is_none() => {
                         let status = result?;
                         let at = Instant::now();
                         exited = Some((status, at));
-                        deadline = Some(at + Duration::from_millis(250));
+                        deadline = Some(at + CHILD_LOG_DRAIN_IDLE);
                     }
                     _ = shutdown_requested(&mut shutdown), if !signalled && exited.is_none() => {
                         deadline = Some(self.signal_child(&mut child).await);
@@ -588,7 +571,13 @@ impl JobManager {
                     }
                     _ = wait_deadline(deadline), if deadline.is_some() => {
                         if exited.is_some() {
+                            for pending in [&bytes, &stdout_bytes] {
+                                if !pending.is_empty() {
+                                    write_child_log(log, wave, &String::from_utf8_lossy(pending)).await?;
+                                }
+                            }
                             stderr_open = false;
+                            stdout_open = false;
                         } else {
                             child.kill().await?;
                         }

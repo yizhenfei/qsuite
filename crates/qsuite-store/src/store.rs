@@ -1,8 +1,7 @@
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::Utc;
 use qsuite_core::{
@@ -21,6 +20,9 @@ use crate::industry::*;
 use crate::manifest::{
     CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, TableEntry, hash_and_size_file,
     immutable_rel_path,
+};
+use crate::market_gc::{
+    archive_previous_manifest, gc_legacy, optional_metadata, validate_publish_references,
 };
 use qsuite_core::SecurityIndustry;
 use qsuite_core::{IndexConstituent, IndexDailyBar};
@@ -46,13 +48,12 @@ pub const DAILY_BAR_DIR: &str = "data/daily_bar";
 pub const RAW_DIR: &str = "raw";
 pub const LOGS_DIR: &str = "logs";
 pub const STAGING_DIR: &str = ".staging";
-const PARQUET_EXT: &str = "parquet";
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Summary of files reclaimed by [`DataStore::gc`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GcReport {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LegacyGcReport {
     pub removed_files: usize,
     pub reclaimed_bytes: u64,
 }
@@ -63,12 +64,12 @@ pub struct DataStore {
     root: PathBuf,
 }
 
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     File::open(dir)?.sync_all()?;
     Ok(())
 }
 
-fn verify_file_integrity(
+pub(crate) fn verify_file_integrity(
     root: &Path,
     rel_path: &str,
     expected_size: u64,
@@ -93,45 +94,6 @@ fn verify_file_integrity(
             path: rel_path.to_owned(),
             detail: format!("sha256 {actual_sha256} != expected {expected_sha256}"),
         });
-    }
-    Ok(())
-}
-
-fn is_older_than(
-    meta: &fs::Metadata,
-    min_age: Duration,
-    now: SystemTime,
-) -> Result<bool, StoreError> {
-    if min_age.is_zero() {
-        return Ok(true);
-    }
-    let modified = meta.modified()?;
-    Ok(now.duration_since(modified).unwrap_or(Duration::ZERO) >= min_age)
-}
-
-fn sweep_unreferenced_parquet(
-    dir: &Path,
-    referenced: &HashSet<PathBuf>,
-    min_age: Duration,
-    now: SystemTime,
-    report: &mut GcReport,
-) -> Result<(), StoreError> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some(PARQUET_EXT) {
-            continue;
-        }
-        let meta = entry.metadata()?;
-        if !meta.is_file() || referenced.contains(&path) || !is_older_than(&meta, min_age, now)? {
-            continue;
-        }
-        fs::remove_file(&path)?;
-        report.removed_files += 1;
-        report.reclaimed_bytes += meta.len();
     }
     Ok(())
 }
@@ -242,19 +204,39 @@ impl DataStore {
         Ok(())
     }
 
-    fn acquire_write_lock(&self) -> Result<WriteLock, StoreError> {
+    pub(crate) fn acquire_write_lock(&self) -> Result<MarketLock, StoreError> {
         let lock_path = self.root.join(LOCK_FILE);
+        validate_lock_file(&lock_path)?;
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(WriteLock(file)),
-            Err(TryLockError::WouldBlock) => Err(StoreError::LockBusy(lock_path)),
-            Err(TryLockError::Error(e)) => Err(StoreError::Io(e)),
+        lock_file(file, lock_path, File::try_lock)
+    }
+
+    pub(crate) fn with_read_lock<T>(
+        &self,
+        operation: impl Fn() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let lock = self.acquire_existing_read_lock()?;
+        let result = operation();
+        if lock.is_none()
+            && let Some(_lock) = self.acquire_existing_read_lock()?
+        {
+            return operation();
         }
+        result
+    }
+
+    fn acquire_existing_read_lock(&self) -> Result<Option<MarketLock>, StoreError> {
+        let lock_path = self.root.join(LOCK_FILE);
+        if !validate_lock_file(&lock_path)? {
+            return Ok(None);
+        }
+        let file = File::open(&lock_path)?;
+        lock_file(file, lock_path, File::try_lock_shared).map(Some)
     }
 
     /// Lock-free read and header validation of `manifest.json`.
@@ -594,44 +576,43 @@ impl DataStore {
     }
 
     /// Reclaims unreferenced immutable Parquet files and stale `.staging/` runs older than `min_age`.
-    pub fn gc(&self, min_age: Duration) -> Result<GcReport, StoreError> {
-        self.ensure_layout()?;
-        let _lock = self.acquire_write_lock()?;
-        let manifest = self.read_manifest()?;
-        let referenced: HashSet<PathBuf> = manifest
-            .referenced_paths()
-            .into_iter()
-            .map(|rel| self.root.join(rel))
-            .collect();
-        let now = SystemTime::now();
-        let mut report = GcReport {
-            removed_files: 0,
-            reclaimed_bytes: 0,
-        };
-        sweep_unreferenced_parquet(&self.data_dir(), &referenced, min_age, now, &mut report)?;
-        sweep_unreferenced_parquet(
-            &self.daily_bar_dir(),
-            &referenced,
-            min_age,
-            now,
-            &mut report,
-        )?;
-        if self.staging_dir().exists() {
-            for entry in fs::read_dir(self.staging_dir())? {
-                let entry = entry?;
-                let meta = entry.metadata()?;
-                if meta.is_dir() && is_older_than(&meta, min_age, now)? {
-                    fs::remove_dir_all(entry.path())?;
-                }
-            }
-        }
-        Ok(report)
+    pub fn gc(&self, min_age: Duration) -> Result<LegacyGcReport, StoreError> {
+        gc_legacy(self, min_age)
     }
 }
 
-struct WriteLock(File);
+fn validate_lock_file(path: &Path) -> Result<bool, StoreError> {
+    match optional_metadata(path)? {
+        None => Ok(false),
+        Some(meta) if meta.is_file() => Ok(true),
+        Some(_) => Err(StoreError::InvariantViolation(format!(
+            "market lock must be a regular file: {}",
+            path.display()
+        ))),
+    }
+}
 
-impl Drop for WriteLock {
+fn lock_file(
+    file: File,
+    path: PathBuf,
+    try_lock: impl FnOnce(&File) -> Result<(), TryLockError>,
+) -> Result<MarketLock, StoreError> {
+    if !file.metadata()?.is_file() {
+        return Err(StoreError::InvariantViolation(format!(
+            "market lock must be a regular file: {}",
+            path.display()
+        )));
+    }
+    match try_lock(&file) {
+        Ok(()) => Ok(MarketLock(file)),
+        Err(TryLockError::WouldBlock) => Err(StoreError::LockBusy(path)),
+        Err(TryLockError::Error(e)) => Err(StoreError::Io(e)),
+    }
+}
+
+pub(crate) struct MarketLock(File);
+
+impl Drop for MarketLock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }
@@ -640,7 +621,7 @@ impl Drop for WriteLock {
 /// Staged write transaction that commits by single atomic `rename` of `manifest.json`.
 pub struct PublishSession<'a> {
     store: &'a DataStore,
-    _lock: WriteLock,
+    _lock: MarketLock,
     staging_dir: PathBuf,
     staged: Vec<(PathBuf, PathBuf, String)>,
     committed: bool,
@@ -695,17 +676,23 @@ impl<'a> PublishSession<'a> {
                 }
             }
         }
+        validate_publish_references(self.store.root(), &manifest)?;
         validate(&manifest)?;
         let mut json = serde_json::to_vec_pretty(&manifest)?;
         json.push(b'\n');
-        atomic_write_bytes(&self.store.manifest_path(), &json).map_err(|err| match err {
-            StorageError::Io { source, .. } => StoreError::Io(source),
-            other => StoreError::Io(std::io::Error::other(other)),
-        })?;
+        archive_previous_manifest(self.store)?;
+        write_manifest_atomic(&self.store.manifest_path(), &json)?;
         self.committed = true;
         let _ = fs::remove_dir_all(&self.staging_dir);
         Ok(manifest)
     }
+}
+
+pub(crate) fn write_manifest_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    atomic_write_bytes(path, bytes).map_err(|err| match err {
+        StorageError::Io { source, .. } => StoreError::Io(source),
+        other => StoreError::Io(std::io::Error::other(other)),
+    })
 }
 
 impl Drop for PublishSession<'_> {
