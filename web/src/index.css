@@ -57,8 +57,17 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
   border-bottom: 1px solid var(--border);
   background: var(--base);
 }
-.brand { display: flex; flex: none; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; letter-spacing: -.025em; }
+.brand { display: flex; flex: none; align-items: center; gap: 10px; }
 .brand-mark { display: block; flex: none; color: var(--text); }
+.brand-divider { width: 1px; height: 14px; flex: none; background: rgb(255 255 255 / 18%); }
+.brand-name {
+  font-family: "Avenir Next", Avenir, "Helvetica Neue", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: .24em;
+  line-height: 1;
+  margin-right: -.24em;
+}
 .top-nav { display: flex; gap: 4px; overflow-x: auto; padding: 2px; white-space: nowrap; }
 .nav-tab, .filter { color: var(--muted); font-weight: 500; }
 .nav-tab { display: inline-flex; align-items: center; gap: 6px; border-radius: 6px; padding: 6px 10px; }
@@ -308,7 +317,7 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 }
 @media (max-width: 360px) {
   .topbar { gap: 6px; }
-  .brand { gap: 5px; }
+  .brand { gap: 7px; }
   .nav-tab { padding-inline: 5px; }
   .field-grid.three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

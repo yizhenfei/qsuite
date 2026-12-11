@@ -2,11 +2,10 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { Job, JobStatus, PriceRates, TierRule, Weekday } from '../api/types';
 
-type IconName = 'brand' | 'columns' | 'grip' | 'up' | 'down';
+type IconName = 'columns' | 'grip' | 'up' | 'down';
 
 export function Icon({ name, size = 13 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, ReactNode> = {
-    brand: <><path d="M4 19L20 5" /><path d="M9 5h11v11" /></>,
     columns: <><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M9 3v18m6-18v18" /></>,
     grip: <path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" />,
     up: <path d="M12 19V5m-6 6 6-6 6 6" />,
@@ -14,9 +13,19 @@ export function Icon({ name, size = 13 }: { name: IconName; size?: number }) {
   };
   return (
     <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none"
-      stroke="currentColor" strokeWidth={name === 'brand' || name === 'grip' ? 3 : 2}
+      stroke="currentColor" strokeWidth={name === 'grip' ? 3 : 2}
       strokeLinecap="round" strokeLinejoin="round">
       {paths[name]}
+    </svg>
+  );
+}
+
+export function BrandMark({ size = 20 }: { size?: number }) {
+  return (
+    <svg className="brand-mark" aria-hidden="true" width={size} height={size} viewBox="0 0 64 64" fill="none">
+      <path d="M 34 51 L 23 51 A 10 10 0 0 1 13 41 L 13 23 A 10 10 0 0 1 23 13 L 41 13 A 10 10 0 0 1 51 23 L 51 42"
+        stroke="currentColor" strokeWidth="6.5" strokeLinecap="butt" strokeLinejoin="round" />
+      <rect x="38.5" y="46.5" width="15.75" height="7.75" rx="1.5" fill="var(--red)" />
     </svg>
   );
 }

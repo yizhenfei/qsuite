@@ -3,7 +3,7 @@ import { api } from './api/client';
 import JobsView from './components/JobsView';
 import MaintenanceView from './components/MaintenanceView';
 import PricingView from './components/PricingView';
-import { ErrorText, Icon, useQuery } from './components/ui';
+import { BrandMark, ErrorText, useQuery } from './components/ui';
 import type { Notify } from './components/ui';
 
 const views = {
@@ -32,8 +32,9 @@ export default function App() {
     <>
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark"><Icon name="brand" size={12} /></span>
-          <span>QSuite</span>
+          <BrandMark size={20} />
+          <span className="brand-divider" aria-hidden="true" />
+          <span className="brand-name">QSUITE</span>
         </div>
         <nav className="top-nav" aria-label="主导航">
           {(Object.keys(views) as View[]).map((item) => (

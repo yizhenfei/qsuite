@@ -1,0 +1,6 @@
+<svg width="264" height="64" viewBox="0 0 264 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M 34 51 L 23 51 A 10 10 0 0 1 13 41 L 13 23 A 10 10 0 0 1 23 13 L 41 13 A 10 10 0 0 1 51 23 L 51 42" stroke="#0E0F14" stroke-width="6.5" stroke-linecap="butt" stroke-linejoin="round"/>
+  <rect x="38.5" y="46.5" width="15.75" height="7.75" rx="1.5" fill="#FD4B4E"/>
+  <rect x="68" y="17" width="1" height="30" fill="#0E0F14" fill-opacity="0.18"/>
+  <text x="84" y="42.5" fill="#0E0F14" font-family="'Avenir Next', 'Avenir', 'Helvetica Neue', -apple-system, BlinkMacSystemFont, sans-serif" font-size="30" font-weight="500" letter-spacing="8.4">QSUITE</text>
+</svg>
