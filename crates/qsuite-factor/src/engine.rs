@@ -52,6 +52,7 @@ impl<'a> Data<'a> {
             LimitUp => &p.limit_up,
             LimitDown => &p.limit_down,
             ListDays => &p.list_days,
+            BenchOpen => &p.bench_open,
             BenchClose => &p.bench_close,
             BenchAmount => &p.bench_amount,
             Cap => &p.cap,
@@ -121,6 +122,7 @@ struct CrossSection<'a> {
     adj_factor: &'a [f64],
     sector_group: &'a [Option<u32>],
     industry_group: &'a [Option<u32>],
+    subindustry_group: &'a [Option<u32>],
 }
 
 fn execute_call(
@@ -158,7 +160,12 @@ fn execute_call(
     }
     if matches!(
         op,
-        CsRank | CsZscore | CsScale | CsIndNeutralizeSector | CsIndNeutralizeIndustry
+        CsRank
+            | CsZscore
+            | CsScale
+            | CsIndNeutralizeSector
+            | CsIndNeutralizeIndustry
+            | CsIndNeutralizeSubindustry
     ) {
         out.resize(len, f64::NAN);
         if width > 0 {
@@ -169,6 +176,7 @@ fn execute_call(
             let groups = match op {
                 CsIndNeutralizeSector => Some(cross.sector_group),
                 CsIndNeutralizeIndustry => Some(cross.industry_group),
+                CsIndNeutralizeSubindustry => Some(cross.subindustry_group),
                 _ => None,
             };
             for (t, row) in out.chunks_exact_mut(width).enumerate() {
@@ -249,6 +257,7 @@ pub fn evaluate_on_panel_with_timing(
         || panel.adj_factor.len() != rows * cols
         || panel.sector_group.len() != rows * cols
         || panel.industry_group.len() != rows * cols
+        || panel.subindustry_group.len() != rows * cols
     {
         return Err(FactorError::DataError(
             "incompatible panel dimensions".into(),
@@ -259,6 +268,7 @@ pub fn evaluate_on_panel_with_timing(
         adj_factor: &panel.adj_factor,
         sector_group: &panel.sector_group,
         industry_group: &panel.industry_group,
+        subindustry_group: &panel.subindustry_group,
     };
     let stage = Instant::now();
     let p = Program::compile(&checked.spec, &checked.spec.effective_params)?;
@@ -417,6 +427,7 @@ mod tests {
             adj_factor: &[],
             sector_group: &[],
             industry_group: &[],
+            subindustry_group: &[],
         };
         let mut pool = Pool::default();
         let args = [input];

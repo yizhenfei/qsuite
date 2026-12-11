@@ -80,6 +80,7 @@ pub fn snapshot(root: &Path, case: &str) -> DataStore {
         security_id: stock,
         sector: "银行".into(),
         industry: "银行业".into(),
+        subindustry: "银行业".into(),
         in_date: start,
         out_date: None,
     };

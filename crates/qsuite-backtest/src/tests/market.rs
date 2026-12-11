@@ -321,6 +321,7 @@ fn point_in_time_membership_industry_and_share_capital() {
                 out_date: Some(change),
                 sector: "银行".into(),
                 industry: "股份制银行".into(),
+                subindustry: "股份制银行".into(),
             },
             SecurityIndustry {
                 security_id: a.security_id,
@@ -328,6 +329,7 @@ fn point_in_time_membership_industry_and_share_capital() {
                 out_date: None,
                 sector: "电子".into(),
                 industry: "半导体设备制造".into(),
+                subindustry: "半导体设备制造".into(),
             },
         ])
         .unwrap();

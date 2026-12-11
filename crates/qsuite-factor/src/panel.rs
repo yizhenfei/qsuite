@@ -85,8 +85,10 @@ pub struct MarketPanel {
     pub risk_status: Vec<Option<RiskStatus>>,
     pub sector_group: Vec<Option<u32>>,
     pub industry_group: Vec<Option<u32>>,
+    pub subindustry_group: Vec<Option<u32>>,
     pub has_price_limit: Vec<BoolVal>,
     pub is_st: Vec<BoolVal>,
+    pub bench_open: Vec<f64>,
     pub bench_close: Vec<f64>,
     pub bench_amount: Vec<f64>,
 }
@@ -211,8 +213,10 @@ impl MarketPanel {
             risk_status: vec![None; cells],
             sector_group: vec![None; cells],
             industry_group: vec![None; cells],
+            subindustry_group: vec![None; cells],
             has_price_limit: vec![BoolVal::Missing; cells],
             is_st: vec![BoolVal::Missing; cells],
+            bench_open: vec![f64::NAN; rows],
             bench_close: vec![f64::NAN; rows],
             bench_amount: vec![f64::NAN; rows],
         };
@@ -344,6 +348,7 @@ mod math {
             if b.index_id == benchmark
                 && let Ok(t) = p.dates.binary_search(&b.trade_date)
             {
+                p.bench_open[t] = price(b.open)?;
                 p.bench_close[t] = price(b.close)?;
                 p.bench_amount[t] = price(b.amount)?;
             }
@@ -363,17 +368,23 @@ mod math {
         let mut assignments = HashMap::<SecurityId, Vec<_>>::new();
         let mut sectors = HashMap::new();
         let mut industries = HashMap::new();
+        let mut subindustries = HashMap::new();
         for record in records {
             if security_ids.contains(&record.security_id) {
                 let next_sector = sectors.len() as u32;
                 let sector = *sectors.entry(record.sector).or_insert(next_sector);
                 let next_industry = industries.len() as u32;
                 let industry = *industries.entry(record.industry).or_insert(next_industry);
+                let next_subindustry = subindustries.len() as u32;
+                let subindustry = *subindustries
+                    .entry(record.subindustry)
+                    .or_insert(next_subindustry);
                 assignments.entry(record.security_id).or_default().push((
                     record.in_date,
                     record.out_date,
                     sector,
                     industry,
+                    subindustry,
                 ));
             }
         }
@@ -411,12 +422,13 @@ mod math {
             for (t, &date) in p.dates.iter().enumerate() {
                 let k = t * cols + i;
                 if let Some(windows) = windows
-                    && let Some(&(_, _, sector, industry)) = windows
+                    && let Some(&(_, _, sector, industry, subindustry)) = windows
                         .iter()
-                        .find(|(from, to, _, _)| *from <= date && to.is_none_or(|d| date < d))
+                        .find(|(from, to, _, _, _)| *from <= date && to.is_none_or(|d| date < d))
                 {
                     p.sector_group[k] = Some(sector);
                     p.industry_group[k] = Some(industry);
+                    p.subindustry_group[k] = Some(subindustry);
                 }
                 p.last_adj_close[k] = last;
                 while history.peek().is_some_and(|a| a.ex_date <= date) {

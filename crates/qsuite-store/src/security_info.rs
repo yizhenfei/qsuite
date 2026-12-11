@@ -206,19 +206,31 @@ pub(crate) fn read_rows<T>(
     decode: impl Fn(&RecordBatch, &mut Vec<T>) -> Result<(), StoreError>,
     validate: impl Fn(&[T]) -> Result<(), StoreError>,
 ) -> Result<Vec<T>, StoreError> {
+    read_rows_with_schemas(path, &[schema], decode, validate)
+}
+
+pub(crate) fn read_rows_with_schemas<T>(
+    path: &Path,
+    schemas: &[Schema],
+    decode: impl Fn(&RecordBatch, &mut Vec<T>) -> Result<(), StoreError>,
+    validate: impl Fn(&[T]) -> Result<(), StoreError>,
+) -> Result<Vec<T>, StoreError> {
     let mut rows = Vec::new();
-    scan_parquet_batches(path, schema, |batch| decode(batch, &mut rows))?;
+    scan_parquet_batches(path, schemas, |batch| decode(batch, &mut rows))?;
     validate(&rows)?;
     Ok(rows)
 }
 
 pub(crate) fn scan_parquet_batches(
     path: &Path,
-    schema: Schema,
+    schemas: &[Schema],
     mut on_batch: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
 ) -> Result<u64, StoreError> {
     let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
-    if builder.schema().fields() != schema.fields() {
+    if !schemas
+        .iter()
+        .any(|schema| builder.schema().fields() == schema.fields())
+    {
         return Err(StoreError::InvariantViolation(format!(
             "unexpected parquet schema: {:?}",
             builder.schema()

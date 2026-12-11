@@ -96,12 +96,27 @@ pub(crate) fn rolling(
             let equal = samples.filter(|&(_, a, _)| a == today).count();
             (less as f64 + 0.5 * (equal - 1) as f64) / (n - 1) as f64
         }
-        TsDecayLinear => {
+        TsDecayLinear | TsWma => {
             let (sum, weights) = samples.fold((0.0, 0.0), |(sum, weights), (k, a, _)| {
-                let w = (k - start + 1) as f64;
+                let w = if op == TsWma {
+                    0.9_f64.powi((t - k) as i32)
+                } else {
+                    (k - start + 1) as f64
+                };
                 (sum + w * a, weights + w)
             });
             sum / weights
+        }
+        TsSumacMax | TsSumacMin => {
+            let prefixes = samples.scan(0.0, |sum, (_, a, _)| {
+                *sum += a;
+                Some(*sum)
+            });
+            if op == TsSumacMax {
+                prefixes.fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                prefixes.fold(f64::INFINITY, f64::min)
+            }
         }
         TsMean | TsStd | TsCorr => {
             // Center on an observed sample before summing to preserve constant series.
@@ -218,6 +233,38 @@ mod tests {
         assert_eq!(value(TsDelta, 4, 2), 2.);
         assert_eq!(value(TsRet, 4, 2), 5. / 3. - 1.);
     }
+    #[test]
+    fn weighted_mean_uses_geometric_lag_weights_and_skips_gaps() {
+        let x = [4., -2., 10., f64::NAN, 5., f64::INFINITY, 3.];
+        let run = |t, d| rolling(TsWma, t, d, |i| x[i], |_| 0.);
+        let full = (4. * 0.81 - 2. * 0.9 + 10.) / (0.81 + 0.9 + 1.);
+        let gapped = (-2. * 0.729 + 10. * 0.81 + 5.) / (0.729 + 0.81 + 1.);
+        assert!((run(2, 3) - full).abs() < 1e-12);
+        assert!((run(4, 4) - gapped).abs() < 1e-12);
+        assert_eq!(run(0, 1), 4.);
+        assert!(run(1, 3).is_nan());
+        assert!(run(3, 3).is_nan());
+        assert!(run(5, 3).is_nan());
+        assert!(run(6, 4).is_nan());
+    }
+
+    #[test]
+    fn cumulative_extrema_use_nonempty_prefixes_and_skip_gaps() {
+        let x = [-4., 7., -9., 2., f64::NAN, -3., f64::INFINITY, 1.];
+        for (op, full, gapped) in [(TsSumacMax, 3., 7.), (TsSumacMin, -6., -3.)] {
+            let run = |t, d| rolling(op, t, d, |i| x[i], |_| 0.);
+            assert_eq!(run(3, 4), full);
+            assert_eq!(run(5, 5), gapped);
+            assert_eq!(run(0, 1), -4.);
+            assert!(run(2, 4).is_nan());
+            assert!(run(4, 4).is_nan());
+            assert!(run(6, 4).is_nan());
+            assert!(run(7, 4).is_nan());
+        }
+        assert_eq!(rolling(TsSumacMax, 1, 2, |i| [-4., -2.][i], |_| 0.), -4.);
+        assert_eq!(rolling(TsSumacMin, 1, 2, |i| [4., 2.][i], |_| 0.), 4.);
+    }
+
     #[test]
     fn constant_windows() {
         let run = |op, d| rolling(op, 4, d, |_| 0.1, |_| 1.);

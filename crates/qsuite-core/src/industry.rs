@@ -7,11 +7,12 @@ pub struct SecurityIndustry {
     pub out_date: Option<TradeDate>,
     pub sector: String,
     pub industry: String,
+    pub subindustry: String,
 }
 
 impl SecurityIndustry {
     pub fn validate(&self) -> Result<(), CoreError> {
-        for name in [&self.sector, &self.industry] {
+        for name in [&self.sector, &self.industry, &self.subindustry] {
             if name.trim() != name || matches!(name.as_str(), "" | "未分类" | "其他") {
                 return Err(CoreError::InvalidSecurityIndustry(format!(
                     "invalid name {name:?}"

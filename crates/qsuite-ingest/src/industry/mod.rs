@@ -26,6 +26,7 @@ fn normalize(s: &str) -> Result<String> {
 pub enum IndustryLevel {
     Sector,
     Industry,
+    Subindustry,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum IndustrySource {
@@ -156,6 +157,7 @@ fn collect(mut pages: Pages<'_>) -> Result<IndustryInputs> {
     for (level, key, size) in [
         (IndustryLevel::Sector, "sector", 50),
         (IndustryLevel::Industry, "industry", 200),
+        (IndustryLevel::Subindustry, "subindustry", 500),
     ] {
         for page in 1.. {
             let (count, nodes) = pages.read(

@@ -95,6 +95,7 @@ fn fixture(root: &Path) {
                 security_id,
                 sector: ["银行", "电子"][i % 2].into(),
                 industry: ["股份制银行", "半导体"][i % 2].into(),
+                subindustry: ["股份制银行", "半导体"][i % 2].into(),
                 in_date: if i == 5 { dates[20] } else { listed },
                 out_date: None,
             });
@@ -314,7 +315,7 @@ fn capabilities_json_without_data_store() {
         assert_eq!(entry["shape"], ty.shape.as_str());
         assert_eq!(entry["value_type"], ty.value_type.as_str());
     }
-    for name in ["cap", "circ_cap"] {
+    for name in ["cap", "circ_cap", "bench_open"] {
         assert!(fields.iter().any(|entry| entry["name"] == name));
     }
 
@@ -337,7 +338,15 @@ fn capabilities_json_without_data_store() {
             .unwrap();
         assert_eq!(args.split(", ").count(), op.arity());
     }
-    for name in ["ts_sma", "to_raw_number", "cs_ind_neutralize_sector"] {
+    for name in [
+        "ts_sma",
+        "to_raw_number",
+        "cs_ind_neutralize_sector",
+        "ts_wma",
+        "ts_sumac_max",
+        "ts_sumac_min",
+        "cs_ind_neutralize_subindustry",
+    ] {
         assert!(operators.iter().any(|entry| entry["name"] == name));
     }
 
@@ -504,8 +513,9 @@ fn capabilities_text_summary() {
         "Latest trade date = 2024-01-31",
         "Index universes = 000300.SH",
         "circ_cap",
-        "time_series = 14",
-        "cross_sectional = 5",
+        "bench_open",
+        "time_series = 17",
+        "cross_sectional = 6",
         "Syntax operators (",
     ] {
         assert!(out.contains(text), "{text}");
