@@ -47,6 +47,8 @@ pub fn validate_margin_trading_table(rows: &[MarginTrading]) -> Result<(), Store
 impl DailyDataset for MarginTrading {
     const NAME: &'static str = MARGIN_TRADING_TABLE_STEM;
     const DIR: &'static str = MARGIN_TRADING_DIR;
+    const START_DATE: (i32, u8, u8) = (2010, 3, 31);
+    const MAX_LAG_TRADE_DAYS: usize = 1;
     const ALLOW_ETF: bool = true;
 
     fn key(&self) -> (SecurityId, TradeDate) {

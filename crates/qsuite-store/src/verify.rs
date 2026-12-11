@@ -13,7 +13,7 @@ use qsuite_core::index_registry::{
 use qsuite_core::*;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Display,
     path::Path,
 };
@@ -388,15 +388,77 @@ pub(crate) fn validate_daily_snapshot<T: DailyDataset>(
 ) -> Result<(), StoreError> {
     table.validate_partitions(T::NAME)?;
     let mut latest = None;
+    let mut covered = HashSet::new();
     for part in &table.partitions {
         check_physical_layout(&root.join(&part.path))?;
         let rows = read_dataset_partition::<T>(root, part)?;
         if let Some((calendar, securities)) = refs {
             validate_daily_refs(&rows, calendar, securities)?;
         }
-        latest = latest.max(rows.iter().map(|row| row.key().1).max());
+        for row in &rows {
+            let date = row.key().1;
+            covered.insert(date);
+            latest = latest.max(Some(date));
+        }
     }
-    table.validate_latest(T::NAME, latest)
+    table.validate_latest(T::NAME, latest)?;
+    if let Some((calendar, _)) = refs {
+        validate_daily_date_coverage::<T>(calendar, &covered, latest)?;
+    }
+    Ok(())
+}
+
+fn validate_daily_date_coverage<T: DailyDataset>(
+    calendar: &TradingCalendar,
+    covered: &HashSet<TradeDate>,
+    latest: Option<TradeDate>,
+) -> Result<(), StoreError> {
+    let start = TradeDate::from_ymd(T::START_DATE.0, T::START_DATE.1, T::START_DATE.2)?;
+    let expected: Vec<TradeDate> = calendar
+        .dates()
+        .iter()
+        .copied()
+        .filter(|&date| date >= start)
+        .collect();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let Some(latest) = latest else {
+        if expected.len() > T::MAX_LAG_TRADE_DAYS {
+            return Err(StoreError::InvariantViolation(format!(
+                "{} has no rows for {} expected trading dates starting at {}",
+                T::NAME,
+                expected.len(),
+                expected[0],
+            )));
+        }
+        return Ok(());
+    };
+    let tail_lag = expected.iter().filter(|&&date| date > latest).count();
+    if tail_lag > T::MAX_LAG_TRADE_DAYS {
+        return Err(StoreError::InvariantViolation(format!(
+            "{} latest_trade_date {latest} lags calendar by {tail_lag} trading days (max allowed {})",
+            T::NAME,
+            T::MAX_LAG_TRADE_DAYS,
+        )));
+    }
+    let mut missing_count = 0usize;
+    let mut first_missing = None;
+    for date in expected.into_iter().filter(|&date| date <= latest) {
+        if !covered.contains(&date) {
+            if first_missing.is_none() {
+                first_missing = Some(date);
+            }
+            missing_count += 1;
+        }
+    }
+    if let Some(first) = first_missing {
+        return Err(StoreError::InvariantViolation(format!(
+            "{} is missing {missing_count} trading date(s) within coverage window (first missing: {first})",
+            T::NAME,
+        )));
+    }
+    Ok(())
 }
 
 fn verify_constituent_counts(

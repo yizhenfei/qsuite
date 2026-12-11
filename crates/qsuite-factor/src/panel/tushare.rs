@@ -39,11 +39,12 @@ pub(crate) fn load(
 
     let start = panel.dates[0].year();
     let end = panel.dates[panel.dates.len() - 1].year();
-    for (dataset, name) in [
-        (Dataset::DailyBasic, "daily_basic"),
-        (Dataset::MarginTrading, "margin_trading"),
-        (Dataset::MoneyFlow, "money_flow"),
-        (Dataset::FinancialReport, "financial_report"),
+    let first_date = panel.dates[0];
+    for (dataset, name, coverage_start) in [
+        (Dataset::DailyBasic, "daily_basic", (2005, 1, 4)),
+        (Dataset::MarginTrading, "margin_trading", (2010, 3, 31)),
+        (Dataset::MoneyFlow, "money_flow", (2010, 1, 4)),
+        (Dataset::FinancialReport, "financial_report", (2004, 3, 31)),
     ] {
         let mut fields: Vec<_> = columns
             .iter_mut()
@@ -51,6 +52,13 @@ pub(crate) fn load(
             .collect();
         if fields.is_empty() {
             continue;
+        }
+        let start_date = TradeDate::from_ymd(coverage_start.0, coverage_start.1, coverage_start.2)
+            .expect("valid static dataset coverage start date");
+        if first_date < start_date {
+            eprintln!(
+                "warning: dataset '{name}' coverage starts at {start_date}; earlier dates from {first_date} will evaluate to NaN"
+            );
         }
         match dataset {
             Dataset::DailyBasic => {
@@ -83,6 +91,9 @@ fn optional_table<T>(
         Err(StoreError::InvariantViolation(message))
             if message.strip_suffix(" missing from manifest") == Some(name) =>
         {
+            eprintln!(
+                "warning: dataset '{name}' is absent from manifest; referenced fields will evaluate to NaN"
+            );
             Ok(Vec::new())
         }
         Err(error) => Err(error.into()),

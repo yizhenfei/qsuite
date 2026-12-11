@@ -67,6 +67,7 @@ pub fn validate_money_flow_table(rows: &[MoneyFlow]) -> Result<(), StoreError> {
 impl DailyDataset for MoneyFlow {
     const NAME: &'static str = MONEY_FLOW_TABLE_STEM;
     const DIR: &'static str = MONEY_FLOW_DIR;
+    const START_DATE: (i32, u8, u8) = (2010, 1, 4);
 
     fn key(&self) -> (SecurityId, TradeDate) {
         (self.security_id, self.trade_date)

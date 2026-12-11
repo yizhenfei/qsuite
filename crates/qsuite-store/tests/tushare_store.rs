@@ -600,3 +600,46 @@ fn verifier_checks_partition_metadata_row_counts_and_hashes() {
         ));
     }
 }
+
+#[test]
+fn verifier_rejects_missing_trading_date_within_coverage_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let d0 = TradeDate::from_ymd(2015, 1, 5).unwrap();
+    let d1 = TradeDate::from_ymd(2015, 1, 6).unwrap();
+    let d2 = TradeDate::from_ymd(2015, 1, 7).unwrap();
+    let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, d0, d1, d2]).unwrap();
+    store.publish_trading_calendar(&calendar).unwrap();
+    store
+        .publish_security_info(&[SecurityInfo {
+            security_id: "600000.SH".parse().unwrap(),
+            security_type: SecurityType::Stock,
+            exchange: Exchange::Sse,
+            board: Board::Main,
+            display_name: "浦发银行".into(),
+            list_date: CALENDAR_START_DATE,
+            delist_date: None,
+            tick_size: Some(Decimal::new(1, 2)),
+            min_order_qty: Some(100),
+            order_qty_step: Some(100),
+            settlement_cycle: Some(SettlementCycle::TPlus1),
+            fee_type: Some(FeeType::Stock),
+        }])
+        .unwrap();
+
+    // Deliberately omit d1 (2015-01-06) from daily_basic while covering d0 and d2.
+    let gap_rows = vec![
+        DailyBasic {
+            trade_date: d0,
+            ..daily_basic()
+        },
+        DailyBasic {
+            trade_date: d2,
+            ..daily_basic()
+        },
+    ];
+    store
+        .publish_daily_basic(&BTreeMap::from([(2015, gap_rows)]))
+        .unwrap();
+    assert_issue(&store, "daily_basic", "missing 1 trading date(s)");
+}

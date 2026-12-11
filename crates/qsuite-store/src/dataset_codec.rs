@@ -39,6 +39,8 @@ pub(crate) fn non_negative<T: PartialOrd>(
 pub(crate) trait DailyDataset: Sized {
     const NAME: &'static str;
     const DIR: &'static str;
+    const START_DATE: (i32, u8, u8);
+    const MAX_LAG_TRADE_DAYS: usize = 0;
     const ALLOW_ETF: bool = false;
 
     fn key(&self) -> (SecurityId, TradeDate);

@@ -43,6 +43,7 @@ pub fn validate_daily_basic_table(rows: &[DailyBasic]) -> Result<(), StoreError>
 impl DailyDataset for DailyBasic {
     const NAME: &'static str = DAILY_BASIC_TABLE_STEM;
     const DIR: &'static str = DAILY_BASIC_DIR;
+    const START_DATE: (i32, u8, u8) = (2005, 1, 4);
 
     fn key(&self) -> (SecurityId, TradeDate) {
         (self.security_id, self.trade_date)
