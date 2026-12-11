@@ -146,7 +146,14 @@ impl LlmProvider for OpenAiCompatClient {
         let mut attempt = 0;
         loop {
             match self.send(&authorization, &body) {
-                Ok(body) => return parse_completion(&body),
+                Ok(body) => match parse_completion(&body) {
+                    Ok(completion) => return Ok(completion),
+                    Err(_) if attempt < self.cfg.max_retries => {
+                        thread::sleep(Duration::from_millis(500 << attempt.min(4)));
+                        attempt += 1;
+                    }
+                    Err(error) => return Err(error),
+                },
                 Err(error) if attempt < self.cfg.max_retries && is_transient(&error) => {
                     thread::sleep(Duration::from_millis(500 << attempt.min(4)));
                     attempt += 1;

@@ -47,9 +47,9 @@ pub(super) struct MineArgs {
 impl From<LlmError> for Failure {
     fn from(error: LlmError) -> Self {
         let code = match error {
-            LlmError::Config(_) | LlmError::Parse(_) => 1,
+            LlmError::Config(_) => 1,
             LlmError::Factor(_) | LlmError::Eval(_) => 2,
-            LlmError::Store(_) | LlmError::Http(_) | LlmError::Io(_) => 3,
+            LlmError::Parse(_) | LlmError::Store(_) | LlmError::Http(_) | LlmError::Io(_) => 3,
         };
         Self(code, error.to_string())
     }
