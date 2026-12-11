@@ -1,5 +1,5 @@
 use qsuite_core::*;
-use qsuite_factor::{BuiltinField, Op};
+use qsuite_factor::{BuiltinField, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules};
 use qsuite_store::DataStore;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -325,6 +325,7 @@ fn capabilities_json_without_data_store() {
         assert_eq!(entry["arity"], op.arity());
         assert_eq!(entry["category"], op.category());
         assert_eq!(entry["signature"], op.signature());
+        assert_eq!(entry["type_rule"], op.type_rule());
         assert_eq!(Op::from_func_name(op.func_name()), Some(*op));
         let args = op
             .signature()
@@ -339,8 +340,44 @@ fn capabilities_json_without_data_store() {
     for name in ["ts_sma", "to_raw_number", "cs_ind_neutralize_sector"] {
         assert!(operators.iter().any(|entry| entry["name"] == name));
     }
+
+    let syntax = dsl["syntax_operators"].as_array().unwrap();
+    assert_eq!(syntax.len(), SYNTAX_OPERATORS.len());
+    for (entry, spec) in syntax.iter().zip(SYNTAX_OPERATORS) {
+        assert_eq!(
+            *entry,
+            json!({
+                "symbol": spec.symbol,
+                "kind": spec.kind,
+                "precedence": spec.precedence,
+                "maps_to": spec.op.func_name(),
+                "type_rule": spec.op.type_rule(),
+            })
+        );
+    }
+    for (symbol, maps_to) in [("/", "safe_div"), ("!", "not")] {
+        assert!(
+            syntax
+                .iter()
+                .any(|entry| entry["symbol"] == symbol && entry["maps_to"] == maps_to),
+            "{symbol} should map to {maps_to}"
+        );
+    }
     assert_eq!(
-        report["eval_options"],
+        dsl["typing_rules"],
+        json!({
+            "shapes": Shape::ALL.iter().map(|shape| shape.as_str()).collect::<Vec<_>>(),
+            "value_types": ValueType::ALL.iter().map(|value_type| value_type.as_str()).collect::<Vec<_>>(),
+            "rules": dsl_typing_rules(),
+        })
+    );
+
+    let eval_options = &report["eval_options"];
+    let mut existing_options = eval_options.as_object().unwrap().clone();
+    existing_options.remove("cli_flags");
+    existing_options.remove("preprocessing");
+    assert_eq!(
+        Value::Object(existing_options),
         json!({
             "default_universe": "000300.SH",
             "special_universes": ["all-stock", "all-etf"],
@@ -353,6 +390,39 @@ fn capabilities_json_without_data_store() {
             "default_ic_horizon": 1,
         })
     );
+    let flags = eval_options["cli_flags"].as_array().unwrap();
+    let expected_flags = [
+        ("--start", None),
+        ("--end", None),
+        ("--universe", Some("000300.SH")),
+        ("--benchmark", None),
+        ("--neutralize", None),
+        ("--exec-price", Some("open")),
+        ("--truncation", Some("0.08")),
+        ("--decay", Some("0")),
+        ("--min-list-days", Some("60")),
+        ("--booksize", Some("10000000")),
+        ("--ic-horizon", Some("1")),
+        ("--param", None),
+        ("--no-save", Some("false")),
+        ("--no-quantiles", Some("false")),
+    ];
+    assert_eq!(flags.len(), expected_flags.len());
+    for (flag, default) in expected_flags {
+        let entry = flags.iter().find(|entry| entry["flag"] == flag).unwrap();
+        assert_eq!(entry.get("default").unwrap(), &json!(default), "{flag}");
+        assert!(!entry["description"].as_str().unwrap().trim().is_empty());
+    }
+    let preprocessing = &eval_options["preprocessing"];
+    assert_eq!(preprocessing["signal_delay"], 1);
+    for name in [
+        "default_neutralize",
+        "normalization",
+        "truncation",
+        "ic_winsorize",
+    ] {
+        assert!(!preprocessing[name].as_str().unwrap().trim().is_empty());
+    }
     assert_eq!(
         report["commands"],
         json!([
@@ -436,6 +506,7 @@ fn capabilities_text_summary() {
         "circ_cap",
         "time_series = 14",
         "cross_sectional = 5",
+        "Syntax operators (",
     ] {
         assert!(out.contains(text), "{text}");
     }

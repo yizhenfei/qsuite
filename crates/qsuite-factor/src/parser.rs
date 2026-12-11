@@ -1,6 +1,41 @@
 use crate::ast::{Expr, ExprKind, FloatBits, Op};
 use crate::error::FactorError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntaxOperatorSpec {
+    pub symbol: &'static str,
+    pub kind: &'static str,
+    pub precedence: u8,
+    pub op: Op,
+}
+
+impl SyntaxOperatorSpec {
+    const fn new(symbol: &'static str, kind: &'static str, precedence: u8, op: Op) -> Self {
+        Self {
+            symbol,
+            kind,
+            precedence,
+            op,
+        }
+    }
+}
+
+pub const SYNTAX_OPERATORS: &[SyntaxOperatorSpec] = &[
+    SyntaxOperatorSpec::new("||", "infix", 1, Op::Or),
+    SyntaxOperatorSpec::new("&&", "infix", 3, Op::And),
+    SyntaxOperatorSpec::new(">", "infix", 5, Op::Gt),
+    SyntaxOperatorSpec::new(">=", "infix", 5, Op::Ge),
+    SyntaxOperatorSpec::new("<", "infix", 5, Op::Lt),
+    SyntaxOperatorSpec::new("<=", "infix", 5, Op::Le),
+    SyntaxOperatorSpec::new("+", "infix", 7, Op::Add),
+    SyntaxOperatorSpec::new("-", "infix", 7, Op::Sub),
+    SyntaxOperatorSpec::new("*", "infix", 9, Op::Mul),
+    SyntaxOperatorSpec::new("/", "infix", 9, Op::SafeDiv),
+    SyntaxOperatorSpec::new("+", "prefix", 11, Op::Pos),
+    SyntaxOperatorSpec::new("-", "prefix", 11, Op::Neg),
+    SyntaxOperatorSpec::new("!", "prefix", 11, Op::Not),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Int(i64),

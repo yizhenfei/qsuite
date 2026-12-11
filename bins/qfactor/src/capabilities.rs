@@ -2,7 +2,7 @@ use crate::{
     DEFAULT_BOOKSIZE, DEFAULT_DECAY, DEFAULT_IC_HORIZON, DEFAULT_MIN_LIST_DAYS, DEFAULT_TRUNCATION,
     DEFAULT_UNIVERSE, report,
 };
-use qsuite_factor::{BuiltinField, Op};
+use qsuite_factor::{BuiltinField, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules};
 use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_store::DataStore;
 use serde::Serialize;
@@ -137,6 +137,8 @@ struct FactorDsl {
     output_requirement: &'static str,
     builtin_fields: Vec<Field>,
     operators: Vec<Operator>,
+    syntax_operators: Vec<SyntaxOperator>,
+    typing_rules: TypingRules,
 }
 
 #[derive(Serialize)]
@@ -152,6 +154,23 @@ struct Operator {
     arity: usize,
     category: &'static str,
     signature: &'static str,
+    type_rule: &'static str,
+}
+
+#[derive(Serialize)]
+struct SyntaxOperator {
+    symbol: &'static str,
+    kind: &'static str,
+    precedence: u8,
+    maps_to: &'static str,
+    type_rule: &'static str,
+}
+
+#[derive(Serialize)]
+struct TypingRules {
+    shapes: Vec<&'static str>,
+    value_types: Vec<&'static str>,
+    rules: &'static [&'static str],
 }
 
 #[derive(Serialize)]
@@ -165,7 +184,98 @@ struct EvalOptions {
     default_decay: usize,
     default_booksize: f64,
     default_ic_horizon: usize,
+    cli_flags: Vec<CliFlag>,
+    preprocessing: EvalPreprocessing,
 }
+
+#[derive(Serialize)]
+struct CliFlag {
+    flag: &'static str,
+    default: Option<&'static str>,
+    description: &'static str,
+}
+
+#[derive(Serialize)]
+struct EvalPreprocessing {
+    signal_delay: usize,
+    default_neutralize: &'static str,
+    normalization: &'static str,
+    truncation: &'static str,
+    ic_winsorize: &'static str,
+}
+
+const EVAL_CLI_FLAGS: [CliFlag; 14] = [
+    CliFlag {
+        flag: "--start",
+        default: None,
+        description: "Required start date (YYYY-MM-DD).",
+    },
+    CliFlag {
+        flag: "--end",
+        default: None,
+        description: "End date (YYYY-MM-DD). Uses the latest trade date when omitted.",
+    },
+    CliFlag {
+        flag: "--universe",
+        default: Some(DEFAULT_UNIVERSE),
+        description: "Index security ID, all-stock, or all-etf.",
+    },
+    CliFlag {
+        flag: "--benchmark",
+        default: None,
+        description: "Benchmark index ID. Defaults to the universe index or 000300.SH for all-stock and all-etf.",
+    },
+    CliFlag {
+        flag: "--neutralize",
+        default: None,
+        description: "Neutralization mode (sector, industry, market, or none). Defaults to sector for stocks and indices and market for all-etf.",
+    },
+    CliFlag {
+        flag: "--exec-price",
+        default: Some("open"),
+        description: "Execution price mode (open or vwap).",
+    },
+    CliFlag {
+        flag: "--truncation",
+        default: Some("0.08"),
+        description: "Maximum absolute weight per security (0 to 0.5). Set to 0 to disable the cap.",
+    },
+    CliFlag {
+        flag: "--decay",
+        default: Some("0"),
+        description: "Linear weight decay window in trading days (0 to 60). Values of 0 and 1 disable decay.",
+    },
+    CliFlag {
+        flag: "--min-list-days",
+        default: Some("60"),
+        description: "Minimum calendar days since listing for a security to be eligible.",
+    },
+    CliFlag {
+        flag: "--booksize",
+        default: Some("10000000"),
+        description: "Positive portfolio book size used to size positions.",
+    },
+    CliFlag {
+        flag: "--ic-horizon",
+        default: Some("1"),
+        description: "Forward return horizon in trading days for IC and Rank IC (1 to 60).",
+    },
+    CliFlag {
+        flag: "--param",
+        default: None,
+        description: "Override a factor parameter as KEY=VALUE. Repeat for multiple parameters.",
+    },
+    CliFlag {
+        flag: "--no-save",
+        default: Some("false"),
+        description: "Skip saving evaluation results for registered factors to the database.",
+    },
+    CliFlag {
+        flag: "--no-quantiles",
+        default: Some("false"),
+        description: "Skip quantile analysis.",
+    },
+];
 
 pub(super) fn write(
     layout: &StorageLayout,
@@ -220,8 +330,27 @@ pub(super) fn write(
                     arity: op.arity(),
                     category: op.category(),
                     signature: op.signature(),
+                    type_rule: op.type_rule(),
                 })
                 .collect(),
+            syntax_operators: SYNTAX_OPERATORS
+                .iter()
+                .map(|spec| SyntaxOperator {
+                    symbol: spec.symbol,
+                    kind: spec.kind,
+                    precedence: spec.precedence,
+                    maps_to: spec.op.func_name(),
+                    type_rule: spec.op.type_rule(),
+                })
+                .collect(),
+            typing_rules: TypingRules {
+                shapes: Shape::ALL.iter().map(|shape| shape.as_str()).collect(),
+                value_types: ValueType::ALL
+                    .iter()
+                    .map(|value_type| value_type.as_str())
+                    .collect(),
+                rules: dsl_typing_rules(),
+            },
         },
         eval_options: EvalOptions {
             default_universe: DEFAULT_UNIVERSE,
@@ -233,6 +362,14 @@ pub(super) fn write(
             default_decay: DEFAULT_DECAY,
             default_booksize: DEFAULT_BOOKSIZE,
             default_ic_horizon: DEFAULT_IC_HORIZON,
+            cli_flags: EVAL_CLI_FLAGS.into(),
+            preprocessing: EvalPreprocessing {
+                signal_delay: 1,
+                default_neutralize: "sector for stock/index universes; market for all-etf",
+                normalization: "cross-sectional L1 normalization (sum(|w|) = 1)",
+                truncation: "cap per-security |weight| at truncation limit (default 0.08) and iteratively rebalance",
+                ic_winsorize: "cross-sectional 3 * 1.4826 * MAD winsorization for Pearson IC (Rank IC uses raw ranks); excludes limit-up, suspended, and delisted names; requires >= 10 valid names",
+            },
         },
         commands: [
             "check",
@@ -298,5 +435,13 @@ fn write_summary(out: &mut dyn Write, cap: &Capabilities) -> io::Result<()> {
     for (category, count) in categories {
         writeln!(out, "  {category} = {count}")?;
     }
+    let syntax = &cap.factor_dsl.syntax_operators;
+    let infix = syntax.iter().filter(|op| op.kind == "infix").count();
+    writeln!(
+        out,
+        "Syntax operators ({}) = {infix} infix, {} prefix",
+        syntax.len(),
+        syntax.len() - infix
+    )?;
     Ok(())
 }

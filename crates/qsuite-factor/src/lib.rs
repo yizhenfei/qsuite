@@ -21,6 +21,6 @@ pub use error::FactorError;
 pub use panel::{
     BoolVal, DEFAULT_BENCHMARK_INDEX, MarketPanel, PanelFilter, PanelLoadTiming, UniverseMask,
 };
-pub use parser::parse_expr;
+pub use parser::{SYNTAX_OPERATORS, SyntaxOperatorSpec, parse_expr};
 pub use spec::{AstComplexity, FactorSpec, StepDef, measure_complexity};
 pub use typecheck::{CheckedFactor, ExprType, Shape, ValueType, check_factor, dsl_typing_rules};

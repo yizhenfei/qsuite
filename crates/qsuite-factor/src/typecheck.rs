@@ -9,6 +9,8 @@ pub enum Shape {
     Panel,
 }
 impl Shape {
+    pub const ALL: &[Self] = &[Self::Scalar, Self::Series, Self::Panel];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Scalar => "Scalar",
@@ -27,6 +29,15 @@ pub enum ValueType {
     Number,
 }
 impl ValueType {
+    pub const ALL: &[Self] = &[
+        Self::Bool,
+        Self::AdjPrice,
+        Self::RawPrice,
+        Self::AdjVolume,
+        Self::Amount,
+        Self::Number,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bool => "Bool",
@@ -183,6 +194,9 @@ pub fn dsl_typing_rules() -> &'static [&'static str] {
         "AdjPrice (open/high/low/close/vwap) and RawPrice (raw_close/pre_close) are distinct types and cannot be added/subtracted; use ts_delay(close, 1) for prior adjusted close.",
         "The final step named output must have Shape=Panel and a numeric ValueType (not Bool).",
         "Window arguments for ts_* operators must be positive integer literals or integer [params].",
+        "With matching numeric argument types, add/sub/max/min/clip preserve ValueType. safe_div(T, T) yields Number. T / Number, T * Number, and Number * T preserve numeric type T.",
+        "sign, log1p, sqrt, and power require dimensionless Number arguments and return Number.",
+        "cs_rank, cs_zscore, cs_scale, cs_ind_neutralize_*, and explicit to_raw_number(x) convert any numeric Panel to dimensionless Panel<Number>.",
     ]
 }
 

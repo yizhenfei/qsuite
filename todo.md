@@ -76,18 +76,10 @@
 
 ## 三、CLI 工具链与 Agent 研究体验优化
 
-- [ ] **CLI 全局用户级配置与默认数据路径解析（`qfactor` / `qdata`）**
-  - **背景**：当前 `--data-root` 与 `--db` 仅支持命令行参数与环境变量（默认回退 `./data` 与 `.`）。跨目录或非登录 Shell / Agent 沙盒调用时，若未显式设置环境变量会直接找不到本地行情库，导致反复排障与手动拼接路径。
-  - **目标**：
-    - 支持用户级配置文件（如 `~/.config/qsuite/config.toml`），可固化 `data_root`、`db` 等常用默认项；
-    - 统一解析优先级：`CLI 参数 > 环境变量（QSUITE_DATA_ROOT / QSUITE_DB）> ~/.config/qsuite/config.toml > 当前目录默认值（./data / .）`；
-    - 在 `qfactor capabilities --json` 的 `env` 字段中标明生效来源（`cli` / `env` / `config` / `default`），便于快速定位配置状态。
-- [ ] **增强 `qfactor capabilities --json` 自省信息粒度**
-  - **背景**：当前 `capabilities --json` 仅列出函数式算子签名与基础 `eval_options` 枚举，未包含中缀运算符支持、量纲推导规则与评测预处理口径，Agent 在编写新因子时仍需翻阅样例文件、设计文档或额外运行 `--help`。
-  - **目标**：
-    - 在 `factor_dsl` 中补充支持的中缀/一元运算符清单（`+`、`-`、`*`、`/`、`>`、`>=`、`<`、`<=` 等）及其与算子函数的对应关系；
-    - 在 `factor_dsl` 中补充简明物理量纲推导规则摘要（如同类加减保量纲、同类相除得 `Number`、数学函数要求无量纲输入等）；
-    - 在 `eval_options` 中补充常用 CLI 标志说明与内置预处理摘要（`Delay = 1`、默认行业中性化、归一化、截断及 IC 的 MAD 缩尾口径），使 `capabilities --json` 成为真正的单次自省完整入口。
+- [x] **CLI 全局用户级配置与默认数据路径解析（`qfactor` / `qdata`）**
+  - **现状**：已由 `qsuite-storage` 架构统一收口为 `--config` / `qsuited.toml` 配置入口，并在 `qfactor capabilities --json` 的 `env` 字段中输出解析路径与生效来源（`cli` / `env` / `config` / `derived`）。
+- [x] **增强 `qfactor capabilities --json` 自省信息粒度**
+  - **现状**：已在 `factor_dsl` 中补齐 13 个中缀/一元语法运算符（`syntax_operators`）、逐算子 `type_rule` 与物理量纲推导规则（`typing_rules`），并在 `eval_options` 中补齐 `qfactor eval` 常用 `cli_flags` 与内置评测预处理口径（`preprocessing`）。
 
 ---
 

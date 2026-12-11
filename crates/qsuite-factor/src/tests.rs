@@ -24,6 +24,39 @@ fn builtin_typing_metadata_matches_the_typechecker() {
 }
 
 #[test]
+fn syntax_operator_metadata_matches_the_parser() {
+    assert_eq!(SYNTAX_OPERATORS.len(), 13);
+    for spec in SYNTAX_OPERATORS {
+        let symbol = spec.symbol;
+        let source = match (spec.kind, spec.op) {
+            ("infix", Op::And | Op::Or) => format!("is_st {symbol} is_st"),
+            ("infix", _) => format!("close {symbol} close"),
+            ("prefix", Op::Not) => format!("{symbol}is_st"),
+            ("prefix", _) => format!("{symbol}close"),
+            _ => panic!("unknown syntax operator kind: {}", spec.kind),
+        };
+        let expr = parse_expr("output", &source).unwrap();
+        assert!(
+            matches!(expr.kind, ExprKind::Call { op, .. } if op == spec.op),
+            "{source} parsed as {expr:?}, expected {:?}",
+            spec.op
+        );
+    }
+    assert_eq!(Shape::ALL, &[Shape::Scalar, Shape::Series, Shape::Panel]);
+    assert_eq!(
+        ValueType::ALL,
+        &[
+            ValueType::Bool,
+            ValueType::AdjPrice,
+            ValueType::RawPrice,
+            ValueType::AdjVolume,
+            ValueType::Amount,
+            ValueType::Number,
+        ]
+    );
+}
+
+#[test]
 fn reject_incompatible_units_shapes_and_windows() {
     // A valid, independent output prevents final-output validation from hiding
     // a missed error in the expression under test.
