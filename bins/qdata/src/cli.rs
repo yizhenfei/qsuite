@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use qsuite_core::TradeDate;
 
-pub const DEFAULT_DATA_ROOT: &str = "./data";
 pub const DEFAULT_GC_MIN_AGE_SECS: u64 = 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -34,8 +33,10 @@ impl Dataset {
 #[derive(Debug, Clone, Parser)]
 #[command(name = "qdata", version, about = "QSuite historical market data CLI")]
 pub struct Cli {
-    #[arg(long, global = true, env = "QSUITE_DATA_ROOT", default_value = DEFAULT_DATA_ROOT)]
-    pub data_root: PathBuf,
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "PATH")]
+    pub home: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }

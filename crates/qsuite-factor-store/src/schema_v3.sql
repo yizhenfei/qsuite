@@ -1,4 +1,4 @@
-CREATE TABLE IF NOT EXISTS mining_runs (
+CREATE TABLE mining_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     model TEXT NOT NULL, endpoint TEXT NOT NULL,
     config_hash TEXT NOT NULL, config_toml TEXT NOT NULL,
@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS mining_runs (
     prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS mining_attempts (
+CREATE TABLE mining_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL REFERENCES mining_runs(id),
     round_no INTEGER NOT NULL, candidate_index INTEGER NOT NULL,
@@ -18,4 +18,4 @@ CREATE TABLE IF NOT EXISTS mining_attempts (
         'hash_dup', 'gate1_failed', 'gate2_dup', 'accepted')),
     diagnostic_json TEXT NOT NULL, created_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_mining_attempts_run ON mining_attempts(run_id, round_no);
+CREATE INDEX idx_mining_attempts_run ON mining_attempts(run_id, round_no);

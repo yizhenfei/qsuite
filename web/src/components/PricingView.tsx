@@ -1,7 +1,7 @@
 import { Fragment, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { ModelPricing, ParserConfig, PriceRates, PricingSource, SourceInput } from '../api/types';
+import type { ModelPricing, PriceRates, PricingSource, SourceInput } from '../api/types';
 import ModelEditorModal from './ModelEditorModal';
 import {
   Dialog, Empty, ErrorText, dateLabel, describeRule, durationLabel, errorMessage,
@@ -21,64 +21,24 @@ function sourceInput(source: PricingSource): SourceInput {
   };
 }
 
-function ParserForm({ initial, notify }: { initial: ParserConfig | null; notify: Notify }) {
-  const [endpoint, setEndpoint] = useState(initial?.endpoint ?? '');
-  const [model, setModel] = useState(initial?.model ?? '');
-  const [key, setKey] = useState('');
-  const [masked, setMasked] = useState(initial?.api_key ?? '');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError(undefined);
-    const apiKey = key.trim() ? key : masked;
-    if (!apiKey) return setError('请输入 API Key');
-    setBusy(true);
-    try {
-      const updated = await api.saveParser({ endpoint: endpoint.trim(), model: model.trim(), api_key: apiKey });
-      setEndpoint(updated.endpoint);
-      setModel(updated.model);
-      setMasked(updated.api_key);
-      setKey('');
-      notify('已保存解析用 LLM 配置');
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <form className="parser-form" onSubmit={save}>
-      <div className="panel-heading">
-        <h2>全局解析用 LLM</h2>
-        <button type="submit" className="text-button blue" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
-      </div>
-      <input type="url" className="mono" aria-label="Endpoint" placeholder="Endpoint" required
-        value={endpoint} onChange={(event) => setEndpoint(event.target.value)} disabled={busy} />
-      <div className="field-grid two">
-        <input className="mono" aria-label="Model" placeholder="Model" required value={model}
-          onChange={(event) => setModel(event.target.value)} disabled={busy} />
-        <input className="mono" type="password" autoComplete="new-password" aria-label="API Key" placeholder={masked || 'API Key'}
-          required={!masked} value={key} onChange={(event) => setKey(event.target.value)} disabled={busy} />
-      </div>
-      <ErrorText message={error} />
-    </form>
-  );
-}
-
-function ParserCard({ notify }: { notify: Notify }) {
-  const config = useQuery(api.parser);
+function ParserCard() {
+  const { data, error, retry, loading } = useQuery(api.parser);
   return (
     <section className="surface parser-card" aria-label="全局解析用 LLM">
-      {config.data !== undefined ? <ParserForm initial={config.data} notify={notify} /> : (
-        <>
-          <div className="panel-heading"><h2>全局解析用 LLM</h2></div>
-          <ErrorText message={config.error} retry={config.retry} />
-          {config.loading && <Empty>正在加载解析配置…</Empty>}
-        </>
+      <div className="panel-heading">
+        <h2>全局解析用 LLM</h2>
+        {data && <span className={data.configured ? 'green' : 'muted'}>{data.configured ? '已配置' : '未配置'}</span>}
+      </div>
+      <ErrorText message={error} retry={retry} />
+      {loading && <Empty>正在加载解析配置…</Empty>}
+      {data?.configured && (
+        <dl className="parser-details">
+          <dt className="muted">Endpoint</dt><dd className="mono">{data.endpoint}</dd>
+          <dt className="muted">Model</dt><dd className="mono">{data.model}</dd>
+          <dt className="muted">API Key</dt><dd className="mono">{data.api_key_masked}</dd>
+        </dl>
       )}
+      <p className="muted">请在 <code>qsuited.toml</code> 中修改 <code>[pricing_parser_llm]</code> 并重启 <code>qsuited</code>。</p>
     </section>
   );
 }
@@ -256,7 +216,7 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
   return (
     <section className="view" aria-label="模型报价">
       <div className="pricing-cards">
-        <ParserCard notify={notify} />
+        <ParserCard />
         <section className="surface sources-card" aria-label="报价网页抓取源">
           <div className="panel-heading bordered">
             <h2>报价网页抓取源</h2>

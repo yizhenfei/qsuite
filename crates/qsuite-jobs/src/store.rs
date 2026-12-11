@@ -1,22 +1,93 @@
 use crate::{JobsError, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use qsuite_pricing::{
-    ModelPriceSchedule, ParserLlmConfig, PricingDiffItem, default_deepseek_schedules,
-    diff_schedules,
+    ModelPriceSchedule, PricingDiffItem, default_deepseek_schedules, diff_schedules,
 };
-use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
+use qsuite_storage::{
+    StorageError, StorageLayout, StorageSettings,
+    fs::atomic_write_str,
+    sqlite::{self, Migration, SqliteConfig},
+};
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeStruct};
 use std::{
+    fs,
+    io::{self, ErrorKind},
+    ops::Deref,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
-    time::Duration,
+    sync::{Condvar, Mutex, mpsc},
+    thread::{self, JoinHandle},
 };
 
-const SCHEMA: &str = include_str!("schema.sql");
+const NAMESPACE: &str = "jobs";
+pub const JOBS_MIGRATIONS: &[Migration] = &[
+    Migration {
+        namespace: NAMESPACE,
+        version: 1,
+        name: "init_jobs",
+        sql: include_str!("schema.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 2,
+        name: "storage_alerts",
+        sql: include_str!("storage_alerts.sql"),
+    },
+];
+const READ_CONNECTIONS: usize = 4;
+const WRITE_QUEUE_CAPACITY: usize = 64;
+
+type WriteCommand = Box<dyn FnOnce(&mut Connection) + Send>;
 
 pub struct Store {
-    db: Mutex<Connection>,
+    commands: Option<mpsc::SyncSender<WriteCommand>>,
+    writer: Option<JoinHandle<()>>,
+    readers: Mutex<Vec<Connection>>,
+    reader_available: Condvar,
+}
+
+pub(crate) struct TerminalJobLog {
+    pub id: i64,
+    pub path: PathBuf,
+    pub finished_at: Option<String>,
+}
+
+struct Reader<'a> {
+    store: &'a Store,
+    conn: Option<Connection>,
+}
+
+impl Deref for Reader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("checked-out reader")
+    }
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let conn = self.conn.take().expect("checked-out reader");
+        self.store
+            .readers
+            .lock()
+            .expect("reader pool mutex")
+            .push(conn);
+        self.store.reader_available.notify_one();
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.readers.get_mut().expect("reader pool mutex").clear();
+        drop(self.commands.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -189,14 +260,30 @@ pub struct MaintenanceEvent {
     pub payload: EventPayload,
     pub resolution_note: Option<String>,
     pub created_at: String,
+    pub updated_at: String,
     pub resolved_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct EventPayload {
     pub before: Vec<ModelPriceSchedule>,
     pub after: Vec<ModelPriceSchedule>,
     pub diffs: Vec<PricingDiffItem>,
+    #[serde(skip)]
+    pub storage: Option<serde_json::Value>,
+}
+
+impl Serialize for EventPayload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if let Some(storage) = &self.storage {
+            return storage.serialize(serializer);
+        }
+        let mut pricing = serializer.serialize_struct("EventPayload", 3)?;
+        pricing.serialize_field("before", &self.before)?;
+        pricing.serialize_field("after", &self.after)?;
+        pricing.serialize_field("diffs", &self.diffs)?;
+        pricing.end()
+    }
 }
 
 pub(crate) fn timestamp(time: DateTime<Utc>) -> String {
@@ -331,6 +418,13 @@ fn model_row(row: &Row<'_>) -> rusqlite::Result<ModelPricing> {
 }
 
 fn event_row(row: &Row<'_>) -> rusqlite::Result<MaintenanceEvent> {
+    let is_storage_alert: bool = row.get("is_storage_alert")?;
+    let created_at: String = row.get("created_at")?;
+    let resolved_at: Option<String> = row.get("resolved_at")?;
+    let updated_at = row
+        .get::<_, Option<String>>("updated_at")?
+        .or_else(|| resolved_at.clone())
+        .unwrap_or_else(|| created_at.clone());
     Ok(MaintenanceEvent {
         id: row.get("id")?,
         event_type: row.get("event_type")?,
@@ -338,10 +432,18 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<MaintenanceEvent> {
         title: row.get("title")?,
         summary: row.get("summary")?,
         source_id: row.get("source_id")?,
-        payload: json_field(row, "payload_json")?,
+        payload: if is_storage_alert {
+            EventPayload {
+                storage: Some(json_field(row, "payload_json")?),
+                ..EventPayload::default()
+            }
+        } else {
+            json_field(row, "payload_json")?
+        },
         resolution_note: row.get("resolution_note")?,
-        created_at: row.get("created_at")?,
-        resolved_at: row.get("resolved_at")?,
+        created_at,
+        updated_at,
+        resolved_at,
     })
 }
 
@@ -407,96 +509,236 @@ fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
     Ok(snapshot)
 }
 
+fn open_connections(
+    path: &Path,
+    config: &SqliteConfig,
+    seed_defaults: bool,
+) -> Result<(Connection, Vec<Connection>)> {
+    let mut db = sqlite::open_read_write(path, config).map_err(connection_error)?;
+    sqlite::migrate_with(&mut db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
+        if migration.version == 1 && seed_defaults {
+            seed_pricing(tx)?;
+        }
+        Ok::<_, JobsError>(())
+    })?;
+    let readers = (0..READ_CONNECTIONS)
+        .map(|_| sqlite::open_read_only(path, config).map_err(connection_error))
+        .collect::<Result<_>>()?;
+    Ok((db, readers))
+}
+
+fn seed_pricing(tx: &Transaction<'_>) -> Result<()> {
+    let id = insert_source(
+        tx,
+        &PricingSourceInput {
+            name: "DeepSeek Official".into(),
+            url: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing".into(),
+            auto_sync_enabled: true,
+            sync_interval_secs: default_interval(),
+        },
+    )?;
+    for schedule in default_deepseek_schedules() {
+        write_model(tx, &schedule, Some(id))?;
+    }
+    Ok(())
+}
+
+fn connection_error(error: StorageError) -> JobsError {
+    match error {
+        StorageError::InvalidSqliteConfig(_) => JobsError::Invalid(error.to_string()),
+        StorageError::Sqlite(error) => JobsError::Database(error),
+        other => other.into(),
+    }
+}
+
+fn writer_stopped() -> JobsError {
+    io::Error::other("jobs database writer stopped").into()
+}
+
 impl Store {
-    pub fn open(state_dir: &Path, seed_defaults: bool) -> Result<Self> {
-        std::fs::create_dir_all(state_dir.join("configs"))?;
-        std::fs::create_dir_all(state_dir.join("logs"))?;
-        let path = state_dir.join("qsuited.db");
-        if !path.exists() {
-            #[cfg(unix)]
-            use std::os::unix::fs::OpenOptionsExt as _;
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).write(true).truncate(false);
-            #[cfg(unix)]
-            options.mode(0o600);
-            options.open(&path)?;
-        }
-        let mut db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_millis(5000))?;
-        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-        if version == 0 {
-            tx.execute_batch(SCHEMA)?;
-            if seed_defaults && tx.query_row(
-                "SELECT NOT EXISTS (SELECT 1 FROM pricing_sources) AND NOT EXISTS (SELECT 1 FROM model_pricing)",
-                [], |row| row.get::<_, bool>(0),
-            )? {
-                let id = insert_source(&tx, &PricingSourceInput {
-                    name: "DeepSeek Official".into(),
-                    url: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing".into(),
-                    auto_sync_enabled: true,
-                    sync_interval_secs: default_interval(),
-                })?;
-                for schedule in default_deepseek_schedules() {
-                    write_model(&tx, &schedule, Some(id))?;
-                }
-            }
-            tx.pragma_update(None, "user_version", 1)?;
-        }
-        tx.commit()?;
-        Ok(Self { db: Mutex::new(db) })
+    pub fn open(
+        layout: &StorageLayout,
+        storage: &StorageSettings,
+        seed_defaults: bool,
+    ) -> Result<Self> {
+        Self::open_with_config(layout, &SqliteConfig::from(storage), seed_defaults)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Connection> {
-        self.db.lock().expect("qsuited database mutex")
+    pub fn open_with_config(
+        layout: &StorageLayout,
+        config: &SqliteConfig,
+        seed_defaults: bool,
+    ) -> Result<Self> {
+        layout.ensure_dirs()?;
+        let path = layout.db_path();
+        let config = *config;
+        let (commands, queue) = mpsc::sync_channel::<WriteCommand>(WRITE_QUEUE_CAPACITY);
+        let (ready, startup) = mpsc::sync_channel(1);
+        let writer = thread::Builder::new()
+            .name("qsuite-jobs-writer".into())
+            .spawn(move || {
+                let opened = (|| {
+                    let mut options = fs::OpenOptions::new();
+                    options.create_new(true).write(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        options.mode(0o600);
+                    }
+                    match options.open(&path) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    open_connections(&path, &config, seed_defaults)
+                })();
+                match opened {
+                    Ok((mut db, readers)) => {
+                        if ready.send(Ok(readers)).is_ok() {
+                            for command in queue {
+                                command(&mut db);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
+                }
+            })?;
+        match startup.recv().unwrap_or_else(|_| Err(writer_stopped())) {
+            Ok(readers) => Ok(Self {
+                commands: Some(commands),
+                writer: Some(writer),
+                readers: Mutex::new(readers),
+                reader_available: Condvar::new(),
+            }),
+            Err(error) => {
+                drop(commands);
+                let _ = writer.join();
+                Err(error)
+            }
+        }
+    }
+
+    fn read(&self) -> Reader<'_> {
+        let readers = self.readers.lock().expect("reader pool mutex");
+        let mut readers = self
+            .reader_available
+            .wait_while(readers, |readers| readers.is_empty())
+            .expect("reader pool mutex");
+        Reader {
+            store: self,
+            conn: readers.pop(),
+        }
+    }
+
+    fn write_command<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.commands
+            .as_ref()
+            .ok_or_else(writer_stopped)?
+            .send(Box::new(move |db| {
+                let _ = reply.send(work(db));
+            }))
+            .map_err(|_| writer_stopped())?;
+        result.recv().map_err(|_| writer_stopped())?
+    }
+
+    fn write<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.write_command(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let result = work(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        })
     }
 
     pub(crate) fn submit(
         &self,
-        state_dir: &Path,
+        layout: &StorageLayout,
         req: &SubmitMiningJobRequest,
-        config: Option<&str>,
-        path: Option<&Path>,
+        snapshot: &str,
     ) -> Result<Job> {
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        let policy = &req.cost_policy;
-        let model = find_model(&tx, &policy.pricing_model)?;
-        tx.execute(
-            "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
-                              max_total_cost, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-            params![
-                req.title.as_deref().unwrap_or(&policy.pricing_model),
-                policy.pricing_model,
-                model.schedule.currency,
-                policy.max_cost_per_factor.to_string(),
-                policy.window_secs,
-                policy.max_total_cost.map(|cost| cost.to_string()),
-                now(),
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        let config_path = path.map_or_else(
-            || state_dir.join("configs").join(format!("job_{id}.toml")),
-            Path::to_path_buf,
-        );
-        let log_path = state_dir.join("logs").join(format!("job_{id}.log"));
-        tx.execute(
-            "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE id = ?3",
-            params![path_text(&config_path)?, path_text(&log_path)?, id],
-        )?;
-        if let Some(config) = config {
-            use std::io::Write as _;
-            let mut file = tempfile::NamedTempFile::new_in(state_dir.join("configs"))?;
-            file.write_all(config.as_bytes())?;
-            file.as_file().sync_all()?;
-            file.persist(&config_path).map_err(|error| error.error)?;
-        }
-        let job = find_job(&tx, id)?;
-        tx.commit()?;
-        Ok(job)
+        let layout = layout.clone();
+        let title = req.title.clone();
+        let policy = req.cost_policy.clone();
+        let snapshot = snapshot.to_owned();
+        self.write_command(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let model = find_model(&tx, &policy.pricing_model)?;
+            tx.execute(
+                "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
+                                  max_total_cost, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    title.as_deref().unwrap_or(&policy.pricing_model),
+                    policy.pricing_model,
+                    model.schedule.currency,
+                    policy.max_cost_per_factor.to_string(),
+                    policy.window_secs,
+                    policy.max_total_cost.map(|cost| cost.to_string()),
+                    now(),
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            let config_path = std::path::absolute(layout.job_config_path(id))?;
+            let log_path = std::path::absolute(layout.job_log_path(id))?;
+            tx.execute(
+                "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE id = ?3",
+                params![path_text(&config_path)?, path_text(&log_path)?, id],
+            )?;
+            let job = find_job(&tx, id)?;
+            let job_dir = layout.job_dir(id);
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            match builder.create(&job_dir) {
+                Ok(()) => {}
+                Err(error)
+                    if error.kind() == ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(&job_dir)?.is_dir() => {}
+                Err(error) => return Err(error.into()),
+            }
+            let result = atomic_write_str(&config_path, &snapshot)
+                .map_err(JobsError::from)
+                .and_then(|()| tx.execute_batch("COMMIT").map_err(JobsError::from));
+            if let Err(error) = result {
+                let can_cleanup = !tx.is_autocommit()
+                    || (tx.execute_batch("BEGIN IMMEDIATE").is_ok()
+                        && matches!(find_job(&tx, id), Err(JobsError::NotFound(_))));
+                if can_cleanup {
+                    let snapshot_cleanup = fs::remove_file(&config_path);
+                    let directory_cleanup = fs::remove_dir(&job_dir);
+                    for (path, result) in [
+                        (&config_path, snapshot_cleanup),
+                        (&job_dir, directory_cleanup),
+                    ] {
+                        if let Err(cleanup_error) = result
+                            && !matches!(
+                                cleanup_error.kind(),
+                                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                            )
+                        {
+                            eprintln!(
+                                "qsuited could not clean up {}: {cleanup_error}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+                return Err(error);
+            }
+            Ok(job)
+        })
     }
 
     pub fn list_jobs(
@@ -505,7 +747,8 @@ impl Store {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<Job>> {
-        let db = self.lock();
+        let reader = self.read();
+        let db = reader.unchecked_transaction()?;
         let mut jobs = many(
             &db,
             "SELECT * FROM jobs WHERE (?1 IS NULL OR status = ?1) ORDER BY id DESC LIMIT ?2 OFFSET ?3",
@@ -520,7 +763,8 @@ impl Store {
     }
 
     pub fn get_job(&self, id: i64) -> Result<Job> {
-        let db = self.lock();
+        let reader = self.read();
+        let db = reader.unchecked_transaction()?;
         let mut job = find_job(&db, id)?;
         job.window = window_snapshot(&db, &job)?;
         fill_gate_totals(&db, &mut job)?;
@@ -528,7 +772,8 @@ impl Store {
     }
 
     pub fn job_counts(&self) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
-        let db = self.lock();
+        let reader = self.read();
+        let db = reader.unchecked_transaction()?;
         JobStatus::ALL
             .into_iter()
             .map(|status| {
@@ -542,179 +787,210 @@ impl Store {
             .collect()
     }
 
-    pub(crate) fn recover_running_jobs(&self) -> Result<Vec<PathBuf>> {
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        let paths = many(
-            &tx,
-            "SELECT log_path FROM jobs WHERE status = 'running'",
-            [],
-            |row| Ok(PathBuf::from(row.get::<_, String>(0)?)),
-        )?;
-        tx.execute("UPDATE jobs SET status = 'queued', current_pid = NULL, updated_at = ?1 WHERE status = 'running'", [now()])?;
-        tx.commit()?;
-        Ok(paths)
+    pub(crate) fn recover_running_jobs(&self) -> Result<Vec<(i64, PathBuf)>> {
+        self.write(move |tx| {
+            let paths = many(
+                tx,
+                "SELECT id, log_path FROM jobs WHERE status = 'running'",
+                [],
+                |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
+            )?;
+            tx.execute("UPDATE jobs SET status = 'queued', current_pid = NULL, updated_at = ?1 WHERE status = 'running'", [now()])?;
+            Ok(paths)
+        })
     }
 
     pub(crate) fn claim_job(&self) -> Result<Option<Job>> {
-        self.lock().query_row(
-            "UPDATE jobs SET status = 'running', started_at = coalesce(started_at, ?1), updated_at = ?1
-             WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
-             RETURNING *", [now()], job_row,
-        ).optional().map_err(Into::into)
+        self.write(move |tx| {
+            tx.query_row(
+                "UPDATE jobs SET status = 'running', started_at = coalesce(started_at, ?1), updated_at = ?1
+                 WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+                 RETURNING *", [now()], job_row,
+            ).optional().map_err(Into::into)
+        })
     }
 
     pub(crate) fn request_cancel(&self, id: i64) -> Result<Job> {
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        let job = find_job(&tx, id)?;
-        match job.status {
-            JobStatus::Queued => {
-                tx.execute(
-                    "UPDATE jobs SET status = 'cancelled', stop_reason = 'user_stopped',
-                    updated_at = ?2, finished_at = ?2 WHERE id = ?1",
-                    params![id, now()],
-                )?;
+        self.write(move |tx| {
+            let job = find_job(tx, id)?;
+            match job.status {
+                JobStatus::Queued => {
+                    tx.execute(
+                        "UPDATE jobs SET status = 'cancelled', stop_reason = 'user_stopped',
+                        updated_at = ?2, finished_at = ?2 WHERE id = ?1",
+                        params![id, now()],
+                    )?;
+                }
+                JobStatus::Running if job.stop_reason.is_none() => {
+                    tx.execute(
+                        "UPDATE jobs SET stop_reason = 'user_stopped', updated_at = ?2 WHERE id = ?1",
+                        params![id, now()],
+                    )?;
+                }
+                JobStatus::Running if job.stop_reason.as_deref() == Some("user_stopped") => {}
+                _ => {
+                    return Err(JobsError::Conflict(
+                        "job is already stopped or stopping".into(),
+                    ));
+                }
             }
-            JobStatus::Running if job.stop_reason.is_none() => {
-                tx.execute(
-                    "UPDATE jobs SET stop_reason = 'user_stopped', updated_at = ?2 WHERE id = ?1",
-                    params![id, now()],
-                )?;
-            }
-            JobStatus::Running if job.stop_reason.as_deref() == Some("user_stopped") => {}
-            _ => {
-                return Err(JobsError::Conflict(
-                    "job is already stopped or stopping".into(),
-                ));
-            }
-        }
-        let job = find_job(&tx, id)?;
-        tx.commit()?;
-        Ok(job)
+            let job = find_job(tx, id)?;
+            Ok(job)
+        })
     }
 
     pub(crate) fn set_pid(&self, id: i64, pid: Option<u32>) -> Result<()> {
-        self.lock().execute(
-            "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, pid, now()],
-        )?;
-        Ok(())
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, pid, now()],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn set_run(&self, id: i64, run_id: i64) -> Result<()> {
-        self.lock().execute(
-            "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, run_id, now()],
-        )?;
-        Ok(())
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, run_id, now()],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn record_round(
         &self,
-        round: &mut RoundMetrics,
-        price: impl FnOnce(&ModelPriceSchedule, &mut RoundMetrics) -> Result<()>,
+        mut round: RoundMetrics,
+        price: impl FnOnce(&ModelPriceSchedule, &mut RoundMetrics) -> Result<()> + Send + 'static,
     ) -> Result<Option<String>> {
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        let mut job = find_job(&tx, round.job_id)?;
-        let model = find_model(&tx, &job.cost_policy.pricing_model)?;
-        price(&model.schedule, round)?;
-        let inserted = tx.execute(
-            "INSERT INTO mining_round_metrics(job_id, wave_no, run_id, round_no, recorded_at,
-                generated, accepted, gate1_failed, gate2_dup, hash_dup, rejected_syntax, input_cache_hit_tokens,
-                input_cache_miss_tokens, output_tokens, pricing_tier, round_cost, currency, active_ms, timing_json)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
-             ON CONFLICT(job_id, wave_no, run_id, round_no) DO NOTHING",
-            params![round.job_id, round.wave_no, round.run_id, round.round_no, round.recorded_at, round.generated,
-                round.accepted, round.gate1_failed, round.gate2_dup, round.hash_dup, round.rejected_syntax,
-                round.input_cache_hit_tokens, round.input_cache_miss_tokens, round.output_tokens, round.pricing_tier,
-                round.round_cost.to_string(), round.currency, round.active_ms, round.timing.to_string()],
-        )?;
-        if inserted == 0 {
-            return Ok(job.stop_reason);
-        }
-        job.total_cost = checked_add(job.total_cost, round.round_cost)?;
-        job.active_ms = round.active_ms;
-        job.window = window_snapshot(&tx, &job)?;
-        let policy = &job.cost_policy;
-        if job.stop_reason.is_none() {
-            if policy
-                .max_total_cost
-                .is_some_and(|max| job.total_cost >= max)
-            {
-                job.stop_reason = Some("total_cost_exceeded".into());
-            } else if job.active_ms / 1000 >= policy.window_secs
-                && (job.window.window_accepted == 0
-                    || policy
-                        .max_cost_per_factor
-                        .checked_mul(Decimal::from(job.window.window_accepted))
-                        .is_some_and(|max_window_cost| job.window.window_cost > max_window_cost))
-            {
-                job.stop_reason = Some("marginal_cost_exceeded".into());
+        self.write_command(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut job = find_job(&tx, round.job_id)?;
+            let model = find_model(&tx, &job.cost_policy.pricing_model)?;
+            price(&model.schedule, &mut round)?;
+            let inserted = tx.execute(
+                "INSERT INTO mining_round_metrics(job_id, wave_no, run_id, round_no, recorded_at,
+                    generated, accepted, gate1_failed, gate2_dup, hash_dup, rejected_syntax, input_cache_hit_tokens,
+                    input_cache_miss_tokens, output_tokens, pricing_tier, round_cost, currency, active_ms, timing_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+                 ON CONFLICT(job_id, wave_no, run_id, round_no) DO NOTHING",
+                params![round.job_id, round.wave_no, round.run_id, round.round_no, round.recorded_at, round.generated,
+                    round.accepted, round.gate1_failed, round.gate2_dup, round.hash_dup, round.rejected_syntax,
+                    round.input_cache_hit_tokens, round.input_cache_miss_tokens, round.output_tokens, round.pricing_tier,
+                    round.round_cost.to_string(), round.currency, round.active_ms, round.timing.to_string()],
+            )?;
+            if inserted == 0 {
+                return Ok(job.stop_reason);
             }
-        }
-        tx.execute(
-            "UPDATE jobs SET current_run_id = ?2, total_rounds = total_rounds + 1,
-             total_generated = total_generated + ?3, total_accepted = total_accepted + ?4,
-             total_cost = ?5, active_ms = ?6, stop_reason = ?7,
-             error_message = NULL, updated_at = ?8 WHERE id = ?1",
-            params![
-                job.id,
-                round.run_id,
-                round.generated,
-                round.accepted,
-                job.total_cost.to_string(),
-                job.active_ms,
-                job.stop_reason,
-                now()
-            ],
-        )?;
-        tx.commit()?;
-        Ok(job.stop_reason)
+            job.total_cost = checked_add(job.total_cost, round.round_cost)?;
+            job.active_ms = round.active_ms;
+            job.window = window_snapshot(&tx, &job)?;
+            let policy = &job.cost_policy;
+            if job.stop_reason.is_none() {
+                if policy
+                    .max_total_cost
+                    .is_some_and(|max| job.total_cost >= max)
+                {
+                    job.stop_reason = Some("total_cost_exceeded".into());
+                } else if job.active_ms / 1000 >= policy.window_secs
+                    && (job.window.window_accepted == 0
+                        || policy
+                            .max_cost_per_factor
+                            .checked_mul(Decimal::from(job.window.window_accepted))
+                            .is_some_and(|max_window_cost| job.window.window_cost > max_window_cost))
+                {
+                    job.stop_reason = Some("marginal_cost_exceeded".into());
+                }
+            }
+            tx.execute(
+                "UPDATE jobs SET current_run_id = ?2, total_rounds = total_rounds + 1,
+                 total_generated = total_generated + ?3, total_accepted = total_accepted + ?4,
+                 total_cost = ?5, active_ms = ?6, stop_reason = ?7,
+                 error_message = NULL, updated_at = ?8 WHERE id = ?1",
+                params![
+                    job.id,
+                    round.run_id,
+                    round.generated,
+                    round.accepted,
+                    job.total_cost.to_string(),
+                    job.active_ms,
+                    job.stop_reason,
+                    now()
+                ],
+            )?;
+            tx.commit()?;
+            Ok(job.stop_reason)
+        })
     }
 
     pub(crate) fn finish_child(&self, id: i64, active_ms: u64) -> Result<()> {
-        self.lock().execute(
-            "UPDATE jobs SET current_pid = NULL, active_ms = max(active_ms, ?2),
-            updated_at = ?3 WHERE id = ?1",
-            params![id, active_ms, now()],
-        )?;
-        Ok(())
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET current_pid = NULL, active_ms = max(active_ms, ?2),
+                updated_at = ?3 WHERE id = ?1",
+                params![id, active_ms, now()],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn complete_wave(&self, id: i64) -> Result<()> {
-        self.lock().execute(
-            "UPDATE jobs SET waves_completed = waves_completed + 1, current_run_id = NULL,
-            consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE id = ?1",
-            params![id, now()],
-        )?;
-        Ok(())
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET waves_completed = waves_completed + 1, current_run_id = NULL,
+                consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE id = ?1",
+                params![id, now()],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn record_failure(&self, id: i64, message: &str) -> Result<u64> {
-        Ok(self.lock().query_row(
-            "UPDATE jobs SET consecutive_failures = consecutive_failures + 1,
-            error_message = ?2, updated_at = ?3 WHERE id = ?1 RETURNING consecutive_failures",
-            params![id, message, now()],
-            |row| row.get(0),
-        )?)
+        let message = message.to_owned();
+        self.write(move |tx| {
+            Ok(tx.query_row(
+                "UPDATE jobs SET consecutive_failures = consecutive_failures + 1,
+                error_message = ?2, updated_at = ?3 WHERE id = ?1 RETURNING consecutive_failures",
+                params![id, message, now()],
+                |row| row.get(0),
+            )?)
+        })
     }
 
     pub(crate) fn stop_job(&self, id: i64, error: Option<&str>) -> Result<()> {
-        self.lock().execute(
-            "UPDATE jobs SET
-            status = CASE WHEN stop_reason = 'user_stopped' THEN 'cancelled'
-                WHEN stop_reason IS NOT NULL AND ?2 IS NULL THEN 'completed' ELSE 'failed' END,
-            current_pid = NULL, error_message = ?2, finished_at = ?3, updated_at = ?3
-            WHERE id = ?1 AND status = 'running'",
-            params![id, error, now()],
-        )?;
-        Ok(())
+        let error = error.map(str::to_owned);
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET
+                status = CASE WHEN stop_reason = 'user_stopped' THEN 'cancelled'
+                    WHEN stop_reason IS NOT NULL AND ?2 IS NULL THEN 'completed' ELSE 'failed' END,
+                current_pid = NULL, error_message = ?2, finished_at = ?3, updated_at = ?3
+                WHERE id = ?1 AND status = 'running'",
+                params![id, error, now()],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn execution_state(&self, id: i64) -> Result<Job> {
-        find_job(&self.lock(), id)
+        find_job(&self.read(), id)
+    }
+
+    pub(crate) fn terminal_job_logs(&self) -> Result<Vec<TerminalJobLog>> {
+        many(
+            &self.read(),
+            "SELECT id, log_path, finished_at FROM jobs
+             WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY id",
+            [],
+            |row| {
+                Ok(TerminalJobLog {
+                    id: row.get(0)?,
+                    path: PathBuf::from(row.get::<_, String>(1)?),
+                    finished_at: row.get(2)?,
+                })
+            },
+        )
     }
 
     pub fn metrics(
@@ -725,7 +1001,8 @@ impl Store {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<RoundMetrics>> {
-        let db = self.lock();
+        let reader = self.read();
+        let db = reader.unchecked_transaction()?;
         find_job(&db, id)?;
         many(
             &db,
@@ -744,12 +1021,12 @@ impl Store {
     }
 
     pub fn get_source(&self, id: i64) -> Result<PricingSource> {
-        find_source(&self.lock(), id)
+        find_source(&self.read(), id)
     }
 
     pub fn list_sources(&self) -> Result<Vec<PricingSource>> {
         many(
-            &self.lock(),
+            &self.read(),
             "SELECT * FROM pricing_sources ORDER BY id",
             [],
             source_row,
@@ -758,57 +1035,56 @@ impl Store {
 
     pub fn create_source(&self, input: &PricingSourceInput) -> Result<PricingSource> {
         validate_source(input)?;
-        let db = self.lock();
-        find_source(&db, insert_source(&db, input)?)
+        let input = input.clone();
+        self.write(move |tx| find_source(tx, insert_source(tx, &input)?))
     }
 
     pub fn update_source(&self, id: i64, input: &PricingSourceInput) -> Result<PricingSource> {
         validate_source(input)?;
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        let previous = find_source(&tx, id)?;
-        tx.execute(
-            "UPDATE pricing_sources SET name = ?2, url = ?3, auto_sync_enabled = ?4,
-            sync_interval_secs = ?5, updated_at = ?6,
-            last_checked_at = CASE WHEN url = ?3 THEN last_checked_at END,
-            last_verified_at = CASE WHEN url = ?3 THEN last_verified_at END,
-            last_error = CASE WHEN url = ?3 THEN last_error END WHERE id = ?1",
-            params![
-                id,
-                input.name,
-                input.url,
-                input.auto_sync_enabled,
-                input.sync_interval_secs,
-                now()
-            ],
-        )?;
-        if previous.input.url != input.url {
-            supersede_pending(&tx, id, "pricing source URL changed")?;
-        }
-        let source = find_source(&tx, id)?;
-        tx.commit()?;
-        Ok(source)
+        let input = input.clone();
+        self.write(move |tx| {
+            let previous = find_source(tx, id)?;
+            tx.execute(
+                "UPDATE pricing_sources SET name = ?2, url = ?3, auto_sync_enabled = ?4,
+                sync_interval_secs = ?5, updated_at = ?6,
+                last_checked_at = CASE WHEN url = ?3 THEN last_checked_at END,
+                last_verified_at = CASE WHEN url = ?3 THEN last_verified_at END,
+                last_error = CASE WHEN url = ?3 THEN last_error END WHERE id = ?1",
+                params![
+                    id,
+                    input.name,
+                    input.url,
+                    input.auto_sync_enabled,
+                    input.sync_interval_secs,
+                    now()
+                ],
+            )?;
+            if previous.input.url != input.url {
+                supersede_pending(tx, id, "pricing source URL changed")?;
+            }
+            let source = find_source(tx, id)?;
+            Ok(source)
+        })
     }
 
     pub fn delete_source(&self, id: i64) -> Result<()> {
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        supersede_pending(&tx, id, "pricing source deleted")?;
-        require_row(
-            tx.execute("DELETE FROM pricing_sources WHERE id = ?1", [id])?,
-            "pricing source",
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.write(move |tx| {
+            supersede_pending(tx, id, "pricing source deleted")?;
+            require_row(
+                tx.execute("DELETE FROM pricing_sources WHERE id = ?1", [id])?,
+                "pricing source",
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_model(&self, model: &str) -> Result<ModelPricing> {
-        find_model(&self.lock(), model)
+        find_model(&self.read(), model)
     }
 
     pub fn list_models(&self) -> Result<Vec<ModelPricing>> {
         many(
-            &self.lock(),
+            &self.read(),
             "SELECT * FROM model_pricing ORDER BY model",
             [],
             model_row,
@@ -817,12 +1093,14 @@ impl Store {
 
     pub fn create_model(&self, schedule: &ModelPriceSchedule) -> Result<ModelPricing> {
         schedule.validate()?;
-        let db = self.lock();
-        if model_exists(&db, &schedule.model)? {
-            return Err(JobsError::Conflict("pricing model already exists".into()));
-        }
-        write_model(&db, schedule, None)?;
-        find_model(&db, &schedule.model)
+        let schedule = schedule.clone();
+        self.write(move |tx| {
+            if model_exists(tx, &schedule.model)? {
+                return Err(JobsError::Conflict("pricing model already exists".into()));
+            }
+            write_model(tx, &schedule, None)?;
+            find_model(tx, &schedule.model)
+        })
     }
 
     pub fn update_model(&self, model: &str, schedule: &ModelPriceSchedule) -> Result<ModelPricing> {
@@ -832,63 +1110,43 @@ impl Store {
             ));
         }
         schedule.validate()?;
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        let previous = find_model(&tx, model)?;
-        if previous.schedule.currency != schedule.currency {
-            ensure_model_idle(&tx, model)?;
-        }
-        write_model(&tx, schedule, previous.source_id)?;
-        let updated = find_model(&tx, model)?;
-        tx.commit()?;
-        Ok(updated)
+        let model = model.to_owned();
+        let schedule = schedule.clone();
+        self.write(move |tx| {
+            let previous = find_model(tx, &model)?;
+            if previous.schedule.currency != schedule.currency {
+                ensure_model_idle(tx, &model)?;
+            }
+            write_model(tx, &schedule, previous.source_id)?;
+            let updated = find_model(tx, &model)?;
+            Ok(updated)
+        })
     }
 
     pub fn delete_model(&self, model: &str) -> Result<()> {
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        ensure_model_idle(&tx, model)?;
-        require_row(
-            tx.execute("DELETE FROM model_pricing WHERE model = ?1", [model])?,
-            "pricing model",
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn parser_settings(&self) -> Result<Option<ParserLlmConfig>> {
-        parser_settings(&self.lock())
-    }
-
-    pub fn set_parser_settings(&self, mut cfg: ParserLlmConfig) -> Result<ParserLlmConfig> {
-        validate_url(&cfg.endpoint)?;
-        if cfg.model.trim().is_empty() || cfg.api_key.trim().is_empty() {
-            return Err(JobsError::Invalid(
-                "parser model and API key are required".into(),
-            ));
-        }
-        let db = self.lock();
-        if let Some(existing) = parser_settings(&db)?
-            && cfg.api_key == existing.masked().api_key
-        {
-            cfg.api_key = existing.api_key;
-        }
-        if cfg.api_key.starts_with("sk-***") {
-            return Err(JobsError::Invalid("a parser API key is required".into()));
-        }
-        db.execute("INSERT INTO settings(key, value_json, updated_at) VALUES ('pricing_parser_llm', ?1, ?2)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-            params![serde_json::to_string(&cfg)?, now()])?;
-        Ok(cfg.masked())
+        let model = model.to_owned();
+        self.write(move |tx| {
+            ensure_model_idle(tx, &model)?;
+            require_row(
+                tx.execute("DELETE FROM model_pricing WHERE model = ?1", [model])?,
+                "pricing model",
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn sync_error(&self, source: &PricingSource, error: &str) -> Result<()> {
-        self.lock().execute(
-            "UPDATE pricing_sources SET last_error = ?2, last_checked_at = ?3,
-            updated_at = ?3 WHERE id = ?1 AND url = ?4",
-            params![source.id, error, now(), source.input.url],
-        )?;
-        Ok(())
+        let id = source.id;
+        let url = source.input.url.clone();
+        let error = error.to_owned();
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE pricing_sources SET last_error = ?2, last_checked_at = ?3,
+                updated_at = ?3 WHERE id = ?1 AND url = ?4",
+                params![id, error, now(), url],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn record_check(
@@ -896,46 +1154,97 @@ impl Store {
         source: &PricingSource,
         after: Vec<ModelPriceSchedule>,
     ) -> Result<MaintenanceEvent> {
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        let current = find_source(&tx, source.id)?;
-        if current.input.url != source.input.url {
-            return Err(JobsError::Conflict(
-                "pricing source URL changed during sync".into(),
-            ));
+        let source = source.clone();
+        self.write(move |tx| {
+            let current = find_source(tx, source.id)?;
+            if current.input.url != source.input.url {
+                return Err(JobsError::Conflict(
+                    "pricing source URL changed during sync".into(),
+                ));
+            }
+            let before = source_schedules(tx, source.id)?;
+            let diffs = diff_schedules(&before, &after);
+            let verified = diffs.is_empty();
+            supersede_pending(tx, source.id, "new pricing check completed")?;
+            let checked_at = now();
+            tx.execute(
+                "UPDATE pricing_sources SET last_checked_at = ?2, updated_at = ?2, last_error = NULL,
+                 last_verified_at = CASE WHEN ?3 THEN ?2 ELSE last_verified_at END WHERE id = ?1",
+                params![source.id, checked_at, verified],
+            )?;
+            let (event_type, status, title, summary) = if verified {
+                (
+                    "pricing_check",
+                    "verified",
+                    "Pricing verified",
+                    "Published pricing matches active schedules",
+                )
+            } else {
+                (
+                    "pricing_change",
+                    "pending",
+                    "Pricing change",
+                    "Published pricing differs from active schedules",
+                )
+            };
+            tx.execute("INSERT INTO maintenance_events(event_type, status, title, summary, source_id,
+                payload_json, created_at, updated_at, resolved_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?7,CASE WHEN ?8 THEN ?7 END)",
+                params![event_type, status, title, summary, source.id,
+                    serde_json::to_string(&EventPayload { before, after, diffs, storage: None })?, checked_at, verified])?;
+            let event = find_event(tx, tx.last_insert_rowid())?;
+            Ok(event)
+        })
+    }
+
+    pub fn upsert_storage_alert(
+        &self,
+        event_type: &str,
+        title: &str,
+        summary: &str,
+        payload_json: &str,
+    ) -> Result<()> {
+        if event_type.trim().is_empty() {
+            return Err(JobsError::Invalid("storage alert type is required".into()));
         }
-        let before = source_schedules(&tx, source.id)?;
-        let diffs = diff_schedules(&before, &after);
-        let verified = diffs.is_empty();
-        supersede_pending(&tx, source.id, "new pricing check completed")?;
-        let checked_at = now();
-        tx.execute(
-            "UPDATE pricing_sources SET last_checked_at = ?2, updated_at = ?2, last_error = NULL,
-             last_verified_at = CASE WHEN ?3 THEN ?2 ELSE last_verified_at END WHERE id = ?1",
-            params![source.id, checked_at, verified],
-        )?;
-        let (event_type, status, title, summary) = if verified {
-            (
-                "pricing_check",
-                "verified",
-                "Pricing verified",
-                "Published pricing matches active schedules",
-            )
-        } else {
-            (
-                "pricing_change",
-                "pending",
-                "Pricing change",
-                "Published pricing differs from active schedules",
-            )
-        };
-        tx.execute("INSERT INTO maintenance_events(event_type, status, title, summary, source_id,
-            payload_json, created_at, resolved_at) VALUES (?1,?2,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN ?7 END)",
-            params![event_type, status, title, summary, source.id,
-                serde_json::to_string(&EventPayload { before, after, diffs })?, checked_at, verified])?;
-        let event = find_event(&tx, tx.last_insert_rowid())?;
-        tx.commit()?;
-        Ok(event)
+        serde_json::from_str::<serde_json::Value>(payload_json)?;
+        let [event_type, title, summary, payload_json] =
+            [event_type, title, summary, payload_json].map(str::to_owned);
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT INTO maintenance_events(event_type, status, title, summary, payload_json,
+                    created_at, updated_at, is_storage_alert)
+                 VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?5, 1)
+                 ON CONFLICT(event_type) WHERE is_storage_alert = 1 AND status = 'pending'
+                 DO UPDATE SET title = excluded.title, summary = excluded.summary,
+                    payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+                params![event_type, title, summary, payload_json, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn resolve_storage_alert(&self, event_type: &str, resolution_note: &str) -> Result<()> {
+        let event_type = event_type.to_owned();
+        let resolution_note = resolution_note.to_owned();
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE maintenance_events SET status = 'resolved', resolution_note = ?2,
+                    resolved_at = ?3, updated_at = ?3
+                 WHERE event_type = ?1 AND is_storage_alert = 1 AND status = 'pending'",
+                params![event_type, resolution_note, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn active_storage_alerts(&self) -> Result<Vec<MaintenanceEvent>> {
+        many(
+            &self.read(),
+            "SELECT * FROM maintenance_events WHERE is_storage_alert = 1 AND status = 'pending'
+             ORDER BY updated_at DESC, id DESC",
+            [],
+            event_row,
+        )
     }
 
     pub fn list_events(
@@ -945,14 +1254,22 @@ impl Store {
         offset: u64,
     ) -> Result<Vec<MaintenanceEvent>> {
         if status.is_some_and(|value| {
-            !["pending", "verified", "approved", "rejected", "superseded"].contains(&value)
+            ![
+                "pending",
+                "verified",
+                "approved",
+                "rejected",
+                "superseded",
+                "resolved",
+            ]
+            .contains(&value)
         }) {
             return Err(JobsError::Invalid(
                 "invalid maintenance event status".into(),
             ));
         }
         many(
-            &self.lock(),
+            &self.read(),
             "SELECT * FROM maintenance_events WHERE (?1 IS NULL OR status = ?1)
             ORDER BY id DESC LIMIT ?2 OFFSET ?3",
             params![status, limit.min(1000), offset],
@@ -961,7 +1278,7 @@ impl Store {
     }
 
     pub fn pending_count(&self) -> Result<u64> {
-        Ok(self.lock().query_row(
+        Ok(self.read().query_row(
             "SELECT count(*) FROM maintenance_events WHERE status = 'pending'",
             [],
             |row| row.get(0),
@@ -977,24 +1294,29 @@ impl Store {
     }
 
     fn resolve_event(&self, id: i64, approve: bool) -> Result<MaintenanceEvent> {
-        let mut db = self.lock();
-        let tx = db.transaction()?;
-        let event = find_event(&tx, id)?;
-        if event.status != "pending" {
-            return Err(JobsError::Conflict(
-                "maintenance event is already resolved".into(),
-            ));
-        }
-        if approve {
-            apply_event(&tx, &event)?;
-        }
-        tx.execute(
-            "UPDATE maintenance_events SET status = ?2, resolved_at = ?3 WHERE id = ?1",
-            params![id, if approve { "approved" } else { "rejected" }, now()],
-        )?;
-        let event = find_event(&tx, id)?;
-        tx.commit()?;
-        Ok(event)
+        self.write(move |tx| {
+            let event = find_event(tx, id)?;
+            if event.status != "pending" {
+                return Err(JobsError::Conflict(
+                    "maintenance event is already resolved".into(),
+                ));
+            }
+            if event.payload.storage.is_some() {
+                return Err(JobsError::Conflict(
+                    "storage alerts resolve automatically".into(),
+                ));
+            }
+            if approve {
+                apply_event(tx, &event)?;
+            }
+            tx.execute(
+                "UPDATE maintenance_events SET status = ?2, resolved_at = ?3, updated_at = ?3
+                 WHERE id = ?1",
+                params![id, if approve { "approved" } else { "rejected" }, now()],
+            )?;
+            let event = find_event(tx, id)?;
+            Ok(event)
+        })
     }
 }
 
@@ -1076,16 +1398,6 @@ fn ensure_model_idle(db: &Connection, model: &str) -> Result<()> {
     Ok(())
 }
 
-fn parser_settings(db: &Connection) -> Result<Option<ParserLlmConfig>> {
-    Ok(db
-        .query_row(
-            "SELECT value_json FROM settings WHERE key = 'pricing_parser_llm'",
-            [],
-            |row| json_field(row, "value_json"),
-        )
-        .optional()?)
-}
-
 fn source_schedules(db: &Connection, id: i64) -> Result<Vec<ModelPriceSchedule>> {
     many(
         db,
@@ -1096,7 +1408,7 @@ fn source_schedules(db: &Connection, id: i64) -> Result<Vec<ModelPriceSchedule>>
 }
 
 fn supersede_pending(tx: &Transaction<'_>, source_id: i64, note: &str) -> Result<()> {
-    tx.execute("UPDATE maintenance_events SET status = 'superseded', resolved_at = ?2, resolution_note = ?3
+    tx.execute("UPDATE maintenance_events SET status = 'superseded', resolved_at = ?2, updated_at = ?2, resolution_note = ?3
         WHERE source_id = ?1 AND status = 'pending'", params![source_id, now(), note])?;
     Ok(())
 }
@@ -1164,4 +1476,54 @@ fn fill_gate_totals(db: &Connection, job: &mut Job) -> Result<()> {
     job.total_gate1_failed = gate1_failed;
     job.total_gate2_dup = gate2_dup;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qsuite_storage::PathSource;
+    use rusqlite::MAIN_DB;
+
+    #[test]
+    fn separates_read_only_connections_from_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        let config = SqliteConfig {
+            busy_timeout_ms: 2345,
+            cache_size_kb: 678,
+        };
+        let store = Store::open_with_config(&layout, &config, false).unwrap();
+
+        let readers: Vec<_> = (0..READ_CONNECTIONS).map(|_| store.read()).collect();
+        for reader in &readers {
+            assert!(reader.is_readonly(MAIN_DB).unwrap());
+            assert_eq!(
+                reader
+                    .pragma_query_value(None, "query_only", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                reader
+                    .pragma_query_value(None, "cache_size", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+                -678
+            );
+        }
+        let caller = thread::current().id();
+        store
+            .write(move |tx| {
+                assert_ne!(thread::current().id(), caller);
+                assert!(!tx.is_readonly(MAIN_DB)?);
+                assert!(!tx.is_autocommit());
+                assert_eq!(
+                    tx.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u64>(0))?,
+                    2345
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(readers);
+        assert_eq!(store.readers.lock().unwrap().len(), READ_CONNECTIONS);
+    }
 }

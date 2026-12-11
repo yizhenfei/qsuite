@@ -22,7 +22,7 @@ use std::{
 #[command(about = "Mine factors with a configured language model")]
 pub(super) struct MineArgs {
     #[arg(long, value_name = "PATH")]
-    config: PathBuf,
+    mine_config: PathBuf,
     #[arg(
         long,
         help = "Print the sanitized prompts without contacting the model"
@@ -94,8 +94,8 @@ pub(super) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let raw = fs::read_to_string(&args.config)
-        .map_err(|error| Failure(1, format!("{}: {error}", args.config.display())))?;
+    let raw = fs::read_to_string(&args.mine_config)
+        .map_err(|error| Failure(1, format!("{}: {error}", args.mine_config.display())))?;
     let mut config = MineConfig::deserialize_toml(&raw)?;
     if let Some(model) = args.model {
         config.llm.model = model;

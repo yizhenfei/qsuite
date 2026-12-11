@@ -1,12 +1,15 @@
 pub mod config;
+mod job_logs;
+pub mod maintenance;
 pub mod manager;
 pub mod store;
 
 pub use config::JobsConfig;
+pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};
 pub use manager::{JobManager, LogChunk, ServiceStatus};
 pub use store::{
-    CostPolicy, EventPayload, Job, JobStatus, MaintenanceEvent, ModelPricing, PricingSource,
-    PricingSourceInput, RoundMetrics, Store, SubmitMiningJobRequest, WindowSnapshot,
+    CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobStatus, MaintenanceEvent, ModelPricing,
+    PricingSource, PricingSourceInput, RoundMetrics, Store, SubmitMiningJobRequest, WindowSnapshot,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +26,8 @@ pub enum JobsError {
     Database(#[from] rusqlite::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Storage(#[from] qsuite_storage::StorageError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]

@@ -79,7 +79,6 @@ impl FactorStore {
     pub fn get_mining_run(&self, run_id: i64) -> Result<MiningRunRecord> {
         let missing = || FactorStoreError::NotFound(format!("mining run #{run_id}"));
         let conn = self.open_ro_if_exists()?.ok_or_else(missing)?;
-        if version(&conn)? < 3 { return Err(missing()); }
         conn.query_row("SELECT * FROM mining_runs WHERE id=?1", [run_id], MiningRunRecord::read)
             .optional()?.ok_or_else(missing)
     }
@@ -106,7 +105,6 @@ impl FactorStore {
     }
     pub fn list_mining_attempts(&self, run_id: i64) -> Result<Vec<MiningAttemptRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
-        if version(&conn)? < 3 { return Ok(Vec::new()); }
         let sql = "SELECT * FROM mining_attempts WHERE run_id=?1 ORDER BY round_no,candidate_index,id";
         let mut stmt = conn.prepare(sql)?;
         Ok(stmt.query_map([run_id], MiningAttemptRecord::read)?.collect::<rusqlite::Result<_>>()?)
@@ -115,7 +113,6 @@ impl FactorStore {
     pub fn list_recent_mining_attempts(&self, limit_rounds: usize) -> Result<Vec<MiningAttemptRecord>> {
         if limit_rounds == 0 { return Ok(Vec::new()); }
         let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
-        if version(&conn)? < 3 { return Ok(Vec::new()); }
         let mut stmt = conn.prepare(
             "WITH recent_rounds AS (
                  SELECT run_id, round_no, MAX(id) AS last_id FROM mining_attempts
@@ -131,7 +128,6 @@ impl FactorStore {
     pub fn list_frequent_rejected_factors(&self, limit: usize) -> Result<Vec<RejectedAvoidEntry>> {
         if limit == 0 { return Ok(Vec::new()); }
         let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
-        if version(&conn)? < 3 { return Ok(Vec::new()); }
         let mut stmt = conn.prepare(
             "SELECT f.id, f.expr_toml,
                     COALESCE(SUM(CASE WHEN ma.outcome = 'hash_dup' THEN 1 ELSE 0 END), 0) AS dup_count,

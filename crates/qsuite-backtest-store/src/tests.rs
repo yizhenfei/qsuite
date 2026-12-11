@@ -1,12 +1,19 @@
-use std::{fs, path::Path};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    sync::Barrier,
+    thread,
+};
 
 use qsuite_backtest::{
     BacktestConfig, BacktestMetrics, BacktestResult, DailyEquityRow, FillRecord,
 };
 use qsuite_core::TradeDate;
-use qsuite_factor_store::{
-    CURRENT_DB_VERSION, CreateFactorInput, FactorSource, FactorStore, MAX_COMPAT_DB_VERSION,
-};
+use qsuite_factor_store::{CreateFactorInput, CreateMiningRunInput, FactorSource, FactorStore};
+use qsuite_jobs::{CostPolicy, JobManager, JobStatus, JobsConfig, SubmitMiningJobRequest};
+use qsuite_storage::{PathSource, StorageLayout, sqlite};
 use qsuite_strategy_sdk::{Side, StrategyMeta, Symbol};
 use rusqlite::Connection;
 use rust_decimal::Decimal;
@@ -121,13 +128,6 @@ fn result() -> BacktestResult {
     }
 }
 
-fn user_version(path: &Path) -> i32 {
-    Connection::open(path)
-        .unwrap()
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap()
-}
-
 fn create_factor(store: &FactorStore, name: &str, formula: &str, parents: &[String]) -> i64 {
     store
         .create_factor(CreateFactorInput {
@@ -142,178 +142,193 @@ fn create_factor(store: &FactorStore, name: &str, formula: &str, parents: &[Stri
 }
 
 #[test]
-fn initializes_v2_and_interoperates_with_factor_store() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("db/qsuite.db");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    drop(Connection::open(&path).unwrap());
-    assert_eq!(user_version(&path), 0);
-    let backtests = BacktestStore::open(&path).unwrap();
-    assert_eq!(user_version(&path), 2);
-    assert!(backtests.list_runs(None).unwrap().is_empty());
-    backtests
-        .save_run(Some("trial"), "test-hash", &result())
-        .unwrap();
-    let before = backtests.get_run("trial").unwrap();
-    let factors = FactorStore::new(&path);
-    let conn = Connection::open(&path).unwrap();
-    conn.execute(
-        "INSERT INTO factors (name, expr_toml, expr_hash, status, source, created_at, updated_at)
-         VALUES ('legacy', '[steps]', 'legacy_hash', 'accepted', 'manual', '2025-01-02', '2025-01-02')",
-        [],
-    )
-    .unwrap();
-    assert!(
-        factors
-            .list_accepted_fingerprints("config")
-            .unwrap()
-            .is_empty()
-    );
-    let missing = factors.list_missing_fingerprint_factors("config").unwrap();
-    assert_eq!(missing.len(), 1);
-    assert_eq!(missing[0].id, factors.get_factor("legacy").unwrap().id);
-    let has_fingerprints = || {
-        conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema
-                            WHERE type = 'table' AND name = 'factor_fingerprints')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap()
-    };
-    assert!(!has_fingerprints());
-    assert_eq!(user_version(&path), 2);
-
-    let factor_id = create_factor(&factors, "price", "[steps]\noutput = 'close'", &[]);
-    assert_eq!(factors.get_factor("price").unwrap().id, factor_id);
-    assert!(has_fingerprints());
-    assert_eq!(user_version(&path), CURRENT_DB_VERSION);
-    assert_eq!(backtests.get_run("trial").unwrap(), before);
-
-    let factor_path = root.path().join("factor.db");
-    create_factor(
-        &FactorStore::new(&factor_path),
-        "price",
-        "[steps]\noutput = 'close'",
-        &[],
-    );
-    let factor_schema = |conn: &Connection| {
-        conn.prepare(
-            "SELECT sql FROM sqlite_schema WHERE tbl_name IN ('factors', 'factor_parents', 'factor_evals')
-             AND sql IS NOT NULL ORDER BY name",
-        )
-        .unwrap()
-        .query_map([], |row| row.get::<_, String>(0))
-        .unwrap()
-        .map(|sql| {
-            sql.unwrap()
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("--"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        factor_schema(&conn),
-        factor_schema(&Connection::open(factor_path).unwrap())
-    );
-    assert_eq!(
-        conn.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
-            .unwrap(),
-        "wal"
-    );
-}
-
-#[test]
-fn migrates_v1_losslessly_and_both_stores_can_write_afterward() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("qsuite.db");
-    let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(include_str!("../../qsuite-factor-store/src/schema.sql"))
-        .unwrap();
-    conn.execute_batch(
-        "ALTER TABLE factor_evals DROP COLUMN benchmark;
-         PRAGMA user_version = 1;
-         INSERT INTO factors (id, name, expr_toml, expr_hash, status, source, created_at, updated_at)
-         VALUES (1, 'price', '[steps]
-         output = ''close''', 'price_hash', 'draft', 'manual', '2025-01-02', '2025-01-02'),
-                (2, 'volume', '[steps]
-         output = ''volume''', 'volume_hash', 'draft', 'manual', '2025-01-02', '2025-01-02');
-         INSERT INTO factor_parents (child_id, parent_id) VALUES (2, 1);",
-    )
-    .unwrap();
-
-    let factors = FactorStore::new(&path);
-    let price_id = factors.get_factor("price").unwrap().id;
-    let volume_id = factors.get_factor("volume").unwrap().id;
-    let before = serde_json::to_value(factors.get_factor("volume").unwrap()).unwrap();
-    assert_eq!(user_version(&path), 1);
-
-    let backtests = BacktestStore::open(&path).unwrap();
-    assert_eq!(user_version(&path), 2);
-    assert_eq!(
-        serde_json::to_value(factors.get_factor("volume").unwrap()).unwrap(),
-        before
-    );
-    assert_eq!(factors.get_factor("price").unwrap().id, price_id);
-    assert_eq!(factors.get_factor("volume").unwrap().parent_ids, [price_id]);
-    let saved = backtests
-        .save_run(Some("trial"), "test-hash", &result())
-        .unwrap();
-    let open_id = create_factor(
-        &factors,
-        "open_price",
-        "[steps]\noutput = 'open'",
-        &["volume".into()],
-    );
-    assert!(open_id > volume_id);
-    assert_eq!(
-        factors.get_factor("open_price").unwrap().parent_ids,
-        [volume_id]
-    );
-    drop(backtests);
-    assert_eq!(
-        BacktestStore::open(&path)
-            .unwrap()
-            .get_run("trial")
-            .unwrap()
-            .summary,
-        saved
-    );
-    assert_eq!(user_version(&path), CURRENT_DB_VERSION);
-}
-
-#[test]
-fn initializes_backtests_in_factor_v2_and_v3_databases() {
-    for version in [2, CURRENT_DB_VERSION] {
+fn both_stores_can_write_after_initializing_in_either_order() {
+    for factors_first in [true, false] {
         let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("qsuite.db");
+        let path = root.path().join("db/qsuite.db");
         let factors = FactorStore::new(&path);
-        create_factor(&factors, "price", "[steps]\noutput = 'close'", &[]);
-        let before = serde_json::to_value(factors.get_factor("price").unwrap()).unwrap();
-        let conn = Connection::open(&path).unwrap();
-        if version == 2 {
-            conn.execute_batch(
-                "DROP TABLE mining_attempts;
-                 DROP TABLE mining_runs;
-                 PRAGMA user_version = 2;",
-            )
-            .unwrap();
+        let create_price = || create_factor(&factors, "price", "[steps]\noutput = 'close'", &[]);
+        let price_id = factors_first.then(create_price);
+        let backtests = BacktestStore::open(&path).unwrap();
+        assert!(backtests.list_runs(None).unwrap().is_empty());
+        if !factors_first {
+            assert!(
+                factors
+                    .list_factors(&Default::default())
+                    .unwrap()
+                    .is_empty()
+            );
         }
-        assert_eq!(user_version(&path), version);
-        let store = BacktestStore::open(&path).unwrap();
-        assert!(store.list_runs(None).unwrap().is_empty());
-        let saved = store
+        let price_id = price_id.unwrap_or_else(create_price);
+        let saved = backtests
             .save_run(Some("trial"), "test-hash", &result())
             .unwrap();
-        assert_eq!(store.get_run("trial").unwrap().summary, saved);
-        assert_eq!(
-            serde_json::to_value(factors.get_factor("price").unwrap()).unwrap(),
-            before
+        let volume_id = create_factor(
+            &factors,
+            "volume",
+            "[steps]\noutput = 'volume'",
+            &["price".into()],
         );
-        assert_eq!(user_version(&path), version);
+        assert_eq!(factors.get_factor("price").unwrap().id, price_id);
+        assert_eq!(factors.get_factor("volume").unwrap().id, volume_id);
+        assert_eq!(factors.get_factor("volume").unwrap().parent_ids, [price_id]);
+        assert_eq!(
+            BacktestStore::open(&path)
+                .unwrap()
+                .get_run("trial")
+                .unwrap()
+                .summary,
+            saved
+        );
     }
+}
+
+const WRITES: usize = 32;
+const FACTOR_PROCESS_DB: &str = "QSUITE_TEST_FACTOR_PROCESS_DB";
+
+fn write_mining_runs(path: &Path, model: &str) {
+    let store = FactorStore::new(path);
+    for _ in 0..WRITES {
+        store
+            .create_mining_run(CreateMiningRunInput {
+                model,
+                endpoint: "https://example.test",
+                config_hash: "test",
+                config_toml: "[llm]",
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore]
+fn factor_writer_subprocess() {
+    let path = env::var_os(FACTOR_PROCESS_DB).unwrap();
+    std::io::stdin().read_exact(&mut [0]).unwrap();
+    write_mining_runs(Path::new(&path), "child");
+}
+
+#[test]
+fn concurrent_readers_and_stores_share_one_database() {
+    let root = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(root.path().join("home"), PathSource::Cli);
+    let path = layout.db_path();
+    let jobs = JobManager::new(JobsConfig::new(layout)).unwrap();
+    let backtests = BacktestStore::open(&path).unwrap();
+    let mut factor_process = Command::new(env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "tests::factor_writer_subprocess"])
+        .env(FACTOR_PROCESS_DB, &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    const READERS: usize = 6;
+    const JOB_WRITERS: usize = 2;
+    let gate = Barrier::new(READERS + JOB_WRITERS + 3);
+    thread::scope(|scope| {
+        for _ in 0..READERS {
+            let (jobs, gate) = (&jobs, &gate);
+            scope.spawn(move || {
+                gate.wait();
+                for _ in 0..WRITES {
+                    let queued = jobs
+                        .store()
+                        .list_jobs(Some(JobStatus::Queued), 50, 0)
+                        .unwrap();
+                    assert!(queued.iter().all(|job| job.total_rounds == 0));
+                    if let Some(job) = queued.first() {
+                        assert!(
+                            jobs.store()
+                                .metrics(job.id, None, None, 10, 0)
+                                .unwrap()
+                                .is_empty()
+                        );
+                    }
+                }
+            });
+        }
+        for worker in 0..JOB_WRITERS {
+            let (jobs, gate) = (&jobs, &gate);
+            scope.spawn(move || {
+                gate.wait();
+                for index in 0..WRITES {
+                    let title = format!("job {worker}/{index}");
+                    let job = jobs
+                        .submit_mining_job(SubmitMiningJobRequest {
+                            title: Some(title.clone()),
+                            config_toml: Some("[llm]".into()),
+                            config_path: None,
+                            cost_policy: CostPolicy {
+                                pricing_model: "deepseek-flash".into(),
+                                max_cost_per_factor: Decimal::ONE,
+                                window_secs: 3600,
+                                max_total_cost: None,
+                            },
+                        })
+                        .unwrap();
+                    assert_eq!(job.title, title);
+                }
+            });
+        }
+        let (factor_path, start) = (&path, &gate);
+        scope.spawn(move || {
+            start.wait();
+            write_mining_runs(factor_path, "parent");
+        });
+        let start = &gate;
+        scope.spawn(move || {
+            start.wait();
+            let result = result();
+            for index in 0..WRITES {
+                backtests
+                    .save_run(Some(&format!("trial {index}")), "test-hash", &result)
+                    .unwrap();
+            }
+        });
+        gate.wait();
+        factor_process
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&[0])
+            .unwrap();
+    });
+    let output = factor_process.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    let backtests = BacktestStore::open(&path).unwrap();
+    let stored_jobs = jobs.store().list_jobs(None, 1000, 0).unwrap();
+    assert_eq!(stored_jobs.len(), JOB_WRITERS * WRITES);
+    assert!(stored_jobs.iter().all(|job| job.config_toml_path.is_file()));
+    assert_eq!(backtests.list_runs(None).unwrap().len(), WRITES);
+    let run = backtests.get_run("trial 0").unwrap();
+    assert_eq!(run.equity_curve.len(), result().equity_curve.len());
+    assert_eq!(run.trades.len(), result().fills.len());
+
+    let db = sqlite::open_read_only(&path, &Default::default()).unwrap();
+    let runs = |model| {
+        db.query_row(
+            "SELECT count(*) FROM mining_runs WHERE model = ?1",
+            [model],
+            |row| row.get::<_, usize>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(runs("parent"), WRITES);
+    assert_eq!(runs("child"), WRITES);
+    assert_eq!(sqlite::quick_check(&db).unwrap(), ["ok"]);
+    assert!(
+        !db.prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
 }
 
 #[test]
@@ -403,17 +418,19 @@ fn rejects_duplicate_names_and_rolls_back_partial_writes() {
 fn rejects_unsupported_versions() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("qsuite.db");
+    let store = BacktestStore::open(&path).unwrap();
+    drop(store);
     let conn = Connection::open(&path).unwrap();
-    for found in [-1, MAX_COMPAT_DB_VERSION + 1] {
-        conn.pragma_update(None, "user_version", found).unwrap();
-        assert!(matches!(
-            BacktestStore::open(&path),
-            Err(BacktestStoreError::UnsupportedVersion {
-                found: version,
-                supported: MAX_COMPAT_DB_VERSION,
-            })
-                if version == found
-        ));
-        assert_eq!(user_version(&path), found);
-    }
+    conn.execute(
+        "UPDATE schema_migrations SET version = 2 WHERE namespace = 'backtest'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        BacktestStore::open(&path),
+        Err(BacktestStoreError::UnsupportedVersion {
+            found: 2,
+            supported: 1
+        })
+    ));
 }

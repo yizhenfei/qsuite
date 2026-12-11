@@ -1,0 +1,264 @@
+use std::{
+    fmt::Write as _,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use chrono::Utc;
+use clap::{Args, Subcommand};
+use qsuite_jobs::{Store, maintain_job_logs, maintenance::backup_now};
+use qsuite_storage::{StorageError, config, fs::disk_usage, sqlite};
+use qsuite_store::{
+    gc_unreferenced_parquet, preview_unreferenced_parquet, validate_market_manifest,
+};
+use rusqlite::{Connection, OpenFlags};
+
+mod migrate;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const MARKET_GC_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Subcommand)]
+pub enum Command {
+    #[command(subcommand, about = "Inspect, maintain, or migrate QSuite storage")]
+    Storage(Operation),
+}
+
+#[derive(Subcommand)]
+pub enum Operation {
+    #[command(about = "Check database integrity and the active market snapshot")]
+    Check(Paths),
+    #[command(about = "Create a consistent online database backup")]
+    Backup {
+        #[command(flatten)]
+        paths: Paths,
+        #[arg(long, value_name = "FILE")]
+        dest: Option<PathBuf>,
+    },
+    #[command(about = "Clean up old job logs and unreferenced market snapshots")]
+    Gc {
+        #[command(flatten)]
+        paths: Paths,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    #[command(about = "Migrate legacy research, scheduler, and market data")]
+    Migrate(migrate::Options),
+}
+
+#[derive(Args)]
+pub struct Paths {
+    #[arg(from_global)]
+    config: Option<PathBuf>,
+    #[arg(from_global)]
+    home: Option<PathBuf>,
+}
+
+pub fn run(Command::Storage(operation): Command) -> Result<()> {
+    match operation {
+        Operation::Check(paths) => {
+            let (layout, settings) = config::resolve_with_settings(paths.config, paths.home)?;
+            let db = layout.db_path().canonicalize()?;
+            let db_bytes = fs::metadata(&db)?.len();
+            let wal_bytes = wal_size(&db)?;
+            migrate::check_source_database(&db, &(&settings).into())?;
+            let home_disk = disk_usage(&layout.home_dir)?;
+            let backup_disk = disk_usage(&nearest_existing_dir(&layout.backup_dir)?)?;
+
+            println!("Database integrity and foreign keys: ok");
+            let market = layout.market_dir();
+            if has_market_manifest(&market)? {
+                let manifest = validate_market_manifest(&market)?;
+                println!("Market snapshot: ok ({})", manifest.latest_trade_date);
+            } else {
+                println!("Market snapshot: no manifest");
+            }
+            println!("Database size: {db_bytes} bytes");
+            println!("WAL size: {wal_bytes} bytes");
+            for (name, disk) in [("Home", home_disk), ("Backup", backup_disk)] {
+                println!(
+                    "{name} disk: {} free bytes / {} total bytes ({}% free)",
+                    disk.free_bytes, disk.total_bytes, disk.free_percent
+                );
+            }
+        }
+        Operation::Backup { paths, dest } => {
+            let (layout, settings) = config::resolve_with_settings(paths.config, paths.home)?;
+            for path in backup_now(&layout, &settings, Utc::now(), dest.as_deref())? {
+                println!("Backup: {}", path.display());
+            }
+        }
+        Operation::Gc { paths, dry_run } => {
+            let (layout, settings) = config::resolve_with_settings(paths.config, paths.home)?;
+            let mut db = sqlite::open_read_only(&layout.db_path(), &(&settings).into())?;
+            if sqlite::validate_migrations(&mut db, "jobs", qsuite_jobs::JOBS_MIGRATIONS)?
+                != qsuite_jobs::JOBS_MIGRATIONS.len() as i64
+            {
+                return Err("jobs storage schema is not up to date".into());
+            }
+            let market = layout.market_dir();
+            let keep = settings.market_snapshots_keep;
+            let preview = has_market_manifest(&market)?
+                .then(|| preview_unreferenced_parquet(&market, keep, MARKET_GC_MIN_AGE))
+                .transpose()?;
+            let snapshot = dry_run.then(tempfile::tempdir).transpose()?;
+            let store_layout = if let Some(snapshot) = &snapshot {
+                let temporary = qsuite_storage::StorageLayout::new(
+                    snapshot.path().to_path_buf(),
+                    qsuite_storage::PathSource::Derived,
+                );
+                qsuite_storage::fs::ensure_dir(&temporary.db_dir(), 0o700)?;
+                db.pragma_update(None, "query_only", false)?;
+                sqlite::vacuum_into(&db, &temporary.db_path())?;
+                temporary
+            } else {
+                layout
+            };
+            drop(db);
+            let store = Store::open(&store_layout, &settings, false)?;
+            let jobs = maintain_job_logs(&store, &settings, Utc::now(), dry_run)?;
+            println!(
+                "{}job logs: {} compressed, {} deleted",
+                if dry_run { "Dry run, " } else { "" },
+                jobs.compressed_logs,
+                jobs.deleted_logs
+            );
+            for failure in &jobs.failures {
+                tracing::warn!(
+                    job_id = failure.job_id,
+                    operation = %failure.operation,
+                    path = %failure.path.display(),
+                    error = %failure.error,
+                    "job log maintenance failed"
+                );
+            }
+            let report = match (dry_run, preview) {
+                (false, Some(_)) => gc_unreferenced_parquet(&market, keep, MARKET_GC_MIN_AGE)?,
+                (_, preview) => preview.unwrap_or_default(),
+            };
+            println!(
+                "{}market Parquet: {} files, {} bytes, {} manifests pruned",
+                if dry_run { "Dry run, " } else { "" },
+                report.deleted_parquet_files,
+                report.freed_bytes,
+                report.pruned_manifests
+            );
+            if !jobs.failures.is_empty() {
+                return Err(format!(
+                    "job log maintenance failed for {} operation(s)",
+                    jobs.failures.len()
+                )
+                .into());
+            }
+        }
+        Operation::Migrate(options) => migrate::run(options)?,
+    }
+    Ok(())
+}
+
+fn nearest_existing_dir(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    for ancestor in absolute.ancestors() {
+        match fs::metadata(ancestor) {
+            Ok(metadata) if metadata.is_dir() => return Ok(ancestor.to_path_buf()),
+            Ok(_) => return Err(format!("expected a directory at {}", ancestor.display()).into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(format!("no existing directory for {}", path.display()).into())
+}
+
+fn wal_size(db: &Path) -> std::io::Result<u64> {
+    let mut path = db.as_os_str().to_owned();
+    path.push("-wal");
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
+}
+
+fn has_market_manifest(market: &Path) -> Result<bool> {
+    match market.join(qsuite_store::MANIFEST_FILE).symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn check_database(db: &Connection) -> Result<()> {
+    check_database_schema(db, "main")
+}
+
+fn check_immutable_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<()> {
+    let mut uri = read_only_uri(path)?;
+    uri.push_str("&immutable=1");
+    let db = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let busy_timeout = i32::try_from(cfg.busy_timeout_ms)
+        .map_err(|_| StorageError::InvalidSqliteConfig("sqlite_busy_timeout_ms"))?;
+    let cache_size = i32::try_from(cfg.cache_size_kb)
+        .ok()
+        .filter(|size| *size >= 0)
+        .ok_or(StorageError::InvalidSqliteConfig("sqlite_cache_size_kb"))?;
+    db.pragma_update(None, "busy_timeout", busy_timeout)?;
+    db.pragma_update(None, "cache_size", -cache_size)?;
+    db.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")?;
+    check_database_connection(&db)
+}
+
+fn check_database_connection(db: &Connection) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    check_database(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn read_only_uri(path: &Path) -> Result<String> {
+    let absolute = std::path::absolute(path)?;
+    let mut uri = String::from("file:");
+    for byte in path_text(&absolute)?.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}")?;
+        }
+    }
+    uri.push_str("?mode=ro");
+    Ok(uri)
+}
+
+fn path_text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| format!("path must be UTF-8: {}", path.display()).into())
+}
+
+fn check_database_schema(db: &Connection, schema: &str) -> Result<()> {
+    let issues = db
+        .prepare(&format!("PRAGMA {schema}.quick_check"))?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if issues != ["ok"] {
+        return Err(format!(
+            "SQLite quick_check failed for {schema}: {}",
+            issues.join("; ")
+        )
+        .into());
+    }
+    let mut statement = db.prepare(&format!("PRAGMA {schema}.foreign_key_check"))?;
+    if let Some(row) = statement.query([])?.next()? {
+        let table: String = row.get(0)?;
+        let row_id: Option<i64> = row.get(1)?;
+        let parent: String = row.get(2)?;
+        return Err(format!(
+            "SQLite foreign_key_check failed: {table} row {row_id:?} references {parent}"
+        )
+        .into());
+    }
+    Ok(())
+}

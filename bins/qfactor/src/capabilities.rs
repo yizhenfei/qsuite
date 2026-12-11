@@ -1,8 +1,9 @@
 use crate::{
-    Cli, DEFAULT_BOOKSIZE, DEFAULT_DECAY, DEFAULT_IC_HORIZON, DEFAULT_MIN_LIST_DAYS,
-    DEFAULT_TRUNCATION, DEFAULT_UNIVERSE, report, resolve_db_path,
+    DEFAULT_BOOKSIZE, DEFAULT_DECAY, DEFAULT_IC_HORIZON, DEFAULT_MIN_LIST_DAYS, DEFAULT_TRUNCATION,
+    DEFAULT_UNIVERSE, report,
 };
 use qsuite_factor::{BuiltinField, Op};
+use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_store::DataStore;
 use serde::Serialize;
 use std::{
@@ -23,15 +24,10 @@ struct Capabilities {
 
 #[derive(Serialize)]
 struct Environment {
-    data_root: EnvPath,
-    db_dir: EnvPath,
+    home_dir: String,
+    market_dir: String,
     db_path: String,
-}
-
-#[derive(Serialize)]
-struct EnvPath {
-    var: &'static str,
-    resolved: String,
+    source: &'static str,
 }
 
 #[derive(Default, Serialize)]
@@ -159,22 +155,27 @@ struct EvalOptions {
     default_ic_horizon: usize,
 }
 
-pub(super) fn write(cli: &Cli, out: &mut dyn Write, json: bool) -> io::Result<()> {
+pub(super) fn write(
+    layout: &StorageLayout,
+    market: &DataStore,
+    out: &mut dyn Write,
+    json: bool,
+) -> io::Result<()> {
     let cap = Capabilities {
         tool: "qfactor",
         version: env!("CARGO_PKG_VERSION"),
         env: Environment {
-            data_root: EnvPath {
-                var: "QSUITE_DATA_ROOT",
-                resolved: cli.data_root.display().to_string(),
+            home_dir: layout.home_dir.display().to_string(),
+            market_dir: market.root().display().to_string(),
+            db_path: layout.db_path().display().to_string(),
+            source: match layout.home_source {
+                PathSource::Cli => "cli",
+                PathSource::Env => "env",
+                PathSource::Config => "config",
+                PathSource::Derived => "derived",
             },
-            db_dir: EnvPath {
-                var: "QSUITE_DB",
-                resolved: cli.db.display().to_string(),
-            },
-            db_path: resolve_db_path(&cli.db).display().to_string(),
         },
-        data_store: DataStoreReport::read(&DataStore::new(cli.data_root.clone())),
+        data_store: DataStoreReport::read(market),
         factor_dsl: FactorDsl {
             toml_sections: ["params", "steps"],
             output_step: "output",
@@ -232,9 +233,12 @@ pub(super) fn write(cli: &Cli, out: &mut dyn Write, json: bool) -> io::Result<()
 
 fn write_summary(out: &mut dyn Write, cap: &Capabilities) -> io::Result<()> {
     writeln!(out, "{} {}", cap.tool, cap.version)?;
-    for path in [&cap.env.data_root, &cap.env.db_dir] {
-        writeln!(out, "{} = {}", path.var, path.resolved)?;
-    }
+    writeln!(
+        out,
+        "Home directory = {} ({})",
+        cap.env.home_dir, cap.env.source
+    )?;
+    writeln!(out, "Market directory = {}", cap.env.market_dir)?;
     writeln!(out, "Database path = {}", cap.env.db_path)?;
     if let Some(error) = &cap.data_store.error {
         writeln!(out, "Data store unavailable ({error})")?;

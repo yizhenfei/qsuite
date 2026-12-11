@@ -7,7 +7,6 @@ Wants=network-online.target
 Type=simple
 User=qsuite
 Group=qsuite
-WorkingDirectory=/var/lib/qsuite
 ExecStart=/usr/local/bin/qsuited --config /etc/qsuite/qsuited.toml
 Restart=always
 RestartSec=3

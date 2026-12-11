@@ -1,12 +1,12 @@
-use serde::Deserialize;
+use qsuite_pricing::ParserLlmConfig;
+use qsuite_storage::{StorageLayout, StorageSettings};
 use std::path::PathBuf;
 
-#[derive(Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone)]
 pub struct JobsConfig {
-    pub state_dir: PathBuf,
-    pub data_root: PathBuf,
-    pub db_path: PathBuf,
+    pub layout: StorageLayout,
+    pub storage: StorageSettings,
+    pub pricing_parser_llm: Option<ParserLlmConfig>,
     pub qfactor_bin: PathBuf,
     pub max_concurrent_jobs: usize,
     pub cancel_grace_secs: u64,
@@ -15,12 +15,12 @@ pub struct JobsConfig {
     pub seed_defaults: bool,
 }
 
-impl Default for JobsConfig {
-    fn default() -> Self {
+impl JobsConfig {
+    pub fn new(layout: StorageLayout) -> Self {
         Self {
-            state_dir: "./.qsuited".into(),
-            data_root: "./data".into(),
-            db_path: "./qsuite.db".into(),
+            layout,
+            storage: StorageSettings::default(),
+            pricing_parser_llm: None,
             qfactor_bin: "qfactor".into(),
             max_concurrent_jobs: 1,
             cancel_grace_secs: 15,

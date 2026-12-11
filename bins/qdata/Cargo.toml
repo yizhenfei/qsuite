@@ -12,6 +12,7 @@ clap.workspace = true
 qsuite-core.workspace = true
 qsuite-store.workspace = true
 qsuite-ingest.workspace = true
+qsuite-storage.workspace = true
 
 [dev-dependencies]
 arrow-array.workspace = true

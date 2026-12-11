@@ -1,16 +1,22 @@
 [server]
 bind = "127.0.0.1:7878"
-web_dir = "./web/dist"
+web_dir = "/usr/local/share/qsuite/web/dist"
 
 [paths]
-state_dir = "./.qsuited"
-data_root = "./data"
-db_path = "./qsuite.db"
+home_dir = "/var/lib/qsuite"
+# log_dir = "/var/log/qsuite"
+# cache_dir = "/var/cache/qsuite"
+# backup_dir = "/mnt/backup/qsuite"
 
 [binaries]
-qfactor = "qfactor"
+qfactor = "/usr/local/bin/qfactor"
 
 [llm]
+# api_key = "sk-..."
+
+# [pricing_parser_llm]
+# endpoint = "https://api.deepseek.com/v1"
+# model = "deepseek-flash"
 # api_key = "sk-..."
 
 [scheduler]
@@ -19,7 +25,17 @@ cancel_grace_secs = 15
 retry_backoff_secs = [30, 60, 120, 300, 600]
 seed_defaults = true
 
-# [pricing_parser_llm]
-# endpoint = "https://api.deepseek.com/v1"
-# model = "deepseek-flash"
-# api_key = "sk-..."
+[storage]
+sqlite_busy_timeout_ms = 10000
+sqlite_cache_size_kb = 65536
+maintenance_hour_utc = 19
+quick_check_interval_days = 7
+backup_enabled = true
+backup_keep_daily = 7
+backup_keep_weekly = 4
+job_log_max_bytes = 52428800
+job_log_compress_after_days = 3
+job_log_retain_days = 90
+market_snapshots_keep = 5
+disk_warn_free_bytes = 10737418240
+disk_warn_free_percent = 15

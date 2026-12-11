@@ -238,7 +238,8 @@ fn publish_verify_atomic_replacement_and_gc() {
     let mut manifest = store.publish_index_tables(&bars, &members).unwrap();
     assert_eq!(store.read_index_daily_bar().unwrap(), bars);
     assert_eq!(store.read_index_constituent().unwrap(), members);
-    assert_eq!(store.gc(Duration::ZERO).unwrap().removed_files, 2);
+    let report = gc_unreferenced_parquet(store.root(), 0, Duration::ZERO).unwrap();
+    assert_eq!(report.deleted_parquet_files, 2);
     assert_eq!(store.verify_index_daily_bar().unwrap(), bars);
     assert_eq!(store.verify_index_constituent().unwrap(), members);
 

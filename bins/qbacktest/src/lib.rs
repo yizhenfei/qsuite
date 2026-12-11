@@ -13,6 +13,7 @@ use clap::{Parser, error::ErrorKind};
 use qsuite_backtest::{BacktestEngine, BacktestError, export_report_dir};
 use qsuite_backtest_store::{BacktestStore, BacktestStoreError};
 use qsuite_plugin_loader::{DynamicStrategy, PluginLoadError, inspect_plugin};
+use qsuite_storage::{StorageLayout, config, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
 
 use crate::cli::{Cli, Command, RunArgs};
@@ -90,17 +91,25 @@ pub fn run_with_io(
 }
 
 fn execute(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), Failure> {
+    let (layout, settings) = config::resolve_with_settings(cli.config, cli.home)
+        .map_err(|e| Failure(1, e.to_string()))?;
+    let sqlite = SqliteConfig::from(&settings);
+    let db = layout.db_path();
     match cli.command {
-        Command::Run(args) => run(&args, &cli.data_dir, &cli.db, stdout, stderr)?,
+        Command::Run(args) => run(&args, &layout, &sqlite, stdout, stderr)?,
         Command::Inspect { strategy, format } => {
             render::inspection(stdout, format, &inspect_plugin(strategy)?)?;
         }
         Command::List { limit, format } => {
-            let runs = BacktestStore::open(&cli.db)?.list_runs(limit)?;
+            let runs = if db.try_exists()? {
+                BacktestStore::open_with_config(&db, &sqlite)?.list_runs(limit)?
+            } else {
+                Vec::new()
+            };
             render::list(stdout, format, &runs)?;
         }
         Command::Show { target, format } => {
-            let run = BacktestStore::open(&cli.db)?.get_run(&target)?;
+            let run = open_existing(&db, &target, &sqlite)?.get_run(&target)?;
             render::show(stdout, format, &run)?;
         }
         Command::Compare {
@@ -108,25 +117,32 @@ fn execute(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result
             run_b,
             format,
         } => {
-            let runs = BacktestStore::open(&cli.db)?.compare_runs(&run_a, &run_b)?;
+            let runs = open_existing(&db, &run_a, &sqlite)?.compare_runs(&run_a, &run_b)?;
             render::compare(stdout, format, &runs)?;
         }
         Command::Export { target, out } => {
-            let run = BacktestStore::open(&cli.db)?.export_run(&target, &out)?;
+            let run = open_existing(&db, &target, &sqlite)?.export_run(&target, &out)?;
             writeln!(stdout, "Exported run {} to {}", run.id, out.display())?;
         }
         Command::Delete { target } => {
-            let run = BacktestStore::open(&cli.db)?.delete_run(&target)?;
+            let run = open_existing(&db, &target, &sqlite)?.delete_run(&target)?;
             writeln!(stdout, "Deleted run {}", run.id)?;
         }
     }
     Ok(())
 }
 
+fn open_existing(db: &Path, target: &str, sqlite: &SqliteConfig) -> Result<BacktestStore, Failure> {
+    if !db.try_exists()? {
+        return Err(BacktestStoreError::NotFound(target.into()).into());
+    }
+    BacktestStore::open_with_config(db, sqlite).map_err(Failure::from)
+}
+
 fn run(
     args: &RunArgs,
-    data_dir: &Path,
-    db: &Path,
+    layout: &StorageLayout,
+    sqlite: &SqliteConfig,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<(), Failure> {
@@ -134,7 +150,7 @@ fn run(
     config.validate()?;
     let params = load_params(args)?;
     let mut strategy = DynamicStrategy::load(&args.strategy)?;
-    let market = DataStore::new(data_dir);
+    let market = DataStore::new(layout.market_dir());
     let log_file = args.log_file.as_deref().map(open_log_file).transpose()?;
     let result = match log_file {
         Some(mut log_file) => BacktestEngine::run_with_log_writer(
@@ -158,7 +174,13 @@ fn run(
     }
     let sha = strategy.plugin_sha256();
     let saved = if args.save {
-        Some(BacktestStore::open(db)?.save_run(args.name.as_deref(), sha, &result)?)
+        Some(
+            BacktestStore::open_with_config(layout.db_path(), sqlite)?.save_run(
+                args.name.as_deref(),
+                sha,
+                &result,
+            )?,
+        )
     } else {
         None
     };

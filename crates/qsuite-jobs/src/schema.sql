@@ -1,4 +1,4 @@
-CREATE TABLE IF NOT EXISTS jobs (
+CREATE TABLE jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL DEFAULT 'factor_mine',
     status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','running','completed','failed','cancelled')),
@@ -27,10 +27,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished_at TEXT,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, id);
-CREATE INDEX IF NOT EXISTS jobs_pricing ON jobs(pricing_model, status);
+CREATE INDEX jobs_queue ON jobs(status, id);
+CREATE INDEX jobs_pricing ON jobs(pricing_model, status);
 
-CREATE TABLE IF NOT EXISTS mining_round_metrics (
+CREATE TABLE mining_round_metrics (
     id INTEGER PRIMARY KEY,
     job_id INTEGER NOT NULL REFERENCES jobs(id),
     wave_no INTEGER NOT NULL,
@@ -53,10 +53,10 @@ CREATE TABLE IF NOT EXISTS mining_round_metrics (
     timing_json TEXT NOT NULL,
     UNIQUE(job_id, wave_no, run_id, round_no)
 );
-CREATE INDEX IF NOT EXISTS mining_active_window ON mining_round_metrics(job_id, active_ms);
-CREATE INDEX IF NOT EXISTS mining_recorded_at ON mining_round_metrics(job_id, recorded_at);
+CREATE INDEX mining_active_window ON mining_round_metrics(job_id, active_ms);
+CREATE INDEX mining_recorded_at ON mining_round_metrics(job_id, recorded_at);
 
-CREATE TABLE IF NOT EXISTS pricing_sources (
+CREATE TABLE pricing_sources (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
     url TEXT NOT NULL,
@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS pricing_sources (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS model_pricing (
+CREATE TABLE model_pricing (
     model TEXT PRIMARY KEY,
     source_id INTEGER REFERENCES pricing_sources(id) ON DELETE SET NULL,
     currency TEXT NOT NULL,
@@ -76,8 +76,8 @@ CREATE TABLE IF NOT EXISTS model_pricing (
     tiers_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS model_pricing_source ON model_pricing(source_id);
-CREATE TABLE IF NOT EXISTS maintenance_events (
+CREATE INDEX model_pricing_source ON model_pricing(source_id);
+CREATE TABLE maintenance_events (
     id INTEGER PRIMARY KEY,
     event_type TEXT NOT NULL,
     status TEXT NOT NULL,
@@ -89,9 +89,9 @@ CREATE TABLE IF NOT EXISTS maintenance_events (
     created_at TEXT NOT NULL,
     resolved_at TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS maintenance_pending ON maintenance_events(source_id) WHERE status = 'pending';
-CREATE INDEX IF NOT EXISTS maintenance_status ON maintenance_events(status, id);
-CREATE TABLE IF NOT EXISTS settings (
+CREATE UNIQUE INDEX maintenance_pending ON maintenance_events(source_id) WHERE status = 'pending';
+CREATE INDEX maintenance_status ON maintenance_events(status, id);
+CREATE TABLE settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL

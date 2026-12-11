@@ -198,12 +198,38 @@ fn fixture(root: &Path) {
     store.publish_market_tables(&[action], &bars, true).unwrap();
 }
 const SPEC: &str = "[params]\nk = 1\n[steps]\noutput = 'raw_close / pre_close * k'\n";
-fn run(dir: &Path, args: &[&str], input: &str, code: i32) -> String {
+fn isolated_command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_qfactor"));
     command
         .current_dir(dir)
-        .env("QSUITE_DB", dir)
-        .env("QSUITE_DATA_ROOT", dir.join("market"));
+        .env("HOME", dir)
+        .env_remove("QSUITE_CONFIG")
+        .env_remove("QSUITE_HOME");
+    command
+}
+
+fn empty_config(dir: &Path) -> PathBuf {
+    let config = dir.join("qsuited.toml");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&config).unwrap();
+    config
+}
+
+fn fixture_command(dir: &Path) -> Command {
+    let mut command = isolated_command(dir);
+    command.arg("--config").arg(empty_config(dir));
+    command
+}
+
+fn run(dir: &Path, args: &[&str], input: &str, code: i32) -> String {
+    let mut command = fixture_command(dir);
+    command.arg("--home").arg(dir);
     run_command(&mut command, args, input, code)
 }
 fn run_command(command: &mut Command, args: &[&str], input: &str, code: i32) -> String {
@@ -228,16 +254,10 @@ fn run_command(command: &mut Command, args: &[&str], input: &str, code: i32) -> 
 #[test]
 fn capabilities_json_without_data_store() {
     let tmp = Temp::new();
-    let out = run(
-        &tmp.0,
-        &[
-            "capabilities",
-            "--json",
-            "--data-root",
-            "missing",
-            "--db",
-            "custom-db",
-        ],
+    let home = tmp.0.join("missing");
+    let out = run_command(
+        &mut fixture_command(&tmp.0),
+        &["capabilities", "--json", "--home", home.to_str().unwrap()],
         "",
         0,
     );
@@ -247,9 +267,10 @@ fn capabilities_json_without_data_store() {
     assert_eq!(
         report["env"],
         json!({
-            "data_root": {"var": "QSUITE_DATA_ROOT", "resolved": "missing"},
-            "db_dir": {"var": "QSUITE_DB", "resolved": "custom-db"},
-            "db_path": "custom-db/qsuite.db",
+            "home_dir": home,
+            "market_dir": home.join("market"),
+            "db_path": home.join("db/qsuite.db"),
+            "source": "cli",
         })
     );
     let data = &report["data_store"];
@@ -259,8 +280,7 @@ fn capabilities_json_without_data_store() {
     assert!(data["tables"].is_null());
     assert_eq!(data["available_index_universes"], json!([]));
     assert_eq!(data["available_benchmarks"], json!([]));
-    assert!(!tmp.0.join("missing").exists());
-    assert!(!tmp.0.join("custom-db").exists());
+    assert!(!home.exists());
 
     let dsl = &report["factor_dsl"];
     assert_eq!(dsl["toml_sections"], json!(["params", "steps"]));
@@ -389,8 +409,8 @@ fn capabilities_text_summary() {
     let out = run(&tmp.0, &["capabilities"], "", 0);
     assert!(out.starts_with(concat!("qfactor ", env!("CARGO_PKG_VERSION"))));
     for text in [
-        "QSUITE_DATA_ROOT = ",
-        "QSUITE_DB = ",
+        "Home directory = ",
+        "Market directory = ",
         "Database path = ",
         "qsuite.db",
         "Data store available",
@@ -422,14 +442,13 @@ end_date = "2024-01-31"
 "#,
     )
     .unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_qfactor"));
+    let mut command = fixture_command(dir);
     command
-        .current_dir(dir)
-        .env("QSUITE_DB", dir)
-        .env("QSUITE_DATA_ROOT", dir.join("market"))
+        .arg("--home")
+        .arg(dir)
         .env_remove("QFACTOR_E2E_MISSING_API_KEY")
         .env_remove("QSUITE_DEEPSEEK_APIKEY")
-        .args(["mine", "--config", "mine.toml"]);
+        .args(["mine", "--mine-config", "mine.toml"]);
     command
 }
 
@@ -490,60 +509,104 @@ fn mine_missing_api_key_fails_cleanly() {
         error.trim(),
         "invalid mining config: API key environment variable is missing or invalid"
     );
-    assert!(!tmp.0.join("qsuite.db").exists());
+    assert!(!tmp.0.join("db/qsuite.db").exists());
 }
 
 #[test]
-fn database_defaults_to_current_directory() {
+fn legacy_storage_options_are_removed() {
     let tmp = Temp::new();
-    let run_default = |args: &[&str], input: &str| {
-        run_command(
-            Command::new(env!("CARGO_BIN_EXE_qfactor"))
-                .current_dir(&tmp.0)
-                .env_remove("QSUITE_DB"),
-            args,
-            input,
-            0,
-        )
-    };
-    run_default(&["create", "--name", "default_db_factor"], SPEC);
-    assert!(tmp.0.join("qsuite.db").is_file());
-    assert!(run_default(&["list"], "").contains("default_db_factor"));
-    let empty_env = run_command(
-        Command::new(env!("CARGO_BIN_EXE_qfactor"))
-            .current_dir(&tmp.0)
-            .env("QSUITE_DB", ""),
-        &["list"],
+    let err = run_command(
+        fixture_command(&tmp.0)
+            .env("QSUITE_DB", tmp.0.join("old-db"))
+            .env("QSUITE_DATA_ROOT", tmp.0.join("old-market")),
+        &["create"],
         "",
-        0,
+        1,
     );
-    assert!(empty_env.contains("default_db_factor"));
+    assert!(err.contains("QSUITE_HOME"), "{err}");
+    assert!(!tmp.0.join("db").exists());
+    assert!(!tmp.0.join("qsuite.db").exists());
+    assert!(!tmp.0.join("old-db").exists());
+    for flag in ["--data-root", "--db"] {
+        let err = run(&tmp.0, &["list", flag, "legacy"], "", 1);
+        assert!(
+            err.contains(&format!("unexpected argument '{flag}'")),
+            "{err}"
+        );
+    }
 }
+
+#[test]
+fn storage_resolution_reports_config_env_and_cli_precedence() {
+    let tmp = Temp::new();
+    let file_home = tmp.0.join("file-home");
+    let env_config_home = tmp.0.join("env-config-home");
+    let env_home = tmp.0.join("env-home");
+    let cli_home = tmp.0.join("cli-home");
+    for (name, home) in [
+        ("explicit.toml", &file_home),
+        ("env.toml", &env_config_home),
+    ] {
+        fs::write(tmp.0.join(name), format!("[paths]\nhome_dir = {home:?}\n")).unwrap();
+    }
+    let assert_source = |command: &mut Command, args: &[&str], home: &Path, source: &str| {
+        let output = run_command(command, args, "", 0);
+        let report: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["env"]["home_dir"], json!(home));
+        assert_eq!(report["env"]["source"], source);
+        assert!(!home.exists());
+    };
+    let mut command = isolated_command(&tmp.0);
+    command.env("QSUITE_CONFIG", tmp.0.join("env.toml"));
+    assert_source(
+        &mut command,
+        &["capabilities", "--json"],
+        &env_config_home,
+        "config",
+    );
+    let options = ["capabilities", "--json", "--config", "explicit.toml"];
+    let mut command = isolated_command(&tmp.0);
+    command.env("QSUITE_CONFIG", tmp.0.join("env.toml"));
+    assert_source(&mut command, &options, &file_home, "config");
+    assert_source(
+        isolated_command(&tmp.0).env("QSUITE_HOME", &env_home),
+        &options,
+        &env_home,
+        "env",
+    );
+    assert_source(
+        isolated_command(&tmp.0).env("QSUITE_HOME", &env_home),
+        &[
+            "--home",
+            cli_home.to_str().unwrap(),
+            "capabilities",
+            "--config",
+            "explicit.toml",
+            "--json",
+        ],
+        &cli_home,
+        "cli",
+    );
+}
+
 #[test]
 fn database_directory_is_created_on_write() {
     let tmp = Temp::new();
-    let db_dir = tmp.0.join("nested/db_dir");
+    let home = tmp.0.join("nested/home");
     let run_nested = |args: &[&str], input: &str| {
         run_command(
-            Command::new(env!("CARGO_BIN_EXE_qfactor"))
-                .current_dir(&tmp.0)
-                .env("QSUITE_DB", &db_dir),
+            fixture_command(&tmp.0).arg("--home").arg(&home),
             args,
             input,
             0,
         )
     };
     assert_eq!(run_nested(&["list", "--json"], "").trim(), "[]");
-    assert!(!db_dir.exists());
-    run_nested(&["create"], SPEC);
-    assert!(db_dir.join("qsuite.db").is_file());
-}
-#[test]
-fn database_argument_overrides_environment() {
-    let tmp = Temp::new();
-    run(&tmp.0, &["create", "--db", "other_dir"], SPEC, 0);
-    assert!(tmp.0.join("other_dir/qsuite.db").is_file());
-    assert!(!tmp.0.join("qsuite.db").exists());
+    assert!(!home.exists());
+    run_nested(&["create", "--name", "nested_factor"], SPEC);
+    assert!(home.join("db/qsuite.db").is_file());
+    assert!(!home.join("market").exists());
+    assert!(run_nested(&["list"], "").contains("nested_factor"));
 }
 #[test]
 fn list_timestamp_orders_and_filters() {
@@ -572,7 +635,7 @@ fn list_timestamp_orders_and_filters() {
             0,
         );
     }
-    let conn = Connection::open(dir.join("qsuite.db")).unwrap();
+    let conn = Connection::open(dir.join("db/qsuite.db")).unwrap();
     for (name, _, _, created_at, updated_at) in factors {
         assert_eq!(
             conn.execute(
@@ -619,7 +682,7 @@ fn list_rejects_invalid_since_without_a_database() {
         error.trim(),
         "invalid since \"2025-1-02\" (expected YYYY-MM-DD or RFC3339)"
     );
-    assert!(!tmp.0.join("qsuite.db").exists());
+    assert!(!tmp.0.join("db/qsuite.db").exists());
 }
 
 #[test]
@@ -630,6 +693,8 @@ fn interactive_and_argument_handling() {
             panic!("attempted interactive read")
         }
     }
+    let tmp = Temp::new();
+    let config = empty_config(&tmp.0);
     for (args, code) in [
         (vec!["check"], 1),
         (vec!["create", "-"], 1),
@@ -642,7 +707,16 @@ fn interactive_and_argument_handling() {
         let mut err = vec![];
         assert_eq!(
             qfactor::run_with_io(
-                std::iter::once("qfactor").chain(args).map(Into::into),
+                [
+                    "qfactor",
+                    "--home",
+                    tmp.0.to_str().unwrap(),
+                    "--config",
+                    config.to_str().unwrap(),
+                ]
+                .into_iter()
+                .chain(args)
+                .map(Into::into),
                 &mut Unread,
                 true,
                 &mut out,
@@ -685,7 +759,7 @@ fn check_inputs() {
         2,
     );
     run(dir, &["eval", "--start", "2023-12-01"], SPEC, 3);
-    assert!(!dir.join("qsuite.db").exists());
+    assert!(!dir.join("db/qsuite.db").exists());
     assert!(!dir.join("market").exists());
 }
 fn report(dir: &Path, path: &str) -> Value {
@@ -845,7 +919,7 @@ fn anonymous_exports() {
         SPEC,
         3,
     );
-    assert!(!dir.join("qsuite.db").exists());
+    assert!(!dir.join("db/qsuite.db").exists());
 }
 #[test]
 fn lifecycle() {
@@ -1081,7 +1155,7 @@ fn dedup_build_skips_cached_fingerprints() {
     assert_eq!(first["built"], 1);
     assert_eq!(first["skipped"], 0);
     let hash = first["fp_config_hash"].as_str().unwrap();
-    let store = qsuite_factor_store::FactorStore::new(dir.join("qsuite.db"));
+    let store = qsuite_factor_store::FactorStore::new(dir.join("db/qsuite.db"));
     let fingerprints = store.list_accepted_fingerprints(hash).unwrap();
     assert_eq!(fingerprints.len(), 1);
     assert_eq!(fingerprints[0].0, 1);
@@ -1147,7 +1221,7 @@ fn dedup_audit_reports_accepted_pairs_once() {
     let initial = dedup_json(dir, "build", &[], "");
     assert_eq!(initial["built"], 1);
     let hash = initial["fp_config_hash"].as_str().unwrap();
-    let store = qsuite_factor_store::FactorStore::new(dir.join("qsuite.db"));
+    let store = qsuite_factor_store::FactorStore::new(dir.join("db/qsuite.db"));
     let original_width = store.list_accepted_fingerprints(hash).unwrap()[0]
         .1
         .security_count;
@@ -1300,7 +1374,7 @@ fn mine_cli_key_model_progress_and_sigterm_work_with_a_local_provider() {
     let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(summary["status"], "stopped");
     assert_eq!(summary["stop_reason"], "stop_requested");
-    let store = qsuite_factor_store::FactorStore::new(tmp.0.join("qsuite.db"));
+    let store = qsuite_factor_store::FactorStore::new(tmp.0.join("db/qsuite.db"));
     let run = store
         .get_mining_run(started["run_id"].as_i64().unwrap())
         .unwrap();

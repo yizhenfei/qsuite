@@ -3,9 +3,11 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
-use qsuite_jobs::{JobManager, JobsConfig};
+use chrono::{DateTime, TimeDelta, Utc};
+use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
-use qsuite_pricing::default_deepseek_schedules;
+use qsuite_pricing::{ParserLlmConfig, default_deepseek_schedules};
+use qsuite_storage::{PathSource, StorageLayout, StorageSettings};
 use qsuited::http::build_router;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
@@ -16,20 +18,24 @@ use tokio::{
 };
 use tower::ServiceExt as _;
 
-fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
+fn fixture(
+    script: Option<&str>,
+    pricing_parser_llm: Option<ParserLlmConfig>,
+) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("qfactor");
     if let Some(script) = script {
         fs::write(&binary, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     }
+    let mut layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+    layout.backup_dir = dir.path().join("backups");
+    layout.backup_source = PathSource::Config;
     let manager = JobManager::new(JobsConfig {
-        state_dir: dir.path().join("state"),
         qfactor_bin: binary,
-        db_path: dir.path().join("qsuite.db"),
-        data_root: dir.path().join("data"),
+        pricing_parser_llm,
         cancel_grace_secs: 1,
-        ..JobsConfig::default()
+        ..JobsConfig::new(layout)
     })
     .unwrap();
     let router = build_router(manager.clone(), dir.path().join("web"));
@@ -106,14 +112,17 @@ async fn submit(router: &Router) -> i64 {
 
 #[tokio::test]
 async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
-    let (_dir, manager, router) = fixture(Some(
-        r#"
+    let (_dir, manager, router) = fixture(
+        Some(
+            r#"
         trap 'echo stopped-via-term >&2; exit 0' TERM
         printf '%s\n' '{"event":"run_started","run_id":100,"model":"deepseek-flash"}' >&2
         printf '%s\n' '{"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":3,"accepted":1,"gate1_failed":2,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}}' >&2
         while :; do /bin/sleep 0.02; done
     "#,
-    ));
+        ),
+        None,
+    );
     assert_eq!(get(&router, "/api/health").await, json!({"status":"ok"}));
     let first = submit(&router).await;
     let second = submit(&router).await;
@@ -238,41 +247,171 @@ impl LlmProvider for MockProvider {
 }
 
 #[tokio::test]
-async fn pricing_crud_masked_settings_and_maintenance_endpoints() {
-    let (_dir, manager, router) = fixture(None);
+async fn status_reports_storage_even_when_a_disk_probe_fails() {
+    let (_dir, manager, router) = fixture(None, None);
+    let layout = manager.layout();
+    let status = get(&router, "/api/status").await;
+    let storage = &status["storage"];
+    assert_eq!(storage["home_dir"], json!(layout.home_dir));
+    assert_eq!(storage["home_source"], "cli");
+    assert_eq!(storage["backup_dir"], json!(layout.backup_dir));
+    assert_eq!(storage["backup_source"], "config");
+    assert_eq!(storage["db_path"], json!(layout.db_path()));
+    assert_eq!(storage["market_dir"], json!(layout.market_dir()));
+    assert_eq!(storage["jobs_dir"], json!(layout.jobs_dir()));
+    assert_eq!(storage["artifacts_dir"], json!(layout.artifacts_dir()));
+    assert_eq!(storage["log_dir"], json!(layout.log_dir));
+    assert_eq!(storage["log_source"], "derived");
+    assert_eq!(storage["cache_dir"], json!(layout.cache_dir));
+    assert_eq!(storage["cache_source"], "derived");
+    assert!(storage["home_total_bytes"].as_u64().unwrap() > 0);
+    assert!(storage["home_free_bytes"].as_u64().is_some());
+    assert!(storage["home_free_percent"].as_u64().is_some());
+    assert!(storage["backup_free_bytes"].as_u64().is_some());
+    assert!(storage["db_size_bytes"].as_u64().unwrap() > 0);
+    assert!(storage["wal_size_bytes"].as_u64().is_some());
+    assert_eq!(storage.get("last_backup_at"), Some(&Value::Null));
+    assert_eq!(storage.get("last_quick_check_at"), Some(&Value::Null));
+    assert_eq!(storage["active_alerts"], json!([]));
+
+    fs::rename(
+        &layout.backup_dir,
+        layout.backup_dir.with_extension("moved"),
+    )
+    .unwrap();
+    let status = get(&router, "/api/status").await;
+    let storage = &status["storage"];
+    assert_eq!(storage["backup_dir"], json!(layout.backup_dir));
+    assert_eq!(storage.get("backup_free_bytes"), Some(&Value::Null));
+    assert!(storage["home_free_bytes"].as_u64().is_some());
+    assert!(storage["db_size_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn status_reports_manual_backups_and_pending_storage_alerts() {
+    let (dir, manager, router) = fixture(None, None);
+    let now = "2026-12-06T19:15:00Z".parse::<DateTime<Utc>>().unwrap();
+    let destination = dir.path().join("manual.db");
+    backup_now(
+        manager.layout(),
+        &StorageSettings::default(),
+        now,
+        Some(&destination),
+    )
+    .unwrap();
+    manager
+        .store()
+        .upsert_storage_alert(
+            "disk_low_space",
+            "Low disk space",
+            "Backup volume is below the threshold",
+            r#"{"free_bytes":12}"#,
+        )
+        .unwrap();
+
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["storage"]["last_backup_at"], json!(now));
+    assert_eq!(status["pending_maintenance_events"], 1);
+    let active = status["storage"]["active_alerts"].as_array().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0]["event_type"], "disk_low_space");
+    assert_eq!(active[0]["status"], "pending");
+
+    manager
+        .store()
+        .resolve_storage_alert("disk_low_space", "Backup volume recovered")
+        .unwrap();
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["pending_maintenance_events"], 0);
+    assert_eq!(status["storage"]["active_alerts"], json!([]));
+}
+
+#[tokio::test]
+async fn archived_gzip_logs_preserve_http_byte_offsets() {
+    let (_dir, manager, router) = fixture(None, None);
+    let job_id = submit(&router).await;
+    let cancelled = manager.cancel_job(job_id).unwrap();
+    let finished_at = cancelled
+        .finished_at
+        .unwrap()
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    let log_path = manager.layout().job_log_path(job_id);
+    let content = "first\n终态日志\nlast\n";
+    fs::write(&log_path, content).unwrap();
+    let url = format!("/api/jobs/{job_id}/logs");
+    let before = get(&router, &format!("{url}?offset=6&limit=2")).await;
+
+    let report = maintain_job_logs(
+        manager.store(),
+        &StorageSettings::default(),
+        finished_at + TimeDelta::days(4),
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.compressed_logs, 1);
+    assert!(report.failures.is_empty());
+    assert!(!log_path.exists());
+    assert!(log_path.with_extension("log.gz").is_file());
+    let after = get(&router, &format!("{url}?offset=6&limit=2")).await;
+    assert_eq!(after, before);
+    assert_eq!(after["content"], "终");
+    assert_eq!(after["offset"], 6);
+    assert_eq!(after["next_offset"], 9);
+    assert_eq!(after["file_size"], content.len());
+    assert_eq!(after["eof"], false);
+    let tail = get(&router, &format!("{url}?offset=9")).await;
+    assert_eq!(tail["content"], "态日志\nlast\n");
+    assert_eq!(tail["eof"], true);
+}
+
+#[tokio::test]
+async fn pricing_parser_settings_are_read_only_and_masked() {
+    let (_dir, _manager, router) = fixture(None, None);
     let settings_url = "/api/settings/pricing-parser";
-    assert_eq!(get(&router, settings_url).await, Value::Null);
+    let unconfigured = json!({
+        "configured": false,
+        "endpoint": null,
+        "model": null,
+        "api_key_masked": null,
+    });
+    assert_eq!(get(&router, settings_url).await, unconfigured);
+    let attempted_config = ParserLlmConfig {
+        endpoint: "https://llm.example.test/v1".into(),
+        model: "parser".into(),
+        api_key: "sk-offline-key-1234".into(),
+    };
+    let error = api(
+        &router,
+        Method::PUT,
+        settings_url,
+        Some(json!(attempted_config)),
+        StatusCode::METHOD_NOT_ALLOWED,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "method_not_allowed");
+    assert_eq!(get(&router, settings_url).await, unconfigured);
+
+    let (_dir, _manager, router) = fixture(None, Some(attempted_config));
+    assert_eq!(
+        get(&router, settings_url).await,
+        json!({
+            "configured": true,
+            "endpoint": "https://llm.example.test/v1",
+            "model": "parser",
+            "api_key_masked": "sk-***1234",
+        })
+    );
+}
+
+#[tokio::test]
+async fn pricing_crud_and_maintenance_endpoints() {
+    let (_dir, manager, router) = fixture(None, None);
     let source_url = "/api/pricing/sources";
     let sources = get(&router, source_url).await;
     let default_id = sources[0]["id"].as_i64().unwrap();
     let sync_url = format!("{source_url}/{default_id}/sync");
     api(&router, Method::POST, &sync_url, None, StatusCode::CONFLICT).await;
-
-    let secret = "sk-offline-key-1234";
-    let settings = api(
-        &router,
-        Method::PUT,
-        settings_url,
-        Some(json!({
-            "endpoint": "https://llm.example.test/v1", "model": "parser", "api_key": secret
-        })),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(settings["api_key"], "sk-***1234");
-    assert_eq!(get(&router, settings_url).await, settings);
-    api(
-        &router,
-        Method::PUT,
-        settings_url,
-        Some(settings),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(
-        manager.store().parser_settings().unwrap().unwrap().api_key,
-        secret
-    );
 
     let mut source = json!({"name":"Test source", "url":"https://pricing.example.test/page"});
     let created = api(
@@ -404,7 +543,7 @@ async fn pricing_crud_masked_settings_and_maintenance_endpoints() {
 
 #[tokio::test]
 async fn static_spa_fallback_setup_hint_and_json_api_errors() {
-    let (dir, _manager, router) = fixture(None);
+    let (dir, _manager, router) = fixture(None, None);
     let (status, mime, text) = request(&router, Method::GET, "/maintenance", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(mime.starts_with("text/html"));

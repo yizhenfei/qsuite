@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/qsuite-core",
+    "crates/qsuite-storage",
     "crates/qsuite-store",
     "crates/qsuite-ingest",
     "crates/qsuite-factor",
@@ -47,6 +48,7 @@ toml = { version = "0.8", default-features = false, features = ["parse", "preser
 rusqlite = { version = "0.34", features = ["bundled"] }
 ureq = { version = "3", features = ["gzip","platform-verifier"] }
 qsuite-core = { path = "crates/qsuite-core" }
+qsuite-storage = { path = "crates/qsuite-storage" }
 qsuite-store = { path = "crates/qsuite-store" }
 qsuite-ingest = { path = "crates/qsuite-ingest" }
 qsuite-factor = { path = "crates/qsuite-factor" }

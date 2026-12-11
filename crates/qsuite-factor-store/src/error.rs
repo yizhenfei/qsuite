@@ -1,4 +1,5 @@
 use qsuite_factor::FactorError;
+use qsuite_storage::StorageError;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7,9 +8,23 @@ pub enum FactorStoreError {
     NotFound(String),
     InvalidStatusTransition(String),
     Factor(FactorError),
-    DuplicateExprHash { existing_id: i64, expr_hash: String },
-    DuplicateName { existing_id: i64, name: String },
-    UnsupportedVersion { found: i32, supported: i32 },
+    DuplicateExprHash {
+        existing_id: i64,
+        expr_hash: String,
+    },
+    DuplicateName {
+        existing_id: i64,
+        name: String,
+    },
+    UnsupportedVersion {
+        found: i64,
+        supported: i64,
+    },
+    MigrationChecksumMismatch {
+        version: i64,
+        expected: String,
+        found: String,
+    },
     Storage(String),
 }
 
@@ -18,7 +33,9 @@ impl FactorStoreError {
         match self {
             Self::InvalidInput(_) | Self::NotFound(_) | Self::InvalidStatusTransition(_) => 1,
             Self::Factor(_) | Self::DuplicateExprHash { .. } | Self::DuplicateName { .. } => 2,
-            Self::UnsupportedVersion { .. } | Self::Storage(_) => 3,
+            Self::UnsupportedVersion { .. }
+            | Self::MigrationChecksumMismatch { .. }
+            | Self::Storage(_) => 3,
         }
     }
 }
@@ -45,6 +62,14 @@ impl fmt::Display for FactorStoreError {
                 f,
                 "unsupported database version {found} (supported {supported})"
             ),
+            Self::MigrationChecksumMismatch {
+                version,
+                expected,
+                found,
+            } => write!(
+                f,
+                "factor schema migration checksum mismatch at version {version}: expected {expected}, found {found}"
+            ),
         }
     }
 }
@@ -62,3 +87,24 @@ macro_rules! storage_error {
 storage_error!(rusqlite::Error);
 storage_error!(serde_json::Error);
 storage_error!(std::io::Error);
+
+impl From<StorageError> for FactorStoreError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::UnsupportedSchemaVersion {
+                found, supported, ..
+            } => Self::UnsupportedVersion { found, supported },
+            StorageError::MigrationChecksumMismatch {
+                version,
+                expected,
+                found,
+                ..
+            } => Self::MigrationChecksumMismatch {
+                version,
+                expected,
+                found,
+            },
+            other => Self::Storage(other.to_string()),
+        }
+    }
+}

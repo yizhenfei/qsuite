@@ -1,11 +1,23 @@
+use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
+use qsuite_backtest_store::BacktestStore;
+use qsuite_factor_store::{CreateMiningRunInput, FactorStore};
 use qsuite_jobs::{
-    CostPolicy, Job, JobManager, JobStatus, JobsConfig, JobsError, PricingSourceInput, Store,
-    SubmitMiningJobRequest,
+    CostPolicy, JOBS_MIGRATIONS, Job, JobManager, JobStatus, JobsConfig, JobsError,
+    PricingSourceInput, Store, SubmitMiningJobRequest, maintain_job_logs,
 };
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
-use qsuite_pricing::{ModelPriceSchedule, default_deepseek_schedules};
+use qsuite_pricing::{ModelPriceSchedule, ParserLlmConfig, default_deepseek_schedules};
+use qsuite_storage::{PathSource, StorageLayout, StorageSettings, sqlite};
+use rusqlite::{Connection, params};
 use rust_decimal::Decimal;
-use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use std::{
+    fs::{self, File, FileTimes},
+    io::{Read, Write},
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+    sync::Barrier,
+    time::{Duration, SystemTime},
+};
 use tempfile::TempDir;
 use tokio::{
     sync::watch,
@@ -15,6 +27,7 @@ use tokio::{
 
 const CONFIG: &str = "[llm]\nmodel = 'other-model'\napi_key = 'inline-test-secret'\n";
 const CLI_KEY: &str = "cli-test-secret";
+const JOB_TIMEOUT: Duration = Duration::from_secs(15);
 
 const SCRIPT: &str = r#"#!/bin/sh
 set -eu
@@ -38,30 +51,31 @@ fn fixture(script: &str) -> (TempDir, JobsConfig) {
     fs::write(&binary, format!("{SCRIPT}\n{script}\n")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let config = JobsConfig {
-        state_dir: dir.path().join("state"),
-        data_root: dir.path().join("data"),
-        db_path: dir.path().join("qsuite.db"),
         qfactor_bin: binary,
         cancel_grace_secs: 1,
         default_llm_api_key: Some(CLI_KEY.into()),
-        ..JobsConfig::default()
+        ..JobsConfig::new(StorageLayout::new(dir.path().join("home"), PathSource::Cli))
     };
     (dir, config)
 }
 
+fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMiningJobRequest {
+    SubmitMiningJobRequest {
+        title: Some("Mining test".into()),
+        config_toml: Some(CONFIG.into()),
+        config_path: None,
+        cost_policy: CostPolicy {
+            pricing_model: "deepseek-flash".into(),
+            max_cost_per_factor: Decimal::ONE,
+            window_secs,
+            max_total_cost: max_total_cost.map(Decimal::from),
+        },
+    }
+}
+
 fn submit(manager: &JobManager, window_secs: u64, max_total_cost: Option<i64>) -> Job {
     manager
-        .submit_mining_job(SubmitMiningJobRequest {
-            title: Some("Mining test".into()),
-            config_toml: Some(CONFIG.into()),
-            config_path: None,
-            cost_policy: CostPolicy {
-                pricing_model: "deepseek-flash".into(),
-                max_cost_per_factor: Decimal::ONE,
-                window_secs,
-                max_total_cost: max_total_cost.map(Decimal::from),
-            },
-        })
+        .submit_mining_job(mining_request(window_secs, max_total_cost))
         .unwrap()
 }
 
@@ -82,7 +96,7 @@ async fn stop_scheduler(stop: watch::Sender<bool>, task: JoinHandle<qsuite_jobs:
 }
 
 async fn wait_for(manager: &JobManager, id: i64, predicate: impl Fn(&Job) -> bool) -> Job {
-    timeout(Duration::from_secs(5), async {
+    timeout(JOB_TIMEOUT, async {
         loop {
             let job = manager.store().get_job(id).unwrap();
             if predicate(&job) {
@@ -92,7 +106,12 @@ async fn wait_for(manager: &JobManager, id: i64, predicate: impl Fn(&Job) -> boo
         }
     })
     .await
-    .unwrap()
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for job {id}: {:?}",
+            manager.store().get_job(id)
+        )
+    })
 }
 
 async fn terminal(manager: &JobManager, id: i64) -> Job {
@@ -102,16 +121,497 @@ async fn terminal(manager: &JobManager, id: i64) -> Job {
     .await
 }
 
+#[test]
+fn file_submissions_keep_an_independent_config_snapshot() {
+    let (dir, config) = fixture("exit 1");
+    let manager = JobManager::new(config).unwrap();
+    let source = dir.path().join("source.toml");
+    fs::write(&source, CONFIG).unwrap();
+    let job = manager
+        .submit_mining_job(SubmitMiningJobRequest {
+            config_toml: None,
+            config_path: Some(source.clone()),
+            ..mining_request(3600, None)
+        })
+        .unwrap();
+    let job_dir = dir.path().join("home/jobs").join(job.id.to_string());
+    assert_eq!(job.config_toml_path, job_dir.join("config.toml"));
+    assert_eq!(job.log_path, job_dir.join("run.log"));
+    fs::remove_file(source).unwrap();
+
+    let snapshot = fs::read_to_string(&job.config_toml_path).unwrap();
+    assert!(snapshot.contains("model = \"deepseek-flash\""));
+    let public = manager.public_mining_config(&job).unwrap();
+    assert!(public.contains("api_key = \"***\""));
+    assert!(!public.contains("inline-test-secret"));
+}
+
+#[test]
+fn submission_reuses_job_id_with_an_orphan_snapshot() {
+    let (_dir, config) = fixture("exit 1");
+    let manager = JobManager::new(config).unwrap();
+    let job_dir = manager.layout().job_dir(1);
+    let snapshot_path = manager.layout().job_config_path(1);
+    let unrelated = job_dir.join("keep.txt");
+    fs::create_dir(&job_dir).unwrap();
+    fs::write(&snapshot_path, "orphaned snapshot").unwrap();
+    fs::write(&unrelated, "keep").unwrap();
+
+    let job = submit(&manager, 3600, None);
+    assert_eq!(job.id, 1);
+    assert_eq!(job.config_toml_path, snapshot_path);
+    let snapshot = fs::read_to_string(snapshot_path).unwrap();
+    assert!(snapshot.contains("model = \"deepseek-flash\""));
+    assert!(!snapshot.contains("orphaned snapshot"));
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+}
+
+#[test]
+fn failed_submission_commit_removes_its_job_directory() {
+    let (_dir, config) = fixture("exit 1");
+    let manager = JobManager::new(config).unwrap();
+    let db = Connection::open(manager.layout().db_path()).unwrap();
+    db.execute_batch(
+        "CREATE TABLE rejected_jobs (job_id INTEGER REFERENCES jobs(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER reject_job AFTER INSERT ON jobs BEGIN
+             INSERT INTO rejected_jobs VALUES (-NEW.id);
+         END;",
+    )
+    .unwrap();
+
+    assert!(matches!(
+        manager.submit_mining_job(mining_request(3600, None)),
+        Err(JobsError::Database(_))
+    ));
+    assert!(manager.store().list_jobs(None, 10, 0).unwrap().is_empty());
+    let job_dir = manager.layout().job_dir(1);
+    assert!(!job_dir.exists());
+
+    fs::create_dir(&job_dir).unwrap();
+    let unrelated = job_dir.join("keep.txt");
+    fs::write(&unrelated, "keep").unwrap();
+    assert!(matches!(
+        manager.submit_mining_job(mining_request(3600, None)),
+        Err(JobsError::Database(_))
+    ));
+    assert!(!manager.layout().job_config_path(1).exists());
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+
+    db.execute_batch("DROP TRIGGER reject_job;").unwrap();
+    let job = submit(&manager, 3600, None);
+    assert_eq!(job.id, 1);
+    assert!(job.config_toml_path.is_file());
+}
+
+#[test]
+fn jobs_share_the_database_with_factor_and_backtest_stores() {
+    fn migration_records(path: &Path) -> Vec<(String, i64, String, String, String)> {
+        let conn = Connection::open(path).unwrap();
+        conn.prepare(
+            "SELECT namespace, version, name, checksum_sha256, applied_at
+                      FROM schema_migrations ORDER BY namespace, version",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    for (jobs_first, backtest_first) in [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let (_dir, config) = fixture("exit 1");
+        let db_path = config.layout.db_path();
+        let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
+        let backtests = backtest_first.then(|| BacktestStore::open(&db_path).unwrap());
+        let factors = FactorStore::new(db_path.clone());
+        let run = factors
+            .create_mining_run(CreateMiningRunInput {
+                model: "deepseek-flash",
+                endpoint: "https://example.test",
+                config_hash: "test-config",
+                config_toml: "[llm]",
+            })
+            .unwrap();
+        let backtests = backtests.unwrap_or_else(|| BacktestStore::open(&db_path).unwrap());
+        let manager = manager.unwrap_or_else(|| JobManager::new(config.clone()).unwrap());
+        let job = submit(&manager, 3600, None);
+        let before = migration_records(&db_path);
+        let names: Vec<_> = before
+            .iter()
+            .map(|(namespace, version, name, _, _)| (namespace.as_str(), *version, name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("backtest", 1, "init_backtests"),
+                ("factor", 1, "init_factors"),
+                ("factor", 2, "factor_fingerprints"),
+                ("factor", 3, "mining_runs_and_attempts"),
+                ("jobs", 1, "init_jobs"),
+                ("jobs", 2, "storage_alerts"),
+            ]
+        );
+        let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
+        assert_eq!(reopened.get_job(job.id).unwrap().status, JobStatus::Queued);
+        assert_eq!(factors.get_mining_run(run.id).unwrap(), run);
+        assert!(
+            factors
+                .list_factors(&Default::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(backtests.list_runs(None).unwrap().is_empty());
+        assert!(backtests.list_runs(None).unwrap().is_empty());
+        assert!(
+            BacktestStore::open(&db_path)
+                .unwrap()
+                .list_runs(None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(migration_records(&db_path), before);
+    }
+}
+
+#[tokio::test]
+async fn active_job_rolls_stdout_and_stderr_into_one_offset_stream() {
+    let (_dir, mut config) = fixture(
+        r#"
+        trap 'printf "graceful TERM\n" >&2; printf "stdout-final"; exit 0' TERM
+        printf '%s\n' 'stdout-unique-marker' '多字节输出' 'stdout-line-that-is-longer-than-the-roll-limit'
+        printf '%s\n' 'stderr-unique-marker' >&2
+        start_run 101
+        wait_for_term
+    "#,
+    );
+    config.storage.job_log_max_bytes = 31;
+    let manager = JobManager::new(config).unwrap();
+    let job = submit(&manager, 3600, None);
+    let (stop, worker) = scheduler(&manager);
+    wait_for(&manager, job.id, |job| job.current_run_id == Some(101)).await;
+    let live = timeout(JOB_TIMEOUT, async {
+        loop {
+            let chunk = manager.read_logs(job.id, 0, 4096).await.unwrap();
+            if chunk
+                .content
+                .contains("stdout-line-that-is-longer-than-the-roll-limit")
+                && chunk.content.contains("stderr-unique-marker")
+            {
+                break chunk;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(live.content.contains("stderr-unique-marker"));
+    assert!(live.content.contains("stdout-unique-marker\n"));
+    assert!(live.content.contains("多字节输出\n"));
+    let first_segment = job.log_path.with_file_name("run.log.1.gz");
+    let mut gzip = MultiGzDecoder::new(File::open(first_segment).unwrap());
+    let mut bytes = Vec::new();
+    gzip.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes.len(), 31);
+    assert_eq!(&live.content.as_bytes()[..31], bytes);
+    let mut offset = 0;
+    let mut paginated = String::new();
+    while offset < live.file_size {
+        let chunk = manager.read_logs(job.id, offset, 7).await.unwrap();
+        assert_eq!(chunk.offset, offset);
+        assert!(chunk.next_offset > offset);
+        paginated.push_str(&chunk.content);
+        offset = chunk.next_offset;
+    }
+    assert_eq!(paginated, live.content);
+
+    manager.cancel_job(job.id).unwrap();
+    terminal(&manager, job.id).await;
+    let tail = manager
+        .read_logs(job.id, live.next_offset, 4096)
+        .await
+        .unwrap();
+    assert!(tail.content.contains("graceful TERM"));
+    assert!(tail.content.contains("stdout-final\n"));
+    assert!(tail.eof);
+    for entry in fs::read_dir(job.log_path.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "gz") {
+            let mut gzip = MultiGzDecoder::new(File::open(path).unwrap());
+            assert_eq!(std::io::copy(&mut gzip, &mut std::io::sink()).unwrap(), 31);
+        } else if path == job.log_path {
+            assert!(path.metadata().unwrap().len() < 31);
+        }
+    }
+    stop_scheduler(stop, worker).await;
+}
+
+#[tokio::test]
+async fn terminal_log_maintenance_retains_before_compression_and_serializes_callers() {
+    let (_dir, config) = fixture("exit 1");
+    let manager = JobManager::new(config.clone()).unwrap();
+    let old = submit(&manager, 3600, None);
+    let broken = submit(&manager, 3600, None);
+    let ready = submit(&manager, 3600, None);
+    let recent = submit(&manager, 3600, None);
+    let queued = submit(&manager, 3600, None);
+    let running = submit(&manager, 3600, None);
+    let db = Connection::open(config.layout.db_path()).unwrap();
+    let now = "2026-12-20T00:00:00Z".parse().unwrap();
+    for (job, finished_at) in [
+        (&old, "2026-12-08T00:00:00Z"),
+        (&broken, "2026-12-15T00:00:00Z"),
+        (&ready, "2026-12-15T00:00:00Z"),
+        (&recent, "2026-12-19T00:00:00Z"),
+    ] {
+        db.execute(
+            "UPDATE jobs SET status = 'completed', finished_at = ?2, total_rounds = 7 WHERE id = ?1",
+            params![job.id, finished_at],
+        ).unwrap();
+    }
+    db.execute(
+        "UPDATE jobs SET status = 'running' WHERE id = ?1",
+        [running.id],
+    )
+    .unwrap();
+    for job in [&old, &ready, &recent, &queued, &running] {
+        fs::write(&job.log_path, "喵!").unwrap();
+    }
+    symlink(&broken.config_toml_path, &broken.log_path).unwrap();
+    let unrelated = old.log_path.with_file_name("run.log.notes");
+    fs::write(&unrelated, "keep").unwrap();
+    let expired_roll = ready.log_path.with_file_name("run.log.1.gz");
+    let roll = ready.log_path.with_file_name("run.log.2.gz");
+    let write_archive = |path: &Path, text: &str, age| {
+        let mut gzip = GzEncoder::new(File::create(path).unwrap(), Compression::fast());
+        gzip.write_all(text.as_bytes()).unwrap();
+        let file = gzip.finish().unwrap();
+        let modified = SystemTime::from(now) - Duration::from_secs(age * 86400);
+        file.set_times(FileTimes::new().set_modified(modified))
+            .unwrap();
+    };
+    write_archive(&roll, "abc", 5_u64);
+    let before = manager.read_logs(ready.id, 2, 2).await.unwrap();
+    assert_eq!(before.content, "c喵");
+    assert_eq!(
+        (before.offset, before.next_offset, before.file_size),
+        (2, 6, 7)
+    );
+    write_archive(&expired_roll, "obsolete", 10);
+    let staged = ready.log_path.with_file_name("run.log.2");
+    fs::write(&staged, "abc").unwrap();
+    let modified = SystemTime::from(now) - Duration::from_secs(5 * 86400);
+    File::open(&staged)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(modified))
+        .unwrap();
+    let settings = StorageSettings {
+        job_log_retain_days: 10,
+        job_log_compress_after_days: 3,
+        ..config.storage.clone()
+    };
+    let dry = maintain_job_logs(manager.store(), &settings, now, true).unwrap();
+    assert_eq!((dry.compressed_logs, dry.deleted_logs), (2, 2));
+    assert_eq!(dry.failures.len(), 1);
+    assert_eq!(dry.failures[0].job_id, broken.id);
+    assert_eq!(dry.failures[0].path, broken.log_path);
+    assert!(dry.failures[0].error.contains("regular file"));
+    assert!(old.log_path.is_file());
+    assert!(expired_roll.is_file());
+    let snapshot = fs::read(&ready.config_toml_path).unwrap();
+
+    let second = Store::open(&config.layout, &settings, false).unwrap();
+    let barrier = Barrier::new(2);
+    let reports = std::thread::scope(|scope| {
+        let manual = scope.spawn(|| {
+            barrier.wait();
+            maintain_job_logs(&second, &settings, now, false).unwrap()
+        });
+        barrier.wait();
+        let scheduled = maintain_job_logs(manager.store(), &settings, now, false).unwrap();
+        [scheduled, manual.join().unwrap()]
+    });
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| report.compressed_logs)
+            .sum::<u64>(),
+        2
+    );
+    assert_eq!(
+        reports
+            .iter()
+            .map(|report| report.deleted_logs)
+            .sum::<u64>(),
+        2
+    );
+    assert!(reports.iter().all(|report| report.failures.len() == 1));
+    for path in [&old.log_path, &ready.log_path, &expired_roll, &staged] {
+        assert!(!path.exists());
+    }
+    for path in [&roll, &recent.log_path, &queued.log_path, &running.log_path] {
+        assert!(path.is_file());
+    }
+    assert!(ready.log_path.with_file_name("run.log.gz").is_file());
+    assert_eq!(roll.metadata().unwrap().modified().unwrap(), modified);
+    assert_eq!(fs::read(&ready.config_toml_path).unwrap(), snapshot);
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+    assert_eq!(manager.store().get_job(ready.id).unwrap().total_rounds, 7);
+    assert_eq!(
+        fs::read_link(&broken.log_path).unwrap(),
+        broken.config_toml_path
+    );
+    let archived = manager.read_logs(ready.id, 2, 2).await.unwrap();
+    assert_eq!(archived.content, before.content);
+    assert_eq!(
+        (archived.offset, archived.next_offset, archived.file_size),
+        (2, 6, 7)
+    );
+    let eof = manager.read_logs(ready.id, 100, 20).await.unwrap();
+    assert!(eof.eof && eof.content.is_empty());
+    assert_eq!((eof.offset, eof.next_offset, eof.file_size), (7, 7, 7));
+}
+
+#[test]
+fn storage_alert_migration_preserves_pricing_and_deduplicates_pending_alerts() {
+    let (_dir, config) = fixture("exit 1");
+    config.layout.ensure_dirs().unwrap();
+    let mut db = Connection::open(config.layout.db_path()).unwrap();
+    sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..1]).unwrap();
+    let old_time = "2026-01-01T00:00:00Z";
+    db.execute(
+        "INSERT INTO maintenance_events(event_type, status, title, summary, source_id, payload_json, created_at)
+         VALUES ('pricing_change', 'pending', 'Pricing', 'Legacy', 1, '{\"before\":[],\"after\":[],\"diffs\":[]}', ?1)",
+        [old_time],
+    ).unwrap();
+    let first = Store::open(&config.layout, &config.storage, false).unwrap();
+    let second = Store::open(&config.layout, &config.storage, false).unwrap();
+    let migrated = first.list_events(Some("pending"), 10, 0).unwrap();
+    assert_eq!(migrated[0].updated_at, old_time);
+    assert!(migrated[0].payload.storage.is_none());
+    let barrier = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            barrier.wait();
+            second
+                .upsert_storage_alert("disk_low_space", "Disk", "Initial", "{}")
+                .unwrap();
+        });
+        barrier.wait();
+        first
+            .upsert_storage_alert("disk_low_space", "Disk", "Initial", "{}")
+            .unwrap();
+        other.join().unwrap();
+    });
+    let initial = first.active_storage_alerts().unwrap().pop().unwrap();
+    assert_eq!(first.pending_count().unwrap(), 2);
+    db.execute(
+        "UPDATE maintenance_events SET updated_at = ?2 WHERE id = ?1",
+        params![initial.id, old_time],
+    )
+    .unwrap();
+    let payload = serde_json::json!({"free_percent": 11});
+    second
+        .upsert_storage_alert(
+            "disk_low_space",
+            "Low disk space",
+            "Refreshed",
+            &payload.to_string(),
+        )
+        .unwrap();
+    let alerts = first.active_storage_alerts().unwrap();
+    assert_eq!(alerts.len(), 1);
+    let refreshed = &alerts[0];
+    assert_eq!(refreshed.id, initial.id);
+    assert_eq!(refreshed.created_at, initial.created_at);
+    assert!(refreshed.updated_at.as_str() > old_time);
+    assert_eq!(refreshed.title, "Low disk space");
+    assert_eq!(refreshed.summary, "Refreshed");
+    assert_eq!(refreshed.payload.storage.as_ref(), Some(&payload));
+    assert_eq!(serde_json::to_value(refreshed).unwrap()["payload"], payload);
+    assert!(
+        first
+            .upsert_storage_alert("disk_low_space", "Disk", "bad JSON", "{")
+            .is_err()
+    );
+
+    second
+        .resolve_storage_alert("disk_low_space", "Space recovered")
+        .unwrap();
+    first
+        .resolve_storage_alert("disk_low_space", "Duplicate recovery")
+        .unwrap();
+    assert!(first.active_storage_alerts().unwrap().is_empty());
+    assert_eq!(first.pending_count().unwrap(), 1);
+    let resolved = first.list_events(Some("resolved"), 10, 0).unwrap();
+    assert_eq!(resolved[0].id, initial.id);
+    assert_eq!(
+        resolved[0].resolved_at.as_ref(),
+        Some(&resolved[0].updated_at)
+    );
+    assert_eq!(
+        resolved[0].resolution_note.as_deref(),
+        Some("Space recovered")
+    );
+    second
+        .upsert_storage_alert("disk_low_space", "Disk", "Recurrence", "null")
+        .unwrap();
+    let recurrent = first.active_storage_alerts().unwrap().pop().unwrap();
+    assert!(recurrent.id > initial.id);
+    assert_eq!(recurrent.payload.storage, Some(serde_json::Value::Null));
+}
+
+#[tokio::test]
+async fn pricing_parser_settings_live_in_memory() {
+    let (_dir, mut config) = fixture("exit 1");
+    config.pricing_parser_llm = Some(ParserLlmConfig {
+        endpoint: "https://example.test/v1".into(),
+        model: "test-parser".into(),
+        api_key: "parser-test-secret".into(),
+    });
+    let manager = JobManager::new(config.clone()).unwrap();
+    assert_eq!(manager.pricing_parser_llm().unwrap().model, "test-parser");
+    let db = Connection::open(manager.layout().db_path()).unwrap();
+    let settings: u64 = db
+        .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(settings, 0);
+
+    config.pricing_parser_llm = None;
+    let restarted = JobManager::new(config).unwrap();
+    assert!(restarted.pricing_parser_llm().is_none());
+    let source = &restarted.store().list_sources().unwrap()[0];
+    assert!(matches!(
+        restarted.sync_pricing_source(source.id).await,
+        Err(JobsError::Conflict(_))
+    ));
+}
+
 #[tokio::test]
 async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
-    let (_dir, config) = fixture(
+    let (dir, mut config) = fixture(
         r#"
+        [ "$1" = --home ]
+        [ -f "$2/db/qsuite.db" ]
+        [ -d "$2/market" ]
+        [ "$3" = --config ]
+        [ "$4" = "${0%/*}/qsuited.toml" ]
+        [ "$5" = mine ]
+        shift 5
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --api-key) printf 'key: %s\n' "$2" >&2; shift ;;
-                --config) grep -q 'model = "deepseek-flash"' "$2"; shift ;;
+                --mine-config) grep -q 'model = "deepseek-flash"' "$2"; grep 'api_key' "$2" >&2; shift ;;
                 --model) [ "$2" = deepseek-flash ]; shift ;;
-                --resume) exit 1 ;;
+                --config|--db|--data-root|--state-dir|--resume) exit 1 ;;
             esac
             shift
         done
@@ -127,6 +627,9 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
         wait_for_term
     "#,
     );
+    let daemon_config = dir.path().join("qsuited.toml");
+    fs::write(&daemon_config, "").unwrap();
+    config.layout.config_path = Some(daemon_config);
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 3600, Some(1));
     let (stop, worker) = scheduler(&manager);
@@ -157,6 +660,7 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
     assert!(log.contains("graceful TERM"), "{log}");
     assert!(log.contains("\"--api-key\", \"***\""));
     assert!(log.contains("key: ***"));
+    assert!(log.contains("api_key = \"***\""));
     assert!(!log.contains(CLI_KEY));
     assert!(!log.contains("inline-test-secret"));
     stop_scheduler(stop, worker).await;
@@ -234,6 +738,7 @@ async fn transient_error_resumes_and_backoff_does_not_consume_active_time() {
     assert_eq!(job.total_cost, Decimal::new(12, 1));
     let metrics = manager.store().metrics(job.id, None, None, 10, 0).unwrap();
     assert!(elapsed_ms.saturating_sub(u128::from(metrics[0].active_ms)) >= 1900);
+    assert_eq!(metrics[0].id, metrics[1].id + 1);
     assert_eq!(
         metrics
             .iter()
@@ -446,7 +951,7 @@ fn approval_rolls_back_when_a_later_model_conflicts_and_seeding_is_one_time() {
         store.delete_model(&model.schedule.model).unwrap();
     }
     drop(manager);
-    let reopened = Store::open(&config.state_dir, true).unwrap();
+    let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
     assert!(reopened.list_sources().unwrap().is_empty());
     assert!(reopened.list_models().unwrap().is_empty());
 }
@@ -465,7 +970,7 @@ async fn each_round_uses_current_pricing_and_the_local_cn_calendar() {
         wait_for_term
     "#,
     );
-    let data = DataStore::new(&config.data_root);
+    let data = DataStore::new(config.layout.market_dir());
     let manager = JobManager::new(config).unwrap();
     data.publish_trading_calendar(
         &TradingCalendar::new(vec![

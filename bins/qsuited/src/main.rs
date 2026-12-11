@@ -1,22 +1,81 @@
 mod config;
+mod storage_cli;
 
+use chrono::{NaiveDate, Utc};
 use clap::Parser;
 use config::{Args, Config};
-use qsuite_jobs::JobManager;
+use qsuite_jobs::{JobManager, maintenance::StorageMaintenanceWorker};
+use qsuite_storage::fs::InstanceLock;
 use qsuited::http::build_router;
-use std::future::IntoFuture as _;
+use std::{
+    error::Error,
+    fs::{self, File, OpenOptions},
+    future::IntoFuture as _,
+    io,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::OnceLock,
+};
 use tokio::sync::watch;
+use tracing_subscriber::fmt::writer::{MakeWriterExt as _, OptionalWriter};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::load(Args::parse())?;
-    let manager = JobManager::new(config.jobs)?;
-    if let Some(settings) = config.pricing_parser_llm
-        && manager.store().parser_settings()?.is_none()
-    {
-        manager.store().set_parser_settings(settings)?;
+static DAEMON_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+fn main() -> ExitCode {
+    init_tracing();
+    let mut args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) if !error.use_stderr() => error.exit(),
+        Err(error) => {
+            tracing::error!(%error, "qsuited: invalid command line");
+            return ExitCode::from(error.exit_code() as u8);
+        }
+    };
+    if let Some(command) = args.storage.take() {
+        return exit(storage_cli::run(command));
     }
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    exit((|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(run(args))
+    })())
+}
+
+fn exit(result: Result<(), Box<dyn Error>>) -> ExitCode {
+    if let Err(error) = result {
+        tracing::error!(%error, "qsuited failed");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn Error>> {
+    let started_at = Utc::now();
+    let (manager, _instance_lock, maintenance, bind, web_dir) =
+        tokio::task::spawn_blocking(move || {
+            let config = Config::load(args)?;
+            let instance_lock = InstanceLock::acquire(
+                &config.jobs.layout,
+                started_at,
+                env!("CARGO_PKG_VERSION"),
+                config.bind,
+            )?;
+            let storage = config.jobs.storage.clone();
+            let manager = JobManager::new(config.jobs)?;
+            enable_daemon_log(&manager.layout().log_dir);
+            let maintenance = StorageMaintenanceWorker::new(manager.clone(), storage);
+            Ok::<_, qsuite_jobs::JobsError>((
+                manager,
+                instance_lock,
+                maintenance,
+                config.bind,
+                config.web_dir,
+            ))
+        })
+        .await??;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let address = listener.local_addr()?;
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let signal = async {
@@ -29,7 +88,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::signal::ctrl_c().await
     };
 
-    manager.recover_running_jobs()?;
+    tokio::task::spawn_blocking({
+        let manager = manager.clone();
+        move || manager.recover_running_jobs()
+    })
+    .await??;
     let (shutdown, receiver) = watch::channel(false);
     let mut server_shutdown = receiver.clone();
     let mut scheduler = tokio::spawn({
@@ -39,11 +102,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let pricing = tokio::spawn({
         let manager = manager.clone();
+        let receiver = receiver.clone();
         async move { manager.run_pricing_checker(receiver).await }
     });
+    let mut maintenance = tokio::spawn(maintenance.run(receiver));
 
-    eprintln!("qsuited listening on {}", listener.local_addr()?);
-    let server = axum::serve(listener, build_router(manager, config.web_dir))
+    tracing::info!(%address, "qsuited listening on {address}");
+    let server = axum::serve(listener, build_router(manager.clone(), web_dir))
         .with_graceful_shutdown(async move {
             let _ = server_shutdown.wait_for(|stopping| *stopping).await;
         })
@@ -52,13 +117,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut server_result = None;
     let mut scheduler_result = None;
+    let mut maintenance_result = None;
     let mut signal_result = Ok(());
     tokio::select! {
         result = &mut server => server_result = Some(result),
         result = &mut scheduler => scheduler_result = Some(result),
+        result = &mut maintenance => maintenance_result = Some(result),
         result = signal => signal_result = result,
     }
     shutdown.send_replace(true);
+    tracing::info!(%address, "daemon shutting down");
     let server_result = match server_result {
         Some(result) => result,
         None => server.await,
@@ -67,9 +135,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(result) => result,
         None => scheduler.await,
     };
-    pricing.await?;
+    let pricing_result = pricing.await;
+    let maintenance_result = match maintenance_result {
+        Some(result) => result,
+        None => maintenance.await,
+    };
+    tokio::task::spawn_blocking(move || drop(manager)).await?;
+    pricing_result?;
+    maintenance_result??;
     signal_result?;
     server_result?;
     scheduler_result??;
     Ok(())
+}
+
+fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(io::stderr.and(|| {
+            OptionalWriter::from(
+                DAEMON_LOG_DIR
+                    .get()
+                    .and_then(|dir| open_daemon_log(dir, Utc::now().date_naive()).ok()),
+            )
+        }))
+        .init();
+}
+
+fn enable_daemon_log(dir: &Path) {
+    if let Err(error) = open_daemon_log(dir, Utc::now().date_naive()) {
+        tracing::warn!(path = %dir.display(), %error, "could not open daemon log file");
+    }
+    let _ = DAEMON_LOG_DIR.set(dir.to_path_buf());
+}
+
+fn open_daemon_log(dir: &Path, date: NaiveDate) -> io::Result<File> {
+    let path = dir.join(format!("qsuited.log.{date}"));
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} must be a regular file", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o640);
+    }
+    options.open(path)
 }

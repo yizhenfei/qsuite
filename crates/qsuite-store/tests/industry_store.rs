@@ -136,10 +136,12 @@ fn physical_schema_publish_verify_tamper_gc() {
     }
     fs::write(&path, b"tamper").unwrap();
     assert!(store.verify_security_industry().is_err());
-    assert_eq!(store.gc(Duration::ZERO).unwrap().removed_files, 0);
+    assert!(store.gc(Duration::ZERO).is_err());
     store.publish_security_industry(&[]).unwrap();
     assert!(store.verify_security_industry().unwrap().is_empty());
-    assert_eq!(store.gc(Duration::ZERO).unwrap().removed_files, 1);
+    let report = gc_unreferenced_parquet(store.root(), usize::MAX, Duration::ZERO).unwrap();
+    assert_eq!(report.deleted_parquet_files, 1);
+    assert_eq!(report.pruned_manifests, 1);
     assert!(!path.exists());
     fs::remove_dir_all(root).unwrap();
 }

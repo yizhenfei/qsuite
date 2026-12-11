@@ -1,7 +1,8 @@
 use crate::*;
 use chrono::{DateTime, NaiveDate, Utc};
 use qsuite_factor::{FactorSpec, check_factor};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use qsuite_storage::sqlite::{self, Migration, SqliteConfig};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -14,9 +15,31 @@ pub(crate) mod mining;
 #[derive(Debug, Clone)]
 pub struct FactorStore {
     path: PathBuf,
+    config: SqliteConfig,
 }
 
 type Result<T> = std::result::Result<T, FactorStoreError>;
+const NAMESPACE: &str = "factor";
+pub const FACTOR_MIGRATIONS: &[Migration] = &[
+    Migration {
+        namespace: NAMESPACE,
+        version: 1,
+        name: "init_factors",
+        sql: include_str!("schema.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 2,
+        name: "factor_fingerprints",
+        sql: include_str!("schema_v2.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 3,
+        name: "mining_runs_and_attempts",
+        sql: include_str!("schema_v3.sql"),
+    },
+];
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 
 fn now() -> String {
@@ -42,23 +65,6 @@ fn normalize_since(since: &str) -> Result<String> {
                 "invalid since {since:?} (expected YYYY-MM-DD or RFC3339)"
             ))
         })
-}
-fn version(conn: &Connection) -> Result<i32> {
-    let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=MAX_COMPAT_DB_VERSION).contains(&found) {
-        return Err(FactorStoreError::UnsupportedVersion {
-            found,
-            supported: MAX_COMPAT_DB_VERSION,
-        });
-    }
-    Ok(found)
-}
-fn has_benchmark_column(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('factor_evals') WHERE name='benchmark')",
-        [],
-        |row| row.get(0),
-    )
 }
 fn resolve(conn: &Connection, raw: &str) -> Result<i64> {
     let id = match TargetRef::parse(raw)? {
@@ -124,47 +130,47 @@ fn check_name(conn: &Connection, name: Option<&str>, skip: i64) -> Result<()> {
 }
 impl FactorStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self::with_config(path, &SqliteConfig::default())
+    }
+
+    pub fn with_config(path: impl Into<PathBuf>, config: &SqliteConfig) -> Self {
+        Self {
+            path: path.into(),
+            config: *config,
+        }
     }
     pub fn path(&self) -> &Path {
         &self.path
     }
     fn open_rw(&self) -> Result<Connection> {
-        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut conn = Connection::open(&self.path)?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
-        )?;
-        if version(&conn)? < CURRENT_DB_VERSION || !has_benchmark_column(&conn)? {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let v = version(&tx)?;
-            if v == 0 {
-                tx.execute_batch(include_str!("schema.sql"))?;
-            }
-            if v < CURRENT_DB_VERSION {
-                tx.execute_batch(include_str!("schema_v2.sql"))?;
-                tx.execute_batch(include_str!("schema_v3.sql"))?;
-                tx.pragma_update(None, "user_version", CURRENT_DB_VERSION)?;
-            }
-            if !has_benchmark_column(&tx)? {
-                tx.execute(
-                    "ALTER TABLE factor_evals ADD COLUMN benchmark TEXT NOT NULL DEFAULT '000300.SH'",
-                    [],
-                )?;
-            }
-            tx.commit()?;
-        }
+        let mut conn = sqlite::open_read_write(&self.path, &self.config)?;
+        sqlite::migrate(&mut conn, NAMESPACE, FACTOR_MIGRATIONS)?;
         Ok(conn)
     }
+
     fn open_ro_if_exists(&self) -> Result<Option<Connection>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let conn = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?;
-        Ok((version(&conn)? != 0).then_some(conn))
+        let mut conn = sqlite::open_read_only(&self.path, &self.config)?;
+        let has_factors: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factors')",
+            [],
+            |row| row.get(0),
+        )?;
+        match sqlite::validate_migrations(&mut conn, NAMESPACE, FACTOR_MIGRATIONS)? {
+            0 if has_factors => Err(FactorStoreError::Storage(
+                "factor schema has no migration metadata. Record a migration baseline before reading."
+                    .into(),
+            )),
+            0 => Ok(None),
+            version if version == i64::from(CURRENT_DB_VERSION) => Ok(Some(conn)),
+            _ => {
+                drop(conn);
+                self.open_rw()?;
+                Ok(Some(sqlite::open_read_only(&self.path, &self.config)?))
+            }
+        }
     }
     fn existing_rw(&self, target: &str) -> Result<Connection> {
         if !self.path.try_exists()? {

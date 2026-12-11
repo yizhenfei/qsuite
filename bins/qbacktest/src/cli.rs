@@ -9,15 +9,10 @@ use rust_decimal::Decimal;
 #[derive(Parser)]
 #[command(version, about = "Run and manage strategy backtests")]
 pub(crate) struct Cli {
-    #[arg(
-        long,
-        global = true,
-        env = "QSUITE_DB_PATH",
-        default_value = "./qsuite.db"
-    )]
-    pub db: PathBuf,
-    #[arg(long, global = true, env = "QSUITE_DATA_DIR", default_value = "./data")]
-    pub data_dir: PathBuf,
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "PATH")]
+    pub home: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }

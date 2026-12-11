@@ -27,6 +27,7 @@ pub struct Manifest {
 
 /// Collection of dataset table entries referenced by a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestTables {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trading_calendar: Option<TableEntry>,

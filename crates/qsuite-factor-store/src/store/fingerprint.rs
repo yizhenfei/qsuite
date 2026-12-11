@@ -3,15 +3,6 @@ use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use qsuite_eval::FactorFingerprint;
 use std::io::{Read, Write};
 
-fn has_fingerprint_table(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_schema
-                        WHERE type = 'table' AND name = 'factor_fingerprints')",
-        [],
-        |row| row.get(0),
-    )
-}
-
 impl FactorStore {
     pub fn upsert_fingerprint(&self, factor_id: i64, fp: &FactorFingerprint) -> Result<()> {
         if fp.sample_days.checked_mul(fp.security_count) != Some(fp.data.len()) {
@@ -65,9 +56,6 @@ impl FactorStore {
             return Ok(Vec::new());
         };
         let tx = conn.transaction()?;
-        if !has_fingerprint_table(&tx)? {
-            return Ok(Vec::new());
-        }
         let mut stmt = tx.prepare(
             "SELECT fp.* FROM factor_fingerprints fp
             JOIN factors f ON f.id = fp.factor_id
@@ -90,24 +78,15 @@ impl FactorStore {
             return Ok(Vec::new());
         };
         let tx = conn.transaction()?;
-        let (sql, hashes): (&str, &[&str]) = if !has_fingerprint_table(&tx)? {
-            (
-                "SELECT id FROM factors WHERE status = 'accepted' ORDER BY id ASC",
-                &[],
-            )
-        } else {
-            (
-                "SELECT f.id FROM factors f
-                WHERE f.status = 'accepted' AND NOT EXISTS (
-                    SELECT 1 FROM factor_fingerprints fp
-                    WHERE fp.factor_id = f.id AND fp.fp_config_hash = ?1
-                )
-                ORDER BY f.id ASC",
-                &[fp_config_hash],
-            )
-        };
-        let mut stmt = tx.prepare(sql)?;
-        stmt.query_map(rusqlite::params_from_iter(hashes), |row| row.get(0))?
+        let mut stmt = tx.prepare(
+            "SELECT f.id FROM factors f
+             WHERE f.status = 'accepted' AND NOT EXISTS (
+                 SELECT 1 FROM factor_fingerprints fp
+                 WHERE fp.factor_id = f.id AND fp.fp_config_hash = ?1
+             )
+             ORDER BY f.id ASC",
+        )?;
+        stmt.query_map([fp_config_hash], |row| row.get(0))?
             .map(|id| record(&tx, id?))
             .collect()
     }

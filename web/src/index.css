@@ -184,9 +184,9 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .diff-value pre { max-width: min(46vw, 420px); max-height: 220px; overflow: auto; text-align: left; }
 
 .pricing-cards { display: grid; grid-template-columns: calc((100% - 24px) / 3) minmax(0, 1fr); gap: 12px; }
-.parser-card { padding: 14px; }
-.parser-form { display: grid; gap: 8px; }
-.parser-form .panel-heading { margin-bottom: 2px; }
+.parser-card { display: grid; align-content: start; gap: 10px; min-width: 0; padding: 14px; }
+.parser-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
+.parser-details dd { overflow-wrap: anywhere; }
 .panel-heading { justify-content: space-between; }
 .panel-heading.bordered { border-bottom: 1px solid var(--border); padding: 10px 16px; }
 .panel-heading h2, .source-name h3 { font-weight: 500; }

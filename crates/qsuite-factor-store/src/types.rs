@@ -3,7 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
 pub const CURRENT_DB_VERSION: i32 = 3;
-pub const MAX_COMPAT_DB_VERSION: i32 = CURRENT_DB_VERSION;
 
 macro_rules! controlled_enum {
     ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {
@@ -153,11 +152,10 @@ macro_rules! eval_summary {
         }
         impl FactorEvalSummary {
             pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-                let benchmark = match row.get("benchmark") {
-                    Err(rusqlite::Error::InvalidColumnName(_)) => default_benchmark(),
-                    result => result?,
-                };
-                Ok(Self { benchmark, $($field: row.get(stringify!($field))?),+ })
+                Ok(Self {
+                    benchmark: row.get("benchmark")?,
+                    $($field: row.get(stringify!($field))?),+
+                })
             }
         }
     }

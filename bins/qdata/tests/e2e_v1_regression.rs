@@ -22,11 +22,26 @@ fn date(s: &str) -> TradeDate {
 fn n(s: &str) -> Decimal {
     s.parse().unwrap()
 }
-fn cli(root: &Path, args: &[&str]) -> Cli {
+fn cli(home: &Path, args: &[&str]) -> Cli {
+    let config = home.join("qsuited.toml");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&config).unwrap();
     Cli::try_parse_from(
-        ["qdata", "--data-root", root.to_str().unwrap()]
-            .into_iter()
-            .chain(args.iter().copied()),
+        [
+            "qdata",
+            "--home",
+            home.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ]
+        .into_iter()
+        .chain(args.iter().copied()),
     )
     .unwrap()
 }
@@ -47,7 +62,7 @@ fn offline_v1_lifecycle() {
     )
     .unwrap();
     let patch_dir = patch_dir.to_str().unwrap();
-    let store = DataStore::new(tmp.path());
+    let store = DataStore::new(tmp.path().join("market"));
     let http = HttpClient::with_transport(
         HttpConfig {
             min_domain_interval: Duration::ZERO,
@@ -354,19 +369,14 @@ fn offline_v1_lifecycle() {
     }
     assert!(parts.iter().any(|p| p.year == 2027));
     run(&["verify"]);
-    assert!(
-        store
-            .root()
-            .join(&before.tables.trading_calendar.as_ref().unwrap().path)
-            .exists()
-    );
+    let prior_calendar = before.tables.trading_calendar.unwrap().path;
+    assert_ne!(prior_calendar, after.tables.trading_calendar.unwrap().path);
+    let prior_calendar = store.root().join(prior_calendar);
+    let orphan = store.data_dir().join("orphan.parquet");
+    std::fs::copy(&prior_calendar, &orphan).unwrap();
     run(&["gc", "--min-age-secs", "0"]);
-    assert!(
-        !store
-            .root()
-            .join(&before.tables.trading_calendar.unwrap().path)
-            .exists()
-    );
+    assert!(prior_calendar.is_file());
+    assert!(!orphan.exists());
     run(&["verify"]);
     let mut events = vec![];
     for file in std::fs::read_dir(store.logs_dir()).unwrap() {

@@ -1,6 +1,32 @@
 export type Decimal = string;
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
-export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded';
+export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';
+
+type PathSource = 'cli' | 'env' | 'config' | 'derived';
+
+export interface StorageStatus {
+  home_dir: string;
+  home_source: PathSource;
+  market_dir: string;
+  db_path: string;
+  artifacts_dir: string;
+  jobs_dir: string;
+  log_dir: string;
+  log_source: PathSource;
+  cache_dir: string;
+  cache_source: PathSource;
+  backup_dir: string;
+  backup_source: PathSource;
+  home_free_bytes: number | null;
+  home_total_bytes: number | null;
+  home_free_percent: number | null;
+  backup_free_bytes: number | null;
+  db_size_bytes: number | null;
+  wal_size_bytes: number | null;
+  last_backup_at?: string | null;
+  last_quick_check_at?: string | null;
+  active_alerts?: JsonValue[];
+}
 
 export interface ServiceStatus {
   version: string;
@@ -10,6 +36,7 @@ export interface ServiceStatus {
   running_jobs: number;
   pending_maintenance_events: number;
   qfactor_available: boolean;
+  storage: StorageStatus;
 }
 
 export interface CostPolicy {
@@ -96,9 +123,10 @@ export interface LogChunk {
 }
 
 export interface ParserConfig {
-  endpoint: string;
-  model: string;
-  api_key: string;
+  configured: boolean;
+  endpoint: string | null;
+  model: string | null;
+  api_key_masked: string | null;
 }
 
 export interface SourceInput {
@@ -160,6 +188,12 @@ export interface PricingDiff {
   new_value: string;
 }
 
+export interface PricingEventPayload {
+  before: ModelSchedule[];
+  after: ModelSchedule[];
+  diffs: PricingDiff[];
+}
+
 export interface MaintenanceEvent {
   id: number;
   event_type: string;
@@ -167,11 +201,7 @@ export interface MaintenanceEvent {
   title: string;
   summary: string;
   source_id: number | null;
-  payload: {
-    before: ModelSchedule[];
-    after: ModelSchedule[];
-    diffs: PricingDiff[];
-  };
+  payload: PricingEventPayload | JsonValue;
   resolution_note: string | null;
   created_at: string;
   resolved_at: string | null;

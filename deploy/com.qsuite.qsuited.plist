@@ -10,8 +10,6 @@
         <string>--config</string>
         <string>/usr/local/etc/qsuite/qsuited.toml</string>
     </array>
-    <key>WorkingDirectory</key>
-    <string>/usr/local/var/qsuite</string>
     <key>KeepAlive</key>
     <true/>
     <key>ThrottleInterval</key>

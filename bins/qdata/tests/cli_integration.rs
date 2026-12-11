@@ -70,11 +70,26 @@ impl HttpTransport for CalendarSources {
     }
 }
 
-fn cli(root: &Path, args: &[&str]) -> Cli {
+fn cli(home: &Path, args: &[&str]) -> Cli {
+    let config = home.join("qsuited.toml");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&config).unwrap();
     Cli::try_parse_from(
-        ["qdata", "--data-root", root.to_str().unwrap()]
-            .into_iter()
-            .chain(args.iter().copied()),
+        [
+            "qdata",
+            "--home",
+            home.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ]
+        .into_iter()
+        .chain(args.iter().copied()),
     )
     .unwrap()
 }
@@ -94,7 +109,7 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
         run_with_client(cli(root.path(), args), now(), &client, &mut out).unwrap();
         String::from_utf8(out).unwrap()
     };
-    let store = DataStore::new(root.path());
+    let store = DataStore::new(root.path().join("market"));
     assert!(
         run_with_client(
             cli(root.path(), &["verify", "--only", "calendar"]),
@@ -105,6 +120,7 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
         .unwrap_err()
         .contains("manifest not found")
     );
+    assert!(!store.root().exists());
     assert!(
         run(&["fetch", "--only", "calendar", "--until", "1990-12-21"])
             .contains("fetched=3 skipped_frozen=0")
@@ -120,15 +136,26 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
     let status = run(&["status"]);
     assert!(status.contains("trading_calendar: path="));
     assert!(status.contains("raw_cache: payloads=3 meta=3 total_bytes="));
+    let prior_calendar = store
+        .read_manifest()
+        .unwrap()
+        .tables
+        .trading_calendar
+        .unwrap();
+    let prior_calendar_path = store.root().join(prior_calendar.path);
     assert!(
         run(&["build", "--only", "calendar", "--until", "1990-12-20"])
             .contains("latest_trade_date=1990-12-20 rows=2")
     );
+    let orphan = store.data_dir().join("orphan.parquet");
+    fs::copy(&prior_calendar_path, &orphan).unwrap();
     assert!(
         run(&["gc", "--min-age-secs", "0"])
             .split_whitespace()
             .any(|s| s == "removed_files=1")
     );
+    assert!(!orphan.exists());
+    assert!(prior_calendar_path.is_file());
     let sync_out = run(&["sync", "--only", "calendar", "--until", "1990-12-21"]);
     assert!(sync_out.contains("fetched=2 skipped_frozen=1 rows=3 latest_trade_date=1990-12-21"));
     assert!(!sync_out.contains("calendar/sina_klc_td_sh.txt"));
@@ -168,16 +195,24 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
     }
     passed.sort();
     assert_eq!(passed, ["build", "build", "fetch", "sync", "verify"]);
-    assert_eq!(failed, ["verify"]);
+    assert!(failed.is_empty());
 }
 
 #[test]
 fn binary_cli_invocations() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().join("store");
+    let home = tmp.path().join("home");
+    let config = tempfile::Builder::new()
+        .prefix("qsuited.toml")
+        .rand_bytes(0)
+        .tempfile_in(tmp.path())
+        .unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_qdata"))
-            .env("QSUITE_DATA_ROOT", &root)
+            .current_dir(tmp.path())
+            .env("QSUITE_HOME", &home)
+            .arg("--config")
+            .arg(config.path())
             .args(args)
             .output()
             .unwrap()
@@ -189,12 +224,12 @@ fn binary_cli_invocations() {
         String::from_utf8(fresh.stdout).unwrap(),
         "manifest: not initialized\nraw_cache: payloads=0 meta=0 total_bytes=0\n"
     );
-    assert!(!root.exists());
+    assert!(!home.exists());
     let unsupported = run(&[
         "fetch",
         "--only",
         "market",
-        "--data-root",
+        "--home",
         tmp.path().join("missing-security").to_str().unwrap(),
     ]);
     assert!(!unsupported.status.success());
@@ -208,13 +243,28 @@ fn binary_cli_invocations() {
             .status
             .success()
     );
-    let override_root = tmp.path().join("override");
-    let missing = run(&["verify", "--data-root", override_root.to_str().unwrap()]);
+    let override_home = tmp.path().join("override");
+    let missing = run(&["verify", "--home", override_home.to_str().unwrap()]);
     assert!(!missing.status.success());
-    assert!(override_root.join("logs").is_dir());
-    assert!(!root.exists());
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("override/market/manifest.json"));
+    assert!(!override_home.exists());
     assert!(!run(&["verify"]).status.success());
-    assert!(root.join("logs").is_dir());
+    assert!(!home.exists());
+
+    let legacy = run(&["status", "--data-root", "old"]);
+    assert!(!legacy.status.success());
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("unexpected argument '--data-root'"));
+
+    let no_home = Command::new(env!("CARGO_BIN_EXE_qdata"))
+        .current_dir(tmp.path())
+        .env_remove("QSUITE_HOME")
+        .env("QSUITE_DATA_ROOT", &home)
+        .args(["status", "--config", config.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!no_home.status.success());
+    assert!(String::from_utf8_lossy(&no_home.stderr).contains("QSUITE_HOME"));
+    assert!(!tmp.path().join("data").exists());
 }
 
 #[test]
@@ -228,7 +278,7 @@ fn live_calendar_sync_and_verify() {
         &mut std::io::sink(),
     )
     .unwrap();
-    let cal = DataStore::new(root.path())
+    let cal = DataStore::new(root.path().join("market"))
         .verify_trading_calendar()
         .unwrap();
     assert_eq!(cal.first(), CALENDAR_START_DATE);
@@ -549,7 +599,7 @@ reason = "测试自定义补丁目录加载"
         assert!(run(&args).unwrap().contains("industry"));
     }
     assert_eq!(connections.get(), 2);
-    let store = DataStore::new(tmp.path());
+    let store = DataStore::new(tmp.path().join("market"));
     let before = store.read_manifest().unwrap();
     assert!(run(&["build", "--until", "1991-01-02"]).is_err());
     assert_eq!(before, store.read_manifest().unwrap());
@@ -717,7 +767,7 @@ fn offline_default_sync_publishes_nine_tables_and_build_failure_is_atomic() {
         output.contains("[verify] snapshot start")
             && output.contains("[verify] snapshot table daily_bar ok")
     );
-    let store = DataStore::new(tmp.path());
+    let store = DataStore::new(tmp.path().join("market"));
     let mut manifest = store.read_manifest().unwrap();
     let t = &manifest.tables;
     assert!(
