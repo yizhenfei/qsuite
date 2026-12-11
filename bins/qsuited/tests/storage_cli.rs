@@ -105,9 +105,14 @@ fn cli(cwd: &Path) -> Command {
     command
         .current_dir(cwd)
         .env("HOME", cwd)
-        .env_remove("QSUITE_HOME")
         .env_remove("QSUITE_CONFIG");
     command
+}
+
+fn storage_config(dir: &Path, home: &Path) -> PathBuf {
+    let path = dir.join("qsuited.toml");
+    fs::write(&path, format!("[paths]\nhome_dir = {}\n", json!(home))).unwrap();
+    path
 }
 
 fn collect_files(dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
@@ -737,11 +742,12 @@ fn refuses_symbolic_link_escapes_and_bad_market_digests() {
 fn check_backup_and_gc_run_offline() {
     let legacy = Legacy::new();
     success(legacy.migrate(&legacy.target, false));
+    let config = storage_config(legacy.root.path(), &legacy.target);
     let mut check = cli(legacy.root.path());
     let output = success(
         check
-            .args(["storage", "check", "--home"])
-            .arg(&legacy.target)
+            .args(["storage", "check", "--config"])
+            .arg(&config)
             .output()
             .unwrap(),
     );
@@ -785,8 +791,8 @@ fn check_backup_and_gc_run_offline() {
 
     let default_backup = success(
         cli(legacy.root.path())
-            .arg("--home")
-            .arg(&legacy.target)
+            .arg("--config")
+            .arg(&config)
             .args(["storage", "backup"])
             .output()
             .unwrap(),
@@ -805,8 +811,8 @@ fn check_backup_and_gc_run_offline() {
     let backup = legacy.root.path().join("online backup.db");
     success(
         cli(legacy.root.path())
-            .arg("--home")
-            .arg(&legacy.target)
+            .arg("--config")
+            .arg(&config)
             .args(["storage", "backup", "--dest"])
             .arg(&backup)
             .output()
@@ -843,9 +849,7 @@ fn check_backup_and_gc_run_offline() {
     let gzip = legacy.target.join("jobs/7/run.log.gz");
     let gc = |dry_run| {
         let mut command = cli(legacy.root.path());
-        command
-            .args(["storage", "gc", "--home"])
-            .arg(&legacy.target);
+        command.args(["storage", "gc", "--config"]).arg(&config);
         if dry_run {
             command.arg("--dry-run");
         }
@@ -892,6 +896,55 @@ fn check_backup_and_gc_run_offline() {
 }
 
 #[test]
+fn gc_skips_read_only_market_and_still_maintains_job_logs() {
+    let legacy = Legacy::new();
+    success(legacy.migrate(&legacy.target, false));
+    let config = legacy.root.path().join("qsuited.toml");
+    fs::write(
+        &config,
+        "[paths]\nhome_dir = 'new home'\nmarket_dir = 'old market'\nmarket_read_only = true",
+    )
+    .unwrap();
+    let orphan = legacy.market.join("data/orphan.parquet");
+    File::create(&orphan)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let manifest = legacy.market.join("manifest.json");
+    fs::write(&manifest, "broken market manifest").unwrap();
+    let mut before = BTreeMap::new();
+    collect_files(&legacy.market, &mut before);
+
+    for dry_run in [true, false] {
+        let mut command = cli(legacy.root.path());
+        command.args(["storage", "gc", "--config"]).arg(&config);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let result = success(command.output().unwrap());
+        assert!(
+            result.contains("Market Parquet GC skipped (read-only market"),
+            "{result}"
+        );
+        let market_summary = if dry_run {
+            "Dry run, market Parquet: 0 files, 0 bytes, 0 manifests pruned"
+        } else {
+            "market Parquet: 0 files, 0 bytes, 0 manifests pruned"
+        };
+        assert!(
+            result.lines().any(|line| line == market_summary),
+            "{result}"
+        );
+        assert!(result.contains("1 compressed, 0 deleted"), "{result}");
+        let mut after = BTreeMap::new();
+        collect_files(&legacy.market, &mut after);
+        assert_eq!(after, before);
+        assert_eq!(legacy.target.join("jobs/7/run.log").exists(), dry_run);
+        assert_eq!(legacy.target.join("jobs/7/run.log.gz").exists(), !dry_run);
+    }
+}
+
+#[test]
 fn check_reports_status_for_closed_wal_database_without_sidecar_changes() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -926,8 +979,8 @@ fn check_reports_status_for_closed_wal_database_without_sidecar_changes() {
         let output = success(
             cli(root.path())
                 .env("TMPDIR", root.path().join("missing-temp-dir"))
-                .args(["storage", "check", "--home"])
-                .arg(&home)
+                .args(["storage", "check", "--config"])
+                .arg(storage_config(root.path(), &home))
                 .output()
                 .unwrap(),
         );
@@ -991,8 +1044,8 @@ fn check_reads_wal_foreign_keys_without_writing_database_sidecars() {
         collect_files(home, &mut before);
         fails(
             cli(root.path())
-                .args(["storage", "check", "--home"])
-                .arg(home)
+                .args(["storage", "check", "--config"])
+                .arg(storage_config(root.path(), home))
                 .output()
                 .unwrap(),
             "foreign_key_check",

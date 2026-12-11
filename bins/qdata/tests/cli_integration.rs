@@ -79,17 +79,12 @@ fn cli(home: &Path, args: &[&str]) -> Cli {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&config).unwrap();
+    use std::io::Write as _;
+    writeln!(options.open(&config).unwrap(), "[paths]\nhome_dir = '.'").unwrap();
     Cli::try_parse_from(
-        [
-            "qdata",
-            "--home",
-            home.to_str().unwrap(),
-            "--config",
-            config.to_str().unwrap(),
-        ]
-        .into_iter()
-        .chain(args.iter().copied()),
+        ["qdata", "--config", config.to_str().unwrap()]
+            .into_iter()
+            .chain(args.iter().copied()),
     )
     .unwrap()
 }
@@ -202,15 +197,17 @@ fn offline_fetch_build_verify_status_gc_and_sync() {
 fn binary_cli_invocations() {
     let tmp = tempdir().unwrap();
     let home = tmp.path().join("home");
-    let config = tempfile::Builder::new()
+    use std::io::Write as _;
+
+    let mut config = tempfile::Builder::new()
         .prefix("qsuited.toml")
         .rand_bytes(0)
         .tempfile_in(tmp.path())
         .unwrap();
+    writeln!(config, "[paths]\nhome_dir = 'home'").unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_qdata"))
             .current_dir(tmp.path())
-            .env("QSUITE_HOME", &home)
             .arg("--config")
             .arg(config.path())
             .args(args)
@@ -225,45 +222,43 @@ fn binary_cli_invocations() {
         "manifest: not initialized\nraw_cache: payloads=0 meta=0 total_bytes=0\n"
     );
     assert!(!home.exists());
-    let unsupported = run(&[
-        "fetch",
-        "--only",
-        "market",
-        "--home",
-        tmp.path().join("missing-security").to_str().unwrap(),
-    ]);
+    assert!(
+        !run(&["build", "--include-today", "--until", "2099-01-01"])
+            .status
+            .success()
+    );
+    let missing = run(&["verify"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("home/market/manifest.json"));
+    assert!(!home.exists());
+
+    for flag in ["--home", "--data-root"] {
+        let legacy = run(&["status", flag, "old"]);
+        assert!(!legacy.status.success());
+        assert!(
+            String::from_utf8_lossy(&legacy.stderr)
+                .contains(&format!("unexpected argument '{flag}'"))
+        );
+    }
+
+    let unsupported = run(&["fetch", "--only", "market"]);
     assert!(!unsupported.status.success());
     assert!(
         String::from_utf8(unsupported.stderr)
             .unwrap()
             .contains("security_info/")
     );
-    assert!(
-        !run(&["build", "--include-today", "--until", "2099-01-01"])
-            .status
-            .success()
-    );
-    let override_home = tmp.path().join("override");
-    let missing = run(&["verify", "--home", override_home.to_str().unwrap()]);
-    assert!(!missing.status.success());
-    assert!(String::from_utf8_lossy(&missing.stdout).contains("override/market/manifest.json"));
-    assert!(!override_home.exists());
-    assert!(!run(&["verify"]).status.success());
-    assert!(!home.exists());
 
-    let legacy = run(&["status", "--data-root", "old"]);
-    assert!(!legacy.status.success());
-    assert!(String::from_utf8_lossy(&legacy.stderr).contains("unexpected argument '--data-root'"));
-
+    config.as_file_mut().set_len(0).unwrap();
     let no_home = Command::new(env!("CARGO_BIN_EXE_qdata"))
         .current_dir(tmp.path())
-        .env_remove("QSUITE_HOME")
+        .env("QSUITE_HOME", &home)
         .env("QSUITE_DATA_ROOT", &home)
         .args(["status", "--config", config.path().to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!no_home.status.success());
-    assert!(String::from_utf8_lossy(&no_home.stderr).contains("QSUITE_HOME"));
+    assert!(String::from_utf8_lossy(&no_home.stderr).contains("[paths].home_dir"));
     assert!(!tmp.path().join("data").exists());
 }
 

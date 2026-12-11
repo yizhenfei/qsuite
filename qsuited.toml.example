@@ -4,6 +4,8 @@ web_dir = "/usr/local/share/qsuite/web/dist"
 
 [paths]
 home_dir = "/var/lib/qsuite"
+# market_dir = "/var/lib/qsuite/market"
+market_read_only = false
 # log_dir = "/var/log/qsuite"
 # cache_dir = "/var/cache/qsuite"
 # backup_dir = "/mnt/backup/qsuite"

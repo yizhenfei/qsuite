@@ -170,8 +170,8 @@ def verification_for(actual, expected, warmup):
                 and all(not v['non_numeric_mismatches'] for v in checks.values()), checks=checks)
 
 
-def qfactor_eval(args, config, report_path, home):
-    command = [str(args.qfactor_bin.resolve()), 'eval', '-', '--home', str(home),
+def qfactor_eval(args, config, report_path, config_path):
+    command = [str(args.qfactor_bin.resolve()), 'eval', '-', '--config', str(config_path),
                '--json', str(report_path)]
     for key in ('start_date', 'end_date', 'universe', 'min_list_days', 'neutralize',
                 'exec_price', 'truncation', 'decay', 'booksize', 'ic_horizon'):
@@ -205,11 +205,16 @@ def plan(args):
     market = LocalMarket(snapshot)
     verified = {}
     with tempfile.TemporaryDirectory(dir=args.out) as temp:
-        home = Path(temp)
-        (home / 'market').symlink_to(args.data_root.resolve(), target_is_directory=True)
+        config_path = Path(temp).resolve() / 'qsuited.toml'
+        market_dir = json.dumps(str(args.data_root.resolve()), ensure_ascii=False)
+        config_path.touch(mode=0o600)
+        config_path.write_text(
+            f'[paths]\nhome_dir = "home"\nmarket_dir = {market_dir}\nmarket_read_only = true\n',
+            encoding='utf-8',
+        )
         for run_id, (config, factor) in runs.items():
             report_path = folder / (run_id + '_report.json')
-            qfactor_eval(args, config, report_path, home)
+            qfactor_eval(args, config, report_path, config_path)
             panel, mask, group, obs, first = market.load(config, factor)
             config['snapshot_dates'] = snapshot_dates(panel.dates, obs, config)
             signals = factor.evaluate(panel.fields, mask)

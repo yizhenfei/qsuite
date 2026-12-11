@@ -7,7 +7,7 @@ use qsuite_jobs::{
 };
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{ModelPriceSchedule, ParserLlmConfig, default_deepseek_schedules};
-use qsuite_storage::{PathSource, StorageLayout, StorageSettings, sqlite};
+use qsuite_storage::{StorageSettings, config, sqlite};
 use rusqlite::{Connection, params};
 use rust_decimal::Decimal;
 use std::{
@@ -50,11 +50,18 @@ fn fixture(script: &str) -> (TempDir, JobsConfig) {
     let binary = dir.path().join("qfactor");
     fs::write(&binary, format!("{SCRIPT}\n{script}\n")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("qsuited.toml");
+    fs::write(
+        &path,
+        "[paths]\nhome_dir = 'home'\nmarket_dir = 'shared'\nmarket_read_only = true",
+    )
+    .unwrap();
+    let layout = config::resolve(Some(path)).unwrap();
     let config = JobsConfig {
         qfactor_bin: binary,
         cancel_grace_secs: 1,
         default_llm_api_key: Some(CLI_KEY.into()),
-        ..JobsConfig::new(StorageLayout::new(dir.path().join("home"), PathSource::Cli))
+        ..JobsConfig::new(layout)
     };
     (dir, config)
 }
@@ -596,16 +603,34 @@ async fn pricing_parser_settings_live_in_memory() {
 }
 
 #[tokio::test]
+async fn mining_job_requires_a_configuration_file_to_launch_qfactor() {
+    let (dir, mut config) = fixture("touch child-ran");
+    config.layout.config_path = None;
+    let manager = JobManager::new(config).unwrap();
+    let job = submit(&manager, 3600, None);
+    let (stop, worker) = scheduler(&manager);
+    let job = terminal(&manager, job.id).await;
+    stop_scheduler(stop, worker).await;
+
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(
+        job.error_message.as_deref(),
+        Some("a QSuite configuration file is required to launch qfactor")
+    );
+    assert!(!dir.path().join("child-ran").exists());
+}
+
+#[tokio::test]
 async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
-    let (dir, mut config) = fixture(
+    let (_dir, config) = fixture(
         r#"
-        [ "$1" = --home ]
-        [ -f "$2/db/qsuite.db" ]
-        [ -d "$2/market" ]
-        [ "$3" = --config ]
-        [ "$4" = "${0%/*}/qsuited.toml" ]
-        [ "$5" = mine ]
-        shift 5
+        [ "$1" = --config ]
+        [ "$2" = "${0%/*}/qsuited.toml" ]
+        grep -q "market_dir = 'shared'" "$2"
+        grep -q 'market_read_only = true' "$2"
+        [ -f "${2%/*}/home/db/qsuite.db" ]
+        [ "$3" = mine ]
+        shift 3
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --api-key) printf 'key: %s\n' "$2" >&2; shift ;;
@@ -627,9 +652,6 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
         wait_for_term
     "#,
     );
-    let daemon_config = dir.path().join("qsuited.toml");
-    fs::write(&daemon_config, "").unwrap();
-    config.layout.config_path = Some(daemon_config);
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 3600, Some(1));
     let (stop, worker) = scheduler(&manager);

@@ -1199,9 +1199,19 @@ fn dispatch<'a>(
     out: &mut impl Write,
     live_stderr: bool,
 ) -> RunResult {
-    let layout = config::resolve(cli.config, cli.home)?;
+    let layout = config::resolve(cli.config)?;
     let store = DataStore::new(layout.market_dir());
-    run_command(cli.command, &store, now, client, factory, out, live_stderr)
+    match cli.command {
+        Command::Verify { only } if layout.market_read_only => {
+            verify_command(&store, only, out, live_stderr, false)
+        }
+        command => {
+            if !matches!(command, Command::Verify { .. } | Command::Status) {
+                layout.require_writable_market()?;
+            }
+            run_command(command, &store, now, client, factory, out, live_stderr)
+        }
+    }
 }
 
 fn run_command<'a>(
@@ -1425,55 +1435,7 @@ fn run_command<'a>(
                 Ok(())
             })
         }
-        Command::Verify { only } => {
-            let mut verify = |audit: Option<&mut AuditLog>| {
-                if only.is_none() {
-                    let mut stderr = io::stderr().lock();
-                    let progress = if live_stderr {
-                        VerifyProgress::Other(&mut stderr)
-                    } else {
-                        VerifyProgress::None
-                    };
-                    return full_verify(store, audit, out, progress);
-                }
-                if only == Some(Dataset::EtfNav) {
-                    return etf_nav_verify(store, out);
-                }
-                if only == Some(Dataset::ShareCapital) {
-                    return share_capital_verify(store, out);
-                }
-                if only == Some(Dataset::Industry) {
-                    return industry_verify(store, out);
-                }
-                if only == Some(Dataset::Market) {
-                    return market_verify(store, out);
-                }
-                if only == Some(Dataset::Index) {
-                    return index_verify(store, out);
-                }
-                if only == Some(Dataset::Security) {
-                    return security_verify(store, out);
-                }
-                let cal = stage_verify(store, out)?;
-                writeln!(
-                    out,
-                    "command=verify rows={} start={} latest={}",
-                    cal.len(),
-                    cal.first(),
-                    cal.last()
-                )?;
-                Ok(())
-            };
-            let logs_dir = store.logs_dir();
-            if !logs_dir.is_dir() {
-                return verify(None);
-            }
-            let label = store
-                .read_manifest()
-                .map(|m| m.latest_trade_date)
-                .unwrap_or_default();
-            audit_run(&logs_dir, "verify", &label, |audit| verify(Some(audit)))
-        }
+        Command::Verify { only } => verify_command(store, only, out, live_stderr, true),
         Command::Sync {
             only,
             cutoff,
@@ -1542,6 +1504,62 @@ fn run_command<'a>(
             Ok(())
         }
     }
+}
+
+fn verify_command(
+    store: &DataStore,
+    only: Option<Dataset>,
+    out: &mut impl Write,
+    live_stderr: bool,
+    audit_enabled: bool,
+) -> RunResult {
+    let mut verify = |audit: Option<&mut AuditLog>| {
+        if only.is_none() {
+            let mut stderr = io::stderr().lock();
+            let progress = if live_stderr {
+                VerifyProgress::Other(&mut stderr)
+            } else {
+                VerifyProgress::None
+            };
+            return full_verify(store, audit, out, progress);
+        }
+        if only == Some(Dataset::EtfNav) {
+            return etf_nav_verify(store, out);
+        }
+        if only == Some(Dataset::ShareCapital) {
+            return share_capital_verify(store, out);
+        }
+        if only == Some(Dataset::Industry) {
+            return industry_verify(store, out);
+        }
+        if only == Some(Dataset::Market) {
+            return market_verify(store, out);
+        }
+        if only == Some(Dataset::Index) {
+            return index_verify(store, out);
+        }
+        if only == Some(Dataset::Security) {
+            return security_verify(store, out);
+        }
+        let cal = stage_verify(store, out)?;
+        writeln!(
+            out,
+            "command=verify rows={} start={} latest={}",
+            cal.len(),
+            cal.first(),
+            cal.last()
+        )?;
+        Ok(())
+    };
+    let logs_dir = store.logs_dir();
+    if !audit_enabled || !logs_dir.is_dir() {
+        return verify(None);
+    }
+    let label = store
+        .read_manifest()
+        .map(|m| m.latest_trade_date)
+        .unwrap_or_default();
+    audit_run(&logs_dir, "verify", &label, |audit| verify(Some(audit)))
 }
 
 #[cfg(test)]

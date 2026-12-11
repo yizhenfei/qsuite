@@ -1,8 +1,7 @@
 use clap::Parser;
 use qsuite_jobs::JobsConfig;
 use qsuite_pricing::ParserLlmConfig;
-use qsuite_storage::{PathsConfig, StorageError, StorageSettings, config};
-use serde::Deserialize;
+use qsuite_storage::{StorageError, config};
 use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Parser)]
@@ -10,8 +9,6 @@ use std::{net::SocketAddr, path::PathBuf};
 pub struct Args {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    #[arg(long, global = true)]
-    home: Option<PathBuf>,
     #[command(subcommand)]
     pub storage: Option<crate::storage_cli::Command>,
     #[arg(long)]
@@ -28,53 +25,17 @@ pub struct Config {
     pub jobs: JobsConfig,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ConfigFile {
-    server: Server,
-    paths: PathsConfig,
-    binaries: Binaries,
-    llm: MiningLlm,
-    scheduler: Scheduler,
-    pricing_parser_llm: Option<ParserLlmConfig>,
-    storage: StorageSettings,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Server {
-    bind: Option<SocketAddr>,
-    web_dir: Option<PathBuf>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Binaries {
-    qfactor: Option<PathBuf>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct MiningLlm {
-    api_key: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Scheduler {
-    max_concurrent_jobs: Option<usize>,
-    cancel_grace_secs: Option<u64>,
-    retry_backoff_secs: Option<Vec<u64>>,
-    seed_defaults: Option<bool>,
-}
-
 impl Config {
     pub fn load(args: Args) -> Result<Self, StorageError> {
-        let (file, config_path) = config::load::<ConfigFile>(args.config)?;
-        let layout = config::resolve_layout(args.home, config_path, file.paths)?;
+        let (file, location) = config::load(args.config)?;
+        let layout = config::resolve_layout(location, file.paths)?;
         let mut jobs = JobsConfig::new(layout);
         jobs.storage = file.storage;
-        jobs.pricing_parser_llm = file.pricing_parser_llm;
+        jobs.pricing_parser_llm = file.pricing_parser_llm.map(|parser| ParserLlmConfig {
+            endpoint: parser.endpoint,
+            model: parser.model,
+            api_key: parser.api_key,
+        });
         jobs.default_llm_api_key = file.llm.api_key;
         jobs.qfactor_bin = file.binaries.qfactor.unwrap_or(jobs.qfactor_bin);
         jobs.max_concurrent_jobs = args
@@ -114,22 +75,22 @@ mod tests {
     fn example_loads_and_cli_arguments_override_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qsuited.toml");
-        let home = dir.path().join("home");
         std::fs::write(&path, include_str!("../../../qsuited.toml.example")).unwrap();
         let default = Config::load(Args::parse_from([
             "qsuited",
             "--config",
             path.to_str().unwrap(),
-            "--home",
-            home.to_str().unwrap(),
         ]))
         .unwrap();
         assert_eq!(default.bind.to_string(), "127.0.0.1:7878");
         assert_eq!(default.jobs.retry_backoff_secs, [30, 60, 120, 300, 600]);
-        assert_eq!(default.jobs.layout.home_dir, home);
         assert_eq!(
-            default.jobs.layout.home_source,
-            qsuite_storage::PathSource::Cli
+            default.jobs.layout.home_dir,
+            PathBuf::from("/var/lib/qsuite")
+        );
+        assert_eq!(
+            default.jobs.layout.config_source,
+            Some(qsuite_storage::PathSource::Cli)
         );
         assert!(default.jobs.pricing_parser_llm.is_none());
 
@@ -141,8 +102,6 @@ mod tests {
             "127.0.0.1:7777",
             "--web-dir",
             "web-override",
-            "--home",
-            home.to_str().unwrap(),
             "--max-concurrent",
             "3",
         ]))
@@ -167,7 +126,7 @@ mod tests {
             "[pricing_parser_llm]\nendpoint = 'https://parser.example.test/v1'\nmodel = 'parser'\napi_key = 'parser-key'\nunknown = true",
             "[storage]\nunknown = true",
         ] {
-            let error = toml::from_str::<ConfigFile>(raw).err().unwrap();
+            let error = toml::from_str::<config::ConfigFile>(raw).err().unwrap();
             assert!(error.message().contains("unknown field"), "{raw}: {error}");
         }
     }
@@ -181,13 +140,11 @@ mod tests {
                 "qsuited",
                 "--config",
                 path.to_str().unwrap(),
-                "--home",
-                dir.path().to_str().unwrap(),
             ]))
             .unwrap()
         };
 
-        let mining = "[llm]\napi_key = 'mining-key'\n";
+        let mining = "[paths]\nhome_dir = 'home'\n[llm]\napi_key = 'mining-key'\n";
         std::fs::write(&path, mining).unwrap();
         let config = load();
         assert_eq!(

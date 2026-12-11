@@ -35,8 +35,6 @@ impl Dataset {
 pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
-    #[arg(long, global = true, value_name = "PATH")]
-    pub home: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }

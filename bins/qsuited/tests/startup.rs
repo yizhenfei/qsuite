@@ -11,15 +11,14 @@ fn missing_home_exits_with_configuration_guidance() {
     let output = Command::new(env!("CARGO_BIN_EXE_qsuited"))
         .arg("--config")
         .arg(&config)
-        .env_remove("QSUITE_HOME")
+        .env("QSUITE_HOME", dir.path().join("legacy"))
         .output()
         .unwrap();
 
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    for setting in ["--home", "QSUITE_HOME", "[paths].home_dir"] {
-        assert!(stderr.contains(setting), "{stderr}");
-    }
+    assert!(stderr.contains("[paths].home_dir"), "{stderr}");
+    assert!(stderr.contains(config.to_str().unwrap()), "{stderr}");
 }
 
 #[test]
@@ -43,7 +42,6 @@ fn occupied_home_is_rejected_before_opening_the_database() {
     let output = Command::new(env!("CARGO_BIN_EXE_qsuited"))
         .arg("--config")
         .arg(&config)
-        .env_remove("QSUITE_HOME")
         .output()
         .unwrap();
 
@@ -68,7 +66,6 @@ fn startup_warns_about_config_permissions() {
     let output = Command::new(env!("CARGO_BIN_EXE_qsuited"))
         .arg("--config")
         .arg(&config)
-        .env_remove("QSUITE_HOME")
         .output()
         .unwrap();
 
@@ -76,4 +73,15 @@ fn startup_warns_about_config_permissions() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("0644"), "{stderr}");
     assert!(stderr.contains("0600"), "{stderr}");
+}
+
+#[test]
+fn home_flag_is_rejected() {
+    let output = Command::new(env!("CARGO_BIN_EXE_qsuited"))
+        .args(["storage", "check", "--home", "legacy"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("unexpected argument '--home'"), "{stderr}");
 }

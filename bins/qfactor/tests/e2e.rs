@@ -203,12 +203,11 @@ fn isolated_command(dir: &Path) -> Command {
     command
         .current_dir(dir)
         .env("HOME", dir)
-        .env_remove("QSUITE_CONFIG")
-        .env_remove("QSUITE_HOME");
+        .env_remove("QSUITE_CONFIG");
     command
 }
 
-fn empty_config(dir: &Path) -> PathBuf {
+fn write_config(dir: &Path, contents: &str) -> PathBuf {
     let config = dir.join("qsuited.toml");
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -217,20 +216,24 @@ fn empty_config(dir: &Path) -> PathBuf {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&config).unwrap();
+    options
+        .open(&config)
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
     config
 }
 
 fn fixture_command(dir: &Path) -> Command {
     let mut command = isolated_command(dir);
-    command.arg("--config").arg(empty_config(dir));
+    command
+        .arg("--config")
+        .arg(write_config(dir, "[paths]\nhome_dir = '.'"));
     command
 }
 
 fn run(dir: &Path, args: &[&str], input: &str, code: i32) -> String {
-    let mut command = fixture_command(dir);
-    command.arg("--home").arg(dir);
-    run_command(&mut command, args, input, code)
+    run_command(&mut fixture_command(dir), args, input, code)
 }
 fn run_command(command: &mut Command, args: &[&str], input: &str, code: i32) -> String {
     let mut p = command
@@ -256,8 +259,10 @@ fn capabilities_json_without_data_store() {
     let tmp = Temp::new();
     let home = tmp.0.join("missing");
     let out = run_command(
-        &mut fixture_command(&tmp.0),
-        &["capabilities", "--json", "--home", home.to_str().unwrap()],
+        isolated_command(&tmp.0)
+            .arg("--config")
+            .arg(write_config(&tmp.0, "[paths]\nhome_dir = 'missing'")),
+        &["capabilities", "--json"],
         "",
         0,
     );
@@ -267,10 +272,22 @@ fn capabilities_json_without_data_store() {
     assert_eq!(
         report["env"],
         json!({
+            "config_path": tmp.0.join("qsuited.toml"),
+            "config_source": "cli",
             "home_dir": home,
             "market_dir": home.join("market"),
+            "market_source": "derived",
+            "market_read_only": false,
             "db_path": home.join("db/qsuite.db"),
-            "source": "cli",
+            "artifacts_dir": home.join("artifacts"),
+            "jobs_dir": home.join("jobs"),
+            "log_dir": home.join("logs"),
+            "log_source": "derived",
+            "cache_dir": home.join("cache"),
+            "cache_source": "derived",
+            "backup_dir": home.join("backups"),
+            "backup_source": "derived",
+            "source": "config",
         })
     );
     let data = &report["data_store"];
@@ -444,8 +461,6 @@ end_date = "2024-01-31"
     .unwrap();
     let mut command = fixture_command(dir);
     command
-        .arg("--home")
-        .arg(dir)
         .env_remove("QFACTOR_E2E_MISSING_API_KEY")
         .env_remove("QSUITE_DEEPSEEK_APIKEY")
         .args(["mine", "--mine-config", "mine.toml"]);
@@ -516,18 +531,21 @@ fn mine_missing_api_key_fails_cleanly() {
 fn legacy_storage_options_are_removed() {
     let tmp = Temp::new();
     let err = run_command(
-        fixture_command(&tmp.0)
+        isolated_command(&tmp.0)
+            .arg("--config")
+            .arg(write_config(&tmp.0, ""))
+            .env("QSUITE_HOME", tmp.0.join("old-home"))
             .env("QSUITE_DB", tmp.0.join("old-db"))
             .env("QSUITE_DATA_ROOT", tmp.0.join("old-market")),
         &["create"],
         "",
         1,
     );
-    assert!(err.contains("QSUITE_HOME"), "{err}");
+    assert!(err.contains("[paths].home_dir"), "{err}");
     assert!(!tmp.0.join("db").exists());
     assert!(!tmp.0.join("qsuite.db").exists());
     assert!(!tmp.0.join("old-db").exists());
-    for flag in ["--data-root", "--db"] {
+    for flag in ["--home", "--data-root", "--db"] {
         let err = run(&tmp.0, &["list", flag, "legacy"], "", 1);
         assert!(
             err.contains(&format!("unexpected argument '{flag}'")),
@@ -537,56 +555,98 @@ fn legacy_storage_options_are_removed() {
 }
 
 #[test]
-fn storage_resolution_reports_config_env_and_cli_precedence() {
+fn storage_resolution_reports_config_discovery_precedence() {
     let tmp = Temp::new();
-    let file_home = tmp.0.join("file-home");
-    let env_config_home = tmp.0.join("env-config-home");
-    let env_home = tmp.0.join("env-home");
-    let cli_home = tmp.0.join("cli-home");
-    for (name, home) in [
-        ("explicit.toml", &file_home),
-        ("env.toml", &env_config_home),
+    let root = tmp.0.canonicalize().unwrap();
+    let user_dir = root.join(".config/qsuite");
+    fs::create_dir_all(&user_dir).unwrap();
+    for (file, home) in [
+        (user_dir.join("qsuited.toml"), "user-home"),
+        (root.join("qsuited.toml"), "cwd-home"),
+        (root.join("env.toml"), "env-home"),
+        (root.join("explicit.toml"), "cli-home"),
     ] {
-        fs::write(tmp.0.join(name), format!("[paths]\nhome_dir = {home:?}\n")).unwrap();
+        fs::write(file, format!("[paths]\nhome_dir = '{home}'\n")).unwrap();
     }
-    let assert_source = |command: &mut Command, args: &[&str], home: &Path, source: &str| {
-        let output = run_command(command, args, "", 0);
+    let check = |command: &mut Command, file: &Path, home: &str, source: &str| {
+        let output = run_command(command, &["capabilities", "--json"], "", 0);
         let report: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(report["env"]["home_dir"], json!(home));
-        assert_eq!(report["env"]["source"], source);
-        assert!(!home.exists());
+        assert_eq!(report["env"]["config_path"], json!(file));
+        assert_eq!(report["env"]["config_source"], source);
+        assert_eq!(
+            report["env"]["home_dir"],
+            json!(file.parent().unwrap().join(home))
+        );
+        assert_eq!(report["env"]["source"], "config");
     };
-    let mut command = isolated_command(&tmp.0);
-    command.env("QSUITE_CONFIG", tmp.0.join("env.toml"));
-    assert_source(
-        &mut command,
-        &["capabilities", "--json"],
-        &env_config_home,
-        "config",
-    );
-    let options = ["capabilities", "--json", "--config", "explicit.toml"];
-    let mut command = isolated_command(&tmp.0);
-    command.env("QSUITE_CONFIG", tmp.0.join("env.toml"));
-    assert_source(&mut command, &options, &file_home, "config");
-    assert_source(
-        isolated_command(&tmp.0).env("QSUITE_HOME", &env_home),
-        &options,
-        &env_home,
-        "env",
-    );
-    assert_source(
-        isolated_command(&tmp.0).env("QSUITE_HOME", &env_home),
-        &[
-            "--home",
-            cli_home.to_str().unwrap(),
-            "capabilities",
-            "--config",
-            "explicit.toml",
-            "--json",
-        ],
-        &cli_home,
+    check(
+        isolated_command(&root)
+            .env("QSUITE_CONFIG", "env.toml")
+            .args(["--config", "explicit.toml"]),
+        &root.join("explicit.toml"),
+        "cli-home",
         "cli",
     );
+    check(
+        isolated_command(&root).env("QSUITE_CONFIG", "env.toml"),
+        &root.join("env.toml"),
+        "env-home",
+        "env",
+    );
+    for command in [
+        isolated_command(&root)
+            .env("QSUITE_CONFIG", "env.toml")
+            .args(["--config", "missing.toml"]),
+        isolated_command(&root).env("QSUITE_CONFIG", "missing.toml"),
+    ] {
+        let err = run_command(command, &["capabilities", "--json"], "", 1);
+        assert!(
+            err.contains("open configuration") && err.contains("missing.toml"),
+            "{err}"
+        );
+    }
+    let cwd_config = root.join("qsuited.toml");
+    check(
+        &mut isolated_command(&root),
+        &cwd_config,
+        "cwd-home",
+        "config",
+    );
+    fs::remove_file(cwd_config).unwrap();
+    check(
+        &mut isolated_command(&root),
+        &user_dir.join("qsuited.toml"),
+        "user-home",
+        "config",
+    );
+}
+
+#[test]
+fn eval_reads_configured_read_only_market() {
+    let tmp = Temp::new();
+    let market = tmp.0.join("shared/market");
+    fixture(&market);
+    let mut command = isolated_command(&tmp.0);
+    command.arg("--config").arg(write_config(
+        &tmp.0,
+        "[paths]\nhome_dir = 'sandbox'\nmarket_dir = 'shared/market'\nmarket_read_only = true",
+    ));
+    let output = run_command(&mut command, &["capabilities", "--json"], "", 0);
+    let capabilities: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(capabilities["env"]["market_dir"], json!(market));
+    assert_eq!(capabilities["env"]["market_source"], "config");
+    assert_eq!(capabilities["env"]["market_read_only"], true);
+    assert_eq!(capabilities["data_store"]["available"], true);
+    let manifest = fs::read(market.join("manifest.json")).unwrap();
+    run_command(
+        isolated_command(&tmp.0).args(["--config", "qsuited.toml"]),
+        &["eval", "--start", "2023-12-05", "--json", "report.json"],
+        SPEC,
+        0,
+    );
+    assert!(tmp.0.join("report.json").is_file());
+    assert!(!tmp.0.join("sandbox").exists());
+    assert_eq!(fs::read(market.join("manifest.json")).unwrap(), manifest);
 }
 
 #[test]
@@ -595,7 +655,9 @@ fn database_directory_is_created_on_write() {
     let home = tmp.0.join("nested/home");
     let run_nested = |args: &[&str], input: &str| {
         run_command(
-            fixture_command(&tmp.0).arg("--home").arg(&home),
+            isolated_command(&tmp.0)
+                .arg("--config")
+                .arg(write_config(&tmp.0, "[paths]\nhome_dir = 'nested/home'")),
             args,
             input,
             0,
@@ -694,7 +756,7 @@ fn interactive_and_argument_handling() {
         }
     }
     let tmp = Temp::new();
-    let config = empty_config(&tmp.0);
+    let config = write_config(&tmp.0, "[paths]\nhome_dir = '.'");
     for (args, code) in [
         (vec!["check"], 1),
         (vec!["create", "-"], 1),
@@ -707,16 +769,10 @@ fn interactive_and_argument_handling() {
         let mut err = vec![];
         assert_eq!(
             qfactor::run_with_io(
-                [
-                    "qfactor",
-                    "--home",
-                    tmp.0.to_str().unwrap(),
-                    "--config",
-                    config.to_str().unwrap(),
-                ]
-                .into_iter()
-                .chain(args)
-                .map(Into::into),
+                ["qfactor", "--config", config.to_str().unwrap(),]
+                    .into_iter()
+                    .chain(args)
+                    .map(Into::into),
                 &mut Unread,
                 true,
                 &mut out,

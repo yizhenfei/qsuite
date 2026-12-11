@@ -257,9 +257,14 @@ impl StorageMaintenanceWorker {
     }
 
     fn collect_market_snapshots(&self) -> Option<String> {
-        let path = self.manager.layout().market_dir();
+        let layout = self.manager.layout();
+        let path = &layout.market_dir;
+        if layout.market_read_only {
+            tracing::info!(path = %path.display(), "market Parquet GC skipped (read-only market)");
+            return None;
+        }
         qsuite_store::gc_unreferenced_parquet(
-            &path,
+            path,
             self.settings.market_snapshots_keep,
             MARKET_GC_MIN_AGE,
         )

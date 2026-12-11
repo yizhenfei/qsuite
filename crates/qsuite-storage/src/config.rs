@@ -1,12 +1,12 @@
-use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::{env, net::SocketAddr};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer};
 
 use crate::{PathSource, Result, StorageError, StorageLayout, error::require_path, fs};
 
@@ -19,6 +19,8 @@ const SYSTEM_CONFIG: &str = "/etc/qsuite/qsuited.toml";
 #[serde(default, deny_unknown_fields)]
 pub struct PathsConfig {
     pub home_dir: Option<PathBuf>,
+    pub market_dir: Option<PathBuf>,
+    pub market_read_only: bool,
     pub log_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub backup_dir: Option<PathBuf>,
@@ -75,43 +77,101 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default)]
-struct SharedConfig {
-    paths: PathsConfig,
-    storage: StorageSettings,
+#[serde(default, deny_unknown_fields)]
+pub struct ConfigFile {
+    pub paths: PathsConfig,
+    pub storage: StorageSettings,
+    pub server: ServerConfig,
+    pub binaries: BinariesConfig,
+    pub llm: MiningLlmConfig,
+    pub scheduler: SchedulerConfig,
+    pub pricing_parser_llm: Option<PricingParserConfig>,
 }
 
-pub fn load<T: DeserializeOwned + Default>(
-    cli_config: Option<PathBuf>,
-) -> Result<(T, Option<PathBuf>)> {
-    let explicit = cli_config.or_else(|| env::var_os("QSUITE_CONFIG").map(PathBuf::from));
-    let defaults = env::home_dir()
-        .filter(|home| !home.as_os_str().is_empty())
-        .map(|home| home.join(".config/qsuite/qsuited.toml"))
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    pub bind: Option<SocketAddr>,
+    pub web_dir: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BinariesConfig {
+    pub qfactor: Option<PathBuf>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MiningLlmConfig {
+    pub api_key: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchedulerConfig {
+    pub max_concurrent_jobs: Option<usize>,
+    pub cancel_grace_secs: Option<u64>,
+    pub retry_backoff_secs: Option<Vec<u64>>,
+    pub seed_defaults: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricingParserConfig {
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: String,
+}
+
+pub struct ConfigLocation {
+    path: PathBuf,
+    source: PathSource,
+}
+
+pub fn load(cli_config: Option<PathBuf>) -> Result<(ConfigFile, ConfigLocation)> {
+    load_from(
+        cli_config,
+        env::var_os("QSUITE_CONFIG").map(PathBuf::from),
+        PathBuf::from("qsuited.toml"),
+        env::home_dir(),
+        PathBuf::from(SYSTEM_CONFIG),
+    )
+}
+
+fn load_from(
+    cli: Option<PathBuf>,
+    env: Option<PathBuf>,
+    cwd_config: PathBuf,
+    user_home: Option<PathBuf>,
+    system_config: PathBuf,
+) -> Result<(ConfigFile, ConfigLocation)> {
+    let explicit = cli
+        .map(|path| (path, PathSource::Cli, "--config"))
+        .or_else(|| env.map(|path| (path, PathSource::Env, "QSUITE_CONFIG")));
+    let defaults = [cwd_config]
         .into_iter()
-        .chain([PathBuf::from(SYSTEM_CONFIG)]);
-    load_from(explicit, defaults)
-}
+        .chain(
+            user_home
+                .filter(|home| !home.as_os_str().is_empty())
+                .map(|home| home.join(".config/qsuite/qsuited.toml")),
+        )
+        .chain([system_config])
+        .map(|path| (path, PathSource::Config, "configuration"));
 
-fn load_from<T: DeserializeOwned + Default>(
-    explicit: Option<PathBuf>,
-    defaults: impl IntoIterator<Item = PathBuf>,
-) -> Result<(T, Option<PathBuf>)> {
-    if let Some(path) = explicit {
-        require_path(&path, "--config or QSUITE_CONFIG")?;
-        let file =
-            open_config(&path).map_err(|err| StorageError::io("open configuration", &path, err))?;
-        return Ok((read_config(file, &path)?, Some(path)));
-    }
-
-    for path in defaults {
+    for (path, source, setting) in explicit.into_iter().chain(defaults) {
+        require_path(&path, setting)?;
+        let path = std::path::absolute(&path)
+            .map_err(|err| StorageError::io("resolve configuration", &path, err))?;
         match open_config(&path) {
-            Ok(file) => return Ok((read_config(file, &path)?, Some(path))),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Ok(file) => return Ok((read_config(file, &path)?, ConfigLocation { path, source })),
+            Err(err) if source == PathSource::Config && err.kind() == io::ErrorKind::NotFound => {
+                continue;
+            }
             Err(err) => return Err(StorageError::io("open configuration", &path, err)),
         }
     }
-    Ok((T::default(), None))
+    Err(StorageError::MissingConfig)
 }
 
 fn open_config(path: &Path) -> io::Result<File> {
@@ -122,7 +182,7 @@ fn open_config(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn read_config<T: DeserializeOwned>(mut file: File, path: &Path) -> Result<T> {
+fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
     let metadata = file
         .metadata()
         .map_err(|err| StorageError::io("inspect configuration", path, err))?;
@@ -162,40 +222,21 @@ fn read_config<T: DeserializeOwned>(mut file: File, path: &Path) -> Result<T> {
     })
 }
 
-pub fn resolve_layout(
-    cli_home: Option<PathBuf>,
-    config_path: Option<PathBuf>,
-    paths: PathsConfig,
-) -> Result<StorageLayout> {
-    let env_home = env::var_os("QSUITE_HOME").map(PathBuf::from);
-    resolve_layout_from(cli_home, env_home, config_path, paths)
-}
-
-fn resolve_layout_from(
-    cli_home: Option<PathBuf>,
-    env_home: Option<PathBuf>,
-    config_path: Option<PathBuf>,
-    paths: PathsConfig,
-) -> Result<StorageLayout> {
-    let config_dir = config_path.as_deref().and_then(Path::parent);
-    let (home_dir, home_source) = match (cli_home, env_home, paths.home_dir) {
-        (Some(home), _, _) => {
-            require_path(&home, "--home")?;
-            (home, PathSource::Cli)
-        }
-        (None, Some(home), _) => {
-            require_path(&home, "QSUITE_HOME")?;
-            (home, PathSource::Env)
-        }
-        (None, None, Some(home)) => (
-            config_dir_path(home, config_dir, "[paths].home_dir")?,
-            PathSource::Config,
-        ),
-        (None, None, None) => return Err(StorageError::MissingHomeDir),
-    };
-
-    let mut layout = StorageLayout::new(home_dir, home_source);
+pub fn resolve_layout(location: ConfigLocation, paths: PathsConfig) -> Result<StorageLayout> {
+    let config_dir = location.path.parent().expect("absolute file path");
+    let home = paths.home_dir.ok_or_else(|| StorageError::MissingHomeDir {
+        path: location.path.clone(),
+    })?;
+    let home_dir = config_dir_path(home, config_dir, "[paths].home_dir")?;
+    let mut layout = StorageLayout::new(home_dir, PathSource::Config);
+    layout.market_read_only = paths.market_read_only;
     for (configured, dir, source, setting) in [
+        (
+            paths.market_dir,
+            &mut layout.market_dir,
+            &mut layout.market_source,
+            "[paths].market_dir",
+        ),
         (
             paths.log_dir,
             &mut layout.log_dir,
@@ -220,32 +261,26 @@ fn resolve_layout_from(
             *source = PathSource::Config;
         }
     }
-    layout.config_path = config_path;
+    layout.config_path = Some(location.path);
+    layout.config_source = Some(location.source);
+    layout.validate_writable_dirs()?;
     Ok(layout)
 }
 
-fn config_dir_path(
-    path: PathBuf,
-    config_dir: Option<&Path>,
-    setting: &'static str,
-) -> Result<PathBuf> {
+fn config_dir_path(path: PathBuf, config_dir: &Path, setting: &'static str) -> Result<PathBuf> {
     require_path(&path, setting)?;
-    Ok(match config_dir {
-        Some(dir) if path.is_relative() => dir.join(path),
-        _ => path,
-    })
+    Ok(config_dir.join(path))
 }
 
-pub fn resolve(cli_config: Option<PathBuf>, cli_home: Option<PathBuf>) -> Result<StorageLayout> {
-    resolve_with_settings(cli_config, cli_home).map(|(layout, _)| layout)
+pub fn resolve(cli_config: Option<PathBuf>) -> Result<StorageLayout> {
+    resolve_with_settings(cli_config).map(|(layout, _)| layout)
 }
 
 pub fn resolve_with_settings(
     cli_config: Option<PathBuf>,
-    cli_home: Option<PathBuf>,
 ) -> Result<(StorageLayout, StorageSettings)> {
-    let (config, path) = load::<SharedConfig>(cli_config)?;
-    let layout = resolve_layout(cli_home, path, config.paths)?;
+    let (config, location) = load(cli_config)?;
+    let layout = resolve_layout(location, config.paths)?;
     Ok((layout, config.storage))
 }
 
@@ -256,77 +291,87 @@ mod tests {
     #[test]
     fn config_discovery_uses_the_first_present_file() {
         let dir = tempfile::tempdir().unwrap();
-        let user = dir.path().join("user.toml");
+        let user_home = dir.path().join("user");
+        let user = user_home.join(".config/qsuite/qsuited.toml");
         let system = dir.path().join("system.toml");
-        let defaults = [user.clone(), system.clone()];
-        let (_, path) = load_from::<SharedConfig>(None, defaults.clone()).unwrap();
-        assert_eq!(path, None);
-
-        std::fs::write(&system, "[paths]\nhome_dir = 'system-home'").unwrap();
-        let (_, path) = load_from::<SharedConfig>(None, defaults.clone()).unwrap();
-        assert_eq!(path, Some(system.clone()));
-
-        std::fs::write(&user, "[paths]\nhome_dir = 'user-home'").unwrap();
-        let (_, path) = load_from::<SharedConfig>(None, defaults.clone()).unwrap();
-        assert_eq!(path, Some(user));
-        let (_, path) = load_from::<SharedConfig>(Some(system.clone()), defaults.clone()).unwrap();
-        assert_eq!(path, Some(system));
-        assert!(load_from::<SharedConfig>(Some(dir.path().join("missing")), defaults).is_err());
-    }
-
-    #[test]
-    fn home_resolution_tracks_priority_and_directory_overrides() {
-        let config = PathBuf::from("configuration/qsuited.toml");
-        let paths = PathsConfig {
-            home_dir: Some("configured-home".into()),
-            backup_dir: Some("configured-backups".into()),
-            ..PathsConfig::default()
+        let cwd = dir.path().join("qsuited.toml");
+        let env_config = dir.path().join("env.toml");
+        let cli_config = dir.path().join("cli.toml");
+        let discover = |cli, env| {
+            load_from(
+                cli,
+                env,
+                cwd.clone(),
+                Some(user_home.clone()),
+                system.clone(),
+            )
         };
-        for (cli, env, expected, source) in [
+        assert!(matches!(
+            discover(None, None),
+            Err(StorageError::MissingConfig)
+        ));
+
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        for (path, cli, env, source) in [
+            (&system, None, None, PathSource::Config),
+            (&user, None, None, PathSource::Config),
+            (&cwd, None, None, PathSource::Config),
+            (&env_config, None, Some(env_config.clone()), PathSource::Env),
             (
-                Some("cli-home"),
-                Some("env-home"),
-                "cli-home",
+                &cli_config,
+                Some(cli_config.clone()),
+                Some(env_config.clone()),
                 PathSource::Cli,
             ),
-            (None, Some("env-home"), "env-home", PathSource::Env),
-            (
-                None,
-                None,
-                "configuration/configured-home",
-                PathSource::Config,
-            ),
         ] {
-            let layout = resolve_layout_from(
-                cli.map(PathBuf::from),
-                env.map(PathBuf::from),
-                Some(config.clone()),
-                paths.clone(),
-            )
-            .unwrap();
-            assert_eq!(layout.home_dir, Path::new(expected));
-            assert_eq!(layout.home_source, source);
-            assert_eq!(layout.cache_dir, Path::new(expected).join("cache"));
-            assert_eq!(layout.cache_source, PathSource::Derived);
-            assert_eq!(
-                layout.backup_dir,
-                Path::new("configuration/configured-backups")
-            );
-            assert_eq!(layout.backup_source, PathSource::Config);
-            assert_eq!(layout.config_path, Some(config.clone()));
+            std::fs::write(path, "[paths]\nhome_dir = 'home'").unwrap();
+            let (_, location) = discover(cli, env).unwrap();
+            assert_eq!(&location.path, path);
+            assert_eq!(location.source, source);
         }
+
+        let missing = dir.path().join("missing.toml");
+        for result in [
+            discover(Some(missing.clone()), Some(env_config)),
+            discover(None, Some(missing.clone())),
+        ] {
+            assert!(matches!(result, Err(StorageError::Io { path, .. }) if path == missing));
+        }
+    }
+
+    #[test]
+    fn resolves_paths_relative_to_selected_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qsuited.toml");
+        std::fs::write(
+            &path,
+            "[paths]\nhome_dir = 'configured-home'\nmarket_dir = 'shared/market'\nmarket_read_only = true\nbackup_dir = 'configured-backups'",
+        )
+        .unwrap();
+        let layout = resolve(Some(path.clone())).unwrap();
+        assert_eq!(layout.home_dir, dir.path().join("configured-home"));
+        assert_eq!(layout.home_source, PathSource::Config);
+        assert_eq!(layout.market_dir, dir.path().join("shared/market"));
+        assert_eq!(layout.market_source, PathSource::Config);
+        assert!(layout.market_read_only);
+        assert_eq!(layout.cache_dir, layout.home_dir.join("cache"));
+        assert_eq!(layout.cache_source, PathSource::Derived);
+        assert_eq!(layout.backup_dir, dir.path().join("configured-backups"));
+        assert_eq!(layout.backup_source, PathSource::Config);
+        assert_eq!(layout.config_path, Some(path.clone()));
+        assert_eq!(layout.config_source, Some(PathSource::Cli));
+
+        std::fs::write(&path, "[paths]\nhome_dir = ''").unwrap();
         assert!(matches!(
-            resolve_layout_from(None, None, None, PathsConfig::default()),
-            Err(StorageError::MissingHomeDir)
-        ));
-        assert!(matches!(
-            resolve_layout_from(Some(PathBuf::new()), None, None, paths),
-            Err(StorageError::EmptyPath { .. })
+            resolve(Some(path)),
+            Err(StorageError::EmptyPath {
+                setting: "[paths].home_dir"
+            })
         ));
     }
 
     #[test]
-    fn cli_accepts_daemon_sections_and_checks_shared_fields() {
+    fn config_checks_shared_and_daemon_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qsuited.toml");
         std::fs::write(
@@ -334,22 +379,27 @@ mod tests {
             "[server]\nbind = '127.0.0.1:7878'\n[storage]\nbackup_enabled = false",
         )
         .unwrap();
-        let layout = resolve(Some(path.clone()), Some(dir.path().join("home"))).unwrap();
-        assert_eq!(layout.home_dir, dir.path().join("home"));
-        let (parsed, _) = load::<SharedConfig>(Some(path.clone())).unwrap();
+        assert!(matches!(
+            resolve(Some(path.clone())),
+            Err(StorageError::MissingHomeDir { .. })
+        ));
+        let (parsed, _) = load(Some(path.clone())).unwrap();
         assert!(!parsed.storage.backup_enabled);
         assert_eq!(parsed.storage.sqlite_busy_timeout_ms, 10_000);
 
         for raw in [
+            "unknown = true",
+            "[server]\nunknown = true",
             "[paths]\ndata_root = 'obsolete'",
             "[paths]\nhome_dir = 12",
+            "[paths]\nmarket_read_only = 'yes'",
             "[storage]\nbackup_enabld = false",
             "[storage]\nmaintenance_hour_utc = 24",
             "[storage]\ndisk_warn_free_percent = 101",
         ] {
             std::fs::write(&path, raw).unwrap();
             assert!(matches!(
-                resolve(Some(path.clone()), Some("cli-home".into())),
+                resolve(Some(path.clone())),
                 Err(StorageError::InvalidConfig { .. })
             ));
         }
@@ -357,10 +407,6 @@ mod tests {
 
     #[test]
     fn strict_config_errors_do_not_retain_input() {
-        #[derive(Default, Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        struct DaemonConfig {}
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qsuited.toml");
         for raw in [
@@ -368,7 +414,7 @@ mod tests {
             "secret_key_name = ['secret_value' unexpected]",
         ] {
             std::fs::write(&path, raw).unwrap();
-            let err = load::<DaemonConfig>(Some(path.clone())).err().unwrap();
+            let err = load(Some(path.clone())).err().unwrap();
             assert!(matches!(err, StorageError::InvalidConfig { .. }));
             assert!(err.to_string().contains("line 1"));
             assert!(!err.to_string().contains("secret_"));

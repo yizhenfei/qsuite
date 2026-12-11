@@ -7,3 +7,4 @@ qsuite.db-shm
 qsuite.db-wal
 qsuited.toml
 .qsuited/
+.dev-home/

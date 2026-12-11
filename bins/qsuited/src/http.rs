@@ -273,9 +273,13 @@ fn storage_status(manager: &JobManager) -> qsuite_jobs::Result<Value> {
     let timestamps = maintenance_timestamps(layout);
 
     Ok(json!({
+        "config_path": layout.config_path.as_ref().map(|path| path.to_string_lossy()),
+        "config_source": layout.config_source,
         "home_dir": layout.home_dir.to_string_lossy(),
         "home_source": layout.home_source,
-        "market_dir": layout.market_dir().to_string_lossy(),
+        "market_dir": layout.market_dir.to_string_lossy(),
+        "market_source": layout.market_source,
+        "market_read_only": layout.market_read_only,
         "db_path": db_path.to_string_lossy(),
         "artifacts_dir": layout.artifacts_dir().to_string_lossy(),
         "jobs_dir": layout.jobs_dir().to_string_lossy(),

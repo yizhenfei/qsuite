@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -118,27 +119,30 @@ impl Output {
     }
 }
 
-fn empty_config(dir: &Path) -> tempfile::NamedTempFile {
-    tempfile::Builder::new()
+fn config_file(dir: &Path, home: Option<&Path>) -> tempfile::NamedTempFile {
+    let mut file = tempfile::Builder::new()
         .prefix("qsuited.toml")
         .rand_bytes(0)
         .tempfile_in(dir)
-        .unwrap()
+        .unwrap();
+    if let Some(home) = home {
+        writeln!(
+            file,
+            "[paths]\nhome_dir = {}",
+            serde_json::to_string(home).unwrap()
+        )
+        .unwrap();
+    }
+    file
 }
 
 fn cli(home: &Path, args: &[&str]) -> Output {
     let temp = tempfile::tempdir().unwrap();
-    let config = empty_config(temp.path());
-    let args = [
-        "qbacktest",
-        "--home",
-        home.to_str().unwrap(),
-        "--config",
-        config.path().to_str().unwrap(),
-    ]
-    .into_iter()
-    .chain(args.iter().copied())
-    .map(OsString::from);
+    let config = config_file(temp.path(), Some(home));
+    let args = ["qbacktest", "--config", config.path().to_str().unwrap()]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(OsString::from);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = qbacktest::run_with_io(args, &mut out, &mut err);
     Output {
@@ -349,9 +353,8 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
     manage(&["export", "first", "--out", stored_export.to_str().unwrap()]).error(2, "not found");
     manage(&["delete", "first"]).error(2, "not found");
 
-    let config = empty_config(temp.path());
+    let config = config_file(temp.path(), Some(temp.path()));
     let child = Command::new(env!("CARGO_BIN_EXE_qbacktest"))
-        .env("QSUITE_HOME", temp.path())
         .arg("--config")
         .arg(config.path())
         .args(["list", "--format", "json"])
@@ -439,10 +442,10 @@ fn legacy_storage_options_are_removed() {
     let temp = tempfile::tempdir().unwrap();
     let legacy_db = temp.path().join("legacy.db");
     let legacy_data = temp.path().join("legacy-market");
-    let config = empty_config(temp.path());
+    let config = config_file(temp.path(), None);
     let output = Command::new(env!("CARGO_BIN_EXE_qbacktest"))
         .current_dir(temp.path())
-        .env_remove("QSUITE_HOME")
+        .env("QSUITE_HOME", temp.path())
         .env("QSUITE_DB_PATH", &legacy_db)
         .env("QSUITE_DATA_DIR", &legacy_data)
         .args(["list", "--config"])
@@ -450,9 +453,15 @@ fn legacy_storage_options_are_removed() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("QSUITE_HOME"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("[paths].home_dir"));
     assert!(!legacy_db.exists());
     assert!(!temp.path().join("qsuite.db").exists());
+    let rejected = Command::new(env!("CARGO_BIN_EXE_qbacktest"))
+        .args(["list", "--home", "legacy"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unexpected argument '--home'"));
     for flag in ["--db", "--data-dir"] {
         cli(temp.path(), &["list", flag, "legacy"])
             .error(1, &format!("unexpected argument '{flag}'"));

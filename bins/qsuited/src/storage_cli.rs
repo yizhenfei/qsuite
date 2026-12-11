@@ -52,14 +52,12 @@ pub enum Operation {
 pub struct Paths {
     #[arg(from_global)]
     config: Option<PathBuf>,
-    #[arg(from_global)]
-    home: Option<PathBuf>,
 }
 
 pub fn run(Command::Storage(operation): Command) -> Result<()> {
     match operation {
         Operation::Check(paths) => {
-            let (layout, settings) = config::resolve_with_settings(paths.config, paths.home)?;
+            let (layout, settings) = config::resolve_with_settings(paths.config)?;
             let db = layout.db_path().canonicalize()?;
             let db_bytes = fs::metadata(&db)?.len();
             let wal_bytes = wal_size(&db)?;
@@ -85,13 +83,13 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             }
         }
         Operation::Backup { paths, dest } => {
-            let (layout, settings) = config::resolve_with_settings(paths.config, paths.home)?;
+            let (layout, settings) = config::resolve_with_settings(paths.config)?;
             for path in backup_now(&layout, &settings, Utc::now(), dest.as_deref())? {
                 println!("Backup: {}", path.display());
             }
         }
         Operation::Gc { paths, dry_run } => {
-            let (layout, settings) = config::resolve_with_settings(paths.config, paths.home)?;
+            let (layout, settings) = config::resolve_with_settings(paths.config)?;
             let mut db = sqlite::open_read_only(&layout.db_path(), &(&settings).into())?;
             if sqlite::validate_migrations(&mut db, "jobs", qsuite_jobs::JOBS_MIGRATIONS)?
                 != qsuite_jobs::JOBS_MIGRATIONS.len() as i64
@@ -100,9 +98,16 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             }
             let market = layout.market_dir();
             let keep = settings.market_snapshots_keep;
-            let preview = has_market_manifest(&market)?
-                .then(|| preview_unreferenced_parquet(&market, keep, MARKET_GC_MIN_AGE))
-                .transpose()?;
+            let market_read_only = layout.market_read_only;
+            let preview = if !market_read_only && has_market_manifest(&market)? {
+                Some(preview_unreferenced_parquet(
+                    &market,
+                    keep,
+                    MARKET_GC_MIN_AGE,
+                )?)
+            } else {
+                None
+            };
             let snapshot = dry_run.then(tempfile::tempdir).transpose()?;
             let store_layout = if let Some(snapshot) = &snapshot {
                 let temporary = qsuite_storage::StorageLayout::new(
@@ -132,6 +137,12 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                     path = %failure.path.display(),
                     error = %failure.error,
                     "job log maintenance failed"
+                );
+            }
+            if market_read_only {
+                println!(
+                    "Market Parquet GC skipped (read-only market {})",
+                    market.display()
                 );
             }
             let report = match (dry_run, preview) {

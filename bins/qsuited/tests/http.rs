@@ -7,7 +7,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{ParserLlmConfig, default_deepseek_schedules};
-use qsuite_storage::{PathSource, StorageLayout, StorageSettings};
+use qsuite_storage::{StorageSettings, config};
 use qsuited::http::build_router;
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
@@ -28,9 +28,13 @@ fn fixture(
         fs::write(&binary, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
-    layout.backup_dir = dir.path().join("backups");
-    layout.backup_source = PathSource::Config;
+    let configuration = dir.path().join("qsuited.toml");
+    fs::write(
+        &configuration,
+        "[paths]\nhome_dir = 'home'\nbackup_dir = 'backups'\nmarket_dir = 'shared'\nmarket_read_only = true",
+    )
+    .unwrap();
+    let layout = config::resolve(Some(configuration)).unwrap();
     let manager = JobManager::new(JobsConfig {
         qfactor_bin: binary,
         pricing_parser_llm,
@@ -253,11 +257,16 @@ async fn status_reports_storage_even_when_a_disk_probe_fails() {
     let status = get(&router, "/api/status").await;
     let storage = &status["storage"];
     assert_eq!(storage["home_dir"], json!(layout.home_dir));
-    assert_eq!(storage["home_source"], "cli");
+    assert_eq!(storage["home_source"], "config");
+    assert_eq!(storage["config_path"], json!(layout.config_path));
+    assert_eq!(storage["config_source"], "cli");
     assert_eq!(storage["backup_dir"], json!(layout.backup_dir));
     assert_eq!(storage["backup_source"], "config");
     assert_eq!(storage["db_path"], json!(layout.db_path()));
     assert_eq!(storage["market_dir"], json!(layout.market_dir()));
+    assert_eq!(storage["market_source"], "config");
+    assert_eq!(storage["market_read_only"], true);
+    assert!(!layout.market_dir.exists());
     assert_eq!(storage["jobs_dir"], json!(layout.jobs_dir()));
     assert_eq!(storage["artifacts_dir"], json!(layout.artifacts_dir()));
     assert_eq!(storage["log_dir"], json!(layout.log_dir));

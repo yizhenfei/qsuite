@@ -32,8 +32,6 @@ const DEFAULT_IC_HORIZON: usize = 1;
 pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
-    #[arg(long, global = true, value_name = "PATH")]
-    pub home: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -234,8 +232,8 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let (layout, settings) = config::resolve_with_settings(cli.config, cli.home)
-        .map_err(|e| Failure(1, e.to_string()))?;
+    let (layout, settings) =
+        config::resolve_with_settings(cli.config).map_err(|e| Failure(1, e.to_string()))?;
     let factors = FactorStore::with_config(layout.db_path(), &SqliteConfig::from(&settings));
     let market = DataStore::new(layout.market_dir());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);

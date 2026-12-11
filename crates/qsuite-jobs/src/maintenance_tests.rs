@@ -469,3 +469,41 @@ fn market_gc_waits_for_a_valid_manifest_and_resolves_the_alert_after_recovery() 
     assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
     assert!(!orphan.exists());
 }
+
+#[test]
+fn worker_leaves_read_only_market_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("qsuited.toml");
+    fs::write(
+        &config,
+        "[paths]\nhome_dir = 'home'\nmarket_dir = 'shared'\nmarket_read_only = true\n[storage]\nbackup_enabled = false",
+    )
+    .unwrap();
+    let (layout, storage) = qsuite_storage::config::resolve_with_settings(Some(config)).unwrap();
+    fs::create_dir(&layout.market_dir).unwrap();
+    let manifest = layout.market_dir.join(MANIFEST_FILE);
+    let orphan = layout.market_dir.join("orphan.parquet");
+    File::create(&orphan)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    fs::write(&manifest, b"invalid json").unwrap();
+    let manager = JobManager::new(JobsConfig {
+        storage: storage.clone(),
+        seed_defaults: false,
+        ..JobsConfig::new(layout)
+    })
+    .unwrap();
+    let worker = StorageMaintenanceWorker::new(manager, storage);
+
+    worker.run_at(at(4, 19));
+    assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
+    assert_eq!(fs::read(&manifest).unwrap(), b"invalid json");
+    assert!(orphan.is_file());
+
+    write_valid_manifest(&manifest);
+    worker.run_at(at(5, 19));
+    assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
+    assert!(orphan.is_file());
+    assert_eq!(fs::read_dir(manifest.parent().unwrap()).unwrap().count(), 2);
+}

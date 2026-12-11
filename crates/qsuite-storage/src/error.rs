@@ -15,8 +15,16 @@ pub enum StorageError {
     },
     #[error("invalid TOML configuration in {file}{location}", file = path.display())]
     InvalidConfig { path: PathBuf, location: String },
-    #[error("missing storage home: specify --home, QSUITE_HOME or [paths].home_dir")]
-    MissingHomeDir,
+    #[error(
+        "no qsuited.toml configuration found (checked the current directory, user configuration and system configuration); specify --config or QSUITE_CONFIG"
+    )]
+    MissingConfig,
+    #[error("missing [paths].home_dir in configuration {}. Set [paths].home_dir in this file or choose a valid config via --config or QSUITE_CONFIG", path.display())]
+    MissingHomeDir { path: PathBuf },
+    #[error("market directory {} is read-only ([paths].market_read_only)", .0.display())]
+    ReadOnlyMarket(PathBuf),
+    #[error("writable storage directory {} overlaps read-only market directory {}", path.display(), market.display())]
+    ReadOnlyMarketOverlap { path: PathBuf, market: PathBuf },
     #[error("{setting} must specify a non-empty path")]
     EmptyPath { setting: &'static str },
     #[error("another QSuite instance holds {}{}", path.display(), lock_holder(*.pid))]

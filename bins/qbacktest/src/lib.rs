@@ -91,8 +91,8 @@ pub fn run_with_io(
 }
 
 fn execute(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), Failure> {
-    let (layout, settings) = config::resolve_with_settings(cli.config, cli.home)
-        .map_err(|e| Failure(1, e.to_string()))?;
+    let (layout, settings) =
+        config::resolve_with_settings(cli.config).map_err(|e| Failure(1, e.to_string()))?;
     let sqlite = SqliteConfig::from(&settings);
     let db = layout.db_path();
     match cli.command {

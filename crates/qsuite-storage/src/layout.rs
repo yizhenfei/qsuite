@@ -1,8 +1,11 @@
-use std::path::PathBuf;
+use std::{
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
 use serde::Serialize;
 
-use crate::{Result, fs};
+use crate::{Result, StorageError, fs};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -13,11 +16,26 @@ pub enum PathSource {
     Derived,
 }
 
+impl std::fmt::Display for PathSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Cli => "cli",
+            Self::Env => "env",
+            Self::Config => "config",
+            Self::Derived => "derived",
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageLayout {
     pub config_path: Option<PathBuf>,
+    pub config_source: Option<PathSource>,
     pub home_dir: PathBuf,
     pub home_source: PathSource,
+    pub market_dir: PathBuf,
+    pub market_source: PathSource,
+    pub market_read_only: bool,
     pub log_dir: PathBuf,
     pub log_source: PathSource,
     pub cache_dir: PathBuf,
@@ -30,6 +48,10 @@ impl StorageLayout {
     pub fn new(home_dir: PathBuf, home_source: PathSource) -> Self {
         Self {
             config_path: None,
+            config_source: None,
+            market_dir: home_dir.join("market"),
+            market_source: PathSource::Derived,
+            market_read_only: false,
             log_dir: home_dir.join("logs"),
             log_source: PathSource::Derived,
             cache_dir: home_dir.join("cache"),
@@ -42,23 +64,63 @@ impl StorageLayout {
     }
 
     pub fn ensure_dirs(&self) -> Result<()> {
+        self.validate_writable_dirs()?;
         fs::ensure_dir(&self.home_dir, 0o750)?;
-        fs::ensure_dir(&self.backup_dir, 0o700)?;
-        for dir in [
-            &self.db_dir(),
-            &self.market_manifest_history_dir(),
-            &self.market_dir().join("patches"),
-            &self.strategies_dir(),
-            &self.factors_artifacts_dir(),
-            &self.backtests_artifacts_dir(),
-            &self.jobs_dir(),
-            &self.log_dir,
-            &self.cache_dir,
-        ] {
-            fs::ensure_dir(dir, 0o750)?;
+        for (dir, mode) in self.writable_dirs() {
+            fs::ensure_dir(&dir, mode)?;
         }
-        for dir in [&self.backup_daily_dir(), &self.backup_weekly_dir()] {
-            fs::ensure_dir(dir, 0o700)?;
+        if !self.market_read_only {
+            fs::ensure_dir(&self.market_manifest_history_dir(), 0o750)?;
+            fs::ensure_dir(&self.market_dir.join("patches"), 0o750)?;
+        }
+        Ok(())
+    }
+
+    fn writable_dirs(&self) -> [(PathBuf, u32); 10] {
+        [
+            (self.backup_dir.clone(), 0o700),
+            (self.db_dir(), 0o750),
+            (self.strategies_dir(), 0o750),
+            (self.factors_artifacts_dir(), 0o750),
+            (self.backtests_artifacts_dir(), 0o750),
+            (self.jobs_dir(), 0o750),
+            (self.log_dir.clone(), 0o750),
+            (self.cache_dir.clone(), 0o750),
+            (self.backup_daily_dir(), 0o700),
+            (self.backup_weekly_dir(), 0o700),
+        ]
+    }
+
+    pub(crate) fn validate_writable_dirs(&self) -> Result<()> {
+        if !self.market_read_only {
+            return Ok(());
+        }
+        let market = resolve_dir(&self.market_dir, |_| Ok(()))?;
+        for (dir, allow_ancestor) in std::iter::once((self.home_dir.clone(), true)).chain(
+            self.writable_dirs()
+                .into_iter()
+                .map(|(dir, _)| (dir, false)),
+        ) {
+            let overlap = || StorageError::ReadOnlyMarketOverlap {
+                path: dir.clone(),
+                market: self.market_dir.clone(),
+            };
+            let resolved = resolve_dir(&dir, |missing| {
+                if missing.starts_with(&market) {
+                    return Err(overlap());
+                }
+                Ok(())
+            })?;
+            if resolved.starts_with(&market) || (!allow_ancestor && market.starts_with(&resolved)) {
+                return Err(overlap());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn require_writable_market(&self) -> Result<()> {
+        if self.market_read_only {
+            return Err(StorageError::ReadOnlyMarket(self.market_dir.clone()));
         }
         Ok(())
     }
@@ -76,11 +138,11 @@ impl StorageLayout {
     }
 
     pub fn market_dir(&self) -> PathBuf {
-        self.home_dir.join("market")
+        self.market_dir.clone()
     }
 
     pub fn market_manifest_history_dir(&self) -> PathBuf {
-        self.market_dir().join("manifest.history")
+        self.market_dir.join("manifest.history")
     }
 
     pub fn artifacts_dir(&self) -> PathBuf {
@@ -122,6 +184,39 @@ impl StorageLayout {
     pub fn backup_weekly_dir(&self) -> PathBuf {
         self.backup_dir.join("weekly")
     }
+}
+
+fn resolve_dir(path: &Path, check_missing: impl Fn(&Path) -> Result<()>) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path)
+        .map_err(|err| StorageError::io("resolve storage directory", path, err))?;
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Normal(name) => {
+                resolved.push(name);
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(_) => {
+                        resolved = resolved.canonicalize().map_err(|err| {
+                            StorageError::io("resolve storage directory", &resolved, err)
+                        })?;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => check_missing(&resolved)?,
+                    Err(err) => {
+                        return Err(StorageError::io(
+                            "inspect storage directory",
+                            &resolved,
+                            err,
+                        ));
+                    }
+                }
+            }
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            _ => resolved.push(component),
+        }
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -175,5 +270,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn read_only_market_directories_are_left_uninitialized() {
+        let root = tempfile::tempdir().unwrap();
+        let mut layout = StorageLayout::new(root.path().join("home"), PathSource::Config);
+        layout.market_read_only = true;
+
+        layout.ensure_dirs().unwrap();
+        assert!(layout.db_dir().is_dir());
+        assert!(layout.backup_dir.is_dir());
+        assert!(!layout.market_dir.exists());
+        assert!(matches!(
+            layout.require_writable_market(),
+            Err(StorageError::ReadOnlyMarket(path)) if path == layout.market_dir
+        ));
+
+        std::fs::create_dir(&layout.market_dir).unwrap();
+        layout.ensure_dirs().unwrap();
+        assert_eq!(std::fs::read_dir(&layout.market_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn read_only_market_rejects_overlapping_writable_directories_before_creating_any() {
+        let root = tempfile::tempdir().unwrap();
+        let mut layout = StorageLayout::new(root.path().join("home"), PathSource::Config);
+        layout.market_dir = root.path().join("market");
+        layout.market_read_only = true;
+        std::fs::create_dir(&layout.market_dir).unwrap();
+
+        for path in [
+            layout.market_dir.clone(),
+            layout.market_dir.join("logs"),
+            root.path().join("market/../market/logs"),
+            root.path().join("market/missing/../../elsewhere"),
+            root.path().to_path_buf(),
+        ] {
+            layout.log_dir = path;
+            assert!(matches!(
+                layout.ensure_dirs(),
+                Err(StorageError::ReadOnlyMarketOverlap { .. })
+            ));
+            assert!(!layout.home_dir.exists());
+            assert_eq!(std::fs::read_dir(&layout.market_dir).unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_market_rejects_symlinked_writable_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let mut layout = StorageLayout::new(root.path().join("home"), PathSource::Config);
+        layout.market_dir = root.path().join("market");
+        layout.market_read_only = true;
+        std::fs::create_dir(&layout.market_dir).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&layout.market_dir, &alias).unwrap();
+        layout.cache_dir = alias.join("cache");
+
+        assert!(matches!(
+            layout.ensure_dirs(),
+            Err(StorageError::ReadOnlyMarketOverlap { .. })
+        ));
+        assert!(!layout.home_dir.exists());
+        assert_eq!(std::fs::read_dir(&layout.market_dir).unwrap().count(), 0);
     }
 }

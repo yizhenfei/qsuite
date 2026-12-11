@@ -2,8 +2,11 @@ import json
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import numpy as np
@@ -12,6 +15,7 @@ from factor_core import (
     Factor, MarketPanel, METRICS, MISSING, VARIANTS, cross, evaluate_op, portfolio,
     rolling, settings, simulate,
 )
+from factor_reconcile import plan
 
 
 class FactorTest(unittest.TestCase):
@@ -140,6 +144,48 @@ output = """
         self.assertAlmostEqual(vwap.prices[1, 2], opens[1, 2] + .15)
         self.assertNotEqual(other['daily'][0]['raw_pnl'], rows[0]['raw_pnl'])
         self.assertIsNone(other['quantiles'])
+
+
+class PlanTest(unittest.TestCase):
+    def test_qfactor_receives_a_temporary_read_only_market_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            market = root / '行情 "snapshot"'
+            market.mkdir()
+            factor = root / 'example.toml'
+            spec = '[steps]\noutput = "raw_close / pre_close"\n'
+            factor.write_text(spec, encoding='utf-8')
+            args = Namespace(
+                data_root=market, out=root / 'out', start='2024-01-02', end='2024-01-03',
+                universe='000300.SH', min_list_days=60, neutralize='none', exec_price='open',
+                truncation=.08, decay=1, booksize=1000., ic_horizon=1, no_quantiles=True,
+                snapshot_date=None, param=[], factor=[str(factor)], qfactor_bin=root / 'qfactor',
+            )
+            config_paths = []
+
+            def run_qfactor(command, **kwargs):
+                self.assertEqual(command[1:4], ['eval', '-', '--config'])
+                config_path = Path(command[4])
+                config_paths.append(config_path)
+                with config_path.open('rb') as file:
+                    self.assertEqual(tomllib.load(file), {'paths': {
+                        'home_dir': 'home', 'market_dir': str(market.resolve()),
+                        'market_read_only': True,
+                    }})
+                self.assertTrue(config_path.is_absolute())
+                self.assertFalse((config_path.parent / 'home').exists())
+                self.assertEqual(kwargs['input'], spec)
+                raise subprocess.CalledProcessError(1, command)
+
+            with (patch('factor_reconcile.ParquetSnapshot'),
+                  patch('factor_reconcile.LocalMarket'),
+                  patch('factor_reconcile.subprocess.run', side_effect=run_qfactor)):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    plan(args)
+
+            self.assertEqual(len(config_paths), 1)
+            self.assertFalse(config_paths[0].parent.exists())
+            self.assertEqual(list(market.iterdir()), [])
 
 
 class CompareTest(unittest.TestCase):

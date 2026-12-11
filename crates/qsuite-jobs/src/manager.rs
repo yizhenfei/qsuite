@@ -436,12 +436,12 @@ impl JobManager {
             .default_llm_api_key
             .as_deref()
             .filter(|key| !key.trim().is_empty());
-        let layout = self.layout();
-        let mut args = vec!["--home".into(), layout.home_dir.clone().into_os_string()];
-        if let Some(config_path) = &layout.config_path {
-            args.extend(["--config".into(), config_path.clone().into_os_string()]);
-        }
-        args.extend([
+        let config_path = self.layout().config_path.as_ref().ok_or_else(|| {
+            JobsError::Invalid("a QSuite configuration file is required to launch qfactor".into())
+        })?;
+        let mut args = vec![
+            "--config".into(),
+            config_path.clone().into_os_string(),
             "mine".into(),
             "--mine-config".into(),
             job.config_toml_path.clone().into_os_string(),
@@ -449,7 +449,7 @@ impl JobManager {
             job.cost_policy.pricing_model.clone().into(),
             "--json".into(),
             "--progress-json".into(),
-        ]);
+        ];
         if let Some(run_id) = job.current_run_id {
             args.extend(["--resume".into(), run_id.to_string().into()]);
         }

@@ -21,9 +21,9 @@
 2. **先做生产级单库 SQLite，极简运维**：
    - 在单机 Linux 常驻服务阶段，将所有结构化表收口到唯一数据库 `<home_dir>/db/qsuite.db`，通过命名空间化的 `schema_migrations` 隔离各模块演进，备份、WAL checkpoint 与完整性巡检只需围绕单库执行；
    - 仅当未来演进至**多节点并发写同一份业务库**或**高频实盘超高并发写入**时，再考虑迁往 PostgreSQL。
-3. **无历史包袱，显式路径零隐式默认**：
-   - 彻底废弃旧版环境变量（`QSUITE_DATA_ROOT`、`QSUITE_DB`）、旧版 CLI 参数（`--data-root`、`--db`、`--state-dir`）与旧版 `[paths]` 别名；
-   - **不设任何隐式默认数据路径**，所有程序必须通过 `--home`、`QSUITE_HOME` 或配置文件显式提供 `home_dir`，缺失时直接报错退出，绝不静默在当前目录或主目录创建文件。
+3. **无历史包袱，单一配置入口零隐式默认**：
+   - 彻底废弃旧版环境变量（`QSUITE_DATA_ROOT`、`QSUITE_DB`、`QSUITE_HOME`）、旧版 CLI 参数（`--data-root`、`--db`、`--state-dir`、`--home`）与旧版 `[paths]` 别名；
+   - 全系统仅认唯一配置入口（`--config` / `QSUITE_CONFIG` 及标准配置查找链），**不设任何隐式默认数据路径**，找不到有效配置或 `[paths].home_dir` 时直接报错退出，绝不静默在当前目录或主目录创建文件。
 4. **最硬权限边界的密钥管理**：
    - **禁止 Web 端修改任何 API Key**，所有密钥统一只在 `0600` 权限的 `qsuited.toml` 中手工配置；
    - Web 控制台仅只读展示配置脱敏状态，确保 `db/qsuite.db` 与所有数据库备份天然不含明文密钥。
@@ -112,22 +112,19 @@
 
 ## 4. 统一路径解析与配置文件规范
 
-### 4.1 统一解析优先级（零隐式默认）
+### 4.1 统一配置查找顺序（唯一入口，零隐式默认）
 
-所有二进制程序（`qsuited`、`qdata`、`qfactor`、`qbacktest`）统一收口为 `--config` 与 `--home` 两个路径参数，彻底删除旧版 `--data-root`、`--db`、`--state-dir` 及旧环境变量 `QSUITE_DATA_ROOT`、`QSUITE_DB`：
+所有二进制程序（`qsuited`、`qdata`、`qfactor`、`qbacktest`）统一只认**配置文件**作为唯一环境入口，彻底移除 `--home`、`QSUITE_HOME` 及所有旧参数/旧环境变量；所有二进制行为 100% 一致，无任何编译期差异：
 
-$$\text{CLI 显式参数（--config / --home）} \;>\; \text{环境变量（QSUITE\_CONFIG / QSUITE\_HOME）} \;>\; \text{配置文件}$$
+1. **CLI 显式参数**：`--config <PATH>`（文件不存在直接报错）
+2. **环境变量**：`QSUITE_CONFIG`（文件不存在直接报错）
+3. **当前工作目录**：`./qsuited.toml`（已加入 `.gitignore`，供开发 worktree 放置独立沙盒配置）
+4. **用户级配置**：`~/.config/qsuite/qsuited.toml`
+5. **系统级配置**：`/etc/qsuite/qsuited.toml`（Linux）或 `/usr/local/etc/qsuite/qsuited.toml`（macOS）
 
-- **配置文件查找顺序**（当未显式传入 `--config` 时）：
-  1. 环境变量 `QSUITE_CONFIG`；
-  2. 用户级配置 `~/.config/qsuite/qsuited.toml`；
-  3. 系统级配置 `/etc/qsuite/qsuited.toml`（Linux）或 `/usr/local/etc/qsuite/qsuited.toml`（macOS）。
-- **核心环境变量（仅 2 个）**：
-  - `QSUITE_CONFIG`：显式指定配置文件路径；
-  - `QSUITE_HOME`：显式指定持久化数据根目录 `home_dir`。
-- **缺失即报错（Fail-Fast）**：
-  - 若上述链路均未解析出有效的 `home_dir`，程序直接返回清晰的错误提示（说明如何通过 `--home`、`QSUITE_HOME` 或配置文件指定）并退出，**绝不静默回退到 `./data` 或用户主目录**。
-- **子进程传递统一**：`qsuited` 拉起 `qfactor` / `qdata` / `qbacktest` 时统一透传 `--home <home_dir>`（若涉及 API Key，继续按脱敏规则经 CLI 参数或配置传入）。
+- **缺失即报错（Fail-Fast）**：若上述链路均未找到配置文件，或配置文件未填写 `[paths].home_dir`，程序直接返回清晰的错误提示并退出，**绝不静默回退到 `./data` 或用户主目录**。
+- **子进程传递统一**：`qsuited` 拉起 `qfactor` / `qdata` / `qbacktest` 时统一透传 `--config <config_path>`，使子进程天然继承完整的 `home_dir`、`market_dir`、`market_read_only` 与 `[storage]` 参数。
+- **本机生产与开发隔离约定**：本机常驻生产服务可将配置命名为非默认名（如 `~/.config/qsuite/prod.toml`）并由 `launchd` / `systemd` 通过 `--config` 显式传入，不占用默认的 `~/.config/qsuite/qsuited.toml`；由此任何未创建 `./qsuited.toml` 的开发分支执行命令时都会直接报错退出，从机制上杜绝误连生产库。
 
 ### 4.2 正式 `qsuited.toml` 配置规范（单一信源）
 
@@ -139,9 +136,11 @@ bind = "127.0.0.1:7878"
 web_dir = "/usr/local/share/qsuite/web/dist"
 
 [paths]
-# 必填：持久化数据根目录（db/qsuite.db、market/、artifacts/、jobs/ 全部由此派生）
+# 必填：持久化数据根目录（db/qsuite.db、artifacts/、jobs/ 及默认 market/ 全部由此派生）
 home_dir = "/var/lib/qsuite"
-# 可选：未配置时分别派生为 <home_dir>/logs、<home_dir>/cache、<home_dir>/backups
+# 可选：未配置时分别派生为 <home_dir>/market、<home_dir>/logs、<home_dir>/cache、<home_dir>/backups
+# market_dir = "/var/lib/qsuite/market"
+# market_read_only = false           # 设为 true 时禁止 qdata 写入与后台 Parquet GC（适用于开发沙盒只读共享行情）
 log_dir = "/var/log/qsuite"
 cache_dir = "/var/cache/qsuite"
 # backup_dir = "/mnt/backup/qsuite"

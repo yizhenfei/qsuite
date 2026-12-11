@@ -31,17 +31,12 @@ fn cli(home: &Path, args: &[&str]) -> Cli {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&config).unwrap();
+    use std::io::Write as _;
+    writeln!(options.open(&config).unwrap(), "[paths]\nhome_dir = '.'").unwrap();
     Cli::try_parse_from(
-        [
-            "qdata",
-            "--home",
-            home.to_str().unwrap(),
-            "--config",
-            config.to_str().unwrap(),
-        ]
-        .into_iter()
-        .chain(args.iter().copied()),
+        ["qdata", "--config", config.to_str().unwrap()]
+            .into_iter()
+            .chain(args.iter().copied()),
     )
     .unwrap()
 }

@@ -24,10 +24,22 @@ struct Capabilities {
 
 #[derive(Serialize)]
 struct Environment {
+    config_path: Option<String>,
+    config_source: Option<PathSource>,
     home_dir: String,
     market_dir: String,
+    market_source: PathSource,
+    market_read_only: bool,
     db_path: String,
-    source: &'static str,
+    artifacts_dir: String,
+    jobs_dir: String,
+    log_dir: String,
+    log_source: PathSource,
+    cache_dir: String,
+    cache_source: PathSource,
+    backup_dir: String,
+    backup_source: PathSource,
+    source: PathSource,
 }
 
 #[derive(Default, Serialize)]
@@ -165,15 +177,25 @@ pub(super) fn write(
         tool: "qfactor",
         version: env!("CARGO_PKG_VERSION"),
         env: Environment {
+            config_path: layout
+                .config_path
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            config_source: layout.config_source,
             home_dir: layout.home_dir.display().to_string(),
-            market_dir: market.root().display().to_string(),
+            market_dir: layout.market_dir.display().to_string(),
+            market_source: layout.market_source,
+            market_read_only: layout.market_read_only,
             db_path: layout.db_path().display().to_string(),
-            source: match layout.home_source {
-                PathSource::Cli => "cli",
-                PathSource::Env => "env",
-                PathSource::Config => "config",
-                PathSource::Derived => "derived",
-            },
+            artifacts_dir: layout.artifacts_dir().display().to_string(),
+            jobs_dir: layout.jobs_dir().display().to_string(),
+            log_dir: layout.log_dir.display().to_string(),
+            log_source: layout.log_source,
+            cache_dir: layout.cache_dir.display().to_string(),
+            cache_source: layout.cache_source,
+            backup_dir: layout.backup_dir.display().to_string(),
+            backup_source: layout.backup_source,
+            source: layout.home_source,
         },
         data_store: DataStoreReport::read(market),
         factor_dsl: FactorDsl {
@@ -238,7 +260,11 @@ fn write_summary(out: &mut dyn Write, cap: &Capabilities) -> io::Result<()> {
         "Home directory = {} ({})",
         cap.env.home_dir, cap.env.source
     )?;
-    writeln!(out, "Market directory = {}", cap.env.market_dir)?;
+    writeln!(
+        out,
+        "Market directory = {} ({})",
+        cap.env.market_dir, cap.env.market_source
+    )?;
     writeln!(out, "Database path = {}", cap.env.db_path)?;
     if let Some(error) = &cap.data_store.error {
         writeln!(out, "Data store unavailable ({error})")?;
