@@ -20,7 +20,8 @@
 ## 协作与开发分工
 
 - 架构设计、边界条件推演、异常归因审阅，以及仓库内所有面向人阅读的文档（包括 `README.md`、`AGENTS.md`、`docs/` 下的设计方案、复盘报告及注释说明）均由 Gemini 亲自撰写与维护，禁止由 Codex 代笔。
-- 确定性的代码编写、重构修改与本地自测（`cargo fmt`、`cargo clippy`、`cargo test`）统一委派给 Codex CLI（`codex exec`）执行；Gemini 在审查代码变更与自测结果通过后再推进后续节点。
+- 对于 UI/样式/文案微调、少量局部修改或其他由 Gemini 判断改动范围很小的代码调整，由 Gemini 直接完成并验证，无需委派 Codex。
+- 较大规模或确定性的代码编写、跨文件重构与批量本地自测（`cargo fmt`、`cargo clippy`、`cargo test`）委派给 Codex CLI（`codex exec`）执行；Gemini 在审查代码变更与自测结果通过后再推进后续节点。
 
 ## 代码质量与测试
 
