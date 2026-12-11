@@ -94,8 +94,15 @@ enum Precheck {
     Ready(Box<PendingCandidate>),
 }
 
-type AttemptOutcome = (MiningOutcome, SanitizedAttemptFeedback);
-type RejectedCandidate = (AttemptOutcome, Option<i64>, Option<String>, usize, Value);
+type FeedbackItem = (SanitizedAttemptFeedback, Option<i64>);
+type AttemptOutcome = (MiningOutcome, FeedbackItem);
+type RejectedCandidate = (
+    (MiningOutcome, SanitizedAttemptFeedback),
+    Option<i64>,
+    Option<String>,
+    usize,
+    Value,
+);
 type QualityEvaluation = (
     FactorEvalReport,
     Gate1Verdict,
@@ -106,6 +113,80 @@ struct PendingCandidate {
     factor: CheckedCandidate,
     flipped_hash: Option<String>,
     evaluation: Option<Result<QualityEvaluation, LlmError>>,
+}
+
+struct FeedbackRound {
+    round: usize,
+    items: Vec<FeedbackItem>,
+}
+
+impl FeedbackRound {
+    fn new(round: usize) -> Self {
+        Self {
+            round,
+            items: Vec::new(),
+        }
+    }
+
+    fn for_library(&self, library: &AnonymizedLibrary) -> SanitizedFeedback {
+        let items = self
+            .items
+            .iter()
+            .map(|(item, factor_id)| {
+                let mut item = item.clone();
+                let alias = factor_id
+                    .and_then(|id| library.alias_for_id(id))
+                    .map(str::to_owned);
+                match &mut item.outcome {
+                    SanitizedOutcome::Accepted { alias: accepted } => {
+                        *accepted = alias.unwrap_or_default();
+                    }
+                    SanitizedOutcome::CorrelatedDuplicate { conflict_alias, .. } => {
+                        *conflict_alias = alias;
+                    }
+                    _ => {}
+                }
+                item
+            })
+            .collect();
+        SanitizedFeedback {
+            round: self.round,
+            items,
+        }
+    }
+}
+
+fn feedback_factor_id(
+    outcome: MiningOutcome,
+    factor_id: Option<i64>,
+    detail: &Value,
+) -> Option<i64> {
+    match outcome {
+        MiningOutcome::Accepted => factor_id,
+        MiningOutcome::Gate2Dup => detail["conflict_id"].as_i64(),
+        _ => None,
+    }
+}
+
+fn pin_conflict(pinned: &mut Vec<i64>, id: i64) {
+    pinned.retain(|&existing| existing != id);
+    pinned.insert(0, id);
+}
+
+fn load_feedback(round: &mut FeedbackRound, attempt: &MiningAttemptRecord, pinned: &mut Vec<i64>) {
+    if let Ok(mut data) = serde_json::from_str::<Value>(&attempt.diagnostic_json) {
+        let factor_id = feedback_factor_id(attempt.outcome, attempt.factor_id, &data["detail"]);
+        if attempt.outcome == MiningOutcome::Gate2Dup
+            && let Some(id) = factor_id
+        {
+            pin_conflict(pinned, id);
+        }
+        if let Some(feedback) = data.get_mut("feedback")
+            && let Ok(item) = serde_json::from_value(feedback.take())
+        {
+            round.items.push((item, factor_id));
+        }
+    }
 }
 
 #[rustfmt::skip]
@@ -133,11 +214,21 @@ impl<'a> MineOrchestrator<'a> {
         let query = ListFactorsQuery { status: Some(FactorStatus::Accepted), limit: usize::MAX, ..Default::default() };
         Ok(self.factor_store.list_factors(&query)?.into_iter().map(|item| item.factor).collect())
     }
+    fn avoid_list(&self) -> Result<Vec<SanitizedAvoidEntry>, LlmError> {
+        Ok(self.factor_store.list_frequent_rejected_factors(self.config.llm.rejected_avoid_limit)?
+            .into_iter().map(|entry| SanitizedAvoidEntry {
+                expr_preview: entry.expr_toml, reason: entry.reason, repeat_count: entry.dup_count,
+            }).collect())
+    }
+
     pub fn build_dry_run_prompt(&self) -> Result<PromptBundle, LlmError> {
-        let library = AnonymizedLibrary::build(&self.accepted()?, self.config.llm.library_sample_limit);
+        let llm = &self.config.llm;
+        let library = AnonymizedLibrary::build_sampled(&self.accepted()?, llm.library_sample_limit, &[], Some(0));
+        let avoid_list = self.avoid_list()?;
+        let exploration_hint = build_exploration_hint(llm, 0);
         Ok(PromptBundle {
-            system: build_system_prompt(&self.config.llm, &self.config.gate0_complexity),
-            user: build_user_prompt(self.config.llm.batch_size, &library, &[]),
+            system: build_system_prompt(llm, &self.config.gate0_complexity),
+            user: build_user_prompt_with_context(llm.batch_size, &library, &[], &avoid_list, exploration_hint.as_deref()),
         })
     }
 
@@ -186,19 +277,42 @@ impl<'a> MineOrchestrator<'a> {
                 panels: HashMap::new(),
             };
             let llm = &self.config.llm;
+            let wave_seed = (run.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+            let avoid_list = self.avoid_list()?;
+            let exploration_hint = build_exploration_hint(llm, run.id as u64);
             let window = llm.feedback_window_rounds;
-            let first_round = run.rounds_completed.saturating_sub(window) + 1;
-            let mut feedback: Vec<_> = (first_round..=run.rounds_completed)
-                .map(|round| SanitizedFeedback { round, items: Vec::new() }).collect();
+            let pin_limit = (llm.library_sample_limit / 4).max(1);
+            let mut feedback: Vec<FeedbackRound> = Vec::new();
+            let mut pinned_conflict_ids = Vec::new();
             let (mut last_accept, mut offset) = (0, 0);
-            for attempt in store.list_mining_attempts(run.id)? {
-                if attempt.outcome == MiningOutcome::Accepted { last_accept = attempt.round_no; }
-                if attempt.round_no > run.rounds_completed { offset = offset.max(attempt.candidate_index + 1); }
-                if let Some(round) = feedback.iter_mut().find(|r| r.round == attempt.round_no)
-                    && let Ok(mut data) = serde_json::from_str::<Value>(&attempt.diagnostic_json)
-                    && let Ok(item) = serde_json::from_value(data["feedback"].take())
-                { round.items.push(item); }
+            if resume_run_id.is_some() {
+                let first_round = run.rounds_completed.saturating_sub(window) + 1;
+                feedback.extend((first_round..=run.rounds_completed).map(FeedbackRound::new));
+                for attempt in store.list_mining_attempts(run.id)? {
+                    if attempt.outcome == MiningOutcome::Accepted { last_accept = attempt.round_no; }
+                    if attempt.round_no > run.rounds_completed { offset = offset.max(attempt.candidate_index + 1); }
+                    if let Some(round) = feedback.iter_mut().find(|r| r.round == attempt.round_no) {
+                        load_feedback(round, &attempt, &mut pinned_conflict_ids);
+                    }
+                }
+            } else if window > 0 {
+                let mut last_round = None;
+                for attempt in store.list_recent_mining_attempts(window)? {
+                    let key = (attempt.run_id, attempt.round_no);
+                    if last_round != Some(key) {
+                        feedback.push(FeedbackRound::new(attempt.round_no));
+                        last_round = Some(key);
+                    }
+                    let round = feedback.last_mut().expect("recorded feedback round");
+                    load_feedback(round, &attempt, &mut pinned_conflict_ids);
+                }
             }
+            pinned_conflict_ids.truncate(pin_limit);
+            let build_library = |accepted: &[FactorRecord], pinned_ids: &[i64]| {
+                AnonymizedLibrary::build_sampled(accepted, llm.library_sample_limit, pinned_ids, Some(wave_seed))
+            };
+            let mut library = build_library(&session.accepted, &pinned_conflict_ids);
+            let mut library_dirty = false;
             let budget = &self.config.budget;
             let system = build_system_prompt(llm, &self.config.gate0_complexity);
             loop {
@@ -213,8 +327,14 @@ impl<'a> MineOrchestrator<'a> {
                 if !reason.is_empty() { return Ok(reason); }
                 let round_start = Instant::now();
                 let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
-                let library = AnonymizedLibrary::build(&session.accepted, llm.library_sample_limit);
-                let user = build_user_prompt(llm.batch_size, &library, &feedback);
+                if library_dirty {
+                    library = build_library(&session.accepted, &pinned_conflict_ids);
+                    library_dirty = false;
+                }
+                let prompt_feedback: Vec<_> = feedback.iter().map(|round| round.for_library(&library)).collect();
+                let user = build_user_prompt_with_context(
+                    llm.batch_size, &library, &prompt_feedback, &avoid_list, exploration_hint.as_deref(),
+                );
                 let response = timed(&mut round.timing.llm_ms, || provider.complete(&system, &user))?;
                 usage.add_assign(response.usage);
                 let candidates = parse_candidates_response(&response.content)?;
@@ -254,16 +374,24 @@ impl<'a> MineOrchestrator<'a> {
                             round.accepted += 1;
                             run.total_accepted += 1;
                             last_accept = round.round_no;
+                            library_dirty = true;
                         }
                         MiningOutcome::Gate1Failed => round.gate1_failed += 1,
-                        MiningOutcome::Gate2Dup => round.gate2_dup += 1,
+                        MiningOutcome::Gate2Dup => {
+                            round.gate2_dup += 1;
+                            if let Some(id) = item.1 && library.alias_for_id(id).is_none() {
+                                pin_conflict(&mut pinned_conflict_ids, id);
+                                pinned_conflict_ids.truncate(pin_limit);
+                                library_dirty = true;
+                            }
+                        }
                         MiningOutcome::HashDup => round.hash_dup += 1,
                         _ => round.rejected_syntax += 1,
                     }
                     items.push(item);
                 }
                 offset = 0;
-                feedback.push(SanitizedFeedback { round: round.round_no, items });
+                feedback.push(FeedbackRound { round: round.round_no, items });
                 feedback.drain(..feedback.len().saturating_sub(window));
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
@@ -293,13 +421,14 @@ impl<'a> MineOrchestrator<'a> {
         let store = self.factor_store;
         let raw = candidate.expr_toml.as_str();
         move |outcome, factor_id, expr_hash: Option<&str>, repair_count, detail, feedback| {
+            let feedback_id = feedback_factor_id(outcome, factor_id, &detail);
             store.record_mining_attempt(CreateMiningAttemptInput {
                 run_id: position.0, round_no: position.1, candidate_index: position.2,
                 factor_id, expr_hash, hypothesis: Some(&candidate.hypothesis),
                 raw_expr_toml: raw, repair_count, outcome,
                 diagnostic_json: &json!({"detail": detail, "feedback": feedback}).to_string(),
             })?;
-            Ok((outcome, feedback))
+            Ok((outcome, (feedback, feedback_id)))
         }
     }
 
@@ -436,9 +565,8 @@ impl<'a> MineOrchestrator<'a> {
             session.accepted.push(accepted);
             session.fingerprints.push((id, fp));
             session.panels.insert(id, panel);
-            let next = AnonymizedLibrary::build(&session.accepted, self.config.llm.library_sample_limit);
-            let alias = next.alias_for_id(id).unwrap_or_default().into();
-            (Accepted, json!({"replaced": conflict.map(|(old, _, _)| old)}), preview(SanitizedOutcome::Accepted { alias }))
+            let detail = json!({"replaced": conflict.map(|(old, _, _)| old)});
+            (Accepted, detail, preview(SanitizedOutcome::Accepted { alias: String::new() }))
         } else if let Some((old, corr, _)) = conflict {
             set_status(store, id, FactorStatus::Rejected, Some(&format!("dup of #{old} (corr={corr:.3})")))?;
             let feedback = SanitizedAttemptFeedback::from_gate2_dup(raw.into(), library.alias_for_id(old).map(str::to_owned), corr);

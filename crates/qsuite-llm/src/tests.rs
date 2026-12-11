@@ -1,4 +1,13 @@
-use std::{cell::RefCell, collections::VecDeque, io};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashSet, VecDeque},
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
 
 use super::*;
 use qsuite_eval::{
@@ -6,7 +15,12 @@ use qsuite_eval::{
     PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
 use qsuite_factor::{AstComplexity, BuiltinField, ExprKind, FactorSpec, Op, check_factor};
-use qsuite_factor_store::{FactorRecord, FactorSource, FactorStatus};
+use qsuite_factor_store::{
+    CreateFactorInput, FactorRecord, FactorSource, FactorStatus, FactorStore, MiningOutcome,
+    UpdateStatusInput,
+};
+use qsuite_store::DataStore;
+use serde_json::json;
 
 const CONFIG: &str = r#"
 [llm]
@@ -29,6 +43,7 @@ fn config_defaults_and_conversion() {
     assert_eq!(eval.ic_horizon, 1);
     assert_eq!(cfg.llm.api_key_env, "QSUITE_DEEPSEEK_APIKEY");
     assert_eq!(cfg.llm.max_tokens, None);
+    assert_eq!(cfg.llm.rejected_avoid_limit, 20);
     assert_eq!(cfg.gate0_complexity.max_ast_nodes, 64);
     let quality = cfg.gate1_quality;
     assert_eq!(quality.min_ic_periods, 200);
@@ -230,6 +245,7 @@ fn repair_responses_require_nonempty_expr_toml() {
 struct MockProvider {
     replies: RefCell<VecDeque<Result<CompletionResponse, LlmError>>>,
     prompts: RefCell<Vec<String>>,
+    system_prompt: Option<String>,
 }
 
 impl MockProvider {
@@ -247,7 +263,10 @@ impl LlmProvider for MockProvider {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<CompletionResponse, LlmError> {
-        assert_eq!(system_prompt, "system prompt");
+        assert_eq!(
+            system_prompt,
+            self.system_prompt.as_deref().unwrap_or("system prompt")
+        );
         self.prompts.borrow_mut().push(user_prompt.into());
         self.replies
             .borrow_mut()
@@ -615,6 +634,65 @@ fn aliases_resolve_in_both_directions_and_limit_counts_unique_accepted_records()
     assert_eq!(library.alias_for_id(1), None);
     assert_eq!(library.alias_for_id(83), None);
     assert!(AnonymizedLibrary::build(&records, 0).entries().is_empty());
+}
+
+#[test]
+fn sampled_library_keeps_pins_and_recent_factors_and_rotates_the_rest() {
+    let mut records: Vec<_> = (1..=30)
+        .rev()
+        .map(|id| factor_record(id, FactorStatus::Accepted))
+        .collect();
+    records.push(factor_record(2, FactorStatus::Accepted));
+    records.push(factor_record(31, FactorStatus::Rejected));
+    let sample = |seed| {
+        let library = AnonymizedLibrary::build_sampled(&records, 8, &[2, 2, 31, 99], seed);
+        library
+            .entries()
+            .iter()
+            .map(|entry| library.resolve_alias(&entry.alias).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let first = sample(Some(17));
+    assert_eq!(first.len(), 8);
+    assert!(first.is_sorted());
+    for id in [2, 29, 30] {
+        assert!(first.contains(&id));
+    }
+    assert_eq!(first, sample(Some(17)));
+    assert_ne!(first, sample(Some(18)));
+    assert_eq!(sample(None), [2, 24, 25, 26, 27, 28, 29, 30]);
+    let all = AnonymizedLibrary::build_sampled(&records, 30, &[2], Some(17));
+    assert_eq!(all.resolve_alias("F001"), Some(30));
+    assert_eq!(all.resolve_alias("F030"), Some(1));
+}
+
+#[test]
+fn exploration_hints_rotate_and_reference_only_allowed_fields() {
+    let cfg = LlmConfig {
+        exclude_market_specific_fields: true,
+        ..LlmConfig::default()
+    };
+    let mut hints = HashSet::new();
+    for seed in 0..6 {
+        let hint = build_exploration_hint(&cfg, seed).unwrap();
+        for field in ["limit_up", "limit_down", "has_price_limit", "is_st"] {
+            assert!(!hint.contains(field), "{hint}");
+        }
+        let (_, fields) = hint
+            .strip_suffix('.')
+            .unwrap()
+            .split_once(" using ")
+            .unwrap();
+        for name in fields.split(", ") {
+            let field = BuiltinField::from_ident(name).unwrap();
+            assert!(firewall::allowed_fields(true).any(|allowed| allowed == field));
+        }
+        assert_eq!(
+            build_exploration_hint(&cfg, seed + 6).as_deref(),
+            Some(hint.as_str())
+        );
+        assert!(hints.insert(hint));
+    }
 }
 
 #[test]
@@ -1070,4 +1148,293 @@ fn explicit_cache_misses_survive_aggregation_with_legacy_usage() {
     assert_eq!(total.input_cache_miss_tokens(), 31);
     assert_eq!(total.cached_tokens, 69);
     assert_eq!(total.completion_tokens, 4);
+}
+
+struct MiningFixture {
+    dir: PathBuf,
+    data: DataStore,
+    store: FactorStore,
+}
+
+impl MiningFixture {
+    fn new() -> Self {
+        use qsuite_core::*;
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "qsuite-llm-wave-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let data = DataStore::new(dir.join("data"));
+        let store = FactorStore::new(dir.join("factors.db"));
+        let fixture = Self { dir, data, store };
+        let start = "1990-12-19".parse().unwrap();
+        let dates: Vec<TradeDate> = (1..=24)
+            .map(|day| format!("2024-01-{day:02}").parse().unwrap())
+            .collect();
+        let calendar = std::iter::once(start)
+            .chain(dates.iter().copied())
+            .collect();
+        fixture
+            .data
+            .publish_trading_calendar(&TradingCalendar::new(calendar).unwrap())
+            .unwrap();
+        let index_id = "000300.SH".parse().unwrap();
+        let mut securities =
+            vec![SecurityInfo::index(index_id, "Mock index", start, None).unwrap()];
+        let mut bars = Vec::new();
+        let mut members = Vec::new();
+        for stock in 0..10 {
+            let code = format!("60000{stock}.SH");
+            let security_id = code.parse().unwrap();
+            securities.push(
+                SecurityInfo::stock(
+                    security_id,
+                    infer_stock_board(security_id).unwrap(),
+                    &code,
+                    "2010-01-04".parse().unwrap(),
+                    None,
+                )
+                .unwrap(),
+            );
+            members.push(IndexConstituent {
+                index_id,
+                security_id,
+                in_date: dates[0],
+                out_date: None,
+            });
+            let price = |day: usize| {
+                let cents =
+                    10_000 + 100 * stock + day * (3 + 6 * stock) + (day * (stock + 1) + stock) % 13;
+                format!("{}.{:02}", cents / 100, cents % 100)
+                    .parse::<Decimal>()
+                    .unwrap()
+            };
+            for (day, &trade_date) in dates.iter().enumerate() {
+                let close = price(day + 1);
+                bars.push(DailyBar {
+                    security_id,
+                    trade_date,
+                    open: close,
+                    high: close,
+                    low: close,
+                    close,
+                    pre_close: price(day),
+                    volume: (10_000 + 100 * stock + (day * (stock + 2)) % 19) as i64,
+                    amount: "1000000".parse().unwrap(),
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                });
+            }
+        }
+        securities.sort_by_key(|security| security.security_id);
+        fixture.data.publish_security_info(&securities).unwrap();
+        let index_price = "3000".parse().unwrap();
+        let index_bars: Vec<_> = dates
+            .iter()
+            .map(|&trade_date| IndexDailyBar {
+                index_id,
+                trade_date,
+                open: index_price,
+                high: index_price,
+                low: index_price,
+                close: index_price,
+                pre_close: index_price,
+                volume: 1000,
+                amount: "3000000".parse().unwrap(),
+            })
+            .collect();
+        fixture
+            .data
+            .publish_index_tables(&index_bars, &members)
+            .unwrap();
+        fixture
+            .data
+            .publish_market_tables(&[], &BTreeMap::from([(2024, bars)]), true)
+            .unwrap();
+        fixture
+    }
+
+    fn accept(&self, expr_toml: &str, eval: &qsuite_eval::EvalConfig) -> FactorRecord {
+        let record = self
+            .store
+            .create_factor(CreateFactorInput {
+                expr_toml,
+                name: None,
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+            })
+            .unwrap();
+        let spec = FactorSpec::parse_toml(expr_toml).unwrap();
+        let report = qsuite_eval::EvalContext::load(&self.data, eval, 0)
+            .unwrap()
+            .evaluate(&spec, eval)
+            .unwrap();
+        self.store
+            .save_factor_eval(&record.id.to_string(), &report)
+            .unwrap();
+        self.store
+            .update_factor_status(UpdateStatusInput {
+                target: &record.id.to_string(),
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: None,
+                description: None,
+            })
+            .unwrap()
+    }
+}
+
+impl Drop for MiningFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const WAVE_CONFIG: &str = r#"
+[llm]
+model = "mock"
+endpoint = "http://localhost"
+library_sample_limit = 1
+max_repairs = 0
+
+[eval]
+start_date = "2024-01-05"
+universe = "all-stock"
+neutralize = "none"
+truncation = 0.25
+
+[gate1_quality]
+auto_flip_sign = false
+min_ic_periods = 3
+min_rank_ic_mean = 0.1
+min_rank_ic_ann_ir = -100.0
+min_rank_ic_t_stat = -100.0
+min_monotonicity_corr = -1.0
+min_ir = -100.0
+min_fitness = -100.0
+min_margin_bps = -1000000.0
+min_positive_year_ratio = 0.0
+max_single_year_pnl_share = 1.0
+
+[gate2_dedup]
+max_abs_rank_corr = 0.8
+"#;
+
+fn mining_provider(cfg: &MineConfig, batches: &[&[&str]]) -> MockProvider {
+    let mut provider = MockProvider::new(batches.iter().map(|expressions| {
+        let candidates: Vec<_> = expressions
+            .iter()
+            .map(|expr_toml| json!({"expr_toml": expr_toml, "hypothesis": "mock", "parent_refs": []}))
+            .collect();
+        Ok(CompletionResponse {
+            content: json!({"candidates": candidates}).to_string(),
+            usage: usage(12, 3),
+        })
+    }));
+    provider.system_prompt = Some(build_system_prompt(&cfg.llm, &cfg.gate0_complexity));
+    provider
+}
+
+#[test]
+fn mining_warm_starts_the_next_wave_with_sanitized_feedback_and_avoid_list() {
+    let fixture = MiningFixture::new();
+    let mut config = MineConfig::parse_toml(WAVE_CONFIG).unwrap();
+    config.budget.max_rounds = 1;
+    let rejected = "[steps]\noutput = '-to_raw_number(volume)'";
+    let first_provider = mining_provider(&config, &[&[rejected]]);
+    let second_provider = mining_provider(&config, &[&[rejected]]);
+    let miner = MineOrchestrator::new(
+        &fixture.data,
+        &fixture.store,
+        config,
+        WAVE_CONFIG.into(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let first = miner.run(&first_provider, None, None).unwrap();
+    let attempts = fixture.store.list_mining_attempts(first.run_id).unwrap();
+    assert_eq!(attempts[0].outcome, MiningOutcome::Gate1Failed);
+
+    let dry_run = miner.build_dry_run_prompt().unwrap().user;
+    assert!(dry_run.contains("Exploration focus for this wave:"));
+    assert!(dry_run.contains("Previously rejected or frequently duplicated expressions"));
+    let second = miner.run(&second_provider, None, None).unwrap();
+    assert_ne!(second.run_id, first.run_id);
+    assert_eq!(second.rounds_completed, 1);
+    let prompts = second_provider.prompts.borrow();
+    let prompt = &prompts[0];
+    let (prefix, feedback) = prompt.split_once("\n\nRecent feedback (JSON):\n").unwrap();
+    let (opening, avoid) = prefix
+        .split_once("\n\nPreviously rejected or frequently duplicated expressions (do NOT repeat these or trivial parameter tweaks):\n")
+        .unwrap();
+    assert!(opening.contains("Anonymized factor library"));
+    assert!(opening.contains("Exploration focus for this wave:"));
+    let avoid = serde_json::from_str::<Vec<SanitizedAvoidEntry>>(avoid).unwrap();
+    assert_eq!(avoid.len(), 1);
+    assert_eq!(avoid[0].reason, "gate1_failed");
+    assert!(avoid[0].expr_preview.contains("-to_raw_number(volume)"));
+    assert_eq!(avoid[0].repeat_count, 0);
+    let feedback = serde_json::from_str::<Vec<SanitizedFeedback>>(feedback).unwrap();
+    assert_eq!(feedback.len(), 1);
+    assert_eq!(feedback[0].round, 1);
+    assert!(matches!(
+        feedback[0].items[0].outcome,
+        SanitizedOutcome::QualityFailed { .. }
+    ));
+    for private in [
+        "coverage_ratio",
+        "rank_ic_mean",
+        "2024-01-05",
+        "000300.SH",
+        "status_note",
+    ] {
+        assert!(!prompt.contains(private), "leaked {private}");
+    }
+}
+
+#[test]
+fn mining_pins_an_unsampled_gate2_conflict_for_the_next_round() {
+    let fixture = MiningFixture::new();
+    let mut config = MineConfig::parse_toml(WAVE_CONFIG).unwrap();
+    let eval = config.eval.to_eval_config().unwrap();
+    let conflict = fixture.accept("[steps]\noutput = 'to_raw_number(volume)'", &eval);
+    let newest = fixture.accept("[steps]\noutput = 'to_raw_number(amount)'", &eval);
+    config.budget.max_rounds = 2;
+    let candidate = "[steps]\noutput = 'to_raw_number(volume) * 2'";
+    let provider = mining_provider(&config, &[&[candidate], &[candidate]]);
+    let miner = MineOrchestrator::new(
+        &fixture.data,
+        &fixture.store,
+        config,
+        WAVE_CONFIG.into(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let run = miner.run(&provider, None, None).unwrap();
+    let attempts = fixture.store.list_mining_attempts(run.run_id).unwrap();
+    assert_eq!(attempts[0].outcome, MiningOutcome::Gate2Dup);
+    let diagnostic: serde_json::Value = serde_json::from_str(&attempts[0].diagnostic_json).unwrap();
+    assert_eq!(diagnostic["detail"]["conflict_id"], conflict.id);
+    assert_eq!(attempts[1].outcome, MiningOutcome::HashDup);
+
+    let prompts = provider.prompts.borrow();
+    let library = |prompt: &str| {
+        let (_, json) = prompt
+            .split_once("Anonymized factor library (alias and expr_toml):\n")
+            .unwrap();
+        serde_json::from_str::<Vec<serde_json::Value>>(json.split("\n\n").next().unwrap()).unwrap()
+    };
+    assert_eq!(
+        library(&prompts[0]),
+        [json!({"alias": "F001", "expr_toml": newest.expr_toml})]
+    );
+    assert_eq!(
+        library(&prompts[1]),
+        [json!({"alias": "F001", "expr_toml": conflict.expr_toml})]
+    );
+    assert!(prompts[1].contains(r#""conflict_alias": "F001""#));
 }

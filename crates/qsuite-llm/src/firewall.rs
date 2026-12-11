@@ -1,4 +1,4 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 
 use qsuite_factor::BuiltinField;
 use qsuite_factor_store::{FactorRecord, FactorStatus};
@@ -36,23 +36,84 @@ pub struct AnonymizedLibrary {
 
 impl AnonymizedLibrary {
     pub fn build(records: &[FactorRecord], limit: usize) -> Self {
-        let mut library = Self::default();
-        for record in records
+        Self::from_selected(Self::unique_accepted(records).take(limit))
+    }
+
+    pub fn build_sampled(
+        records: &[FactorRecord],
+        limit: usize,
+        pinned_ids: &[i64],
+        seed: Option<u64>,
+    ) -> Self {
+        if limit == 0 {
+            return Self::default();
+        }
+        let mut accepted: Vec<_> = Self::unique_accepted(records).collect();
+        if accepted.len() <= limit {
+            return Self::from_selected(accepted);
+        }
+
+        let by_id: HashMap<_, _> = accepted.iter().map(|&record| (record.id, record)).collect();
+        let mut selected_ids = HashSet::new();
+        let mut selected: Vec<_> = pinned_ids
             .iter()
-            .filter(|r| r.status == FactorStatus::Accepted)
+            .filter_map(|id| by_id.get(id).copied())
+            .filter(|record| selected_ids.insert(record.id))
+            .take(limit)
+            .collect();
+
+        if selected.len() == limit {
+            selected.sort_unstable_by_key(|record| record.id);
+            return Self::from_selected(selected);
+        }
+
+        let mut recent: Vec<_> = accepted
+            .iter()
+            .copied()
+            .filter(|record| !selected_ids.contains(&record.id))
+            .collect();
+        recent.sort_unstable_by_key(|record| std::cmp::Reverse(record.id));
+        let recent_quota = (limit / 4).max(1).min(limit - selected.len());
+        for record in recent.into_iter().take(recent_quota) {
+            selected_ids.insert(record.id);
+            selected.push(record);
+        }
+
+        accepted.retain(|record| !selected_ids.contains(&record.id));
+        if selected.len() < limit
+            && let Some(mut state) = seed
         {
-            if library.entries.len() == limit {
-                break;
+            for index in (1..accepted.len()).rev() {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut value = state;
+                value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                value ^= value >> 31;
+                accepted.swap(index, (value % (index as u64 + 1)) as usize);
             }
-            if let Entry::Vacant(entry) = library.id_to_alias.entry(record.id) {
-                let alias = format!("F{:03}", library.entries.len() + 1);
-                entry.insert(alias.clone());
-                library.alias_to_id.insert(alias.clone(), record.id);
-                library.entries.push(AnonymizedFactor {
-                    alias,
-                    expr_toml: record.expr_toml.clone(),
-                });
-            }
+        }
+        selected.extend(accepted.into_iter().take(limit - selected.len()));
+        selected.sort_unstable_by_key(|record| record.id);
+        Self::from_selected(selected)
+    }
+
+    fn unique_accepted(records: &[FactorRecord]) -> impl Iterator<Item = &FactorRecord> {
+        let mut seen = HashSet::new();
+        records
+            .iter()
+            .filter(move |record| record.status == FactorStatus::Accepted && seen.insert(record.id))
+    }
+
+    fn from_selected<'a>(records: impl IntoIterator<Item = &'a FactorRecord>) -> Self {
+        let mut library = Self::default();
+        for record in records {
+            let alias = format!("F{:03}", library.entries.len() + 1);
+            library.id_to_alias.insert(record.id, alias.clone());
+            library.alias_to_id.insert(alias.clone(), record.id);
+            library.entries.push(AnonymizedFactor {
+                alias,
+                expr_toml: record.expr_toml.clone(),
+            });
         }
         library
     }
@@ -68,6 +129,18 @@ impl AnonymizedLibrary {
     pub fn entries(&self) -> &[AnonymizedFactor] {
         &self.entries
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SanitizedAvoidEntry {
+    #[serde(
+        serialize_with = "serialize_preview",
+        deserialize_with = "deserialize_preview"
+    )]
+    pub expr_preview: String,
+    pub reason: String,
+    pub repeat_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

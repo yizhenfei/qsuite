@@ -29,6 +29,15 @@ mining_record! {
     expr_hash: Option<String>, hypothesis: Option<String>, raw_expr_toml: String,
     repair_count: usize, diagnostic_json: String, created_at: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedAvoidEntry {
+    pub factor_id: i64,
+    pub expr_toml: String,
+    pub dup_count: usize,
+    pub reason: String,
+}
+
 pub struct CreateMiningRunInput<'a> {
     pub model: &'a str,
     pub endpoint: &'a str,
@@ -101,5 +110,46 @@ impl FactorStore {
         let sql = "SELECT * FROM mining_attempts WHERE run_id=?1 ORDER BY round_no,candidate_index,id";
         let mut stmt = conn.prepare(sql)?;
         Ok(stmt.query_map([run_id], MiningAttemptRecord::read)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn list_recent_mining_attempts(&self, limit_rounds: usize) -> Result<Vec<MiningAttemptRecord>> {
+        if limit_rounds == 0 { return Ok(Vec::new()); }
+        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
+        if version(&conn)? < 3 { return Ok(Vec::new()); }
+        let mut stmt = conn.prepare(
+            "WITH recent_rounds AS (
+                 SELECT run_id, round_no, MAX(id) AS last_id FROM mining_attempts
+                 GROUP BY run_id, round_no ORDER BY last_id DESC LIMIT ?1
+             )
+             SELECT ma.* FROM recent_rounds rr JOIN mining_attempts ma USING (run_id, round_no)
+             ORDER BY rr.last_id ASC, ma.candidate_index ASC, ma.id ASC"
+        )?;
+        let limit = i64::try_from(limit_rounds).unwrap_or(i64::MAX);
+        Ok(stmt.query_map([limit], MiningAttemptRecord::read)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn list_frequent_rejected_factors(&self, limit: usize) -> Result<Vec<RejectedAvoidEntry>> {
+        if limit == 0 { return Ok(Vec::new()); }
+        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
+        if version(&conn)? < 3 { return Ok(Vec::new()); }
+        let mut stmt = conn.prepare(
+            "SELECT f.id, f.expr_toml,
+                    COALESCE(SUM(CASE WHEN ma.outcome = 'hash_dup' THEN 1 ELSE 0 END), 0) AS dup_count,
+                    COALESCE(MAX(CASE WHEN ma.outcome IN ('gate1_failed', 'gate2_dup')
+                                      THEN ma.outcome END), 'rejected') AS reason
+             FROM factors f LEFT JOIN mining_attempts ma ON ma.factor_id = f.id
+             WHERE f.source = 'llm' AND f.status = 'rejected'
+             GROUP BY f.id ORDER BY dup_count DESC, f.id DESC LIMIT ?1"
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let entries = stmt.query_map([limit], |row| {
+            Ok(RejectedAvoidEntry {
+                factor_id: row.get(0)?,
+                expr_toml: row.get(1)?,
+                dup_count: row.get(2)?,
+                reason: row.get(3)?,
+            })
+        })?;
+        Ok(entries.collect::<rusqlite::Result<_>>()?)
     }
 }

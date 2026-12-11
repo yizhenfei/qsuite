@@ -57,6 +57,7 @@ section! { LlmConfig, "llm",
     max_repairs: usize = 2,
     exclude_market_specific_fields: bool = true,
     library_sample_limit: usize = 40,
+    rejected_avoid_limit: usize = 20,
     feedback_window_rounds: usize = 3,
 }
 
@@ -188,6 +189,9 @@ impl MineConfig {
         let mut json = serde_json::to_value(self).expect("serializable mining config");
         if let Some(llm) = json["llm"].as_object_mut() {
             llm.remove("api_key");
+            if self.llm.rejected_avoid_limit == LlmConfig::default().rejected_avoid_limit {
+                llm.remove("rejected_avoid_limit");
+            }
         }
         json.sort_all_objects();
         format!("{:x}", Sha256::digest(json.to_string()))

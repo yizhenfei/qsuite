@@ -732,6 +732,8 @@ fn v2_migrates_and_persists_mining_audit() {
     };
     check_fingerprint();
     assert!(store.list_mining_attempts(1).unwrap().is_empty());
+    assert!(store.list_recent_mining_attempts(1).unwrap().is_empty());
+    assert!(store.list_frequent_rejected_factors(1).unwrap().is_empty());
     assert!(matches!(
         store.get_mining_run(1),
         Err(FactorStoreError::NotFound(_))
@@ -808,4 +810,139 @@ fn v2_migrates_and_persists_mining_audit() {
     );
     assert_eq!(updated.started_at, run.started_at);
     assert_eq!(store.get_mining_run(run.id).unwrap(), updated);
+}
+
+fn mining_run(store: &FactorStore) -> i64 {
+    store
+        .create_mining_run(CreateMiningRunInput {
+            model: "mock",
+            endpoint: "http://localhost",
+            config_hash: "hash",
+            config_toml: "",
+        })
+        .unwrap()
+        .id
+}
+
+#[test]
+fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    assert!(store.list_recent_mining_attempts(2).unwrap().is_empty());
+    assert!(!store.path().exists());
+    let first_run = mining_run(store);
+    let second_run = mining_run(store);
+    assert!(store.list_recent_mining_attempts(2).unwrap().is_empty());
+
+    let record = |run_id, round_no, candidate_index| {
+        store
+            .record_mining_attempt(CreateMiningAttemptInput {
+                run_id,
+                round_no,
+                candidate_index,
+                factor_id: None,
+                expr_hash: None,
+                hypothesis: None,
+                raw_expr_toml: "[",
+                repair_count: 0,
+                outcome: MiningOutcome::ParseError,
+                diagnostic_json: "{}",
+            })
+            .unwrap()
+    };
+    let older = record(first_run, 1, 0);
+    let late_candidate = record(first_run, 2, 2);
+    let other_run = record(second_run, 2, 0);
+    let early_candidate = record(first_run, 2, 0);
+    assert_eq!(
+        store.list_recent_mining_attempts(1).unwrap(),
+        [early_candidate.clone(), late_candidate.clone()]
+    );
+    assert_eq!(
+        store.list_recent_mining_attempts(2).unwrap(),
+        [
+            other_run.clone(),
+            early_candidate.clone(),
+            late_candidate.clone()
+        ]
+    );
+    assert_eq!(
+        store.list_recent_mining_attempts(usize::MAX).unwrap(),
+        [older, other_run, early_candidate, late_candidate]
+    );
+    assert!(store.list_recent_mining_attempts(0).unwrap().is_empty());
+}
+
+#[test]
+fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    assert!(store.list_frequent_rejected_factors(2).unwrap().is_empty());
+    assert!(!store.path().exists());
+    let run_id = mining_run(store);
+    let create = |expr, source, new_status| {
+        let record = store
+            .create_factor(CreateFactorInput {
+                name: None,
+                expr_toml: &formula("signal", expr),
+                description: None,
+                parents: &[],
+                source,
+            })
+            .unwrap();
+        if new_status == FactorStatus::Accepted {
+            store
+                .save_factor_eval(&record.id.to_string(), &report(&record, "000300.SH"))
+                .unwrap();
+        }
+        status(store, &record.id.to_string(), new_status).unwrap()
+    };
+    let repeated = create("open", FactorSource::Llm, FactorStatus::Rejected);
+    let correlated = create("high", FactorSource::Llm, FactorStatus::Rejected);
+    let no_attempts = create("low", FactorSource::Llm, FactorStatus::Rejected);
+    let accepted = create("close", FactorSource::Llm, FactorStatus::Accepted);
+    let manual = create("vwap", FactorSource::Manual, FactorStatus::Rejected);
+    for (candidate_index, (factor, outcome)) in [
+        (&repeated, MiningOutcome::Gate1Failed),
+        (&repeated, MiningOutcome::HashDup),
+        (&repeated, MiningOutcome::HashDup),
+        (&correlated, MiningOutcome::Gate2Dup),
+        (&accepted, MiningOutcome::HashDup),
+        (&manual, MiningOutcome::HashDup),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .record_mining_attempt(CreateMiningAttemptInput {
+                run_id,
+                round_no: 1,
+                candidate_index,
+                factor_id: Some(factor.id),
+                expr_hash: Some(&factor.expr_hash),
+                hypothesis: None,
+                raw_expr_toml: &factor.expr_toml,
+                repair_count: 0,
+                outcome,
+                diagnostic_json: "{}",
+            })
+            .unwrap();
+    }
+    let entry = |factor: FactorRecord, dup_count, reason: &str| RejectedAvoidEntry {
+        factor_id: factor.id,
+        expr_toml: factor.expr_toml,
+        dup_count,
+        reason: reason.into(),
+    };
+    let expected = [
+        entry(repeated, 2, "gate1_failed"),
+        entry(no_attempts, 0, "rejected"),
+        entry(correlated, 0, "gate2_dup"),
+    ];
+    assert_eq!(store.list_frequent_rejected_factors(3).unwrap(), expected);
+    assert_eq!(
+        store.list_frequent_rejected_factors(1).unwrap(),
+        expected[..1]
+    );
+    assert!(store.list_frequent_rejected_factors(0).unwrap().is_empty());
 }
