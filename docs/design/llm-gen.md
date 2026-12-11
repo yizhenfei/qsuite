@@ -138,7 +138,7 @@ LLM 经常提出经济直觉正确但符号相反的表达式。开启 `auto_fli
 # 仅限训练集区间，严禁配置验证集或测试集日期
 start_date = "2018-01-01"
 end_date = "2022-12-31"
-universe = "000500.SH"
+universe = "000905.SH"
 min_list_days = 60
 neutralize = "sector"
 exec_price = "open"
@@ -291,13 +291,13 @@ CREATE INDEX idx_mining_attempts_run ON mining_attempts(run_id, round_no);
 
 ```bash
 # 1. 为已有 accepted 因子批量构建/回填抽样 Rank 指纹
-qfactor dedup build --universe 000500.SH --start 2018-01-01 --end 2022-12-31 --neutralize sector
+qfactor dedup build --universe 000905.SH --start 2018-01-01 --end 2022-12-31 --neutralize sector
 
 # 2. 检查单个候选因子（文件 / stdin / 已有 ID）与当前 accepted 库的相关性
-qfactor dedup check candidate.toml --universe 000500.SH --start 2018-01-01 --end 2022-12-31 --threshold 0.60
+qfactor dedup check candidate.toml --universe 000905.SH --start 2018-01-01 --end 2022-12-31 --threshold 0.60
 
 # 3. 审计现有 accepted 因子库内部的两两高相关冲突对
-qfactor dedup audit --universe 000500.SH --start 2018-01-01 --end 2022-12-31 --threshold 0.60 --json
+qfactor dedup audit --universe 000905.SH --start 2018-01-01 --end 2022-12-31 --threshold 0.60 --json
 ```
 
 ### 8.2 `qfactor mine`（LLM 盲测挖掘驱动器）
@@ -372,7 +372,7 @@ qfactor mine --config mine.toml --resume 3
   - `crates/qsuite-llm/src/firewall.rs`、`prompt.rs`：
     - 从 `qsuite-factor` 纯 DSL 元数据生成系统提示词，严禁引入本地路径、日期、指数与交易制度名词；
     - 实现 `AnonymizedLibrary`（`F001..F040` 双向映射表，剥离原始名称与市场标签）与 `SanitizedFeedback`（仅含相对覆盖率、定性短板标签与匿名冲突编号）；
-    - 编写零泄露单元测试：构造含真实指数代码（`000300.SH`、`000500.SH`）、起止日期、本地路径与绝对池数的输入，断言最终 Prompt 字符串中绝不包含任何黑名单信息。
+    - 编写零泄露单元测试：构造含真实指数代码（`000300.SH`、`000905.SH`）、起止日期、本地路径与绝对池数的输入，断言最终 Prompt 字符串中绝不包含任何黑名单信息。
 - **验收**：零泄露测试与双向编号映射测试通过，Workspace 静态检查与测试全绿。
 
 ---

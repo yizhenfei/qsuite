@@ -10,7 +10,7 @@ batch_size = 6
 
 [eval]
 start_date = "2020-01-01"
-universe = "000500.SH"
+universe = "000905.SH"
 neutralize = "sector"`;
 
 export default function NewJobModal({ onClose, onCreated }: { onClose: () => void; onCreated: (job: Job) => void }) {
