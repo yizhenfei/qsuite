@@ -1,4 +1,5 @@
 use crate::*;
+use chrono::{DateTime, NaiveDate, Utc};
 use qsuite_factor::{FactorSpec, check_factor};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
@@ -16,8 +17,31 @@ pub struct FactorStore {
 }
 
 type Result<T> = std::result::Result<T, FactorStoreError>;
+const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
+
 fn now() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    Utc::now().format(TIMESTAMP_FORMAT).to_string()
+}
+fn normalize_since(since: &str) -> Result<String> {
+    const DATE_FORMAT: &str = "%Y-%m-%d";
+    let timestamp = if since.len() == 10 {
+        NaiveDate::parse_from_str(since, DATE_FORMAT)
+            .ok()
+            .filter(|date| date.format(DATE_FORMAT).to_string() == since)
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .map(|date| date.and_utc())
+    } else {
+        DateTime::parse_from_rfc3339(since)
+            .ok()
+            .map(|date| date.to_utc())
+    };
+    timestamp
+        .map(|date| date.format(TIMESTAMP_FORMAT).to_string())
+        .ok_or_else(|| {
+            FactorStoreError::InvalidInput(format!(
+                "invalid since {since:?} (expected YYYY-MM-DD or RFC3339)"
+            ))
+        })
 }
 fn version(conn: &Connection) -> Result<i32> {
     let found = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;

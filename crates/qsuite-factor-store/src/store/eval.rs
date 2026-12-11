@@ -100,6 +100,7 @@ impl FactorStore {
         Ok((factor, eval_id))
     }
     pub fn list_factors(&self, query: &ListFactorsQuery) -> Result<Vec<FactorListItem>> {
+        let since = query.since.as_deref().map(normalize_since).transpose()?;
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
@@ -109,18 +110,23 @@ impl FactorStore {
             FactorSortField::Ir => "e.ir DESC NULLS LAST, f.id",
             FactorSortField::Fitness => "e.fitness DESC NULLS LAST, f.id",
             FactorSortField::RankIcIr => "e.rank_ic_ir DESC NULLS LAST, f.id",
+            FactorSortField::CreatedAt => "f.created_at DESC, f.id DESC",
+            FactorSortField::UpdatedAt => "f.updated_at DESC, f.id DESC",
         };
         let sql = format!(
             "SELECT f.id AS listed_id,e.* FROM factors f
             LEFT JOIN factor_evals e ON e.id=(SELECT id FROM factor_evals WHERE factor_id=f.id
                 AND (?1 IS NULL OR universe=?1) ORDER BY evaluated_at DESC,id DESC LIMIT 1)
             WHERE (?1 IS NULL OR e.id IS NOT NULL) AND (?2 IS NULL OR f.status=?2)
-            ORDER BY {order} LIMIT ?3"
+                AND (?3 IS NULL OR f.source=?3) AND (?4 IS NULL OR f.created_at>=?4)
+            ORDER BY {order} LIMIT ?5"
         );
         let mut stmt = tx.prepare(&sql)?;
         let mut rows = stmt.query(params![
             query.universe,
             query.status.map(|s| s.to_string()),
+            query.source.map(|s| s.to_string()),
+            since,
             i64::try_from(query.limit).unwrap_or(i64::MAX)
         ])?;
         let mut items = Vec::new();

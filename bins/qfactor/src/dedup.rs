@@ -6,7 +6,7 @@ use qsuite_eval::{
     NeutralizedPanel, UniverseSpec, coarse_screen, exact_rank_corr,
 };
 use qsuite_factor::{FactorSpec, check_factor};
-use qsuite_factor_store::{FactorSortField, FactorStatus, FactorStore, ListFactorsQuery};
+use qsuite_factor_store::{FactorStatus, FactorStore, ListFactorsQuery};
 use qsuite_store::DataStore;
 use serde::Serialize;
 use std::{
@@ -179,9 +179,8 @@ pub(super) fn run(
     };
     let accepted = store.list_factors(&ListFactorsQuery {
         status: Some(FactorStatus::Accepted),
-        universe: None,
-        sort: FactorSortField::Id,
         limit: usize::MAX,
+        ..Default::default()
     })?;
     let mut warmup = candidate
         .as_ref()

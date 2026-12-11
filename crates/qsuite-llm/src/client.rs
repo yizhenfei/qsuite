@@ -13,6 +13,8 @@ pub struct TokenUsage {
     #[serde(default)]
     pub cached_tokens: u64,
     pub completion_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_miss_tokens: Option<u64>,
 }
 
 impl TokenUsage {
@@ -20,7 +22,25 @@ impl TokenUsage {
         self.prompt_tokens.saturating_add(self.completion_tokens)
     }
 
+    pub fn input_cache_miss_tokens(&self) -> u64 {
+        self.prompt_cache_miss_tokens
+            .unwrap_or_else(|| self.prompt_tokens.saturating_sub(self.cached_tokens))
+    }
+
     pub fn add_assign(&mut self, other: TokenUsage) {
+        let miss = self
+            .input_cache_miss_tokens()
+            .saturating_add(other.input_cache_miss_tokens());
+        if self.prompt_cache_miss_tokens.is_some()
+            || other.prompt_cache_miss_tokens.is_some()
+            || miss
+                != self
+                    .prompt_tokens
+                    .saturating_add(other.prompt_tokens)
+                    .saturating_sub(self.cached_tokens.saturating_add(other.cached_tokens))
+        {
+            self.prompt_cache_miss_tokens = Some(miss);
+        }
         self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
         self.completion_tokens = self
@@ -51,9 +71,12 @@ pub struct OpenAiCompatClient {
 
 impl OpenAiCompatClient {
     pub fn from_config(cfg: LlmConfig) -> Result<Self, LlmError> {
-        let api_key = std::env::var(&cfg.api_key_env).map_err(|_| {
-            LlmError::Config("API key environment variable is missing or invalid".into())
-        })?;
+        let api_key = match cfg.api_key.as_ref().filter(|key| !key.trim().is_empty()) {
+            Some(key) => key.clone(),
+            None => std::env::var(&cfg.api_key_env).map_err(|_| {
+                LlmError::Config("API key environment variable is missing or invalid".into())
+            })?,
+        };
         Self::with_api_key(cfg, api_key)
     }
 
@@ -172,6 +195,8 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
         prompt_tokens: u64,
         completion_tokens: u64,
         prompt_cache_hit_tokens: Option<u64>,
+        #[serde(default)]
+        pub prompt_cache_miss_tokens: Option<u64>,
         prompt_tokens_details: Option<PromptTokensDetails>,
     }
 
@@ -194,6 +219,7 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
         usage: TokenUsage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,
+            prompt_cache_miss_tokens: usage.prompt_cache_miss_tokens,
             cached_tokens: usage
                 .prompt_cache_hit_tokens
                 .or_else(|| usage.prompt_tokens_details.and_then(|d| d.cached_tokens))

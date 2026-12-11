@@ -117,6 +117,18 @@ impl<'a> MineOrchestrator<'a> {
         Self { data_store, factor_store, config, raw_config_toml, stop_flag }
     }
 
+    fn audit_config_toml(&self) -> String {
+        let Ok(mut raw) = self.raw_config_toml.parse::<toml::Table>() else {
+            return self.raw_config_toml.clone();
+        };
+        if raw.get_mut("llm").and_then(toml::Value::as_table_mut)
+            .and_then(|llm| llm.remove("api_key")).is_some()
+        {
+            return toml::to_string(&raw).expect("serializable TOML table");
+        }
+        self.raw_config_toml.clone()
+    }
+
     fn accepted(&self) -> Result<Vec<FactorRecord>, LlmError> {
         let query = ListFactorsQuery { status: Some(FactorStatus::Accepted), limit: usize::MAX, ..Default::default() };
         Ok(self.factor_store.list_factors(&query)?.into_iter().map(|item| item.factor).collect())
@@ -131,6 +143,14 @@ impl<'a> MineOrchestrator<'a> {
 
     pub fn run(
         &self, provider: &dyn LlmProvider, resume_run_id: Option<i64>,
+        on_round: Option<&mut dyn FnMut(&RoundSummary)>,
+    ) -> Result<MineRunSummary, LlmError> {
+        self.run_with_hooks(provider, resume_run_id, None, on_round)
+    }
+
+    pub fn run_with_hooks(
+        &self, provider: &dyn LlmProvider, resume_run_id: Option<i64>,
+        on_start: Option<&mut dyn FnMut(i64)>,
         mut on_round: Option<&mut dyn FnMut(&RoundSummary)>,
     ) -> Result<MineRunSummary, LlmError> {
         self.config.validate()?;
@@ -140,14 +160,16 @@ impl<'a> MineOrchestrator<'a> {
             Some(id) => store.get_mining_run(id)?,
             None => store.create_mining_run(CreateMiningRunInput {
                 model: &self.config.llm.model, endpoint: &self.config.llm.endpoint,
-                config_hash: &config_hash, config_toml: &self.raw_config_toml,
+                config_hash: &config_hash, config_toml: &self.audit_config_toml(),
             })?,
         };
         if run.config_hash != config_hash { return Err(LlmError::Config("resume config hash mismatch".into())); }
+        if let Some(callback) = on_start { callback(run.id); }
         run.status = MiningRunStatus::Running;
         let mut usage = TokenUsage {
             prompt_tokens: run.prompt_tokens,
             cached_tokens: 0,
+            prompt_cache_miss_tokens: None,
             completion_tokens: run.completion_tokens,
         };
         let mut run_timing = RoundTiming::default();

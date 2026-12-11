@@ -1,0 +1,20 @@
+[package]
+name = "qsuite-pricing"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+qsuite-llm.workspace = true
+rust_decimal.workspace = true
+scraper = { version = "0.24", default-features = false }
+ego-tree = "0.10"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

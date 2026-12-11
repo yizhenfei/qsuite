@@ -1,0 +1,453 @@
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+};
+use qsuite_jobs::{JobManager, JobsConfig};
+use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
+use qsuite_pricing::default_deepseek_schedules;
+use qsuited::http::build_router;
+use serde_json::{Value, json};
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use tempfile::TempDir;
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
+use tower::ServiceExt as _;
+
+fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("qfactor");
+    if let Some(script) = script {
+        fs::write(&binary, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let manager = JobManager::new(JobsConfig {
+        state_dir: dir.path().join("state"),
+        qfactor_bin: binary,
+        db_path: dir.path().join("qsuite.db"),
+        data_root: dir.path().join("data"),
+        cancel_grace_secs: 1,
+        ..JobsConfig::default()
+    })
+    .unwrap();
+    let router = build_router(manager.clone(), dir.path().join("web"));
+    (dir, manager, router)
+}
+
+async fn request(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, String, String) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+    }
+    let response = router
+        .clone()
+        .oneshot(
+            request
+                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let mime = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map_or("", |value| value.to_str().unwrap())
+        .to_owned();
+    let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    (status, mime, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn api(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    expected: StatusCode,
+) -> Value {
+    let (status, mime, raw) = request(router, method, uri, body).await;
+    assert_eq!(status, expected, "{uri}: {raw}");
+    assert!(mime.starts_with("application/json"), "{uri}: {mime}");
+    serde_json::from_str(&raw).unwrap()
+}
+
+async fn get(router: &Router, uri: &str) -> Value {
+    api(router, Method::GET, uri, None, StatusCode::OK).await
+}
+
+async fn submit(router: &Router) -> i64 {
+    let job = api(
+        router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({
+            "title": "HTTP mining task",
+            "config_toml": "[llm]\nmodel='old-model'\napi_key='never-show-this-key'\n",
+            "cost_policy": {
+                "pricing_model": "deepseek-flash", "max_cost_per_factor": "2", "window_secs": 60
+            },
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(job["status"], "queued");
+    assert_eq!(job["total_cost"], "0");
+    job["id"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
+    let (_dir, manager, router) = fixture(Some(
+        r#"
+        trap 'echo stopped-via-term >&2; exit 0' TERM
+        printf '%s\n' '{"event":"run_started","run_id":100,"model":"deepseek-flash"}' >&2
+        printf '%s\n' '{"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":3,"accepted":1,"gate1_failed":2,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}}' >&2
+        while :; do /bin/sleep 0.02; done
+    "#,
+    ));
+    assert_eq!(get(&router, "/api/health").await, json!({"status":"ok"}));
+    let first = submit(&router).await;
+    let second = submit(&router).await;
+    let page = get(&router, "/api/jobs?status=queued&limit=1&offset=1").await;
+    assert_eq!(page.as_array().unwrap().len(), 1);
+    assert_eq!(page[0]["id"], first);
+
+    let detail = get(&router, &format!("/api/jobs/{first}")).await;
+    let raw = detail["config_toml"].as_str().unwrap();
+    assert!(raw.contains("deepseek-flash"));
+    assert!(raw.contains("***"));
+    assert!(!raw.contains("never-show-this-key"));
+    assert_eq!(detail["window"]["window_cost"], "0");
+
+    let queued_cancel = api(
+        &router,
+        Method::POST,
+        &format!("/api/jobs/{second}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(queued_cancel["status"], "cancelled");
+    assert_eq!(queued_cancel["stop_reason"], "user_stopped");
+
+    let (shutdown, receiver) = watch::channel(false);
+    let worker = tokio::spawn(async move { manager.run_scheduler(receiver).await });
+    let metrics_url = format!("/api/jobs/{first}/metrics");
+    let rounds = timeout(Duration::from_secs(5), async {
+        loop {
+            let metrics = get(&router, &metrics_url).await;
+            if !metrics.as_array().unwrap().is_empty() {
+                break metrics;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(rounds[0]["pricing_tier"], "peak");
+    assert_eq!(rounds[0]["round_cost"], "0.0002804");
+    assert_eq!(rounds[0]["input_cache_miss_tokens"], 20);
+    assert_eq!(rounds[0]["timing"]["llm_ms"], 22);
+    assert_eq!(
+        get(
+            &router,
+            &format!("{metrics_url}?from=2026-12-08T00:00:00Z&limit=1")
+        )
+        .await,
+        json!([])
+    );
+    assert_eq!(
+        get(&router, &format!("{metrics_url}?to=2026-12-07T06:00:00Z")).await,
+        rounds
+    );
+
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["running_jobs"], 1);
+    assert_eq!(status["job_counts"]["cancelled"], 1);
+    assert_eq!(status["qfactor_available"], true);
+    let log_url = format!("/api/jobs/{first}/logs");
+    let head = get(&router, &format!("{log_url}?offset=0&limit=20")).await;
+    assert_eq!(head["next_offset"], 20);
+    assert_eq!(head["eof"], false);
+    let tail = get(&router, &format!("{log_url}?offset=20&limit=65536")).await;
+    assert!(
+        tail["content"]
+            .as_str()
+            .unwrap()
+            .contains("round_completed")
+    );
+    assert_eq!(tail["eof"], true);
+
+    let cancel_url = format!("/api/jobs/{first}/cancel");
+    api(&router, Method::POST, &cancel_url, None, StatusCode::OK).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let job = get(&router, &format!("/api/jobs/{first}")).await;
+            if job["status"] == "cancelled" {
+                assert_eq!(job["stop_reason"], "user_stopped");
+                assert_eq!(job["total_accepted"], 1);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let log = get(&router, &log_url).await;
+    assert!(
+        log["content"]
+            .as_str()
+            .unwrap()
+            .contains("stopped-via-term")
+    );
+    let error = api(
+        &router,
+        Method::POST,
+        &cancel_url,
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "conflict");
+    shutdown.send_replace(true);
+    timeout(Duration::from_secs(5), worker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+struct MockProvider(String);
+
+impl LlmProvider for MockProvider {
+    fn complete(&self, _: &str, _: &str) -> Result<CompletionResponse, LlmError> {
+        Ok(CompletionResponse {
+            content: self.0.clone(),
+            usage: TokenUsage::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn pricing_crud_masked_settings_and_maintenance_endpoints() {
+    let (_dir, manager, router) = fixture(None);
+    let settings_url = "/api/settings/pricing-parser";
+    assert_eq!(get(&router, settings_url).await, Value::Null);
+    let source_url = "/api/pricing/sources";
+    let sources = get(&router, source_url).await;
+    let default_id = sources[0]["id"].as_i64().unwrap();
+    let sync_url = format!("{source_url}/{default_id}/sync");
+    api(&router, Method::POST, &sync_url, None, StatusCode::CONFLICT).await;
+
+    let secret = "sk-offline-key-1234";
+    let settings = api(
+        &router,
+        Method::PUT,
+        settings_url,
+        Some(json!({
+            "endpoint": "https://llm.example.test/v1", "model": "parser", "api_key": secret
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(settings["api_key"], "sk-***1234");
+    assert_eq!(get(&router, settings_url).await, settings);
+    api(
+        &router,
+        Method::PUT,
+        settings_url,
+        Some(settings),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        manager.store().parser_settings().unwrap().unwrap().api_key,
+        secret
+    );
+
+    let mut source = json!({"name":"Test source", "url":"https://pricing.example.test/page"});
+    let created = api(
+        &router,
+        Method::POST,
+        source_url,
+        Some(source.clone()),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(created["sync_interval_secs"], 86400);
+    let custom_url = format!("{source_url}/{}", created["id"]);
+    source["name"] = json!("Edited source");
+    source["auto_sync_enabled"] = json!(true);
+    let updated = api(
+        &router,
+        Method::PUT,
+        &custom_url,
+        Some(source),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get(&router, &custom_url).await, updated);
+    api(&router, Method::DELETE, &custom_url, None, StatusCode::OK).await;
+    api(
+        &router,
+        Method::GET,
+        &custom_url,
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    let models_url = "/api/pricing/models";
+    assert_eq!(get(&router, models_url).await.as_array().unwrap().len(), 2);
+    let mut model = json!({
+        "model":"manual",
+        "default_tier":{"input_cache_hit_per_1m":"0.02","input_cache_miss_per_1m":"1","output_per_1m":"4"}
+    });
+    let created = api(
+        &router,
+        Method::POST,
+        models_url,
+        Some(model.clone()),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(created["currency"], "CNY");
+    assert_eq!(created["source_id"], Value::Null);
+    let model_url = format!("{models_url}/manual");
+    model["default_tier"]["output_per_1m"] = json!("5");
+    let edited = api(
+        &router,
+        Method::PUT,
+        &model_url,
+        Some(model),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get(&router, &model_url).await, edited);
+    assert_eq!(edited["default_tier"]["output_per_1m"], "5");
+    api(&router, Method::DELETE, &model_url, None, StatusCode::OK).await;
+    api(
+        &router,
+        Method::GET,
+        &model_url,
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+
+    let mut schedules = serde_json::to_value(default_deepseek_schedules()).unwrap();
+    schedules[0]["default_tier"]["output_per_1m"] = json!("6.00");
+    let check = |models: &Value| {
+        manager
+            .sync_pricing_source_with_fetcher(
+                default_id,
+                |_, _| Ok("offline price page".into()),
+                &MockProvider(models.to_string()),
+            )
+            .unwrap()
+    };
+    let event = check(&schedules);
+    let events_url = "/api/maintenance/events";
+    let pending = get(&router, &format!("{events_url}?status=pending&limit=2")).await;
+    assert_eq!(pending[0]["id"], event.id);
+    assert_eq!(
+        pending[0]["payload"]["diffs"][0]["field"],
+        "default_tier.output_per_1m"
+    );
+    assert_eq!(
+        get(&router, "/api/status").await["pending_maintenance_events"],
+        1
+    );
+    let approved = api(
+        &router,
+        Method::POST,
+        &format!("{events_url}/{}/approve", event.id),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(approved["status"], "approved");
+    let flash_url = format!("{models_url}/deepseek-flash");
+    assert_eq!(
+        get(&router, &flash_url).await["default_tier"]["output_per_1m"],
+        "6.00"
+    );
+    schedules[0]["default_tier"]["output_per_1m"] = json!("7");
+    let event = check(&schedules);
+    let rejected = api(
+        &router,
+        Method::POST,
+        &format!("{events_url}/{}/reject", event.id),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(
+        get(&router, &flash_url).await["default_tier"]["output_per_1m"],
+        "6.00"
+    );
+    assert_eq!(
+        get(&router, "/api/status").await["pending_maintenance_events"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn static_spa_fallback_setup_hint_and_json_api_errors() {
+    let (dir, _manager, router) = fixture(None);
+    let (status, mime, text) = request(&router, Method::GET, "/maintenance", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(mime.starts_with("text/html"));
+    assert!(text.contains("web/dist"));
+    let web = dir.path().join("web");
+    fs::create_dir(&web).unwrap();
+    fs::write(web.join("index.html"), "<h1>QSuite console</h1>").unwrap();
+    fs::write(web.join("app.js"), "console.log('offline');").unwrap();
+    let (status, mime, text) = request(&router, Method::GET, "/pricing/edit", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(mime.starts_with("text/html"));
+    assert_eq!(text, "<h1>QSuite console</h1>");
+    let (status, _, text) = request(&router, Method::GET, "/app.js", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(text, "console.log('offline');");
+
+    for (method, uri, status, code) in [
+        (
+            Method::GET,
+            "/api/unknown",
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            Method::GET,
+            "/api/jobs/not-a-number",
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+        ),
+        (
+            Method::GET,
+            "/api/jobs?status=unknown",
+            StatusCode::BAD_REQUEST,
+            "invalid_query",
+        ),
+        (
+            Method::POST,
+            "/api/health",
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+        ),
+    ] {
+        let error = api(&router, method, uri, None, status).await;
+        assert_eq!(error["error"]["code"], code);
+    }
+}

@@ -8,10 +8,14 @@ use qsuite_llm::{LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, Rou
 use qsuite_store::DataStore;
 use serde_json::json;
 use std::{
+    cell::{Cell, RefCell},
     fs,
     io::Write,
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Args)]
@@ -32,6 +36,12 @@ pub(super) struct MineArgs {
     resume: Option<i64>,
     #[arg(long)]
     json: bool,
+    #[arg(long, value_name = "KEY")]
+    api_key: Option<String>,
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+    #[arg(long)]
+    progress_json: bool,
 }
 
 impl From<LlmError> for Failure {
@@ -52,6 +62,31 @@ fn fmt_sec(ms: u64) -> String {
 const ROUND_HEADER: &str = "ROUND | GEN | ACC | REP |     IN | CACHED |    OUT |  TOTAL |   TIME |   LLM | REPAIR |   CTX |  EVAL | DEDUP\n\
 ------+-----+-----+-----+--------+--------+--------+--------+--------+-------+--------+-------+-------+------";
 
+fn bind_stop_signals(flag: &Arc<AtomicBool>) -> Result<(), Failure> {
+    static FLAGS: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
+    static HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
+    let mut flags = FLAGS.lock().expect("stop flags");
+    HANDLER
+        .get_or_init(|| {
+            ctrlc::set_handler(|| {
+                FLAGS.lock().expect("stop flags").retain(|entry| {
+                    if let Some(flag) = entry.upgrade() {
+                        flag.store(true, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            })
+            .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| Failure(3, error.clone()))?;
+    flags.retain(|entry| entry.strong_count() > 0);
+    flags.push(Arc::downgrade(flag));
+    Ok(())
+}
+
 pub(super) fn run(
     args: MineArgs,
     data_store: &DataStore,
@@ -60,8 +95,18 @@ pub(super) fn run(
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
     let raw = fs::read_to_string(&args.config)
-        .map_err(|error| Failure(3, format!("{}: {error}", args.config.display())))?;
-    let mut config = MineConfig::parse_toml(&raw)?;
+        .map_err(|error| Failure(1, format!("{}: {error}", args.config.display())))?;
+    let mut config = MineConfig::deserialize_toml(&raw)?;
+    if let Some(model) = args.model {
+        config.llm.model = model;
+    }
+    if args.api_key.is_some() {
+        config.llm.api_key = Some(
+            args.api_key
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| Failure(1, "API key is empty".into()))?,
+        );
+    }
     if let Some(max_rounds) = args.max_rounds {
         config.budget.max_rounds = max_rounds;
     }
@@ -72,7 +117,8 @@ pub(super) fn run(
 
     let llm_cfg = config.llm.clone();
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let orchestrator = MineOrchestrator::new(data_store, factor_store, config, raw, stop_flag);
+    let orchestrator =
+        MineOrchestrator::new(data_store, factor_store, config, raw, stop_flag.clone());
     if args.dry_run {
         let prompt = orchestrator.build_dry_run_prompt()?;
         if args.json {
@@ -87,9 +133,50 @@ pub(super) fn run(
         return Ok(());
     }
 
+    let model = llm_cfg.model.clone();
     let client = OpenAiCompatClient::from_config(llm_cfg)?;
+    bind_stop_signals(&stop_flag)?;
+    let err = RefCell::new(&mut *err);
+    let run_id = Cell::new(0);
+    let mut on_start = |id: i64| {
+        run_id.set(id);
+        let _ = writeln!(
+            err.borrow_mut(),
+            "{}",
+            json!({
+                "event": "run_started",
+                "run_id": id,
+                "model": model,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+            })
+        );
+    };
     let mut header_printed = false;
     let mut on_round = |round: &RoundSummary| {
+        let mut err = err.borrow_mut();
+        if args.progress_json {
+            let _ = writeln!(
+                err,
+                "{}",
+                json!({
+                    "event": "round_completed",
+                    "run_id": run_id.get(),
+                    "round_no": round.round_no,
+                    "timestamp": chrono::Utc::now().to_rfc3339(),
+                    "generated": round.generated,
+                    "accepted": round.accepted,
+                    "gate1_failed": round.gate1_failed,
+                    "gate2_dup": round.gate2_dup,
+                    "hash_dup": round.hash_dup,
+                    "rejected_syntax": round.rejected_syntax,
+                    "input_cache_hit_tokens": round.usage.cached_tokens,
+                    "input_cache_miss_tokens": round.usage.input_cache_miss_tokens(),
+                    "output_tokens": round.usage.completion_tokens,
+                    "timing": round.timing,
+                })
+            );
+            return;
+        }
         if !header_printed {
             let _ = writeln!(err, "{ROUND_HEADER}");
             header_printed = true;
@@ -114,7 +201,14 @@ pub(super) fn run(
             fmt_sec(t.dedup_ms),
         );
     };
-    let summary = orchestrator.run(&client, args.resume, Some(&mut on_round))?;
+    let summary = orchestrator.run_with_hooks(
+        &client,
+        args.resume,
+        args.progress_json
+            .then_some(&mut on_start as &mut dyn FnMut(i64)),
+        Some(&mut on_round),
+    )?;
+    let err = err.into_inner();
     if args.json {
         report::json(
             out,

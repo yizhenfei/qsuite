@@ -263,6 +263,7 @@ fn usage(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
     TokenUsage {
         prompt_tokens,
         cached_tokens: 0,
+        prompt_cache_miss_tokens: None,
         completion_tokens,
     }
 }
@@ -339,6 +340,7 @@ fn exhausted_repairs_report_final_error_and_total_usage() {
                 prompt_tokens: 0,
                 completion_tokens: 0,
                 cached_tokens: 0,
+                prompt_cache_miss_tokens: None,
             },
             ..
         })
@@ -1036,4 +1038,36 @@ fn replacement_needs_opt_in_and_both_inclusive_thresholds() {
         Some(1.0),
         &cfg
     ));
+}
+
+#[test]
+fn inline_keys_do_not_change_resume_hash_or_require_an_environment_variable() {
+    let old = MineConfig::parse_toml(CONFIG).unwrap();
+    let mut injected = old.clone();
+    injected.llm.api_key = Some("offline-test-key".into());
+    assert_eq!(injected.config_hash(), old.config_hash());
+    let raw = CONFIG.replace("[llm]", "[llm]\napi_key = 'changed-key'");
+    let inline = MineConfig::parse_toml(&raw).unwrap();
+    assert_eq!(inline.config_hash(), old.config_hash());
+    assert_eq!(inline.llm.api_key.as_deref(), Some("changed-key"));
+    assert!(OpenAiCompatClient::from_config(inline.llm).is_ok());
+}
+
+#[test]
+fn explicit_cache_misses_survive_aggregation_with_legacy_usage() {
+    let response = client::parse_completion(br#"{
+        "choices":[{"message":{"content":"ok"}}],
+        "usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":60,"prompt_cache_miss_tokens":21,"completion_tokens":3}
+    }"#).unwrap();
+    assert_eq!(response.usage.input_cache_miss_tokens(), 21);
+    let legacy: TokenUsage =
+        serde_json::from_str(r#"{"prompt_tokens":19,"cached_tokens":9,"completion_tokens":1}"#)
+            .unwrap();
+    assert_eq!(legacy.input_cache_miss_tokens(), 10);
+    let mut total = TokenUsage::default();
+    total.add_assign(response.usage);
+    total.add_assign(legacy);
+    assert_eq!(total.input_cache_miss_tokens(), 31);
+    assert_eq!(total.cached_tokens, 69);
+    assert_eq!(total.completion_tokens, 4);
 }

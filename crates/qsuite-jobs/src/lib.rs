@@ -1,0 +1,32 @@
+pub mod config;
+pub mod manager;
+pub mod store;
+
+pub use config::JobsConfig;
+pub use manager::{JobManager, LogChunk, ServiceStatus};
+pub use store::{
+    CostPolicy, EventPayload, Job, JobStatus, MaintenanceEvent, ModelPricing, PricingSource,
+    PricingSourceInput, RoundMetrics, Store, SubmitMiningJobRequest, WindowSnapshot,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum JobsError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0} was not found")]
+    NotFound(&'static str),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    External(String),
+    #[error(transparent)]
+    Database(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Pricing(#[from] qsuite_pricing::PricingError),
+}
+
+pub type Result<T> = std::result::Result<T, JobsError>;

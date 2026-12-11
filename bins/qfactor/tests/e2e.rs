@@ -1,6 +1,7 @@
 use qsuite_core::*;
 use qsuite_factor::{BuiltinField, Op};
 use qsuite_store::DataStore;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -544,6 +545,83 @@ fn database_argument_overrides_environment() {
     assert!(tmp.0.join("other_dir/qsuite.db").is_file());
     assert!(!tmp.0.join("qsuite.db").exists());
 }
+#[test]
+fn list_timestamp_orders_and_filters() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    let midnight = "2025-01-02T00:00:00Z";
+    let latest_creation = "2025-01-03T00:00:01Z";
+    let latest_update = "2025-01-04T00:00:00Z";
+    let factors = [
+        ("a", "close", "manual", latest_creation, latest_update),
+        ("b", "open", "llm", midnight, midnight),
+        ("c", "high", "llm", midnight, latest_update),
+        (
+            "d",
+            "low",
+            "manual",
+            "2025-01-01T23:59:59Z",
+            "2025-01-03T00:00:00Z",
+        ),
+    ];
+    for (name, field, source, ..) in factors {
+        run(
+            dir,
+            &["create", "--name", name, "--source", source],
+            &format!("[steps]\noutput = '{field}'\n"),
+            0,
+        );
+    }
+    let conn = Connection::open(dir.join("qsuite.db")).unwrap();
+    for (name, _, _, created_at, updated_at) in factors {
+        assert_eq!(
+            conn.execute(
+                "UPDATE factors SET created_at=?1, updated_at=?2 WHERE name=?3",
+                [created_at, updated_at, name],
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    let list_ids = |args: &[&str]| {
+        let mut command = vec!["list", "--json"];
+        command.extend_from_slice(args);
+        let items: Vec<Value> = serde_json::from_str(&run(dir, &command, "", 0)).unwrap();
+        items
+            .iter()
+            .map(|row| row["factor"]["id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(list_ids(&["--sort", "created_at"]), [1, 3, 2, 4]);
+    assert_eq!(list_ids(&["--sort", "updated_at"]), [3, 1, 4, 2]);
+    assert_eq!(list_ids(&["--source", "manual"]), [1, 4]);
+    assert_eq!(list_ids(&["--source", "llm"]), [2, 3]);
+    assert_eq!(list_ids(&["--since", "2025-01-02"]), [1, 2, 3]);
+    assert_eq!(list_ids(&["--since", "2025-01-02T19:00:01-05:00"]), [1]);
+
+    let report = run(
+        dir,
+        &["list", "--sort", "created_at", "--limit", "1"],
+        "",
+        0,
+    );
+    let mut lines = report.lines();
+    assert!(lines.next().unwrap().contains("CREATED"));
+    assert!(lines.any(|line| line.contains(latest_creation)));
+}
+
+#[test]
+fn list_rejects_invalid_since_without_a_database() {
+    let tmp = Temp::new();
+    let error = run(&tmp.0, &["list", "--since", "2025-1-02"], "", 1);
+    assert_eq!(
+        error.trim(),
+        "invalid since \"2025-1-02\" (expected YYYY-MM-DD or RFC3339)"
+    );
+    assert!(!tmp.0.join("qsuite.db").exists());
+}
+
 #[test]
 fn interactive_and_argument_handling() {
     struct Unread;
@@ -1099,4 +1177,132 @@ fn dedup_audit_reports_accepted_pairs_once() {
         fingerprints[1].1.security_count
     );
     assert_eq!(dedup_json(dir, "build", &[], "")["skipped"], 2);
+}
+
+#[test]
+fn mine_cli_key_model_progress_and_sigterm_work_with_a_local_provider() {
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let tmp = Temp::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (release, respond) = mpsc::channel();
+    let (arrived, request_ready) = mpsc::channel();
+    let mock = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(error) => panic!("mock completion connection: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        let mut length = None;
+        let mut auth = None;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("authorization") {
+                auth = Some(value.trim().to_owned());
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>().unwrap());
+            }
+        }
+        assert_eq!(auth.as_deref(), Some("Bearer mock-cli-key"));
+        let mut body = vec![0; length.unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["model"], "override-model");
+
+        arrived.send(()).unwrap();
+        respond.recv_timeout(Duration::from_secs(5)).unwrap();
+        let response = json!({
+            "choices":[{"message":{"content":"{\"candidates\":[]}"}}],
+            "usage":{"prompt_tokens":80,"prompt_cache_hit_tokens":30,"prompt_cache_miss_tokens":25,"completion_tokens":10},
+        }).to_string();
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+    });
+
+    let mut command = mine_command(&tmp.0);
+    let config = format!(
+        "[llm]\nendpoint={endpoint:?}\nmodel=''\napi_key='mock-toml-key'\napi_key_env='QFACTOR_MOCK_KEY'\ntimeout_secs=5\nmax_retries=0\n\n[eval]\nstart_date='2024-01-01'\n"
+    );
+    fs::write(tmp.0.join("mine.toml"), config).unwrap();
+    let mut child = command
+        .env("QFACTOR_MOCK_KEY", "mock-env-key")
+        .env("NO_PROXY", "*")
+        .args([
+            "--api-key",
+            "mock-cli-key",
+            "--model",
+            "override-model",
+            "--progress-json",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    let started: Value =
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"));
+    assert_eq!(started["event"], "run_started");
+    assert_eq!(started["model"], "override-model");
+    assert!(chrono::DateTime::parse_from_rfc3339(started["timestamp"].as_str().unwrap()).is_ok());
+    request_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    release.send(()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    mock.join().unwrap();
+    assert!(output.status.success());
+    let mut remaining = String::new();
+    stderr.read_to_string(&mut remaining).unwrap();
+    let completed: Value = serde_json::from_str(remaining.trim()).unwrap();
+    assert_eq!(completed["event"], "round_completed");
+    assert_eq!(completed["run_id"], started["run_id"]);
+    assert_eq!(completed["round_no"], 1);
+    assert_eq!(completed["input_cache_hit_tokens"], 30);
+    assert_eq!(completed["input_cache_miss_tokens"], 25);
+    assert_eq!(completed["output_tokens"], 10);
+    assert!(completed["timing"].is_object());
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["status"], "stopped");
+    assert_eq!(summary["stop_reason"], "stop_requested");
+    let store = qsuite_factor_store::FactorStore::new(tmp.0.join("qsuite.db"));
+    let run = store
+        .get_mining_run(started["run_id"].as_i64().unwrap())
+        .unwrap();
+    assert!(!run.config_toml.contains("mock-toml-key"));
 }

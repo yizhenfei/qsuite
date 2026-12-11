@@ -20,10 +20,10 @@ pub struct MineConfig {
 }
 
 macro_rules! section {
-    ($name:ident, $section:literal, $($field:ident: $ty:ty = $value:expr $(=> |$input:ident| $valid:expr)?,)+) => {
+    ($name:ident, $section:literal, $($(#[$attr:meta])* $field:ident: $ty:ty = $value:expr $(=> |$input:ident| $valid:expr)?,)+) => {
         #[derive(Debug, Clone, Serialize, Deserialize)]
         #[serde(default, deny_unknown_fields)]
-        pub struct $name { $(pub $field: $ty,)* }
+        pub struct $name { $( $(#[$attr])* pub $field: $ty,)* }
         impl $name {
             fn validate(&self) -> Result<(), LlmError> {
                 $($(
@@ -46,7 +46,9 @@ macro_rules! section {
 section! { LlmConfig, "llm",
     endpoint: String = String::new() => |v| !v.trim().is_empty(),
     model: String = String::new() => |v| !v.trim().is_empty(),
-    api_key_env: String = "QSUITE_DEEPSEEK_APIKEY".into() => |v| !v.trim().is_empty(),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key: Option<String> = None,
+    api_key_env: String = "QSUITE_DEEPSEEK_APIKEY".into(),
     temperature: f64 = 0.7 => |v| (0.0..=2.0).contains(v),
     max_tokens: Option<u32> = None => |v| v.is_none_or(|n| n > 0),
     timeout_secs: u64 = 120 => |v| *v > 0,
@@ -154,12 +156,25 @@ impl MineEvalConfig {
 
 impl MineConfig {
     pub fn parse_toml(raw: &str) -> Result<Self, LlmError> {
-        let config: Self = toml::from_str(raw).map_err(|e| LlmError::Config(e.to_string()))?;
+        let config: Self = Self::deserialize_toml(raw)?;
         config.validate()?;
         Ok(config)
     }
+    pub fn deserialize_toml(raw: &str) -> Result<Self, LlmError> {
+        toml::from_str(raw).map_err(|e| LlmError::Config(e.message().to_owned()))
+    }
+
     pub fn validate(&self) -> Result<(), LlmError> {
         self.llm.validate()?;
+        if self.llm.api_key_env.trim().is_empty()
+            && self
+                .llm
+                .api_key
+                .as_ref()
+                .is_none_or(|key| key.trim().is_empty())
+        {
+            return Err(LlmError::Config("llm.api_key_env".into()));
+        }
         self.eval.to_eval_config()?;
         self.gate0_complexity.validate()?;
         self.gate1_quality.validate()?;
@@ -171,6 +186,9 @@ impl MineConfig {
     }
     pub fn config_hash(&self) -> String {
         let mut json = serde_json::to_value(self).expect("serializable mining config");
+        if let Some(llm) = json["llm"].as_object_mut() {
+            llm.remove("api_key");
+        }
         json.sort_all_objects();
         format!("{:x}", Sha256::digest(json.to_string()))
     }

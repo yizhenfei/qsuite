@@ -710,6 +710,7 @@ pub fn list(out: &mut dyn Write, items: &[FactorListItem]) -> io::Result<()> {
             ("Name", Left),
             ("Status", Left),
             ("Parents", Left),
+            ("CREATED", Left),
         ][..],
         &METRICS,
     ]
@@ -723,6 +724,7 @@ pub fn list(out: &mut dyn Write, items: &[FactorListItem]) -> io::Result<()> {
                 f.name.as_deref().unwrap_or("-").into(),
                 f.status.to_string(),
                 format!("{:?}", f.parent_ids),
+                f.created_at.clone(),
             ];
             row.extend(scores(item.eval.as_ref()));
             row

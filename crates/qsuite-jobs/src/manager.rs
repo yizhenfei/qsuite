@@ -1,0 +1,860 @@
+use crate::{
+    Job, JobStatus, JobsConfig, JobsError, MaintenanceEvent, Result, RoundMetrics, Store,
+    SubmitMiningJobRequest, store::timestamp,
+};
+use chrono::{DateTime, FixedOffset, Utc};
+use qsuite_core::{TradeDate, TradingCalendar};
+use qsuite_llm::{LlmConfig, LlmProvider, OpenAiCompatClient};
+use qsuite_pricing::{
+    ModelPriceSchedule, PricingError, checked_calculate_cost, fetch_url_text,
+    parse_pricing_with_llm, select_rates,
+};
+use qsuite_store::DataStore;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    fs::{File, OpenOptions},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::{Notify, watch},
+    task::JoinSet,
+    time::{Instant, sleep, sleep_until},
+};
+
+const FETCH_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_KEY_ENV: &str = "QSUITE_DEEPSEEK_APIKEY";
+
+#[derive(Clone)]
+pub struct JobManager {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    cfg: JobsConfig,
+    store: Store,
+    db_dir: PathBuf,
+    wake: Notify,
+    cancellation: watch::Sender<()>,
+    sync_lock: Mutex<()>,
+    market_data: DataStore,
+    calendar: Mutex<CalendarCache>,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct CalendarCache {
+    manifest_modified: Option<SystemTime>,
+    calendar: Option<TradingCalendar>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LogChunk {
+    pub content: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub file_size: u64,
+    pub eof: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceStatus {
+    pub version: &'static str,
+    pub uptime_secs: u64,
+    pub job_counts: BTreeMap<JobStatus, u64>,
+    pub max_concurrent_jobs: usize,
+    pub running_jobs: u64,
+    pub pending_maintenance_events: u64,
+    pub qfactor_available: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Progress {
+    RunStarted {
+        run_id: i64,
+        #[serde(default)]
+        model: Option<String>,
+    },
+    RoundCompleted(RoundProgress),
+}
+
+#[derive(Deserialize)]
+struct RoundProgress {
+    run_id: i64,
+    round_no: u64,
+    timestamp: DateTime<Utc>,
+    generated: u64,
+    accepted: u64,
+    #[serde(default)]
+    gate1_failed: u64,
+    #[serde(default)]
+    gate2_dup: u64,
+    #[serde(default)]
+    hash_dup: u64,
+    #[serde(default)]
+    rejected_syntax: u64,
+    input_cache_hit_tokens: u64,
+    input_cache_miss_tokens: u64,
+    output_tokens: u64,
+    #[serde(default)]
+    timing: serde_json::Value,
+}
+
+struct WaveExit {
+    status: ExitStatus,
+    interrupted: bool,
+}
+
+struct WaveCommand {
+    args: Vec<OsString>,
+    log_args: Vec<OsString>,
+    secrets: Vec<String>,
+}
+
+impl WaveCommand {
+    fn scrub(&self, mut text: String) -> String {
+        for secret in &self.secrets {
+            text = text.replace(secret, "***");
+        }
+        text
+    }
+}
+
+impl JobManager {
+    pub fn new(mut cfg: JobsConfig) -> Result<Self> {
+        if cfg.max_concurrent_jobs == 0 || cfg.retry_backoff_secs.is_empty() {
+            return Err(JobsError::Invalid(
+                "scheduler needs a positive concurrency limit and at least one retry delay".into(),
+            ));
+        }
+        if cfg
+            .retry_backoff_secs
+            .iter()
+            .chain([&cfg.cancel_grace_secs])
+            .any(|&seconds| seconds > u32::MAX.into())
+        {
+            return Err(JobsError::Invalid("scheduler delay is out of range".into()));
+        }
+        cfg.state_dir = std::path::absolute(&cfg.state_dir)?;
+        let db_dir = match cfg.db_path.file_name().and_then(|name| name.to_str()) {
+            Some("qsuite.db") if !cfg.db_path.is_dir() => cfg
+                .db_path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_owned(),
+            _ => cfg.db_path.clone(),
+        };
+        if db_dir.is_file() {
+            return Err(JobsError::Invalid(
+                "db_path must be a directory or a qsuite.db file path".into(),
+            ));
+        }
+        let store = Store::open(&cfg.state_dir, cfg.seed_defaults)?;
+        let market_data = DataStore::new(&cfg.data_root);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                cfg,
+                store,
+                db_dir,
+                wake: Notify::new(),
+                cancellation: watch::channel(()).0,
+                sync_lock: Mutex::new(()),
+                market_data,
+                calendar: Mutex::new(CalendarCache::default()),
+                started: Instant::now(),
+            }),
+        })
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    pub fn status(&self) -> Result<ServiceStatus> {
+        let job_counts = self.store().job_counts()?;
+        Ok(ServiceStatus {
+            version: env!("CARGO_PKG_VERSION"),
+            uptime_secs: self.inner.started.elapsed().as_secs(),
+            running_jobs: job_counts[&JobStatus::Running],
+            job_counts,
+            max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
+            pending_maintenance_events: self.store().pending_count()?,
+            qfactor_available: executable_available(&self.inner.cfg.qfactor_bin),
+        })
+    }
+
+    pub fn submit_mining_job(&self, req: SubmitMiningJobRequest) -> Result<Job> {
+        let policy = &req.cost_policy;
+        if policy.pricing_model.trim().is_empty()
+            || policy.max_cost_per_factor <= Decimal::ZERO
+            || policy.window_secs == 0
+            || policy.window_secs > i64::MAX as u64
+            || policy
+                .max_total_cost
+                .is_some_and(|max| max <= Decimal::ZERO)
+        {
+            return Err(JobsError::Invalid(
+                "pricing model and positive cost limits and window are required".into(),
+            ));
+        }
+        let (config, path) = match (&req.config_toml, &req.config_path) {
+            (Some(raw), None) => {
+                let mut config = parse_mining_config(raw)?;
+                config
+                    .get_mut("llm")
+                    .and_then(toml::Value::as_table_mut)
+                    .expect("validated llm table")
+                    .insert(
+                        "model".into(),
+                        toml::Value::String(policy.pricing_model.clone()),
+                    );
+                let normalized = toml::to_string(&config)
+                    .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
+                (Some(normalized), None)
+            }
+            (None, Some(path)) => {
+                let path = std::path::absolute(path)?;
+                read_mining_config(&path)?;
+                (None, Some(path))
+            }
+            _ => {
+                return Err(JobsError::Invalid(
+                    "provide exactly one of config_toml and config_path".into(),
+                ));
+            }
+        };
+        let job = self.store().submit(
+            &self.inner.cfg.state_dir,
+            &req,
+            config.as_deref(),
+            path.as_deref(),
+        )?;
+        self.inner.wake.notify_one();
+        Ok(job)
+    }
+
+    pub fn cancel_job(&self, id: i64) -> Result<Job> {
+        let job = self.store().request_cancel(id)?;
+        self.inner.cancellation.send_replace(());
+        Ok(job)
+    }
+
+    pub fn public_mining_config(&self, job: &Job) -> Option<String> {
+        let mut config = read_mining_config(&job.config_toml_path).ok()?;
+        let llm = config.get_mut("llm")?.as_table_mut()?;
+        llm.insert(
+            "model".into(),
+            toml::Value::String(job.cost_policy.pricing_model.clone()),
+        );
+        if llm.contains_key("api_key") {
+            llm.insert("api_key".into(), toml::Value::String("***".into()));
+        }
+        toml::to_string(&config).ok()
+    }
+
+    pub fn recover_running_jobs(&self) -> Result<usize> {
+        let paths = self.store().recover_running_jobs()?;
+        for path in &paths {
+            let logged = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut file| {
+                    writeln!(file, "[qsuited] Daemon restart: requeued job for recovery")
+                });
+            if let Err(error) = logged {
+                eprintln!(
+                    "qsuited could not log recovery for {}: {error}",
+                    path.display()
+                );
+            }
+        }
+        if !paths.is_empty() {
+            self.inner.wake.notify_one();
+        }
+        Ok(paths.len())
+    }
+
+    pub async fn read_logs(&self, job_id: i64, offset: u64, limit: u64) -> Result<LogChunk> {
+        let job = self.store().execution_state(job_id)?;
+        let mut file = match File::open(job.log_path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LogChunk {
+                    content: String::new(),
+                    offset: 0,
+                    next_offset: 0,
+                    file_size: 0,
+                    eof: true,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let file_size = file.metadata().await?.len();
+        let offset = offset.min(file_size);
+        let length = limit.min(256 * 1024).min(file_size - offset);
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        let mut bytes = Vec::new();
+        if length > 0 {
+            file.take((length + 3).min(file_size - offset))
+                .read_to_end(&mut bytes)
+                .await?;
+            let mut end = (length as usize).min(bytes.len());
+            if let Err(error) = std::str::from_utf8(&bytes[..end])
+                && error.error_len().is_none()
+            {
+                while end < bytes.len() && bytes[end] & 0b1100_0000 == 0b1000_0000 {
+                    end += 1;
+                }
+            }
+            bytes.truncate(end);
+        }
+        let next_offset = offset + bytes.len() as u64;
+        Ok(LogChunk {
+            content: String::from_utf8_lossy(&bytes).into_owned(),
+            offset,
+            next_offset,
+            file_size,
+            eof: next_offset >= file_size,
+        })
+    }
+
+    pub async fn run_scheduler(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let mut tasks = JoinSet::new();
+        let result = loop {
+            if shutting_down(&shutdown) {
+                break Ok(());
+            }
+            while tasks.len() < self.inner.cfg.max_concurrent_jobs && !shutting_down(&shutdown) {
+                match self.store().claim_job() {
+                    Ok(Some(job)) => {
+                        let manager = self.clone();
+                        let shutdown = shutdown.clone();
+                        tasks.spawn(async move { manager.run_job(job, shutdown).await });
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        tasks.abort_all();
+                        while tasks.join_next().await.is_some() {}
+                        return Err(error);
+                    }
+                }
+            }
+            tokio::select! {
+                _ = shutdown_requested(&mut shutdown) => break Ok(()),
+                _ = self.inner.wake.notified() => {}
+                Some(result) = tasks.join_next() => report_task(result),
+            }
+        };
+        while let Some(result) = tasks.join_next().await {
+            report_task(result);
+        }
+        result
+    }
+
+    async fn run_job(&self, claimed: Job, shutdown: watch::Receiver<bool>) {
+        let id = claimed.id;
+        if let Err(error) = self.run_job_inner(claimed, shutdown).await {
+            eprintln!("qsuited job {id}: {error}");
+            if let Err(store_error) = self.store().stop_job(id, Some(&error.to_string())) {
+                eprintln!("qsuited could not update job {id}: {store_error}");
+            }
+        }
+    }
+
+    async fn run_job_inner(&self, claimed: Job, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let mut cancellation = self.inner.cancellation.subscribe();
+        let id = claimed.id;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&claimed.log_path)
+            .await?;
+        loop {
+            let job = self.store().execution_state(id)?;
+            if job.stop_reason.is_some() {
+                return self.store().stop_job(id, None);
+            }
+            if shutting_down(&shutdown) {
+                return Ok(());
+            }
+            let wave = self.wave_command(&job)?;
+            let line = wave.scrub(format!(
+                "[qsuited] {:?} {:?}\n",
+                self.inner.cfg.qfactor_bin, wave.log_args
+            ));
+            log.write_all(line.as_bytes()).await?;
+            let exit = self
+                .run_wave(
+                    &job,
+                    &wave,
+                    &mut log,
+                    shutdown.clone(),
+                    cancellation.clone(),
+                )
+                .await?;
+            let job = self.store().execution_state(id)?;
+            if job.stop_reason.is_some() {
+                return self.store().stop_job(id, None);
+            }
+            if exit.status.success() && !exit.interrupted {
+                self.store().complete_wave(id)?;
+            }
+            if shutting_down(&shutdown) {
+                return Ok(());
+            }
+            if exit.status.success() {
+                continue;
+            }
+            let message = format!("qfactor exited with {}", exit.status);
+            if matches!(exit.status.code(), Some(1 | 2)) {
+                return self.store().stop_job(id, Some(&message));
+            }
+            let failures = self.store().record_failure(id, &message)?;
+            let delays = &self.inner.cfg.retry_backoff_secs;
+            let delay = delays[failures.saturating_sub(1).min((delays.len() - 1) as u64) as usize];
+            log.write_all(format!("[qsuited] {message}; retrying in {delay}s\n").as_bytes())
+                .await?;
+            tokio::select! {
+                _ = sleep(Duration::from_secs(delay)) => {}
+                _ = shutdown_requested(&mut shutdown) => {}
+                _ = self.wait_cancelled(id, &mut cancellation) => {}
+            }
+        }
+    }
+
+    async fn wait_cancelled(&self, id: i64, cancellation: &mut watch::Receiver<()>) -> Result<()> {
+        loop {
+            if self.store().execution_state(id)?.stop_reason.is_some() {
+                return Ok(());
+            }
+            if cancellation.changed().await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn wave_command(&self, job: &Job) -> Result<WaveCommand> {
+        let config = read_mining_config(&job.config_toml_path)?;
+        let llm = &config["llm"];
+        let toml_key = llm.get("api_key").and_then(toml::Value::as_str);
+        let env_key = std::env::var(
+            llm.get("api_key_env")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(DEFAULT_KEY_ENV),
+        )
+        .ok();
+        let cli_key = self
+            .inner
+            .cfg
+            .default_llm_api_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty());
+        let mut args = vec![
+            "--data-root".into(),
+            self.inner.cfg.data_root.clone().into_os_string(),
+            "--db".into(),
+            self.inner.db_dir.clone().into_os_string(),
+            "mine".into(),
+            "--config".into(),
+            job.config_toml_path.clone().into_os_string(),
+            "--model".into(),
+            job.cost_policy.pricing_model.clone().into(),
+            "--json".into(),
+            "--progress-json".into(),
+        ];
+        if let Some(run_id) = job.current_run_id {
+            args.extend(["--resume".into(), run_id.to_string().into()]);
+        }
+        let mut log_args = args.clone();
+        if let Some(key) = cli_key {
+            args.extend(["--api-key".into(), key.into()]);
+            log_args.extend(["--api-key".into(), "***".into()]);
+        }
+        let mut secrets: Vec<_> = [cli_key, toml_key, env_key.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        secrets.dedup();
+        Ok(WaveCommand {
+            args,
+            log_args,
+            secrets,
+        })
+    }
+
+    async fn run_wave(
+        &self,
+        job: &Job,
+        wave: &WaveCommand,
+        log: &mut File,
+        mut shutdown: watch::Receiver<bool>,
+        mut cancellation: watch::Receiver<()>,
+    ) -> Result<WaveExit> {
+        let mut child = Command::new(&self.inner.cfg.qfactor_bin)
+            .args(&wave.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let start = Instant::now();
+        self.store().set_pid(job.id, child.id())?;
+        let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+        let mut bytes = Vec::new();
+        let mut stderr_open = true;
+        let mut exited: Option<(ExitStatus, Instant)> = None;
+        let mut deadline = None;
+        let mut failure = None;
+        let mut signalled = false;
+        let progress: Result<WaveExit> = async {
+            loop {
+                if let Some((status, _)) = exited && !stderr_open {
+                    return failure.take().map_or(Ok(WaveExit { status, interrupted: signalled }), Err);
+                }
+                tokio::select! {
+                    result = stderr.read_until(b'\n', &mut bytes), if stderr_open => {
+                        if result? == 0 {
+                            stderr_open = false;
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&bytes);
+                        let line = wave.scrub(text.to_string());
+                        log.write_all(line.as_bytes()).await?;
+                        if !line.ends_with('\n') {
+                            log.write_all(b"\n").await?;
+                        }
+                        log.flush().await?;
+                        let mut stop = false;
+                        if failure.is_none() {
+                            let at = exited.map(|(_, at)| at).unwrap_or_else(Instant::now);
+                            let active_ms = elapsed_active_ms(job, start, at);
+                            match self.on_progress(job, text.trim(), active_ms) {
+                                Ok(requested) => stop = requested,
+                                Err(error) => failure = Some(error),
+                            }
+                        }
+                        bytes.clear();
+                        if (stop || failure.is_some()) && !signalled && exited.is_none() {
+                            deadline = Some(self.signal_child(&mut child).await);
+                            signalled = true;
+                        }
+                    }
+                    result = child.wait(), if exited.is_none() => {
+                        let status = result?;
+                        let at = Instant::now();
+                        exited = Some((status, at));
+                        deadline = Some(at + Duration::from_millis(250));
+                    }
+                    _ = shutdown_requested(&mut shutdown), if !signalled && exited.is_none() => {
+                        deadline = Some(self.signal_child(&mut child).await);
+                        signalled = true;
+                    }
+                    result = self.wait_cancelled(job.id, &mut cancellation), if !signalled && exited.is_none() => {
+                        result?;
+                        deadline = Some(self.signal_child(&mut child).await);
+                        signalled = true;
+                    }
+                    _ = wait_deadline(deadline), if deadline.is_some() => {
+                        if exited.is_some() {
+                            stderr_open = false;
+                        } else {
+                            child.kill().await?;
+                        }
+                        deadline = None;
+                    }
+                }
+            }
+        }.await;
+        if progress.is_err() && exited.is_none() {
+            self.terminate_child(&mut child).await;
+        }
+        let active_ms = elapsed_active_ms(
+            job,
+            start,
+            exited.map(|(_, at)| at).unwrap_or_else(Instant::now),
+        );
+        self.store().finish_child(job.id, active_ms)?;
+        progress
+    }
+
+    async fn signal_child(&self, child: &mut Child) -> Instant {
+        if let Some(pid) = child.id() {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        Instant::now() + Duration::from_secs(self.inner.cfg.cancel_grace_secs)
+    }
+
+    async fn terminate_child(&self, child: &mut Child) {
+        let deadline = self.signal_child(child).await;
+        if !matches!(
+            tokio::time::timeout_at(deadline, child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            let _ = child.kill().await;
+        }
+    }
+
+    fn on_progress(&self, job: &Job, text: &str, active_ms: u64) -> Result<bool> {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            return Ok(false);
+        };
+        if !matches!(
+            value.get("event").and_then(serde_json::Value::as_str),
+            Some("run_started" | "round_completed")
+        ) {
+            return Ok(false);
+        }
+        match serde_json::from_value(value)
+            .map_err(|_| JobsError::Invalid("invalid qfactor progress event".into()))?
+        {
+            Progress::RunStarted { run_id, model } => {
+                if model.is_some_and(|model| model != job.cost_policy.pricing_model) {
+                    return Err(JobsError::Invalid(
+                        "qfactor reported an unexpected model".into(),
+                    ));
+                }
+                self.store().set_run(job.id, run_id)?;
+            }
+            Progress::RoundCompleted(round) => {
+                let mut metrics = RoundMetrics {
+                    id: 0,
+                    job_id: job.id,
+                    wave_no: job.waves_completed + 1,
+                    run_id: round.run_id,
+                    round_no: round.round_no,
+                    recorded_at: timestamp(round.timestamp),
+                    generated: round.generated,
+                    accepted: round.accepted,
+                    gate1_failed: round.gate1_failed,
+                    gate2_dup: round.gate2_dup,
+                    hash_dup: round.hash_dup,
+                    rejected_syntax: round.rejected_syntax,
+                    input_cache_hit_tokens: round.input_cache_hit_tokens,
+                    input_cache_miss_tokens: round.input_cache_miss_tokens,
+                    output_tokens: round.output_tokens,
+                    pricing_tier: String::new(),
+                    round_cost: Decimal::ZERO,
+                    currency: job.currency.clone(),
+                    active_ms,
+                    timing: round.timing,
+                };
+                let holiday = self.is_cn_holiday(round.timestamp);
+                let stop = self
+                    .store()
+                    .record_round(&mut metrics, |schedule, metrics| {
+                        price_round(schedule, metrics, round.timestamp, holiday)
+                    })?;
+                return Ok(stop.is_some());
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_cn_holiday(&self, time: DateTime<Utc>) -> bool {
+        let cn_offset = FixedOffset::east_opt(8 * 3600).expect("China standard time");
+        let cn_date = time.with_timezone(&cn_offset).date_naive();
+        let Ok(date) = TradeDate::from_days_since_epoch(cn_date.to_epoch_days()) else {
+            return false;
+        };
+        let modified = self
+            .inner
+            .market_data
+            .manifest_path()
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        let mut cache = self.inner.calendar.lock().expect("holiday calendar mutex");
+        if cache.manifest_modified != modified {
+            cache.calendar = self.inner.market_data.read_trading_calendar().ok();
+            cache.manifest_modified = modified;
+        }
+        cache.calendar.as_ref().is_some_and(|calendar| {
+            date >= calendar.first() && date <= calendar.last() && !calendar.contains(date)
+        })
+    }
+
+    pub async fn sync_pricing_source(&self, id: i64) -> Result<MaintenanceEvent> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let cfg = manager.store().parser_settings()?.ok_or_else(|| {
+                JobsError::Conflict("pricing parser LLM is not configured".into())
+            })?;
+            let provider = OpenAiCompatClient::with_api_key(
+                LlmConfig {
+                    model: cfg.model,
+                    endpoint: cfg.endpoint,
+                    timeout_secs: FETCH_TIMEOUT_SECS,
+                    max_retries: 0,
+                    ..LlmConfig::default()
+                },
+                cfg.api_key,
+            )
+            .map_err(|error| JobsError::External(error.to_string()))?;
+            manager.sync_pricing_source_with_fetcher(id, fetch_url_text, &provider)
+        })
+        .await
+        .map_err(|error| JobsError::External(error.to_string()))?
+    }
+
+    pub fn sync_pricing_source_with_fetcher(
+        &self,
+        id: i64,
+        fetch: impl FnOnce(&str, u64) -> std::result::Result<String, PricingError>,
+        provider: &dyn LlmProvider,
+    ) -> Result<MaintenanceEvent> {
+        let _sync = self.inner.sync_lock.lock().expect("pricing sync mutex");
+        let source = self.store().get_source(id)?;
+        let schedules = fetch(&source.input.url, FETCH_TIMEOUT_SECS)
+            .and_then(|page| parse_pricing_with_llm(provider, &page, &source.input.url));
+        match schedules {
+            Ok(schedules) => self.store().record_check(&source, schedules),
+            Err(error) => {
+                self.store().sync_error(&source, &error.to_string())?;
+                Err(error.into())
+            }
+        }
+    }
+
+    pub async fn run_pricing_checker(&self, mut shutdown: watch::Receiver<bool>) {
+        let period = Duration::from_secs(60);
+        let mut ticks = tokio::time::interval_at(Instant::now() + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown_requested(&mut shutdown) => return,
+                _ = ticks.tick() => {}
+            }
+            if !matches!(self.store().parser_settings(), Ok(Some(_))) {
+                continue;
+            }
+            match self.store().list_sources() {
+                Ok(sources) => {
+                    for source in sources {
+                        let due = source
+                            .last_checked_at
+                            .as_deref()
+                            .and_then(|value| value.parse::<DateTime<Utc>>().ok())
+                            .is_none_or(|checked| {
+                                (Utc::now() - checked).num_seconds().max(0) as u64
+                                    >= source.input.sync_interval_secs
+                            });
+                        if shutting_down(&shutdown) {
+                            return;
+                        }
+                        if source.input.auto_sync_enabled
+                            && due
+                            && let Err(error) = self.sync_pricing_source(source.id).await
+                        {
+                            eprintln!("qsuited pricing source {}: {error}", source.id);
+                        }
+                    }
+                }
+                Err(error) => eprintln!("qsuited could not list pricing sources: {error}"),
+            }
+        }
+    }
+}
+
+fn price_round(
+    schedule: &ModelPriceSchedule,
+    round: &mut RoundMetrics,
+    time: DateTime<Utc>,
+    holiday: bool,
+) -> Result<()> {
+    let (tier, rates) = select_rates(schedule, time, holiday);
+    round.round_cost = checked_calculate_cost(
+        rates,
+        round.input_cache_hit_tokens,
+        round.input_cache_miss_tokens,
+        round.output_tokens,
+    )
+    .ok_or_else(|| JobsError::Invalid("round cost exceeds Decimal range".into()))?;
+    round.pricing_tier = tier.into();
+    Ok(())
+}
+
+fn shutting_down(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+fn report_task(result: std::result::Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        eprintln!("qsuited scheduler task: {error}");
+    }
+}
+
+fn elapsed_active_ms(job: &Job, start: Instant, end: Instant) -> u64 {
+    job.active_ms
+        .saturating_add(u64::try_from((end - start).as_millis()).unwrap_or(u64::MAX))
+}
+
+async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stopping| *stopping).await;
+}
+
+async fn wait_deadline(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        sleep_until(deadline).await;
+    }
+}
+
+fn parse_mining_config(raw: &str) -> Result<toml::Table> {
+    let config: toml::Table =
+        toml::from_str(raw).map_err(|_| JobsError::Invalid("invalid mining TOML".into()))?;
+    if !config.get("llm").is_some_and(toml::Value::is_table) {
+        return Err(JobsError::Invalid(
+            "mining TOML requires an [llm] table".into(),
+        ));
+    }
+    Ok(config)
+}
+
+fn read_mining_config(path: &Path) -> Result<toml::Table> {
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        JobsError::Invalid(format!(
+            "cannot read mining config {}: {error}",
+            path.display()
+        ))
+    })?;
+    parse_mining_config(&raw)
+}
+
+fn executable_available(bin: &Path) -> bool {
+    fn executable(path: &Path) -> bool {
+        let Ok(meta) = path.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        meta.is_file()
+    }
+    if bin.components().count() > 1 {
+        executable(bin)
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(bin))))
+    }
+}
