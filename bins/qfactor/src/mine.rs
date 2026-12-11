@@ -120,14 +120,14 @@ pub(super) fn run(
     let orchestrator =
         MineOrchestrator::new(data_store, factor_store, config, raw, stop_flag.clone());
     if args.dry_run {
-        let prompt = orchestrator.build_dry_run_prompt()?;
+        let (system, user) = orchestrator.build_dry_run_prompt()?;
         if args.json {
-            report::json(out, &json!({"system": prompt.system, "user": prompt.user}))?;
+            report::json(out, &json!({"system": system, "user": user}))?;
         } else {
             writeln!(
                 out,
                 "=== SYSTEM PROMPT ===\n{}\n\n=== USER PROMPT ===\n{}",
-                prompt.system, prompt.user
+                system, user
             )?;
         }
         return Ok(());

@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     io,
     path::PathBuf,
     sync::{
@@ -15,10 +15,7 @@ use qsuite_eval::{
     PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
 use qsuite_factor::{AstComplexity, BuiltinField, ExprKind, FactorSpec, Op, check_factor};
-use qsuite_factor_store::{
-    CreateFactorInput, FactorRecord, FactorSource, FactorStatus, FactorStore, MiningOutcome,
-    UpdateStatusInput,
-};
+use qsuite_factor_store::{FactorRecord, FactorSource, FactorStatus, FactorStore, MiningOutcome};
 use qsuite_store::DataStore;
 use serde_json::json;
 
@@ -158,7 +155,7 @@ const FORMULA: &str =
 fn candidate_responses_accept_json_fences_and_prose() {
     let json = serde_json::json!({"candidates": [
         {"hypothesis": "Relative price", "expr_toml": FORMULA},
-        {"hypothesis": "Variant", "expr_toml": FORMULA, "parent_refs": ["F001"]},
+        {"name": "price_variant", "hypothesis": "Variant", "expr_toml": FORMULA, "parent_refs": ["F001"]},
     ]});
     for raw in [
         json.to_string(),
@@ -171,7 +168,12 @@ fn candidate_responses_accept_json_fences_and_prose() {
         assert_eq!(candidates[0].hypothesis, "Relative price");
         assert_eq!(candidates[0].expr_toml, FORMULA);
         assert!(candidates[0].parent_refs.is_empty());
+        assert_eq!(candidates[0].name, None);
+        assert_eq!(candidates[1].name.as_deref(), Some("price_variant"));
         assert_eq!(candidates[1].parent_refs, ["F001"]);
+        let serialized = serde_json::to_value(&candidates[0]).unwrap();
+        assert!(serialized.get("name").is_none());
+        assert!(serialized.get("parent_refs").is_none());
     }
     assert!(
         parse_candidates_response(r#"{"candidates":[]}"#)
@@ -217,30 +219,6 @@ fn malformed_candidate_response_reports_parse_error_with_tail() {
     ));
 }
 
-#[test]
-fn repair_responses_require_nonempty_expr_toml() {
-    let json = serde_json::json!({"expr_toml": FORMULA});
-    for raw in [
-        json.to_string(),
-        format!("```json\n{json}\n```"),
-        format!("Repaired formula: {json}\nEnd of response."),
-    ] {
-        assert_eq!(parse_repair_response(&raw).unwrap(), FORMULA);
-    }
-    for raw in [
-        r#"{"expr_toml": "#,
-        r#"{"expr_toml":7}"#,
-        r#"{"expr_toml":" \t "}"#,
-        r#"["not an object"]"#,
-        "{}",
-    ] {
-        assert!(matches!(
-            parse_repair_response(raw),
-            Err(LlmError::Parse(_))
-        ));
-    }
-}
-
 #[derive(Default)]
 struct MockProvider {
     replies: RefCell<VecDeque<Result<CompletionResponse, LlmError>>>,
@@ -271,12 +249,9 @@ impl LlmProvider for MockProvider {
         self.replies
             .borrow_mut()
             .pop_front()
-            .expect("unexpected repair call")
+            .expect("unexpected provider call")
     }
 }
-
-const BROKEN_SYNTAX: &str = "[steps";
-const BROKEN_TYPE: &str = "[steps]\noutput = 'ts_delay(close, open)'";
 
 fn usage(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
     TokenUsage {
@@ -287,123 +262,29 @@ fn usage(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
     }
 }
 
-fn repair_reply(expr_toml: &str, usage: TokenUsage) -> CompletionResponse {
-    CompletionResponse {
-        content: serde_json::json!({"expr_toml": expr_toml}).to_string(),
-        usage,
-    }
-}
-
 #[test]
-fn valid_candidate_does_not_call_provider() {
-    let provider = MockProvider::default();
-    let result = check_with_auto_repair(&provider, "system prompt", FORMULA, 2).unwrap();
-    assert_eq!(result.spec, FactorSpec::parse_toml(FORMULA).unwrap());
-    assert_eq!(result.checked.spec, result.spec);
-    assert_eq!(result.expr_toml, FORMULA);
-    assert_eq!(result.repair_count, 0);
-    assert_eq!(result.usage, TokenUsage::default());
-}
-
-#[test]
-fn syntax_and_type_errors_can_be_repaired() {
-    for broken in [BROKEN_SYNTAX, BROKEN_TYPE] {
-        let provider = MockProvider::new([Ok(repair_reply(FORMULA, usage(7, 3)))]);
-        let result = check_with_auto_repair(&provider, "system prompt", broken, 1).unwrap();
-        assert_eq!(result.expr_toml, FORMULA);
-        assert_eq!(result.repair_count, 1);
-        assert_eq!(result.usage, usage(7, 3));
-        assert_eq!(result.usage.total(), 10);
-        let prompts = provider.prompts.borrow();
-        let (_, input) = prompts[0].split_once('\n').unwrap();
-        let input: serde_json::Value = serde_json::from_str(input).unwrap();
-        assert_eq!(input["expr_toml"], broken);
-        assert!(
-            input["error"]
-                .as_str()
-                .is_some_and(|error| !error.is_empty())
-        );
-    }
-}
-
-#[test]
-fn exhausted_repairs_report_final_error_and_total_usage() {
-    let provider = MockProvider::new([
-        Ok(repair_reply(BROKEN_SYNTAX, usage(7, 3))),
-        Ok(repair_reply(BROKEN_TYPE, usage(11, 5))),
-    ]);
-    let result = check_with_auto_repair(&provider, "system prompt", BROKEN_TYPE, 2);
-    let Err(CheckOrRepairFailure::TypeError {
-        message,
-        repair_count,
-        usage: tokens,
-    }) = result
-    else {
-        panic!("expected final type error, got {result:?}");
-    };
-    assert!(!message.is_empty());
-    assert_eq!(repair_count, 2);
-    assert_eq!(tokens, usage(18, 8));
+fn legacy_provider_can_complete_a_message_history() {
+    let provider = MockProvider::new([Ok(CompletionResponse {
+        content: "next answer".into(),
+        usage: usage(12, 3),
+    })]);
+    let completion = provider
+        .complete_messages(&[
+            ChatMessage::system("system prompt"),
+            ChatMessage::user("first question"),
+            ChatMessage::assistant("first answer"),
+            ChatMessage::user("next question"),
+        ])
+        .unwrap();
+    assert_eq!(completion.content, "next answer");
     let prompts = provider.prompts.borrow();
-    let (_, input) = prompts[1].split_once('\n').unwrap();
-    let input: serde_json::Value = serde_json::from_str(input).unwrap();
-    assert_eq!(input["expr_toml"], BROKEN_SYNTAX);
-
-    let result =
-        check_with_auto_repair(&MockProvider::default(), "system prompt", BROKEN_SYNTAX, 0);
-    assert!(matches!(
-        result,
-        Err(CheckOrRepairFailure::ParseError {
-            repair_count: 0,
-            usage: TokenUsage {
-                prompt_tokens: 0,
-                completion_tokens: 0,
-                cached_tokens: 0,
-                prompt_cache_miss_tokens: None,
-            },
-            ..
-        })
-    ));
-}
-
-#[test]
-fn unsuccessful_repair_keeps_previous_count_and_accounts_for_received_tokens() {
-    let provider = MockProvider::new([
-        Ok(repair_reply(BROKEN_TYPE, usage(7, 3))),
-        Ok(CompletionResponse {
-            content: "no JSON object".into(),
-            usage: usage(11, 5),
-        }),
-    ]);
-    let result = check_with_auto_repair(&provider, "system prompt", BROKEN_SYNTAX, 3);
-    let Err(CheckOrRepairFailure::ParseError {
-        repair_count,
-        usage: tokens,
-        ..
-    }) = result
-    else {
-        panic!("expected repair response parse error, got {result:?}");
-    };
-    assert_eq!(repair_count, 1);
-    assert_eq!(tokens, usage(18, 8));
-    assert_eq!(provider.prompts.borrow().len(), 2);
-
-    let provider = MockProvider::new([
-        Ok(repair_reply(BROKEN_TYPE, usage(7, 3))),
-        Err(LlmError::Http("unavailable".into())),
-    ]);
-    let result = check_with_auto_repair(&provider, "system prompt", BROKEN_SYNTAX, 3);
-    let Err(CheckOrRepairFailure::TypeError {
-        message,
-        repair_count,
-        usage: tokens,
-    }) = result
-    else {
-        panic!("expected type error with repair request failure, got {result:?}");
-    };
-    assert!(message.contains("unavailable"));
-    assert_eq!(repair_count, 1);
-    assert_eq!(tokens, usage(7, 3));
+    let prompt = &prompts[0];
+    let mut previous = 0;
+    for text in ["first question", "first answer", "next question"] {
+        let offset = prompt.find(text).unwrap();
+        assert!(offset >= previous);
+        previous = offset;
+    }
 }
 
 #[test]
@@ -536,163 +417,88 @@ fn failed_gate1(coverage_ratio: f64, positive_period_ratio: f64) -> Gate1Verdict
 }
 
 #[test]
-fn prompts_expose_only_anonymized_library_and_feedback() {
-    let cfg = LlmConfig {
-        endpoint: "/Volumes/TI600".into(),
-        model: "csi1000_small_cap".into(),
-        ..LlmConfig::default()
+fn library_coverage_counts_unique_accepted_factors_and_keeps_zeroes() {
+    let first = FactorRecord {
+        expr_toml: "[steps]\nfirst = 'abs(close - close)'\noutput = 'abs(first)'".into(),
+        ..factor_record(42, FactorStatus::Accepted)
     };
-    let library = AnonymizedLibrary::build(&[factor_record(864_209, FactorStatus::Accepted)], 1);
-    let feedback = SanitizedFeedback {
-        round: 1,
-        items: vec![
-            SanitizedAttemptFeedback::from_gate1(
-                FORMULA.into(),
-                &failed_gate1(0.9123456, 0.6123456),
-            ),
-            SanitizedAttemptFeedback::from_gate2_dup(
-                FORMULA.into(),
-                Some("F001".into()),
-                0.8734567,
-            ),
-        ],
+    let second = FactorRecord {
+        expr_toml: "[steps]\noutput = 'abs(open - limit_up)'".into(),
+        ..factor_record(43, FactorStatus::Accepted)
     };
-    let prompts = PromptBundle {
-        system: build_system_prompt(&cfg, &Gate0Config::default()),
-        user: build_user_prompt(3, &library, std::slice::from_ref(&feedback)),
-    };
-    for prompt in [&prompts.system, &prompts.user] {
-        for forbidden in [
-            "csi1000_small_cap",
-            "000300.SH",
-            "2018-01-01",
-            "/Volumes/TI600",
-            "沪深300",
-            "涨跌停",
-            "limit_up",
-            "limit_down",
-            "has_price_limit",
-            "is_st",
-            "China",
-            "A-share",
-            "CSI300",
-            "CSI500",
-            "CSI1000",
-            "中证",
-            "申万",
-            "ST",
-            "2019-02-03",
-            "864209",
-            "739102",
-            "private-expression-hash",
-            "private-status-note",
-            "0.9123456",
-            "0.6123456",
-            "0.7654321",
-            "0.8734567",
-        ] {
-            assert!(!prompt.contains(forbidden), "leaked {forbidden:?}");
-        }
-    }
-    let (library_json, feedback_json) = prompts
-        .user
-        .split_once("\n\nRecent feedback (JSON):\n")
-        .unwrap();
-    assert!(library_json.contains("Propose 3 diverse, novel candidate factors"));
-    let (_, entries) = library_json.split_once(":\n").unwrap();
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(entries).unwrap(),
-        serde_json::json!([{"alias": "F001", "expr_toml": FORMULA}]),
-    );
-    assert_eq!(
-        serde_json::from_str::<Vec<SanitizedFeedback>>(feedback_json).unwrap(),
-        vec![feedback]
-    );
-    let empty_prompt = build_user_prompt(1, &AnonymizedLibrary::default(), &[]);
-    assert!(empty_prompt.ends_with("\n[]"));
-    assert!(!empty_prompt.contains("feedback"));
-}
-
-#[test]
-fn aliases_resolve_in_both_directions_and_limit_counts_unique_accepted_records() {
-    let first = factor_record(42, FactorStatus::Accepted);
     let records = [
-        factor_record(1, FactorStatus::Rejected),
         first.clone(),
         first,
-        factor_record(19, FactorStatus::Accepted),
-        factor_record(83, FactorStatus::Accepted),
+        second,
+        factor_record(44, FactorStatus::Rejected),
     ];
-    let library = AnonymizedLibrary::build(&records, 2);
-    assert_eq!(library.entries().len(), 2);
-    for (index, (alias, id)) in [("F001", 42), ("F002", 19)].into_iter().enumerate() {
-        assert_eq!(library.resolve_alias(alias), Some(id));
-        assert_eq!(library.alias_for_id(id), Some(alias));
-        assert_eq!(library.entries()[index].alias, alias);
-    }
-    assert_eq!(library.resolve_alias("F003"), None);
-    assert_eq!(library.alias_for_id(1), None);
-    assert_eq!(library.alias_for_id(83), None);
-    assert!(AnonymizedLibrary::build(&records, 0).entries().is_empty());
+    let filtered = LibraryCoverageStats::build(&records, true);
+    assert_eq!(filtered.accepted_count, 2);
+    assert_eq!(filtered.field_usage["close"], 1);
+    assert_eq!(filtered.field_usage["open"], 1);
+    assert_eq!(filtered.field_usage["volume"], 0);
+    assert!(!filtered.field_usage.contains_key("limit_up"));
+    assert_eq!(filtered.operator_usage["abs"], 2);
+    assert_eq!(filtered.operator_usage["ts_delay"], 0);
+    assert_eq!(filtered.operator_usage.len(), Op::ALL.len() - 1);
+    assert!(!filtered.operator_usage.contains_key(Op::Pos.func_name()));
+
+    let all = LibraryCoverageStats::build(&records, false);
+    assert_eq!(all.field_usage["limit_up"], 1);
+    assert_eq!(all.field_usage["is_st"], 0);
+    assert_eq!(all.field_usage.len(), BuiltinField::ALL.len());
+    assert_eq!(all.operator_usage, filtered.operator_usage);
 }
 
 #[test]
-fn sampled_library_keeps_pins_and_recent_factors_and_rotates_the_rest() {
-    let mut records: Vec<_> = (1..=30)
-        .rev()
-        .map(|id| factor_record(id, FactorStatus::Accepted))
-        .collect();
-    records.push(factor_record(2, FactorStatus::Accepted));
-    records.push(factor_record(31, FactorStatus::Rejected));
-    let sample = |seed| {
-        let library = AnonymizedLibrary::build_sampled(&records, 8, &[2, 2, 31, 99], seed);
-        library
-            .entries()
-            .iter()
-            .map(|entry| library.resolve_alias(&entry.alias).unwrap())
-            .collect::<Vec<_>>()
-    };
-    let first = sample(Some(17));
-    assert_eq!(first.len(), 8);
-    assert!(first.is_sorted());
-    for id in [2, 29, 30] {
-        assert!(first.contains(&id));
+fn opening_prompt_includes_optional_guidance_and_coverage_without_factor_metadata() {
+    let coverage = LibraryCoverageStats::build(&[factor_record(42, FactorStatus::Accepted)], true);
+    let plain = build_opening_user_prompt(3, Some("   "), &coverage, &[]);
+    let guided = build_opening_user_prompt(3, Some("  Explore price trends.  "), &coverage, &[]);
+    let (opening, stats) = plain.split_once("\n\nLibrary coverage stats (accepted_count and number of accepted factors using each allowed field / operator):\n").unwrap();
+    assert_eq!(
+        opening,
+        "Propose 3 diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other."
+    );
+    assert_eq!(
+        serde_json::from_str::<LibraryCoverageStats>(stats).unwrap(),
+        coverage
+    );
+    assert!(guided.contains("\n\nTask guidance:\nExplore price trends.\n\nLibrary coverage stats"));
+    for private in [
+        "csi1000_small_cap",
+        "000300.SH",
+        "private-expression-hash",
+        "private-status-note",
+        "2018-01-01",
+        "limit_up",
+        "is_st",
+        "expr_toml",
+    ] {
+        assert!(!guided.contains(private), "leaked {private}");
     }
-    assert_eq!(first, sample(Some(17)));
-    assert_ne!(first, sample(Some(18)));
-    assert_eq!(sample(None), [2, 24, 25, 26, 27, 28, 29, 30]);
-    let all = AnonymizedLibrary::build_sampled(&records, 30, &[2], Some(17));
-    assert_eq!(all.resolve_alias("F001"), Some(30));
-    assert_eq!(all.resolve_alias("F030"), Some(1));
 }
 
 #[test]
-fn exploration_hints_rotate_and_reference_only_allowed_fields() {
-    let cfg = LlmConfig {
-        exclude_market_specific_fields: true,
-        ..LlmConfig::default()
-    };
-    let mut hints = HashSet::new();
-    for seed in 0..6 {
-        let hint = build_exploration_hint(&cfg, seed).unwrap();
-        for field in ["limit_up", "limit_down", "has_price_limit", "is_st"] {
-            assert!(!hint.contains(field), "{hint}");
-        }
-        let (_, fields) = hint
-            .strip_suffix('.')
-            .unwrap()
-            .split_once(" using ")
-            .unwrap();
-        for name in fields.split(", ") {
-            let field = BuiltinField::from_ident(name).unwrap();
-            assert!(firewall::allowed_fields(true).any(|allowed| allowed == field));
-        }
-        assert_eq!(
-            build_exploration_hint(&cfg, seed + 6).as_deref(),
-            Some(hint.as_str())
-        );
-        assert!(hints.insert(hint));
-    }
+fn llm_extra_prompt_is_optional_and_legacy_mining_fields_still_parse() {
+    let legacy = CONFIG.replace(
+        "[eval]",
+        "library_sample_limit = 2\nfeedback_window_rounds = 1\nmax_repairs = 8\n[eval]",
+    );
+    let config = MineConfig::parse_toml(&legacy).unwrap();
+    assert_eq!(config.llm.extra_prompt, None);
+    assert_eq!(config.llm.library_sample_limit, 2);
+    assert_eq!(config.llm.feedback_window_rounds, 1);
+    assert_eq!(config.llm.max_repairs, 8);
+    assert!(!toml::to_string(&config).unwrap().contains("extra_prompt"));
+
+    let guided = legacy.replace("[eval]", "extra_prompt = 'Explore price trends.'\n[eval]");
+    let guided = MineConfig::parse_toml(&guided).unwrap();
+    assert_eq!(
+        guided.llm.extra_prompt.as_deref(),
+        Some("Explore price trends.")
+    );
+    assert_ne!(config.config_hash(), guided.config_hash());
 }
 
 #[test]
@@ -749,7 +555,7 @@ fn system_prompt_lists_supported_fields_functions_and_limits() {
     }
     assert!(filtered.contains("max_ast_nodes = 21, max_ast_depth = 7, max_params = 4"));
     assert!(filtered.contains(
-        r#"{"candidates": [{"hypothesis": "...", "expr_toml": "...", "parent_refs": ["F001"]}]}"#
+        r#"{"candidates": [{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}]}"#
     ));
 }
 
@@ -765,7 +571,7 @@ fn system_prompt_toml_example_parses_and_type_checks() {
 }
 
 #[test]
-fn feedback_buckets_and_truncates_gate_outcomes() {
+fn feedback_buckets_gate_outcomes_and_caps_unicode_previews() {
     let raw = "股".repeat(181);
     for (ratio, expected) in [
         (0.49, "low"),
@@ -773,70 +579,48 @@ fn feedback_buckets_and_truncates_gate_outcomes() {
         (0.95, "high"),
         (f64::NAN, "low"),
     ] {
-        let quality =
-            SanitizedAttemptFeedback::from_gate1(raw.clone(), &failed_gate1(ratio, ratio));
-        assert_eq!(quality.expr_preview, "股".repeat(180));
+        let quality = SanitizedOutcome::from_gate1(&failed_gate1(ratio, ratio));
         assert_eq!(
-            quality.outcome,
+            quality,
             SanitizedOutcome::QualityFailed {
-                coverage_bucket: expected,
-                stability_bucket: expected,
-                failures: vec![Gate1Failure::WeakRankIc],
+                coverage: expected,
+                stability: expected,
+                failed_checks: vec![Gate1Failure::WeakRankIc],
             }
         );
     }
     for (corr, expected) in [(0.69, "low"), (0.70, "medium"), (0.85, "high")] {
-        let duplicate = SanitizedAttemptFeedback::from_gate2_dup(raw.clone(), None, corr);
-        assert_eq!(duplicate.expr_preview, "股".repeat(180));
+        let duplicate = RoundFeedbackItem {
+            candidate_index: 2,
+            outcome: SanitizedOutcome::from_gate2_dup(raw.clone(), corr),
+        };
+        let mut wire = serde_json::to_value(duplicate).unwrap();
         assert_eq!(
-            duplicate.outcome,
-            SanitizedOutcome::CorrelatedDuplicate {
-                conflict_alias: None,
-                corr_bucket: expected,
-            }
+            wire,
+            json!({"candidate_index": 2, "outcome": {
+                "kind": "too_correlated", "details": {
+                    "conflict_expr_preview": "股".repeat(180), "correlation": expected,
+                },
+            }})
         );
+        wire["outcome"]["details"]["conflict_expr_preview"] = json!(raw);
+        let decoded: RoundFeedbackItem = serde_json::from_value(wire.clone()).unwrap();
+        assert!(
+            matches!(decoded.outcome, SanitizedOutcome::TooCorrelated { conflict_expr_preview, .. } if conflict_expr_preview.chars().count() == 180)
+        );
+        wire["abs_corr"] = json!(corr);
+        assert!(serde_json::from_value::<RoundFeedbackItem>(wire).is_err());
     }
-}
-
-#[test]
-fn feedback_wire_format_limits_previews_and_rejects_raw_metric_fields() {
-    let attempt = SanitizedAttemptFeedback {
-        expr_preview: "x".repeat(181),
-        outcome: SanitizedOutcome::DuplicateHash,
-    };
-    let mut json = serde_json::to_value(attempt).unwrap();
-    assert_eq!(json["expr_preview"], "x".repeat(180));
-    json["expr_preview"] = serde_json::json!("x".repeat(190));
-    let decoded: SanitizedAttemptFeedback = serde_json::from_value(json.clone()).unwrap();
-    assert_eq!(decoded.expr_preview.len(), 180);
-    json["coverage_ratio"] = serde_json::json!(0.8765);
-    assert!(serde_json::from_value::<SanitizedAttemptFeedback>(json).is_err());
     for outcome in [
-        r#"{"kind":"quality_failed","details":{"coverage_bucket":"0.8765","stability_bucket":"low","failures":[]}}"#,
-        r#"{"kind":"correlated_duplicate","details":{"corr_bucket":"high","abs_corr":0.8765}}"#,
-        r#"{"kind":"duplicate_hash","expr_hash":"private-hash"}"#,
+        r#"{"kind":"quality_failed","details":{"coverage":"0.8765","stability":"low","failed_checks":[]}}"#,
+        r#"{"kind":"too_correlated","details":{"conflict_expr_preview":"x","correlation":"high","abs_corr":0.8765}}"#,
+        r#"{"kind":"accepted","expr_hash":"private-hash"}"#,
     ] {
         assert!(
             serde_json::from_str::<SanitizedOutcome>(outcome).is_err(),
             "{outcome}"
         );
     }
-}
-
-#[test]
-fn repair_prompt_preserves_input_as_json_and_requests_one_formula() {
-    let broken = "[steps]\noutput = \"bad(close)\"";
-    let error = "unknown function 'bad'\nat byte 0";
-    let prompt = build_repair_prompt(broken, error);
-    let (instruction, payload) = prompt.split_once('\n').unwrap();
-    assert!(instruction.contains(r#"Return only {"expr_toml": "..."}"#));
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(payload).unwrap(),
-        serde_json::json!({
-            "expr_toml": broken,
-            "error": error,
-        })
-    );
 }
 
 #[test]
@@ -1258,36 +1042,6 @@ impl MiningFixture {
             .unwrap();
         fixture
     }
-
-    fn accept(&self, expr_toml: &str, eval: &qsuite_eval::EvalConfig) -> FactorRecord {
-        let record = self
-            .store
-            .create_factor(CreateFactorInput {
-                expr_toml,
-                name: None,
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-            })
-            .unwrap();
-        let spec = FactorSpec::parse_toml(expr_toml).unwrap();
-        let report = qsuite_eval::EvalContext::load(&self.data, eval, 0)
-            .unwrap()
-            .evaluate(&spec, eval)
-            .unwrap();
-        self.store
-            .save_factor_eval(&record.id.to_string(), &report)
-            .unwrap();
-        self.store
-            .update_factor_status(UpdateStatusInput {
-                target: &record.id.to_string(),
-                new_status: FactorStatus::Accepted,
-                status_note: None,
-                name: None,
-                description: None,
-            })
-            .unwrap()
-    }
 }
 
 impl Drop for MiningFixture {
@@ -1342,7 +1096,7 @@ fn mining_provider(cfg: &MineConfig, batches: &[&[&str]]) -> MockProvider {
 }
 
 #[test]
-fn mining_warm_starts_the_next_wave_with_sanitized_feedback_and_avoid_list() {
+fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
     let fixture = MiningFixture::new();
     let mut config = MineConfig::parse_toml(WAVE_CONFIG).unwrap();
     config.budget.max_rounds = 1;
@@ -1360,32 +1114,23 @@ fn mining_warm_starts_the_next_wave_with_sanitized_feedback_and_avoid_list() {
     let attempts = fixture.store.list_mining_attempts(first.run_id).unwrap();
     assert_eq!(attempts[0].outcome, MiningOutcome::Gate1Failed);
 
-    let dry_run = miner.build_dry_run_prompt().unwrap().user;
-    assert!(dry_run.contains("Exploration focus for this wave:"));
+    let (_, dry_run) = miner.build_dry_run_prompt().unwrap();
     assert!(dry_run.contains("Previously rejected or frequently duplicated expressions"));
     let second = miner.run(&second_provider, None, None).unwrap();
     assert_ne!(second.run_id, first.run_id);
     assert_eq!(second.rounds_completed, 1);
     let prompts = second_provider.prompts.borrow();
     let prompt = &prompts[0];
-    let (prefix, feedback) = prompt.split_once("\n\nRecent feedback (JSON):\n").unwrap();
-    let (opening, avoid) = prefix
-        .split_once("\n\nPreviously rejected or frequently duplicated expressions (do NOT repeat these or trivial parameter tweaks):\n")
-        .unwrap();
-    assert!(opening.contains("Anonymized factor library"));
-    assert!(opening.contains("Exploration focus for this wave:"));
+    let (opening, avoid) = prompt.split_once(
+        "\n\nPreviously rejected or frequently duplicated expressions (do NOT repeat these or trivial parameter tweaks):\n",
+    ).unwrap();
+    assert!(opening.contains("Library coverage stats"));
+    assert!(!prompt.contains("Round 1 evaluation results"));
     let avoid = serde_json::from_str::<Vec<SanitizedAvoidEntry>>(avoid).unwrap();
     assert_eq!(avoid.len(), 1);
     assert_eq!(avoid[0].reason, "gate1_failed");
     assert!(avoid[0].expr_preview.contains("-to_raw_number(volume)"));
     assert_eq!(avoid[0].repeat_count, 0);
-    let feedback = serde_json::from_str::<Vec<SanitizedFeedback>>(feedback).unwrap();
-    assert_eq!(feedback.len(), 1);
-    assert_eq!(feedback[0].round, 1);
-    assert!(matches!(
-        feedback[0].items[0].outcome,
-        SanitizedOutcome::QualityFailed { .. }
-    ));
     for private in [
         "coverage_ratio",
         "rank_ic_mean",
@@ -1395,46 +1140,4 @@ fn mining_warm_starts_the_next_wave_with_sanitized_feedback_and_avoid_list() {
     ] {
         assert!(!prompt.contains(private), "leaked {private}");
     }
-}
-
-#[test]
-fn mining_pins_an_unsampled_gate2_conflict_for_the_next_round() {
-    let fixture = MiningFixture::new();
-    let mut config = MineConfig::parse_toml(WAVE_CONFIG).unwrap();
-    let eval = config.eval.to_eval_config().unwrap();
-    let conflict = fixture.accept("[steps]\noutput = 'to_raw_number(volume)'", &eval);
-    let newest = fixture.accept("[steps]\noutput = 'to_raw_number(amount)'", &eval);
-    config.budget.max_rounds = 2;
-    let candidate = "[steps]\noutput = 'to_raw_number(volume) * 2'";
-    let provider = mining_provider(&config, &[&[candidate], &[candidate]]);
-    let miner = MineOrchestrator::new(
-        &fixture.data,
-        &fixture.store,
-        config,
-        WAVE_CONFIG.into(),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let run = miner.run(&provider, None, None).unwrap();
-    let attempts = fixture.store.list_mining_attempts(run.run_id).unwrap();
-    assert_eq!(attempts[0].outcome, MiningOutcome::Gate2Dup);
-    let diagnostic: serde_json::Value = serde_json::from_str(&attempts[0].diagnostic_json).unwrap();
-    assert_eq!(diagnostic["detail"]["conflict_id"], conflict.id);
-    assert_eq!(attempts[1].outcome, MiningOutcome::HashDup);
-
-    let prompts = provider.prompts.borrow();
-    let library = |prompt: &str| {
-        let (_, json) = prompt
-            .split_once("Anonymized factor library (alias and expr_toml):\n")
-            .unwrap();
-        serde_json::from_str::<Vec<serde_json::Value>>(json.split("\n\n").next().unwrap()).unwrap()
-    };
-    assert_eq!(
-        library(&prompts[0]),
-        [json!({"alias": "F001", "expr_toml": newest.expr_toml})]
-    );
-    assert_eq!(
-        library(&prompts[1]),
-        [json!({"alias": "F001", "expr_toml": conflict.expr_toml})]
-    );
-    assert!(prompts[1].contains(r#""conflict_alias": "F001""#));
 }

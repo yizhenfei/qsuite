@@ -1,11 +1,10 @@
 use std::{io::ErrorKind, thread, time::Duration};
 
-use qsuite_factor::{CheckedFactor, FactorSpec, check_factor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ureq::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 
-use crate::{LlmConfig, LlmError, build_repair_prompt, parse_repair_response};
+use crate::{LlmConfig, LlmError};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -55,12 +54,61 @@ pub struct CompletionResponse {
     pub usage: TokenUsage,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::new("system", content)
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::new("user", content)
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::new("assistant", content)
+    }
+
+    fn new(role: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+        }
+    }
+}
+
 pub trait LlmProvider {
     fn complete(
         &self,
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<CompletionResponse, LlmError>;
+
+    fn complete_messages(&self, messages: &[ChatMessage]) -> Result<CompletionResponse, LlmError> {
+        let (system, conversation): (Vec<_>, Vec<_>) = messages
+            .iter()
+            .partition(|message| message.role == "system");
+        let system = system
+            .into_iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if let [message] = conversation.as_slice()
+            && message.role == "user"
+        {
+            return self.complete(&system, &message.content);
+        }
+        let transcript = conversation
+            .into_iter()
+            .map(|message| format!("{}:\n{}", message.role, message.content))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.complete(&system, &transcript)
+    }
 }
 
 pub struct OpenAiCompatClient {
@@ -126,15 +174,19 @@ impl LlmProvider for OpenAiCompatClient {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<CompletionResponse, LlmError> {
+        self.complete_messages(&[
+            ChatMessage::system(system_prompt),
+            ChatMessage::user(user_prompt),
+        ])
+    }
+
+    fn complete_messages(&self, messages: &[ChatMessage]) -> Result<CompletionResponse, LlmError> {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
             .map_err(|_| LlmError::Config("API key is invalid for an HTTP header".into()))?;
         authorization.set_sensitive(true);
         let mut payload = json!({
             "model": self.cfg.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
             "temperature": self.cfg.temperature,
             "response_format": {"type": "json_object"},
         });
@@ -233,86 +285,4 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
                 .unwrap_or(0),
         },
     })
-}
-
-#[derive(Debug, Clone)]
-pub struct CheckedCandidate {
-    pub spec: FactorSpec,
-    pub checked: CheckedFactor,
-    pub expr_toml: String,
-    pub repair_count: usize,
-    pub usage: TokenUsage,
-}
-
-#[derive(Debug, Clone)]
-pub enum CheckOrRepairFailure {
-    ParseError {
-        message: String,
-        repair_count: usize,
-        usage: TokenUsage,
-    },
-    TypeError {
-        message: String,
-        repair_count: usize,
-        usage: TokenUsage,
-    },
-}
-
-pub fn check_with_auto_repair(
-    provider: &dyn LlmProvider,
-    system_prompt: &str,
-    initial_expr_toml: &str,
-    max_repairs: usize,
-) -> Result<CheckedCandidate, CheckOrRepairFailure> {
-    let mut expr_toml = initial_expr_toml.to_owned();
-    let mut repair_count = 0;
-    let mut usage = TokenUsage::default();
-    loop {
-        let (error, type_error) = match FactorSpec::parse_toml(&expr_toml) {
-            Ok(spec) => match check_factor(&spec) {
-                Ok(checked) => {
-                    return Ok(CheckedCandidate {
-                        spec,
-                        checked,
-                        expr_toml,
-                        repair_count,
-                        usage,
-                    });
-                }
-                Err(error) => (error, true),
-            },
-            Err(error) => (error, false),
-        };
-        let failure = |message| {
-            if type_error {
-                CheckOrRepairFailure::TypeError {
-                    message,
-                    repair_count,
-                    usage,
-                }
-            } else {
-                CheckOrRepairFailure::ParseError {
-                    message,
-                    repair_count,
-                    usage,
-                }
-            }
-        };
-        let message = error.to_string();
-        if repair_count == max_repairs {
-            return Err(failure(message));
-        }
-        let response = provider
-            .complete(system_prompt, &build_repair_prompt(&expr_toml, &message))
-            .map_err(|error| failure(format!("repair request failed: {error}")))?;
-        usage.add_assign(response.usage);
-        expr_toml = parse_repair_response(&response.content).map_err(|error| {
-            CheckOrRepairFailure::ParseError {
-                message: error.to_string(),
-                repair_count,
-                usage,
-            }
-        })?;
-        repair_count += 1;
-    }
 }

@@ -3,11 +3,11 @@ use qsuite_eval::{
     EvalConfig, EvalContext, FactorEvalReport, FactorFingerprint, FingerprintConfig,
     NeutralizedPanel, coarse_screen, exact_rank_corr,
 };
-use qsuite_factor::{FactorSpec, check_factor};
+use qsuite_factor::{CheckedFactor, FactorSpec, check_factor};
 use qsuite_factor_store::*;
 use qsuite_store::DataStore;
 use serde_json::{Value, json};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -79,8 +79,7 @@ pub struct MineOrchestrator<'a> {
     stop_flag: Arc<AtomicBool>,
 }
 
-struct MiningSession<'a> {
-    provider: &'a dyn LlmProvider,
+struct MiningSession {
     eval: EvalConfig,
     fp: FingerprintConfig,
     context: Option<(usize, EvalContext)>,
@@ -94,15 +93,41 @@ enum Precheck {
     Ready(Box<PendingCandidate>),
 }
 
-type FeedbackItem = (SanitizedAttemptFeedback, Option<i64>);
-type AttemptOutcome = (MiningOutcome, FeedbackItem);
-type RejectedCandidate = (
-    (MiningOutcome, SanitizedAttemptFeedback),
-    Option<i64>,
-    Option<String>,
-    usize,
-    Value,
-);
+type AttemptOutcome = (MiningOutcome, RoundFeedbackItem);
+
+struct RejectedCandidate {
+    outcome: MiningOutcome,
+    factor_id: Option<i64>,
+    expr_hash: Option<String>,
+    detail: Value,
+    feedback: SanitizedOutcome,
+}
+
+impl RejectedCandidate {
+    fn duplicate(existing: FactorRecord, hash: &str) -> Self {
+        Self {
+            outcome: MiningOutcome::HashDup,
+            factor_id: Some(existing.id),
+            expr_hash: Some(hash.into()),
+            detail: Value::Null,
+            feedback: SanitizedOutcome::ExactDuplicate {
+                previous_status: existing.status.to_string(),
+            },
+        }
+    }
+
+    fn invalid(outcome: MiningOutcome, error: qsuite_factor::FactorError) -> Self {
+        let error = error.to_string();
+        Self {
+            outcome,
+            factor_id: None,
+            expr_hash: None,
+            detail: json!(error),
+            feedback: SanitizedOutcome::SyntaxOrTypeError { error },
+        }
+    }
+}
+
 type QualityEvaluation = (
     FactorEvalReport,
     Gate1Verdict,
@@ -110,83 +135,78 @@ type QualityEvaluation = (
 );
 
 struct PendingCandidate {
-    factor: CheckedCandidate,
+    spec: FactorSpec,
+    checked: CheckedFactor,
+    expr_toml: String,
     flipped_hash: Option<String>,
     evaluation: Option<Result<QualityEvaluation, LlmError>>,
 }
 
-struct FeedbackRound {
-    round: usize,
-    items: Vec<FeedbackItem>,
+#[derive(Default)]
+struct RecordedRound {
+    candidates: Vec<GeneratedCandidate>,
+    feedback: Vec<RoundFeedbackItem>,
+    assistant_response: Option<String>,
 }
 
-impl FeedbackRound {
-    fn new(round: usize) -> Self {
-        Self {
-            round,
-            items: Vec::new(),
-        }
-    }
-
-    fn for_library(&self, library: &AnonymizedLibrary) -> SanitizedFeedback {
-        let items = self
-            .items
-            .iter()
-            .map(|(item, factor_id)| {
-                let mut item = item.clone();
-                let alias = factor_id
-                    .and_then(|id| library.alias_for_id(id))
-                    .map(str::to_owned);
-                match &mut item.outcome {
-                    SanitizedOutcome::Accepted { alias: accepted } => {
-                        *accepted = alias.unwrap_or_default();
-                    }
-                    SanitizedOutcome::CorrelatedDuplicate { conflict_alias, .. } => {
-                        *conflict_alias = alias;
-                    }
-                    _ => {}
-                }
-                item
-            })
-            .collect();
-        SanitizedFeedback {
-            round: self.round,
-            items,
-        }
+impl RecordedRound {
+    fn assistant_content(&self) -> String {
+        self.assistant_response
+            .clone()
+            .unwrap_or_else(|| json!({"candidates": self.candidates}).to_string())
     }
 }
 
-fn feedback_factor_id(
-    outcome: MiningOutcome,
-    factor_id: Option<i64>,
-    detail: &Value,
-) -> Option<i64> {
-    match outcome {
-        MiningOutcome::Accepted => factor_id,
-        MiningOutcome::Gate2Dup => detail["conflict_id"].as_i64(),
-        _ => None,
-    }
+#[derive(Default, serde::Serialize)]
+struct ConversationSnapshot<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opening_prompt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assistant_response: Option<&'a str>,
 }
 
-fn pin_conflict(pinned: &mut Vec<i64>, id: i64) {
-    pinned.retain(|&existing| existing != id);
-    pinned.insert(0, id);
-}
-
-fn load_feedback(round: &mut FeedbackRound, attempt: &MiningAttemptRecord, pinned: &mut Vec<i64>) {
-    if let Ok(mut data) = serde_json::from_str::<Value>(&attempt.diagnostic_json) {
-        let factor_id = feedback_factor_id(attempt.outcome, attempt.factor_id, &data["detail"]);
-        if attempt.outcome == MiningOutcome::Gate2Dup
-            && let Some(id) = factor_id
-        {
-            pin_conflict(pinned, id);
+fn legacy_feedback(
+    store: &FactorStore,
+    attempt: &MiningAttemptRecord,
+    diagnostic: &Value,
+) -> Result<SanitizedOutcome, LlmError> {
+    let detail = &diagnostic["detail"];
+    let feedback = &diagnostic["feedback"]["outcome"]["details"];
+    let outcome = match attempt.outcome {
+        MiningOutcome::Accepted => SanitizedOutcome::Accepted,
+        MiningOutcome::ParseError | MiningOutcome::TypeError => {
+            SanitizedOutcome::SyntaxOrTypeError {
+                error: detail
+                    .as_str()
+                    .map_or_else(|| attempt.outcome.to_string(), str::to_owned),
+            }
         }
-        if let Some(feedback) = data.get_mut("feedback")
-            && let Ok(item) = serde_json::from_value(feedback.take())
-        {
-            round.items.push((item, factor_id));
+        MiningOutcome::ComplexityExceeded => SanitizedOutcome::TooComplex {
+            reasons: serde_json::from_value(detail.clone()).unwrap_or_default(),
+        },
+        MiningOutcome::HashDup => SanitizedOutcome::ExactDuplicate {
+            previous_status: match attempt.factor_id {
+                Some(id) => store.get_factor(&id.to_string())?.status.to_string(),
+                None => "unknown".into(),
+            },
+        },
+        MiningOutcome::Gate2Dup => SanitizedOutcome::from_gate2_dup(
+            match detail["conflict_id"].as_i64() {
+                Some(id) => store.get_factor(&id.to_string())?.expr_toml,
+                None => String::new(),
+            },
+            detail["corr"].as_f64().unwrap_or_default(),
+        ),
+        MiningOutcome::Gate1Failed => {
+            serde_json::from_value(json!({"kind": "quality_failed", "details": {
+                "coverage": feedback["coverage_bucket"].as_str().unwrap_or("low"),
+                "stability": feedback["stability_bucket"].as_str().unwrap_or("low"),
+                "failed_checks": detail["failures"].as_array().cloned().unwrap_or_default(),
+            }}))
+            .map_err(|error| LlmError::Parse(error.to_string()))?
         }
-    }
+    };
+    Ok(outcome)
 }
 
 #[rustfmt::skip]
@@ -221,15 +241,17 @@ impl<'a> MineOrchestrator<'a> {
             }).collect())
     }
 
-    pub fn build_dry_run_prompt(&self) -> Result<PromptBundle, LlmError> {
+    fn opening_prompt(&self, accepted: &[FactorRecord]) -> Result<String, LlmError> {
         let llm = &self.config.llm;
-        let library = AnonymizedLibrary::build_sampled(&self.accepted()?, llm.library_sample_limit, &[], Some(0));
-        let avoid_list = self.avoid_list()?;
-        let exploration_hint = build_exploration_hint(llm, 0);
-        Ok(PromptBundle {
-            system: build_system_prompt(llm, &self.config.gate0_complexity),
-            user: build_user_prompt_with_context(llm.batch_size, &library, &[], &avoid_list, exploration_hint.as_deref()),
-        })
+        let coverage = LibraryCoverageStats::build(accepted, llm.exclude_market_specific_fields);
+        Ok(build_opening_user_prompt(llm.batch_size, llm.extra_prompt.as_deref(), &coverage, &self.avoid_list()?))
+    }
+
+    pub fn build_dry_run_prompt(&self) -> Result<(String, String), LlmError> {
+        Ok((
+            build_system_prompt(&self.config.llm, &self.config.gate0_complexity),
+            self.opening_prompt(&self.accepted()?)?,
+        ))
     }
 
     pub fn run(
@@ -268,7 +290,7 @@ impl<'a> MineOrchestrator<'a> {
             save_run(store, &run, usage)?;
             let gate2 = &self.config.gate2_dedup;
             let mut session = MiningSession {
-                provider, eval: self.config.eval.to_eval_config()?,
+                eval: self.config.eval.to_eval_config()?,
                 fp: FingerprintConfig {
                     sample_days: gate2.sample_days, coarse_margin: gate2.coarse_margin,
                     low_coverage_fallback: gate2.low_coverage_fallback,
@@ -277,44 +299,48 @@ impl<'a> MineOrchestrator<'a> {
                 panels: HashMap::new(),
             };
             let llm = &self.config.llm;
-            let wave_seed = (run.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
-            let avoid_list = self.avoid_list()?;
-            let exploration_hint = build_exploration_hint(llm, run.id as u64);
-            let window = llm.feedback_window_rounds;
-            let pin_limit = (llm.library_sample_limit / 4).max(1);
-            let mut feedback: Vec<FeedbackRound> = Vec::new();
-            let mut pinned_conflict_ids = Vec::new();
-            let (mut last_accept, mut offset) = (0, 0);
+            let mut rounds: BTreeMap<_, RecordedRound> = BTreeMap::new();
+            let (mut persisted_opening, mut last_accept) = (None, 0);
             if resume_run_id.is_some() {
-                let first_round = run.rounds_completed.saturating_sub(window) + 1;
-                feedback.extend((first_round..=run.rounds_completed).map(FeedbackRound::new));
                 for attempt in store.list_mining_attempts(run.id)? {
                     if attempt.outcome == MiningOutcome::Accepted { last_accept = attempt.round_no; }
-                    if attempt.round_no > run.rounds_completed { offset = offset.max(attempt.candidate_index + 1); }
-                    if let Some(round) = feedback.iter_mut().find(|r| r.round == attempt.round_no) {
-                        load_feedback(round, &attempt, &mut pinned_conflict_ids);
+                    let diagnostic: Value = serde_json::from_str(&attempt.diagnostic_json).unwrap_or_default();
+                    if let Some(opening) = diagnostic["conversation"]["opening_prompt"].as_str() {
+                        persisted_opening.get_or_insert_with(|| opening.to_owned());
                     }
-                }
-            } else if window > 0 {
-                let mut last_round = None;
-                for attempt in store.list_recent_mining_attempts(window)? {
-                    let key = (attempt.run_id, attempt.round_no);
-                    if last_round != Some(key) {
-                        feedback.push(FeedbackRound::new(attempt.round_no));
-                        last_round = Some(key);
+                    let round = rounds.entry(attempt.round_no).or_default();
+                    if let Some(response) = diagnostic["conversation"]["assistant_response"].as_str() {
+                        round.assistant_response = Some(response.to_owned());
                     }
-                    let round = feedback.last_mut().expect("recorded feedback round");
-                    load_feedback(round, &attempt, &mut pinned_conflict_ids);
+                    let feedback = match serde_json::from_value::<RoundFeedbackItem>(diagnostic["feedback"].clone()) {
+                        Ok(item) => item,
+                        Err(_) => RoundFeedbackItem {
+                            candidate_index: attempt.candidate_index,
+                            outcome: legacy_feedback(store, &attempt, &diagnostic)?,
+                        },
+                    };
+                    round.feedback.push(feedback);
+                    round.candidates.push(GeneratedCandidate {
+                        name: diagnostic["candidate_name"].as_str().map(str::to_owned),
+                        hypothesis: attempt.hypothesis.unwrap_or_default(),
+                        expr_toml: attempt.raw_expr_toml,
+                        parent_refs: Vec::new(),
+                    });
                 }
             }
-            pinned_conflict_ids.truncate(pin_limit);
-            let build_library = |accepted: &[FactorRecord], pinned_ids: &[i64]| {
-                AnonymizedLibrary::build_sampled(accepted, llm.library_sample_limit, pinned_ids, Some(wave_seed))
+            let mut save_opening = persisted_opening.is_none();
+            let opening = match persisted_opening {
+                Some(opening) => opening,
+                None => self.opening_prompt(&session.accepted)?,
             };
-            let mut library = build_library(&session.accepted, &pinned_conflict_ids);
-            let mut library_dirty = false;
             let budget = &self.config.budget;
             let system = build_system_prompt(llm, &self.config.gate0_complexity);
+            let mut messages = vec![ChatMessage::system(system), ChatMessage::user(opening)];
+            for round_no in 1..=run.rounds_completed {
+                let round = rounds.remove(&round_no).unwrap_or_default();
+                messages.push(ChatMessage::assistant(round.assistant_content()));
+                messages.push(ChatMessage::user(build_followup_user_prompt(round_no, llm.batch_size, &round.feedback)));
+            }
             loop {
                 let reason = match () {
                     _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
@@ -327,72 +353,74 @@ impl<'a> MineOrchestrator<'a> {
                 if !reason.is_empty() { return Ok(reason); }
                 let round_start = Instant::now();
                 let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
-                if library_dirty {
-                    library = build_library(&session.accepted, &pinned_conflict_ids);
-                    library_dirty = false;
-                }
-                let prompt_feedback: Vec<_> = feedback.iter().map(|round| round.for_library(&library)).collect();
-                let user = build_user_prompt_with_context(
-                    llm.batch_size, &library, &prompt_feedback, &avoid_list, exploration_hint.as_deref(),
-                );
-                let response = timed(&mut round.timing.llm_ms, || provider.complete(&system, &user))?;
+                let response = timed(&mut round.timing.llm_ms, || provider.complete_messages(&messages))?;
                 usage.add_assign(response.usage);
                 let candidates = parse_candidates_response(&response.content)?;
                 (round.generated, round.usage) = (candidates.len(), response.usage);
-                let mut items = Vec::with_capacity(round.generated);
+                let mut recorded = rounds.remove(&round.round_no).unwrap_or_default();
+                let offset = recorded.feedback.last().map_or(0, |item| item.candidate_index + 1);
+                let assistant = if offset > 0 {
+                    recorded.candidates.extend(candidates.iter().cloned());
+                    json!({"candidates": recorded.candidates}).to_string()
+                } else if candidates.is_empty() {
+                    recorded.assistant_content()
+                } else {
+                    response.content
+                };
+                let mut snapshot = ConversationSnapshot {
+                    opening_prompt: save_opening.then_some(messages[1].content.as_str()),
+                    assistant_response: Some(&assistant),
+                };
                 run.total_generated += round.generated;
                 let mut staged = Vec::with_capacity(round.generated);
                 for (index, candidate) in candidates.iter().enumerate() {
                     if self.stop_flag.load(Ordering::Relaxed) { break; }
-                    let stage = self.precheck(session.provider, &system, &candidate.expr_toml, (&mut usage, &mut round));
+                    let stage = self.precheck(&candidate.expr_toml);
                     let failed = stage.is_err();
                     staged.push((index, candidate, stage));
                     if failed { break; }
                 }
-                let survivors: Vec<_> = staged.iter_mut().filter_map(|(index, candidate, stage)| match stage {
-                    Ok(Precheck::Ready(pending)) => Some((*index, *candidate, pending.as_mut())),
+                let survivors: Vec<_> = staged.iter_mut().filter_map(|(_, _, stage)| match stage {
+                    Ok(Precheck::Ready(pending)) => Some(pending.as_mut()),
                     _ => None,
                 }).collect();
-                let warmup = survivors.iter().map(|(_, _, pending)| pending.factor.checked.warmup_days).max();
+                let warmup = survivors.iter().map(|pending| pending.checked.warmup_days).max();
                 let mut context_error = warmup.and_then(|days| timed(&mut round.timing.ctx_ms, || session.prepare(self.data_store, store, days)).err());
                 if warmup.is_some() && context_error.is_none() {
                     let ctx = &session.context.as_ref().expect("loaded context").1;
                     let (eval, fp, gate1) = (&session.eval, &session.fp, &self.config.gate1_quality);
                     timed(&mut round.timing.eval_ms, || std::thread::scope(|scope| {
                         let universe_avg = ctx.avg_universe_size();
-                        for (_, _, pending) in survivors {
+                        for pending in survivors {
                             scope.spawn(move || pending.evaluation = Some(Self::evaluate_candidate(pending, ctx, eval, fp, gate1, universe_avg)));
                         }
                     }));
                 }
                 for (index, candidate, stage) in staged {
                     if run.total_accepted >= budget.max_accepted || self.stop_flag.load(Ordering::Relaxed) { break; }
-                    let (outcome, item) = self.process(&mut session, &library, candidate,
-                        (run.id, round.round_no, index + offset), (stage?, &mut context_error), &mut round.timing)?;
+                    let (outcome, item) = self.process(&mut session, candidate,
+                        (run.id, round.round_no, index + offset), (stage?, &mut context_error), &mut round.timing,
+                        &snapshot)?;
+                    snapshot = ConversationSnapshot::default();
+                    save_opening = false;
                     match outcome {
                         MiningOutcome::Accepted => {
                             round.accepted += 1;
                             run.total_accepted += 1;
                             last_accept = round.round_no;
-                            library_dirty = true;
                         }
                         MiningOutcome::Gate1Failed => round.gate1_failed += 1,
-                        MiningOutcome::Gate2Dup => {
-                            round.gate2_dup += 1;
-                            if let Some(id) = item.1 && library.alias_for_id(id).is_none() {
-                                pin_conflict(&mut pinned_conflict_ids, id);
-                                pinned_conflict_ids.truncate(pin_limit);
-                                library_dirty = true;
-                            }
-                        }
+                        MiningOutcome::Gate2Dup => round.gate2_dup += 1,
                         MiningOutcome::HashDup => round.hash_dup += 1,
                         _ => round.rejected_syntax += 1,
                     }
-                    items.push(item);
+                    recorded.feedback.push(item);
                 }
-                offset = 0;
-                feedback.push(FeedbackRound { round: round.round_no, items });
-                feedback.drain(..feedback.len().saturating_sub(window));
+                if round.generated > 0 && recorded.feedback.is_empty() && self.stop_flag.load(Ordering::Relaxed) {
+                    return Ok("stop_requested");
+                }
+                messages.push(ChatMessage::assistant(assistant));
+                messages.push(ChatMessage::user(build_followup_user_prompt(round.round_no, llm.batch_size, &recorded.feedback)));
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
                 round.timing.total_ms = elapsed_ms(round_start);
@@ -416,81 +444,65 @@ impl<'a> MineOrchestrator<'a> {
 
     fn auditor<'c>(
         &self, candidate: &'c GeneratedCandidate, position: (i64, usize, usize),
-    ) -> impl Fn(MiningOutcome, Option<i64>, Option<&str>, usize, Value, SanitizedAttemptFeedback)
+        snapshot: &'c ConversationSnapshot<'c>,
+    ) -> impl Fn(MiningOutcome, Option<i64>, Option<&str>, Value, SanitizedOutcome)
         -> Result<AttemptOutcome, LlmError> + use<'a, 'c> {
         let store = self.factor_store;
-        let raw = candidate.expr_toml.as_str();
-        move |outcome, factor_id, expr_hash: Option<&str>, repair_count, detail, feedback| {
-            let feedback_id = feedback_factor_id(outcome, factor_id, &detail);
+        move |outcome, factor_id, expr_hash: Option<&str>, detail, feedback| {
+            let feedback = RoundFeedbackItem { candidate_index: position.2, outcome: feedback };
             store.record_mining_attempt(CreateMiningAttemptInput {
                 run_id: position.0, round_no: position.1, candidate_index: position.2,
                 factor_id, expr_hash, hypothesis: Some(&candidate.hypothesis),
-                raw_expr_toml: raw, repair_count, outcome,
-                diagnostic_json: &json!({"detail": detail, "feedback": feedback}).to_string(),
+                raw_expr_toml: &candidate.expr_toml, repair_count: 0, outcome,
+                diagnostic_json: &json!({
+                    "detail": detail, "feedback": feedback, "conversation": snapshot,
+                    "candidate_name": candidate.name,
+                }).to_string(),
             })?;
-            Ok((outcome, (feedback, feedback_id)))
+            Ok((outcome, feedback))
         }
     }
 
-    fn precheck(
-        &self, provider: &dyn LlmProvider, system: &str, raw: &str,
-        accounting: (&mut TokenUsage, &mut RoundSummary),
-    ) -> Result<Precheck, LlmError> {
+    fn precheck(&self, raw: &str) -> Result<Precheck, LlmError> {
         use MiningOutcome::*;
-        let store = self.factor_store;
-        let audit = |outcome, id, hash: Option<&str>, repairs, detail, feedback| {
-            Ok(Precheck::Rejected(((outcome, feedback), id, hash.map(str::to_owned), repairs, detail)))
+        let spec = match FactorSpec::parse_toml(raw) {
+            Ok(spec) => spec,
+            Err(error) => return Ok(Precheck::Rejected(RejectedCandidate::invalid(ParseError, error))),
         };
-        let preview = |outcome| SanitizedAttemptFeedback { expr_preview: raw.into(), outcome };
-        let (run_usage, round) = accounting;
-        let timing = &mut round.timing;
-        let mut add_usage = |tokens| { run_usage.add_assign(tokens); round.usage.add_assign(tokens); };
-        let mut repair_ms = 0;
-        let factor = match timed(&mut repair_ms, || check_with_auto_repair(provider, system, raw, self.config.llm.max_repairs)) {
-            Ok(factor) => factor,
-            Err(error) => {
-                use CheckOrRepairFailure as Check;
-                let (outcome, message, repairs, tokens) = match error {
-                    Check::ParseError { message, repair_count, usage } => (ParseError, message, repair_count, usage),
-                    Check::TypeError { message, repair_count, usage } => (TypeError, message, repair_count, usage),
-                };
-                if repairs > 0 { timing.repair_ms += repair_ms; timing.repairs += repairs; }
-                add_usage(tokens);
-                let feedback = preview(SanitizedOutcome::SyntaxOrTypeError { message: outcome.to_string() });
-                return audit(outcome, None, None, repairs, json!(message), feedback);
-            }
+        let checked = match check_factor(&spec) {
+            Ok(checked) => checked,
+            Err(error) => return Ok(Precheck::Rejected(RejectedCandidate::invalid(TypeError, error))),
         };
-        add_usage(factor.usage);
-        let repairs = factor.repair_count;
-        if repairs > 0 { timing.repair_ms += repair_ms; timing.repairs += repairs; }
-        let duplicate = |id, hash: &str| audit(HashDup, Some(id), Some(hash), repairs, Value::Null,
-            preview(SanitizedOutcome::DuplicateHash));
-        if let Err(failures) = check_gate0(&factor.spec, &self.config.gate0_complexity) {
-            let reasons: Vec<_> = failures.iter().map(|f| format!("{f:?}")).collect();
-            return audit(ComplexityExceeded, None, Some(&factor.checked.expr_hash), repairs,
-                json!(reasons), preview(SanitizedOutcome::ComplexityExceeded { reasons }));
+        if let Err(failures) = check_gate0(&spec, &self.config.gate0_complexity) {
+            let reasons: Vec<_> = failures.iter().map(|failure| format!("{failure:?}")).collect();
+            return Ok(Precheck::Rejected(RejectedCandidate {
+                outcome: ComplexityExceeded, factor_id: None, expr_hash: Some(checked.expr_hash),
+                detail: json!(reasons), feedback: SanitizedOutcome::TooComplex { reasons },
+            }));
         }
-        let hash = &factor.checked.expr_hash;
-        if let Some(existing) = store.find_factor_by_hash(hash)? { return duplicate(existing.id, hash); }
-        Ok(Precheck::Ready(Box::new(PendingCandidate { factor, flipped_hash: None, evaluation: None })))
+        if let Some(existing) = self.factor_store.find_factor_by_hash(&checked.expr_hash)? {
+            return Ok(Precheck::Rejected(RejectedCandidate::duplicate(existing, &checked.expr_hash)));
+        }
+        Ok(Precheck::Ready(Box::new(PendingCandidate {
+            spec, checked, expr_toml: raw.into(), flipped_hash: None, evaluation: None,
+        })))
     }
 
     fn evaluate_candidate(
         pending: &mut PendingCandidate, ctx: &EvalContext, eval: &EvalConfig, fp: &FingerprintConfig,
         gate1: &Gate1Config, universe_avg: f64,
     ) -> Result<QualityEvaluation, LlmError> {
-        let factor = &mut pending.factor;
-        let mut report = ctx.evaluate(&factor.spec, eval)?;
+        let mut report = ctx.evaluate(&pending.spec, eval)?;
         if should_flip_sign(&report, gate1) {
-            factor.expr_toml = negate_factor_toml(&factor.expr_toml)?;
-            factor.spec = FactorSpec::parse_toml(&factor.expr_toml)?;
-            let hash = check_factor(&factor.spec)?.expr_hash;
+            pending.expr_toml = negate_factor_toml(&pending.expr_toml)?;
+            pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
+            let hash = check_factor(&pending.spec)?.expr_hash;
             pending.flipped_hash = Some(hash);
-            report = ctx.evaluate(&factor.spec, eval)?;
+            report = ctx.evaluate(&pending.spec, eval)?;
         }
         let verdict = evaluate_gate1(&report, universe_avg, gate1);
         let panel_and_fp = if verdict.passed {
-            let panel = ctx.extract_neutralized_panel(&factor.spec, eval)?;
+            let panel = ctx.extract_neutralized_panel(&pending.spec, eval)?;
             let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
             Some((panel, fingerprint))
         } else { None };
@@ -498,24 +510,24 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     fn process(
-        &self, session: &mut MiningSession<'_>, library: &AnonymizedLibrary, candidate: &GeneratedCandidate,
+        &self, session: &mut MiningSession, candidate: &GeneratedCandidate,
         position: (i64, usize, usize), (stage, context_error): (Precheck, &mut Option<LlmError>), timing: &mut RoundTiming,
+        snapshot: &ConversationSnapshot<'_>,
     ) -> Result<AttemptOutcome, LlmError> {
         use MiningOutcome::*;
         let store = self.factor_store;
-        let raw = candidate.expr_toml.as_str();
-        let audit = self.auditor(candidate, position);
-        let preview = |outcome| SanitizedAttemptFeedback { expr_preview: raw.into(), outcome };
-        let PendingCandidate { factor, flipped_hash, evaluation } = match stage {
-            Precheck::Rejected(((outcome, feedback), id, hash, repairs, detail)) =>
-                return audit(outcome, id, hash.as_deref(), repairs, detail, feedback),
+        let audit = self.auditor(candidate, position, snapshot);
+        let audit_rejection = |rejected: RejectedCandidate| {
+            audit(rejected.outcome, rejected.factor_id, rejected.expr_hash.as_deref(), rejected.detail, rejected.feedback)
+        };
+        let PendingCandidate { checked, expr_toml, flipped_hash, evaluation, .. } = match stage {
+            Precheck::Rejected(rejected) => return audit_rejection(rejected),
             Precheck::Ready(pending) => *pending,
         };
-        let repairs = factor.repair_count;
-        let duplicate = |id, hash: &str| audit(HashDup, Some(id), Some(hash), repairs, Value::Null,
-            preview(SanitizedOutcome::DuplicateHash));
-        for hash in std::iter::once(factor.checked.expr_hash.as_str()).chain(flipped_hash.as_deref()) {
-            if let Some(existing) = store.find_factor_by_hash(hash)? { return duplicate(existing.id, hash); }
+        for hash in std::iter::once(checked.expr_hash.as_str()).chain(flipped_hash.as_deref()) {
+            if let Some(existing) = store.find_factor_by_hash(hash)? {
+                return audit_rejection(RejectedCandidate::duplicate(existing, hash));
+            }
         }
         if let Some(error) = context_error.take() { return Err(error); }
         let (report, verdict, panel_and_fp) = evaluation.expect("evaluated candidate")?;
@@ -542,20 +554,22 @@ impl<'a> MineOrchestrator<'a> {
             let old = timed(&mut timing.eval_ms, || ctx.evaluate(spec, &session.eval))?.portfolio;
             should_replace_existing(&report, old.fitness, old.two_sided_turnover, gate2)
         } else { false };
-        let parents: Vec<_> = candidate.parent_refs.iter().filter_map(|alias| library.resolve_alias(alias))
-            .map(|id| id.to_string()).collect();
+        let description = (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
         let created = match store.create_factor(CreateFactorInput {
-            expr_toml: &factor.expr_toml, name: None, description: None, parents: &parents, source: FactorSource::Llm,
+            expr_toml: &expr_toml, name: None, description, parents: &[], source: FactorSource::Llm,
         }) {
             Ok(record) => record,
-            Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => return duplicate(existing_id, &expr_hash),
+            Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => {
+                let existing = store.get_factor(&existing_id.to_string())?;
+                return audit_rejection(RejectedCandidate::duplicate(existing, &expr_hash));
+            }
             Err(error) => return Err(error.into()),
         };
         let id = created.id;
         store.save_factor_eval(&id.to_string(), &report)?;
         let (outcome, detail, feedback) = if let Some((panel, fp)) = panel_and_fp.filter(|_| conflict.is_none() || replace) {
             timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
-            let accepted = set_status(store, id, FactorStatus::Accepted, None)?;
+            let accepted = accept_factor(store, id, candidate.name.as_deref())?;
             if let Some((old, _, _)) = &conflict {
                 set_status(store, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
                 session.accepted.retain(|r| r.id != *old);
@@ -566,22 +580,23 @@ impl<'a> MineOrchestrator<'a> {
             session.fingerprints.push((id, fp));
             session.panels.insert(id, panel);
             let detail = json!({"replaced": conflict.map(|(old, _, _)| old)});
-            (Accepted, detail, preview(SanitizedOutcome::Accepted { alias: String::new() }))
+            (Accepted, detail, SanitizedOutcome::Accepted)
         } else if let Some((old, corr, _)) = conflict {
             set_status(store, id, FactorStatus::Rejected, Some(&format!("dup of #{old} (corr={corr:.3})")))?;
-            let feedback = SanitizedAttemptFeedback::from_gate2_dup(raw.into(), library.alias_for_id(old).map(str::to_owned), corr);
+            let old_expr = &session.accepted.iter().find(|record| record.id == old).expect("accepted conflict").expr_toml;
+            let feedback = SanitizedOutcome::from_gate2_dup(old_expr.clone(), corr);
             (Gate2Dup, json!({"conflict_id": old, "corr": corr}), feedback)
         } else {
             set_status(store, id, FactorStatus::Rejected, None)?;
             let detail = json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
-            (Gate1Failed, detail, SanitizedAttemptFeedback::from_gate1(raw.into(), &verdict))
+            (Gate1Failed, detail, SanitizedOutcome::from_gate1(&verdict))
         };
-        audit(outcome, Some(id), Some(&created.expr_hash), repairs, detail, feedback)
+        audit(outcome, Some(id), Some(&created.expr_hash), detail, feedback)
     }
 }
 
 #[rustfmt::skip]
-impl MiningSession<'_> {
+impl MiningSession {
     fn prepare(&mut self, data: &DataStore, store: &FactorStore, warmup: usize) -> Result<(), LlmError> {
         if self.context.as_ref().is_some_and(|(loaded, _)| warmup <= *loaded) { return Ok(()); }
         let mut max_warmup = warmup;
@@ -627,4 +642,28 @@ fn set_status(store: &FactorStore, id: i64, new_status: FactorStatus, status_not
     store.update_factor_status(UpdateStatusInput {
         target: &id.to_string(), new_status, status_note, name: None, description: None,
     }).map_err(Into::into)
+}
+
+fn accept_factor(
+    store: &FactorStore,
+    id: i64,
+    proposed_name: Option<&str>,
+) -> Result<FactorRecord, LlmError> {
+    let target = id.to_string();
+    if let Some(name) = proposed_name.filter(|name| validate_factor_name(name).is_ok()) {
+        let names = std::iter::once(name.to_owned()).chain((2..=99).map(|n| format!("{name}_{n}")));
+        for name in names {
+            match store.update_factor_status(UpdateStatusInput {
+                target: &target,
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: Some(&name),
+                description: None,
+            }) {
+                Err(FactorStoreError::DuplicateName { .. }) => continue,
+                result => return Ok(result?),
+            }
+        }
+    }
+    set_status(store, id, FactorStatus::Accepted, None)
 }
