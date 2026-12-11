@@ -5,9 +5,16 @@ mod fixture;
 fn binary_verifies_snapshots_and_audits_failures() {
     for &(case, expected) in fixture::CASES {
         let dir = tempfile::tempdir().unwrap();
-        let store = fixture::snapshot(dir.path(), case);
+        let store = fixture::snapshot(&dir.path().join("market"), case);
+        let config = tempfile::Builder::new()
+            .prefix("qsuited.toml")
+            .rand_bytes(0)
+            .tempfile_in(dir.path())
+            .unwrap();
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_qdata"))
-            .arg("--data-root")
+            .arg("--config")
+            .arg(config.path())
+            .arg("--home")
             .arg(dir.path())
             .arg("verify")
             .output()

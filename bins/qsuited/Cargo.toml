@@ -11,16 +11,17 @@ clap.workspace = true
 chrono.workspace = true
 qsuite-jobs.workspace = true
 qsuite-pricing.workspace = true
+qsuite-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-toml.workspace = true
 tower-http.workspace = true
 tower.workspace = true
 
 [dev-dependencies]
 qsuite-llm.workspace = true
 tempfile.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

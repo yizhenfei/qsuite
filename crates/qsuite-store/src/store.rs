@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -9,6 +8,7 @@ use chrono::Utc;
 use qsuite_core::{
     CALENDAR_START_DATE, EtfNav, SecurityInfo, ShareCapital, TradeDate, TradingCalendar,
 };
+use qsuite_storage::{StorageError, fs::atomic_write_bytes};
 
 use crate::calendar::{
     CALENDAR_TABLE_STEM, read_trading_calendar_parquet, validate_trading_calendar,
@@ -242,7 +242,7 @@ impl DataStore {
         Ok(())
     }
 
-    fn acquire_write_lock(&self) -> Result<File, StoreError> {
+    fn acquire_write_lock(&self) -> Result<WriteLock, StoreError> {
         let lock_path = self.root.join(LOCK_FILE);
         let file = OpenOptions::new()
             .create(true)
@@ -251,7 +251,7 @@ impl DataStore {
             .truncate(false)
             .open(&lock_path)?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(WriteLock(file)),
             Err(TryLockError::WouldBlock) => Err(StoreError::LockBusy(lock_path)),
             Err(TryLockError::Error(e)) => Err(StoreError::Io(e)),
         }
@@ -629,10 +629,18 @@ impl DataStore {
     }
 }
 
+struct WriteLock(File);
+
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Staged write transaction that commits by single atomic `rename` of `manifest.json`.
 pub struct PublishSession<'a> {
     store: &'a DataStore,
-    _lock: File,
+    _lock: WriteLock,
     staging_dir: PathBuf,
     staged: Vec<(PathBuf, PathBuf, String)>,
     committed: bool,
@@ -688,16 +696,12 @@ impl<'a> PublishSession<'a> {
             }
         }
         validate(&manifest)?;
-        let manifest_tmp = self.staging_dir.join("manifest.json.tmp");
         let mut json = serde_json::to_vec_pretty(&manifest)?;
         json.push(b'\n');
-        {
-            let mut file = File::create(&manifest_tmp)?;
-            file.write_all(&json)?;
-            file.sync_all()?;
-        }
-        fs::rename(&manifest_tmp, self.store.manifest_path())?;
-        sync_dir(self.store.root())?;
+        atomic_write_bytes(&self.store.manifest_path(), &json).map_err(|err| match err {
+            StorageError::Io { source, .. } => StoreError::Io(source),
+            other => StoreError::Io(std::io::Error::other(other)),
+        })?;
         self.committed = true;
         let _ = fs::remove_dir_all(&self.staging_dir);
         Ok(manifest)

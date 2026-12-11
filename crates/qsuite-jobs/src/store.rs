@@ -1,16 +1,19 @@
 use crate::{JobsError, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use qsuite_pricing::{
-    ModelPriceSchedule, ParserLlmConfig, PricingDiffItem, default_deepseek_schedules,
-    diff_schedules,
+    ModelPriceSchedule, PricingDiffItem, default_deepseek_schedules, diff_schedules,
 };
-use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
+use qsuite_storage::{StorageLayout, StorageSettings, fs::atomic_write_str};
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
+    fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
-    time::Duration,
 };
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -408,25 +411,40 @@ fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
 }
 
 impl Store {
-    pub fn open(state_dir: &Path, seed_defaults: bool) -> Result<Self> {
-        std::fs::create_dir_all(state_dir.join("configs"))?;
-        std::fs::create_dir_all(state_dir.join("logs"))?;
-        let path = state_dir.join("qsuited.db");
+    pub fn open(
+        layout: &StorageLayout,
+        storage: &StorageSettings,
+        seed_defaults: bool,
+    ) -> Result<Self> {
+        let busy_timeout_ms = i32::try_from(storage.sqlite_busy_timeout_ms).map_err(|_| {
+            JobsError::Invalid("sqlite_busy_timeout_ms exceeds SQLite's range".into())
+        })?;
+        let cache_size_kb = i32::try_from(storage.sqlite_cache_size_kb).map_err(|_| {
+            JobsError::Invalid("sqlite_cache_size_kb exceeds SQLite's range".into())
+        })?;
+        layout.ensure_dirs()?;
+        let path = layout.db_path();
         if !path.exists() {
             #[cfg(unix)]
             use std::os::unix::fs::OpenOptionsExt as _;
-            let mut options = std::fs::OpenOptions::new();
+            let mut options = fs::OpenOptions::new();
             options.create(true).write(true).truncate(false);
             #[cfg(unix)]
             options.mode(0o600);
             options.open(&path)?;
         }
         let mut db = Connection::open(path)?;
-        db.busy_timeout(Duration::from_millis(5000))?;
+        db.pragma_update(None, "busy_timeout", busy_timeout_ms)?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
-        if version == 0 {
+        db.pragma_update(None, "cache_size", -cache_size_kb)?;
+        db.set_transaction_behavior(TransactionBehavior::Immediate);
+        let tx = db.transaction()?;
+        let initialized = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'jobs')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !initialized {
             tx.execute_batch(SCHEMA)?;
             if seed_defaults && tx.query_row(
                 "SELECT NOT EXISTS (SELECT 1 FROM pricing_sources) AND NOT EXISTS (SELECT 1 FROM model_pricing)",
@@ -442,7 +460,6 @@ impl Store {
                     write_model(&tx, &schedule, Some(id))?;
                 }
             }
-            tx.pragma_update(None, "user_version", 1)?;
         }
         tx.commit()?;
         Ok(Self { db: Mutex::new(db) })
@@ -454,10 +471,9 @@ impl Store {
 
     pub(crate) fn submit(
         &self,
-        state_dir: &Path,
+        layout: &StorageLayout,
         req: &SubmitMiningJobRequest,
-        config: Option<&str>,
-        path: Option<&Path>,
+        snapshot: &str,
     ) -> Result<Job> {
         let mut db = self.lock();
         let tx = db.transaction()?;
@@ -478,24 +494,56 @@ impl Store {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let config_path = path.map_or_else(
-            || state_dir.join("configs").join(format!("job_{id}.toml")),
-            Path::to_path_buf,
-        );
-        let log_path = state_dir.join("logs").join(format!("job_{id}.log"));
+        let config_path = std::path::absolute(layout.job_config_path(id))?;
+        let log_path = std::path::absolute(layout.job_log_path(id))?;
         tx.execute(
             "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE id = ?3",
             params![path_text(&config_path)?, path_text(&log_path)?, id],
         )?;
-        if let Some(config) = config {
-            use std::io::Write as _;
-            let mut file = tempfile::NamedTempFile::new_in(state_dir.join("configs"))?;
-            file.write_all(config.as_bytes())?;
-            file.as_file().sync_all()?;
-            file.persist(&config_path).map_err(|error| error.error)?;
-        }
         let job = find_job(&tx, id)?;
-        tx.commit()?;
+        let job_dir = layout.job_dir(id);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&job_dir) {
+            Ok(()) => {}
+            Err(error)
+                if error.kind() == ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&job_dir)?.is_dir() => {}
+            Err(error) => return Err(error.into()),
+        }
+        let result = atomic_write_str(&config_path, snapshot)
+            .map_err(JobsError::from)
+            .and_then(|()| tx.execute_batch("COMMIT").map_err(JobsError::from));
+        if let Err(error) = result {
+            let can_cleanup = !tx.is_autocommit()
+                || (tx.execute_batch("BEGIN IMMEDIATE").is_ok()
+                    && matches!(find_job(&tx, id), Err(JobsError::NotFound(_))));
+            if can_cleanup {
+                let snapshot_cleanup = fs::remove_file(&config_path);
+                let directory_cleanup = fs::remove_dir(&job_dir);
+                for (path, result) in [
+                    (&config_path, snapshot_cleanup),
+                    (&job_dir, directory_cleanup),
+                ] {
+                    if let Err(cleanup_error) = result
+                        && !matches!(
+                            cleanup_error.kind(),
+                            ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+                        )
+                    {
+                        eprintln!(
+                            "qsuited could not clean up {}: {cleanup_error}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            return Err(error);
+        }
         Ok(job)
     }
 
@@ -856,32 +904,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn parser_settings(&self) -> Result<Option<ParserLlmConfig>> {
-        parser_settings(&self.lock())
-    }
-
-    pub fn set_parser_settings(&self, mut cfg: ParserLlmConfig) -> Result<ParserLlmConfig> {
-        validate_url(&cfg.endpoint)?;
-        if cfg.model.trim().is_empty() || cfg.api_key.trim().is_empty() {
-            return Err(JobsError::Invalid(
-                "parser model and API key are required".into(),
-            ));
-        }
-        let db = self.lock();
-        if let Some(existing) = parser_settings(&db)?
-            && cfg.api_key == existing.masked().api_key
-        {
-            cfg.api_key = existing.api_key;
-        }
-        if cfg.api_key.starts_with("sk-***") {
-            return Err(JobsError::Invalid("a parser API key is required".into()));
-        }
-        db.execute("INSERT INTO settings(key, value_json, updated_at) VALUES ('pricing_parser_llm', ?1, ?2)
-            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-            params![serde_json::to_string(&cfg)?, now()])?;
-        Ok(cfg.masked())
-    }
-
     pub(crate) fn sync_error(&self, source: &PricingSource, error: &str) -> Result<()> {
         self.lock().execute(
             "UPDATE pricing_sources SET last_error = ?2, last_checked_at = ?3,
@@ -1074,16 +1096,6 @@ fn ensure_model_idle(db: &Connection, model: &str) -> Result<()> {
         return Err(JobsError::Conflict(format!("pricing model {model} is in use by a queued or running job")));
     }
     Ok(())
-}
-
-fn parser_settings(db: &Connection) -> Result<Option<ParserLlmConfig>> {
-    Ok(db
-        .query_row(
-            "SELECT value_json FROM settings WHERE key = 'pricing_parser_llm'",
-            [],
-            |row| json_field(row, "value_json"),
-        )
-        .optional()?)
 }
 
 fn source_schedules(db: &Connection, id: i64) -> Result<Vec<ModelPriceSchedule>> {

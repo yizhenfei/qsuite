@@ -2,11 +2,7 @@ mod capabilities;
 mod dedup;
 mod mine;
 mod report;
-use clap::{
-    Args, Parser, Subcommand,
-    builder::{OsStringValueParser, TypedValueParser},
-    error::ErrorKind,
-};
+use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_eval::{
     EvalConfig, EvalContext, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec,
@@ -14,17 +10,16 @@ use qsuite_eval::{
 };
 use qsuite_factor::{FactorError, FactorSpec, check_factor};
 use qsuite_factor_store::*;
+use qsuite_storage::config;
 use qsuite_store::DataStore;
 use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Instant,
 };
 
-pub const DEFAULT_DB_DIR: &str = ".";
-pub const DB_FILE_NAME: &str = "qsuite.db";
 const DEFAULT_UNIVERSE: &str = "000300.SH";
 const DEFAULT_MIN_LIST_DAYS: i32 = 60;
 const DEFAULT_TRUNCATION: f64 = 0.08;
@@ -35,21 +30,10 @@ const DEFAULT_IC_HORIZON: usize = 1;
 #[derive(Parser)]
 #[command(version, about = "Check, register and evaluate factors")]
 pub struct Cli {
-    #[arg(
-        long,
-        env = "QSUITE_DATA_ROOT",
-        default_value = "./data",
-        global = true
-    )]
-    pub data_root: PathBuf,
-    #[arg(
-        long,
-        env = "QSUITE_DB",
-        default_value = DEFAULT_DB_DIR,
-        global = true,
-        value_parser = OsStringValueParser::new().map(PathBuf::from)
-    )]
-    pub db: PathBuf,
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "PATH")]
+    pub home: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -243,21 +227,6 @@ pub fn run_with_io<R: Read, W: Write, E: Write>(
     }
 }
 
-fn resolve_db_path(db_path: &Path) -> PathBuf {
-    if db_path.as_os_str().is_empty() {
-        PathBuf::from(DEFAULT_DB_DIR).join(DB_FILE_NAME)
-    } else if db_path.is_file()
-        || db_path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| matches!(ext, "db" | "sqlite" | "sqlite3"))
-    {
-        db_path.to_path_buf()
-    } else {
-        db_path.join(DB_FILE_NAME)
-    }
-}
-
 fn execute(
     cli: Cli,
     stdin: &mut dyn Read,
@@ -265,6 +234,9 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
+    let layout = config::resolve(cli.config, cli.home).map_err(|e| Failure(1, e.to_string()))?;
+    let factors = FactorStore::new(layout.db_path());
+    let market = DataStore::new(layout.market_dir());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
     match cli.command {
         Command::Check {
@@ -293,31 +265,17 @@ fn execute(
             source,
         } => {
             let toml = read(factor_file.as_deref(), stdin)?;
-            let factor =
-                FactorStore::new(resolve_db_path(&cli.db)).create_factor(CreateFactorInput {
-                    expr_toml: &toml,
-                    name: name.as_deref(),
-                    description: desc.as_deref(),
-                    parents: &parents,
-                    source,
-                })?;
+            let factor = factors.create_factor(CreateFactorInput {
+                expr_toml: &toml,
+                name: name.as_deref(),
+                description: desc.as_deref(),
+                parents: &parents,
+                source,
+            })?;
             report::record(out, &factor)?;
         }
-        Command::Dedup(args) => dedup::run(
-            args,
-            &FactorStore::new(resolve_db_path(&cli.db)),
-            &DataStore::new(cli.data_root),
-            stdin,
-            tty,
-            out,
-        )?,
-        Command::Mine(args) => mine::run(
-            args,
-            &DataStore::new(cli.data_root),
-            &FactorStore::new(resolve_db_path(&cli.db)),
-            out,
-            err,
-        )?,
+        Command::Dedup(args) => dedup::run(args, &factors, &market, stdin, tty, out)?,
+        Command::Mine(args) => mine::run(args, &market, &factors, out, err)?,
         Command::Eval(a) => {
             let started = Instant::now();
             let config = EvalConfig {
@@ -336,32 +294,27 @@ fn execute(
                 param_overrides: a.params.clone(),
             };
             if a.all || a.status.is_some() || a.targets.len() > 1 {
-                return evaluate_batch(&cli.db, cli.data_root, a, &config, out);
+                return evaluate_batch(&factors, &market, a, &config, out);
             }
             let registered = a
                 .targets
                 .first()
                 .map(String::as_str)
                 .filter(|t| *t != "-")
-                .map(|target| {
-                    let store = FactorStore::new(resolve_db_path(&cli.db));
-                    let factor = store.get_factor(target)?;
-                    Ok::<_, FactorStoreError>((store, factor))
-                })
+                .map(|target| factors.get_factor(target))
                 .transpose()?;
             let (spec, label) = match &registered {
-                Some((_, f)) => (
+                Some(f) => (
                     FactorSpec::parse_toml(&f.expr_toml)?,
                     format!("#{} {}", f.id, f.name.as_deref().unwrap_or("-")),
                 ),
                 None => (FactorSpec::parse_toml(&read(None, stdin)?)?, "stdin".into()),
             };
             let load_spec_us = report::elapsed_us(started);
-            let (r, eval) =
-                evaluate_factor_report_with_timing(&DataStore::new(cli.data_root), &spec, &config)?;
-            let save_db_us = if let Some((store, f)) = registered.filter(|_| !a.no_save) {
+            let (r, eval) = evaluate_factor_report_with_timing(&market, &spec, &config)?;
+            let save_db_us = if let Some(f) = registered.filter(|_| !a.no_save) {
                 let stage = Instant::now();
-                store.save_factor_eval(&f.id.to_string(), &r)?;
+                factors.save_factor_eval(&f.id.to_string(), &r)?;
                 report::elapsed_us(stage)
             } else {
                 0
@@ -396,15 +349,14 @@ fn execute(
             limit,
             json,
         } => {
-            let items =
-                FactorStore::new(resolve_db_path(&cli.db)).list_factors(&ListFactorsQuery {
-                    status,
-                    universe,
-                    source,
-                    since,
-                    sort,
-                    limit,
-                })?;
+            let items = factors.list_factors(&ListFactorsQuery {
+                status,
+                universe,
+                source,
+                since,
+                sort,
+                limit,
+            })?;
             if json {
                 report::json(out, &items)?;
             } else {
@@ -412,7 +364,7 @@ fn execute(
             }
         }
         Command::Show { target, json } => {
-            let detail = FactorStore::new(resolve_db_path(&cli.db)).get_factor_detail(&target)?;
+            let detail = factors.get_factor_detail(&target)?;
             if json {
                 report::json(out, &detail)?;
             } else {
@@ -426,25 +378,23 @@ fn execute(
             name,
             desc,
         } => {
-            let factor = FactorStore::new(resolve_db_path(&cli.db)).update_factor_status(
-                UpdateStatusInput {
-                    target: &target,
-                    new_status,
-                    status_note: note.as_deref(),
-                    name: name.as_deref(),
-                    description: desc.as_deref(),
-                },
-            )?;
+            let factor = factors.update_factor_status(UpdateStatusInput {
+                target: &target,
+                new_status,
+                status_note: note.as_deref(),
+                name: name.as_deref(),
+                description: desc.as_deref(),
+            })?;
             report::record(out, &factor)?;
         }
-        Command::Capabilities { json } => capabilities::write(&cli, out, json)?,
+        Command::Capabilities { json } => capabilities::write(&layout, &market, out, json)?,
     }
     Ok(())
 }
 
 fn evaluate_batch(
-    db_dir: &Path,
-    data_root: PathBuf,
+    store: &FactorStore,
+    market: &DataStore,
     args: EvalArgs,
     config: &EvalConfig,
     out: &mut dyn Write,
@@ -469,7 +419,6 @@ fn evaluate_batch(
         ));
     }
 
-    let store = FactorStore::new(resolve_db_path(db_dir));
     let factors = if args.targets.is_empty() {
         store
             .list_factors(&ListFactorsQuery {
@@ -500,8 +449,7 @@ fn evaluate_batch(
         specs.push(spec);
     }
     let load_spec_us = report::elapsed_us(started);
-    let (context, context_load) =
-        EvalContext::load_with_timing(&DataStore::new(data_root), config, max_warmup_days)?;
+    let (context, context_load) = EvalContext::load_with_timing(market, config, max_warmup_days)?;
     let mut results = Vec::with_capacity(factors.len());
     let mut timings = Vec::with_capacity(factors.len());
     for (factor, spec) in factors.into_iter().zip(specs) {

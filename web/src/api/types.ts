@@ -2,6 +2,29 @@ export type Decimal = string;
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded';
 
+type PathSource = 'cli' | 'env' | 'config' | 'derived';
+
+export interface StorageStatus {
+  home_dir: string;
+  home_source: PathSource;
+  market_dir: string;
+  db_path: string;
+  artifacts_dir: string;
+  jobs_dir: string;
+  log_dir: string;
+  log_source: PathSource;
+  cache_dir: string;
+  cache_source: PathSource;
+  backup_dir: string;
+  backup_source: PathSource;
+  home_free_bytes: number | null;
+  home_total_bytes: number | null;
+  home_free_percent: number | null;
+  backup_free_bytes: number | null;
+  db_size_bytes: number | null;
+  wal_size_bytes: number | null;
+}
+
 export interface ServiceStatus {
   version: string;
   uptime_secs: number;
@@ -10,6 +33,7 @@ export interface ServiceStatus {
   running_jobs: number;
   pending_maintenance_events: number;
   qfactor_available: boolean;
+  storage: StorageStatus;
 }
 
 export interface CostPolicy {
@@ -96,9 +120,10 @@ export interface LogChunk {
 }
 
 export interface ParserConfig {
-  endpoint: string;
-  model: string;
-  api_key: string;
+  configured: boolean;
+  endpoint: string | null;
+  model: string | null;
+  api_key_masked: string | null;
 }
 
 export interface SourceInput {

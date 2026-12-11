@@ -56,8 +56,7 @@ export const api = {
     request<MaintenanceEvent[]>(`/maintenance/events${queryString({ status, limit, offset })}`, { signal }),
   resolveEvent: (id: number, action: 'approve' | 'reject') =>
     write<MaintenanceEvent>(`/maintenance/events/${id}/${action}`, 'POST'),
-  parser: (signal: AbortSignal) => request<ParserConfig | null>('/settings/pricing-parser', { signal }),
-  saveParser: (input: ParserConfig) => write<ParserConfig>('/settings/pricing-parser', 'PUT', input),
+  parser: (signal: AbortSignal) => request<ParserConfig>('/settings/pricing-parser', { signal }),
   sources: (signal: AbortSignal) => request<PricingSource[]>('/pricing/sources', { signal }),
   createSource: (input: SourceInput) => write<PricingSource>('/pricing/sources', 'POST', input),
   updateSource: (id: number, input: SourceInput) =>

@@ -10,6 +10,7 @@ chrono.workspace = true
 qsuite-core.workspace = true
 qsuite-llm.workspace = true
 qsuite-pricing.workspace = true
+qsuite-storage.workspace = true
 qsuite-store.workspace = true
 rusqlite.workspace = true
 rust_decimal.workspace = true
@@ -19,6 +20,10 @@ thiserror.workspace = true
 tokio.workspace = true
 toml = { workspace = true, features = ["display"] }
 ureq.workspace = true
+
+[dev-dependencies]
+qsuite-backtest-store.workspace = true
+qsuite-factor-store.workspace = true
 tempfile.workspace = true
 
 [lints]

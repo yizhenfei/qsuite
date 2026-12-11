@@ -118,10 +118,27 @@ impl Output {
     }
 }
 
-fn cli(args: &[&str]) -> Output {
-    let args = std::iter::once("qbacktest")
-        .chain(args.iter().copied())
-        .map(OsString::from);
+fn empty_config(dir: &Path) -> tempfile::NamedTempFile {
+    tempfile::Builder::new()
+        .prefix("qsuited.toml")
+        .rand_bytes(0)
+        .tempfile_in(dir)
+        .unwrap()
+}
+
+fn cli(home: &Path, args: &[&str]) -> Output {
+    let temp = tempfile::tempdir().unwrap();
+    let config = empty_config(temp.path());
+    let args = [
+        "qbacktest",
+        "--home",
+        home.to_str().unwrap(),
+        "--config",
+        config.path().to_str().unwrap(),
+    ]
+    .into_iter()
+    .chain(args.iter().copied())
+    .map(OsString::from);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = qbacktest::run_with_io(args, &mut out, &mut err);
     Output {
@@ -136,9 +153,10 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
     let temp = tempfile::tempdir().unwrap();
     let plugin = build_plugin(&temp.path().join("target"));
     let plugin = plugin.to_str().unwrap();
-    let db = temp.path().join("database/qsuite.db");
+    let db = temp.path().join("db/qsuite.db");
     let data = temp.path().join("market");
     publish_market(&data);
+    let cli = |args: &[&str]| cli(temp.path(), args);
 
     let inspection = cli(&["inspect", plugin, "--format", "json"]).json();
     assert_eq!(inspection["metadata"]["name"], "etf_momentum");
@@ -158,10 +176,6 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
         let mut args = vec![
             "run",
             plugin,
-            "--db",
-            db.to_str().unwrap(),
-            "--data-dir",
-            data.to_str().unwrap(),
             "--start",
             "2024-02-01",
             "--end",
@@ -186,7 +200,7 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
             .contains("ETF momentum lookback: 1 trading days")
     );
     let report = report.json();
-    assert!(!db.exists());
+    assert!(!temp.path().join("db").exists());
     assert!(report.get("saved_run").is_none());
     assert_eq!(report["plugin_sha256"], sha);
     assert_eq!(
@@ -244,6 +258,7 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
             .contains("ETF momentum lookback")
     );
     let saved = saved.json();
+    assert!(db.is_file());
     let first_id = saved["saved_run"]["id"].as_i64().unwrap().to_string();
     assert_eq!(saved["saved_run"]["name"], "first");
     assert_eq!(saved["config"]["initial_cash"], "1000000.1234");
@@ -287,11 +302,7 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
     ])
     .error(2, "lookback must be a positive number");
 
-    let manage = |tail: &[&str]| {
-        let mut args = vec!["--db", db.to_str().unwrap()];
-        args.extend_from_slice(tail);
-        cli(&args)
-    };
+    let manage = cli;
     let list = manage(&["list", "--limit", "1", "--format", "json"]).json();
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["id"], second["saved_run"]["id"]);
@@ -338,22 +349,12 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
     manage(&["export", "first", "--out", stored_export.to_str().unwrap()]).error(2, "not found");
     manage(&["delete", "first"]).error(2, "not found");
 
-    let env_db = temp.path().join("env/qsuite.db");
+    let config = empty_config(temp.path());
     let child = Command::new(env!("CARGO_BIN_EXE_qbacktest"))
-        .env("QSUITE_DB_PATH", &env_db)
-        .env("QSUITE_DATA_DIR", &data)
-        .args([
-            "run",
-            plugin,
-            "--start",
-            "2024-02-01",
-            "--end",
-            "2024-03-04",
-            "--no-benchmark",
-            "--save",
-            "--log-level",
-            "off",
-        ])
+        .env("QSUITE_HOME", temp.path())
+        .arg("--config")
+        .arg(config.path())
+        .args(["list", "--format", "json"])
         .output()
         .unwrap();
     assert!(
@@ -361,17 +362,15 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
         "{}",
         String::from_utf8_lossy(&child.stderr)
     );
-    assert!(env_db.exists());
-    assert!(
-        String::from_utf8(child.stdout)
-            .unwrap()
-            .contains("Saved run")
-    );
+    let runs: Value = serde_json::from_slice(&child.stdout).unwrap();
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(runs[0]["id"], second["saved_run"]["id"]);
 }
 
 #[test]
 fn reports_argument_plugin_and_storage_errors() {
     let temp = tempfile::tempdir().unwrap();
+    let cli = |args: &[&str]| cli(temp.path(), args);
     let absent = temp.path().join("absent");
     let absent = absent.to_str().unwrap();
     cli(&["--help"]).success();
@@ -411,7 +410,51 @@ fn reports_argument_plugin_and_storage_errors() {
     .error(1, "--save");
     cli(&["inspect", absent]).error(2, "plugin file I/O error");
 
-    let bad_db = temp.path().join("invalid.db");
+    fs::create_dir(temp.path().join("db")).unwrap();
+    let bad_db = temp.path().join("db/qsuite.db");
     fs::write(&bad_db, "not a SQLite database").unwrap();
-    cli(&["--db", bad_db.to_str().unwrap(), "list"]).error(3, "not a database");
+    cli(&["list"]).error(3, "not a database");
+}
+
+#[test]
+fn missing_database_is_handled_without_creating_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("missing");
+    let cli = |args: &[&str]| cli(&home, args);
+    assert_eq!(
+        cli(&["list", "--format", "json"]).json(),
+        serde_json::json!([])
+    );
+    cli(&["show", "one"]).error(2, "not found");
+    cli(&["compare", "one", "two"]).error(2, "not found");
+    let export = temp.path().join("export");
+    cli(&["export", "one", "--out", export.to_str().unwrap()]).error(2, "not found");
+    cli(&["delete", "one"]).error(2, "not found");
+    assert!(!export.exists());
+    assert!(!home.exists());
+}
+
+#[test]
+fn legacy_storage_options_are_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let legacy_db = temp.path().join("legacy.db");
+    let legacy_data = temp.path().join("legacy-market");
+    let config = empty_config(temp.path());
+    let output = Command::new(env!("CARGO_BIN_EXE_qbacktest"))
+        .current_dir(temp.path())
+        .env_remove("QSUITE_HOME")
+        .env("QSUITE_DB_PATH", &legacy_db)
+        .env("QSUITE_DATA_DIR", &legacy_data)
+        .args(["list", "--config"])
+        .arg(config.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("QSUITE_HOME"));
+    assert!(!legacy_db.exists());
+    assert!(!temp.path().join("qsuite.db").exists());
+    for flag in ["--db", "--data-dir"] {
+        cli(temp.path(), &["list", flag, "legacy"])
+            .error(1, &format!("unexpected argument '{flag}'"));
+    }
 }

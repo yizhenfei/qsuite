@@ -1,21 +1,33 @@
 mod config;
 
+use chrono::Utc;
 use clap::Parser;
 use config::{Args, Config};
 use qsuite_jobs::JobManager;
+use qsuite_storage::fs::InstanceLock;
 use qsuited::http::build_router;
-use std::future::IntoFuture as _;
+use std::{future::IntoFuture as _, process::ExitCode};
 use tokio::sync::watch;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::load(Args::parse())?;
-    let manager = JobManager::new(config.jobs)?;
-    if let Some(settings) = config.pricing_parser_llm
-        && manager.store().parser_settings()?.is_none()
-    {
-        manager.store().set_parser_settings(settings)?;
+async fn main() -> ExitCode {
+    if let Err(error) = run(Args::parse()).await {
+        eprintln!("qsuited: {error}");
+        return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let started_at = Utc::now();
+    let config = Config::load(args)?;
+    let _instance_lock = InstanceLock::acquire(
+        &config.jobs.layout,
+        started_at,
+        env!("CARGO_PKG_VERSION"),
+        config.bind,
+    )?;
+    let manager = JobManager::new(config.jobs)?;
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

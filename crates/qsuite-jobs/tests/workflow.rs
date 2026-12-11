@@ -1,11 +1,15 @@
+use qsuite_backtest_store::BacktestStore;
+use qsuite_factor_store::{CreateMiningRunInput, FactorStore};
 use qsuite_jobs::{
     CostPolicy, Job, JobManager, JobStatus, JobsConfig, JobsError, PricingSourceInput, Store,
     SubmitMiningJobRequest,
 };
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
-use qsuite_pricing::{ModelPriceSchedule, default_deepseek_schedules};
+use qsuite_pricing::{ModelPriceSchedule, ParserLlmConfig, default_deepseek_schedules};
+use qsuite_storage::{PathSource, StorageLayout};
+use rusqlite::Connection;
 use rust_decimal::Decimal;
-use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     sync::watch,
@@ -38,30 +42,31 @@ fn fixture(script: &str) -> (TempDir, JobsConfig) {
     fs::write(&binary, format!("{SCRIPT}\n{script}\n")).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let config = JobsConfig {
-        state_dir: dir.path().join("state"),
-        data_root: dir.path().join("data"),
-        db_path: dir.path().join("qsuite.db"),
         qfactor_bin: binary,
         cancel_grace_secs: 1,
         default_llm_api_key: Some(CLI_KEY.into()),
-        ..JobsConfig::default()
+        ..JobsConfig::new(StorageLayout::new(dir.path().join("home"), PathSource::Cli))
     };
     (dir, config)
 }
 
+fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMiningJobRequest {
+    SubmitMiningJobRequest {
+        title: Some("Mining test".into()),
+        config_toml: Some(CONFIG.into()),
+        config_path: None,
+        cost_policy: CostPolicy {
+            pricing_model: "deepseek-flash".into(),
+            max_cost_per_factor: Decimal::ONE,
+            window_secs,
+            max_total_cost: max_total_cost.map(Decimal::from),
+        },
+    }
+}
+
 fn submit(manager: &JobManager, window_secs: u64, max_total_cost: Option<i64>) -> Job {
     manager
-        .submit_mining_job(SubmitMiningJobRequest {
-            title: Some("Mining test".into()),
-            config_toml: Some(CONFIG.into()),
-            config_path: None,
-            cost_policy: CostPolicy {
-                pricing_model: "deepseek-flash".into(),
-                max_cost_per_factor: Decimal::ONE,
-                window_secs,
-                max_total_cost: max_total_cost.map(Decimal::from),
-            },
-        })
+        .submit_mining_job(mining_request(window_secs, max_total_cost))
         .unwrap()
 }
 
@@ -102,16 +107,179 @@ async fn terminal(manager: &JobManager, id: i64) -> Job {
     .await
 }
 
+#[test]
+fn file_submissions_keep_an_independent_config_snapshot() {
+    let (dir, config) = fixture("exit 1");
+    let manager = JobManager::new(config).unwrap();
+    let source = dir.path().join("source.toml");
+    fs::write(&source, CONFIG).unwrap();
+    let job = manager
+        .submit_mining_job(SubmitMiningJobRequest {
+            config_toml: None,
+            config_path: Some(source.clone()),
+            ..mining_request(3600, None)
+        })
+        .unwrap();
+    let job_dir = dir.path().join("home/jobs").join(job.id.to_string());
+    assert_eq!(job.config_toml_path, job_dir.join("config.toml"));
+    assert_eq!(job.log_path, job_dir.join("run.log"));
+    fs::remove_file(source).unwrap();
+
+    let snapshot = fs::read_to_string(&job.config_toml_path).unwrap();
+    assert!(snapshot.contains("model = \"deepseek-flash\""));
+    let public = manager.public_mining_config(&job).unwrap();
+    assert!(public.contains("api_key = \"***\""));
+    assert!(!public.contains("inline-test-secret"));
+}
+
+#[test]
+fn submission_reuses_job_id_with_an_orphan_snapshot() {
+    let (_dir, config) = fixture("exit 1");
+    let manager = JobManager::new(config).unwrap();
+    let job_dir = manager.layout().job_dir(1);
+    let snapshot_path = manager.layout().job_config_path(1);
+    let unrelated = job_dir.join("keep.txt");
+    fs::create_dir(&job_dir).unwrap();
+    fs::write(&snapshot_path, "orphaned snapshot").unwrap();
+    fs::write(&unrelated, "keep").unwrap();
+
+    let job = submit(&manager, 3600, None);
+    assert_eq!(job.id, 1);
+    assert_eq!(job.config_toml_path, snapshot_path);
+    let snapshot = fs::read_to_string(snapshot_path).unwrap();
+    assert!(snapshot.contains("model = \"deepseek-flash\""));
+    assert!(!snapshot.contains("orphaned snapshot"));
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+}
+
+#[test]
+fn failed_submission_commit_removes_its_job_directory() {
+    let (_dir, config) = fixture("exit 1");
+    let manager = JobManager::new(config).unwrap();
+    let db = Connection::open(manager.layout().db_path()).unwrap();
+    db.execute_batch(
+        "CREATE TABLE rejected_jobs (job_id INTEGER REFERENCES jobs(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER reject_job AFTER INSERT ON jobs BEGIN
+             INSERT INTO rejected_jobs VALUES (-NEW.id);
+         END;",
+    )
+    .unwrap();
+
+    assert!(matches!(
+        manager.submit_mining_job(mining_request(3600, None)),
+        Err(JobsError::Database(_))
+    ));
+    assert!(manager.store().list_jobs(None, 10, 0).unwrap().is_empty());
+    let job_dir = manager.layout().job_dir(1);
+    assert!(!job_dir.exists());
+
+    fs::create_dir(&job_dir).unwrap();
+    let unrelated = job_dir.join("keep.txt");
+    fs::write(&unrelated, "keep").unwrap();
+    assert!(matches!(
+        manager.submit_mining_job(mining_request(3600, None)),
+        Err(JobsError::Database(_))
+    ));
+    assert!(!manager.layout().job_config_path(1).exists());
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
+
+    db.execute_batch("DROP TRIGGER reject_job;").unwrap();
+    let job = submit(&manager, 3600, None);
+    assert_eq!(job.id, 1);
+    assert!(job.config_toml_path.is_file());
+}
+
+#[test]
+fn jobs_share_the_database_with_factor_and_backtest_stores() {
+    fn user_version(path: &Path) -> i32 {
+        Connection::open(path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    for (jobs_first, backtest_first) in [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let (_dir, config) = fixture("exit 1");
+        let db_path = config.layout.db_path();
+        let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
+        if jobs_first {
+            assert_eq!(user_version(&db_path), 0);
+        }
+
+        let backtests = backtest_first.then(|| BacktestStore::open(&db_path).unwrap());
+        let factors = FactorStore::new(db_path.clone());
+        let run = factors
+            .create_mining_run(CreateMiningRunInput {
+                model: "deepseek-flash",
+                endpoint: "https://example.test",
+                config_hash: "test-config",
+                config_toml: "[llm]",
+            })
+            .unwrap();
+        let backtests = backtests.unwrap_or_else(|| BacktestStore::open(&db_path).unwrap());
+        let research_version = user_version(&db_path);
+        assert_ne!(research_version, 0);
+
+        let manager = manager.unwrap_or_else(|| JobManager::new(config.clone()).unwrap());
+        let job = submit(&manager, 3600, None);
+        assert_eq!(user_version(&db_path), research_version);
+        let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
+        assert_eq!(reopened.get_job(job.id).unwrap().status, JobStatus::Queued);
+        assert_eq!(factors.get_mining_run(run.id).unwrap(), run);
+        assert!(
+            factors
+                .list_factors(&Default::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(backtests.list_runs(None).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn pricing_parser_settings_live_in_memory() {
+    let (_dir, mut config) = fixture("exit 1");
+    config.pricing_parser_llm = Some(ParserLlmConfig {
+        endpoint: "https://example.test/v1".into(),
+        model: "test-parser".into(),
+        api_key: "parser-test-secret".into(),
+    });
+    let manager = JobManager::new(config.clone()).unwrap();
+    assert_eq!(manager.pricing_parser_llm().unwrap().model, "test-parser");
+    let db = Connection::open(manager.layout().db_path()).unwrap();
+    let settings: u64 = db
+        .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(settings, 0);
+
+    config.pricing_parser_llm = None;
+    let restarted = JobManager::new(config).unwrap();
+    assert!(restarted.pricing_parser_llm().is_none());
+    let source = &restarted.store().list_sources().unwrap()[0];
+    assert!(matches!(
+        restarted.sync_pricing_source(source.id).await,
+        Err(JobsError::Conflict(_))
+    ));
+}
+
 #[tokio::test]
 async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
-    let (_dir, config) = fixture(
+    let (dir, mut config) = fixture(
         r#"
+        [ "$1" = --home ]
+        [ -f "$2/db/qsuite.db" ]
+        [ -d "$2/market" ]
+        [ "$3" = --config ]
+        [ "$4" = "${0%/*}/qsuited.toml" ]
+        [ "$5" = mine ]
+        shift 5
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --api-key) printf 'key: %s\n' "$2" >&2; shift ;;
-                --config) grep -q 'model = "deepseek-flash"' "$2"; shift ;;
+                --mine-config) grep -q 'model = "deepseek-flash"' "$2"; grep 'api_key' "$2" >&2; shift ;;
                 --model) [ "$2" = deepseek-flash ]; shift ;;
-                --resume) exit 1 ;;
+                --config|--db|--data-root|--state-dir|--resume) exit 1 ;;
             esac
             shift
         done
@@ -127,6 +295,9 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
         wait_for_term
     "#,
     );
+    let daemon_config = dir.path().join("qsuited.toml");
+    fs::write(&daemon_config, "").unwrap();
+    config.layout.config_path = Some(daemon_config);
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 3600, Some(1));
     let (stop, worker) = scheduler(&manager);
@@ -157,6 +328,7 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
     assert!(log.contains("graceful TERM"), "{log}");
     assert!(log.contains("\"--api-key\", \"***\""));
     assert!(log.contains("key: ***"));
+    assert!(log.contains("api_key = \"***\""));
     assert!(!log.contains(CLI_KEY));
     assert!(!log.contains("inline-test-secret"));
     stop_scheduler(stop, worker).await;
@@ -446,7 +618,7 @@ fn approval_rolls_back_when_a_later_model_conflicts_and_seeding_is_one_time() {
         store.delete_model(&model.schedule.model).unwrap();
     }
     drop(manager);
-    let reopened = Store::open(&config.state_dir, true).unwrap();
+    let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
     assert!(reopened.list_sources().unwrap().is_empty());
     assert!(reopened.list_models().unwrap().is_empty());
 }
@@ -465,7 +637,7 @@ async fn each_round_uses_current_pricing_and_the_local_cn_calendar() {
         wait_for_term
     "#,
     );
-    let data = DataStore::new(&config.data_root);
+    let data = DataStore::new(config.layout.market_dir());
     let manager = JobManager::new(config).unwrap();
     data.publish_trading_calendar(
         &TradingCalendar::new(vec![

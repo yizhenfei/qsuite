@@ -7,12 +7,17 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use qsuite_jobs::{
-    CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, SubmitMiningJobRequest,
+    CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, ServiceStatus,
+    SubmitMiningJobRequest,
 };
-use qsuite_pricing::{ModelPriceSchedule, ParserLlmConfig};
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::json;
-use std::path::PathBuf;
+use qsuite_pricing::ModelPriceSchedule;
+use qsuite_storage::{StorageLayout, fs::disk_usage};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path as FsPath, PathBuf},
+};
 use tower::ServiceExt as _;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -27,7 +32,7 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
         .route("/jobs/{id}/metrics", get(metrics))
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/logs", get(logs))
-        .route("/settings/pricing-parser", get(get_parser).put(put_parser))
+        .route("/settings/pricing-parser", get(get_parser))
         .route("/pricing/sources", get(list_sources).post(create_source))
         .route(
             "/pricing/sources/{id}",
@@ -90,9 +95,10 @@ impl From<JobsError> for ApiError {
             JobsError::Pricing(qsuite_pricing::PricingError::Invalid(_)) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_pricing")
             }
-            JobsError::Database(_) | JobsError::Io(_) | JobsError::Json(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
-            }
+            JobsError::Database(_)
+            | JobsError::Io(_)
+            | JobsError::Storage(_)
+            | JobsError::Json(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
         let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
             eprintln!("qsuited API: {error}");
@@ -231,7 +237,68 @@ enum SubmitBody {
 }
 
 async fn status(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(blocking(move || manager.status()).await?))
+    #[derive(Serialize)]
+    struct StatusResponse {
+        #[serde(flatten)]
+        service: ServiceStatus,
+        storage: Value,
+    }
+
+    Ok(Json(
+        blocking(move || {
+            Ok(StatusResponse {
+                service: manager.status()?,
+                storage: storage_status(manager.layout()),
+            })
+        })
+        .await?,
+    ))
+}
+
+fn storage_status(layout: &StorageLayout) -> Value {
+    let probe_disk = |path: &FsPath| {
+        disk_usage(path)
+            .inspect_err(|error| eprintln!("qsuited warning: {error}"))
+            .ok()
+    };
+    let home_disk = probe_disk(&layout.home_dir);
+    let backup_disk = probe_disk(&layout.backup_dir);
+    let db_path = layout.db_path();
+    let mut wal_path = db_path.as_os_str().to_owned();
+    wal_path.push("-wal");
+
+    json!({
+        "home_dir": layout.home_dir.to_string_lossy(),
+        "home_source": layout.home_source,
+        "market_dir": layout.market_dir().to_string_lossy(),
+        "db_path": db_path.to_string_lossy(),
+        "artifacts_dir": layout.artifacts_dir().to_string_lossy(),
+        "jobs_dir": layout.jobs_dir().to_string_lossy(),
+        "log_dir": layout.log_dir.to_string_lossy(),
+        "log_source": layout.log_source,
+        "cache_dir": layout.cache_dir.to_string_lossy(),
+        "cache_source": layout.cache_source,
+        "backup_dir": layout.backup_dir.to_string_lossy(),
+        "backup_source": layout.backup_source,
+        "home_total_bytes": home_disk.as_ref().map(|disk| disk.total_bytes),
+        "home_free_bytes": home_disk.map(|disk| disk.free_bytes),
+        "home_free_percent": home_disk.map(|disk| disk.free_percent),
+        "backup_free_bytes": backup_disk.map(|disk| disk.free_bytes),
+        "db_size_bytes": file_size(&db_path),
+        "wal_size_bytes": file_size(FsPath::new(&wal_path)),
+    })
+}
+
+fn file_size(path: &FsPath) -> Option<u64> {
+    fs::metadata(path)
+        .inspect_err(|error| {
+            eprintln!(
+                "qsuited warning: could not read size of {}: {error}",
+                path.display()
+            );
+        })
+        .ok()
+        .map(|metadata| metadata.len())
 }
 
 async fn list_jobs(
@@ -325,25 +392,16 @@ async fn logs(
     ))
 }
 
-async fn get_parser(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(
-        blocking(move || {
-            Ok(manager
-                .store()
-                .parser_settings()?
-                .map(|settings| settings.masked()))
-        })
-        .await?,
-    ))
-}
-
-async fn put_parser(
-    State(manager): State<JobManager>,
-    ApiJson(cfg): ApiJson<ParserLlmConfig>,
-) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(
-        blocking(move || manager.store().set_parser_settings(cfg)).await?,
-    ))
+async fn get_parser(State(manager): State<JobManager>) -> Json<Value> {
+    let masked = manager
+        .pricing_parser_llm()
+        .map(|settings| settings.masked());
+    Json(json!({
+        "configured": masked.is_some(),
+        "endpoint": masked.as_ref().map(|settings| &settings.endpoint),
+        "model": masked.as_ref().map(|settings| &settings.model),
+        "api_key_masked": masked.as_ref().map(|settings| &settings.api_key),
+    }))
 }
 
 async fn list_sources(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {

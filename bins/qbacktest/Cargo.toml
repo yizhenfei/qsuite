@@ -11,6 +11,7 @@ qsuite-backtest.workspace = true
 qsuite-backtest-store.workspace = true
 qsuite-core.workspace = true
 qsuite-plugin-loader.workspace = true
+qsuite-storage.workspace = true
 qsuite-store.workspace = true
 qsuite-strategy-sdk.workspace = true
 rust_decimal.workspace = true

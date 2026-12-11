@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, IsTerminal, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,7 @@ use qsuite_ingest::{
     SOHU_HOST, SOHU_MIN_INTERVAL_MS, TENCENT_HOST, TENCENT_MIN_INTERVAL_MS, build_calendar,
     fetch_calendar_raw_with_progress,
 };
+use qsuite_storage::config;
 use qsuite_store::{DataStore, Manifest};
 
 use crate::{Cli, Command, CutoffArgs, Dataset, resolve_cutoff_date, status::status};
@@ -209,7 +211,16 @@ fn with_audit(
     run: impl FnOnce(&mut AuditLog) -> RunResult,
 ) -> RunResult {
     store.ensure_layout()?;
-    let mut audit = AuditLog::create(&store.logs_dir(), command)?;
+    audit_run(&store.logs_dir(), command, cutoff_date, run)
+}
+
+fn audit_run(
+    logs_dir: &Path,
+    command: &str,
+    cutoff_date: &str,
+    run: impl FnOnce(&mut AuditLog) -> RunResult,
+) -> RunResult {
+    let mut audit = AuditLog::create(logs_dir, command)?;
     audit.record(AuditEvent::RunStarted {
         command: command.into(),
         cutoff_date: cutoff_date.into(),
@@ -312,7 +323,7 @@ impl VerifyProgress<'_> {
 
 fn full_verify(
     store: &DataStore,
-    audit: &mut AuditLog,
+    audit: Option<&mut AuditLog>,
     out: &mut impl Write,
     mut progress: VerifyProgress<'_>,
 ) -> RunResult {
@@ -387,7 +398,9 @@ fn full_verify(
     record["ok"] = serde_json::Value::Bool(result.is_ok());
     writeln!(out, "{record}")?;
     out.flush()?;
-    audit.record(AuditEvent::SnapshotVerified { report: record })?;
+    if let Some(audit) = audit {
+        audit.record(AuditEvent::SnapshotVerified { report: record })?;
+    }
     result?;
     Ok(())
 }
@@ -762,9 +775,7 @@ fn log_market_build_progress(out: &mut impl Write, ev: MarketBuildProgress) {
         }
     }
 }
-fn load_market_patches(
-    patch_dir: Option<&std::path::Path>,
-) -> Result<MarketPatchSet, Box<dyn Error>> {
+fn load_market_patches(patch_dir: Option<&Path>) -> Result<MarketPatchSet, Box<dyn Error>> {
     match patch_dir {
         Some(dir) => Ok(MarketPatchSet::load_from_dir(dir)?),
         None => Ok(MarketPatchSet::embedded()?),
@@ -1132,7 +1143,7 @@ fn advance_snapshot(
         )?;
         drop(years);
         if sync {
-            full_verify(store, audit, out, VerifyProgress::SameAsOut)?;
+            full_verify(store, Some(audit), out, VerifyProgress::SameAsOut)?;
             log_progress(
                 out,
                 format_args!(
@@ -1181,7 +1192,21 @@ fn advance_snapshot(
     })
 }
 fn dispatch<'a>(
-    mut cli: Cli,
+    cli: Cli,
+    now: DateTime<Utc>,
+    client: impl Fn() -> &'a HttpClient + Copy,
+    factory: &mut BaoStockFactory<'_>,
+    out: &mut impl Write,
+    live_stderr: bool,
+) -> RunResult {
+    let layout = config::resolve(cli.config, cli.home)?;
+    let store = DataStore::new(layout.market_dir());
+    run_command(cli.command, &store, now, client, factory, out, live_stderr)
+}
+
+fn run_command<'a>(
+    mut command: Command,
+    store: &DataStore,
     now: DateTime<Utc>,
     client: impl Fn() -> &'a HttpClient + Copy,
     factory: &mut BaoStockFactory<'_>,
@@ -1207,14 +1232,13 @@ fn dispatch<'a>(
         cutoff,
         force,
         patch_dir,
-    } = &cli.command
+    } = &command
     {
         let patches = load_market_patches(patch_dir.as_deref())?;
-        let store = DataStore::new(&cli.data_root);
         let date = resolve_cutoff_date(now, cutoff.include_today, cutoff.until)?;
         if store.manifest_path().is_file() {
             let previous = store.read_manifest()?;
-            let sync = matches!(cli.command, Command::Sync { .. });
+            let sync = matches!(command, Command::Sync { .. });
             if previous.tables.security_industry.is_some()
                 || previous.tables.share_capital.is_some()
                 || previous.tables.etf_nav.is_some()
@@ -1222,17 +1246,32 @@ fn dispatch<'a>(
                     && (!sync || date != previous.latest_trade_date()?))
             {
                 let fetch = sync.then(|| (client(), factory));
-                return advance_snapshot(&store, &previous, date, *force, &patches, fetch, out);
+                return advance_snapshot(store, &previous, date, *force, &patches, fetch, out);
             }
         }
     }
-    if let Some(only @ None) = selection(&mut cli.command) {
+    if let Some(only @ None) = selection(&mut command) {
         *only = Some(Dataset::Calendar);
-        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
-        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Security);
-        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
-        let store = DataStore::new(&cli.data_root);
-        let date = match &cli.command {
+        run_command(
+            command.clone(),
+            store,
+            now,
+            client,
+            factory,
+            out,
+            live_stderr,
+        )?;
+        *selection(&mut command).expect("dataset command") = Some(Dataset::Security);
+        run_command(
+            command.clone(),
+            store,
+            now,
+            client,
+            factory,
+            out,
+            live_stderr,
+        )?;
+        let date = match &command {
             Command::Build { cutoff, .. }
             | Command::Fetch { cutoff, .. }
             | Command::Sync { cutoff, .. } => {
@@ -1240,71 +1279,102 @@ fn dispatch<'a>(
             }
             _ => unreachable!(),
         };
-        if listed_indices(&store, date)?.is_empty() {
+        if listed_indices(store, date)?.is_empty() {
             writeln!(out, "[index] skipped (no listed index on/before cutoff)")?;
         } else {
-            *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Index);
-            dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
+            *selection(&mut command).expect("dataset command") = Some(Dataset::Index);
+            run_command(
+                command.clone(),
+                store,
+                now,
+                client,
+                factory,
+                out,
+                live_stderr,
+            )?;
         }
-        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Market);
-        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
-        if let Command::Fetch { force, .. } = cli.command {
-            return with_audit(&store, "fetch", &date.to_string(), |_| {
+        *selection(&mut command).expect("dataset command") = Some(Dataset::Market);
+        run_command(
+            command.clone(),
+            store,
+            now,
+            client,
+            factory,
+            out,
+            live_stderr,
+        )?;
+        if let Command::Fetch { force, .. } = command {
+            return with_audit(store, "fetch", &date.to_string(), |_| {
                 let securities = prepare_security_info_from_raw(&store.raw_dir(), date, None)?;
                 industry_fetch_with_securities(
                     client(),
                     factory,
-                    &store,
+                    store,
                     &securities,
                     date,
                     force,
                     out,
                 )?;
-                share_capital_fetch(client(), &store, date, force, Some(&securities), out)?;
-                etf_nav_fetch(client(), &store, date, force, Some(&securities), out)
+                share_capital_fetch(client(), store, date, force, Some(&securities), out)?;
+                etf_nav_fetch(client(), store, date, force, Some(&securities), out)
             });
         }
-        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::Industry);
-        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
-        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::ShareCapital);
-        dispatch(cli.clone(), now, client, factory, out, live_stderr)?;
-        *selection(&mut cli.command).expect("dataset command") = Some(Dataset::EtfNav);
-        if matches!(cli.command, Command::Sync { .. }) {
-            dispatch(cli, now, client, factory, out, live_stderr)?;
-            return with_audit(&store, "sync", &date.to_string(), |audit| {
-                full_verify(&store, audit, out, VerifyProgress::SameAsOut)
+        *selection(&mut command).expect("dataset command") = Some(Dataset::Industry);
+        run_command(
+            command.clone(),
+            store,
+            now,
+            client,
+            factory,
+            out,
+            live_stderr,
+        )?;
+        *selection(&mut command).expect("dataset command") = Some(Dataset::ShareCapital);
+        run_command(
+            command.clone(),
+            store,
+            now,
+            client,
+            factory,
+            out,
+            live_stderr,
+        )?;
+        *selection(&mut command).expect("dataset command") = Some(Dataset::EtfNav);
+        if matches!(command, Command::Sync { .. }) {
+            run_command(command, store, now, client, factory, out, live_stderr)?;
+            return with_audit(store, "sync", &date.to_string(), |audit| {
+                full_verify(store, Some(audit), out, VerifyProgress::SameAsOut)
             });
         }
     }
-    let store = DataStore::new(cli.data_root);
     let resolve = |args: CutoffArgs| resolve_cutoff_date(now, args.include_today, args.until);
-    match cli.command {
+    match command {
         Command::Fetch {
             only,
             cutoff,
             force,
         } => {
             let date = resolve(cutoff)?;
-            with_audit(&store, "fetch", &date.to_string(), |_| {
+            with_audit(store, "fetch", &date.to_string(), |_| {
                 if only == Some(Dataset::EtfNav) {
-                    return etf_nav_fetch(client(), &store, date, force, None, out);
+                    return etf_nav_fetch(client(), store, date, force, None, out);
                 }
                 if only == Some(Dataset::ShareCapital) {
-                    return share_capital_fetch(client(), &store, date, force, None, out);
+                    return share_capital_fetch(client(), store, date, force, None, out);
                 }
                 if only == Some(Dataset::Industry) {
-                    return industry_fetch(client(), factory, &store, date, force, out);
+                    return industry_fetch(client(), factory, store, date, force, out);
                 }
                 if only == Some(Dataset::Market) {
-                    return market_fetch(client(), factory, &store, date, force, out);
+                    return market_fetch(client(), factory, store, date, force, out);
                 }
                 if only == Some(Dataset::Index) {
-                    return index_fetch(client(), factory, &store, date, force, out);
+                    return index_fetch(client(), factory, store, date, force, out);
                 }
                 if only == Some(Dataset::Security) {
-                    return security_fetch(client(), &store, date, force, out);
+                    return security_fetch(client(), store, date, force, out);
                 }
-                let r = stage_fetch(client(), &store, date, force, out)?;
+                let r = stage_fetch(client(), store, date, force, out)?;
                 writeln!(
                     out,
                     "command=fetch cutoff={date} fetched={} skipped_frozen={}",
@@ -1325,33 +1395,26 @@ fn dispatch<'a>(
             } else {
                 None
             };
-            with_audit(&store, "build", &date.to_string(), |audit| {
+            with_audit(store, "build", &date.to_string(), |audit| {
                 if only == Some(Dataset::EtfNav) {
-                    return etf_nav_build(&store, date, out);
+                    return etf_nav_build(store, date, out);
                 }
                 if only == Some(Dataset::ShareCapital) {
-                    return share_capital_build(&store, date, audit, out);
+                    return share_capital_build(store, date, audit, out);
                 }
                 if only == Some(Dataset::Industry) {
-                    return industry_build(&store, date, audit, out);
+                    return industry_build(store, date, audit, out);
                 }
                 if only == Some(Dataset::Market) {
-                    return market_build(
-                        &store,
-                        date,
-                        force,
-                        patches.as_ref().unwrap(),
-                        audit,
-                        out,
-                    );
+                    return market_build(store, date, force, patches.as_ref().unwrap(), audit, out);
                 }
                 if only == Some(Dataset::Index) {
-                    return index_build(&store, date, audit, out);
+                    return index_build(store, date, audit, out);
                 }
                 if only == Some(Dataset::Security) {
-                    return security_build(&store, date, audit, out);
+                    return security_build(store, date, audit, out);
                 }
-                let (cal, manifest) = stage_build(&store, date, audit, out)?;
+                let (cal, manifest) = stage_build(store, date, audit, out)?;
                 writeln!(
                     out,
                     "command=build latest_trade_date={} rows={} manifest={}",
@@ -1363,11 +1426,7 @@ fn dispatch<'a>(
             })
         }
         Command::Verify { only } => {
-            let label = store
-                .read_manifest()
-                .map(|m| m.latest_trade_date)
-                .unwrap_or_default();
-            with_audit(&store, "verify", &label, |audit| {
+            let mut verify = |audit: Option<&mut AuditLog>| {
                 if only.is_none() {
                     let mut stderr = io::stderr().lock();
                     let progress = if live_stderr {
@@ -1375,27 +1434,27 @@ fn dispatch<'a>(
                     } else {
                         VerifyProgress::None
                     };
-                    return full_verify(&store, audit, out, progress);
+                    return full_verify(store, audit, out, progress);
                 }
                 if only == Some(Dataset::EtfNav) {
-                    return etf_nav_verify(&store, out);
+                    return etf_nav_verify(store, out);
                 }
                 if only == Some(Dataset::ShareCapital) {
-                    return share_capital_verify(&store, out);
+                    return share_capital_verify(store, out);
                 }
                 if only == Some(Dataset::Industry) {
-                    return industry_verify(&store, out);
+                    return industry_verify(store, out);
                 }
                 if only == Some(Dataset::Market) {
-                    return market_verify(&store, out);
+                    return market_verify(store, out);
                 }
                 if only == Some(Dataset::Index) {
-                    return index_verify(&store, out);
+                    return index_verify(store, out);
                 }
                 if only == Some(Dataset::Security) {
-                    return security_verify(&store, out);
+                    return security_verify(store, out);
                 }
-                let cal = stage_verify(&store, out)?;
+                let cal = stage_verify(store, out)?;
                 writeln!(
                     out,
                     "command=verify rows={} start={} latest={}",
@@ -1404,7 +1463,16 @@ fn dispatch<'a>(
                     cal.last()
                 )?;
                 Ok(())
-            })
+            };
+            let logs_dir = store.logs_dir();
+            if !logs_dir.is_dir() {
+                return verify(None);
+            }
+            let label = store
+                .read_manifest()
+                .map(|m| m.latest_trade_date)
+                .unwrap_or_default();
+            audit_run(&logs_dir, "verify", &label, |audit| verify(Some(audit)))
         }
         Command::Sync {
             only,
@@ -1418,40 +1486,40 @@ fn dispatch<'a>(
             } else {
                 None
             };
-            with_audit(&store, "sync", &date.to_string(), |audit| {
+            with_audit(store, "sync", &date.to_string(), |audit| {
                 if only == Some(Dataset::EtfNav) {
-                    etf_nav_fetch(client(), &store, date, force, None, out)?;
-                    etf_nav_build(&store, date, out)?;
-                    return etf_nav_verify(&store, out);
+                    etf_nav_fetch(client(), store, date, force, None, out)?;
+                    etf_nav_build(store, date, out)?;
+                    return etf_nav_verify(store, out);
                 }
                 if only == Some(Dataset::ShareCapital) {
-                    share_capital_fetch(client(), &store, date, force, None, out)?;
-                    share_capital_build(&store, date, audit, out)?;
-                    return share_capital_verify(&store, out);
+                    share_capital_fetch(client(), store, date, force, None, out)?;
+                    share_capital_build(store, date, audit, out)?;
+                    return share_capital_verify(store, out);
                 }
                 if only == Some(Dataset::Industry) {
-                    industry_fetch(client(), factory, &store, date, force, out)?;
-                    industry_build(&store, date, audit, out)?;
-                    return industry_verify(&store, out);
+                    industry_fetch(client(), factory, store, date, force, out)?;
+                    industry_build(store, date, audit, out)?;
+                    return industry_verify(store, out);
                 }
                 if only == Some(Dataset::Market) {
-                    market_fetch(client(), factory, &store, date, force, out)?;
-                    market_build(&store, date, force, patches.as_ref().unwrap(), audit, out)?;
-                    return market_verify(&store, out);
+                    market_fetch(client(), factory, store, date, force, out)?;
+                    market_build(store, date, force, patches.as_ref().unwrap(), audit, out)?;
+                    return market_verify(store, out);
                 }
                 if only == Some(Dataset::Index) {
-                    index_fetch(client(), factory, &store, date, force, out)?;
-                    index_build(&store, date, audit, out)?;
-                    return index_verify(&store, out);
+                    index_fetch(client(), factory, store, date, force, out)?;
+                    index_build(store, date, audit, out)?;
+                    return index_verify(store, out);
                 }
                 if only == Some(Dataset::Security) {
-                    security_fetch(client(), &store, date, force, out)?;
-                    security_build(&store, date, audit, out)?;
-                    return security_verify(&store, out);
+                    security_fetch(client(), store, date, force, out)?;
+                    security_build(store, date, audit, out)?;
+                    return security_verify(store, out);
                 }
-                let r = stage_fetch(client(), &store, date, force, out)?;
-                stage_build(&store, date, audit, out)?;
-                let cal = stage_verify(&store, out)?;
+                let r = stage_fetch(client(), store, date, force, out)?;
+                stage_build(store, date, audit, out)?;
+                let cal = stage_verify(store, out)?;
                 writeln!(
                     out,
                     "command=sync fetched={} skipped_frozen={} rows={} latest_trade_date={}",
@@ -1463,7 +1531,7 @@ fn dispatch<'a>(
                 Ok(())
             })
         }
-        Command::Status => status(&store, out),
+        Command::Status => status(store, out),
         Command::Gc { min_age_secs } => {
             let r = store.gc(Duration::from_secs(min_age_secs))?;
             writeln!(

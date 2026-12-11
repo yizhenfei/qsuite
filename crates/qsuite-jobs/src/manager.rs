@@ -6,9 +6,10 @@ use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
 use qsuite_llm::{LlmConfig, LlmProvider, OpenAiCompatClient};
 use qsuite_pricing::{
-    ModelPriceSchedule, PricingError, checked_calculate_cost, fetch_url_text,
+    ModelPriceSchedule, ParserLlmConfig, PricingError, checked_calculate_cost, fetch_url_text,
     parse_pricing_with_llm, select_rates,
 };
+use qsuite_storage::StorageLayout;
 use qsuite_store::DataStore;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -41,7 +42,6 @@ pub struct JobManager {
 struct Inner {
     cfg: JobsConfig,
     store: Store,
-    db_dir: PathBuf,
     wake: Notify,
     cancellation: watch::Sender<()>,
     sync_lock: Mutex<()>,
@@ -130,7 +130,7 @@ impl WaveCommand {
 }
 
 impl JobManager {
-    pub fn new(mut cfg: JobsConfig) -> Result<Self> {
+    pub fn new(cfg: JobsConfig) -> Result<Self> {
         if cfg.max_concurrent_jobs == 0 || cfg.retry_backoff_secs.is_empty() {
             return Err(JobsError::Invalid(
                 "scheduler needs a positive concurrency limit and at least one retry delay".into(),
@@ -144,28 +144,12 @@ impl JobManager {
         {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
-        cfg.state_dir = std::path::absolute(&cfg.state_dir)?;
-        let db_dir = match cfg.db_path.file_name().and_then(|name| name.to_str()) {
-            Some("qsuite.db") if !cfg.db_path.is_dir() => cfg
-                .db_path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .to_owned(),
-            _ => cfg.db_path.clone(),
-        };
-        if db_dir.is_file() {
-            return Err(JobsError::Invalid(
-                "db_path must be a directory or a qsuite.db file path".into(),
-            ));
-        }
-        let store = Store::open(&cfg.state_dir, cfg.seed_defaults)?;
-        let market_data = DataStore::new(&cfg.data_root);
+        let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
+        let market_data = DataStore::new(cfg.layout.market_dir());
         Ok(Self {
             inner: Arc::new(Inner {
                 cfg,
                 store,
-                db_dir,
                 wake: Notify::new(),
                 cancellation: watch::channel(()).0,
                 sync_lock: Mutex::new(()),
@@ -178,6 +162,14 @@ impl JobManager {
 
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    pub fn layout(&self) -> &StorageLayout {
+        &self.inner.cfg.layout
+    }
+
+    pub fn pricing_parser_llm(&self) -> Option<&ParserLlmConfig> {
+        self.inner.cfg.pricing_parser_llm.as_ref()
     }
 
     pub fn status(&self) -> Result<ServiceStatus> {
@@ -207,38 +199,26 @@ impl JobManager {
                 "pricing model and positive cost limits and window are required".into(),
             ));
         }
-        let (config, path) = match (&req.config_toml, &req.config_path) {
-            (Some(raw), None) => {
-                let mut config = parse_mining_config(raw)?;
-                config
-                    .get_mut("llm")
-                    .and_then(toml::Value::as_table_mut)
-                    .expect("validated llm table")
-                    .insert(
-                        "model".into(),
-                        toml::Value::String(policy.pricing_model.clone()),
-                    );
-                let normalized = toml::to_string(&config)
-                    .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
-                (Some(normalized), None)
-            }
-            (None, Some(path)) => {
-                let path = std::path::absolute(path)?;
-                read_mining_config(&path)?;
-                (None, Some(path))
-            }
+        let mut config = match (&req.config_toml, &req.config_path) {
+            (Some(raw), None) => parse_mining_config(raw)?,
+            (None, Some(path)) => read_mining_config(path)?,
             _ => {
                 return Err(JobsError::Invalid(
                     "provide exactly one of config_toml and config_path".into(),
                 ));
             }
         };
-        let job = self.store().submit(
-            &self.inner.cfg.state_dir,
-            &req,
-            config.as_deref(),
-            path.as_deref(),
-        )?;
+        config
+            .get_mut("llm")
+            .and_then(toml::Value::as_table_mut)
+            .expect("validated llm table")
+            .insert(
+                "model".into(),
+                toml::Value::String(policy.pricing_model.clone()),
+            );
+        let snapshot = toml::to_string(&config)
+            .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
+        let job = self.store().submit(self.layout(), &req, &snapshot)?;
         self.inner.wake.notify_one();
         Ok(job)
     }
@@ -460,19 +440,20 @@ impl JobManager {
             .default_llm_api_key
             .as_deref()
             .filter(|key| !key.trim().is_empty());
-        let mut args = vec![
-            "--data-root".into(),
-            self.inner.cfg.data_root.clone().into_os_string(),
-            "--db".into(),
-            self.inner.db_dir.clone().into_os_string(),
+        let layout = self.layout();
+        let mut args = vec!["--home".into(), layout.home_dir.clone().into_os_string()];
+        if let Some(config_path) = &layout.config_path {
+            args.extend(["--config".into(), config_path.clone().into_os_string()]);
+        }
+        args.extend([
             "mine".into(),
-            "--config".into(),
+            "--mine-config".into(),
             job.config_toml_path.clone().into_os_string(),
             "--model".into(),
             job.cost_policy.pricing_model.clone().into(),
             "--json".into(),
             "--progress-json".into(),
-        ];
+        ]);
         if let Some(run_id) = job.current_run_id {
             args.extend(["--resume".into(), run_id.to_string().into()]);
         }
@@ -695,18 +676,18 @@ impl JobManager {
     pub async fn sync_pricing_source(&self, id: i64) -> Result<MaintenanceEvent> {
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
-            let cfg = manager.store().parser_settings()?.ok_or_else(|| {
+            let cfg = manager.pricing_parser_llm().ok_or_else(|| {
                 JobsError::Conflict("pricing parser LLM is not configured".into())
             })?;
             let provider = OpenAiCompatClient::with_api_key(
                 LlmConfig {
-                    model: cfg.model,
-                    endpoint: cfg.endpoint,
+                    model: cfg.model.clone(),
+                    endpoint: cfg.endpoint.clone(),
                     timeout_secs: FETCH_TIMEOUT_SECS,
                     max_retries: 0,
                     ..LlmConfig::default()
                 },
-                cfg.api_key,
+                cfg.api_key.clone(),
             )
             .map_err(|error| JobsError::External(error.to_string()))?;
             manager.sync_pricing_source_with_fetcher(id, fetch_url_text, &provider)
@@ -743,7 +724,7 @@ impl JobManager {
                 _ = shutdown_requested(&mut shutdown) => return,
                 _ = ticks.tick() => {}
             }
-            if !matches!(self.store().parser_settings(), Ok(Some(_))) {
+            if self.pricing_parser_llm().is_none() {
                 continue;
             }
             match self.store().list_sources() {

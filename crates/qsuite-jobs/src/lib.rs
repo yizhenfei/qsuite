@@ -24,6 +24,8 @@ pub enum JobsError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
+    Storage(#[from] qsuite_storage::StorageError),
+    #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Pricing(#[from] qsuite_pricing::PricingError),
