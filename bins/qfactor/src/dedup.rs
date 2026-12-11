@@ -155,6 +155,12 @@ pub(super) fn run(
                 Some(value) if value != "-" && !Path::new(value).exists() => {
                     qsuite_factor_store::TargetRef::parse(value)?;
                     let factor = store.get_factor(value)?;
+                    if factor.kind != qsuite_factor_store::FactorKind::Expr {
+                        return Err(Failure(
+                            1,
+                            format!("dedup requires an expression factor: {value}"),
+                        ));
+                    }
                     (Some(factor.id), FactorSpec::parse_toml(&factor.expr_toml)?)
                 }
                 _ => (
@@ -179,6 +185,7 @@ pub(super) fn run(
     };
     let accepted = store.list_factors(&ListFactorsQuery {
         status: Some(FactorStatus::Accepted),
+        kind: Some(qsuite_factor_store::FactorKind::Expr),
         limit: usize::MAX,
         ..Default::default()
     })?;

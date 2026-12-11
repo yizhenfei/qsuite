@@ -1,22 +1,23 @@
 mod capabilities;
+mod combine;
 mod dedup;
 mod mine;
 mod report;
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_eval::{
-    EvalConfig, EvalContext, EvalError, ExecPriceMode, NeutralizeMode, UniverseSpec,
-    evaluate_factor_report_with_timing,
+    EvalConfig, EvalContext, EvalError, EvalTiming, ExecPriceMode, FactorEvalRunTiming,
+    NeutralizeMode, UniverseSpec, evaluate_factor_report_with_timing,
 };
 use qsuite_factor::{FactorError, FactorSpec, check_factor};
 use qsuite_factor_store::*;
-use qsuite_storage::{config, sqlite::SqliteConfig};
+use qsuite_storage::{StorageLayout, config, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
 use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
@@ -54,9 +55,12 @@ enum Command {
         source: FactorSource,
     },
     Eval(EvalArgs),
+    Combine(combine::CombineArgs),
     Dedup(dedup::DedupArgs),
     Mine(mine::MineArgs),
     List {
+        #[arg(long, value_name = "expr|lgbm")]
+        kind: Option<FactorKind>,
         #[arg(long)]
         status: Option<FactorStatus>,
         #[arg(long)]
@@ -105,6 +109,23 @@ struct EvalArgs {
     all: bool,
     #[arg(long)]
     no_save: bool,
+    #[command(flatten)]
+    eval: EvalOptions,
+    #[arg(long="param",value_name="KEY=VALUE",value_parser=parameter)]
+    params: Vec<(String, String)>,
+    #[arg(long)]
+    json: Option<PathBuf>,
+    #[arg(long)]
+    daily_csv: Option<PathBuf>,
+    #[arg(long)]
+    ic_csv: Option<PathBuf>,
+    #[arg(long)]
+    timing: bool,
+    #[arg(long)]
+    timing_json: Option<PathBuf>,
+}
+#[derive(Args)]
+struct EvalOptions {
     #[arg(long)]
     start: TradeDate,
     #[arg(long)]
@@ -127,20 +148,27 @@ struct EvalArgs {
     booksize: f64,
     #[arg(long, default_value_t = DEFAULT_IC_HORIZON)]
     ic_horizon: usize,
-    #[arg(long="param",value_name="KEY=VALUE",value_parser=parameter)]
-    params: Vec<(String, String)>,
     #[arg(long)]
     no_quantiles: bool,
-    #[arg(long)]
-    json: Option<PathBuf>,
-    #[arg(long)]
-    daily_csv: Option<PathBuf>,
-    #[arg(long)]
-    ic_csv: Option<PathBuf>,
-    #[arg(long)]
-    timing: bool,
-    #[arg(long)]
-    timing_json: Option<PathBuf>,
+}
+impl EvalOptions {
+    fn config(&self, param_overrides: Vec<(String, String)>) -> EvalConfig {
+        EvalConfig {
+            start: self.start,
+            end: self.end,
+            universe: self.universe.clone(),
+            benchmark: self.benchmark,
+            min_list_days: self.min_list_days,
+            neutralize: self.neutralize,
+            exec_price: self.exec_price,
+            truncation: self.truncation,
+            decay: self.decay,
+            booksize: self.booksize,
+            ic_horizon: self.ic_horizon,
+            quantiles: !self.no_quantiles,
+            param_overrides,
+        }
+    }
 }
 fn parameter(raw: &str) -> Result<(String, String), String> {
     raw.split_once('=')
@@ -232,8 +260,8 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let (layout, settings) =
-        config::resolve_with_settings(cli.config).map_err(|e| Failure(1, e.to_string()))?;
+    let (layout, settings, lightgbm) = config::resolve_with_settings_and_lightgbm(cli.config)
+        .map_err(|e| Failure(1, e.to_string()))?;
     let factors = FactorStore::with_config(layout.db_path(), &SqliteConfig::from(&settings));
     let market = DataStore::new(layout.market_dir());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
@@ -274,26 +302,28 @@ fn execute(
             report::record(out, &factor)?;
         }
         Command::Dedup(args) => dedup::run(args, &factors, &market, stdin, tty, out)?,
+        Command::Combine(args) => combine::execute(
+            args,
+            &factors,
+            &market,
+            &layout,
+            lightgbm.library_path.as_deref(),
+            out,
+        )?,
         Command::Mine(args) => mine::run(args, &market, &factors, out, err)?,
         Command::Eval(a) => {
             let started = Instant::now();
-            let config = EvalConfig {
-                start: a.start,
-                end: a.end,
-                universe: a.universe.clone(),
-                benchmark: a.benchmark,
-                min_list_days: a.min_list_days,
-                neutralize: a.neutralize,
-                exec_price: a.exec_price,
-                truncation: a.truncation,
-                decay: a.decay,
-                booksize: a.booksize,
-                ic_horizon: a.ic_horizon,
-                quantiles: !a.no_quantiles,
-                param_overrides: a.params.clone(),
-            };
+            let config = a.eval.config(a.params.clone());
             if a.all || a.status.is_some() || a.targets.len() > 1 {
-                return evaluate_batch(&factors, &market, a, &config, out);
+                return evaluate_batch(
+                    &factors,
+                    &market,
+                    &layout,
+                    lightgbm.library_path.as_deref(),
+                    a,
+                    &config,
+                    out,
+                );
             }
             let registered = a
                 .targets
@@ -302,15 +332,48 @@ fn execute(
                 .filter(|t| *t != "-")
                 .map(|target| factors.get_factor(target))
                 .transpose()?;
-            let (spec, label) = match &registered {
-                Some(f) => (
-                    FactorSpec::parse_toml(&f.expr_toml)?,
-                    format!("#{} {}", f.id, f.name.as_deref().unwrap_or("-")),
-                ),
-                None => (FactorSpec::parse_toml(&read(None, stdin)?)?, "stdin".into()),
+            let input = match &registered {
+                Some(factor) => EvalInput::registered(&factors, factor, &config)?,
+                None => EvalInput::Expr(FactorSpec::parse_toml(&read(None, stdin)?)?),
             };
+            let label = registered.as_ref().map_or_else(
+                || "stdin".into(),
+                |factor| format!("#{} {}", factor.id, factor.name.as_deref().unwrap_or("-")),
+            );
             let load_spec_us = report::elapsed_us(started);
-            let (r, eval) = evaluate_factor_report_with_timing(&market, &spec, &config)?;
+            let (r, eval, effective) = match input {
+                EvalInput::Expr(spec) => {
+                    let (r, eval) = evaluate_factor_report_with_timing(&market, &spec, &config)?;
+                    let effective = effective_spec(&spec, &config)?;
+                    (r, eval, Some(effective))
+                }
+                EvalInput::Lgbm(spec) => {
+                    let stage = Instant::now();
+                    let (context, load) = EvalContext::load_with_timing(
+                        &market,
+                        &config,
+                        combine::warmup_days(&spec),
+                    )?;
+                    let factor = registered.as_ref().expect("LightGBM factor is registered");
+                    let r = combine::evaluate(
+                        &market,
+                        &layout,
+                        lightgbm.library_path.as_deref(),
+                        &context,
+                        &config,
+                        factor,
+                        &spec,
+                    )?;
+                    let eval = EvalTiming {
+                        total_us: report::elapsed_us(stage),
+                        load_metadata_us: load.load_metadata_us,
+                        panel_load: load.panel_load,
+                        build_universe_mask_us: load.build_universe_mask_us,
+                        ..Default::default()
+                    };
+                    (r, eval, None)
+                }
+            };
             let save_db_us = if let Some(f) = registered.filter(|_| !a.no_save) {
                 let stage = Instant::now();
                 factors.save_factor_eval(&f.id.to_string(), &r)?;
@@ -321,10 +384,7 @@ fn execute(
             let stage = Instant::now();
             report::exports(&r, a.json, a.daily_csv, a.ic_csv)?;
             let export_files_us = report::elapsed_us(stage);
-            let effective = spec
-                .with_param_overrides(&config.param_overrides)
-                .map_err(|e| Failure(1, e.to_string()))?;
-            report::evaluation(out, &r, &label, &effective)?;
+            report::evaluation(out, &r, &label, effective.as_ref())?;
             let cli_timing = report::CliTiming {
                 total_us: report::elapsed_us(started),
                 load_spec_us,
@@ -340,6 +400,7 @@ fn execute(
             }
         }
         Command::List {
+            kind,
             status,
             universe,
             source,
@@ -349,6 +410,7 @@ fn execute(
             json,
         } => {
             let items = factors.list_factors(&ListFactorsQuery {
+                kind,
                 status,
                 universe,
                 source,
@@ -394,6 +456,8 @@ fn execute(
 fn evaluate_batch(
     store: &FactorStore,
     market: &DataStore,
+    layout: &StorageLayout,
+    library_path: Option<&Path>,
     args: EvalArgs,
     config: &EvalConfig,
     out: &mut dyn Write,
@@ -438,21 +502,41 @@ fn evaluate_batch(
         return Err(Failure(1, "no matching factors found".into()));
     }
     let mut max_warmup_days = 0;
-    let mut specs = Vec::with_capacity(factors.len());
+    let mut inputs = Vec::with_capacity(factors.len());
     for factor in &factors {
-        let spec = FactorSpec::parse_toml(&factor.expr_toml)?;
-        let effective = spec
-            .with_param_overrides(&config.param_overrides)
-            .map_err(|e| Failure(1, e.to_string()))?;
-        max_warmup_days = max_warmup_days.max(check_factor(&effective)?.warmup_days);
-        specs.push(spec);
+        let input = EvalInput::registered(store, factor, config)?;
+        let warmup = match &input {
+            EvalInput::Expr(spec) => check_factor(&effective_spec(spec, config)?)?.warmup_days,
+            EvalInput::Lgbm(spec) => combine::warmup_days(spec),
+        };
+        max_warmup_days = max_warmup_days.max(warmup);
+        inputs.push(input);
     }
     let load_spec_us = report::elapsed_us(started);
     let (context, context_load) = EvalContext::load_with_timing(market, config, max_warmup_days)?;
     let mut results = Vec::with_capacity(factors.len());
     let mut timings = Vec::with_capacity(factors.len());
-    for (factor, spec) in factors.into_iter().zip(specs) {
-        let (evaluation, run) = context.evaluate_with_timing(&spec, config)?;
+    for (factor, input) in factors.into_iter().zip(inputs) {
+        let (evaluation, run) = match input {
+            EvalInput::Expr(spec) => context.evaluate_with_timing(&spec, config)?,
+            EvalInput::Lgbm(spec) => {
+                let stage = Instant::now();
+                let evaluation = combine::evaluate(
+                    market,
+                    layout,
+                    library_path,
+                    &context,
+                    config,
+                    &factor,
+                    &spec,
+                )?;
+                let run = FactorEvalRunTiming {
+                    total_us: report::elapsed_us(stage),
+                    ..Default::default()
+                };
+                (evaluation, run)
+            }
+        };
         let save_db_us = if args.no_save {
             0
         } else {
@@ -482,4 +566,42 @@ fn evaluate_batch(
         report::batch_timing(out, &timing)?;
     }
     Ok(())
+}
+
+enum EvalInput {
+    Expr(FactorSpec),
+    Lgbm(Box<LgbmFactorSpec>),
+}
+
+impl EvalInput {
+    fn registered(
+        store: &FactorStore,
+        factor: &FactorRecord,
+        config: &EvalConfig,
+    ) -> Result<Self, Failure> {
+        match factor.kind {
+            FactorKind::Expr => Ok(Self::Expr(FactorSpec::parse_toml(&factor.expr_toml)?)),
+            FactorKind::Lgbm => {
+                if !config.param_overrides.is_empty() {
+                    return Err(Failure(
+                        1,
+                        format!("--param is unavailable for LightGBM factor #{}", factor.id),
+                    ));
+                }
+                let detail = store.get_factor_detail(&factor.id.to_string())?;
+                let spec = detail.lgbm_spec.ok_or_else(|| {
+                    Failure(
+                        3,
+                        format!("missing LightGBM specification for factor #{}", factor.id),
+                    )
+                })?;
+                Ok(Self::Lgbm(Box::new(spec)))
+            }
+        }
+    }
+}
+
+fn effective_spec(spec: &FactorSpec, config: &EvalConfig) -> Result<FactorSpec, Failure> {
+    spec.with_param_overrides(&config.param_overrides)
+        .map_err(|e| Failure(1, e.to_string()))
 }

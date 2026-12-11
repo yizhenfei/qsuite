@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, ffi::c_void, ptr};
 
 use qsuite_strategy_sdk::{
-    Strategy, StrategyContext, StrategyMeta, StrategyResult,
+    Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol,
     ffi::{FfiMetaOut, PluginDescriptor, make_plugin_descriptor},
 };
 
@@ -28,7 +28,13 @@ impl Strategy for Fixture {
         Ok(())
     }
 
-    fn on_bar_open(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        let symbol = Symbol::from_str("510300.SH");
+        let factors = ctx.factors("动量");
+        assert_eq!(factors.len(), 1);
+        assert_eq!(factors[0].symbol, symbol);
+        assert_eq!(ctx.factor("动量", symbol), Some(0.75));
+        assert_eq!(ctx.factor("missing", symbol), None);
         assert!(!self.panic, "strategy panic: 停止");
         Err("strategy error: 停止".into())
     }
@@ -57,7 +63,7 @@ unsafe extern "C" fn bad_metadata(_: *const c_void, out: *mut FfiMetaOut) {
 pub extern "C" fn qbt_plugin_entry() -> PluginDescriptor {
     let mut descriptor = make_plugin_descriptor::<Fixture>();
     if cfg!(feature = "wrong-abi") {
-        descriptor.abi_version += 1;
+        descriptor.abi_version = 1;
     }
     if cfg!(feature = "wrong-layout") {
         descriptor.layout_hash ^= 1;

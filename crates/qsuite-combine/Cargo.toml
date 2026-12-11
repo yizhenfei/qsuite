@@ -1,0 +1,23 @@
+[package]
+name = "qsuite-combine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-core.workspace = true
+qsuite-store.workspace = true
+qsuite-factor.workspace = true
+qsuite-eval.workspace = true
+qsuite-lgbm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -200,10 +200,13 @@ pub fn json(out: &mut dyn Write, v: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut *out, v)?;
     writeln!(out)
 }
-fn number(v: Option<f64>) -> String {
+pub(super) fn number(v: Option<f64>) -> String {
     v.map_or_else(|| "N/A".into(), |x| format!("{x:.4}"))
 }
-fn export(path: PathBuf, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+pub(super) fn export(
+    path: PathBuf,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
     let save = || {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -526,20 +529,23 @@ pub fn evaluation(
     out: &mut dyn Write,
     r: &FactorEvalReport,
     label: &str,
-    spec: &FactorSpec,
+    spec: Option<&FactorSpec>,
 ) -> io::Result<()> {
     let c = &r.config;
     writeln!(
         out,
-        "[1] Simulation Config\nfactor: {label} ({})\neffective params:",
+        "[1] Simulation Config\nfactor: {label} ({})",
         &r.expr_hash[..16]
     )?;
-    for (k, v) in &spec.effective_params {
-        let value = match v {
-            ParamValue::Int(v) => v.to_string(),
-            ParamValue::Float(v) => v.as_f64().to_string(),
-        };
-        writeln!(out, "  {k}={value}")?;
+    if let Some(spec) = spec {
+        writeln!(out, "effective params:")?;
+        for (k, v) in &spec.effective_params {
+            let value = match v {
+                ParamValue::Int(v) => v.to_string(),
+                ParamValue::Float(v) => v.as_f64().to_string(),
+            };
+            writeln!(out, "  {k}={value}")?;
+        }
     }
     writeln!(
         out,
@@ -556,6 +562,11 @@ pub fn evaluation(
         c.decay,
         c.booksize
     )?;
+    evaluation_metrics(out, r)
+}
+
+pub(super) fn evaluation_metrics(out: &mut dyn Write, r: &FactorEvalReport) -> io::Result<()> {
+    let c = &r.config;
     writeln!(
         out,
         "[2] IC & Rank IC Summary\nic_horizon: {}",
@@ -708,6 +719,7 @@ pub fn list(out: &mut dyn Write, items: &[FactorListItem]) -> io::Result<()> {
         &[
             ("ID", Right),
             ("Name", Left),
+            ("Kind", Left),
             ("Status", Left),
             ("Parents", Left),
             ("CREATED", Left),
@@ -722,6 +734,7 @@ pub fn list(out: &mut dyn Write, items: &[FactorListItem]) -> io::Result<()> {
             let mut row = vec![
                 f.id.to_string(),
                 f.name.as_deref().unwrap_or("-").into(),
+                f.kind.to_string(),
                 f.status.to_string(),
                 format!("{:?}", f.parent_ids),
                 f.created_at.clone(),
@@ -737,14 +750,20 @@ pub fn detail(out: &mut dyn Write, d: &FactorDetail) -> io::Result<()> {
     record(out, f)?;
     writeln!(
         out,
-        "source: {}\ncreated_at: {}\nupdated_at: {}\nstatus_note: {}\ndescription: {}\nexpr_toml:\n{}",
+        "kind: {}\nsource: {}\ncreated_at: {}\nupdated_at: {}\nstatus_note: {}\ndescription: {}",
+        f.kind,
         f.source,
         f.created_at,
         f.updated_at,
         f.status_note.as_deref().unwrap_or("-"),
         f.description.as_deref().unwrap_or("-"),
-        f.expr_toml
     )?;
+    if f.kind == qsuite_factor_store::FactorKind::Expr {
+        writeln!(out, "expr_toml:\n{}", f.expr_toml)?;
+    }
+    if let Some(spec) = &d.lgbm_spec {
+        super::combine::show(out, spec)?;
+    }
     for (label, factors) in [("Parents", &d.parents), ("Children", &d.children)] {
         writeln!(out, "{label}")?;
         let rows = factors

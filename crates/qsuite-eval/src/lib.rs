@@ -42,7 +42,7 @@ pub use timing::{
     ContextLoadTiming, EvalTiming, ExprEvalTimingSummary, FactorEvalRunTiming, OpTimingSummary,
     PanelLoadTimingSummary, SampleBuildTimingSummary, SimTimingSummary,
 };
-pub use universe::EvalContext;
+pub use universe::{EvalContext, load_signal_panel};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSummaryConfig {
@@ -159,6 +159,27 @@ fn prepare_factor(
 }
 
 impl EvalContext {
+    pub fn evaluate_signal_matrix(
+        &self,
+        signal_values: &[f64],
+        signal_hash: &str,
+        warmup_days: usize,
+        config: &EvalConfig,
+    ) -> Result<FactorEvalReport, EvalError> {
+        self.check_config(config)?;
+        let sample = self.build_sample_from_values(signal_values, warmup_days)?;
+        let (sim, _) = sim::simulate_with_timing(&sample, config, self.mode);
+        Ok(build_report(
+            self,
+            &sample,
+            sim,
+            signal_hash.to_owned(),
+            warmup_days,
+            BTreeMap::new(),
+            config,
+        ))
+    }
+
     pub fn evaluate(
         &self,
         spec: &FactorSpec,
@@ -195,7 +216,15 @@ impl EvalContext {
         let (sample, expr_eval, build_observations_us) = self.build_sample_for_factor(&checked)?;
         let (sim, simulate) = sim::simulate_with_timing(&sample, config, self.mode);
         let stage = Instant::now();
-        let report = build_report(self, &sample, sim, checked, effective, config);
+        let report = build_report(
+            self,
+            &sample,
+            sim,
+            checked.expr_hash,
+            checked.warmup_days,
+            report_params(effective, config),
+            config,
+        );
         let compute_metrics_us = dur_us(stage.elapsed());
         Ok((
             report,
@@ -211,14 +240,10 @@ impl EvalContext {
     }
 }
 
-fn build_report(
-    context: &EvalContext,
-    sample: &universe::Sample<'_>,
-    sim: sim::Simulation,
-    checked: CheckedFactor,
+fn report_params(
     effective: &FactorSpec,
     config: &EvalConfig,
-) -> FactorEvalReport {
+) -> BTreeMap<String, serde_json::Value> {
     let mut params = BTreeMap::new();
     for (key, value) in &effective.effective_params {
         if config.param_overrides.iter().any(|(k, _)| k == key) {
@@ -236,12 +261,24 @@ fn build_report(
             params.insert(key.clone(), value);
         }
     }
+    params
+}
+
+fn build_report(
+    context: &EvalContext,
+    sample: &universe::Sample<'_>,
+    sim: sim::Simulation,
+    expr_hash: String,
+    warmup_days: usize,
+    params: BTreeMap<String, serde_json::Value>,
+    config: &EvalConfig,
+) -> FactorEvalReport {
     let summary = EvalSummaryConfig {
         start_date: sample.dates[0],
         end_date: *sample.dates.last().expect("settlement date"),
         data_latest_date: context.latest,
         trading_days: sim.daily.len(),
-        warmup_days: checked.warmup_days,
+        warmup_days,
         universe: config.universe.to_string(),
         benchmark: context.benchmark.to_string(),
         min_list_days: config.min_list_days,
@@ -254,7 +291,7 @@ fn build_report(
         quantiles: config.quantiles,
     };
     FactorEvalReport {
-        expr_hash: checked.expr_hash,
+        expr_hash,
         eval_config_hash: fingerprint(&summary, &params),
         param_overrides_json: serde_json::to_string(&params).expect("serializable parameters"),
         config: summary,

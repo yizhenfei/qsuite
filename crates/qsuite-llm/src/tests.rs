@@ -419,6 +419,7 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         description: Some(
             "000300.SH 2018-01-01 /Volumes/TI600 沪深300 涨跌停 limit_up is_st".into(),
         ),
+        kind: qsuite_factor_store::FactorKind::Expr,
         expr_toml: FORMULA.into(),
         expr_hash: "private-expression-hash".into(),
         status,

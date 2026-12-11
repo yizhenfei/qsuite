@@ -264,6 +264,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),
                 ("factor", 4, "mining_messages"),
+                ("factor", 5, "factor_lgbm_specs"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
             ]

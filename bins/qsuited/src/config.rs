@@ -125,6 +125,7 @@ mod tests {
             "[scheduler]\nunknown = true",
             "[pricing_parser_llm]\nendpoint = 'https://parser.example.test/v1'\nmodel = 'parser'\napi_key = 'parser-key'\nunknown = true",
             "[storage]\nunknown = true",
+            "[lightgbm]\nunknown = true",
         ] {
             let error = toml::from_str::<config::ConfigFile>(raw).err().unwrap();
             assert!(error.message().contains("unknown field"), "{raw}: {error}");

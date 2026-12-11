@@ -240,12 +240,31 @@ pub fn evaluate_on_panel_with_timing(
     panel: &MarketPanel,
     universe: &UniverseMask,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
+    evaluate_on_panel_from_with_timing(checked, panel, universe, panel.eval_start_idx)
+}
+
+pub fn evaluate_on_panel_from(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    mask: &UniverseMask,
+    start_idx: usize,
+) -> Result<FactorOutput, FactorError> {
+    evaluate_on_panel_from_with_timing(checked, panel, mask, start_idx).map(|(out, _)| out)
+}
+
+fn evaluate_on_panel_from_with_timing(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+    start_idx: usize,
+) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
     let started = Instant::now();
     let rows = panel.dates.len();
     let cols = panel.securities.len();
     if universe.rows() != rows
         || universe.cols() != cols
         || panel.eval_start_idx > rows
+        || start_idx > rows
         || panel.adj_factor.len() != rows * cols
         || panel.sector_group.len() != rows * cols
         || panel.industry_group.len() != rows * cols
@@ -345,7 +364,7 @@ pub fn evaluate_on_panel_with_timing(
     let execute = stage.elapsed();
     let stage = Instant::now();
     let data = slots[p.output].take().unwrap();
-    let start = panel.eval_start_idx;
+    let start = start_idx;
     let mut values = match data {
         Data::Numeric(Cow::Owned(mut v)) => {
             v.drain(..start * cols);

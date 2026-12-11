@@ -13,6 +13,9 @@ market_read_only = false
 [binaries]
 qfactor = "/usr/local/bin/qfactor"
 
+# [lightgbm]
+# library_path = "/usr/local/lib/lib_lightgbm.so"
+
 [llm]
 # api_key = "sk-..."
 

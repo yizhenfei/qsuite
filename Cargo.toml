@@ -15,6 +15,8 @@ members = [
     "crates/qsuite-llm",
     "crates/qsuite-pricing",
     "crates/qsuite-jobs",
+    "crates/qsuite-lgbm",
+    "crates/qsuite-combine",
     "bins/qsuited",
     "bins/qdata",
     "bins/qfactor",
@@ -61,6 +63,8 @@ qsuite-plugin-loader = { path = "crates/qsuite-plugin-loader" }
 qsuite-llm = { path = "crates/qsuite-llm" }
 qsuite-pricing = { path = "crates/qsuite-pricing" }
 qsuite-jobs = { path = "crates/qsuite-jobs" }
+qsuite-lgbm = { path = "crates/qsuite-lgbm" }
+qsuite-combine = { path = "crates/qsuite-combine" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "sync", "time", "io-util", "signal", "fs"] }
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }

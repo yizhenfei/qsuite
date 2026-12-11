@@ -13,8 +13,8 @@
 为同时实现**零浮点精度损失**与**零堆分配跨 FFI 传递**，SDK 所有标识符、日期、价格、金额与股数均采用定长 `#[repr(C)]` 值类型（全为 `Copy`）：
 
 ```rust
-/// 协议主版本号，加载器启动时强制校验一致。
-pub const ABI_VERSION: u32 = 1;
+/// 协议主版本号，加载器启动时强制校验一致（v2 新增零拷贝因子查询 API）。
+pub const ABI_VERSION: u32 = 2;
 
 /// 价格与金额定点标度（10^4，对应 DECIMAL(18, 4)，精度 0.0001 元）。
 pub const PRICE_SCALE_FACTOR: i64 = 10_000;
@@ -203,6 +203,14 @@ pub trait StrategyContext {
     fn index_bar(&self, index_id: Symbol) -> Option<IndexBarView>;
     fn index_history(&self, index_id: Symbol, count: usize) -> &[IndexBarView];
 
+    // ============== 3.5 因子值查询（严格防未来函数） ==============
+
+    /// 按因子名称（或挂载时传入的 ID 字符串）查询单只证券当日可见因子值（盘前/开盘见 T-1 收盘值，收盘/盘后见 T 收盘值）。
+    fn factor(&self, name: &str, symbol: Symbol) -> Option<f64>;
+
+    /// 按因子名称（或挂载时传入的 ID 字符串）返回当日可见的全截面因子值只读切片（按 symbol 升序排列，零拷贝）。
+    fn factors(&self, name: &str) -> &[FactorView];
+
     // ============== 4. 账户、持仓与订单查询 ==============
 
     fn account(&self) -> AccountView;
@@ -258,6 +266,7 @@ SDK 在 `StrategyContext` 之上通过扩展 trait `StrategyContextExt` 提供�
 - **`OrderRequest`**：`symbol: Symbol`、`side: Side`、`qty: Qty`、`order_kind: OrderKind`、`limit_price: Price`（市价单为 `PRICE_NONE`）、`tag: [u8; 32]`、`tag_len: u8`。
 - **`OrderView`**：`order_id: OrderId`、`symbol: Symbol`、`side: Side`、`order_kind: OrderKind`、`limit_price: Price`、`order_qty: Qty`、`filled_qty: Qty`、`avg_fill_price: Price`、`status: OrderStatus`、`reject_reason: u8`（无拒单为 `0`）、`tag: [u8; 32]`、`tag_len: u8`。
 - **`FillView`**：`order_id: OrderId`、`trade_date: DateInt`、`symbol: Symbol`、`side: Side`、`qty: Qty`、`price: Price`、`amount: Money`、`commission: Money`、`stamp_duty: Money`、`transfer_fee: Money`。
+- **`FactorView`**：`symbol: Symbol`、`value: f64`（仅用于策略排序、过滤与权重构造，下单价格与账户记账仍 100% 维持定点零浮点）。
 
 ---
 

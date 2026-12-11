@@ -1,8 +1,11 @@
 use crate::FactorStoreError;
+use qsuite_combine::{
+    CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary, StoredModelArtifact,
+};
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-pub const CURRENT_DB_VERSION: i32 = 4;
+pub const CURRENT_DB_VERSION: i32 = 5;
 
 macro_rules! controlled_enum {
     ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {
@@ -22,6 +25,7 @@ macro_rules! controlled_enum {
         }
     };
 }
+controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm");
 controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
 controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm");
 controlled_enum!(FactorSortField, "snake_case", Id => "id", Ir => "ir", Fitness => "fitness", RankIcIr => "rank_ic_ir", CreatedAt => "created_at", UpdatedAt => "updated_at");
@@ -77,6 +81,7 @@ pub struct UpdateStatusInput<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorRecord {
     pub id: i64,
+    pub kind: FactorKind,
     pub name: Option<String>,
     pub description: Option<String>,
     pub expr_toml: String,
@@ -91,6 +96,7 @@ pub struct FactorRecord {
 
 #[derive(Debug, Clone)]
 pub struct ListFactorsQuery {
+    pub kind: Option<FactorKind>,
     pub status: Option<FactorStatus>,
     pub universe: Option<String>,
     pub source: Option<FactorSource>,
@@ -101,6 +107,7 @@ pub struct ListFactorsQuery {
 impl Default for ListFactorsQuery {
     fn default() -> Self {
         Self {
+            kind: None,
             status: None,
             universe: None,
             source: None,
@@ -124,6 +131,7 @@ pub struct FactorListItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelatedFactorSummary {
     pub id: i64,
+    pub kind: FactorKind,
     pub name: Option<String>,
     pub status: FactorStatus,
     pub universe: Option<String>,
@@ -131,11 +139,46 @@ pub struct RelatedFactorSummary {
     pub fitness: Option<f64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LgbmInputFactorSnapshot {
+    pub id: Option<i64>,
+    pub name: String,
+    pub expr_hash: String,
+    pub warmup_days: usize,
+    pub expr_toml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LgbmFactorSpec {
+    pub train_universe: String,
+    pub train_benchmark: String,
+    pub train_min_list_days: i32,
+    pub train_start_date: String,
+    pub train_end_date: String,
+    pub combine_config: CombineConfig,
+    pub input_factors: Vec<LgbmInputFactorSnapshot>,
+    pub model_artifacts: Vec<StoredModelArtifact>,
+    pub folds: Vec<FoldSummary>,
+    pub feature_importance: Vec<FeatureImportanceRow>,
+    pub oos_predicted_cells: usize,
+}
+
+pub struct CreateLgbmFactorInput<'a> {
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub parent_ids: &'a [i64],
+    pub train_min_list_days: i32,
+    pub input_factors: &'a [LgbmInputFactorSnapshot],
+    pub model_artifacts: &'a [StoredModelArtifact],
+    pub report: &'a CombineReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorDetail {
     pub factor: FactorRecord,
     pub parents: Vec<RelatedFactorSummary>,
     pub children: Vec<RelatedFactorSummary>,
     pub evals: Vec<FactorEvalSummary>,
+    pub lgbm_spec: Option<LgbmFactorSpec>,
 }
 
 fn default_benchmark() -> String {

@@ -167,13 +167,13 @@ fn seed_research(path: &Path) {
     let db = Connection::open(path).unwrap();
     for migration in FACTOR_MIGRATIONS
         .iter()
-        .filter(|migration| migration.version <= 3)
+        .filter(|migration| migration.version != 4)
         .chain(BACKTEST_MIGRATIONS)
     {
         db.execute_batch(migration.sql).unwrap();
     }
     db.execute_batch(
-        "PRAGMA user_version = 3;
+        "PRAGMA user_version = 4;
          ALTER TABLE factor_evals DROP COLUMN benchmark;
          INSERT INTO factors (id,name,expr_toml,expr_hash,status,source,created_at,updated_at)
            VALUES (10,'parent','parent = true','abc','accepted','manual','created','updated'),
@@ -203,6 +203,11 @@ fn seed_research(path: &Path) {
            (21,'2024-01-02','0.01','100000000.990001','100000001.000001',NULL,NULL,NULL,0.0,1,'0.001');
          INSERT INTO backtest_trades VALUES
            (22,21,23,'2024-01-02','000001.SZ','Buy',1,'0.1000000001','0.1000000001','0','0','0','0');
+         INSERT INTO factors (id,name,expr_toml,expr_hash,kind,status,source,created_at,updated_at)
+           VALUES (12,'legacy_combo','','combo_hash','lgbm','evaluated','manual','created','updated');
+         INSERT INTO factor_lgbm_specs VALUES (
+           12,'000300.SH','000300.SH',60,'2025-01-02','2025-01-02','{}','[]','[]','[]','[]',20
+         );
          UPDATE sqlite_sequence SET seq=99 WHERE name='factors';",
     )
     .unwrap();
@@ -260,6 +265,7 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
     let dry = success(legacy.migrate(&legacy.target, true));
     assert!(dry.contains("Dry run passed"));
     assert!(dry.contains("factor_fingerprints: 1 rows"));
+    assert!(dry.contains("factor_lgbm_specs: 1 rows"));
     assert!(dry.contains("settings: 2 rows"));
     assert!(!legacy.target.exists());
     assert_eq!(legacy.source_files(), before);
@@ -287,10 +293,11 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
             .unwrap()
     );
     for (table, expected) in [
-        ("factors", 2),
+        ("factors", 3),
         ("factor_parents", 1),
         ("factor_evals", 1),
         ("factor_fingerprints", 1),
+        ("factor_lgbm_specs", 1),
         ("mining_runs", 1),
         ("mining_attempts", 1),
         ("mining_messages", 0),
@@ -313,6 +320,21 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
             "SELECT max(version) FROM schema_migrations WHERE namespace = 'factor'"
         ),
         CURRENT_DB_VERSION
+    );
+    assert_eq!(
+        value::<String>(&db, "SELECT kind FROM factors WHERE id=10"),
+        "expr"
+    );
+    assert_eq!(
+        value::<String>(&db, "SELECT kind FROM factors WHERE id=12"),
+        "lgbm"
+    );
+    assert_eq!(
+        value::<i64>(
+            &db,
+            "SELECT oos_predicted_cells FROM factor_lgbm_specs WHERE factor_id=12"
+        ),
+        20
     );
     assert_eq!(
         value::<String>(&db, "SELECT description FROM factors WHERE id=11"),
@@ -432,8 +454,11 @@ fn migrates_market_and_research_without_scheduler_state() {
     seed_research(&research);
     {
         let db = Connection::open(&research).unwrap();
-        db.execute_batch(FACTOR_MIGRATIONS.last().unwrap().sql)
+        let mining_messages = FACTOR_MIGRATIONS
+            .iter()
+            .find(|migration| migration.version == 4)
             .unwrap();
+        db.execute_batch(mining_messages.sql).unwrap();
         db.execute_batch(
             "PRAGMA user_version = 4;
              INSERT INTO mining_messages (id,run_id,round_no,seq,role,content,reasoning_content,created_at)
@@ -466,7 +491,7 @@ fn migrates_market_and_research_without_scheduler_state() {
     )
     .unwrap();
     for (table, expected) in [
-        ("factors", 2),
+        ("factors", 3),
         ("factor_parents", 1),
         ("factor_evals", 1),
         ("factor_fingerprints", 1),

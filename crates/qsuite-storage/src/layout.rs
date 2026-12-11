@@ -76,13 +76,14 @@ impl StorageLayout {
         Ok(())
     }
 
-    fn writable_dirs(&self) -> [(PathBuf, u32); 10] {
+    fn writable_dirs(&self) -> [(PathBuf, u32); 11] {
         [
             (self.backup_dir.clone(), 0o700),
             (self.db_dir(), 0o750),
             (self.strategies_dir(), 0o750),
             (self.factors_artifacts_dir(), 0o750),
             (self.backtests_artifacts_dir(), 0o750),
+            (self.models_artifacts_dir(), 0o750),
             (self.jobs_dir(), 0o750),
             (self.log_dir.clone(), 0o750),
             (self.cache_dir.clone(), 0o750),
@@ -159,6 +160,10 @@ impl StorageLayout {
 
     pub fn backtests_artifacts_dir(&self) -> PathBuf {
         self.artifacts_dir().join("backtests")
+    }
+
+    pub fn models_artifacts_dir(&self) -> PathBuf {
+        self.artifacts_dir().join("models")
     }
 
     pub fn jobs_dir(&self) -> PathBuf {
@@ -240,6 +245,7 @@ mod tests {
             "artifacts/strategies",
             "artifacts/factors",
             "artifacts/backtests",
+            "artifacts/models",
             "jobs",
             "cache",
         ] {

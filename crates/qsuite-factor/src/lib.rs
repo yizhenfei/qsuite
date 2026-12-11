@@ -15,7 +15,7 @@ mod typecheck;
 pub use ast::{BuiltinField, Expr, ExprKind, FloatBits, Op, ParamValue};
 pub use engine::{
     ExprEvalTiming, FactorOutput, OpTiming, evaluate_factor, evaluate_on_panel,
-    evaluate_on_panel_with_timing,
+    evaluate_on_panel_from, evaluate_on_panel_with_timing,
 };
 pub use error::FactorError;
 pub use panel::{

@@ -1,5 +1,8 @@
 mod cli;
+mod factor;
 mod render;
+
+pub use factor::{FactorError, resolve_factors};
 
 use std::{
     collections::BTreeMap,
@@ -13,7 +16,7 @@ use clap::{Parser, error::ErrorKind};
 use qsuite_backtest::{BacktestEngine, BacktestError, export_report_dir};
 use qsuite_backtest_store::{BacktestStore, BacktestStoreError};
 use qsuite_plugin_loader::{DynamicStrategy, PluginLoadError, inspect_plugin};
-use qsuite_storage::{StorageLayout, config, sqlite::SqliteConfig};
+use qsuite_storage::{LightgbmConfig, StorageLayout, config, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
 
 use crate::cli::{Cli, Command, RunArgs};
@@ -91,12 +94,12 @@ pub fn run_with_io(
 }
 
 fn execute(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), Failure> {
-    let (layout, settings) =
-        config::resolve_with_settings(cli.config).map_err(|e| Failure(1, e.to_string()))?;
+    let (layout, settings, lightgbm) = config::resolve_with_settings_and_lightgbm(cli.config)
+        .map_err(|e| Failure(1, e.to_string()))?;
     let sqlite = SqliteConfig::from(&settings);
     let db = layout.db_path();
     match cli.command {
-        Command::Run(args) => run(&args, &layout, &sqlite, stdout, stderr)?,
+        Command::Run(args) => run(&args, &layout, &sqlite, &lightgbm, stdout, stderr)?,
         Command::Inspect { strategy, format } => {
             render::inspection(stdout, format, &inspect_plugin(strategy)?)?;
         }
@@ -143,14 +146,30 @@ fn run(
     args: &RunArgs,
     layout: &StorageLayout,
     sqlite: &SqliteConfig,
+    lightgbm: &LightgbmConfig,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<(), Failure> {
-    let config = args.config();
+    let mut config = args.config();
     config.validate()?;
+    let market = DataStore::new(layout.market_dir());
+    config.factors = resolve_factors(
+        &args.factors,
+        layout,
+        sqlite,
+        &market,
+        &config,
+        lightgbm.library_path.as_deref(),
+    )
+    .map_err(|error| {
+        let code = match error {
+            FactorError::InvalidTarget(_) => 1,
+            FactorError::Load(_) => 2,
+        };
+        Failure(code, error.to_string())
+    })?;
     let params = load_params(args)?;
     let mut strategy = DynamicStrategy::load(&args.strategy)?;
-    let market = DataStore::new(layout.market_dir());
     let log_file = args.log_file.as_deref().map(open_log_file).transpose()?;
     let result = match log_file {
         Some(mut log_file) => BacktestEngine::run_with_log_writer(

@@ -21,6 +21,7 @@ pub(super) type Summary = Vec<(&'static str, u64)>;
 const FACTOR: &[&str] = &["factors", "factor_parents", "factor_evals"];
 const FINGERPRINT: &[&str] = &["factor_fingerprints"];
 const MINING: &[&str] = &["mining_runs", "mining_attempts", "mining_messages"];
+const LGBM_SPECS: &[&str] = &["factor_lgbm_specs"];
 const BACKTEST: &[&str] = &["backtest_runs", "backtest_equity", "backtest_trades"];
 const JOBS: &[&str] = &[
     "jobs",
@@ -106,7 +107,12 @@ impl Sources {
         }
 
         let tx = conn.transaction()?;
-        let research_tables = tables(&tx, research, 4, &[FACTOR, FINGERPRINT, MINING, BACKTEST])?;
+        let research_tables = tables(
+            &tx,
+            research,
+            4,
+            &[FACTOR, FINGERPRINT, MINING, LGBM_SPECS, BACKTEST],
+        )?;
         let job_tables = self
             .scheduler
             .as_ref()
@@ -320,7 +326,9 @@ fn import_table(db: &Connection, schema: &str, table: &str, dry_run: bool) -> Re
             column.clone()
         } else {
             match (table, name.as_str()) {
-                ("factor_evals", "benchmark") | ("maintenance_events", "is_storage_alert") => {
+                ("factors", "kind")
+                | ("factor_evals", "benchmark")
+                | ("maintenance_events", "is_storage_alert") => {
                     continue;
                 }
                 ("maintenance_events", "updated_at") => {

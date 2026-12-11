@@ -1,7 +1,7 @@
 use crate::ffi::{AbiLayout, hash_bytes, hash_numbers, struct_layout, type_layout};
 use std::{fmt, str};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 pub const PRICE_SCALE_FACTOR: i64 = 10_000;
 pub const PRICE_NONE: i64 = i64::MIN;
 pub const MONEY_NONE: i64 = i64::MIN;
@@ -68,6 +68,16 @@ impl fmt::Debug for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Symbol").field(&self.as_str()).finish()
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FactorView {
+    pub symbol: Symbol,
+    pub value: f64,
+}
+impl AbiLayout for FactorView {
+    const FINGERPRINT: u64 = struct_layout!(Self; symbol: Symbol, value: f64);
 }
 
 #[repr(C)]

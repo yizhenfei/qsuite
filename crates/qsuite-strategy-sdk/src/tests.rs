@@ -123,6 +123,7 @@ struct TestContext {
     history: [HistoryBar; 1],
     orders: Vec<OrderView>,
     fills: Vec<FillView>,
+    factors: [FactorView; 1],
     equity: Money,
     reject_submit: bool,
     requests: Vec<OrderRequest>,
@@ -190,6 +191,10 @@ impl Default for TestContext {
             }],
             orders: Vec::new(),
             fills: Vec::new(),
+            factors: [FactorView {
+                symbol,
+                value: 0.75,
+            }],
             equity: Money::from_yuan(10_000),
             reject_submit: false,
             requests: Vec::new(),
@@ -200,6 +205,17 @@ impl Default for TestContext {
 }
 
 impl StrategyContext for TestContext {
+    fn factor(&self, name: &str, symbol: Symbol) -> Option<f64> {
+        self.factors(name)
+            .iter()
+            .find(|entry| entry.symbol == symbol)
+            .map(|entry| entry.value)
+    }
+
+    fn factors(&self, name: &str) -> &[FactorView] {
+        if name == "动量" { &self.factors } else { &[] }
+    }
+
     fn current_date(&self) -> DateInt {
         DateInt(10)
     }
@@ -531,11 +547,31 @@ macro_rules! define_test_host {
     ($($name:ident($($arg:ident: $input:ty),*) -> $mode:ident $output:ty;)*) => {
         $(host_test_query!($name($($arg: $input),*) -> $mode $output);)*
         static VTABLE: HostVTable = HostVTable {
-            $($name,)* submit_order, cancel_order, log,
+            $($name,)* submit_order, cancel_order, log, factor, factors,
         };
     };
 }
 context_queries!(define_test_host);
+
+unsafe extern "C" fn factor(
+    handle: HostContextHandle,
+    name: FfiStr,
+    symbol: Symbol,
+    out: *mut f64,
+) -> bool {
+    let host = unsafe { &*handle.ctx.cast::<TestContext>() };
+    if let Some(value) = host.factor(unsafe { name.as_str() }, symbol) {
+        unsafe { out.write(value) };
+        true
+    } else {
+        false
+    }
+}
+
+unsafe extern "C" fn factors(handle: HostContextHandle, name: FfiStr) -> FfiSlice<FactorView> {
+    let host = unsafe { &*handle.ctx.cast::<TestContext>() };
+    FfiSlice::from_slice(host.factors(unsafe { name.as_str() }))
+}
 
 unsafe extern "C" fn submit_order(
     ctx: *mut c_void,
@@ -602,6 +638,7 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     let history_ptr = native.history.as_ptr();
     let order_ptr = native.orders.as_ptr();
     let fill_ptr = native.fills.as_ptr();
+    let factor_ptr = native.factors.as_ptr();
     let mut ctx = unsafe { FfiContext::new(&mut handle) };
     assert_eq!(ctx.current_date(), DateInt(10));
     assert_eq!(ctx.trading_phase(), TradingPhase::OnBarClose);
@@ -633,6 +670,10 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     assert_eq!(ctx.open_orders().as_ptr(), order_ptr);
     assert_eq!(ctx.today_orders().as_ptr(), order_ptr);
     assert_eq!(ctx.today_fills().as_ptr(), fill_ptr);
+    assert_eq!(ctx.factor("动量", sym), Some(0.75));
+    assert_eq!(ctx.factors("动量").as_ptr(), factor_ptr);
+    assert_eq!(ctx.factor("missing", sym), None);
+    assert!(ctx.factors("missing").is_empty());
     let req = OrderRequest::new(sym, Side::Sell, 50, OrderType::Market).with_tag("调仓");
     assert_eq!(ctx.submit_order(&req), Ok(42));
     assert_eq!(ctx.cancel_order(42), Ok(()));

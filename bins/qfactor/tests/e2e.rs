@@ -897,6 +897,275 @@ fn check_inputs() {
 fn report(dir: &Path, path: &str) -> Value {
     serde_json::from_slice(&fs::read(dir.join(path)).unwrap()).unwrap()
 }
+
+#[test]
+fn combine_reports_missing_lightgbm_library_from_config() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    run(dir, &["create", "--name", "momentum"], SPEC, 0);
+    run(
+        dir,
+        &["create", "--name", "price"],
+        "[steps]\noutput = 'close'",
+        0,
+    );
+
+    let path = "/nonexistent/lib_lightgbm.so";
+    let config = write_config(
+        dir,
+        &format!("[paths]\nhome_dir = '.'\n[lightgbm]\nlibrary_path = {path:?}\n"),
+    );
+    let output = isolated_command(dir)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "combine",
+            "price",
+            "momentum",
+            "--no-save",
+            "--start",
+            "2024-01-05",
+            "--end",
+            "2024-01-26",
+            "--min-list-days",
+            "0",
+            "--train-window",
+            "8",
+            "--valid-window",
+            "4",
+            "--label-horizon",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("failed to load LightGBM library"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(path), "{stderr}");
+}
+
+#[test]
+fn combine_runs_and_archives_named_factor_pool() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    run(dir, &["create", "--name", "momentum"], SPEC, 0);
+    run(
+        dir,
+        &["create", "--name", "price"],
+        "[steps]\noutput = 'close'",
+        0,
+    );
+
+    let call = |args: &[&str], code| run(dir, args, "", code);
+    for selectors in [
+        vec![],
+        vec!["price", "--all"],
+        vec!["--all", "--status", "draft"],
+        vec!["momentum", "1"],
+    ] {
+        let mut args = vec!["combine", "--start", "2024-01-05"];
+        args.extend(selectors);
+        call(&args, 1);
+    }
+    let text = call(
+        &[
+            "combine",
+            "price",
+            "2",
+            "momentum",
+            "--name",
+            "lgbm_v1",
+            "--desc",
+            "offline model",
+            "--start",
+            "2024-01-05",
+            "--end",
+            "2024-01-26",
+            "--min-list-days",
+            "0",
+            "--neutralize",
+            "market",
+            "--train-window",
+            "8",
+            "--valid-window",
+            "4",
+            "--retrain-every",
+            "7",
+            "--label-horizon",
+            "2",
+            "--num-boost-round",
+            "8",
+            "--min-data-in-leaf",
+            "4",
+            "--num-threads",
+            "1",
+            "--max-depth",
+            "-1",
+            "--json",
+            "combined.json",
+            "--daily-csv",
+            "daily.csv",
+            "--ic-csv",
+            "ic.csv",
+        ],
+        0,
+    );
+    assert!(text.contains("#3 lgbm_v1 | evaluated"));
+    assert!(text.contains("Factors: 2"));
+    assert!(text.contains("Feature importance"));
+    let exported: qsuite_combine::CombineReport =
+        serde_json::from_slice(&fs::read(dir.join("combined.json")).unwrap()).unwrap();
+    assert_eq!(
+        exported
+            .factors
+            .iter()
+            .map(|factor| factor.name.as_str())
+            .collect::<Vec<_>>(),
+        ["price", "momentum"]
+    );
+    assert!(exported.oos_predicted_cells > 0);
+    assert!(exported.folds[0].valid_start.is_some());
+    assert!(
+        fs::read_to_string(dir.join("daily.csv"))
+            .unwrap()
+            .starts_with("date,excess_pnl,")
+    );
+    assert!(
+        fs::read_to_string(dir.join("ic.csv"))
+            .unwrap()
+            .starts_with("obs_date,sample_count,")
+    );
+
+    let table = call(&["list", "--kind", "lgbm"], 0);
+    assert!(table.contains("Kind"));
+    assert!(table.contains("lgbm_v1"));
+    assert!(!table.contains("momentum"));
+    let list: Vec<qsuite_factor_store::FactorListItem> = serde_json::from_str(&call(
+        &["list", "--kind", "lgbm", "--sort", "fitness", "--json"],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].factor.name.as_deref(), Some("lgbm_v1"));
+    assert_eq!(list[0].factor.kind, qsuite_factor_store::FactorKind::Lgbm);
+    assert_eq!(list[0].factor.expr_hash, exported.combo_hash);
+    assert!(list[0].eval.is_some());
+    let shown: qsuite_factor_store::FactorDetail =
+        serde_json::from_str(&call(&["show", "lgbm_v1", "--json"], 0)).unwrap();
+    assert_eq!(shown.factor.id, list[0].factor.id);
+    assert_eq!(shown.factor.description.as_deref(), Some("offline model"));
+    assert_eq!(shown.factor.parent_ids, [1, 2]);
+    assert_eq!(shown.evals.len(), 1);
+    let spec = shown.lgbm_spec.unwrap();
+    assert_eq!(spec.folds, exported.folds);
+    assert_eq!(spec.feature_importance.len(), 2);
+    assert!(exported.fold_models.is_empty());
+
+    use sha2::{Digest, Sha256};
+    let store = qsuite_factor_store::FactorStore::new(dir.join("db/qsuite.db"));
+    assert_eq!(
+        spec.input_factors
+            .iter()
+            .map(|factor| factor.expr_toml.clone())
+            .collect::<Vec<_>>(),
+        [
+            store.get_factor("price").unwrap().expr_toml,
+            store.get_factor("momentum").unwrap().expr_toml,
+        ]
+    );
+    assert_eq!(spec.model_artifacts.len(), exported.folds.len());
+    for (artifact, fold) in spec.model_artifacts.iter().zip(&exported.folds) {
+        assert_eq!(artifact.fold_index, fold.fold_index);
+        assert_eq!(artifact.pred_start, fold.pred_start);
+        assert_eq!(artifact.pred_end, fold.pred_end);
+        assert_eq!(artifact.best_iteration, fold.best_iteration);
+        assert_eq!(
+            artifact.model_path,
+            format!(
+                "{}/fold_{}.txt",
+                &exported.combo_hash[..16],
+                fold.fold_index
+            )
+        );
+        let bytes = fs::read(dir.join("artifacts/models").join(&artifact.model_path)).unwrap();
+        assert!(!bytes.is_empty());
+        assert_eq!(artifact.sha256, format!("{:x}", Sha256::digest(&bytes)));
+    }
+    let show = call(&["show", "lgbm_v1"], 0);
+    assert!(show.contains(&format!("Saved models: {}", exported.folds.len())));
+    for section in [
+        "LightGBM training",
+        "Walk-forward folds",
+        "Feature importance",
+        "Evaluations",
+    ] {
+        assert!(show.contains(section));
+    }
+    assert!(call(&["status", "lgbm_v1", "accepted"], 0).contains("accepted"));
+    let eval = [
+        "eval",
+        "lgbm_v1",
+        "--start",
+        "2024-01-08",
+        "--end",
+        "2024-01-26",
+        "--min-list-days",
+        "0",
+        "--decay",
+        "3",
+    ];
+    let mut dry = eval.to_vec();
+    dry.push("--no-save");
+    assert!(call(&dry, 0).contains("lgbm_v1"));
+    assert_eq!(store.get_factor_detail("lgbm_v1").unwrap().evals.len(), 1);
+    assert!(call(&eval, 0).contains("lgbm_v1"));
+    let detail = store.get_factor_detail("lgbm_v1").unwrap();
+    assert_eq!(detail.evals.len(), 2);
+    assert_eq!(
+        detail.factor.status,
+        qsuite_factor_store::FactorStatus::Accepted
+    );
+    let batch = [
+        "eval",
+        "momentum",
+        "lgbm_v1",
+        "--start",
+        "2024-01-08",
+        "--end",
+        "2024-01-26",
+        "--min-list-days",
+        "0",
+    ];
+    assert!(call(&batch, 0).contains("[Batch Evaluation]"));
+    assert_eq!(store.get_factor_detail("lgbm_v1").unwrap().evals.len(), 3);
+    assert_eq!(store.get_factor_detail("momentum").unwrap().evals.len(), 1);
+    call(&["combine", "lgbm_v1", "price", "--start", "2024-01-08"], 1);
+    call(
+        &["combine", "--status", "accepted", "--start", "2024-01-08"],
+        1,
+    );
+
+    let artifact = &spec.model_artifacts[0];
+    fs::write(
+        dir.join("artifacts/models").join(&artifact.model_path),
+        "tampered",
+    )
+    .unwrap();
+    let output = fixture_command(dir).args(eval).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("SHA-256 mismatch")
+    );
+    assert_eq!(store.get_factor_detail("lgbm_v1").unwrap().evals.len(), 3);
+}
+
 #[test]
 fn timing_outputs() {
     let tmp = Temp::new();

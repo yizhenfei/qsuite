@@ -1,7 +1,8 @@
 use qsuite_core::{CALENDAR_START_DATE, SecurityId, TradeDate};
-use qsuite_strategy_sdk::LogLevel;
+use qsuite_strategy_sdk::{FactorView, LogLevel};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+use std::collections::BTreeMap;
 
 use crate::metrics::{exact_decimal, iso_date, optional_string};
 
@@ -21,7 +22,7 @@ pub enum DividendTaxMode {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct BacktestConfig {
     #[serde(with = "iso_date")]
@@ -57,6 +58,8 @@ pub struct BacktestConfig {
     pub log_enabled: bool,
     #[serde(with = "exact_decimal")]
     pub risk_free_rate: Decimal,
+    #[serde(skip)]
+    pub factors: BTreeMap<String, BTreeMap<TradeDate, Vec<FactorView>>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,6 +119,7 @@ impl Default for BacktestConfig {
             log_level: LogLevel::Info,
             log_enabled: true,
             risk_free_rate: Decimal::ZERO,
+            factors: BTreeMap::new(),
         }
     }
 }

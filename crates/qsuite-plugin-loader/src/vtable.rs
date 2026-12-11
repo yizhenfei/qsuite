@@ -1,7 +1,7 @@
 use qsuite_strategy_sdk::{
-    AccountView, AdjustMode, BarView, DATE_NONE, DateInt, FillView, HistoryBar, IndexBarView,
-    IndustryView, LogLevel, OrderId, OrderRequest, OrderView, PositionView, SecurityFilter,
-    SecurityInfoView, ShareCapitalView, StrategyContext, Symbol, TradingPhase,
+    AccountView, AdjustMode, BarView, DATE_NONE, DateInt, FactorView, FillView, HistoryBar,
+    IndexBarView, IndustryView, LogLevel, OrderId, OrderRequest, OrderView, PositionView,
+    SecurityFilter, SecurityInfoView, ShareCapitalView, StrategyContext, Symbol, TradingPhase,
     ffi::{FfiErrorOut, FfiSlice, FfiStr, HostContextHandle, HostVTable},
 };
 use std::ffi::c_void;
@@ -34,6 +34,8 @@ macro_rules! host_queries {
             submit_order,
             cancel_order,
             log,
+            factor,
+            factors,
         };
     };
     (@callback $name:ident($($arg:ident: $input:ty),*) -> value $output:ty) => {
@@ -124,4 +126,22 @@ unsafe extern "C" fn cancel_order(ctx: *mut c_void, id: OrderId, err: &mut FfiEr
 unsafe extern "C" fn log(ctx: *mut c_void, level: LogLevel, message: FfiStr) {
     let message = unsafe { message.as_str() };
     unsafe { mutable_context(ctx) }.log(level, message);
+}
+
+unsafe extern "C" fn factor(
+    handle: HostContextHandle,
+    name: FfiStr,
+    symbol: Symbol,
+    out: *mut f64,
+) -> bool {
+    if let Some(value) = unsafe { shared_context(handle.ctx).factor(name.as_str(), symbol) } {
+        unsafe { out.write(value) };
+        true
+    } else {
+        false
+    }
+}
+
+unsafe extern "C" fn factors(handle: HostContextHandle, name: FfiStr) -> FfiSlice<FactorView> {
+    FfiSlice::from_slice(unsafe { shared_context(handle.ctx).factors(name.as_str()) })
 }
