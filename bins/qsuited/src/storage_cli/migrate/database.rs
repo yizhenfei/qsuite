@@ -33,7 +33,7 @@ const JOBS: &[&str] = &[
 
 pub(super) struct Sources {
     research: Source,
-    scheduler: Source,
+    scheduler: Option<Source>,
 }
 
 struct Source {
@@ -43,17 +43,19 @@ struct Source {
 }
 
 impl Sources {
-    pub(super) fn new(research: &Path, scheduler: &Path) -> Result<Self> {
-        disjoint(research, scheduler)?;
+    pub(super) fn new(research: &Path, scheduler: Option<&Path>) -> Result<Self> {
+        if let Some(scheduler) = scheduler {
+            disjoint(research, scheduler)?;
+        }
         Ok(Self {
             research: Source::read(research)?,
-            scheduler: Source::read(scheduler)?,
+            scheduler: scheduler.map(Source::read).transpose()?,
         })
     }
 
     pub(super) fn bytes(&self) -> u128 {
-        [&self.research, &self.scheduler]
-            .into_iter()
+        std::iter::once(&self.research)
+            .chain(&self.scheduler)
             .map(|source| {
                 u128::from(source.main.0) + u128::from(source.wal.as_ref().map_or(0, |wal| wal.0))
             })
@@ -62,14 +64,17 @@ impl Sources {
 
     pub(super) fn verify_unchanged(&self) -> Result<()> {
         self.research.verify_unchanged()?;
-        self.scheduler.verify_unchanged()
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.verify_unchanged()?;
+        }
+        Ok(())
     }
 
     pub(super) fn import(
         &self,
         conn: &mut Connection,
         layout: &StorageLayout,
-        inspect_assets: Option<(&Path, &mut Assets)>,
+        inspect_assets: Option<(&mut Assets, Option<&Path>)>,
     ) -> Result<Summary> {
         let dry_run = inspect_assets.is_some();
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")?;
@@ -80,16 +85,16 @@ impl Sources {
         ] {
             sqlite::migrate(conn, namespace, migrations)?;
         }
-        let sources = [&self.research, &self.scheduler];
+        let research = "legacy_research";
+        let scheduler = "legacy_scheduler";
+        let sources = std::iter::once((&self.research, research))
+            .chain(self.scheduler.iter().map(|source| (source, scheduler)));
         let copies = sources
-            .iter()
-            .any(|source| source.has_wal())
+            .clone()
+            .any(|(source, _)| source.has_wal())
             .then(tempfile::tempdir)
             .transpose()?;
-        for (source, schema) in [
-            (&self.research, "legacy_research"),
-            (&self.scheduler, "legacy_scheduler"),
-        ] {
+        for (source, schema) in sources.clone() {
             if source.has_wal() {
                 let directory = copies.as_ref().ok_or("missing WAL snapshot directory")?;
                 let snapshot = directory.path().join(format!("{schema}.db"));
@@ -101,18 +106,22 @@ impl Sources {
         }
 
         let tx = conn.transaction()?;
-        let research = "legacy_research";
-        let scheduler = "legacy_scheduler";
         let research_tables = tables(&tx, research, 3, &[FACTOR, FINGERPRINT, MINING, BACKTEST])?;
-        let job_tables = tables(&tx, scheduler, 1, &[JOBS])?;
-        for schema in [research, scheduler] {
+        let job_tables = self
+            .scheduler
+            .as_ref()
+            .map(|_| tables(&tx, scheduler, 1, &[JOBS]))
+            .transpose()?;
+        for (_, schema) in sources.clone() {
             super::super::check_database_schema(&tx, schema)?;
         }
-        if let Some((state, assets)) = inspect_assets {
+        if let Some((assets, Some(state))) = inspect_assets {
             job_assets(&tx, state, layout, assets)?;
         }
         let mut summary = Vec::new();
-        for (schema, tables) in [(research, research_tables), (scheduler, job_tables)] {
+        for (schema, tables) in std::iter::once((research, research_tables))
+            .chain(job_tables.map(|tables| (scheduler, tables)))
+        {
             for table in tables {
                 let count = if table == "settings" {
                     import_settings(&tx, dry_run)?
@@ -125,7 +134,7 @@ impl Sources {
                 import_sequences(&tx, schema)?;
             }
         }
-        if !dry_run {
+        if !dry_run && self.scheduler.is_some() {
             let mut statement = tx.prepare("SELECT id FROM jobs ORDER BY id")?;
             let ids = statement
                 .query_map([], |row| row.get::<_, i64>(0))?
@@ -141,11 +150,13 @@ impl Sources {
                     return Err(format!("could not update migrated paths for job {id}").into());
                 }
             }
+        }
+        if !dry_run {
             super::super::check_database(&tx)?;
         }
         self.verify_unchanged()?;
         tx.commit()?;
-        for schema in [research, scheduler] {
+        for (_, schema) in sources {
             conn.execute_batch(&format!("DETACH DATABASE {schema}"))?;
         }
         Ok(summary)

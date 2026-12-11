@@ -27,7 +27,7 @@ pub struct Options {
     #[arg(long, value_name = "FILE")]
     from_research_db: PathBuf,
     #[arg(long, value_name = "DIRECTORY")]
-    from_scheduler_state: PathBuf,
+    from_scheduler_state: Option<PathBuf>,
     #[arg(long, value_name = "DIRECTORY")]
     to_home: PathBuf,
     #[arg(long)]
@@ -50,20 +50,22 @@ pub fn run(options: Options) -> Result<()> {
     let home = checked_absolute(&options.to_home)?;
     let market = checked_absolute(&options.from_market)?;
     let research = checked_absolute(&options.from_research_db)?;
-    let state = checked_absolute(&options.from_scheduler_state)?;
+    let state = options
+        .from_scheduler_state
+        .as_deref()
+        .map(checked_absolute)
+        .transpose()?;
     let layout = StorageLayout::new(home, PathSource::Cli);
-    for (left, right) in [
-        (&layout.home_dir, &market),
-        (&layout.home_dir, &research),
-        (&layout.home_dir, &state),
-    ] {
-        disjoint(left, right)?;
+    for source in [&market, &research].into_iter().chain(state.iter()) {
+        disjoint(&layout.home_dir, source)?;
     }
     require_dir(&market)?;
-    require_dir(&state)?;
+    if let Some(state) = &state {
+        require_dir(state)?;
+    }
     path_text(&layout.home_dir)?;
-    let scheduler = state.join("qsuited.db");
-    let sources = database::Sources::new(&research, &scheduler)?;
+    let scheduler = state.as_ref().map(|state| state.join("qsuited.db"));
+    let sources = database::Sources::new(&research, scheduler.as_deref())?;
     let mut assets = Assets::default();
     assets.market(&market)?;
     validate_market_manifest(&market)?;
@@ -77,7 +79,7 @@ pub fn run(options: Options) -> Result<()> {
     }
     let (preview, copied_bytes) = {
         let mut conn = Connection::open_in_memory()?;
-        let summary = sources.import(&mut conn, &layout, Some((&state, &mut assets)))?;
+        let summary = sources.import(&mut conn, &layout, Some((&mut assets, state.as_deref())))?;
         let bytes = available_space(&layout.db_dir(), &sources, &assets)?;
         (summary, bytes)
     };

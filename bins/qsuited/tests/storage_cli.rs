@@ -404,6 +404,88 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
     );
 }
 
+#[test]
+fn migrates_market_and_research_without_scheduler_state() {
+    let root = tempfile::tempdir().unwrap();
+    let market = root.path().join("old market");
+    let research = root.path().join("research.db");
+    let target = root.path().join("new home");
+    fs::create_dir(&market).unwrap();
+    seed_market(&market);
+    seed_research(&research);
+
+    let migrate = || {
+        let mut command = cli(root.path());
+        command
+            .args(["storage", "migrate", "--from-market"])
+            .arg(&market)
+            .arg("--from-research-db")
+            .arg(&research)
+            .arg("--to-home")
+            .arg(&target);
+        command
+    };
+    let dry = success(migrate().arg("--dry-run").output().unwrap());
+    assert!(dry.contains("Dry run passed"));
+    assert!(dry.contains("Legacy database integrity and foreign keys: ok"));
+    assert!(!target.exists());
+
+    let output = success(migrate().output().unwrap());
+    assert!(output.contains("Database integrity and foreign keys: ok"));
+    let db = Connection::open_with_flags(
+        target.join("db/qsuite.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    for (table, expected) in [
+        ("factors", 2),
+        ("factor_parents", 1),
+        ("factor_evals", 1),
+        ("factor_fingerprints", 1),
+        ("mining_runs", 1),
+        ("mining_attempts", 1),
+        ("backtest_runs", 1),
+        ("backtest_equity", 1),
+        ("backtest_trades", 1),
+    ] {
+        assert!(dry.contains(&format!("{table}: {expected} rows")), "{dry}");
+        let count: i64 = value(&db, &format!("SELECT count(*) FROM {table}"));
+        assert_eq!(count, expected, "{table}");
+    }
+    assert_eq!(
+        value::<usize>(
+            &db,
+            "SELECT count(*) FROM schema_migrations WHERE namespace = 'jobs'"
+        ),
+        JOBS_MIGRATIONS.len()
+    );
+    for table in [
+        "jobs",
+        "mining_round_metrics",
+        "pricing_sources",
+        "model_pricing",
+        "maintenance_events",
+        "settings",
+    ] {
+        assert!(!dry.contains(&format!("{table}:")), "{dry}");
+        let count: i64 = value(&db, &format!("SELECT count(*) FROM {table}"));
+        assert_eq!(count, 0, "{table}");
+    }
+    assert!(!target.join("jobs").exists());
+    let market = target.join("market");
+    assert_eq!(
+        DataStore::new(&market)
+            .verify_trading_calendar()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        fs::read_to_string(market.join("patches/reviewed/a.toml")).unwrap(),
+        "approved = true\n"
+    );
+}
+
 fn value<T: rusqlite::types::FromSql>(db: &Connection, sql: &str) -> T {
     db.query_row(sql, [], |row| row.get(0)).unwrap()
 }
