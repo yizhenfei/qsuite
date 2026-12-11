@@ -176,6 +176,8 @@ fn lazy_creation_and_version_checks() {
         ("table", "mining_runs"),
         ("table", "mining_attempts"),
         ("index", "idx_mining_attempts_run"),
+        ("table", "mining_messages"),
+        ("index", "idx_mining_messages_run"),
     ] {
         assert!(
             conn.query_row(
@@ -208,8 +210,8 @@ fn lazy_creation_and_version_checks() {
 
     let found = i64::from(i32::MAX) + 1;
     conn.execute(
-        "UPDATE schema_migrations SET version = ?1 WHERE namespace = 'factor' AND version = 3",
-        [found],
+        "UPDATE schema_migrations SET version = ?1 WHERE namespace = 'factor' AND version = ?2",
+        [found, i64::from(CURRENT_DB_VERSION)],
     )
     .unwrap();
     for error in [
@@ -221,7 +223,7 @@ fn lazy_creation_and_version_checks() {
             error,
             FactorStoreError::UnsupportedVersion {
                 found,
-                supported: 3
+                supported: i64::from(CURRENT_DB_VERSION)
             }
         );
     }
@@ -742,9 +744,10 @@ fn v2_migrates_and_persists_mining_audit() {
     store.upsert_fingerprint(legacy.id, &fp).unwrap();
     let conn = Connection::open(store.path()).unwrap();
     conn.execute_batch(
-        "DROP TABLE mining_attempts;
+        "DROP TABLE mining_messages;
+         DROP TABLE mining_attempts;
          DROP TABLE mining_runs;
-         DELETE FROM schema_migrations WHERE namespace = 'factor' AND version = 3;",
+         DELETE FROM schema_migrations WHERE namespace = 'factor' AND version > 2;",
     )
     .unwrap();
 
@@ -843,6 +846,97 @@ fn mining_run(store: &FactorStore) -> i64 {
         })
         .unwrap()
         .id
+}
+
+#[test]
+fn v3_migration_preserves_runs_with_empty_conversations() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let run_id = mining_run(store);
+    let run = store.get_mining_run(run_id).unwrap();
+    let conn = Connection::open(store.path()).unwrap();
+    conn.execute_batch(
+        "DROP TABLE mining_messages;
+         DELETE FROM schema_migrations WHERE namespace = 'factor' AND version = 4;",
+    )
+    .unwrap();
+    assert_eq!(factor_version(&conn), 3);
+    assert!(store.list_mining_messages(run_id).unwrap().is_empty());
+    assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
+    assert_eq!(store.get_mining_run(run_id).unwrap(), run);
+}
+
+#[test]
+fn mining_messages_round_trip_by_sequence_then_id() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    assert!(store.list_mining_messages(1).unwrap().is_empty());
+    assert!(!store.path().exists());
+    let run_id = mining_run(store);
+    let other_run = mining_run(store);
+    let assistant = store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id,
+            round_no: 1,
+            seq: 2,
+            role: MiningMessageRole::Assistant,
+            content: "  raw reply\n",
+            reasoning_content: Some(" raw reasoning "),
+            parse_error: Some("malformed JSON"),
+            prompt_tokens: Some(17),
+            cached_tokens: Some(8),
+            completion_tokens: Some(3),
+            llm_ms: Some(0),
+        })
+        .unwrap();
+    let prompt = |run_id, role| CreateMiningMessageInput {
+        run_id,
+        round_no: 0,
+        seq: 1,
+        role,
+        content: "prompt",
+        reasoning_content: None,
+        parse_error: None,
+        prompt_tokens: None,
+        cached_tokens: None,
+        completion_tokens: None,
+        llm_ms: None,
+    };
+    let system = store
+        .record_mining_message(prompt(run_id, MiningMessageRole::System))
+        .unwrap();
+    let user = store
+        .record_mining_message(prompt(run_id, MiningMessageRole::User))
+        .unwrap();
+    let other = store
+        .record_mining_message(prompt(other_run, MiningMessageRole::User))
+        .unwrap();
+    assert_eq!(assistant.content, "  raw reply\n");
+    assert_eq!(
+        assistant.reasoning_content.as_deref(),
+        Some(" raw reasoning ")
+    );
+    assert_eq!(assistant.parse_error.as_deref(), Some("malformed JSON"));
+    assert_eq!(
+        (
+            assistant.prompt_tokens,
+            assistant.cached_tokens,
+            assistant.completion_tokens,
+            assistant.llm_ms
+        ),
+        (Some(17), Some(8), Some(3), Some(0))
+    );
+    assert!(!assistant.created_at.is_empty());
+    assert_eq!(
+        store.list_mining_messages(run_id).unwrap(),
+        [system, user, assistant]
+    );
+    assert_eq!(store.list_mining_messages(other_run).unwrap(), [other]);
+    assert!(
+        store
+            .record_mining_message(prompt(other_run + 1, MiningMessageRole::User))
+            .is_err()
+    );
 }
 
 #[test]

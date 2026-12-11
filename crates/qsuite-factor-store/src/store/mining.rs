@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 controlled_enum!(MiningRunStatus, "lowercase", Running => "running", Completed => "completed", Stopped => "stopped", Failed => "failed");
 controlled_enum!(MiningOutcome, "snake_case", ParseError => "parse_error", TypeError => "type_error", ComplexityExceeded => "complexity_exceeded", HashDup => "hash_dup", Gate1Failed => "gate1_failed", Gate2Dup => "gate2_dup", Accepted => "accepted");
+controlled_enum!(MiningMessageRole, "lowercase", System => "system", User => "user", Assistant => "assistant");
 macro_rules! mining_record {
     ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty),+ $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +29,12 @@ mining_record! {
     id: i64, run_id: i64, round_no: usize, candidate_index: usize, factor_id: Option<i64>,
     expr_hash: Option<String>, hypothesis: Option<String>, raw_expr_toml: String,
     repair_count: usize, diagnostic_json: String, created_at: String,
+}
+mining_record! {
+    MiningMessageRecord, role: MiningMessageRole,
+    id: i64, run_id: i64, round_no: usize, seq: usize, content: String,
+    reasoning_content: Option<String>, parse_error: Option<String>, prompt_tokens: Option<u64>,
+    cached_tokens: Option<u64>, completion_tokens: Option<u64>, llm_ms: Option<u64>, created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +71,19 @@ pub struct CreateMiningAttemptInput<'a> {
     pub repair_count: usize,
     pub outcome: MiningOutcome,
     pub diagnostic_json: &'a str,
+}
+pub struct CreateMiningMessageInput<'a> {
+    pub run_id: i64,
+    pub round_no: usize,
+    pub seq: usize,
+    pub role: MiningMessageRole,
+    pub content: &'a str,
+    pub reasoning_content: Option<&'a str>,
+    pub parse_error: Option<&'a str>,
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub llm_ms: Option<u64>,
 }
 
 #[rustfmt::skip]
@@ -108,6 +128,25 @@ impl FactorStore {
         let sql = "SELECT * FROM mining_attempts WHERE run_id=?1 ORDER BY round_no,candidate_index,id";
         let mut stmt = conn.prepare(sql)?;
         Ok(stmt.query_map([run_id], MiningAttemptRecord::read)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_mining_message(&self, input: CreateMiningMessageInput<'_>) -> Result<MiningMessageRecord> {
+        Ok(self.existing_rw(&format!("mining run #{}", input.run_id))?.query_row(
+            "INSERT INTO mining_messages (run_id,round_no,seq,role,content,reasoning_content,
+             parse_error,prompt_tokens,cached_tokens,completion_tokens,llm_ms,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING *",
+            params![input.run_id, input.round_no, input.seq, input.role.to_string(), input.content,
+                input.reasoning_content, input.parse_error, input.prompt_tokens, input.cached_tokens,
+                input.completion_tokens, input.llm_ms, now()],
+            MiningMessageRecord::read,
+        )?)
+    }
+
+    pub fn list_mining_messages(&self, run_id: i64) -> Result<Vec<MiningMessageRecord>> {
+        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
+        let sql = "SELECT * FROM mining_messages WHERE run_id=?1 ORDER BY seq ASC, id ASC";
+        let mut stmt = conn.prepare(sql)?;
+        Ok(stmt.query_map([run_id], MiningMessageRecord::read)?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn list_recent_mining_attempts(&self, limit_rounds: usize) -> Result<Vec<MiningAttemptRecord>> {

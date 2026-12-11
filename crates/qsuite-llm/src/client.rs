@@ -51,6 +51,7 @@ impl TokenUsage {
 #[derive(Debug, Clone)]
 pub struct CompletionResponse {
     pub content: String,
+    pub reasoning_content: Option<String>,
     pub usage: TokenUsage,
 }
 
@@ -266,15 +267,24 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
 
     let response: Response = serde_json::from_slice(body)
         .map_err(|_| LlmError::Parse("invalid completion response JSON".into()))?;
-    let content = response
-        .choices
-        .first()
+    let choice = response.choices.first();
+    let content = choice
         .and_then(|choice| choice.pointer("/message/content"))
         .and_then(Value::as_str)
         .ok_or_else(|| LlmError::Parse("missing completion message content".into()))?;
+    let reasoning_content = ["/message/reasoning_content", "/message/reasoning"]
+        .into_iter()
+        .find_map(|path| {
+            choice
+                .and_then(|choice| choice.pointer(path))
+                .and_then(Value::as_str)
+                .filter(|reasoning| !reasoning.trim().is_empty())
+        })
+        .map(str::to_owned);
     let usage = response.usage.unwrap_or_default();
     Ok(CompletionResponse {
         content: content.into(),
+        reasoning_content,
         usage: TokenUsage {
             prompt_tokens: usage.prompt_tokens,
             completion_tokens: usage.completion_tokens,

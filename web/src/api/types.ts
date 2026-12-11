@@ -122,6 +122,38 @@ export interface LogChunk {
   eof: boolean;
 }
 
+export type MiningMessageRole = 'system' | 'user' | 'assistant';
+
+export interface MiningMessage {
+  id: number;
+  run_id: number;
+  round_no: number;
+  seq: number;
+  role: MiningMessageRole;
+  content: string;
+  reasoning_content: string | null;
+  parse_error: string | null;
+  prompt_tokens: number | null;
+  cached_tokens: number | null;
+  completion_tokens: number | null;
+  llm_ms: number | null;
+  created_at: string;
+}
+
+export interface RunConversation {
+  wave_no: number;
+  run_id: number;
+  model: string | null;
+  status: string | null;
+  started_at: string | null;
+  messages: MiningMessage[];
+}
+
+export interface JobConversations {
+  job_id: number;
+  runs: RunConversation[];
+}
+
 export interface ParserConfig {
   configured: boolean;
   endpoint: string | null;

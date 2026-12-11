@@ -266,6 +266,7 @@ fn usage(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
 fn legacy_provider_can_complete_a_message_history() {
     let provider = MockProvider::new([Ok(CompletionResponse {
         content: "next answer".into(),
+        reasoning_content: None,
         usage: usage(12, 3),
     })]);
     let completion = provider
@@ -344,6 +345,29 @@ fn completion_extracts_first_choice_and_defaults_missing_usage() {
         client::parse_completion(br#"{"choices":[]}"#),
         Err(LlmError::Parse(_))
     ));
+}
+
+#[test]
+fn completion_extracts_nonblank_reasoning_from_first_choice() {
+    for (primary, fallback, expected) in [
+        (json!("  primary\n"), json!("fallback"), Some("  primary\n")),
+        (json!(null), json!(" fallback "), Some(" fallback ")),
+        (json!(" \t\n"), json!("fallback"), Some("fallback")),
+        (json!(42), json!("fallback"), Some("fallback")),
+        (json!("  "), json!("\t"), None),
+    ] {
+        let body = json!({"choices": [
+            {"message": {"content": "first", "reasoning_content": primary, "reasoning": fallback}},
+            {"message": {"content": "second", "reasoning_content": "second choice"}},
+        ]});
+        let response = client::parse_completion(body.to_string().as_bytes()).unwrap();
+        assert_eq!(response.reasoning_content.as_deref(), expected);
+    }
+    let response = client::parse_completion(
+        br#"{"choices":[{"message":{"content":"ok","reasoning":"fallback only"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(response.reasoning_content.as_deref(), Some("fallback only"));
 }
 
 #[test]
@@ -1088,6 +1112,7 @@ fn mining_provider(cfg: &MineConfig, batches: &[&[&str]]) -> MockProvider {
             .collect();
         Ok(CompletionResponse {
             content: json!({"candidates": candidates}).to_string(),
+            reasoning_content: None,
             usage: usage(12, 3),
         })
     }));

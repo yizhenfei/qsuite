@@ -1,6 +1,6 @@
 use crate::{
-    Job, JobStatus, JobsConfig, JobsError, MaintenanceEvent, Result, RoundMetrics, Store,
-    SubmitMiningJobRequest,
+    Job, JobRunRef, JobStatus, JobsConfig, JobsError, MaintenanceEvent, Result, RoundMetrics,
+    Store, SubmitMiningJobRequest,
     job_logs::{self, RollingLog},
     store::timestamp,
 };
@@ -11,7 +11,7 @@ use qsuite_pricing::{
     ModelPriceSchedule, ParserLlmConfig, PricingError, checked_calculate_cost, fetch_url_text,
     parse_pricing_with_llm, select_rates,
 };
-use qsuite_storage::StorageLayout;
+use qsuite_storage::{StorageLayout, StorageSettings};
 use qsuite_store::DataStore;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -202,6 +202,10 @@ impl JobManager {
         &self.inner.cfg.layout
     }
 
+    pub fn storage_settings(&self) -> &StorageSettings {
+        &self.inner.cfg.storage
+    }
+
     pub fn pricing_parser_llm(&self) -> Option<&ParserLlmConfig> {
         self.inner.cfg.pricing_parser_llm.as_ref()
     }
@@ -304,6 +308,11 @@ impl JobManager {
             job_logs::read_logs(&job.log_path, offset, limit)
         })
         .await
+    }
+
+    pub async fn list_job_runs(&self, id: i64) -> Result<Vec<JobRunRef>> {
+        self.blocking(move |manager| manager.store().list_job_runs(id))
+            .await
     }
 
     pub async fn run_scheduler(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {

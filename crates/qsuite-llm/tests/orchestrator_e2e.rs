@@ -127,14 +127,19 @@ fn fixture(path: &Path) -> DataStore {
 }
 
 struct MockProvider {
-    responses: RefCell<VecDeque<Value>>,
+    responses: RefCell<VecDeque<String>>,
     prompts: RefCell<Vec<Vec<ChatMessage>>>,
 }
 
 impl MockProvider {
     fn new(responses: impl IntoIterator<Item = Value>) -> Self {
         Self {
-            responses: RefCell::new(responses.into_iter().collect()),
+            responses: RefCell::new(
+                responses
+                    .into_iter()
+                    .map(|value| value.to_string())
+                    .collect(),
+            ),
             prompts: RefCell::default(),
         }
     }
@@ -152,11 +157,11 @@ impl LlmProvider for MockProvider {
                 .responses
                 .borrow_mut()
                 .pop_front()
-                .expect("unexpected provider call")
-                .to_string(),
+                .expect("unexpected provider call"),
+            reasoning_content: Some(" mock reasoning\n".into()),
             usage: TokenUsage {
                 prompt_tokens: 12,
-                cached_tokens: 0,
+                cached_tokens: 4,
                 prompt_cache_miss_tokens: None,
                 completion_tokens: 3,
             },
@@ -366,6 +371,43 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     assert_eq!(messages[..2], first_calls[0]);
     assert_eq!(messages[2], ChatMessage::assistant(first_reply.to_string()));
     assert_eq!(messages[3].role, "user");
+    let persisted = store.list_mining_messages(resumed.run_id).unwrap();
+    assert_eq!(
+        persisted
+            .iter()
+            .map(|message| (message.seq, message.round_no, message.role))
+            .collect::<Vec<_>>(),
+        [
+            (1, 0, MiningMessageRole::System),
+            (2, 0, MiningMessageRole::User),
+            (3, 1, MiningMessageRole::Assistant),
+            (4, 1, MiningMessageRole::User),
+            (5, 2, MiningMessageRole::Assistant),
+            (6, 2, MiningMessageRole::User),
+        ]
+    );
+    for (record, sent) in persisted.iter().zip(messages) {
+        assert_eq!(record.content, sent.content);
+    }
+    assert_eq!(persisted[2].llm_ms, Some(stopped.timing.llm_ms));
+    assert_eq!(persisted[4].llm_ms, Some(resumed.timing.llm_ms));
+    assert!(
+        persisted[5]
+            .content
+            .starts_with("Round 2 evaluation results:")
+    );
+    for message in &persisted {
+        assert_eq!(message.parse_error, None);
+        let assistant = message.role == MiningMessageRole::Assistant;
+        assert_eq!(
+            message.reasoning_content.as_deref(),
+            assistant.then_some(" mock reasoning\n")
+        );
+        assert_eq!(message.prompt_tokens, assistant.then_some(12));
+        assert_eq!(message.cached_tokens, assistant.then_some(4));
+        assert_eq!(message.completion_tokens, assistant.then_some(3));
+        assert_eq!(message.llm_ms.is_some(), assistant);
+    }
     let feedback = feedback_from(&messages[3].content, 1);
     let syntax_error = FactorSpec::parse_toml("[").unwrap_err().to_string();
     let type_error = check_factor(&FactorSpec::parse_toml(&bad_type).unwrap())
@@ -436,6 +478,75 @@ fn feedback_from(prompt: &str, round: usize) -> Vec<Value> {
         "Propose 6 new diverse, novel candidate factors orthogonal to the library and to each other."
     );
     serde_json::from_str(results).unwrap()
+}
+
+#[test]
+fn malformed_completion_is_persisted_before_error_and_resume_appends() {
+    let tmp = Temp::new();
+    let data = DataStore::new(tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let config = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let miner = MineOrchestrator::new(
+        &data,
+        &store,
+        MineConfig::parse_toml(&config).unwrap(),
+        config,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let raw_reply = "  malformed response\n";
+    let provider = MockProvider {
+        responses: RefCell::new(VecDeque::from([raw_reply.into()])),
+        prompts: RefCell::default(),
+    };
+    let mut run_id = 0;
+    let error = miner
+        .run_with_hooks(&provider, None, Some(&mut |id| run_id = id), None)
+        .unwrap_err();
+    assert!(matches!(error, LlmError::Parse(_)));
+    let run = store.get_mining_run(run_id).unwrap();
+    assert_eq!(run.status, MiningRunStatus::Failed);
+    assert_eq!(run.rounds_completed, 0);
+    assert!(store.list_mining_attempts(run_id).unwrap().is_empty());
+    let recorded = store.list_mining_messages(run_id).unwrap();
+    assert_eq!(recorded.len(), 3);
+    let failed = &recorded[2];
+    assert_eq!(
+        (failed.seq, failed.round_no, failed.role),
+        (3, 1, MiningMessageRole::Assistant)
+    );
+    assert_eq!(failed.content, raw_reply);
+    assert_eq!(
+        failed.reasoning_content.as_deref(),
+        Some(" mock reasoning\n")
+    );
+    assert_eq!(
+        failed.parse_error.as_deref(),
+        Some(error.to_string().as_str())
+    );
+    assert_eq!(failed.prompt_tokens, Some(12));
+    assert_eq!(failed.cached_tokens, Some(4));
+    assert_eq!(failed.completion_tokens, Some(3));
+    assert!(failed.llm_ms.is_some());
+
+    let empty = json!({"candidates": []});
+    let retry = MockProvider::new([empty.clone()]);
+    let resumed = miner.run(&retry, Some(run_id), None).unwrap();
+    assert_eq!(resumed.rounds_completed, 1);
+    assert_eq!(resumed.total_generated, 0);
+    let messages = store.list_mining_messages(run_id).unwrap();
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[..3], recorded);
+    assert_eq!(
+        (messages[3].seq, messages[3].round_no, messages[3].role),
+        (4, 1, MiningMessageRole::Assistant)
+    );
+    assert_eq!(messages[3].content, empty.to_string());
+    assert_eq!(messages[3].parse_error, None);
+    assert_eq!(
+        (messages[4].seq, messages[4].round_no, messages[4].role),
+        (5, 1, MiningMessageRole::User)
+    );
+    assert_eq!(retry.prompts.borrow()[0], provider.prompts.borrow()[0]);
 }
 
 #[test]
