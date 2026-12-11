@@ -4,32 +4,232 @@ import { api } from '../api/client';
 import type { Job } from '../api/types';
 import { Dialog, ErrorText, currencySymbol, decimalInput, errorMessage, useQuery } from './ui';
 
-const template = `[llm]
-endpoint = "https://api.deepseek.com/v1"
-batch_size = 6
+type ConfigMode = 'ui' | 'toml';
 
-[eval]
-start_date = "2020-01-01"
-end_date = "2024-12-31"
-universe = "all-stock"
-neutralize = "sector"`;
+interface MiningFormState {
+  extraPrompt: string;
+  batchSize: string;
+  temperature: string;
+  universe: string;
+  neutralize: string;
+  execPrice: string;
+  startDate: string;
+  endDate: string;
+  minIr: string;
+  minFitness: string;
+  minRankIc: string;
+  maxTurnover: string;
+  maxCorr: string;
+  posYear: string;
+  autoFlip: boolean;
+  allowReplace: boolean;
+  maxRounds: string;
+  maxAccepted: string;
+  maxTokens: string;
+  patience: string;
+  minListDays: string;
+  truncation: string;
+  decay: string;
+  icHorizon: string;
+}
+
+const DEFAULT_ENDPOINT = 'https://api.deepseek.com/v1';
+
+const DEFAULTS: MiningFormState = {
+  extraPrompt: '',
+  batchSize: '6',
+  temperature: '0.7',
+  universe: 'all-stock',
+  neutralize: 'sector',
+  execPrice: 'open',
+  startDate: '2020-01-01',
+  endDate: '2024-12-31',
+  minIr: '0.80',
+  minFitness: '0.25',
+  minRankIc: '0.015',
+  maxTurnover: '1.20',
+  maxCorr: '0.60',
+  posYear: '0.60',
+  autoFlip: true,
+  allowReplace: false,
+  maxRounds: '10',
+  maxAccepted: '20',
+  maxTokens: '500000',
+  patience: '5',
+  minListDays: '60',
+  truncation: '0.08',
+  decay: '0',
+  icHorizon: '1',
+};
+
+const ADVANCED_KEYS: (keyof MiningFormState)[] = [
+  'minIr', 'minFitness', 'minRankIc', 'maxTurnover', 'maxCorr', 'posYear',
+  'autoFlip', 'allowReplace', 'maxRounds', 'maxAccepted', 'maxTokens',
+  'patience', 'minListDays', 'truncation', 'decay', 'icHorizon',
+];
+
+const PROMPT_PRESETS = [
+  { label: '+ 探索冷门字段', text: '优先组合库内使用次数较少的字段与算子，提升因子池多样性' },
+  { label: '+ 中低换手量价', text: '侧重中低换手（5-20日窗口）量价与波动率结构因子，避免纯短期反转' },
+  { label: '+ 资金承接/流动性', text: '结合换手率、成交额与振幅构造流动性冲击或资金承接类因子' },
+];
+
+function escapeTomlString(value: string) {
+  if (value.includes('\n')) {
+    return `"""\n${value.replace(/\\/g, '\\\\').replace(/"""/g, '\\"\\"\\"')}\n"""`;
+  }
+  return JSON.stringify(value);
+}
+
+function num(value: string) {
+  return Number(value.trim());
+}
+
+function differs(current: string, baseline: string) {
+  const a = num(current);
+  const b = num(baseline);
+  return Number.isFinite(a) && Number.isFinite(b) ? a !== b : current.trim() !== baseline.trim();
+}
+
+function buildTomlFromForm(form: MiningFormState) {
+  const lines = ['[llm]'];
+  lines.push(`endpoint = ${escapeTomlString(DEFAULT_ENDPOINT)}`);
+  lines.push(`batch_size = ${num(form.batchSize)}`);
+  if (differs(form.temperature, DEFAULTS.temperature)) lines.push(`temperature = ${num(form.temperature)}`);
+  const prompt = form.extraPrompt.trim();
+  if (prompt) lines.push(`extra_prompt = ${escapeTomlString(prompt)}`);
+
+  lines.push('', '[eval]');
+  lines.push(`start_date = ${escapeTomlString(form.startDate.trim())}`);
+  if (form.endDate.trim()) lines.push(`end_date = ${escapeTomlString(form.endDate.trim())}`);
+  lines.push(`universe = ${escapeTomlString(form.universe)}`);
+  lines.push(`neutralize = ${escapeTomlString(form.neutralize)}`);
+  if (form.execPrice !== DEFAULTS.execPrice) lines.push(`exec_price = ${escapeTomlString(form.execPrice)}`);
+  if (differs(form.minListDays, DEFAULTS.minListDays)) lines.push(`min_list_days = ${num(form.minListDays)}`);
+  if (differs(form.truncation, DEFAULTS.truncation)) lines.push(`truncation = ${num(form.truncation)}`);
+  if (differs(form.decay, DEFAULTS.decay)) lines.push(`decay = ${num(form.decay)}`);
+  if (differs(form.icHorizon, DEFAULTS.icHorizon)) lines.push(`ic_horizon = ${num(form.icHorizon)}`);
+
+  const gate1: string[] = [];
+  if (differs(form.minIr, DEFAULTS.minIr)) gate1.push(`min_ir = ${num(form.minIr)}`);
+  if (differs(form.minFitness, DEFAULTS.minFitness)) gate1.push(`min_fitness = ${num(form.minFitness)}`);
+  if (differs(form.minRankIc, DEFAULTS.minRankIc)) gate1.push(`min_rank_ic_mean = ${num(form.minRankIc)}`);
+  if (differs(form.maxTurnover, DEFAULTS.maxTurnover)) gate1.push(`max_two_sided_turnover = ${num(form.maxTurnover)}`);
+  if (differs(form.posYear, DEFAULTS.posYear)) gate1.push(`min_positive_year_ratio = ${num(form.posYear)}`);
+  if (form.autoFlip !== DEFAULTS.autoFlip) gate1.push(`auto_flip_sign = ${form.autoFlip}`);
+  if (gate1.length) lines.push('', '[gate1_quality]', ...gate1);
+
+  const gate2: string[] = [];
+  if (differs(form.maxCorr, DEFAULTS.maxCorr)) gate2.push(`max_abs_rank_corr = ${num(form.maxCorr)}`);
+  if (form.allowReplace !== DEFAULTS.allowReplace) gate2.push(`allow_replace = ${form.allowReplace}`);
+  if (gate2.length) lines.push('', '[gate2_dedup]', ...gate2);
+
+  const budget: string[] = [];
+  if (differs(form.maxRounds, DEFAULTS.maxRounds)) budget.push(`max_rounds = ${num(form.maxRounds)}`);
+  if (differs(form.maxAccepted, DEFAULTS.maxAccepted)) budget.push(`max_accepted = ${num(form.maxAccepted)}`);
+  if (differs(form.maxTokens, DEFAULTS.maxTokens)) budget.push(`max_total_tokens = ${num(form.maxTokens)}`);
+  if (differs(form.patience, DEFAULTS.patience)) budget.push(`patience_rounds = ${num(form.patience)}`);
+  if (budget.length) lines.push('', '[budget]', ...budget);
+
+  return lines.join('\n');
+}
+
+function validateForm(form: MiningFormState): string | undefined {
+  const intPositive = (raw: string, label: string) => {
+    const value = num(raw);
+    return Number.isInteger(value) && value > 0 ? undefined : `${label}须为正整数`;
+  };
+  const intRange = (raw: string, min: number, max: number, label: string) => {
+    const value = num(raw);
+    return Number.isInteger(value) && value >= min && value <= max ? undefined : `${label}须为 ${min}–${max} 的整数`;
+  };
+  const floatRange = (raw: string, min: number, max: number, label: string) => {
+    const value = num(raw);
+    return Number.isFinite(value) && value >= min && value <= max ? undefined : `${label}须在 ${min}–${max} 之间`;
+  };
+  const finiteNum = (raw: string, label: string) =>
+    raw.trim() !== '' && Number.isFinite(num(raw)) ? undefined : `${label}须为有效数字`;
+
+  if (!form.startDate.trim()) return '请选择评测开始日期';
+  if (form.endDate.trim() && form.endDate < form.startDate) return '结束日期不能早于开始日期';
+  return (
+    intRange(form.batchSize, 1, 64, '每轮生成因子数')
+    ?? floatRange(form.temperature, 0, 2, '采样温度')
+    ?? finiteNum(form.minIr, '最低 IR')
+    ?? finiteNum(form.minFitness, '最低 Fitness')
+    ?? floatRange(form.minRankIc, 0, 1, '最低 RankIC')
+    ?? (num(form.maxTurnover) >= 0 && Number.isFinite(num(form.maxTurnover)) ? undefined : '最大双边换手须为非负数')
+    ?? floatRange(form.maxCorr, 0, 1, '去重相关上限')
+    ?? floatRange(form.posYear, 0, 1, '正收益年占比')
+    ?? intPositive(form.maxRounds, '最大轮次')
+    ?? intPositive(form.maxAccepted, '最大通过数')
+    ?? intPositive(form.maxTokens, 'Token 上限')
+    ?? intPositive(form.patience, '早停耐心轮数')
+    ?? (Number.isInteger(num(form.minListDays)) && num(form.minListDays) >= 0 ? undefined : '最小上市天数须为非负整数')
+    ?? floatRange(form.truncation, 0, 0.5, '单票权重上限')
+    ?? intRange(form.decay, 0, 60, '信号衰减天数')
+    ?? intRange(form.icHorizon, 1, 60, 'IC 预测期')
+  );
+}
 
 export default function NewJobModal({ onClose, onCreated }: { onClose: () => void; onCreated: (job: Job) => void }) {
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
   const [chosenModel, setChosenModel] = useState<string>();
-  const [extraPrompt, setExtraPrompt] = useState('');
-  const [toml, setToml] = useState(template);
-  const [mode, setMode] = useState<'inline' | 'path'>('inline');
-  const [path, setPath] = useState('');
   const [maxCost, setMaxCost] = useState('5.00');
   const [minutes, setMinutes] = useState('60');
   const [total, setTotal] = useState('');
+  const [mode, setMode] = useState<ConfigMode>('ui');
+  const [form, setForm] = useState<MiningFormState>(DEFAULTS);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [toml, setToml] = useState(() => buildTomlFromForm(DEFAULTS));
+  const [tomlDirty, setTomlDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+
   const model = chosenModel ?? models.data?.find((item) => item.model === 'deepseek-flash')?.model ?? models.data?.[0]?.model ?? '';
   const currency = models.data?.find((item) => item.model === model)?.currency;
   const units = currency ? ` (${currencySymbol(currency).trim()})` : '';
+  const modifiedAdvancedCount = ADVANCED_KEYS.filter((key) => {
+    const current = form[key];
+    const baseline = DEFAULTS[key];
+    return typeof current === 'boolean'
+      ? current !== baseline
+      : differs(current, baseline as string);
+  }).length;
+
+  function patchForm<K extends keyof MiningFormState>(key: K, value: MiningFormState[K]) {
+    setForm((current) => {
+      const next = { ...current, [key]: value };
+      if (key === 'universe' && value === 'all-etf' && (current.neutralize === 'sector' || current.neutralize === 'industry')) {
+        next.neutralize = 'market';
+      }
+      return next;
+    });
+  }
+
+  function switchMode(next: ConfigMode) {
+    if (next === mode) return;
+    if (next === 'toml' && !tomlDirty) {
+      setToml(buildTomlFromForm(form));
+    }
+    setMode(next);
+    setError(undefined);
+  }
+
+  function appendPreset(text: string) {
+    setForm((current) => ({
+      ...current,
+      extraPrompt: current.extraPrompt.trim() ? `${current.extraPrompt.trim()}\n${text}` : text,
+    }));
+  }
+
+  function resetAll() {
+    setForm(DEFAULTS);
+    setToml(buildTomlFromForm(DEFAULTS));
+    setTomlDirty(false);
+    setError(undefined);
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -42,15 +242,22 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
     if (!/^\d+$/.test(minutes) || !Number.isSafeInteger(windowSecs) || windowSecs <= 0) {
       return setError('时间窗口须为正整数分钟');
     }
-    if (mode === 'inline' && !toml.trim()) return setError('请输入 TOML 配置');
-    if (mode === 'path' && !path.trim()) return setError('请输入服务端本地路径');
-    const config = mode === 'inline' ? { config_toml: toml } : { config_path: path.trim() };
+
+    let configToml: string;
+    if (mode === 'ui') {
+      const validationError = validateForm(form);
+      if (validationError) return setError(validationError);
+      configToml = buildTomlFromForm(form);
+    } else {
+      if (!toml.trim()) return setError('请输入 TOML 配置');
+      configToml = toml;
+    }
+
     setBusy(true);
     try {
       const job = await api.submitJob({
         title: title.trim() || undefined,
-        extra_prompt: extraPrompt.trim() || undefined,
-        ...config,
+        config_toml: configToml,
         cost_policy: {
           pricing_model: model,
           max_cost_per_factor: maxCost.trim(),
@@ -59,21 +266,24 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
         },
       });
       onCreated(job);
-    } catch (error) {
-      setError(errorMessage(error));
+    } catch (cause) {
+      setError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <Dialog title="新建持续挖掘任务" onClose={onClose} busy={busy}>
+    <Dialog title="新建持续挖掘任务" wide onClose={onClose} busy={busy}>
       <form className="dialog-form" onSubmit={submit}>
         <div className="dialog-body form-stack">
           <div className="field-grid two">
-            <label>任务名称（可选）<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="全市场量价挖掘" /></label>
+            <label>任务名称（可选）
+              <input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="全市场量价挖掘" />
+            </label>
             <label>选择模型 *
-              <select className="mono" required value={model} disabled={!models.data?.length} onChange={(event) => setChosenModel(event.target.value)}>
+              <select className="mono" required value={model} disabled={!models.data?.length}
+                onChange={(event) => setChosenModel(event.target.value)}>
                 {!models.data?.length && <option value="">{models.loading ? '正在加载模型…' : '暂无可选模型'}</option>}
                 {models.data?.map((item) => <option key={item.model} value={item.model}>{item.model}</option>)}
               </select>
@@ -81,30 +291,212 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
           </div>
           <ErrorText message={models.error && `模型报价 · ${models.error}`} retry={models.retry} />
           <div className="field-grid three">
-            <label>单因子上限{units}<input className="mono" required inputMode="decimal" value={maxCost} onChange={(event) => setMaxCost(event.target.value)} /></label>
-            <label>时间窗口（分钟）<input className="mono" type="number" min={1} step={1} required value={minutes} onChange={(event) => setMinutes(event.target.value)} /></label>
-            <label>总费用上限{units}（可选）<input className="mono" inputMode="decimal" value={total} onChange={(event) => setTotal(event.target.value)} placeholder="不限" /></label>
+            <label>单因子上限{units}
+              <input className="mono" required inputMode="decimal" value={maxCost} onChange={(event) => setMaxCost(event.target.value)} />
+            </label>
+            <label>时间窗口（分钟）
+              <input className="mono" type="number" min={1} step={1} required value={minutes} onChange={(event) => setMinutes(event.target.value)} />
+            </label>
+            <label>总费用上限{units}（可选）
+              <input className="mono" inputMode="decimal" value={total} onChange={(event) => setTotal(event.target.value)} placeholder="不限" />
+            </label>
           </div>
-          <label>额外提示词（extra_prompt，可选）
-            <textarea rows={3} value={extraPrompt} onChange={(event) => setExtraPrompt(event.target.value)}
-              placeholder="例如：优先组合库内使用次数较少的字段与算子，避免与已有反转因子高度相关" />
-          </label>
-          <div className="config-input">
-            <div className="config-heading">
-              <label htmlFor={mode === 'inline' ? 'mining-toml' : 'mining-path'}>qfactor mine TOML 配置（模型以上方选择为准，无需写 model）</label>
-              <div className="config-modes" role="group" aria-label="配置输入方式">
-                <button type="button" className="text-button" aria-pressed={mode === 'inline'} onClick={() => setMode('inline')}>编辑 TOML</button>
-                <button type="button" className="text-button" aria-pressed={mode === 'path'} onClick={() => setMode('path')}>本地路径</button>
-              </div>
+
+          <div className="config-heading job-mode-bar">
+            <div className="mode-switch" role="tablist" aria-label="配置方式">
+              <button type="button" role="tab" aria-selected={mode === 'ui'}
+                className={mode === 'ui' ? 'active' : undefined} onClick={() => switchMode('ui')}>表单配置</button>
+              <button type="button" role="tab" aria-selected={mode === 'toml'}
+                className={mode === 'toml' ? 'active' : undefined} onClick={() => switchMode('toml')}>TOML 编辑</button>
             </div>
-            {mode === 'inline' ? (
-              <textarea id="mining-toml" className="mono" required rows={8} spellCheck={false}
-                value={toml} onChange={(event) => setToml(event.target.value)} />
-            ) : (
-              <input id="mining-path" className="mono" aria-label="服务端本地路径" required placeholder="./configs/mine_csi500.toml"
-                value={path} onChange={(event) => setPath(event.target.value)} />
-            )}
+            <button type="button" className="text-button muted" onClick={resetAll} disabled={busy}>恢复默认</button>
           </div>
+
+          {mode === 'ui' ? (
+            <div className="form-stack">
+              <section className="surface job-section">
+                <h3>挖掘方向与生成设置</h3>
+                <div className="prompt-header">
+                  <label htmlFor="mining-extra-prompt">额外提示词（可选）</label>
+                  <div className="prompt-chips">
+                    {PROMPT_PRESETS.map((preset) => (
+                      <button type="button" key={preset.label} className="prompt-chip"
+                        onClick={() => appendPreset(preset.text)}>{preset.label}</button>
+                    ))}
+                  </div>
+                </div>
+                <textarea id="mining-extra-prompt" rows={3} value={form.extraPrompt}
+                  onChange={(event) => patchForm('extraPrompt', event.target.value)}
+                  placeholder="补充研究方向、偏好字段或约束要求，支持多行输入" />
+                <div className="field-grid two">
+                  <label>每轮生成因子数
+                    <input className="mono" type="number" min={1} max={64} step={1} value={form.batchSize}
+                      onChange={(event) => patchForm('batchSize', event.target.value)} />
+                  </label>
+                  <label>采样温度
+                    <input className="mono" type="number" min={0} max={2} step={0.1} value={form.temperature}
+                      onChange={(event) => patchForm('temperature', event.target.value)} />
+                  </label>
+                </div>
+              </section>
+
+              <section className="surface job-section">
+                <div className="section-heading">
+                  <h3>评测范围</h3>
+                  {form.universe === 'all-etf' && <span className="amber">场内 ETF 自动使用全市场中性化</span>}
+                </div>
+                <div className="field-grid three">
+                  <label>股票池
+                    <select value={form.universe} onChange={(event) => patchForm('universe', event.target.value)}>
+                      <option value="all-stock">全市场 A 股</option>
+                      <option value="000905.SH">中证 500</option>
+                      <option value="000300.SH">沪深 300</option>
+                      <option value="000016.SH">上证 50</option>
+                      <option value="all-etf">场内 ETF</option>
+                    </select>
+                  </label>
+                  <label>中性化方式
+                    <select value={form.neutralize} onChange={(event) => patchForm('neutralize', event.target.value)}>
+                      <option value="sector" disabled={form.universe === 'all-etf'}>一级行业</option>
+                      <option value="industry" disabled={form.universe === 'all-etf'}>细分行业</option>
+                      <option value="market">全市场</option>
+                      <option value="none">不中性化</option>
+                    </select>
+                  </label>
+                  <label>成交价格
+                    <select value={form.execPrice} onChange={(event) => patchForm('execPrice', event.target.value)}>
+                      <option value="open">次日开盘价</option>
+                      <option value="vwap">日内均价 (VWAP)</option>
+                    </select>
+                  </label>
+                </div>
+                <div className="field-grid two">
+                  <label>开始日期 *
+                    <input className="mono" type="date" required value={form.startDate}
+                      onChange={(event) => patchForm('startDate', event.target.value)} />
+                  </label>
+                  <label>结束日期（留空至最新）
+                    <input className="mono" type="date" value={form.endDate}
+                      onChange={(event) => patchForm('endDate', event.target.value)} />
+                  </label>
+                </div>
+              </section>
+
+              <section className="surface job-section">
+                <button type="button" className="advanced-toggle" aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((open) => !open)}>
+                  <span className="mono muted" aria-hidden="true">{advancedOpen ? '▾' : '▸'}</span>
+                  <span className="strong">高级参数</span>
+                  {modifiedAdvancedCount > 0 && (
+                    <span className="factor-kind blue">已自定义 {modifiedAdvancedCount} 项</span>
+                  )}
+                </button>
+                {advancedOpen && (
+                  <div className="advanced-body form-stack">
+                    <div className="advanced-group">
+                      <div className="muted">质量门控与去重</div>
+                      <div className="field-grid four">
+                        <label>最低 IR
+                          <input className="mono" type="number" step="0.05" value={form.minIr}
+                            onChange={(event) => patchForm('minIr', event.target.value)} />
+                        </label>
+                        <label>最低 Fitness
+                          <input className="mono" type="number" step="0.05" value={form.minFitness}
+                            onChange={(event) => patchForm('minFitness', event.target.value)} />
+                        </label>
+                        <label>最低 RankIC
+                          <input className="mono" type="number" step="0.005" value={form.minRankIc}
+                            onChange={(event) => patchForm('minRankIc', event.target.value)} />
+                        </label>
+                        <label>最大双边换手
+                          <input className="mono" type="number" min={0} step="0.1" value={form.maxTurnover}
+                            onChange={(event) => patchForm('maxTurnover', event.target.value)} />
+                        </label>
+                        <label>去重相关上限
+                          <input className="mono" type="number" min={0} max={1} step="0.05" value={form.maxCorr}
+                            onChange={(event) => patchForm('maxCorr', event.target.value)} />
+                        </label>
+                        <label>正收益年占比
+                          <input className="mono" type="number" min={0} max={1} step="0.05" value={form.posYear}
+                            onChange={(event) => patchForm('posYear', event.target.value)} />
+                        </label>
+                        <label className="check-label check-align">
+                          <input type="checkbox" checked={form.autoFlip}
+                            onChange={(event) => patchForm('autoFlip', event.target.checked)} />
+                          自动翻转负号
+                        </label>
+                        <label className="check-label check-align">
+                          <input type="checkbox" checked={form.allowReplace}
+                            onChange={(event) => patchForm('allowReplace', event.target.checked)} />
+                          允许替换旧因子
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="advanced-group">
+                      <div className="muted">单波预算</div>
+                      <div className="field-grid four">
+                        <label>最大轮次
+                          <input className="mono" type="number" min={1} step={1} value={form.maxRounds}
+                            onChange={(event) => patchForm('maxRounds', event.target.value)} />
+                        </label>
+                        <label>最大通过数
+                          <input className="mono" type="number" min={1} step={1} value={form.maxAccepted}
+                            onChange={(event) => patchForm('maxAccepted', event.target.value)} />
+                        </label>
+                        <label>Token 上限
+                          <input className="mono" type="number" min={1000} step={50000} value={form.maxTokens}
+                            onChange={(event) => patchForm('maxTokens', event.target.value)} />
+                        </label>
+                        <label>早停耐心轮数
+                          <input className="mono" type="number" min={1} step={1} value={form.patience}
+                            onChange={(event) => patchForm('patience', event.target.value)} />
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="advanced-group">
+                      <div className="muted">评测细节</div>
+                      <div className="field-grid four">
+                        <label>最小上市天数
+                          <input className="mono" type="number" min={0} step={1} value={form.minListDays}
+                            onChange={(event) => patchForm('minListDays', event.target.value)} />
+                        </label>
+                        <label>单票权重上限
+                          <input className="mono" type="number" min={0} max={0.5} step="0.01" value={form.truncation}
+                            onChange={(event) => patchForm('truncation', event.target.value)} />
+                        </label>
+                        <label>信号衰减天数
+                          <input className="mono" type="number" min={0} max={60} step={1} value={form.decay}
+                            onChange={(event) => patchForm('decay', event.target.value)} />
+                        </label>
+                        <label>IC 预测期（天）
+                          <input className="mono" type="number" min={1} max={60} step={1} value={form.icHorizon}
+                            onChange={(event) => patchForm('icHorizon', event.target.value)} />
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </section>
+            </div>
+          ) : (
+            <div className="config-input">
+              <div className="config-heading">
+                <label htmlFor="mining-toml">完整 TOML 配置（模型以上方选择为准，无需写 model）</label>
+                <button type="button" className="text-button blue" onClick={() => {
+                  setToml(buildTomlFromForm(form));
+                  setTomlDirty(false);
+                }}>从当前表单重新生成</button>
+              </div>
+              {tomlDirty && (
+                <p className="toml-notice amber">已手动编辑 TOML；提交时将按下方配置原样下发。</p>
+              )}
+              <textarea id="mining-toml" className="mono" required rows={14} spellCheck={false}
+                value={toml} onChange={(event) => { setToml(event.target.value); setTomlDirty(true); }} />
+            </div>
+          )}
+
           <ErrorText message={error} />
         </div>
         <footer className="dialog-footer">
