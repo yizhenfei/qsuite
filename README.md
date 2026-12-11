@@ -30,18 +30,29 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 - [常驻服务数据库与文件存储正式架构设计](docs/design/storage-architecture.md)
 - [本地行情数据与聚宽交叉对账设计](docs/design/jq-reconcile.md)
 
-## 本地常驻与 Worktree 隔离开发
+## 本地运行与隔离开发
 
-所有可执行程序统一按唯一配置链路查找配置文件：`--config <PATH>` → `QSUITE_CONFIG` → `./qsuited.toml` → `~/.config/qsuite/qsuited.toml` → 系统默认配置（`/etc/qsuite/qsuited.toml` 或 `/usr/local/etc/qsuite/qsuited.toml`）；未找到有效配置时直接报错退出，无隐式默认路径。
+所有命令行工具共用同一套配置查找顺序：`--config` → `QSUITE_CONFIG` → `./qsuited.toml` → `~/.config/qsuite/qsuited.toml` → 系统配置。找不到配置直接退出，不会隐式创建数据目录。
 
-- **本机常驻部署与更新**（[`scripts/deploy-local.sh`](scripts/deploy-local.sh)）：
-  - 在独立 detached worktree 中拉齐 `main` 分支，编译 release 二进制与 `web/dist`，原子安装至 `~/.local/bin` 与 `~/.local/share/qsuite/web/dist`，并自动平滑重启活跃的 `launchd`（macOS）或 `systemd --user`（Linux）服务；
-  - 建议将本机生产配置命名为非默认路径（如 `~/.config/qsuite/prod.toml`）并由服务管理器通过 `--config` 显式传入，避免开发目录误连生产库。
-- **开发分支 / Worktree 隔离沙盒**（[`scripts/init-dev-home.sh`](scripts/init-dev-home.sh)）：
-  - 在任意开发 worktree 根目录运行，生成已被 `.gitignore` 忽略的 `./.dev-home/` 与 `./qsuited.toml`（默认端口 `127.0.0.1:7879`），命令零参数即可自动命中当前沙盒：
-    - `scripts/init-dev-home.sh`：默认只读共享正式行情（`market_read_only = true`，跨平台零拷贝防误写）+ 独立 SQLite 在线热备副本，适合因子、回测、策略与 Web 开发；
-    - `scripts/init-dev-home.sh --writable-market`：复制已发布行情快照（`manifest.json` + `data/`）构建独立可写行情目录，适合新行情数据源接入与 `qdata` 联调（需要一并复制 `raw/` 时追加 `--with-raw`）；
-    - `scripts/init-dev-home.sh --empty-market`：初始化空的可写行情目录，适合验证从零抓取。
+### 本机常驻部署
+
+生产常驻建议将配置文件放到非默认路径（如 `~/.config/qsuite/prod.toml`）并由 `launchd` / `systemd` 通过 `--config` 显式传入，避免开发目录误连生产库。
+
+```bash
+scripts/deploy-local.sh
+```
+
+脚本会在独立构建目录编译 `main` 的 release 二进制与前端，原子安装至 `~/.local/bin` 与 `~/.local/share/qsuite/web/dist`，并平滑重启后台 `qsuited`。
+
+### 分支 / Worktree 隔离沙盒
+
+在任意开发 worktree 根目录执行即可生成 `./.dev-home/` 与 `./qsuited.toml`（均已加入 `.gitignore`，默认监听 `127.0.0.1:7879`）：
+
+| 命令 | 适用场景 | 行情与数据库策略 |
+| --- | --- | --- |
+| `scripts/init-dev-home.sh` | 因子、回测、策略与 Web 开发 | 只读共享正式行情 + 独立热备库 |
+| `scripts/init-dev-home.sh --writable-market` | 新行情接入与 `qdata` 联调 | 复制已发布行情（独立可写）+ 独立热备库 |
+| `scripts/init-dev-home.sh --empty-market` | 从零抓取联调 | 空可写行情目录 + 独立热备库 |
 
 ## 工具与维护
 
