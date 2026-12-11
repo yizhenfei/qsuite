@@ -33,7 +33,7 @@ fn config_defaults_and_conversion() {
     let eval = cfg.eval.to_eval_config().unwrap();
     assert_eq!(eval.start.to_string(), "2018-01-01");
     assert!(eval.end.is_none());
-    assert_eq!(eval.universe.to_string(), "000905.SH");
+    assert_eq!(eval.universe.to_string(), "all-stock");
     assert_eq!(eval.neutralize, Some(NeutralizeMode::Sector));
     assert_eq!(eval.exec_price, ExecPriceMode::Open);
     assert!(eval.quantiles && eval.param_overrides.is_empty());
@@ -68,7 +68,7 @@ fn config_hash_is_stable_across_toml_order_and_explicit_defaults() {
         r#"
 [eval]
 start_date = "2018-01-01"
-universe = "000905.SH"
+universe = "all-stock"
 [gate1_quality]
 min_ic_periods = 200
 [llm]

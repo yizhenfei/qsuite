@@ -7,10 +7,12 @@ import { Dialog, ErrorText, currencySymbol, decimalInput, errorMessage, useQuery
 const template = `[llm]
 endpoint = "https://api.deepseek.com/v1"
 batch_size = 6
+# extra_prompt = "优先组合库内使用次数较少的字段与算子"
 
 [eval]
 start_date = "2020-01-01"
-universe = "000905.SH"
+end_date = "2024-12-31"
+universe = "all-stock"
 neutralize = "sector"`;
 
 export default function NewJobModal({ onClose, onCreated }: { onClose: () => void; onCreated: (job: Job) => void }) {
@@ -68,7 +70,7 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
       <form className="dialog-form" onSubmit={submit}>
         <div className="dialog-body form-stack">
           <div className="field-grid two">
-            <label>任务名称（可选）<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="中证500 量价挖掘" /></label>
+            <label>任务名称（可选）<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="全市场量价挖掘" /></label>
             <label>选择模型 *
               <select className="mono" required value={model} disabled={!models.data?.length} onChange={(event) => setChosenModel(event.target.value)}>
                 {!models.data?.length && <option value="">{models.loading ? '正在加载模型…' : '暂无可选模型'}</option>}
