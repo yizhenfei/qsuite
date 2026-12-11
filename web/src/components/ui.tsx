@@ -105,13 +105,14 @@ export function Pagination({ page, hasNext, onChange }: {
   );
 }
 
-export function Dialog({ title, children, onClose, busy, drawer, wide }: {
+export function Dialog({ title, children, onClose, busy, drawer, wide, closeOnBackdrop = Boolean(drawer) }: {
   title: ReactNode;
   children: ReactNode;
   onClose: () => void;
   busy?: boolean;
   drawer?: boolean;
   wide?: boolean;
+  closeOnBackdrop?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -130,7 +131,7 @@ export function Dialog({ title, children, onClose, busy, drawer, wide }: {
       aria-labelledby={titleId}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
       onClick={(event) => {
-        if (event.target !== event.currentTarget || busy) return;
+        if (!closeOnBackdrop || event.target !== event.currentTarget || busy) return;
         const bounds = event.currentTarget.getBoundingClientRect();
         if (event.clientX < bounds.left || event.clientX > bounds.right ||
             event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
