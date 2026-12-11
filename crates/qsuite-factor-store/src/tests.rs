@@ -1,5 +1,6 @@
 use super::*;
 use qsuite_eval::*;
+use qsuite_storage::sqlite::record_baseline;
 use rusqlite::Connection;
 use std::{
     path::PathBuf,
@@ -124,6 +125,15 @@ fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport {
     }
 }
 
+fn factor_version(conn: &Connection) -> i32 {
+    conn.query_row(
+        "SELECT max(version) FROM schema_migrations WHERE namespace = 'factor'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 #[test]
 fn lazy_creation_and_version_checks() {
     let fixture = Fixture::new();
@@ -151,11 +161,7 @@ fn lazy_creation_and_version_checks() {
     assert!(!fixture.dir.exists());
     create(s, "a", "close", &[]).unwrap();
     let conn = Connection::open(s.path()).unwrap();
-    assert_eq!(
-        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
-            .unwrap(),
-        CURRENT_DB_VERSION
-    );
+    assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
     assert_eq!(
         conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
             .unwrap(),
@@ -180,27 +186,45 @@ fn lazy_creation_and_version_checks() {
             .unwrap()
         );
     }
-    conn.pragma_update(None, "user_version", 2).unwrap();
     assert_eq!(s.get_factor("a").unwrap().name.as_deref(), Some("a"));
     status(s, "a", FactorStatus::Rejected).unwrap();
-    for found in [-1, MAX_COMPAT_DB_VERSION + 1, 99] {
-        conn.pragma_update(None, "user_version", found).unwrap();
-        for error in [
-            s.get_factor("a").unwrap_err(),
-            status(s, "a", FactorStatus::Rejected).unwrap_err(),
-        ] {
-            assert_eq!(error.exit_code(), 3);
-            assert_eq!(
-                error,
-                FactorStoreError::UnsupportedVersion {
-                    found,
-                    supported: MAX_COMPAT_DB_VERSION,
-                }
-            );
-        }
+    conn.execute(
+        "UPDATE schema_migrations SET checksum_sha256 = 'changed'
+         WHERE namespace = 'factor' AND version = 1",
+        [],
+    )
+    .unwrap();
+    for error in [
+        s.get_factor("a").unwrap_err(),
+        status(s, "a", FactorStatus::Rejected).unwrap_err(),
+    ] {
+        assert_eq!(error.exit_code(), 3);
+        assert!(matches!(
+            error,
+            FactorStoreError::MigrationChecksumMismatch { version: 1, found, .. }
+                if found == "changed"
+        ));
     }
-    conn.execute_batch("PRAGMA user_version=0").unwrap();
-    assert!(s.list_factors(&Default::default()).unwrap().is_empty());
+
+    let found = i64::from(i32::MAX) + 1;
+    conn.execute(
+        "UPDATE schema_migrations SET version = ?1 WHERE namespace = 'factor' AND version = 3",
+        [found],
+    )
+    .unwrap();
+    for error in [
+        s.get_factor("a").unwrap_err(),
+        status(s, "a", FactorStatus::Rejected).unwrap_err(),
+    ] {
+        assert_eq!(error.exit_code(), 3);
+        assert_eq!(
+            error,
+            FactorStoreError::UnsupportedVersion {
+                found,
+                supported: 3
+            }
+        );
+    }
 }
 
 fn fingerprint(hash: &str) -> FactorFingerprint {
@@ -235,15 +259,14 @@ fn assert_fingerprint_eq(actual: &FactorFingerprint, expected: &FactorFingerprin
 }
 
 #[test]
-fn legacy_v1_reads_and_migrates_on_write() {
+fn baselined_v1_preserves_factors_during_migration() {
     let fixture = Fixture::new();
     let s = &fixture.store;
     std::fs::create_dir_all(&fixture.dir).unwrap();
-    let conn = Connection::open(s.path()).unwrap();
+    let mut conn = Connection::open(s.path()).unwrap();
     conn.execute_batch(include_str!("schema.sql")).unwrap();
     conn.execute_batch(
-        "PRAGMA user_version = 1;
-        INSERT INTO factors (id, name, expr_toml, expr_hash, status, source, created_at, updated_at)
+        "INSERT INTO factors (id, name, expr_toml, expr_hash, status, source, created_at, updated_at)
         VALUES (7, 'legacy', 'legacy definition', 'legacy_hash', 'accepted',
                 'manual', '2025-01-02', '2025-01-03'),
                (8, 'draft', 'draft definition', 'draft_hash', 'draft',
@@ -252,22 +275,24 @@ fn legacy_v1_reads_and_migrates_on_write() {
     )
     .unwrap();
 
+    assert!(matches!(
+        s.list_factors(&ListFactorsQuery::default()),
+        Err(FactorStoreError::Storage(message)) if message.contains("Record a migration baseline")
+    ));
+
+    record_baseline(&mut conn, "factor", FACTOR_MIGRATIONS, 1).unwrap();
+    assert_eq!(factor_version(&conn), 1);
+
     let legacy = s.get_factor("legacy").unwrap();
     assert_eq!(legacy.id, 7);
     assert_eq!(legacy.status, FactorStatus::Accepted);
     assert!(s.list_accepted_fingerprints("config").unwrap().is_empty());
     let missing = s.list_missing_fingerprint_factors("config").unwrap();
     assert_eq!(missing.iter().map(|f| f.id).collect::<Vec<_>>(), [7]);
-    let db_version = || {
-        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
-            .unwrap()
-    };
-    assert_eq!(db_version(), 1);
-
     let fp = fingerprint("config");
     for _ in 0..2 {
         s.upsert_fingerprint(legacy.id, &fp).unwrap();
-        assert_eq!(db_version(), CURRENT_DB_VERSION);
+        assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
         let preserved = s.find_factor_by_hash("legacy_hash").unwrap().unwrap();
         assert_eq!(preserved.id, legacy.id);
         assert_eq!(preserved.status, legacy.status);
@@ -719,8 +744,7 @@ fn v2_migrates_and_persists_mining_audit() {
     conn.execute_batch(
         "DROP TABLE mining_attempts;
          DROP TABLE mining_runs;
-         ALTER TABLE factor_evals DROP COLUMN benchmark;
-         PRAGMA user_version = 2;",
+         DELETE FROM schema_migrations WHERE namespace = 'factor' AND version = 3;",
     )
     .unwrap();
 
@@ -747,10 +771,7 @@ fn v2_migrates_and_persists_mining_audit() {
     assert_eq!(run.status, MiningRunStatus::Running);
     assert_eq!(run.rounds_completed, 0);
     assert_eq!(store.get_mining_run(run.id).unwrap(), run);
-    let migrated: i32 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(migrated, CURRENT_DB_VERSION);
+    assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
     check_fingerprint();
     assert!(
         conn.query_row(

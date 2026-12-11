@@ -27,6 +27,45 @@ pub enum StorageError {
     DiskQuery { path: PathBuf, status: ExitStatus },
     #[error("invalid df -Pk output for {}", path.display())]
     DiskOutput { path: PathBuf },
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("{0} exceeds SQLite's range")]
+    InvalidSqliteConfig(&'static str),
+    #[error("could not enable WAL for {} (journal mode: {mode})", path.display())]
+    JournalMode { path: PathBuf, mode: String },
+    #[error(
+        "invalid migration namespace at version {version}: expected {expected:?}, found {found:?}"
+    )]
+    MigrationNamespace {
+        version: i64,
+        expected: String,
+        found: &'static str,
+    },
+    #[error(
+        "invalid schema migration sequence for {namespace:?}: expected version {expected}, found {found}"
+    )]
+    MigrationSequence {
+        namespace: String,
+        expected: i64,
+        found: i64,
+    },
+    #[error("unsupported schema version {found} for {namespace:?} (maximum {supported})")]
+    UnsupportedSchemaVersion {
+        namespace: String,
+        found: i64,
+        supported: i64,
+    },
+    #[error("invalid baseline version {version} for {namespace:?}")]
+    InvalidBaselineVersion { namespace: String, version: i64 },
+    #[error(
+        "schema migration checksum mismatch for {namespace:?} version {version}: expected {expected}, found {found}"
+    )]
+    MigrationChecksumMismatch {
+        namespace: String,
+        version: i64,
+        expected: String,
+        found: String,
+    },
 }
 
 impl StorageError {

@@ -5,8 +5,8 @@ pub mod store;
 pub use config::JobsConfig;
 pub use manager::{JobManager, LogChunk, ServiceStatus};
 pub use store::{
-    CostPolicy, EventPayload, Job, JobStatus, MaintenanceEvent, ModelPricing, PricingSource,
-    PricingSourceInput, RoundMetrics, Store, SubmitMiningJobRequest, WindowSnapshot,
+    CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobStatus, MaintenanceEvent, ModelPricing,
+    PricingSource, PricingSourceInput, RoundMetrics, Store, SubmitMiningJobRequest, WindowSnapshot,
 };
 
 #[derive(Debug, thiserror::Error)]

@@ -20,15 +20,19 @@ async fn main() -> ExitCode {
 
 async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let started_at = Utc::now();
-    let config = Config::load(args)?;
-    let _instance_lock = InstanceLock::acquire(
-        &config.jobs.layout,
-        started_at,
-        env!("CARGO_PKG_VERSION"),
-        config.bind,
-    )?;
-    let manager = JobManager::new(config.jobs)?;
-    let listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let (manager, _instance_lock, bind, web_dir) = tokio::task::spawn_blocking(move || {
+        let config = Config::load(args)?;
+        let instance_lock = InstanceLock::acquire(
+            &config.jobs.layout,
+            started_at,
+            env!("CARGO_PKG_VERSION"),
+            config.bind,
+        )?;
+        let manager = JobManager::new(config.jobs)?;
+        Ok::<_, qsuite_jobs::JobsError>((manager, instance_lock, config.bind, config.web_dir))
+    })
+    .await??;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let signal = async {
@@ -41,7 +45,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         tokio::signal::ctrl_c().await
     };
 
-    manager.recover_running_jobs()?;
+    tokio::task::spawn_blocking({
+        let manager = manager.clone();
+        move || manager.recover_running_jobs()
+    })
+    .await??;
     let (shutdown, receiver) = watch::channel(false);
     let mut server_shutdown = receiver.clone();
     let mut scheduler = tokio::spawn({
@@ -55,7 +63,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     eprintln!("qsuited listening on {}", listener.local_addr()?);
-    let server = axum::serve(listener, build_router(manager, config.web_dir))
+    let server = axum::serve(listener, build_router(manager.clone(), web_dir))
         .with_graceful_shutdown(async move {
             let _ = server_shutdown.wait_for(|stopping| *stopping).await;
         })
@@ -79,7 +87,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         Some(result) => result,
         None => scheduler.await,
     };
-    pricing.await?;
+    let pricing_result = pricing.await;
+    tokio::task::spawn_blocking(move || drop(manager)).await?;
+    pricing_result?;
     signal_result?;
     server_result?;
     scheduler_result??;

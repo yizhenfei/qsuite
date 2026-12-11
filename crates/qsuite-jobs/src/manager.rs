@@ -164,6 +164,26 @@ impl JobManager {
         &self.inner.store
     }
 
+    async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Self) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || work(manager))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    async fn execution_state(&self, id: i64) -> Result<Job> {
+        self.blocking(move |manager| manager.store().execution_state(id))
+            .await
+    }
+
+    async fn stop_job(&self, id: i64, error: Option<String>) -> Result<()> {
+        self.blocking(move |manager| manager.store().stop_job(id, error.as_deref()))
+            .await
+    }
+
     pub fn layout(&self) -> &StorageLayout {
         &self.inner.cfg.layout
     }
@@ -266,7 +286,7 @@ impl JobManager {
     }
 
     pub async fn read_logs(&self, job_id: i64, offset: u64, limit: u64) -> Result<LogChunk> {
-        let job = self.store().execution_state(job_id)?;
+        let job = self.execution_state(job_id).await?;
         let mut file = match File::open(job.log_path).await {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -316,7 +336,7 @@ impl JobManager {
                 break Ok(());
             }
             while tasks.len() < self.inner.cfg.max_concurrent_jobs && !shutting_down(&shutdown) {
-                match self.store().claim_job() {
+                match self.blocking(|manager| manager.store().claim_job()).await {
                     Ok(Some(job)) => {
                         let manager = self.clone();
                         let shutdown = shutdown.clone();
@@ -346,7 +366,7 @@ impl JobManager {
         let id = claimed.id;
         if let Err(error) = self.run_job_inner(claimed, shutdown).await {
             eprintln!("qsuited job {id}: {error}");
-            if let Err(store_error) = self.store().stop_job(id, Some(&error.to_string())) {
+            if let Err(store_error) = self.stop_job(id, Some(error.to_string())).await {
                 eprintln!("qsuited could not update job {id}: {store_error}");
             }
         }
@@ -361,14 +381,18 @@ impl JobManager {
             .open(&claimed.log_path)
             .await?;
         loop {
-            let job = self.store().execution_state(id)?;
+            let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
-                return self.store().stop_job(id, None);
+                return self.stop_job(id, None).await;
             }
             if shutting_down(&shutdown) {
                 return Ok(());
             }
-            let wave = self.wave_command(&job)?;
+            let wave = {
+                let job = job.clone();
+                self.blocking(move |manager| manager.wave_command(&job))
+                    .await?
+            };
             let line = wave.scrub(format!(
                 "[qsuited] {:?} {:?}\n",
                 self.inner.cfg.qfactor_bin, wave.log_args
@@ -383,12 +407,13 @@ impl JobManager {
                     cancellation.clone(),
                 )
                 .await?;
-            let job = self.store().execution_state(id)?;
+            let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
-                return self.store().stop_job(id, None);
+                return self.stop_job(id, None).await;
             }
             if exit.status.success() && !exit.interrupted {
-                self.store().complete_wave(id)?;
+                self.blocking(move |manager| manager.store().complete_wave(id))
+                    .await?;
             }
             if shutting_down(&shutdown) {
                 return Ok(());
@@ -398,9 +423,13 @@ impl JobManager {
             }
             let message = format!("qfactor exited with {}", exit.status);
             if matches!(exit.status.code(), Some(1 | 2)) {
-                return self.store().stop_job(id, Some(&message));
+                return self.stop_job(id, Some(message)).await;
             }
-            let failures = self.store().record_failure(id, &message)?;
+            let failures = {
+                let message = message.clone();
+                self.blocking(move |manager| manager.store().record_failure(id, &message))
+                    .await?
+            };
             let delays = &self.inner.cfg.retry_backoff_secs;
             let delay = delays[failures.saturating_sub(1).min((delays.len() - 1) as u64) as usize];
             log.write_all(format!("[qsuited] {message}; retrying in {delay}s\n").as_bytes())
@@ -415,7 +444,7 @@ impl JobManager {
 
     async fn wait_cancelled(&self, id: i64, cancellation: &mut watch::Receiver<()>) -> Result<()> {
         loop {
-            if self.store().execution_state(id)?.stop_reason.is_some() {
+            if self.execution_state(id).await?.stop_reason.is_some() {
                 return Ok(());
             }
             if cancellation.changed().await.is_err() {
@@ -493,7 +522,10 @@ impl JobManager {
             .kill_on_drop(true)
             .spawn()?;
         let start = Instant::now();
-        self.store().set_pid(job.id, child.id())?;
+        let id = job.id;
+        let pid = child.id();
+        self.blocking(move |manager| manager.store().set_pid(id, pid))
+            .await?;
         let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
         let mut bytes = Vec::new();
         let mut stderr_open = true;
@@ -502,6 +534,10 @@ impl JobManager {
         let mut failure = None;
         let mut signalled = false;
         let progress: Result<WaveExit> = async {
+            if self.execution_state(id).await?.stop_reason.is_some() {
+                deadline = Some(self.signal_child(&mut child).await);
+                signalled = true;
+            }
             loop {
                 if let Some((status, _)) = exited && !stderr_open {
                     return failure.take().map_or(Ok(WaveExit { status, interrupted: signalled }), Err);
@@ -523,7 +559,7 @@ impl JobManager {
                         if failure.is_none() {
                             let at = exited.map(|(_, at)| at).unwrap_or_else(Instant::now);
                             let active_ms = elapsed_active_ms(job, start, at);
-                            match self.on_progress(job, text.trim(), active_ms) {
+                            match self.on_progress(job, text.trim(), active_ms).await {
                                 Ok(requested) => stop = requested,
                                 Err(error) => failure = Some(error),
                             }
@@ -544,10 +580,11 @@ impl JobManager {
                         deadline = Some(self.signal_child(&mut child).await);
                         signalled = true;
                     }
-                    result = self.wait_cancelled(job.id, &mut cancellation), if !signalled && exited.is_none() => {
-                        result?;
-                        deadline = Some(self.signal_child(&mut child).await);
-                        signalled = true;
+                    result = cancellation.changed(), if !signalled && exited.is_none() => {
+                        if result.is_err() || self.execution_state(id).await?.stop_reason.is_some() {
+                            deadline = Some(self.signal_child(&mut child).await);
+                            signalled = true;
+                        }
                     }
                     _ = wait_deadline(deadline), if deadline.is_some() => {
                         if exited.is_some() {
@@ -568,7 +605,8 @@ impl JobManager {
             start,
             exited.map(|(_, at)| at).unwrap_or_else(Instant::now),
         );
-        self.store().finish_child(job.id, active_ms)?;
+        self.blocking(move |manager| manager.store().finish_child(id, active_ms))
+            .await?;
         progress
     }
 
@@ -594,7 +632,7 @@ impl JobManager {
         }
     }
 
-    fn on_progress(&self, job: &Job, text: &str, active_ms: u64) -> Result<bool> {
+    async fn on_progress(&self, job: &Job, text: &str, active_ms: u64) -> Result<bool> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return Ok(false);
         };
@@ -613,10 +651,12 @@ impl JobManager {
                         "qfactor reported an unexpected model".into(),
                     ));
                 }
-                self.store().set_run(job.id, run_id)?;
+                let id = job.id;
+                self.blocking(move |manager| manager.store().set_run(id, run_id))
+                    .await?;
             }
             Progress::RoundCompleted(round) => {
-                let mut metrics = RoundMetrics {
+                let metrics = RoundMetrics {
                     id: 0,
                     job_id: job.id,
                     wave_no: job.waves_completed + 1,
@@ -638,12 +678,17 @@ impl JobManager {
                     active_ms,
                     timing: round.timing,
                 };
-                let holiday = self.is_cn_holiday(round.timestamp);
                 let stop = self
-                    .store()
-                    .record_round(&mut metrics, |schedule, metrics| {
-                        price_round(schedule, metrics, round.timestamp, holiday)
-                    })?;
+                    .blocking(move |manager| {
+                        let time = round.timestamp;
+                        let holiday = manager.is_cn_holiday(time);
+                        manager
+                            .store()
+                            .record_round(metrics, move |schedule, metrics| {
+                                price_round(schedule, metrics, time, holiday)
+                            })
+                    })
+                    .await?;
                 return Ok(stop.is_some());
             }
         }
@@ -727,7 +772,10 @@ impl JobManager {
             if self.pricing_parser_llm().is_none() {
                 continue;
             }
-            match self.store().list_sources() {
+            match self
+                .blocking(|manager| manager.store().list_sources())
+                .await
+            {
                 Ok(sources) => {
                     for source in sources {
                         let due = source

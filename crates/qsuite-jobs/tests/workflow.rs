@@ -191,11 +191,25 @@ fn failed_submission_commit_removes_its_job_directory() {
 
 #[test]
 fn jobs_share_the_database_with_factor_and_backtest_stores() {
-    fn user_version(path: &Path) -> i32 {
-        Connection::open(path)
-            .unwrap()
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap()
+    fn migration_records(path: &Path) -> Vec<(String, i64, String, String, String)> {
+        let conn = Connection::open(path).unwrap();
+        conn.prepare(
+            "SELECT namespace, version, name, checksum_sha256, applied_at
+                      FROM schema_migrations ORDER BY namespace, version",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
     }
 
     for (jobs_first, backtest_first) in [(true, false), (true, true), (false, false), (false, true)]
@@ -203,10 +217,6 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         let (_dir, config) = fixture("exit 1");
         let db_path = config.layout.db_path();
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
-        if jobs_first {
-            assert_eq!(user_version(&db_path), 0);
-        }
-
         let backtests = backtest_first.then(|| BacktestStore::open(&db_path).unwrap());
         let factors = FactorStore::new(db_path.clone());
         let run = factors
@@ -218,12 +228,23 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
             })
             .unwrap();
         let backtests = backtests.unwrap_or_else(|| BacktestStore::open(&db_path).unwrap());
-        let research_version = user_version(&db_path);
-        assert_ne!(research_version, 0);
-
         let manager = manager.unwrap_or_else(|| JobManager::new(config.clone()).unwrap());
         let job = submit(&manager, 3600, None);
-        assert_eq!(user_version(&db_path), research_version);
+        let before = migration_records(&db_path);
+        let names: Vec<_> = before
+            .iter()
+            .map(|(namespace, version, name, _, _)| (namespace.as_str(), *version, name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("backtest", 1, "init_backtests"),
+                ("factor", 1, "init_factors"),
+                ("factor", 2, "factor_fingerprints"),
+                ("factor", 3, "mining_runs_and_attempts"),
+                ("jobs", 1, "init_jobs"),
+            ]
+        );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
         assert_eq!(reopened.get_job(job.id).unwrap().status, JobStatus::Queued);
         assert_eq!(factors.get_mining_run(run.id).unwrap(), run);
@@ -234,6 +255,15 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 .is_empty()
         );
         assert!(backtests.list_runs(None).unwrap().is_empty());
+        assert!(backtests.list_runs(None).unwrap().is_empty());
+        assert!(
+            BacktestStore::open(&db_path)
+                .unwrap()
+                .list_runs(None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(migration_records(&db_path), before);
     }
 }
 
@@ -406,6 +436,7 @@ async fn transient_error_resumes_and_backoff_does_not_consume_active_time() {
     assert_eq!(job.total_cost, Decimal::new(12, 1));
     let metrics = manager.store().metrics(job.id, None, None, 10, 0).unwrap();
     assert!(elapsed_ms.saturating_sub(u128::from(metrics[0].active_ms)) >= 1900);
+    assert_eq!(metrics[0].id, metrics[1].id + 1);
     assert_eq!(
         metrics
             .iter()

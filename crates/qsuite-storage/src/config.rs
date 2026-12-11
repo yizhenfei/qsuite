@@ -78,8 +78,7 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
 #[serde(default)]
 struct SharedConfig {
     paths: PathsConfig,
-    #[serde(rename = "storage")]
-    _storage: StorageSettings,
+    storage: StorageSettings,
 }
 
 pub fn load<T: DeserializeOwned + Default>(
@@ -238,8 +237,16 @@ fn config_dir_path(
 }
 
 pub fn resolve(cli_config: Option<PathBuf>, cli_home: Option<PathBuf>) -> Result<StorageLayout> {
+    resolve_with_settings(cli_config, cli_home).map(|(layout, _)| layout)
+}
+
+pub fn resolve_with_settings(
+    cli_config: Option<PathBuf>,
+    cli_home: Option<PathBuf>,
+) -> Result<(StorageLayout, StorageSettings)> {
     let (config, path) = load::<SharedConfig>(cli_config)?;
-    resolve_layout(cli_home, path, config.paths)
+    let layout = resolve_layout(cli_home, path, config.paths)?;
+    Ok((layout, config.storage))
 }
 
 #[cfg(test)]
@@ -330,8 +337,8 @@ mod tests {
         let layout = resolve(Some(path.clone()), Some(dir.path().join("home"))).unwrap();
         assert_eq!(layout.home_dir, dir.path().join("home"));
         let (parsed, _) = load::<SharedConfig>(Some(path.clone())).unwrap();
-        assert!(!parsed._storage.backup_enabled);
-        assert_eq!(parsed._storage.sqlite_busy_timeout_ms, 10_000);
+        assert!(!parsed.storage.backup_enabled);
+        assert_eq!(parsed.storage.sqlite_busy_timeout_ms, 10_000);
 
         for raw in [
             "[paths]\ndata_root = 'obsolete'",

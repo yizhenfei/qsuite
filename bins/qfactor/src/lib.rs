@@ -10,7 +10,7 @@ use qsuite_eval::{
 };
 use qsuite_factor::{FactorError, FactorSpec, check_factor};
 use qsuite_factor_store::*;
-use qsuite_storage::config;
+use qsuite_storage::{config, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
 use std::{
     ffi::OsString,
@@ -234,8 +234,9 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let layout = config::resolve(cli.config, cli.home).map_err(|e| Failure(1, e.to_string()))?;
-    let factors = FactorStore::new(layout.db_path());
+    let (layout, settings) = config::resolve_with_settings(cli.config, cli.home)
+        .map_err(|e| Failure(1, e.to_string()))?;
+    let factors = FactorStore::with_config(layout.db_path(), &SqliteConfig::from(&settings));
     let market = DataStore::new(layout.market_dir());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
     match cli.command {

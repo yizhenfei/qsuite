@@ -70,7 +70,6 @@ impl FactorStore {
     pub fn get_mining_run(&self, run_id: i64) -> Result<MiningRunRecord> {
         let missing = || FactorStoreError::NotFound(format!("mining run #{run_id}"));
         let conn = self.open_ro_if_exists()?.ok_or_else(missing)?;
-        if version(&conn)? < 3 { return Err(missing()); }
         conn.query_row("SELECT * FROM mining_runs WHERE id=?1", [run_id], MiningRunRecord::read)
             .optional()?.ok_or_else(missing)
     }
@@ -97,7 +96,6 @@ impl FactorStore {
     }
     pub fn list_mining_attempts(&self, run_id: i64) -> Result<Vec<MiningAttemptRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
-        if version(&conn)? < 3 { return Ok(Vec::new()); }
         let sql = "SELECT * FROM mining_attempts WHERE run_id=?1 ORDER BY round_no,candidate_index,id";
         let mut stmt = conn.prepare(sql)?;
         Ok(stmt.query_map([run_id], MiningAttemptRecord::read)?.collect::<rusqlite::Result<_>>()?)

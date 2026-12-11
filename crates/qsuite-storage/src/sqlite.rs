@@ -1,0 +1,369 @@
+use std::{
+    fs::File,
+    io,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use chrono::{SecondsFormat, Utc};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+
+use crate::{Result, StorageError, StorageSettings, error::require_path, fs::ensure_dir};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqliteConfig {
+    pub busy_timeout_ms: u64,
+    pub cache_size_kb: i64,
+}
+
+impl Default for SqliteConfig {
+    fn default() -> Self {
+        Self {
+            busy_timeout_ms: 10_000,
+            cache_size_kb: 65_536,
+        }
+    }
+}
+
+impl From<&StorageSettings> for SqliteConfig {
+    fn from(settings: &StorageSettings) -> Self {
+        Self {
+            busy_timeout_ms: settings.sqlite_busy_timeout_ms,
+            cache_size_kb: settings.sqlite_cache_size_kb.into(),
+        }
+    }
+}
+
+pub fn open_read_write(path: &Path, cfg: &SqliteConfig) -> Result<Connection> {
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        ensure_dir(parent, 0o750)?;
+    }
+    let conn = open(
+        path,
+        cfg,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+    )?;
+    if path != Path::new(":memory:") {
+        enable_wal(&conn, path, Duration::from_millis(cfg.busy_timeout_ms))?;
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(conn)
+}
+
+pub fn open_read_only(path: &Path, cfg: &SqliteConfig) -> Result<Connection> {
+    let conn = open(path, cfg, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
+fn open(path: &Path, cfg: &SqliteConfig, flags: OpenFlags) -> Result<Connection> {
+    require_path(path, "SQLite database")?;
+    i32::try_from(cfg.busy_timeout_ms)
+        .map_err(|_| StorageError::InvalidSqliteConfig("sqlite_busy_timeout_ms"))?;
+    let cache_size_kb = i32::try_from(cfg.cache_size_kb)
+        .ok()
+        .filter(|&kb| kb >= 0)
+        .ok_or(StorageError::InvalidSqliteConfig("sqlite_cache_size_kb"))?;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(Duration::from_millis(cfg.busy_timeout_ms))?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -cache_size_kb)?;
+    Ok(conn)
+}
+
+fn enable_wal(conn: &Connection, path: &Path, timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        let result = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+            .and_then(|mode| {
+                if mode.eq_ignore_ascii_case("wal") {
+                    return Ok(mode);
+                }
+                conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            });
+        let retry_error = match result {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => StorageError::JournalMode {
+                path: path.to_path_buf(),
+                mode,
+            },
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                error.into()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(retry_error);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Migration {
+    pub namespace: &'static str,
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+const MIGRATION_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
+    namespace TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    checksum_sha256 TEXT NOT NULL,
+    applied_at TEXT NOT NULL,
+    PRIMARY KEY (namespace, version)
+)";
+
+fn validate_sequence(namespace: &str, migrations: &[Migration]) -> Result<i64> {
+    for (index, migration) in migrations.iter().enumerate() {
+        if migration.namespace != namespace {
+            return Err(StorageError::MigrationNamespace {
+                version: migration.version,
+                expected: namespace.into(),
+                found: migration.namespace,
+            });
+        }
+        let expected = index as i64 + 1;
+        check_sequence(namespace, expected, migration.version)?;
+    }
+    Ok(migrations.len() as i64)
+}
+
+fn check_sequence(namespace: &str, expected: i64, found: i64) -> Result<()> {
+    if expected != found {
+        return Err(StorageError::MigrationSequence {
+            namespace: namespace.into(),
+            expected,
+            found,
+        });
+    }
+    Ok(())
+}
+
+fn check_supported(namespace: &str, found: i64, supported: i64) -> Result<()> {
+    if found > supported {
+        return Err(StorageError::UnsupportedSchemaVersion {
+            namespace: namespace.into(),
+            found,
+            supported,
+        });
+    }
+    Ok(())
+}
+
+fn checksum(migration: &Migration) -> String {
+    format!("{:x}", Sha256::digest(migration.sql.as_bytes()))
+}
+
+fn applied_version(
+    conn: &Connection,
+    namespace: &str,
+    migrations: &[Migration],
+    supported: i64,
+) -> Result<i64> {
+    let mut stmt = conn.prepare(
+        "SELECT version, checksum_sha256 FROM schema_migrations WHERE namespace = ?1 ORDER BY version",
+    )?;
+    let applied = stmt
+        .query_map([namespace], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some((version, _)) = applied.last() {
+        check_supported(namespace, *version, supported)?;
+    }
+    for (index, (version, found)) in applied.iter().enumerate() {
+        check_sequence(namespace, index as i64 + 1, *version)?;
+        let expected = checksum(&migrations[index]);
+        if found != &expected {
+            return Err(StorageError::MigrationChecksumMismatch {
+                namespace: namespace.into(),
+                version: *version,
+                expected,
+                found: found.clone(),
+            });
+        }
+    }
+    Ok(applied.len() as i64)
+}
+
+pub fn validate_migrations(
+    conn: &mut Connection,
+    namespace: &str,
+    migrations: &[Migration],
+) -> Result<i64> {
+    let supported = validate_sequence(namespace, migrations)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let tracked = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    let version = if tracked {
+        applied_version(&tx, namespace, migrations, supported)?
+    } else {
+        0
+    };
+    tx.commit()?;
+    Ok(version)
+}
+
+fn record(tx: &Transaction<'_>, migration: &Migration) -> Result<()> {
+    tx.execute(
+        "INSERT INTO schema_migrations(namespace, version, name, checksum_sha256, applied_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            migration.namespace,
+            migration.version,
+            migration.name,
+            checksum(migration),
+            Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn migrate(conn: &mut Connection, namespace: &str, migrations: &[Migration]) -> Result<()> {
+    migrate_with(conn, namespace, migrations, |_, _| Ok(()))
+}
+
+pub fn migrate_with<E: From<StorageError>>(
+    conn: &mut Connection,
+    namespace: &str,
+    migrations: &[Migration],
+    mut on_apply: impl FnMut(&Transaction<'_>, &Migration) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let supported = validate_sequence(namespace, migrations)?;
+    loop {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StorageError::from)?;
+        tx.execute_batch(MIGRATION_TABLE)
+            .map_err(StorageError::from)?;
+        let applied = applied_version(&tx, namespace, migrations, supported)?;
+        if let Some(migration) = migrations.get(applied as usize) {
+            tx.execute_batch(migration.sql)
+                .map_err(StorageError::from)?;
+            on_apply(&tx, migration)?;
+            record(&tx, migration)?;
+        }
+        tx.commit().map_err(StorageError::from)?;
+        if applied + 1 >= supported {
+            return Ok(());
+        }
+    }
+}
+
+pub fn record_baseline(
+    conn: &mut Connection,
+    namespace: &str,
+    migrations: &[Migration],
+    version: i64,
+) -> Result<()> {
+    let supported = validate_sequence(namespace, migrations)?;
+    if version < 0 {
+        return Err(StorageError::InvalidBaselineVersion {
+            namespace: namespace.into(),
+            version,
+        });
+    }
+    check_supported(namespace, version, supported)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(MIGRATION_TABLE)?;
+    let applied = applied_version(&tx, namespace, migrations, supported)?;
+    for migration in &migrations[applied.min(version) as usize..version as usize] {
+        record(&tx, migration)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointResult {
+    pub busy: i64,
+    pub log_frames: i64,
+    pub checkpointed_frames: i64,
+}
+
+pub fn wal_checkpoint_truncate(conn: &Connection) -> Result<CheckpointResult> {
+    Ok(
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok(CheckpointResult {
+                busy: row.get(0)?,
+                log_frames: row.get(1)?,
+                checkpointed_frames: row.get(2)?,
+            })
+        })?,
+    )
+}
+
+pub fn optimize(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA optimize")?;
+    Ok(())
+}
+
+pub fn quick_check(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("PRAGMA quick_check")?;
+    Ok(stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn vacuum_into(conn: &Connection, destination: &Path) -> Result<()> {
+    require_path(destination, "SQLite backup destination")?;
+    if let (Some(source), Ok(target)) = (conn.path(), destination.canonicalize())
+        && Path::new(source)
+            .canonicalize()
+            .is_ok_and(|source| source == target)
+    {
+        return Err(StorageError::io(
+            "replace backup",
+            destination,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination is the source database",
+            ),
+        ));
+    }
+    let parent = destination
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    let parent_file = File::open(parent)
+        .map_err(|error| StorageError::io("open backup directory", parent, error))?;
+    let temp = tempfile::Builder::new()
+        .prefix(".vacuum.")
+        .tempfile_in(parent)
+        .map_err(|error| StorageError::io("create temporary backup for", destination, error))?;
+    let path = temp.path().to_str().ok_or_else(|| {
+        StorageError::io(
+            "encode temporary backup for",
+            destination,
+            io::Error::new(io::ErrorKind::InvalidInput, "SQLite path must be UTF-8"),
+        )
+    })?;
+    conn.execute("VACUUM INTO ?1", [path])?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| StorageError::io("sync temporary backup for", destination, error))?;
+    temp.persist(destination)
+        .map_err(|error| StorageError::io("replace backup", destination, error.error))?;
+    #[cfg(unix)]
+    parent_file
+        .sync_all()
+        .map_err(|error| StorageError::io("sync backup directory", parent, error))?;
+    Ok(())
+}

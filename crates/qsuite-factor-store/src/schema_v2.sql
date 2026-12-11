@@ -1,4 +1,4 @@
-CREATE TABLE IF NOT EXISTS factor_fingerprints (
+CREATE TABLE factor_fingerprints (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     factor_id          INTEGER NOT NULL REFERENCES factors(id),
     fp_config_hash     TEXT NOT NULL,
@@ -15,4 +15,4 @@ CREATE TABLE IF NOT EXISTS factor_fingerprints (
     UNIQUE (factor_id, fp_config_hash)
 );
 
-CREATE INDEX IF NOT EXISTS idx_factor_fingerprints_cfg ON factor_fingerprints(fp_config_hash);
+CREATE INDEX idx_factor_fingerprints_cfg ON factor_fingerprints(fp_config_hash);

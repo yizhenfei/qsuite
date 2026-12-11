@@ -4,8 +4,8 @@ mod types;
 mod store;
 
 pub use error::FactorStoreError;
-pub use store::FactorStore;
 pub use store::mining::*;
+pub use store::{FACTOR_MIGRATIONS, FactorStore};
 pub use types::*;
 
 #[cfg(test)]

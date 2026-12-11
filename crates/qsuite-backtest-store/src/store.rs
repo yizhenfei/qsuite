@@ -8,6 +8,7 @@ use qsuite_backtest::{
     BacktestResult,
     report::{export_equity_csv, report_config, write_csv},
 };
+use qsuite_storage::sqlite::{self, Migration, SqliteConfig};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
@@ -15,8 +16,13 @@ use crate::{
     types::equity_from_row,
 };
 
-const BACKTEST_DB_VERSION: i32 = 2;
-const MAX_COMPAT_DB_VERSION: i32 = 3;
+const NAMESPACE: &str = "backtest";
+pub const BACKTEST_MIGRATIONS: &[Migration] = &[Migration {
+    namespace: NAMESPACE,
+    version: 1,
+    name: "init_backtests",
+    sql: include_str!("schema_v2.sql"),
+}];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
 #[derive(Debug)]
@@ -26,26 +32,12 @@ pub struct BacktestStore {
 
 impl BacktestStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            create_dir_all(parent)?;
-        }
-        let mut conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;",
-        )?;
+        Self::open_with_config(path, &SqliteConfig::default())
+    }
 
-        if version(&conn)? < BACKTEST_DB_VERSION || !has_backtest_tables(&conn)? {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let v = version(&tx)?;
-            if v < BACKTEST_DB_VERSION || !has_backtest_tables(&tx)? {
-                tx.execute_batch(include_str!("schema_v2.sql"))?;
-            }
-            if v < BACKTEST_DB_VERSION {
-                tx.pragma_update(None, "user_version", BACKTEST_DB_VERSION)?;
-            }
-            tx.commit()?;
-        }
+    pub fn open_with_config(path: impl AsRef<Path>, config: &SqliteConfig) -> Result<Self> {
+        let mut conn = sqlite::open_read_write(path.as_ref(), config)?;
+        sqlite::migrate(&mut conn, NAMESPACE, BACKTEST_MIGRATIONS)?;
         Ok(Self { conn })
     }
 
@@ -212,26 +204,6 @@ impl BacktestStore {
         )?;
         Ok(run.summary)
     }
-}
-
-fn version(conn: &Connection) -> Result<i32> {
-    let found = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !(0..=MAX_COMPAT_DB_VERSION).contains(&found) {
-        return Err(BacktestStoreError::UnsupportedVersion {
-            found,
-            supported: MAX_COMPAT_DB_VERSION,
-        });
-    }
-    Ok(found)
-}
-
-fn has_backtest_tables(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT count(*) = 3 FROM sqlite_schema WHERE type = 'table'
-         AND name IN ('backtest_runs', 'backtest_equity', 'backtest_trades')",
-        [],
-        |row| row.get(0),
-    )
 }
 
 fn resolve(conn: &Connection, target: &str) -> Result<BacktestRunSummary> {

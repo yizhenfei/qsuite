@@ -1,13 +1,16 @@
 use std::{error::Error, fmt, io};
 
+use qsuite_storage::StorageError;
+
 #[derive(Debug)]
 pub enum BacktestStoreError {
-    UnsupportedVersion { found: i32, supported: i32 },
+    UnsupportedVersion { found: i64, supported: i64 },
     NotFound(String),
     DuplicateName(String),
     Sqlite(rusqlite::Error),
     Json(serde_json::Error),
     Io(io::Error),
+    Storage(StorageError),
 }
 
 impl fmt::Display for BacktestStoreError {
@@ -24,6 +27,7 @@ impl fmt::Display for BacktestStoreError {
             Self::Sqlite(error) => error.fmt(f),
             Self::Json(error) => error.fmt(f),
             Self::Io(error) => error.fmt(f),
+            Self::Storage(error) => error.fmt(f),
         }
     }
 }
@@ -34,7 +38,21 @@ impl Error for BacktestStoreError {
             Self::Sqlite(error) => Some(error),
             Self::Json(error) => Some(error),
             Self::Io(error) => Some(error),
+            Self::Storage(error) => Some(error),
             _ => None,
+        }
+    }
+}
+
+impl From<StorageError> for BacktestStoreError {
+    fn from(error: StorageError) -> Self {
+        match error {
+            StorageError::UnsupportedSchemaVersion {
+                found, supported, ..
+            } => Self::UnsupportedVersion { found, supported },
+            StorageError::Sqlite(error) => Self::Sqlite(error),
+            StorageError::Io { source, .. } => Self::Io(source),
+            other => Self::Storage(other),
         }
     }
 }
