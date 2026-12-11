@@ -1,0 +1,8 @@
+[params]
+count_window = 20
+
+[steps]
+both_up = "(close > open) && (bench_close > bench_open)"
+both_down = "(close < open) && (bench_close < bench_open)"
+agreement_count = "ts_mean(where(both_up || both_down, 1.0, 0.0), count_window) * 20.0"
+output = "agreement_count / 20.0"

@@ -1,0 +1,5 @@
+[params]
+
+[steps]
+geometric_mean = "sqrt(to_raw_number(high) * to_raw_number(low))"
+output = "geometric_mean - to_raw_number(vwap)"

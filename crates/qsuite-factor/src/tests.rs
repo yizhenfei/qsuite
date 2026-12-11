@@ -131,14 +131,29 @@ fn market_cap_fields_typecheck_as_panel_amounts() {
 }
 
 #[test]
-fn to_raw_number_requires_a_numeric_panel() {
-    for input in ["is_st", "1.0", "bench_close"] {
+fn to_raw_number_requires_a_numeric_series_or_panel() {
+    for input in ["is_st", "1.0"] {
         let spec = FactorSpec::parse_toml(&format!(
             "[steps]\nbad = 'to_raw_number({input})'\noutput = 'list_days'"
         ))
         .unwrap();
         assert!(
             matches!(check_factor(&spec), Err(FactorError::TypeError { step, .. }) if step == "bad"),
+            "{input}"
+        );
+    }
+    for input in ["bench_close", "bench_open", "bench_amount"] {
+        let spec = FactorSpec::parse_toml(&format!(
+            "[steps]\ns = 'to_raw_number({input})'\noutput = 'list_days + s'"
+        ))
+        .unwrap();
+        let checked = check_factor(&spec).unwrap();
+        assert_eq!(
+            checked.output_type,
+            ExprType {
+                shape: Shape::Panel,
+                value_type: ValueType::Number,
+            },
             "{input}"
         );
     }

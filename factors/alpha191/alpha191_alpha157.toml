@@ -1,0 +1,15 @@
+[params]
+delta_window = 5
+inner_min_window = 2
+outer_min_window = 5
+return_delay = 6
+return_rank_window = 5
+
+[steps]
+shifted_close = "to_raw_number(close) - 1.0"
+delta_rank = "cs_rank(ts_delta(shifted_close, delta_window))"
+inner_min = "ts_min(cs_rank(cs_rank(-delta_rank)), inner_min_window)"
+log_sum = "log1p(ts_mean(inner_min, 1) - 1.0)"
+rank_product = "ts_product(cs_rank(cs_rank(log_sum)), 1)"
+return_rank = "ts_rank(ts_delay(-ts_ret(close, 1), return_delay), return_rank_window)"
+output = "ts_min(rank_product, outer_min_window) + return_rank"

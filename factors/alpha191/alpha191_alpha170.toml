@@ -1,0 +1,11 @@
+[params]
+volume_window = 20
+high_window = 5
+vwap_delay = 5
+
+[steps]
+inverse_close_rank = "cs_rank(1.0 / to_raw_number(close))"
+volume_ratio = "volume / ts_mean(volume, volume_window)"
+high_term = "(high * cs_rank(high - close)) / ts_mean(high, high_window)"
+vwap_rank = "cs_rank(ts_delta(vwap, vwap_delay))"
+output = "inverse_close_rank * volume_ratio * high_term - vwap_rank"

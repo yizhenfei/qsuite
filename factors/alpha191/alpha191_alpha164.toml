@@ -1,0 +1,11 @@
+[params]
+min_window = 12
+sma_n = 13
+sma_m = 2
+
+[steps]
+close_delta = "to_raw_number(ts_delta(close, 1))"
+inverse_gain = "where(close_delta > 0.0, 1.0 / close_delta, 1.0)"
+gain_spread = "inverse_gain - ts_min(inverse_gain, min_window)"
+price_range = "to_raw_number(high - low)"
+output = "ts_sma(gain_spread / price_range * 100.0, sma_n, sma_m)"

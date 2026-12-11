@@ -157,8 +157,8 @@ impl Op {
             | CsScale
             | CsIndNeutralizeSector
             | CsIndNeutralizeIndustry
-            | CsIndNeutralizeSubindustry
-            | ToRawNumber => "(Panel<numeric>) -> Panel<Number>",
+            | CsIndNeutralizeSubindustry => "(Panel<numeric>) -> Panel<Number>",
+            ToRawNumber => "(S<numeric>) -> S<Number>",
             TsDelay | TsDelta | TsMean | TsStd | TsMax | TsMin | TsDecayLinear | TsWma
             | TsSumacMax | TsSumacMin => "(S<T>, int 1..=252) -> S<T>",
             TsRet | TsRank | TsArgMax | TsArgMin => "(S<T>, int 1..=252) -> S<Number>",
@@ -324,7 +324,7 @@ impl Program {
             SafeDiv if numeric && first == vt(1) => Number,
             SafeDiv if numeric && vt(1) == Number => first,
             Sign | Log1p | Sqrt if first == Number => Number,
-            ToRawNumber if shape == Shape::Panel && numeric => Number,
+            ToRawNumber if matches!(shape, Shape::Panel | Shape::Series) && numeric => Number,
             Power if first == Number && vt(1) == Number => Number,
             Gt | Ge | Lt | Le if aligned(0, 1).is_some() => Bool,
             And | Or if first == Bool && vt(1) == Bool => Bool,

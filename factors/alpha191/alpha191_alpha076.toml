@@ -1,0 +1,6 @@
+[params]
+window = 20
+
+[steps]
+return_per_volume = "abs(ts_ret(close, 1)) / to_raw_number(volume)"
+output = "ts_std(return_per_volume, window) / ts_mean(return_per_volume, window)"

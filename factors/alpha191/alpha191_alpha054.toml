@@ -1,0 +1,9 @@
+[params]
+std_window = 10
+corr_window = 10
+
+[steps]
+intraday_move = "close - open"
+price_term = "to_raw_number(ts_std(abs(intraday_move), std_window) + intraday_move)"
+open_close_corr = "ts_corr(close, open, corr_window)"
+output = "-cs_rank(price_term + open_close_corr)"

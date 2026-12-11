@@ -1,0 +1,9 @@
+[params]
+short_window = 3
+long_window = 6
+wma_window = 12
+
+[steps]
+short_return = "100.0 * ts_ret(close, short_window)"
+long_return = "100.0 * ts_ret(close, long_window)"
+output = "ts_wma(short_return + long_return, wma_window)"

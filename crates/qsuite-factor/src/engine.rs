@@ -150,7 +150,9 @@ fn execute_call(
     if op == ToRawNumber {
         let arg0_vt = args[0].ty.value_type;
         let input = args[0].data.numbers();
-        if matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume) {
+        if args[0].ty.shape == Shape::Panel
+            && matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume)
+        {
             let adj_factor = cross.adj_factor;
             out.extend((0..len).map(|k| ops::rescale_adjusted(input[k], adj_factor[k], arg0_vt)));
         } else {
