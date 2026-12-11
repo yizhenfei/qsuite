@@ -407,8 +407,64 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
   word-break: break-word;
 }
 
+.factor-filters {
+  display: grid;
+  grid-template-columns: minmax(220px, 2fr) repeat(4, minmax(110px, 1fr));
+  gap: 8px;
+  padding: 8px;
+}
+.factor-search { position: relative; }
+.factor-search input { padding-right: 34px; }
+.factor-search .icon-button { position: absolute; inset: 50% 6px auto auto; transform: translateY(-50%); font-size: 16px; }
+.factor-table .factor-name { min-width: 160px; max-width: 320px; }
+.factor-name .text-button { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.factor-table tbody .factor-row-selected, .factor-table tbody .factor-row-selected:hover { background: rgb(76 148 255 / 8%); }
+.factor-kind { display: inline-block; border-radius: 20px; padding: 1px 7px; background: rgb(255 255 255 / 6%); font-size: 11px; font-weight: 600; }
+.factor-kind.blue { background: rgb(76 148 255 / 14%); }
+
+.drawer:has(.factor-drawer) { width: min(760px, 100vw); }
+.drawer:has(.factor-drawer) .dialog-header { padding-block: 10px; align-items: flex-start; }
+.factor-title { flex-wrap: wrap; }
+.factor-title .truncate { max-width: 100%; }
+.factor-description { display: block; margin-top: 4px; max-height: 7.5em; overflow: auto; font-size: 12px; font-weight: 400; overflow-wrap: anywhere; white-space: pre-wrap; }
+.factor-drawer > * { flex: none; min-width: 0; }
+.factor-actions { padding: 0; }
+.factor-times, .factor-config { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+.factor-tabs { padding-inline: 0; background: transparent; }
+.factor-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.factor-card, .factor-config { padding: 10px 12px; }
+.factor-card h3 { margin-bottom: 6px; font-weight: 600; }
+.factor-card dd { margin-top: 3px; overflow-wrap: anywhere; }
+.factor-card dd > span { display: block; }
+.factor-config { justify-content: space-between; }
+.factor-note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.factor-drawer .log-panel pre { max-height: 300px; overflow: auto; }
+.factor-copy-buffer { position: fixed; inset: 0 auto auto 0; opacity: 0; pointer-events: none; }
+.factor-card :is(input, select, textarea) { display: block; margin-top: 4px; }
+.factor-card textarea { resize: vertical; }
+.factor-related { display: grid; gap: 2px; }
+.factor-related li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding-block: 4px; overflow-wrap: anywhere; }
+.factor-related li + li { border-top: 1px solid var(--border); }
+.factor-related .text-button { max-width: 100%; text-align: left; white-space: normal; }
+.factor-eval-options { display: flex; flex-wrap: wrap; gap: 6px; }
+.factor-eval-options .filter { display: grid; gap: 2px; max-width: 100%; background: var(--surface); text-align: left; white-space: normal; }
+.factor-eval-options .filter:is(.selected, :hover) { background: var(--raised); }
+.factor-eval-options .filter.selected { box-shadow: inset 0 -2px var(--blue); }
+.factor-bars { display: grid; gap: 6px; }
+.factor-bars + p { margin-top: 8px; }
+.factor-bars li { display: grid; grid-template-columns: minmax(28px, auto) minmax(0, 1fr) 8ch 9ch; align-items: center; gap: 8px; }
+.factor-importance li { grid-template-columns: minmax(0, 1fr) minmax(24px, 2fr) 8ch 12ch; }
+.factor-importance li > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.factor-bars .numeric { text-align: right; white-space: nowrap; }
+.factor-bar { display: block; height: 6px; overflow: hidden; border-radius: 4px; background: rgb(255 255 255 / 6%); }
+.factor-bar > span { display: block; height: 100%; border-radius: inherit; background: currentColor; }
+
 @media (max-width: 1023px) {
   .pricing-cards { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 760px) {
+  .factor-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .factor-search { grid-column: 1 / -1; }
 }
 @media (max-width: 600px) {
   .topbar { padding-inline: 12px; gap: 10px; }
@@ -425,6 +481,7 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
   .field-grid { gap: 8px; }
   .dialog-wide .model-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dialog-wide .model-fields > label:first-child { grid-column: 1 / -1; }
+  .factor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 360px) {
   .topbar { gap: 6px; }

@@ -1,6 +1,8 @@
 import type {
-  EventStatus, Job, JobConversations, JobDetail, JobStatus, LogChunk, MaintenanceEvent, ModelPricing,
+  EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations, JobDetail, JobStatus,
+  LogChunk, MaintenanceEvent, ModelPricing,
   ModelSchedule, ParserConfig, PricingSource, RoundMetrics, ServiceStatus, SourceInput, SubmitJob,
+  UpdateFactor,
 } from './types';
 
 type Query = Record<string, string | number | undefined>;
@@ -46,6 +48,10 @@ export const api = {
   jobs: (status: JobStatus | undefined, limit: number, offset: number, signal: AbortSignal) =>
     request<Job[]>(`/jobs${queryString({ status, limit, offset })}`, { signal }),
   job: (id: number, signal: AbortSignal) => request<JobDetail>(`/jobs/${id}`, { signal }),
+  factors: (params: FactorQuery, signal: AbortSignal) =>
+    request<FactorPage>(`/factors${queryString({ ...params })}`, { signal }),
+  factor: (id: number, signal: AbortSignal) => request<FactorFullDetail>(`/factors/${id}`, { signal }),
+  updateFactor: (id: number, input: UpdateFactor) => write<FactorFullDetail>(`/factors/${id}`, 'PUT', input),
   submitJob: (input: SubmitJob) => write<Job>('/jobs', 'POST', input),
   cancelJob: (id: number) => write<Job>(`/jobs/${id}/cancel`, 'POST'),
   metrics: (id: number, limit: number, offset: number, signal: AbortSignal) =>

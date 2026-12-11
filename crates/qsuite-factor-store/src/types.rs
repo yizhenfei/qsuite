@@ -78,6 +78,18 @@ pub struct UpdateStatusInput<'a> {
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
 }
+#[derive(Debug, Serialize)]
+pub struct UpdateFactorInput<'a> {
+    pub target: &'a str,
+    pub status: Option<FactorStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_note: Option<Option<&'a str>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorRecord {
     pub id: i64,
@@ -101,8 +113,10 @@ pub struct ListFactorsQuery {
     pub universe: Option<String>,
     pub source: Option<FactorSource>,
     pub since: Option<String>,
+    pub query: Option<String>,
     pub sort: FactorSortField,
     pub limit: usize,
+    pub offset: usize,
 }
 impl Default for ListFactorsQuery {
     fn default() -> Self {
@@ -112,8 +126,10 @@ impl Default for ListFactorsQuery {
             universe: None,
             source: None,
             since: None,
+            query: None,
             sort: FactorSortField::Id,
             limit: 50,
+            offset: 0,
         }
     }
 }
@@ -127,6 +143,21 @@ pub struct StoredEvalDetail {
 pub struct FactorListItem {
     pub factor: FactorRecord,
     pub eval: Option<FactorEvalSummary>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactorStatusCounts {
+    pub total: usize,
+    pub draft: usize,
+    pub evaluated: usize,
+    pub accepted: usize,
+    pub rejected: usize,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FactorPage {
+    pub items: Vec<FactorListItem>,
+    pub total: usize,
+    pub universes: Vec<String>,
+    pub status_counts: FactorStatusCounts,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelatedFactorSummary {
@@ -178,6 +209,22 @@ pub struct FactorDetail {
     pub parents: Vec<RelatedFactorSummary>,
     pub children: Vec<RelatedFactorSummary>,
     pub evals: Vec<FactorEvalSummary>,
+    pub lgbm_spec: Option<LgbmFactorSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorEvalWithDetail {
+    #[serde(flatten)]
+    pub summary: FactorEvalSummary,
+    pub detail: StoredEvalDetail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorFullDetail {
+    pub factor: FactorRecord,
+    pub parents: Vec<RelatedFactorSummary>,
+    pub children: Vec<RelatedFactorSummary>,
+    pub evals: Vec<FactorEvalWithDetail>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
 }
 

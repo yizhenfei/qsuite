@@ -5,7 +5,8 @@ use axum::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use qsuite_factor_store::{
-    CreateMiningMessageInput, CreateMiningRunInput, FactorStore, MiningMessageRole,
+    CreateFactorInput, CreateMiningMessageInput, CreateMiningRunInput, FactorSource, FactorStatus,
+    FactorStore, MiningMessageRole, UpdateStatusInput,
 };
 use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
@@ -96,6 +97,219 @@ async fn api(
 
 async fn get(router: &Router, uri: &str) -> Value {
     api(router, Method::GET, uri, None, StatusCode::OK).await
+}
+
+#[tokio::test]
+async fn factors_http_lists_an_empty_library_and_validates_limits() {
+    let (_dir, _manager, router) = fixture(None, None);
+    assert_eq!(
+        get(&router, "/api/factors?universe=&q=%20").await,
+        json!({
+            "items": [],
+            "total": 0,
+            "universes": [],
+            "status_counts": {"total": 0, "draft": 0, "evaluated": 0, "accepted": 0, "rejected": 0},
+        })
+    );
+    for limit in [0, 201] {
+        let error = api(
+            &router,
+            Method::GET,
+            &format!("/api/factors?limit={limit}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["error"]["code"], "invalid_request");
+    }
+}
+
+fn factor_library(manager: &JobManager) -> (i64, i64) {
+    let store = FactorStore::new(manager.layout().db_path());
+    let parent = store
+        .create_factor(CreateFactorInput {
+            name: Some("parent_factor"),
+            description: Some("Signal with 10% spread"),
+            expr_toml: "[steps]\noutput = 'open / close'\n",
+            parents: &[],
+            source: FactorSource::Llm,
+        })
+        .unwrap();
+    let child = store
+        .create_factor(CreateFactorInput {
+            name: Some("child_factor"),
+            description: None,
+            expr_toml: "[steps]\noutput = 'high / close'\n",
+            parents: &[parent.id.to_string()],
+            source: FactorSource::Manual,
+        })
+        .unwrap();
+    let detail = json!({
+        "yearly_breakdown": [{
+            "year": 2025, "trading_days": 1, "excess_pnl": 1.0, "total_excess_return": 0.1,
+            "ann_excess_return": 0.2, "ann_raw_return": 0.3, "max_drawdown": 0.0,
+            "max_dd_days": 0, "win_days_ratio": 1.0, "avg_long_count": 1.0, "avg_pool_count": 2.0,
+        }],
+        "quantiles": {
+            "buckets": (1..=5).map(|i| json!({"label": format!("Q{i}"), "ann_excess_return": 0.1})).collect::<Vec<_>>(),
+            "top_bottom_spread_ann": 0.2,
+        },
+    });
+    let conn = Connection::open(store.path()).unwrap();
+    for universe in ["stocks", "etfs"] {
+        conn.execute(
+            "INSERT INTO factor_evals (
+                factor_id, eval_config_hash, data_latest_date, start_date, end_date, trading_days,
+                universe, min_list_days, neutralize, exec_price, truncation, decay, booksize,
+                ic_horizon, param_overrides_json, ic_periods, excess_pnl, total_excess_return,
+                ann_excess_return, ann_raw_return, ir, max_drawdown, max_dd_days, win_days_ratio,
+                avg_long_count, avg_pool_count, limit_up_blocked_count, limit_up_blocked_ratio,
+                limit_down_blocked_count, suspended_blocked_count, detail_json, evaluated_at
+            ) VALUES (
+                ?1, ?2, '2025-01-02', '2025-01-02', '2025-01-02', 1,
+                ?2, 60, 'market', 'open', 0.08, 0, 10000, 1, '{}', 1,
+                1, 0.1, 0.2, 0.3, 1.25, 0, 0, 1, 1, 2, 0, 0, 0, 0, ?3,
+                '2025-01-02T00:00:00Z'
+            )",
+            params![parent.id, universe, detail.to_string()],
+        )
+        .unwrap();
+    }
+    store
+        .update_factor_status(UpdateStatusInput {
+            target: "parent_factor",
+            new_status: FactorStatus::Evaluated,
+            status_note: None,
+            name: None,
+            description: None,
+        })
+        .unwrap();
+    conn.execute(
+        "UPDATE factors SET updated_at='2099-01-01T00:00:00Z' WHERE id=?1",
+        [parent.id],
+    )
+    .unwrap();
+    (parent.id, child.id)
+}
+
+#[tokio::test]
+async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
+    let (_dir, manager, router) = fixture(None, None);
+    let (parent, child) = factor_library(&manager);
+    for (query, expected) in [
+        ("status=evaluated", vec![parent]),
+        ("kind=lgbm", vec![]),
+        ("kind=expr&sort=id", vec![parent, child]),
+        ("source=manual", vec![child]),
+        ("universe=stocks", vec![parent]),
+        ("q=PARENT%5Ffactor", vec![parent]),
+        ("q=10%25", vec![parent]),
+    ] {
+        let page = get(&router, &format!("/api/factors?{query}")).await;
+        let ids: Vec<_> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["factor"]["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, expected, "{query}");
+        assert_eq!(page["total"], expected.len());
+        assert_eq!(page["universes"], json!(["etfs", "stocks"]));
+        assert_eq!(
+            page["status_counts"],
+            json!({"total": 2, "draft": 1, "evaluated": 1, "accepted": 0, "rejected": 0})
+        );
+    }
+    let default_page = get(&router, "/api/factors?limit=1").await;
+    assert_eq!(default_page["items"][0]["factor"]["id"], parent);
+    let page = get(&router, "/api/factors?sort=created_at&limit=1").await;
+    assert_eq!(page["items"][0]["factor"]["id"], child);
+    let page = get(&router, "/api/factors?sort=ir&limit=1").await;
+    assert_eq!(page["items"][0]["factor"]["id"], parent);
+    let page = get(&router, "/api/factors?sort=ir&limit=1&offset=1").await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["factor"]["id"], child);
+    assert_eq!(page["total"], 2);
+    let page = get(&router, "/api/factors?universe=stocks").await;
+    assert_eq!(page["items"][0]["eval"]["universe"], "stocks");
+
+    let full = get(&router, &format!("/api/factors/{parent}")).await;
+    assert_eq!(full["factor"]["id"], parent);
+    assert_eq!(full["parents"], json!([]));
+    assert_eq!(full["children"][0]["id"], child);
+    assert_eq!(full["evals"].as_array().unwrap().len(), 2);
+    assert_eq!(full["evals"][0]["universe"], "etfs");
+    let eval = &full["evals"][0]["detail"];
+    assert_eq!(eval["yearly_breakdown"][0]["year"], 2025);
+    assert_eq!(eval["yearly_breakdown"][0]["ann_excess_return"], 0.2);
+    assert_eq!(eval["quantiles"]["buckets"][4]["label"], "Q5");
+    let full = get(&router, &format!("/api/factors/{child}")).await;
+    assert_eq!(full["parents"][0]["id"], parent);
+    let missing = api(
+        &router,
+        Method::GET,
+        "/api/factors/9999",
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], "not_found");
+}
+
+#[tokio::test]
+async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
+    let (_dir, manager, router) = fixture(None, None);
+    let (parent, child) = factor_library(&manager);
+    let child_url = format!("/api/factors/{child}");
+    for (body, status, code) in [
+        (
+            json!({"status": "accepted"}),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!({"name": "parent_factor"}),
+            StatusCode::CONFLICT,
+            "conflict",
+        ),
+    ] {
+        let error = api(&router, Method::PUT, &child_url, Some(body), status).await;
+        assert_eq!(error["error"]["code"], code);
+    }
+
+    let body = json!({
+        "status": "accepted",
+        "name": "renamed_factor",
+        "description": "New description",
+        "status_note": "Reviewed",
+    });
+    let full = api(
+        &router,
+        Method::PUT,
+        "/api/factors/parent_factor",
+        Some(body.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(full["factor"]["id"], parent);
+    for field in ["status", "name", "description", "status_note"] {
+        assert_eq!(full["factor"][field], body[field]);
+    }
+    assert_eq!(full["children"][0]["id"], child);
+    assert_eq!(full["evals"].as_array().unwrap().len(), 2);
+
+    let full = api(
+        &router,
+        Method::PUT,
+        &format!("/api/factors/{parent}"),
+        Some(json!({"name": null, "description": "  \t"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(full["factor"]["name"], Value::Null);
+    assert_eq!(full["factor"]["description"], Value::Null);
+    assert_eq!(full["factor"]["status_note"], "Reviewed");
+    assert_eq!(full["factor"]["status"], "accepted");
 }
 
 async fn submit(router: &Router) -> i64 {

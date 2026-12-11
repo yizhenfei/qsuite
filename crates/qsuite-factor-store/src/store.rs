@@ -247,13 +247,24 @@ impl FactorStore {
         if let Some(name) = input.name {
             validate_factor_name(name)?;
         }
+        self.update_factor(UpdateFactorInput {
+            target: input.target,
+            status: Some(input.new_status),
+            name: input.name.map(Some),
+            description: input.description.map(Some),
+            status_note: input.status_note.map(Some),
+        })
+    }
+
+    pub fn update_factor(&self, input: UpdateFactorInput<'_>) -> Result<FactorRecord> {
         let mut conn = self.existing_rw(input.target)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = resolve(&tx, input.target)?;
-        let status = input.new_status.to_string();
+        let existing = record(&tx, id)?;
+        let status = input.status.unwrap_or(existing.status).to_string();
         if matches!(
-            input.new_status,
-            FactorStatus::Accepted | FactorStatus::Evaluated
+            input.status,
+            Some(FactorStatus::Accepted | FactorStatus::Evaluated)
         ) && !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM factor_evals WHERE factor_id=?1)",
             [id],
@@ -263,10 +274,22 @@ impl FactorStore {
                 "cannot mark factor as '{status}' without at least one evaluation record"
             )));
         }
-        check_name(&tx, input.name, id)?;
-        tx.execute("UPDATE factors SET status=?1, status_note=coalesce(?2,status_note),
-            name=coalesce(?3,name), description=coalesce(?4,description), updated_at=?5 WHERE id=?6",
-            params![status,input.status_note,input.name,input.description,now(),id])?;
+        if let Some(Some(name)) = input.name {
+            validate_factor_name(name)?;
+            check_name(&tx, Some(name), id)?;
+        }
+        tx.execute(
+            "UPDATE factors SET status=?1, status_note=?2, name=?3, description=?4,
+             updated_at=?5 WHERE id=?6",
+            params![
+                status,
+                input.status_note.unwrap_or(existing.status_note.as_deref()),
+                input.name.unwrap_or(existing.name.as_deref()),
+                input.description.unwrap_or(existing.description.as_deref()),
+                now(),
+                id,
+            ],
+        )?;
         let factor = record(&tx, id)?;
         tx.commit()?;
         Ok(factor)

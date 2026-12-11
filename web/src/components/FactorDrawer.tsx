@@ -1,0 +1,417 @@
+import { useCallback, useState } from 'react';
+import type { FormEvent, ReactNode } from 'react';
+import { api } from '../api/client';
+import type { FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorRecord, FactorSource,
+  FactorStatus, LgbmFactorSpec, QuantileSummary, RelatedFactorSummary, UpdateFactor } from '../api/types';
+import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './ui';
+import type { Notify } from './ui';
+
+export const factorStatuses = {
+  accepted: { label: '已采纳', tone: 'green' },
+  evaluated: { label: '已评测', tone: 'blue' },
+  draft: { label: '草稿', tone: 'amber' },
+  rejected: { label: '已拒绝', tone: 'red' },
+} satisfies Record<FactorStatus, { label: string; tone: string }>;
+
+export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘' };
+export const factorName = (name: string | null) => name || '(未命名)';
+export const metric = (value: number | null | undefined, digits = 2) => value == null ? '—' : value.toFixed(digits);
+export const percent = (value: number | null | undefined) => value == null ? '—' : `${metric(value * 100)}%`;
+export const irTone = (value: number | null | undefined) => value == null ? 'muted' : value >= 1.5 ? 'green' : '';
+export const returnTone = (value: number | null | undefined) => value == null ? 'muted' : value > 0 ? 'green' : '';
+
+const countLabel = new Intl.NumberFormat('zh-CN');
+const dateRange = (start: string | null, end: string | null) => start && end ? `${start} – ${end}` : '—';
+
+export function FactorKindPill({ kind }: { kind: FactorKind }) {
+  return <span className={`factor-kind mono ${kind === 'lgbm' ? 'blue' : 'muted'}`}>
+    {kind === 'lgbm' ? 'LGBM' : 'EXPR'}
+  </span>;
+}
+
+export function FactorState({ status }: { status: FactorStatus }) {
+  const { label, tone } = factorStatuses[status];
+  return <span className={`job-state ${tone}`}><span className="dot" aria-hidden="true" />{label}</span>;
+}
+
+function FactGrid({ items }: { items: [string, ReactNode][] }) {
+  return <dl className="factor-grid">{items.map(([label, value]) => (
+    <div className="surface factor-card" key={label}><dt className="muted">{label}</dt><dd>{value}</dd></div>
+  ))}</dl>;
+}
+
+function RelatedFactors({ title, items, navigate, busy }: {
+  title: string;
+  items: RelatedFactorSummary[];
+  navigate: (id: number) => void;
+  busy: boolean;
+}) {
+  return (
+    <section className="surface factor-card">
+      <h3>{title} <span className="mono muted">{items.length}</span></h3>
+      {!items.length && <p className="muted">无</p>}
+      <ul className="factor-related">
+        {items.map((item) => <li key={item.id}>
+          <button type="button" className="text-button mono" disabled={busy} onClick={() => navigate(item.id)}>
+            <span className="muted">#{item.id}</span> {factorName(item.name)}
+          </button>
+          <FactorKindPill kind={item.kind} /><FactorState status={item.status} />
+          <span className="mono muted">{item.universe ?? '—'} · IR {metric(item.ir)} · Fitness {metric(item.fitness)}</span>
+        </li>)}
+      </ul>
+    </section>
+  );
+}
+
+async function copySource(value: string, button: HTMLButtonElement) {
+  if (navigator.clipboard) {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+  const dialog = button.closest('dialog');
+  if (!dialog) throw new Error('无法访问剪贴板');
+  const input = document.createElement('textarea');
+  input.value = value;
+  input.className = 'factor-copy-buffer';
+  dialog.append(input);
+  try {
+    input.select();
+    if (!document.execCommand('copy')) throw new Error('无法访问剪贴板');
+  } finally {
+    input.remove();
+    button.focus();
+  }
+}
+
+function Overview({ detail, navigate, busy }: {
+  detail: FactorFullDetail;
+  navigate: (id: number) => void;
+  busy: boolean;
+}) {
+  const { factor, parents, children, evals } = detail;
+  const [copyFeedback, setCopyFeedback] = useState('');
+  return (
+    <>
+      <section className="surface factor-card">
+        <h3>状态备注</h3>
+        <p className="factor-note muted">{factor.status_note || '暂无备注'}</p>
+      </section>
+      <FactGrid items={[
+        ['来源', factorSources[factor.source]], ['表达式哈希', <span className="mono">{factor.expr_hash || '—'}</span>],
+        ['历史评估数', <span className="mono">{evals.length}</span>],
+        ['血缘统计', `${parents.length} 个父因子 / ${children.length} 个子因子`],
+      ]} />
+      <section className="surface log-panel">
+        <div className="panel-heading bordered">
+          <h3 className="strong">表达式源码</h3>
+          <div className="row-buttons">
+            <span className="muted" role="status">{copyFeedback}</span>
+            <button type="button" className="button" disabled={!factor.expr_toml} onClick={(event) => {
+              void copySource(factor.expr_toml, event.currentTarget).then(
+                () => setCopyFeedback('已复制'), () => setCopyFeedback('复制失败，可手动复制'),
+              );
+            }}>复制</button>
+          </div>
+        </div>
+        <pre className="mono">{factor.expr_toml || '—'}</pre>
+      </section>
+      <RelatedFactors title="父因子" items={parents} navigate={navigate} busy={busy} />
+      <RelatedFactors title="衍生子因子" items={children} navigate={navigate} busy={busy} />
+    </>
+  );
+}
+
+function FactorBar({ share, tone }: { share: number; tone: 'blue' | 'green' | 'red' }) {
+  return <span className="factor-bar" aria-hidden="true">
+    <span className={tone} style={{ width: `${Math.min(100, Math.max(0, share * 100))}%` }} />
+  </span>;
+}
+
+function Quantiles({ data }: { data: QuantileSummary | null }) {
+  const max = Math.max(0, ...(data?.buckets.map((bucket) => Math.abs(bucket.ann_excess_return ?? 0)) ?? []));
+  return (
+    <section className="surface factor-card">
+      <h3>五分位收益</h3>
+      {!data ? <p className="muted">暂无分位数据</p> : <>
+        <ul className="factor-bars">
+          {data.buckets.map((bucket) => <li key={bucket.label}>
+            <span className="mono">{bucket.label}</span>
+            <FactorBar share={max ? Math.abs(bucket.ann_excess_return ?? 0) / max : 0}
+              tone={bucket.ann_excess_return < 0 ? 'red' : 'green'} />
+            <span className={`mono numeric ${bucket.ann_excess_return < 0 ? 'red' : returnTone(bucket.ann_excess_return)}`}>
+              {percent(bucket.ann_excess_return)}
+            </span>
+            <span className={`mono numeric ${irTone(bucket.ir)}`}>IR {metric(bucket.ir)}</span>
+          </li>)}
+        </ul>
+        <p className="muted">首尾年化收益差 <span className="mono">{percent(data.top_bottom_spread_ann)}</span>
+          {' · '}单调性 <span className="mono">{metric(data.monotonicity_corr)}</span></p>
+      </>}
+    </section>
+  );
+}
+
+function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
+  const [selectedId, setSelectedId] = useState<number>();
+  const selected = items.find((item) => item.id === selectedId) ?? items[0];
+  if (!selected) return <Empty>暂无评估记录</Empty>;
+  const { detail } = selected;
+  return (
+    <>
+      <div className="factor-eval-options" role="group" aria-label="历史评估">
+        {items.map((item) => <button type="button" key={item.id} aria-pressed={item.id === selected.id}
+          className={`filter ${item.id === selected.id ? 'selected' : ''}`} onClick={() => setSelectedId(item.id)}>
+          <span className="mono">{item.universe} · IR {metric(item.ir)} · Fitness {metric(item.fitness)}</span>
+          <span className="muted">{dateRange(item.start_date, item.end_date)} · {item.neutralize} / {item.exec_price}</span>
+        </button>)}
+      </div>
+      <FactGrid items={[
+        ['IR', <span className={`mono ${irTone(selected.ir)}`}>{metric(selected.ir)}</span>],
+        ['Fitness', <span className="mono">{metric(selected.fitness)}</span>],
+        ['RankIC / IR', <span className="mono">{metric(selected.rank_ic_mean, 4)} / {metric(selected.rank_ic_ir)}</span>],
+        ['年化超额收益', <span className={`mono ${returnTone(selected.ann_excess_return)}`}>{percent(selected.ann_excess_return)}</span>],
+        ['最大回撤', <span className="mono red">{percent(selected.max_drawdown)}</span>],
+        ['Calmar', <span className="mono">{metric(selected.calmar)}</span>],
+        ['双边换手', <span className="mono">{percent(selected.two_sided_turnover)}</span>],
+        ['单调性 / 胜率', <span className="mono">{metric(selected.monotonicity_corr)} / {percent(selected.win_days_ratio)}</span>],
+      ]} />
+      <dl className="surface factor-config">
+        {[
+          ['基准', selected.benchmark], ['中性化', selected.neutralize], ['成交价', selected.exec_price],
+          ['衰减', selected.decay], ['截断', percent(selected.truncation)], ['IC 周期', selected.ic_horizon],
+          ['平均持仓 / 股票池', `${metric(selected.avg_long_count, 1)} / ${metric(selected.avg_pool_count, 1)}`],
+        ].map(([label, value]) => <div key={label}><dt className="muted">{label}</dt><dd className="mono">{value}</dd></div>)}
+      </dl>
+      <Quantiles data={detail.quantiles} />
+      <section className="surface">
+        <div className="panel-heading bordered"><h3 className="strong">年度明细</h3></div>
+        {detail.yearly_breakdown.length ? <div className="table-scroll">
+          <table className="data-table compact" aria-label="年度明细">
+            <thead><tr>{['年份', '交易日', '年化超额', 'IR', 'Fitness', '最大回撤', '双边换手'].map((title) =>
+              <th key={title} scope="col" className="numeric">{title}</th>)}</tr></thead>
+            <tbody>{detail.yearly_breakdown.map((row) => <tr key={row.year}>
+              <td className="numeric mono">{row.year}</td><td className="numeric mono">{row.trading_days}</td>
+              <td className={`numeric mono ${returnTone(row.ann_excess_return)}`}>{percent(row.ann_excess_return)}</td>
+              <td className={`numeric mono ${irTone(row.ir)}`}>{metric(row.ir)}</td>
+              <td className="numeric mono">{metric(row.fitness)}</td><td className="numeric mono red">{percent(row.max_drawdown)}</td>
+              <td className="numeric mono">{percent(row.two_sided_turnover)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div> : <Empty>暂无年度明细</Empty>}
+      </section>
+    </>
+  );
+}
+
+function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate: (id: number) => void; busy: boolean }) {
+  const config = spec.combine_config;
+  return (
+    <>
+      <FactGrid items={[
+        ['训练股票池 / 基准', <><span className="mono">{spec.train_universe} / {spec.train_benchmark}</span>
+          <span className="muted">至少上市 {spec.train_min_list_days} 天</span></>],
+        ['训练区间', <span className="mono">{dateRange(spec.train_start_date, spec.train_end_date)}</span>],
+        ['OOS 预测单元格', <span className="mono">{countLabel.format(spec.oos_predicted_cells)}</span>],
+        ['窗口与标签配置', <>
+          <span>{config.window_mode === 'rolling' ? '滚动窗口' : '扩展窗口'} · 训练 {config.train_window} 天 / 验证 {config.valid_window} 天</span>
+          <span>每 {config.retrain_every} 天重训 · 隔离 {config.embargo_days ?? config.label_horizon + 1} 天</span>
+          <span className="mono">{config.label_mode} · {config.label_horizon} 天 · {config.preprocess}</span>
+        </>],
+      ]} />
+      <section className="surface factor-card">
+        <h3>特征重要性</h3>
+        {!spec.feature_importance.length && <p className="muted">暂无特征重要性数据</p>}
+        <ul className="factor-bars factor-importance">
+          {spec.feature_importance.map((row) => <li key={row.expr_hash}>
+            <span className="mono" title={row.name}>{row.name}</span>
+            <FactorBar share={row.gain_share ?? 0} tone="blue" />
+            <span className="mono numeric">{percent(row.gain_share)}</span>
+            <span className="mono muted numeric">Split {metric(row.split, 0)}</span>
+          </li>)}
+        </ul>
+      </section>
+      <section className="surface">
+        <div className="panel-heading bordered"><h3 className="strong">Walk-Forward Fold</h3></div>
+        {spec.folds.length ? <div className="table-scroll">
+          <table className="data-table compact" aria-label="Walk-Forward Fold">
+            <thead><tr>
+              <th scope="col" className="numeric">Fold #</th><th scope="col">训练期</th>
+              <th scope="col">验证期</th><th scope="col">预测期</th>
+              <th scope="col" className="numeric" title="训练 / 验证 / 预测">样本数</th>
+              <th scope="col" className="numeric">Best Iter</th><th scope="col" className="numeric">Valid Loss</th>
+            </tr></thead>
+            <tbody>{spec.folds.map((fold) => <tr key={fold.fold_index} className="mono">
+              <td className="numeric">{fold.fold_index}</td>
+              <td>{dateRange(fold.train_start, fold.train_end)}</td><td>{dateRange(fold.valid_start, fold.valid_end)}</td>
+              <td>{dateRange(fold.pred_start, fold.pred_end)}</td>
+              <td className="numeric">{[fold.train_samples, fold.valid_samples, fold.pred_samples].map((n) => countLabel.format(n)).join(' / ')}</td>
+              <td className="numeric" title={`共运行 ${fold.iterations_run} 轮`}>{fold.best_iteration}</td>
+              <td className="numeric">{metric(fold.best_valid_loss, 6)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div> : <Empty>暂无 Fold 记录</Empty>}
+      </section>
+      <section className="surface factor-card">
+        <h3>输入因子快照</h3>
+        {!spec.input_factors.length && <p className="muted">暂无输入因子</p>}
+        <ul className="factor-related">
+          {spec.input_factors.map((input) => {
+            const { id } = input;
+            return <li key={input.expr_hash} className="mono">
+              {id != null ? <button type="button" className="text-button" disabled={busy} onClick={() => navigate(id)}>
+                <span className="muted">#{id}</span> {input.name}
+              </button> : <span>{input.name}</span>}
+              <span className="muted nowrap">预热 {input.warmup_days} 天</span>
+              <span className="muted">{input.expr_hash}</span>
+            </li>;
+          })}
+        </ul>
+      </section>
+    </>
+  );
+}
+
+function MetadataForm({ factor, busy, error, save, cancel }: {
+  factor: FactorRecord;
+  busy: boolean;
+  error: string | undefined;
+  save: (input: UpdateFactor) => void;
+  cancel: () => void;
+}) {
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const values = new FormData(event.currentTarget);
+    const status = values.get('status') as FactorStatus;
+    const input: UpdateFactor = {};
+    if (status !== factor.status) input.status = status;
+    for (const field of ['name', 'description', 'status_note'] as const) {
+      const value = String(values.get(field) ?? '').trim() || null;
+      if (value !== factor[field]) input[field] = value;
+    }
+    if (Object.keys(input).length) save(input);
+    else cancel();
+  }
+
+  return (
+    <form className="surface factor-card" onSubmit={submit}>
+      <fieldset className="form-stack" disabled={busy}>
+        <div className="field-grid two">
+          <label>名称<input name="name" className="mono" defaultValue={factor.name ?? ''} /></label>
+          <label>状态<select name="status" defaultValue={factor.status}>
+            {Object.entries(factorStatuses).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
+        </div>
+        <label>描述<textarea name="description" rows={2} defaultValue={factor.description ?? ''} /></label>
+        <label>状态备注<textarea name="status_note" rows={2} defaultValue={factor.status_note ?? ''} /></label>
+        <ErrorText message={error} />
+        <div className="row-buttons">
+          <button type="submit" className="button primary">{busy ? '保存中…' : '保存'}</button>
+          <button type="button" className="button" onClick={cancel}>取消</button>
+        </div>
+      </fieldset>
+    </form>
+  );
+}
+
+export default function FactorDrawer({ id, notify, onClose, onNavigate, onUpdated }: {
+  id: number;
+  notify: Notify;
+  onClose: () => void;
+  onNavigate: (id: number) => void;
+  onUpdated: () => void;
+}) {
+  const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal), [id]);
+  const detail = useQuery(readFactor);
+  const [tab, setTab] = useState<'overview' | 'evals' | 'lgbm'>('overview');
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string>();
+  const [feedback, setFeedback] = useState('');
+  const data = detail.data;
+  const factor = data?.factor;
+  const spec = factor?.kind === 'lgbm' ? data?.lgbm_spec : null;
+
+  function toggleEditor(open: boolean) {
+    setEditing(open);
+    setActionError(undefined);
+    setFeedback('');
+  }
+
+  function navigate(nextId: number) {
+    if (nextId === id || busy) return;
+    toggleEditor(false);
+    setTab('overview');
+    onNavigate(nextId);
+  }
+
+  async function save(input: UpdateFactor, message: string) {
+    if (busy) return;
+    setBusy(true);
+    setActionError(undefined);
+    setFeedback('');
+    try {
+      const updated = await api.updateFactor(id, input);
+      detail.update(() => updated);
+      setEditing(false);
+      setFeedback(message);
+      onUpdated();
+      notify(message);
+    } catch (error) {
+      setActionError(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog drawer busy={busy} onClose={onClose} title={<>
+      <span className="drawer-title factor-title">
+        <span className="mono muted">#{id}</span>
+        {factor && <>
+          <span className="truncate" title={factorName(factor.name)}>{factorName(factor.name)}</span>
+          <FactorKindPill kind={factor.kind} /><FactorState status={factor.status} />
+        </>}
+      </span>
+      {factor?.description && <span className="factor-description muted">{factor.description}</span>}
+    </>}>
+      <div className="drawer-body factor-drawer" key={id}>
+        <ErrorText message={detail.error && `因子详情 · ${detail.error}`} retry={detail.retry} />
+        {detail.loading && <Empty>正在加载因子…</Empty>}
+        {data && <>
+          <div className="toolbar factor-actions">
+            <div className="row-buttons">
+              <span title={!data.evals.length ? '至少完成一次评估后才能采纳' : undefined}>
+                <button type="button" className="button success" disabled={busy || editing || data.factor.status === 'accepted' || !data.evals.length}
+                  aria-describedby={!data.evals.length ? 'factor-accept-help' : undefined}
+                  onClick={() => void save({ status: 'accepted' }, `已采纳因子 #${id}`)}>采纳</button>
+              </span>
+              {!data.evals.length && <span id="factor-accept-help" className="sr-only">至少完成一次评估后才能采纳</span>}
+              <button type="button" className="button danger" disabled={busy || editing || data.factor.status === 'rejected'}
+                onClick={() => void save({ status: 'rejected' }, `已拒绝因子 #${id}`)}>拒绝</button>
+              <button type="button" className="button" disabled={busy} aria-expanded={editing}
+                onClick={() => toggleEditor(!editing)}>编辑元信息</button>
+            </div>
+            <div className="factor-times muted">
+              <span>创建 <time className="mono" dateTime={data.factor.created_at} title={data.factor.created_at}>{dateLabel(data.factor.created_at)}</time></span>
+              <span>更新 <time className="mono" dateTime={data.factor.updated_at} title={data.factor.updated_at}>{dateLabel(data.factor.updated_at)}</time></span>
+            </div>
+          </div>
+          {editing ? <MetadataForm factor={data.factor} busy={busy} error={actionError}
+            save={(input) => void save(input, `已更新因子 #${id}`)} cancel={() => toggleEditor(false)} /> :
+            <ErrorText message={actionError} />}
+          {feedback && <div className="job-state green" role="status"><span className="dot" aria-hidden="true" />{feedback}</div>}
+          <div className="drawer-toolbar factor-tabs">
+            <div className="drawer-tabs" role="group" aria-label="因子详情">
+              <button type="button" aria-pressed={tab === 'overview'} onClick={() => setTab('overview')}>概览与源码</button>
+              <button type="button" aria-pressed={tab === 'evals'} onClick={() => setTab('evals')}>评估明细 ({data.evals.length})</button>
+              {spec && <button type="button" aria-pressed={tab === 'lgbm'} onClick={() => setTab('lgbm')}>LGBM 合成</button>}
+            </div>
+          </div>
+          {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy} />}
+          {tab === 'evals' && <Evaluations items={data.evals} />}
+          {tab === 'lgbm' && spec && <Combination spec={spec} navigate={navigate} busy={busy} />}
+        </>}
+      </div>
+    </Dialog>
+  );
+}

@@ -2,6 +2,176 @@ export type Decimal = string;
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';
 
+export type FactorKind = 'expr' | 'lgbm';
+export type FactorStatus = 'draft' | 'evaluated' | 'accepted' | 'rejected';
+export type FactorSource = 'manual' | 'llm';
+export type FactorSort = 'id' | 'ir' | 'fitness' | 'rank_ic_ir' | 'created_at' | 'updated_at';
+
+export interface FactorQuery {
+  status?: FactorStatus;
+  kind?: FactorKind;
+  source?: FactorSource;
+  universe?: string;
+  q?: string;
+  sort?: FactorSort;
+  limit?: number;
+  offset?: number;
+}
+
+export interface FactorRecord {
+  id: number;
+  kind: FactorKind;
+  name: string | null;
+  description: string | null;
+  expr_toml: string;
+  expr_hash: string;
+  status: FactorStatus;
+  status_note: string | null;
+  source: FactorSource;
+  created_at: string;
+  updated_at: string;
+  parent_ids: number[];
+}
+
+interface PortfolioMetrics {
+  excess_pnl: number;
+  total_excess_return: number;
+  ann_excess_return: number;
+  ann_raw_return: number;
+  ann_excess_vol: number | null;
+  ir: number | null;
+  max_drawdown: number;
+  max_dd_days: number;
+  calmar: number | null;
+  win_days_ratio: number;
+  fitness: number | null;
+  avg_long_count: number;
+  avg_pool_count: number;
+  one_sided_turnover: number | null;
+  two_sided_turnover: number | null;
+  margin_bps: number | null;
+}
+
+export interface FactorEvalSummary extends PortfolioMetrics {
+  id: number;
+  eval_config_hash: string;
+  data_latest_date: string;
+  start_date: string;
+  end_date: string;
+  trading_days: number;
+  universe: string;
+  benchmark: string;
+  min_list_days: number;
+  neutralize: string;
+  exec_price: string;
+  truncation: number;
+  decay: number;
+  booksize: number;
+  ic_horizon: number;
+  param_overrides_json: string;
+  ic_periods: number;
+  ic_mean: number | null;
+  ic_ann_ir: number | null;
+  rank_ic_mean: number | null;
+  rank_ic_ir: number | null;
+  rank_ic_ann_ir: number | null;
+  monotonicity_corr: number | null;
+  top_bottom_spread_ann: number | null;
+  evaluated_at: string;
+}
+
+export interface YearlyMetrics extends PortfolioMetrics {
+  year: number;
+  trading_days: number;
+}
+
+export interface QuantileSummary {
+  buckets: { label: string; ann_excess_return: number; ir: number | null }[];
+  top_bottom_spread_ann: number;
+  monotonicity_corr: number | null;
+}
+
+export interface FactorEvalWithDetail extends FactorEvalSummary {
+  detail: { yearly_breakdown: YearlyMetrics[]; quantiles: QuantileSummary | null };
+}
+
+export interface FactorListItem {
+  factor: FactorRecord;
+  eval: FactorEvalSummary | null;
+}
+
+export interface FactorPage {
+  items: FactorListItem[];
+  total: number;
+  universes: string[];
+  status_counts: Record<FactorStatus | 'total', number>;
+}
+
+export interface RelatedFactorSummary {
+  id: number;
+  kind: FactorKind;
+  name: string | null;
+  status: FactorStatus;
+  universe: string | null;
+  ir: number | null;
+  fitness: number | null;
+}
+
+export interface LgbmFactorSpec {
+  train_universe: string;
+  train_benchmark: string;
+  train_min_list_days: number;
+  train_start_date: string;
+  train_end_date: string;
+  oos_predicted_cells: number;
+  combine_config: {
+    window_mode: 'rolling' | 'expanding';
+    train_window: number;
+    valid_window: number;
+    retrain_every: number;
+    embargo_days: number | null;
+    label_horizon: number;
+    label_mode: 'excess_return' | 'cs_rank';
+    preprocess: 'none' | 'cs_zscore' | 'cs_rank';
+    lgbm: Record<string, unknown>;
+  };
+  input_factors: { id: number | null; name: string; expr_hash: string; warmup_days: number; expr_toml: string }[];
+  folds: {
+    fold_index: number;
+    train_start: string;
+    train_end: string;
+    valid_start: string | null;
+    valid_end: string | null;
+    pred_start: string;
+    pred_end: string;
+    train_samples: number;
+    valid_samples: number;
+    pred_samples: number;
+    iterations_run: number;
+    best_iteration: number;
+    best_valid_loss: number | null;
+  }[];
+  feature_importance: {
+    factor_id: number | null;
+    name: string;
+    expr_hash: string;
+    gain: number;
+    gain_share: number;
+    split: number;
+    split_share: number;
+  }[];
+}
+
+export interface FactorFullDetail {
+  factor: FactorRecord;
+  parents: RelatedFactorSummary[];
+  children: RelatedFactorSummary[];
+  evals: FactorEvalWithDetail[];
+  lgbm_spec: LgbmFactorSpec | null;
+}
+
+export type UpdateFactor = Partial<Pick<FactorRecord, 'status' | 'name' | 'description' | 'status_note'>>;
+
 type PathSource = 'cli' | 'env' | 'config' | 'derived';
 
 export interface StorageStatus {

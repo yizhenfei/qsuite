@@ -14,6 +14,28 @@ macro_rules! archive {
         $tx.query_row(&sql, params![$id,$hash,$($value),+], |r| r.get::<_,i64>(0))
     }};
 }
+
+const FACTOR_LIST_FILTERS: &str = r"
+    FROM factors f
+    LEFT JOIN factor_evals e ON e.id=(SELECT id FROM factor_evals WHERE factor_id=f.id
+        AND (?1 IS NULL OR universe=?1) ORDER BY evaluated_at DESC,id DESC LIMIT 1)
+    WHERE (?1 IS NULL OR e.id IS NOT NULL) AND (?2 IS NULL OR f.status=?2)
+        AND (?3 IS NULL OR f.source=?3) AND (?4 IS NULL OR f.created_at>=?4)
+        AND (?5 IS NULL OR f.kind=?5)
+        AND (?6 IS NULL OR CAST(f.id AS TEXT) LIKE ?6 ESCAPE '\'
+            OR coalesce(f.name, '') LIKE ?6 ESCAPE '\'
+            OR coalesce(f.description, '') LIKE ?6 ESCAPE '\'
+            OR f.expr_toml LIKE ?6 ESCAPE '\')
+";
+
+struct FactorDetailParts<E> {
+    factor: FactorRecord,
+    parents: Vec<RelatedFactorSummary>,
+    children: Vec<RelatedFactorSummary>,
+    evals: Vec<E>,
+    lgbm_spec: Option<LgbmFactorSpec>,
+}
+
 impl FactorStore {
     pub fn save_factor_eval(
         &self,
@@ -30,9 +52,21 @@ impl FactorStore {
         Ok((factor, eval_id))
     }
     pub fn list_factors(&self, query: &ListFactorsQuery) -> Result<Vec<FactorListItem>> {
+        Ok(self.read_factor_page(query, false)?.items)
+    }
+
+    pub fn list_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
+        self.read_factor_page(query, true)
+    }
+
+    fn read_factor_page(
+        &self,
+        query: &ListFactorsQuery,
+        include_metadata: bool,
+    ) -> Result<FactorPage> {
         let since = query.since.as_deref().map(normalize_since).transpose()?;
         let Some(mut conn) = self.open_ro_if_exists()? else {
-            return Ok(Vec::new());
+            return Ok(FactorPage::default());
         };
         let tx = conn.transaction()?;
         let order = match query.sort {
@@ -44,37 +78,83 @@ impl FactorStore {
             FactorSortField::UpdatedAt => "f.updated_at DESC, f.id DESC",
         };
         let sql = format!(
-            "SELECT f.id AS listed_id,e.* FROM factors f
-            LEFT JOIN factor_evals e ON e.id=(SELECT id FROM factor_evals WHERE factor_id=f.id
-                AND (?1 IS NULL OR universe=?1) ORDER BY evaluated_at DESC,id DESC LIMIT 1)
-            WHERE (?1 IS NULL OR e.id IS NOT NULL) AND (?2 IS NULL OR f.status=?2)
-                AND (?3 IS NULL OR f.source=?3) AND (?4 IS NULL OR f.created_at>=?4)
-                AND (?5 IS NULL OR f.kind=?5)
-            ORDER BY {order} LIMIT ?6"
+            "SELECT f.id AS listed_id,e.* {FACTOR_LIST_FILTERS} ORDER BY {order} LIMIT ?8 OFFSET ?7"
         );
+        let filters: [&dyn rusqlite::ToSql; 6] = [
+            &query.universe,
+            &query.status.map(|status| status.to_string()),
+            &query.source.map(|source| source.to_string()),
+            &since,
+            &query.kind.map(|kind| kind.to_string()),
+            &query.query.as_deref().and_then(like_pattern),
+        ];
+        let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
+        let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
         let mut stmt = tx.prepare(&sql)?;
-        let mut rows = stmt.query(params![
-            query.universe,
-            query.status.map(|s| s.to_string()),
-            query.source.map(|s| s.to_string()),
-            since,
-            query.kind.map(|kind| kind.to_string()),
-            i64::try_from(query.limit).unwrap_or(i64::MAX)
-        ])?;
-        let mut items = Vec::new();
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            filters
+                .into_iter()
+                .chain([&offset as &dyn rusqlite::ToSql, &limit]),
+        ))?;
+        let mut page = FactorPage::default();
         while let Some(row) = rows.next()? {
             let eval = row
                 .get::<_, Option<i64>>("id")?
                 .map(|_| FactorEvalSummary::from_row(row))
                 .transpose()?;
-            items.push(FactorListItem {
+            page.items.push(FactorListItem {
                 factor: record(&tx, row.get("listed_id")?)?,
                 eval,
             });
         }
-        Ok(items)
+        if include_metadata {
+            page.total = tx.query_row(
+                &format!("SELECT count(*) {FACTOR_LIST_FILTERS}"),
+                filters,
+                |row| row.get(0),
+            )?;
+            page.universes = tx
+                .prepare("SELECT DISTINCT universe FROM factor_evals ORDER BY universe")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            page.status_counts = status_counts(&tx)?;
+        }
+        Ok(page)
     }
+
     pub fn get_factor_detail(&self, target: &str) -> Result<FactorDetail> {
+        let parts = self.read_factor_detail(target, |row| Ok(FactorEvalSummary::from_row(row)?))?;
+        Ok(FactorDetail {
+            factor: parts.factor,
+            parents: parts.parents,
+            children: parts.children,
+            evals: parts.evals,
+            lgbm_spec: parts.lgbm_spec,
+        })
+    }
+
+    pub fn get_factor_full_detail(&self, target: &str) -> Result<FactorFullDetail> {
+        let parts = self.read_factor_detail(target, |row| {
+            let detail_json: String = row.get("detail_json")?;
+            Ok(FactorEvalWithDetail {
+                summary: FactorEvalSummary::from_row(row)?,
+                detail: serde_json::from_str(&detail_json)?,
+            })
+        })?;
+        Ok(FactorFullDetail {
+            factor: parts.factor,
+            parents: parts.parents,
+            children: parts.children,
+            evals: parts.evals,
+            lgbm_spec: parts.lgbm_spec,
+        })
+    }
+
+    fn read_factor_detail<E>(
+        &self,
+        target: &str,
+        read_eval: impl Fn(&rusqlite::Row<'_>) -> Result<E>,
+    ) -> Result<FactorDetailParts<E>> {
         let mut conn = self
             .open_ro_if_exists()?
             .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
@@ -83,14 +163,16 @@ impl FactorStore {
         let mut stmt = tx.prepare(
             "SELECT * FROM factor_evals WHERE factor_id=?1 ORDER BY evaluated_at DESC,id DESC",
         )?;
-        let evals = stmt
-            .query_map([id], FactorEvalSummary::from_row)?
-            .collect::<rusqlite::Result<_>>()?;
+        let mut rows = stmt.query([id])?;
+        let mut evals = Vec::new();
+        while let Some(row) = rows.next()? {
+            evals.push(read_eval(row)?);
+        }
         let factor = record(&tx, id)?;
         let lgbm_spec = (factor.kind == FactorKind::Lgbm)
             .then(|| lgbm::load_spec(&tx, id))
             .transpose()?;
-        Ok(FactorDetail {
+        Ok(FactorDetailParts {
             factor,
             lgbm_spec,
             parents: related(&tx, id, "child_id", "parent_id")?,
@@ -99,6 +181,40 @@ impl FactorStore {
         })
     }
 }
+
+fn like_pattern(keyword: &str) -> Option<String> {
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        return None;
+    }
+    let mut pattern = String::from("%");
+    for ch in keyword.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    Some(pattern)
+}
+
+fn status_counts(conn: &Connection) -> Result<FactorStatusCounts> {
+    let mut counts = FactorStatusCounts::default();
+    let mut stmt = conn.prepare("SELECT status, count(*) FROM factors GROUP BY status")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let count = row.get::<_, usize>(1)?;
+        match parse_stored(row.get(0)?)? {
+            FactorStatus::Draft => counts.draft = count,
+            FactorStatus::Evaluated => counts.evaluated = count,
+            FactorStatus::Accepted => counts.accepted = count,
+            FactorStatus::Rejected => counts.rejected = count,
+        }
+        counts.total += count;
+    }
+    Ok(counts)
+}
+
 pub(super) fn archive_eval(
     tx: &Connection,
     factor: &FactorRecord,

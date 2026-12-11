@@ -715,6 +715,227 @@ fn lists_factors_by_timestamp_and_filters_by_source_and_since() {
 }
 
 #[test]
+fn factor_page_handles_missing_and_empty_databases() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let check_empty = || {
+        let page = store
+            .list_factors_page(&ListFactorsQuery::default())
+            .unwrap();
+        assert!(page.items.is_empty());
+        assert_eq!(page.total, 0);
+        assert!(page.universes.is_empty());
+        assert_eq!(page.status_counts, FactorStatusCounts::default());
+    };
+    check_empty();
+    assert!(!store.path().exists());
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let mut conn = Connection::open(store.path()).unwrap();
+    check_empty();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", FACTOR_MIGRATIONS).unwrap();
+    check_empty();
+}
+
+#[test]
+fn factor_page_filters_and_sorts_with_global_counts() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let alpha = store
+        .create_factor(CreateFactorInput {
+            name: Some("alpha_beta"),
+            description: Some(r"Gain 10% on Test\Path"),
+            expr_toml: &formula("signal", "open"),
+            parents: &[],
+            source: FactorSource::Llm,
+        })
+        .unwrap();
+    let other = create(store, "alphaxbeta", "high", &[]).unwrap();
+    let draft = create(store, "draft", "low", &[]).unwrap();
+    let rejected = create(store, "rejected", "close", &[]).unwrap();
+    let mut alpha_eval = report(&alpha, "stocks");
+    alpha_eval.portfolio.ir = Some(3.0);
+    store.save_factor_eval("alpha_beta", &alpha_eval).unwrap();
+    store
+        .save_factor_eval("alpha_beta", &report(&alpha, "etfs"))
+        .unwrap();
+    store
+        .save_factor_eval("alphaxbeta", &report(&other, "stocks"))
+        .unwrap();
+    status(store, "alpha_beta", FactorStatus::Accepted).unwrap();
+    status(store, "rejected", FactorStatus::Rejected).unwrap();
+    let counts = FactorStatusCounts {
+        total: 4,
+        draft: 1,
+        evaluated: 1,
+        accepted: 1,
+        rejected: 1,
+    };
+
+    let draft_id = draft.id.to_string();
+    for (keyword, expected) in [
+        (" ALPHA_BETA ", vec![alpha.id]),
+        (" 10% ", vec![alpha.id]),
+        ("%", vec![alpha.id]),
+        (r"test\path", vec![alpha.id]),
+        ("HIGH", vec![other.id]),
+        (draft_id.as_str(), vec![draft.id]),
+        (" ", vec![alpha.id, other.id, draft.id, rejected.id]),
+    ] {
+        let page = store
+            .list_factors_page(&ListFactorsQuery {
+                query: Some(keyword.into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.total, expected.len(), "{keyword:?}");
+        let ids: Vec<_> = page.items.iter().map(|item| item.factor.id).collect();
+        assert_eq!(ids, expected, "{keyword:?}");
+        assert_eq!(page.status_counts, counts);
+        assert_eq!(page.universes, ["etfs", "stocks"]);
+    }
+
+    let mut query = ListFactorsQuery {
+        kind: Some(FactorKind::Expr),
+        status: Some(FactorStatus::Accepted),
+        source: Some(FactorSource::Llm),
+        universe: Some("stocks".into()),
+        sort: FactorSortField::Ir,
+        limit: 1,
+        ..Default::default()
+    };
+    let page = store.list_factors_page(&query).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].factor.id, alpha.id);
+    assert_eq!(page.items[0].eval.as_ref().unwrap().universe, "stocks");
+    assert_eq!(page.status_counts, counts);
+    assert_eq!(page.universes, ["etfs", "stocks"]);
+    assert_eq!(
+        store
+            .list_factors_page(&ListFactorsQuery {
+                kind: Some(FactorKind::Lgbm),
+                ..query.clone()
+            })
+            .unwrap()
+            .total,
+        0
+    );
+
+    query.status = None;
+    query.source = None;
+    assert_eq!(
+        store.list_factors_page(&query).unwrap().items[0].factor.id,
+        alpha.id
+    );
+    query.offset = 1;
+    let page = store.list_factors_page(&query).unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].factor.id, other.id);
+    assert_eq!(store.list_factors(&query).unwrap()[0].factor.id, other.id);
+    query.offset = 2;
+    let page = store.list_factors_page(&query).unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page.items.is_empty());
+}
+
+#[test]
+fn full_factor_detail_reads_expression_eval_details() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let factor = create(store, "alpha", "open", &[]).unwrap();
+    let mut eval = report(&factor, "stocks");
+    eval.quantiles = Some(QuantileSummary {
+        buckets: std::array::from_fn(|index| QuantileBucketMetrics {
+            label: format!("Q{}", index + 1),
+            ann_excess_return: 0.1,
+            ir: Some(1.0),
+        }),
+        top_bottom_spread_ann: 0.2,
+        monotonicity_corr: Some(0.5),
+    });
+    let (_, eval_id) = store.save_factor_eval("alpha", &eval).unwrap();
+    let full = store.get_factor_full_detail("alpha").unwrap();
+    assert_eq!(full.factor.id, factor.id);
+    assert!(full.lgbm_spec.is_none());
+    assert_eq!(full.evals.len(), 1);
+    assert_eq!(full.evals[0].summary.id, eval_id);
+    assert_eq!(full.evals[0].detail.yearly_breakdown[0].year, 2025);
+    let quantiles = full.evals[0].detail.quantiles.as_ref().unwrap();
+    assert_eq!(quantiles.buckets[4].label, "Q5");
+    assert_eq!(quantiles.top_bottom_spread_ann, 0.2);
+}
+
+#[test]
+fn update_factor_edits_and_clears_metadata_and_validates_changes() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let factor = create(store, "first", "open", &[]).unwrap();
+    let other = create(store, "second", "high", &[]).unwrap();
+    let updated = store
+        .update_factor(UpdateFactorInput {
+            target: "first",
+            status: None,
+            name: Some(Some("renamed")),
+            description: Some(Some("description")),
+            status_note: Some(Some("note")),
+        })
+        .unwrap();
+    assert_eq!(updated.id, factor.id);
+    assert_eq!(updated.status, FactorStatus::Draft);
+    assert_eq!(updated.name.as_deref(), Some("renamed"));
+    assert_eq!(updated.description.as_deref(), Some("description"));
+    assert_eq!(updated.status_note.as_deref(), Some("note"));
+
+    let updated = store
+        .update_factor(UpdateFactorInput {
+            target: "renamed",
+            status: None,
+            name: None,
+            description: Some(Some("revised description")),
+            status_note: None,
+        })
+        .unwrap();
+    assert_eq!(updated.name.as_deref(), Some("renamed"));
+    assert_eq!(updated.description.as_deref(), Some("revised description"));
+    assert_eq!(updated.status_note.as_deref(), Some("note"));
+    for status in [FactorStatus::Accepted, FactorStatus::Evaluated] {
+        assert!(matches!(
+            store.update_factor(UpdateFactorInput {
+                target: "renamed",
+                status: Some(status),
+                name: None,
+                description: None,
+                status_note: None,
+            }),
+            Err(FactorStoreError::InvalidStatusTransition(_))
+        ));
+    }
+    assert!(matches!(
+        store.update_factor(UpdateFactorInput {
+            target: "renamed",
+            status: Some(FactorStatus::Rejected),
+            name: Some(Some("second")),
+            description: None,
+            status_note: None,
+        }),
+        Err(FactorStoreError::DuplicateName { existing_id, .. }) if existing_id == other.id
+    ));
+    let cleared = store
+        .update_factor(UpdateFactorInput {
+            target: "renamed",
+            status: None,
+            name: Some(None),
+            description: Some(None),
+            status_note: Some(None),
+        })
+        .unwrap();
+    assert_eq!(cleared.status, FactorStatus::Draft);
+    assert_eq!(cleared.name, None);
+    assert_eq!(cleared.description, None);
+    assert_eq!(cleared.status_note, None);
+}
+
+#[test]
 fn rejects_invalid_since_without_a_database() {
     let fixture = Fixture::new();
     for since in [
@@ -988,6 +1209,10 @@ fn migrates_v4_and_archives_lgbm_factor() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].factor.id, factor.id);
     assert_eq!(listed[0].eval.as_ref().unwrap().id, eval_id);
+    let page = store.list_factors_page(&query).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].factor.id, factor.id);
+    assert_eq!(page.status_counts.total, 3);
 
     let detail = store.get_factor_detail("lgbm_v1").unwrap();
     assert_eq!(detail.factor.description.as_deref(), Some("walk forward"));
@@ -1006,6 +1231,10 @@ fn migrates_v4_and_archives_lgbm_factor() {
     assert_eq!(spec.model_artifacts, artifacts);
     assert_eq!(spec.folds, combo.folds);
     assert_eq!(spec.feature_importance, combo.feature_importance);
+    let full = store.get_factor_full_detail("lgbm_v1").unwrap();
+    assert_eq!(full.evals[0].summary.id, eval_id);
+    assert_eq!(full.evals[0].detail.yearly_breakdown[0].year, 2025);
+    assert_eq!(full.lgbm_spec.unwrap().model_artifacts, artifacts);
 
     assert!(matches!(
         store.create_lgbm_factor(input(Some("lgbm_v1"), &parents, &combo)),

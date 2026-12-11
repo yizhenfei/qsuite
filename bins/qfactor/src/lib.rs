@@ -417,6 +417,7 @@ fn execute(
                 since,
                 sort,
                 limit,
+                ..Default::default()
             })?;
             if json {
                 report::json(out, &items)?;

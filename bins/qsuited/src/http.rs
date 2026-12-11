@@ -6,7 +6,10 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use qsuite_factor_store::{FactorStore, FactorStoreError, MiningMessageRecord};
+use qsuite_factor_store::{
+    FactorFullDetail, FactorKind, FactorPage, FactorSortField, FactorSource, FactorStatus,
+    FactorStore, FactorStoreError, ListFactorsQuery, MiningMessageRecord, UpdateFactorInput,
+};
 use qsuite_jobs::{
     CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, ServiceStatus,
     SubmitMiningJobRequest, maintenance::maintenance_timestamps,
@@ -29,6 +32,8 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
     let api = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/status", get(status))
+        .route("/factors", get(list_factors))
+        .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/jobs", get(list_jobs).post(submit_job))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/metrics", get(metrics))
@@ -121,6 +126,22 @@ impl From<JobsError> for ApiError {
     }
 }
 
+impl From<FactorStoreError> for ApiError {
+    fn from(error: FactorStoreError) -> Self {
+        let (status, code) = match &error {
+            FactorStoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            FactorStoreError::InvalidInput(_)
+            | FactorStoreError::InvalidStatusTransition(_)
+            | FactorStoreError::Factor(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+            FactorStoreError::DuplicateName { .. } | FactorStoreError::DuplicateExprHash { .. } => {
+                (StatusCode::CONFLICT, "conflict")
+            }
+            _ => return Self::internal(error, "factor store request failed"),
+        };
+        Self(status, code, error.to_string())
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
@@ -174,13 +195,126 @@ impl<S: Send + Sync, T: DeserializeOwned + Send> FromRequestParts<S> for ApiPath
     }
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> qsuite_jobs::Result<T> + Send + 'static,
+async fn blocking<T: Send + 'static, E: Into<ApiError> + Send + 'static>(
+    work: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|error| ApiError::internal(error, "API task failed"))?
         .map_err(Into::into)
+}
+
+fn factor_store(manager: &JobManager) -> FactorStore {
+    FactorStore::with_config(
+        manager.layout().db_path(),
+        &SqliteConfig::from(manager.storage_settings()),
+    )
+}
+
+#[derive(Deserialize)]
+struct ListFactorsParams {
+    kind: Option<FactorKind>,
+    status: Option<FactorStatus>,
+    source: Option<FactorSource>,
+    universe: Option<String>,
+    q: Option<String>,
+    sort: Option<FactorSortField>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+fn non_blank(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+async fn list_factors(
+    State(manager): State<JobManager>,
+    ApiQuery(params): ApiQuery<ListFactorsParams>,
+) -> Result<Json<FactorPage>, ApiError> {
+    let limit = params.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "limit must be between 1 and 200".into(),
+        ));
+    }
+    let query = ListFactorsQuery {
+        kind: params.kind,
+        status: params.status,
+        source: params.source,
+        universe: params
+            .universe
+            .as_deref()
+            .and_then(non_blank)
+            .map(str::to_owned),
+        query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
+        sort: params.sort.unwrap_or(FactorSortField::UpdatedAt),
+        limit,
+        offset: params.offset.unwrap_or(0),
+        ..Default::default()
+    };
+    Ok(Json(
+        blocking(move || factor_store(&manager).list_factors_page(&query)).await?,
+    ))
+}
+
+async fn get_factor(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<FactorFullDetail>, ApiError> {
+    Ok(Json(
+        blocking(move || factor_store(&manager).get_factor_full_detail(&target)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateFactorBody {
+    status: Option<FactorStatus>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    status_note: Option<Option<String>>,
+}
+
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+async fn update_factor(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<UpdateFactorBody>,
+) -> Result<Json<FactorFullDetail>, ApiError> {
+    Ok(Json(
+        blocking(move || {
+            let store = factor_store(&manager);
+            let updated = store.update_factor(UpdateFactorInput {
+                target: &target,
+                status: body.status,
+                name: body
+                    .name
+                    .as_ref()
+                    .map(|value| value.as_deref().and_then(non_blank)),
+                description: body
+                    .description
+                    .as_ref()
+                    .map(|value| value.as_deref().and_then(non_blank)),
+                status_note: body
+                    .status_note
+                    .as_ref()
+                    .map(|value| value.as_deref().and_then(non_blank)),
+            })?;
+            store.get_factor_full_detail(&updated.id.to_string())
+        })
+        .await?,
+    ))
 }
 
 fn default_limit() -> u32 {
@@ -249,7 +383,7 @@ async fn status(State(manager): State<JobManager>) -> Result<impl IntoResponse, 
     }
 
     Ok(Json(
-        blocking(move || {
+        blocking(move || -> qsuite_jobs::Result<_> {
             Ok(StatusResponse {
                 service: manager.status()?,
                 storage: storage_status(&manager)?,
@@ -363,7 +497,7 @@ async fn get_job(
         config_toml: Option<String>,
     }
     Ok(Json(
-        blocking(move || {
+        blocking(move || -> qsuite_jobs::Result<_> {
             let job = manager.store().get_job(id)?;
             let config_toml = manager.public_mining_config(&job);
             Ok(Detail { job, config_toml })
@@ -412,10 +546,7 @@ async fn conversations(
 ) -> Result<Json<JobConversationsResponse>, ApiError> {
     let references = manager.list_job_runs(id).await?;
     let response = tokio::task::spawn_blocking(move || {
-        let store = FactorStore::with_config(
-            manager.layout().db_path(),
-            &SqliteConfig::from(manager.storage_settings()),
-        );
+        let store = factor_store(&manager);
         let mut runs = Vec::with_capacity(references.len());
         for reference in references {
             let (model, status, started_at) = match store.get_mining_run(reference.run_id) {
