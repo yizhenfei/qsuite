@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
-use qsuite_factor::BuiltinField;
+use qsuite_factor::{BuiltinField, ExprKind, FactorSpec, Op};
 use qsuite_factor_store::{FactorRecord, FactorStatus};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -21,113 +21,65 @@ pub(crate) fn allowed_fields(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AnonymizedFactor {
-    pub alias: String,
-    pub expr_toml: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryCoverageStats {
+    pub accepted_count: usize,
+    pub field_usage: BTreeMap<String, usize>,
+    pub operator_usage: BTreeMap<String, usize>,
 }
 
-#[derive(Default)]
-pub struct AnonymizedLibrary {
-    alias_to_id: HashMap<String, i64>,
-    id_to_alias: HashMap<i64, String>,
-    entries: Vec<AnonymizedFactor>,
-}
-
-impl AnonymizedLibrary {
-    pub fn build(records: &[FactorRecord], limit: usize) -> Self {
-        Self::from_selected(Self::unique_accepted(records).take(limit))
-    }
-
-    pub fn build_sampled(
-        records: &[FactorRecord],
-        limit: usize,
-        pinned_ids: &[i64],
-        seed: Option<u64>,
-    ) -> Self {
-        if limit == 0 {
-            return Self::default();
-        }
-        let mut accepted: Vec<_> = Self::unique_accepted(records).collect();
-        if accepted.len() <= limit {
-            return Self::from_selected(accepted);
-        }
-
-        let by_id: HashMap<_, _> = accepted.iter().map(|&record| (record.id, record)).collect();
-        let mut selected_ids = HashSet::new();
-        let mut selected: Vec<_> = pinned_ids
-            .iter()
-            .filter_map(|id| by_id.get(id).copied())
-            .filter(|record| selected_ids.insert(record.id))
-            .take(limit)
-            .collect();
-
-        if selected.len() == limit {
-            selected.sort_unstable_by_key(|record| record.id);
-            return Self::from_selected(selected);
-        }
-
-        let mut recent: Vec<_> = accepted
-            .iter()
-            .copied()
-            .filter(|record| !selected_ids.contains(&record.id))
-            .collect();
-        recent.sort_unstable_by_key(|record| std::cmp::Reverse(record.id));
-        let recent_quota = (limit / 4).max(1).min(limit - selected.len());
-        for record in recent.into_iter().take(recent_quota) {
-            selected_ids.insert(record.id);
-            selected.push(record);
-        }
-
-        accepted.retain(|record| !selected_ids.contains(&record.id));
-        if selected.len() < limit
-            && let Some(mut state) = seed
-        {
-            for index in (1..accepted.len()).rev() {
-                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let mut value = state;
-                value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                value ^= value >> 31;
-                accepted.swap(index, (value % (index as u64 + 1)) as usize);
+impl LibraryCoverageStats {
+    pub fn build(records: &[FactorRecord], exclude_market_specific_fields: bool) -> Self {
+        let mut stats = Self {
+            accepted_count: 0,
+            field_usage: allowed_fields(exclude_market_specific_fields)
+                .map(|field| (field.as_str().to_owned(), 0))
+                .collect(),
+            operator_usage: Op::ALL
+                .iter()
+                .filter(|&&op| op != Op::Pos)
+                .map(|op| (op.func_name().to_owned(), 0))
+                .collect(),
+        };
+        let mut seen_ids = HashSet::new();
+        for record in records {
+            if record.status != FactorStatus::Accepted || !seen_ids.insert(record.id) {
+                continue;
+            }
+            stats.accepted_count += 1;
+            if let Ok(spec) = FactorSpec::parse_toml(&record.expr_toml) {
+                stats.count_spec(&spec);
             }
         }
-        selected.extend(accepted.into_iter().take(limit - selected.len()));
-        selected.sort_unstable_by_key(|record| record.id);
-        Self::from_selected(selected)
+        stats
     }
 
-    fn unique_accepted(records: &[FactorRecord]) -> impl Iterator<Item = &FactorRecord> {
-        let mut seen = HashSet::new();
-        records
-            .iter()
-            .filter(move |record| record.status == FactorStatus::Accepted && seen.insert(record.id))
-    }
-
-    fn from_selected<'a>(records: impl IntoIterator<Item = &'a FactorRecord>) -> Self {
-        let mut library = Self::default();
-        for record in records {
-            let alias = format!("F{:03}", library.entries.len() + 1);
-            library.id_to_alias.insert(record.id, alias.clone());
-            library.alias_to_id.insert(alias.clone(), record.id);
-            library.entries.push(AnonymizedFactor {
-                alias,
-                expr_toml: record.expr_toml.clone(),
-            });
+    fn count_spec(&mut self, spec: &FactorSpec) {
+        let mut fields = HashSet::new();
+        let mut operators = HashSet::new();
+        let mut pending: Vec<_> = spec.steps.iter().map(|step| &step.expr).collect();
+        while let Some(expr) = pending.pop() {
+            match &expr.kind {
+                ExprKind::Ident(name) => {
+                    fields.extend(BuiltinField::from_ident(name));
+                }
+                ExprKind::Call { op, args } => {
+                    operators.insert(op.func_name());
+                    pending.extend(args);
+                }
+                ExprKind::IntLit(_) | ExprKind::FloatLit(_) => {}
+            }
         }
-        library
-    }
-
-    pub fn resolve_alias(&self, alias: &str) -> Option<i64> {
-        self.alias_to_id.get(alias).copied()
-    }
-
-    pub fn alias_for_id(&self, id: i64) -> Option<&str> {
-        self.id_to_alias.get(&id).map(String::as_str)
-    }
-
-    pub fn entries(&self) -> &[AnonymizedFactor] {
-        &self.entries
+        for field in fields {
+            if let Some(count) = self.field_usage.get_mut(field.as_str()) {
+                *count += 1;
+            }
+        }
+        for op in operators {
+            if let Some(count) = self.operator_usage.get_mut(op) {
+                *count += 1;
+            }
+        }
     }
 }
 
@@ -145,19 +97,8 @@ pub struct SanitizedAvoidEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SanitizedFeedback {
-    pub round: usize,
-    pub items: Vec<SanitizedAttemptFeedback>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SanitizedAttemptFeedback {
-    #[serde(
-        serialize_with = "serialize_preview",
-        deserialize_with = "deserialize_preview"
-    )]
-    pub expr_preview: String,
+pub struct RoundFeedbackItem {
+    pub candidate_index: usize,
     pub outcome: SanitizedOutcome,
 }
 
@@ -171,55 +112,48 @@ type BucketLabel = &'static str;
     deny_unknown_fields
 )]
 pub enum SanitizedOutcome {
-    Accepted {
-        alias: String,
-    },
-    SyntaxOrTypeError {
-        message: String,
-    },
-    ComplexityExceeded {
-        reasons: Vec<String>,
-    },
-    DuplicateHash,
+    Accepted,
     QualityFailed {
         #[serde(deserialize_with = "deserialize_bucket")]
-        coverage_bucket: BucketLabel,
+        coverage: BucketLabel,
         #[serde(deserialize_with = "deserialize_bucket")]
-        stability_bucket: BucketLabel,
-        failures: Vec<Gate1Failure>,
+        stability: BucketLabel,
+        failed_checks: Vec<Gate1Failure>,
     },
-    CorrelatedDuplicate {
-        conflict_alias: Option<String>,
+    TooCorrelated {
+        #[serde(
+            serialize_with = "serialize_preview",
+            deserialize_with = "deserialize_preview"
+        )]
+        conflict_expr_preview: String,
         #[serde(deserialize_with = "deserialize_bucket")]
-        corr_bucket: BucketLabel,
+        correlation: BucketLabel,
+    },
+    ExactDuplicate {
+        previous_status: String,
+    },
+    TooComplex {
+        reasons: Vec<String>,
+    },
+    SyntaxOrTypeError {
+        error: String,
     },
 }
 
-impl SanitizedAttemptFeedback {
-    pub fn from_gate1(mut expr_preview: String, verdict: &Gate1Verdict) -> Self {
-        expr_preview.truncate(preview(&expr_preview).len());
-        Self {
-            expr_preview,
-            outcome: SanitizedOutcome::QualityFailed {
-                coverage_bucket: bucket(verdict.coverage_ratio, 0.6, 0.9),
-                stability_bucket: bucket(verdict.positive_period_ratio, 0.5, 0.85),
-                failures: verdict.failures.clone(),
-            },
+impl SanitizedOutcome {
+    pub(crate) fn from_gate1(verdict: &Gate1Verdict) -> Self {
+        Self::QualityFailed {
+            coverage: bucket(verdict.coverage_ratio, 0.6, 0.9),
+            stability: bucket(verdict.positive_period_ratio, 0.5, 0.85),
+            failed_checks: verdict.failures.clone(),
         }
     }
 
-    pub fn from_gate2_dup(
-        mut expr_preview: String,
-        conflict_alias: Option<String>,
-        abs_corr: f64,
-    ) -> Self {
-        expr_preview.truncate(preview(&expr_preview).len());
-        Self {
-            expr_preview,
-            outcome: SanitizedOutcome::CorrelatedDuplicate {
-                conflict_alias,
-                corr_bucket: bucket(abs_corr, 0.7, 0.85),
-            },
+    pub(crate) fn from_gate2_dup(mut conflict_expr_preview: String, abs_corr: f64) -> Self {
+        conflict_expr_preview.truncate(preview(&conflict_expr_preview).len());
+        Self::TooCorrelated {
+            conflict_expr_preview,
+            correlation: bucket(abs_corr, 0.7, 0.85),
         }
     }
 }

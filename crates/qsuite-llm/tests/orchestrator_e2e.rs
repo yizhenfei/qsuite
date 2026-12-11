@@ -1,5 +1,6 @@
 use qsuite_core::*;
 use qsuite_eval::{EvalContext, FingerprintConfig};
+use qsuite_factor::{FactorSpec, check_factor};
 use qsuite_factor_store::*;
 use qsuite_llm::*;
 use qsuite_store::DataStore;
@@ -127,7 +128,7 @@ fn fixture(path: &Path) -> DataStore {
 
 struct MockProvider {
     responses: RefCell<VecDeque<Value>>,
-    prompts: RefCell<Vec<String>>,
+    prompts: RefCell<Vec<Vec<ChatMessage>>>,
 }
 
 impl MockProvider {
@@ -140,8 +141,12 @@ impl MockProvider {
 }
 
 impl LlmProvider for MockProvider {
-    fn complete(&self, _: &str, user: &str) -> Result<CompletionResponse, LlmError> {
-        self.prompts.borrow_mut().push(user.into());
+    fn complete(&self, _: &str, _: &str) -> Result<CompletionResponse, LlmError> {
+        panic!("mining should send chat messages")
+    }
+
+    fn complete_messages(&self, messages: &[ChatMessage]) -> Result<CompletionResponse, LlmError> {
+        self.prompts.borrow_mut().push(messages.to_vec());
         Ok(CompletionResponse {
             content: self
                 .responses
@@ -204,29 +209,41 @@ fn candidate(expr_toml: &str, parent_refs: &[&str]) -> Value {
 }
 
 #[test]
-fn mining_gates_audit_and_resume() {
+fn mining_gates_audit_and_resume_keep_one_conversation() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
     let store = FactorStore::new(tmp.0.join("factors.db"));
     let config = MineConfig::parse_toml(CONFIG).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let miner = MineOrchestrator::new(&data, &store, config.clone(), CONFIG.into(), stop.clone());
-    assert!(miner.build_dry_run_prompt().unwrap().user.contains("[]"));
+    let (system, _) = miner.build_dry_run_prompt().unwrap();
     assert!(!store.path().exists());
 
+    store
+        .create_factor(CreateFactorInput {
+            expr_toml: &expr("to_raw_number(amount)"),
+            name: Some("volume_signal"),
+            description: None,
+            parents: &[],
+            source: FactorSource::Manual,
+        })
+        .unwrap();
     let signal = expr("to_raw_number(volume)");
-    let provider = MockProvider::new([
-        json!({"candidates": [
-            candidate("[", &[]),
-            candidate(&expr("abs(abs(abs(abs(abs(to_raw_number(volume))))))"), &[]),
-            candidate(&signal, &[]),
-            candidate(&expr("-to_raw_number(volume)"), &[]),
-            candidate(&expr("ts_mean(to_raw_number(volume), 2)"), &[]),
-            candidate("[invalid", &[]),
-        ]}),
-        json!({"expr_toml": signal}),
-        json!({"expr_toml": "["}),
-    ]);
+    let mut named = candidate(&signal, &[]);
+    named["name"] = json!("volume_signal");
+    let mut rejected = candidate(&expr("-to_raw_number(volume)"), &[]);
+    rejected["name"] = json!("rejected_signal");
+    let bad_type = expr("ts_delay(close, open)");
+    let first_reply = json!({"candidates": [
+        candidate("[", &[]),
+        candidate(&expr("abs(abs(abs(abs(abs(to_raw_number(volume))))))"), &[]),
+        named,
+        candidate(&signal, &[]),
+        rejected,
+        candidate(&expr("ts_mean(to_raw_number(volume), 2)"), &[]),
+        candidate(&bad_type, &[]),
+    ]});
+    let provider = MockProvider::new([first_reply.clone()]);
     let stopped = miner
         .run(
             &provider,
@@ -235,7 +252,7 @@ fn mining_gates_audit_and_resume() {
                 assert_eq!(round.round_no, 1);
                 assert_eq!(
                     (round.generated, round.accepted),
-                    (6, 1),
+                    (7, 1),
                     "{:?}",
                     store.list_mining_attempts(1).unwrap()
                 );
@@ -243,8 +260,10 @@ fn mining_gates_audit_and_resume() {
                     (round.gate1_failed, round.gate2_dup, round.hash_dup),
                     (1, 1, 1)
                 );
-                assert_eq!(round.rejected_syntax, 2);
-                assert_eq!(round.usage.total(), 45);
+                assert_eq!(round.rejected_syntax, 3);
+                assert_eq!(round.usage.total(), 15);
+                assert_eq!(round.timing.repair_ms, 0);
+                assert_eq!(round.timing.repairs, 0);
                 assert_eq!(store.get_mining_run(1).unwrap().rounds_completed, 1);
                 stop.store(true, Ordering::Relaxed);
             }),
@@ -257,23 +276,33 @@ fn mining_gates_audit_and_resume() {
     assert_eq!(
         attempts.iter().map(|a| a.outcome).collect::<Vec<_>>(),
         [
-            MiningOutcome::Accepted,
+            MiningOutcome::ParseError,
             MiningOutcome::ComplexityExceeded,
+            MiningOutcome::Accepted,
             MiningOutcome::HashDup,
             MiningOutcome::Gate1Failed,
             MiningOutcome::Gate2Dup,
-            MiningOutcome::ParseError,
+            MiningOutcome::TypeError,
         ]
     );
-    assert_eq!(attempts[0].repair_count, 1);
+    assert!(attempts.iter().all(|attempt| attempt.repair_count == 0));
     assert_eq!(attempts[0].raw_expr_toml, "[");
-    assert_eq!(attempts[2].factor_id, attempts[0].factor_id);
-    let accepted = attempts[0].factor_id.unwrap();
-    for attempt in &attempts[3..5] {
+    assert_eq!(attempts[3].factor_id, attempts[2].factor_id);
+    let accepted = attempts[2].factor_id.unwrap();
+    let named = store.get_factor("volume_signal_2").unwrap();
+    assert_eq!(named.id, accepted);
+    assert_eq!(named.status, FactorStatus::Accepted);
+    assert_eq!(named.description.as_deref(), Some("offline hypothesis"));
+    for attempt in &attempts[4..6] {
         let detail = store
             .get_factor_detail(&attempt.factor_id.unwrap().to_string())
             .unwrap();
         assert_eq!(detail.factor.status, FactorStatus::Rejected);
+        assert_eq!(detail.factor.name, None);
+        assert_eq!(
+            detail.factor.description.as_deref(),
+            Some("offline hypothesis")
+        );
         assert_eq!(detail.evals.len(), 1);
     }
     let eval = config.eval.to_eval_config().unwrap();
@@ -282,6 +311,26 @@ fn mining_gates_audit_and_resume() {
     assert_eq!(
         store.list_accepted_fingerprints(&fp_hash).unwrap()[0].0,
         accepted
+    );
+
+    stop.store(false, Ordering::Relaxed);
+    let fresh_provider =
+        MockProvider::new([json!({"candidates": [candidate("[unrelated_run", &[])]})]);
+    let fresh = miner
+        .run(
+            &fresh_provider,
+            None,
+            Some(&mut |_| stop.store(true, Ordering::Relaxed)),
+        )
+        .unwrap();
+    assert_ne!(fresh.run_id, stopped.run_id);
+    let fresh_calls = fresh_provider.prompts.borrow();
+    assert_eq!(fresh_calls[0].len(), 2);
+    assert!(fresh_calls[0][1].content.contains(r#""accepted_count": 1"#));
+    assert!(
+        !fresh_calls[0][1]
+            .content
+            .contains("Round 1 evaluation results")
     );
 
     stop.store(false, Ordering::Relaxed);
@@ -301,19 +350,67 @@ fn mining_gates_audit_and_resume() {
             resumed.total_generated,
             resumed.total_accepted
         ),
-        (2, 8, 1)
+        (2, 9, 1)
     );
-    assert_eq!(resumed.usage.total(), 60);
-    let prompts = resumed_provider.prompts.borrow();
-    assert!(prompts[0].contains("F001"));
-    assert!(prompts[0].contains("correlated_duplicate"));
+    assert_eq!(resumed.usage.total(), 30);
+    let first_calls = provider.prompts.borrow();
+    assert_eq!(first_calls.len(), 1);
+    assert_eq!(first_calls[0].len(), 2);
+    assert_eq!(first_calls[0][0], ChatMessage::system(system));
+    assert_eq!(first_calls[0][1].role, "user");
+    assert!(first_calls[0][1].content.contains(r#""accepted_count": 0"#));
+
+    let resumed_calls = resumed_provider.prompts.borrow();
+    let messages = &resumed_calls[0];
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[..2], first_calls[0]);
+    assert_eq!(messages[2], ChatMessage::assistant(first_reply.to_string()));
+    assert_eq!(messages[3].role, "user");
+    let feedback = feedback_from(&messages[3].content, 1);
+    let syntax_error = FactorSpec::parse_toml("[").unwrap_err().to_string();
+    let type_error = check_factor(&FactorSpec::parse_toml(&bad_type).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        feedback[0],
+        json!({"candidate_index": 0, "outcome": {
+            "kind": "syntax_or_type_error", "details": {"error": syntax_error},
+        }})
+    );
+    assert_eq!(feedback[1]["outcome"]["kind"], "too_complex");
+    assert_eq!(
+        feedback[2],
+        json!({"candidate_index": 2, "outcome": {"kind": "accepted"}})
+    );
+    assert_eq!(
+        feedback[3],
+        json!({"candidate_index": 3, "outcome": {
+            "kind": "exact_duplicate", "details": {"previous_status": "accepted"},
+        }})
+    );
+    assert_eq!(feedback[4]["outcome"]["kind"], "quality_failed");
+    assert_eq!(
+        feedback[5],
+        json!({"candidate_index": 5, "outcome": {
+            "kind": "too_correlated", "details": {"conflict_expr_preview": signal, "correlation": "high"},
+        }})
+    );
+    assert_eq!(
+        feedback[6],
+        json!({"candidate_index": 6, "outcome": {
+            "kind": "syntax_or_type_error", "details": {"error": type_error},
+        }})
+    );
+    assert_eq!(feedback.len(), 7);
+    assert!(!messages[2].content.contains("unrelated_run"));
+
     let attempts = store.list_mining_attempts(resumed.run_id).unwrap();
-    assert_eq!(attempts[6].outcome, MiningOutcome::HashDup);
-    assert_eq!(attempts[7].outcome, MiningOutcome::Gate2Dup);
+    assert_eq!(attempts[7].outcome, MiningOutcome::HashDup);
+    assert_eq!(attempts[8].outcome, MiningOutcome::Gate2Dup);
     let derived = store
-        .get_factor(&attempts[7].factor_id.unwrap().to_string())
+        .get_factor(&attempts[8].factor_id.unwrap().to_string())
         .unwrap();
-    assert_eq!(derived.parent_ids, [accepted]);
+    assert!(derived.parent_ids.is_empty());
     assert_eq!(derived.source, FactorSource::Llm);
     assert_eq!(
         store.get_mining_run(resumed.run_id).unwrap().status,
@@ -327,6 +424,18 @@ fn mining_gates_audit_and_resume() {
         other.run(&MockProvider::new([]), Some(resumed.run_id), None),
         Err(LlmError::Config(_))
     ));
+}
+
+fn feedback_from(prompt: &str, round: usize) -> Vec<Value> {
+    let feedback = prompt
+        .strip_prefix(&format!("Round {round} evaluation results:\n"))
+        .unwrap();
+    let (results, next) = feedback.split_once("\n\n").unwrap();
+    assert_eq!(
+        next,
+        "Propose 6 new diverse, novel candidate factors orthogonal to the library and to each other."
+    );
+    serde_json::from_str(results).unwrap()
 }
 
 #[test]
@@ -348,8 +457,9 @@ fn sign_flip_and_replacement_update_the_active_library() {
         raw,
         Arc::new(AtomicBool::new(false)),
     );
+    let first = json!({"candidates": [candidate(&expr("-to_raw_number(volume)"), &[])]});
     let provider = MockProvider::new([
-        json!({"candidates": [candidate(&expr("-to_raw_number(volume)"), &[])]}),
+        first.clone(),
         json!({"candidates": [candidate(&expr("to_raw_number(volume) * 2"), &["F001"])]}),
     ]);
     let summary = miner.run(&provider, None, None).unwrap();
@@ -366,7 +476,18 @@ fn sign_flip_and_replacement_update_the_active_library() {
     assert_ne!(old.expr_toml, attempts[0].raw_expr_toml);
     assert_eq!(old.status, FactorStatus::Rejected);
     assert_eq!(new.status, FactorStatus::Accepted);
-    assert_eq!(new.parent_ids, [old.id]);
+    assert!(new.parent_ids.is_empty());
+    assert_eq!(old.name, None);
+    assert_eq!(new.name, None);
+    let calls = provider.prompts.borrow();
+    assert_eq!(calls[0].len(), 2);
+    assert_eq!(calls[1].len(), 4);
+    assert_eq!(calls[1][..2], calls[0]);
+    assert_eq!(calls[1][2], ChatMessage::assistant(first.to_string()));
+    assert_eq!(
+        feedback_from(&calls[1][3].content, 1),
+        [json!({"candidate_index": 0, "outcome": {"kind": "accepted"}}),]
+    );
     let eval = config.eval.to_eval_config().unwrap();
     let ctx = EvalContext::load(&data, &eval, 0).unwrap();
     let hash = ctx.fingerprint_config_hash(&eval, &FingerprintConfig::default());
@@ -375,4 +496,77 @@ fn sign_flip_and_replacement_update_the_active_library() {
         fingerprints.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         [new.id]
     );
+}
+
+#[test]
+fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    for (index, proposed) in [None, Some("Invalid Name")].into_iter().enumerate() {
+        let store = FactorStore::new(tmp.0.join(format!("factors_{index}.db")));
+        let mut config = MineConfig::parse_toml(CONFIG).unwrap();
+        config.budget.max_rounds = 1;
+        let miner = MineOrchestrator::new(
+            &data,
+            &store,
+            config,
+            CONFIG.into(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut item = candidate(&expr("to_raw_number(volume)"), &[]);
+        if let Some(name) = proposed {
+            item["name"] = json!(name);
+        }
+        item["hypothesis"] = json!("   ");
+        let provider = MockProvider::new([json!({"candidates": [item]})]);
+        let run = miner.run(&provider, None, None).unwrap();
+        assert_eq!(run.total_accepted, 1);
+        let attempts = store.list_mining_attempts(run.run_id).unwrap();
+        let accepted = store
+            .get_factor(&attempts[0].factor_id.unwrap().to_string())
+            .unwrap();
+        assert_eq!(accepted.status, FactorStatus::Accepted);
+        assert_eq!(accepted.name, None);
+        assert_eq!(accepted.description, None);
+    }
+}
+
+#[test]
+fn resume_replays_all_completed_rounds_beyond_legacy_window() {
+    let tmp = Temp::new();
+    let data = DataStore::new(tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 3");
+    let config = MineConfig::parse_toml(&raw).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let miner = MineOrchestrator::new(&data, &store, config, raw, stop.clone());
+    let first = json!({"candidates": [candidate("[first", &[])]});
+    let second = json!({"candidates": [candidate("[second", &[])]});
+    let provider = MockProvider::new([first, second.clone()]);
+    let stopped = miner
+        .run(
+            &provider,
+            None,
+            Some(&mut |round| {
+                if round.round_no == 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(stopped.rounds_completed, 2);
+    stop.store(false, Ordering::Relaxed);
+
+    let resumed_provider = MockProvider::new([json!({"candidates": []})]);
+    let resumed = miner
+        .run(&resumed_provider, Some(stopped.run_id), None)
+        .unwrap();
+    assert_eq!(resumed.rounds_completed, 3);
+    let before = provider.prompts.borrow();
+    let after = resumed_provider.prompts.borrow();
+    assert_eq!(after[0].len(), 6);
+    assert_eq!(after[0][..4], before[1]);
+    assert_eq!(after[0][4], ChatMessage::assistant(second.to_string()));
+    let feedback = feedback_from(&after[0][5].content, 2);
+    assert_eq!(feedback[0]["outcome"]["kind"], "syntax_or_type_error");
 }

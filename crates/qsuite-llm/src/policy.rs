@@ -54,6 +54,8 @@ section! { LlmConfig, "llm",
     timeout_secs: u64 = 120 => |v| *v > 0,
     max_retries: usize = 3,
     batch_size: usize = 6 => |v| *v > 0,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra_prompt: Option<String> = None,
     max_repairs: usize = 2,
     exclude_market_specific_fields: bool = true,
     library_sample_limit: usize = 40,

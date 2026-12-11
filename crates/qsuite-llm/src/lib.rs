@@ -6,14 +6,16 @@ pub mod orchestrator;
 pub mod parser;
 pub mod policy;
 pub mod prompt;
-pub use client::*;
+pub use client::{ChatMessage, CompletionResponse, LlmProvider, OpenAiCompatClient, TokenUsage};
 pub use error::LlmError;
-pub use firewall::*;
+pub use firewall::{
+    LibraryCoverageStats, RoundFeedbackItem, SanitizedAvoidEntry, SanitizedOutcome,
+};
 pub use gate::*;
 pub use orchestrator::*;
-pub use parser::*;
+pub use parser::{GeneratedCandidate, parse_candidates_response, strip_code_fence};
 pub use policy::*;
-pub use prompt::*;
+pub use prompt::{build_followup_user_prompt, build_opening_user_prompt, build_system_prompt};
 
 #[cfg(test)]
 mod tests;

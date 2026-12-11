@@ -1,16 +1,11 @@
 use std::fmt::Write;
 
-use qsuite_factor::{BuiltinField, Op, dsl_typing_rules};
+use qsuite_factor::{Op, dsl_typing_rules};
 
 use crate::{
-    AnonymizedLibrary, Gate0Config, LlmConfig, SanitizedAvoidEntry, SanitizedFeedback,
+    Gate0Config, LibraryCoverageStats, LlmConfig, RoundFeedbackItem, SanitizedAvoidEntry,
     firewall::allowed_fields,
 };
-
-pub struct PromptBundle {
-    pub system: String,
-    pub user: String,
-}
 
 pub fn build_system_prompt(cfg: &LlmConfig, gate0: &Gate0Config) -> String {
     let fields = allowed_fields(cfg.exclude_market_specific_fields)
@@ -57,78 +52,37 @@ output = "cs_rank(momentum)"
 ```
 
 Return only a JSON object in this exact shape, without extra keys or Markdown:
-{{"candidates": [{{"hypothesis": "...", "expr_toml": "...", "parent_refs": ["F001"]}}]}}
-Give a brief hypothesis and the complete TOML string for each candidate. Use only supplied aliases in parent_refs, or an empty array if no library factor was used."#,
+{{"candidates": [{{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}}]}}
+Give each candidate a descriptive name matching ^[a-z][a-z0-9_]*$, a brief hypothesis, and the complete TOML string.
+
+Each round feedback item has a zero-based candidate_index into the preceding candidates array and an outcome described by kind and, when present, details.
+- accepted means the factor entered the library.
+- quality_failed gives coverage (how much of the universe had a factor value), stability (how consistently the factor produced positive results across periods), and failed_checks (the quality checks it failed).
+- too_correlated gives conflict_expr_preview (a truncated expression for the conflicting library factor) and correlation (the absolute rank correlation with that factor).
+- exact_duplicate gives previous_status (the status of the stored factor with the same expression).
+- too_complex gives reasons (the complexity limits exceeded).
+- syntax_or_type_error gives error (the syntax or type diagnostic). If the idea is worth keeping, you may fix it and resubmit it in the next round. You may also move on to a new idea.
+Coverage, stability, and correlation are reported as low, medium, or high."#,
         gate0.max_ast_nodes, gate0.max_ast_depth, gate0.max_params,
     )
 }
 
-pub fn build_exploration_hint(cfg: &LlmConfig, seed: u64) -> Option<String> {
-    use BuiltinField::*;
-
-    let angles: [(&str, &[BuiltinField]); 6] = [
-        (
-            "Explore volume and liquidity dynamics",
-            &[AdjVolume, Amount, AdjVwap],
-        ),
-        (
-            "Compare intraday range structure with overnight gaps",
-            &[AdjHigh, AdjLow, AdjOpen, PreClose],
-        ),
-        (
-            "Explore relative performance and benchmark-adjusted signals",
-            &[AdjClose, BenchClose, Amount, BenchAmount],
-        ),
-        (
-            "Explore higher moments and upside/downside asymmetry",
-            &[AdjClose, AdjVolume],
-        ),
-        (
-            "Combine cross-sectional ranks with neutralized signals",
-            &[Cap, CircCap, Amount],
-        ),
-        (
-            "Compare decay and turning points across horizons",
-            &[AdjClose, AdjVolume, AdjVwap],
-        ),
-    ];
-    let (angle, candidates) = angles[(seed as usize) % angles.len()];
-    let fields: Vec<_> = candidates
-        .iter()
-        .filter(|&&field| {
-            allowed_fields(cfg.exclude_market_specific_fields).any(|allowed| allowed == field)
-        })
-        .map(|field| field.as_str())
-        .collect();
-    (!fields.is_empty()).then(|| format!("{angle} using {}.", fields.join(", ")))
-}
-
-pub fn build_user_prompt(
+pub fn build_opening_user_prompt(
     batch_size: usize,
-    library: &AnonymizedLibrary,
-    feedback_window: &[SanitizedFeedback],
-) -> String {
-    build_user_prompt_with_context(batch_size, library, feedback_window, &[], None)
-}
-
-pub fn build_user_prompt_with_context(
-    batch_size: usize,
-    library: &AnonymizedLibrary,
-    feedback_window: &[SanitizedFeedback],
+    extra_prompt: Option<&str>,
+    coverage: &LibraryCoverageStats,
     avoid_list: &[SanitizedAvoidEntry],
-    exploration_hint: Option<&str>,
 ) -> String {
-    let entries_json =
-        serde_json::to_string_pretty(library.entries()).expect("serializable library");
     let mut prompt = format!(
-        "Propose {batch_size} diverse, novel candidate factors. Aim for signals orthogonal to the library and to each other."
+        "Propose {batch_size} diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other."
     );
-    if let Some(hint) = exploration_hint {
-        write!(prompt, "\nExploration focus for this wave: {hint}").expect("write to String");
+    if let Some(guidance) = extra_prompt.map(str::trim).filter(|text| !text.is_empty()) {
+        write!(prompt, "\n\nTask guidance:\n{guidance}").expect("write to String");
     }
+    let coverage_json = serde_json::to_string_pretty(coverage).expect("serializable coverage");
     write!(
         prompt,
-        "\n\nAnonymized factor library (alias and expr_toml):\n{entries_json}"
+        "\n\nLibrary coverage stats (accepted_count and number of accepted factors using each allowed field / operator):\n{coverage_json}"
     )
     .expect("write to String");
     if !avoid_list.is_empty() {
@@ -139,17 +93,16 @@ pub fn build_user_prompt_with_context(
         )
         .expect("write to String");
     }
-    if !feedback_window.is_empty() {
-        let feedback_json =
-            serde_json::to_string_pretty(feedback_window).expect("serializable feedback");
-        write!(prompt, "\n\nRecent feedback (JSON):\n{feedback_json}").expect("write to String");
-    }
     prompt
 }
 
-pub fn build_repair_prompt(broken_expr_toml: &str, error_message: &str) -> String {
-    let input = serde_json::json!({"expr_toml": broken_expr_toml, "error": error_message});
+pub fn build_followup_user_prompt(
+    round_no: usize,
+    batch_size: usize,
+    results: &[RoundFeedbackItem],
+) -> String {
+    let results_json = serde_json::to_string_pretty(results).expect("serializable round results");
     format!(
-        "Repair the single syntax or type error in this factor TOML. Preserve the intended calculation. Return only {{\"expr_toml\": \"...\"}}.\n{input}"
+        "Round {round_no} evaluation results:\n{results_json}\n\nPropose {batch_size} new diverse, novel candidate factors orthogonal to the library and to each other."
     )
 }

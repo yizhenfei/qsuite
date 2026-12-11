@@ -4,9 +4,11 @@ use crate::LlmError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneratedCandidate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub hypothesis: String,
     pub expr_toml: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parent_refs: Vec<String>,
 }
 
@@ -87,17 +89,4 @@ fn salvage_candidates(raw: &str) -> Vec<GeneratedCandidate> {
         }
     }
     candidates
-}
-
-pub fn parse_repair_response(raw: &str) -> Result<String, LlmError> {
-    #[derive(Deserialize)]
-    struct Repair {
-        expr_toml: String,
-    }
-
-    let response: Repair = parse_object(raw)?;
-    if response.expr_toml.trim().is_empty() {
-        return Err(LlmError::Parse("repair has empty expr_toml".into()));
-    }
-    Ok(response.expr_toml)
 }

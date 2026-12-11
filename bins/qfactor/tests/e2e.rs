@@ -494,7 +494,12 @@ fn mine_dry_run_outputs_sanitized_prompts_without_leaks() {
     let system = prompts["system"].as_str().unwrap();
     let user = prompts["user"].as_str().unwrap();
     assert!(!system.is_empty());
-    assert!(user.contains(r#""alias": "F001""#));
+    let (_, coverage) = user.split_once("Library coverage stats").unwrap();
+    let (_, coverage) = coverage.split_once(":\n").unwrap();
+    let coverage: Value = serde_json::from_str(coverage).unwrap();
+    assert_eq!(coverage["accepted_count"], 1);
+    assert_eq!(coverage["field_usage"]["raw_close"], 1);
+    assert!(!user.contains("expr_toml"));
     assert_eq!(
         text,
         format!("=== SYSTEM PROMPT ===\n{system}\n\n=== USER PROMPT ===\n{user}\n")

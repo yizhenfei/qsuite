@@ -43,21 +43,22 @@
 2. **抽象任务描述**：
    - 仅声明：“为日频横截面股票排序策略设计新因子，追求统计显著的截面排序预测力、分组单调性、低换手稳定性以及与已有因子的低相关性。”
    - 不出现“A 股”“沪深300”“中证500/1000”“涨跌停”“申万行业”等任何市场或指数专有名词。
-3. **匿名化的已有因子库摘要（动态抽样 + 冲突置顶）**：
-   - 当 `accepted` 因子库超过 `library_sample_limit`（默认 `40` 条）时，按“**置顶当前反馈窗口内的 Gate 2 冲突因子**（上限 `max(1, limit / 4)`） + **保留最新入库因子**（占配额的 1/4） + **按波次种子随机抽样剩余库**”三段组合，避免固定截取前 40 条导致跨波模式坍缩；波内仅在新增入库或出现未展示的 Gate 2 冲突时刷新，兼顾前缀缓存命中率。
-   - 剥离原始 `name` 与可能含市场/指数暗示的 `description`，统一重编号为 `F001`、`F002`…，仅提供规范化表达式。
-4. **高频重复 / 已拒绝黑名单（Avoid-List）与波次探索焦点**：
-   - 每波启动时从历史 `mining_attempts` 与 `factors(rejected)` 提取 `hash_dup` 次数最高及近期被拒的表达式摘要（配置项 `llm.rejected_avoid_limit`，默认 `20`，设为 `0` 可关闭），仅附带脱敏公式预览、失败类别与重复次数，严禁包含任何数值指标或 `status_note`。
-   - 每波按 `run_id` 轮换一个基于当前允许字段动态生成的轻量探索焦点，引导模型覆盖不同量价/流动性/相对强弱维度，同时严格受 `exclude_market_specific_fields` 约束。
-5. **脱敏后的相对诊断反馈（跨波预热滑动窗口，默认保留最近 2~3 轮）**：
-   - 新波次（`resume_run_id = None`）启动时自动从 `mining_attempts` 预热最近 `feedback_window_rounds` 轮历史脱敏反馈，消除换波失忆；同时在每轮组装 Prompt 时按当前 `AnonymizedLibrary` 动态重解析 `Accepted` 与 `CorrelatedDuplicate` 别名。
-   - **语法/类型/复杂度错误**：直接返回 `qsuite-factor` 的精确静态报错（不涉及任何市场数据），供 LLM 自动修复。
-   - **Gate 1 质量未通过**：仅提供无量纲比例或定性短板标签，例如：
-     - `coverage_ratio: 0.94`（禁止发送 `avg_pool_count` 绝对股票数）；
-     - `positive_period_ratio: 0.50`（禁止发送具体年份或日期）；
-     - `execution_friction: high`（将涨跌停/停牌阻塞等市场微观结构特征抽象为统一摩擦等级）；
-     - `rank_ic_strength: weak`、`monotonicity: poor`、`turnover_efficiency: low`。
-   - **Gate 2 去重未通过**：仅告知“与已有匿名因子 `F012` 高度相关（`|corr| = 0.82`），请探索正交逻辑方向”。
+3. **客观的库内覆盖统计（`LibraryCoverageStats`）与任务级可选策略（`llm.extra_prompt`）**：
+   - 系统层坚持“机制与策略分离”原则：不再固化预设探索方向，也不再把几十条历史有效公式塞进 Prompt 造成锚定效应。
+   - 每次 `mining_run` 启动时，解析当前全部 `accepted` 因子的 AST，提供纯客观的已入库总数 `accepted_count` 以及各允许字段、各允许算子的使用因子计数（含 `0` 次项）。
+   - 若本次任务希望指定探索偏好，由用户在配置中通过可选的 `llm.extra_prompt` 传入；留空则由模型基于客观信息自由发挥。
+4. **高频重复 / 已拒绝黑名单（`Avoid-List`）**：
+   - `mining_run` 启动时从历史 `mining_attempts` 与 `factors(rejected)` 提取 `hash_dup` 次数最高及近期被拒的表达式摘要（配置项 `llm.rejected_avoid_limit`，默认 `20`，设为 `0` 可关闭），仅附带 180 字符公式预览、失败类别与重复次数，严禁包含任何数值指标或 `status_note`。
+5. **连续多轮对话与直白脱敏反馈**：
+   - **1 次 `mining_run` = 1 场纯追加（append-only）的连续多轮对话**：Round 1 发送 `System Message`（含 6 种反馈语义说明与 `snake_case` 因子命名规则）与开场 `User Message`；Round 2 起仅追加上一轮的 `assistant` 回复与本轮按 `candidate_index` 对齐的脱敏裁决结果，最大化单次 run 内的前缀缓存命中率。
+   - **新 `mining_run` 轻装重启**：不回放上一次 run 的对话历史，直接基于最新数据库统计与黑名单开启新对话；同一 `mining_run` 的 `--resume <run_id>` 则从该 run 的历史 `mining_attempts` 还原已完成轮次继续对话。
+   - **6 种直白脱敏裁决结果**：
+     - `accepted`：通过全部质检与去重，落盘入库，并按 `^[a-z][a-z0-9_]*$` 校验落盘 LLM 提出的因子名（重名自动加 `_2` 等短后缀，`rejected` 因子不占名）与 `description`（`hypothesis`）；
+     - `quality_failed`：仅提供 `coverage` / `stability` 定性分桶（`low`/`medium`/`high`）与 `failed_checks` 未通过项列表；
+     - `too_correlated`：直接附带全库中被撞因子的 180 字符 `conflict_expr_preview` 与 `correlation` 定性分桶，100% 覆盖全库；
+     - `exact_duplicate`：附带 `previous_status`（`accepted` 或 `rejected`）；
+     - `too_complex`：附带超限项 `reasons`；
+     - `syntax_or_type_error`：附带 `qsuite-factor` 的精确静态报错 `error`，不再发起独立的 Repair HTTP 请求，由模型在下一轮自主决定是否修复重提或换新思路。
 
 ### 2.2 信息黑名单（严禁离开本地进程）
 
@@ -76,16 +77,16 @@
 每轮迭代默认采用**小批量生成**（`batch_size = 5 ~ 8` 个候选因子），既摊薄 System Prompt 的 Token 成本，又能利用矩阵乘法批量去重。
 
 ```text
-[1. 组装脱敏上下文] (纯 DSL 规范 + 波次探索焦点 + 动态匿名库摘要 + 高频拒收黑名单 + 跨波脱敏诊断)
+[1. 组装连续多轮对话上下文] (Round 1: DSL 规范 + 可选 extra_prompt + 客观库统计 + 黑名单；Round 2+: 纯追加上轮回复与本轮脱敏反馈)
         │
         ▼
-[2. 调用 LLM API] (OpenAI-compatible，要求返回严格 JSON 数组)
+[2. 调用 LLM API] (OpenAI-compatible 多轮对话，要求返回含 name/hypothesis/expr_toml 的 JSON)
         │
         ▼
-[3. Gate 0：静态检查、复杂度限制与语法去重]
-        ├── 解析 / 类型报错 ──► 轻量级 Auto-Repair（最多重试 2 次）
-        ├── AST 复杂度超限 ──► 记录 mining_attempts(complexity_exceeded)，丢弃
-        └── expr_hash 命中已有库（含 rejected）──► 记录 hash_dup，跳过回测
+[3. Gate 0：本地静态检查、复杂度限制与语法去重]
+        ├── 解析 / 类型报错 ──► 记录 syntax_or_type_error（附精确 error 交由下轮模型自主决定修复或放弃）
+        ├── AST 复杂度超限 ──► 记录 too_complex，丢弃
+        └── expr_hash 命中已有库（含 rejected）──► 记录 exact_duplicate(previous_status)，跳过回测
         │
         ▼
 [4. Gate 1：训练集评测与四维质量裁决] (仅跑 Train 区间)
