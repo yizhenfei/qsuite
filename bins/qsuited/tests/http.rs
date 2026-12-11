@@ -4,11 +4,15 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use chrono::{DateTime, TimeDelta, Utc};
+use qsuite_factor_store::{
+    CreateMiningMessageInput, CreateMiningRunInput, FactorStore, MiningMessageRole,
+};
 use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{ParserLlmConfig, default_deepseek_schedules};
 use qsuite_storage::{StorageSettings, config};
 use qsuited::http::build_router;
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 use tempfile::TempDir;
@@ -239,12 +243,112 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
+    let (_dir, manager, router) = fixture(None, None);
+    let job_id = submit(&router).await;
+    let url = format!("/api/jobs/{job_id}/conversations");
+    assert_eq!(
+        get(&router, &url).await,
+        json!({"job_id": job_id, "runs": []})
+    );
+
+    let store = FactorStore::new(manager.layout().db_path());
+    let create_run = |model| {
+        store
+            .create_mining_run(CreateMiningRunInput {
+                model,
+                endpoint: "http://localhost",
+                config_hash: "hash",
+                config_toml: "",
+            })
+            .unwrap()
+    };
+    let legacy = create_run("legacy-model");
+    let current = create_run("current-model");
+    let record = |seq, role, content| {
+        let assistant = role == MiningMessageRole::Assistant;
+        store
+            .record_mining_message(CreateMiningMessageInput {
+                run_id: current.id,
+                round_no: usize::from(assistant),
+                seq,
+                role,
+                content,
+                reasoning_content: assistant.then_some("raw reasoning"),
+                parse_error: assistant.then_some("malformed JSON"),
+                prompt_tokens: assistant.then_some(12),
+                cached_tokens: assistant.then_some(4),
+                completion_tokens: assistant.then_some(3),
+                llm_ms: assistant.then_some(22),
+            })
+            .unwrap()
+    };
+    let answer = record(3, MiningMessageRole::Assistant, " raw completion\n");
+    let system = record(1, MiningMessageRole::System, "system prompt");
+    let opening = record(2, MiningMessageRole::User, "opening prompt");
+
+    let db = Connection::open(manager.layout().db_path()).unwrap();
+    db.execute(
+        "UPDATE mining_runs SET status = 'completed' WHERE id = ?1",
+        [legacy.id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET waves_completed = 2, current_run_id = ?2 WHERE id = ?1",
+        params![job_id, current.id],
+    )
+    .unwrap();
+    let record_metric = |wave_no: u64, run_id: i64, round_no: u64| {
+        db.execute(
+            "INSERT INTO mining_round_metrics (
+                job_id, wave_no, run_id, round_no, recorded_at, generated, accepted, gate1_failed,
+                gate2_dup, hash_dup, rejected_syntax, input_cache_hit_tokens, input_cache_miss_tokens,
+                output_tokens, pricing_tier, round_cost, currency, active_ms, timing_json
+            ) VALUES (?1, ?2, ?3, ?4, '2026-12-07T06:00:00Z', 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 'peak', '0', 'CNY', 0, '{}')",
+            params![job_id, wave_no, run_id, round_no],
+        ).unwrap();
+    };
+    let missing_id = current.id + 1;
+    record_metric(2, missing_id, 1);
+    record_metric(1, legacy.id, 1);
+    record_metric(1, legacy.id, 2);
+
+    let expected = json!({"job_id": job_id, "runs": [
+        {"wave_no": 1, "run_id": legacy.id, "model": legacy.model, "status": "completed",
+         "started_at": legacy.started_at, "messages": []},
+        {"wave_no": 2, "run_id": missing_id, "model": null, "status": null,
+         "started_at": null, "messages": []},
+        {"wave_no": 3, "run_id": current.id, "model": current.model, "status": "running",
+         "started_at": current.started_at, "messages": [system, opening, answer]},
+    ]});
+    assert_eq!(get(&router, &url).await, expected);
+    record_metric(3, current.id, 1);
+    assert_eq!(get(&router, &url).await, expected);
+}
+
+#[tokio::test]
+async fn jobs_http_returns_not_found_for_unknown_conversation_job() {
+    let (_dir, _, router) = fixture(None, None);
+    let error = api(
+        &router,
+        Method::GET,
+        "/api/jobs/999/conversations",
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "not_found");
+}
+
 struct MockProvider(String);
 
 impl LlmProvider for MockProvider {
     fn complete(&self, _: &str, _: &str) -> Result<CompletionResponse, LlmError> {
         Ok(CompletionResponse {
             content: self.0.clone(),
+            reasoning_content: None,
             usage: TokenUsage::default(),
         })
     }

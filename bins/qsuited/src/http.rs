@@ -6,12 +6,13 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
+use qsuite_factor_store::{FactorStore, FactorStoreError, MiningMessageRecord};
 use qsuite_jobs::{
     CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, ServiceStatus,
     SubmitMiningJobRequest, maintenance::maintenance_timestamps,
 };
 use qsuite_pricing::ModelPriceSchedule;
-use qsuite_storage::fs::disk_usage;
+use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -31,6 +32,7 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
         .route("/jobs", get(list_jobs).post(submit_job))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/metrics", get(metrics))
+        .route("/jobs/{id}/conversations", get(conversations))
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/logs", get(logs))
         .route("/settings/pricing-parser", get(get_parser))
@@ -83,6 +85,17 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
 
 struct ApiError(StatusCode, &'static str, String);
 
+impl ApiError {
+    fn internal(error: impl std::fmt::Display, context: &str) -> Self {
+        tracing::error!(%error, "{context}");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "internal service error".into(),
+        )
+    }
+}
+
 impl From<JobsError> for ApiError {
     fn from(error: JobsError) -> Self {
         let (status, code) = match &error {
@@ -101,13 +114,10 @@ impl From<JobsError> for ApiError {
             | JobsError::Storage(_)
             | JobsError::Json(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
         };
-        let message = if status == StatusCode::INTERNAL_SERVER_ERROR {
-            tracing::error!(%error, "API request failed");
-            "internal service error".into()
-        } else {
-            error.to_string()
-        };
-        Self(status, code, message)
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            return Self::internal(error, "API request failed");
+        }
+        Self(status, code, error.to_string())
     }
 }
 
@@ -169,14 +179,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|error| {
-            tracing::error!(%error, "API task failed");
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "internal service error".into(),
-            )
-        })?
+        .map_err(|error| ApiError::internal(error, "API task failed"))?
         .map_err(Into::into)
 }
 
@@ -385,6 +388,60 @@ async fn metrics(
         })
         .await?,
     ))
+}
+
+#[derive(Debug, Serialize)]
+struct JobConversationsResponse {
+    job_id: i64,
+    runs: Vec<RunConversation>,
+}
+
+#[derive(Debug, Serialize)]
+struct RunConversation {
+    wave_no: u64,
+    run_id: i64,
+    model: Option<String>,
+    status: Option<String>,
+    started_at: Option<String>,
+    messages: Vec<MiningMessageRecord>,
+}
+
+async fn conversations(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<JobConversationsResponse>, ApiError> {
+    let references = manager.list_job_runs(id).await?;
+    let response = tokio::task::spawn_blocking(move || {
+        let store = FactorStore::with_config(
+            manager.layout().db_path(),
+            &SqliteConfig::from(manager.storage_settings()),
+        );
+        let mut runs = Vec::with_capacity(references.len());
+        for reference in references {
+            let (model, status, started_at) = match store.get_mining_run(reference.run_id) {
+                Ok(run) => (
+                    Some(run.model),
+                    Some(run.status.to_string()),
+                    Some(run.started_at),
+                ),
+                Err(FactorStoreError::NotFound(_)) => (None, None, None),
+                Err(error) => return Err(error),
+            };
+            runs.push(RunConversation {
+                wave_no: reference.wave_no,
+                run_id: reference.run_id,
+                model,
+                status,
+                started_at,
+                messages: store.list_mining_messages(reference.run_id)?,
+            });
+        }
+        Ok(JobConversationsResponse { job_id: id, runs })
+    })
+    .await
+    .map_err(|error| ApiError::internal(error, "API task failed"))?
+    .map_err(|error| ApiError::internal(error, "could not load job conversations"))?;
+    Ok(Json(response))
 }
 
 async fn cancel(

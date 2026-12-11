@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { Job } from '../api/types';
+import type { Job, MiningMessage } from '../api/types';
 import {
   Costs, Dialog, Empty, ErrorText, JobState, Pagination, dateLabel, durationLabel,
   errorMessage, money, tierLabel, useQuery,
@@ -125,12 +125,190 @@ function LogStream({ id, active }: { id: number; active: boolean }) {
   );
 }
 
+function formatDurationMs(ms: number) {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
+}
+
+function tryPrettyJson(text: string): string | null {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return null;
+  }
+}
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number>();
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+
+  async function onCopy() {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Ignore clipboard permission failures in non-HTTPS environments.
+    }
+  }
+
+  return (
+    <button type="button" className="conv-action" onClick={onCopy}>
+      {copied ? '已复制' : '复制'}
+    </button>
+  );
+}
+
+function MessageCard({ message }: { message: MiningMessage }) {
+  const prettyJson = useMemo(
+    () => (message.role === 'assistant' ? tryPrettyJson(message.content) : null),
+    [message.role, message.content],
+  );
+  const [rawMode, setRawMode] = useState(false);
+
+  const roleLabel = message.role === 'system'
+    ? 'System'
+    : message.role === 'user'
+      ? (message.round_no === 0 ? 'User · 开场 Prompt' : `User · R${message.round_no} 反馈`)
+      : `Assistant · R${message.round_no}`;
+
+  const tokenSummary = useMemo(() => {
+    if (message.prompt_tokens === null && message.completion_tokens === null) return null;
+    const hit = message.cached_tokens ?? 0;
+    const prompt = message.prompt_tokens ?? 0;
+    const miss = Math.max(0, prompt - hit);
+    const out = message.completion_tokens ?? 0;
+    return {
+      compact: [hit, miss, out].map((v) => compactTokens.format(v).toLowerCase()).join(' / '),
+      exact: `Hit ${hit} / Miss ${miss} / Out ${out}`,
+    };
+  }, [message.prompt_tokens, message.cached_tokens, message.completion_tokens]);
+
+  const bodyText = prettyJson && !rawMode ? prettyJson : message.content;
+
+  return (
+    <article className={`surface conv-card conv-role-${message.role}${message.parse_error ? ' conv-error' : ''}`}>
+      <header className="conv-header">
+        <span className="conv-badge mono">{roleLabel}</span>
+        <div className="conv-meta mono muted">
+          {tokenSummary && <span title={tokenSummary.exact}>{tokenSummary.compact}</span>}
+          {message.llm_ms !== null && <span title="LLM 耗时">{formatDurationMs(message.llm_ms)}</span>}
+          <time title={message.created_at} dateTime={message.created_at}>
+            {dateLabel(message.created_at, true)}
+          </time>
+          {prettyJson && (
+            <button type="button" className="conv-action" onClick={() => setRawMode((v) => !v)}>
+              {rawMode ? '格式化' : '原文'}
+            </button>
+          )}
+          <CopyButton text={message.content} />
+        </div>
+      </header>
+
+      {message.parse_error && (
+        <div className="conv-parse-error mono" role="alert">
+          解析失败：{message.parse_error}
+        </div>
+      )}
+
+      {message.reasoning_content && (
+        <details className="conv-fold conv-reasoning">
+          <summary className="muted">
+            思考过程（{message.reasoning_content.length} 字符）
+          </summary>
+          <pre className="conv-pre mono">{message.reasoning_content}</pre>
+        </details>
+      )}
+
+      {message.role === 'system' ? (
+        <details className="conv-fold">
+          <summary className="muted">
+            展开 System Prompt（{message.content.length} 字符）
+          </summary>
+          <pre className="conv-pre mono">{message.content}</pre>
+        </details>
+      ) : (
+        <pre className="conv-pre mono">{bodyText}</pre>
+      )}
+    </article>
+  );
+}
+
+function ConversationView({ id, running }: { id: number; running: boolean }) {
+  const readConversations = useCallback(
+    (signal: AbortSignal) => api.conversations(id, signal),
+    [id],
+  );
+  const query = useQuery(readConversations, { interval: running ? 3000 : undefined });
+  const runs = query.data?.runs ?? [];
+  const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
+
+  const activeRun = useMemo(() => {
+    if (!runs.length) return undefined;
+    if (selectedRunId !== null) {
+      const found = runs.find((run) => run.run_id === selectedRunId);
+      if (found) return found;
+    }
+    return runs[runs.length - 1];
+  }, [runs, selectedRunId]);
+
+  return (
+    <div className="conv-view">
+      <ErrorText message={query.error && `对话记录 · ${query.error}`} retry={query.retry} />
+      {runs.length > 1 && (
+        <div className="conv-runs" role="tablist" aria-label="挖掘波次">
+          {runs.map((run) => (
+            <button
+              key={`${run.wave_no}-${run.run_id}`}
+              type="button"
+              role="tab"
+              aria-selected={activeRun?.run_id === run.run_id}
+              className="conv-run-pill mono"
+              onClick={() => setSelectedRunId(run.run_id)}
+            >
+              W{run.wave_no} · #{run.run_id}
+              <span className="muted"> ({run.messages.length})</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {activeRun && (
+        <div className="conv-run-bar mono muted">
+          <span>Wave {activeRun.wave_no} · Run #{activeRun.run_id}</span>
+          {activeRun.model && <span> · {activeRun.model}</span>}
+          {activeRun.status && <span> · {activeRun.status}</span>}
+          <span> · {activeRun.messages.length} 条消息</span>
+        </div>
+      )}
+      {!activeRun || !activeRun.messages.length ? (
+        <div className="surface">
+          <Empty>
+            {query.loading
+              ? '正在加载对话记录…'
+              : query.error
+                ? '对话记录暂不可用'
+                : '暂无对话记录（仅支持新启动的挖掘任务）'}
+          </Empty>
+        </div>
+      ) : (
+        <div className="conv-list">
+          {activeRun.messages.map((message) => (
+            <MessageCard key={message.id} message={message} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function JobDrawer({ initialJob, onClose }: { initialJob: Job; onClose: () => void }) {
   const id = initialJob.id;
-  const [tab, setTab] = useState<'rounds' | 'logs'>('rounds');
+  const [tab, setTab] = useState<'rounds' | 'conversations' | 'logs'>('rounds');
   const readJob = useCallback((signal: AbortSignal) => api.job(id, signal), [id]);
   const detail = useQuery(readJob, { interval: 3000 });
   const job = detail.data ?? initialJob;
+  const running = job.status === 'queued' || job.status === 'running';
 
   return (
     <Dialog drawer onClose={onClose} title={
@@ -141,6 +319,7 @@ export default function JobDrawer({ initialJob, onClose }: { initialJob: Job; on
       <div className="drawer-toolbar">
         <div className="drawer-tabs" role="group" aria-label="任务详情">
           <button type="button" aria-pressed={tab === 'rounds'} onClick={() => setTab('rounds')}>逐轮成交明细</button>
+          <button type="button" aria-pressed={tab === 'conversations'} onClick={() => setTab('conversations')}>对话记录</button>
           <button type="button" aria-pressed={tab === 'logs'} onClick={() => setTab('logs')}>实时日志流</button>
         </div>
         <span className="drawer-summary mono" title="边际成本 / 上限 · 累计花费 / 上限">
@@ -152,6 +331,7 @@ export default function JobDrawer({ initialJob, onClose }: { initialJob: Job; on
         <ErrorText message={detail.error && `任务详情 · ${detail.error}`} retry={detail.retry} />
         <ErrorText message={job.error_message ?? undefined} />
         {tab === 'rounds' && <RoundDetails id={id} />}
+        {tab === 'conversations' && <ConversationView id={id} running={running} />}
         <LogStream id={id} active={tab === 'logs'} />
       </div>
     </Dialog>

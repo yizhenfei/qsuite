@@ -9,7 +9,7 @@ use std::{
 use chrono::{TimeDelta, Utc};
 use qsuite_backtest_store::BACKTEST_MIGRATIONS;
 use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
-use qsuite_factor_store::FACTOR_MIGRATIONS;
+use qsuite_factor_store::{CURRENT_DB_VERSION, FACTOR_MIGRATIONS};
 use qsuite_jobs::JOBS_MIGRATIONS;
 use qsuite_storage::{PathSource, StorageLayout, fs::InstanceLock, sqlite};
 use qsuite_store::DataStore;
@@ -165,7 +165,11 @@ fn seed_market(root: &Path) {
 
 fn seed_research(path: &Path) {
     let db = Connection::open(path).unwrap();
-    for migration in FACTOR_MIGRATIONS.iter().chain(BACKTEST_MIGRATIONS) {
+    for migration in FACTOR_MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= 3)
+        .chain(BACKTEST_MIGRATIONS)
+    {
         db.execute_batch(migration.sql).unwrap();
     }
     db.execute_batch(
@@ -289,6 +293,7 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
         ("factor_fingerprints", 1),
         ("mining_runs", 1),
         ("mining_attempts", 1),
+        ("mining_messages", 0),
         ("backtest_runs", 1),
         ("backtest_equity", 1),
         ("backtest_trades", 1),
@@ -302,6 +307,13 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
         let count: i64 = value(&db, &format!("SELECT count(*) FROM {table}"));
         assert_eq!(count, expected, "{table}");
     }
+    assert_eq!(
+        value::<i32>(
+            &db,
+            "SELECT max(version) FROM schema_migrations WHERE namespace = 'factor'"
+        ),
+        CURRENT_DB_VERSION
+    );
     assert_eq!(
         value::<String>(&db, "SELECT description FROM factors WHERE id=11"),
         "from committed WAL"
@@ -418,6 +430,17 @@ fn migrates_market_and_research_without_scheduler_state() {
     fs::create_dir(&market).unwrap();
     seed_market(&market);
     seed_research(&research);
+    {
+        let db = Connection::open(&research).unwrap();
+        db.execute_batch(FACTOR_MIGRATIONS.last().unwrap().sql)
+            .unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 4;
+             INSERT INTO mining_messages (id,run_id,round_no,seq,role,content,reasoning_content,created_at)
+             VALUES (51,40,1,3,'assistant','raw completion','raw reasoning','created');",
+        )
+        .unwrap();
+    }
 
     let migrate = || {
         let mut command = cli(root.path());
@@ -449,6 +472,7 @@ fn migrates_market_and_research_without_scheduler_state() {
         ("factor_fingerprints", 1),
         ("mining_runs", 1),
         ("mining_attempts", 1),
+        ("mining_messages", 1),
         ("backtest_runs", 1),
         ("backtest_equity", 1),
         ("backtest_trades", 1),
@@ -457,6 +481,13 @@ fn migrates_market_and_research_without_scheduler_state() {
         let count: i64 = value(&db, &format!("SELECT count(*) FROM {table}"));
         assert_eq!(count, expected, "{table}");
     }
+    assert_eq!(
+        value::<String>(
+            &db,
+            "SELECT reasoning_content FROM mining_messages WHERE id = 51 AND run_id = 40"
+        ),
+        "raw reasoning"
+    );
     assert_eq!(
         value::<usize>(
             &db,

@@ -132,6 +132,7 @@ impl LlmProvider for MockProvider {
         assert!(user.contains("Flash | 0.02"));
         Ok(CompletionResponse {
             content: self.0.clone(),
+            reasoning_content: None,
             usage: TokenUsage::default(),
         })
     }

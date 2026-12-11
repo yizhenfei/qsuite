@@ -214,6 +214,12 @@ pub struct RoundMetrics {
     pub timing: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRunRef {
+    pub wave_no: u64,
+    pub run_id: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PricingSource {
     pub id: i64,
@@ -1018,6 +1024,33 @@ impl Store {
             ],
             round_row,
         )
+    }
+
+    pub fn list_job_runs(&self, job_id: i64) -> Result<Vec<JobRunRef>> {
+        let reader = self.read();
+        let db = reader.unchecked_transaction()?;
+        let job = find_job(&db, job_id)?;
+        let mut runs = many(
+            &db,
+            "SELECT DISTINCT wave_no, run_id FROM mining_round_metrics
+             WHERE job_id = ?1 ORDER BY wave_no ASC, run_id ASC",
+            [job_id],
+            |row| {
+                Ok(JobRunRef {
+                    wave_no: row.get(0)?,
+                    run_id: row.get(1)?,
+                })
+            },
+        )?;
+        if let Some(run_id) = job.current_run_id
+            && !runs.iter().any(|run| run.run_id == run_id)
+        {
+            runs.push(JobRunRef {
+                wave_no: job.waves_completed + 1,
+                run_id,
+            });
+        }
+        Ok(runs)
     }
 
     pub fn get_source(&self, id: i64) -> Result<PricingSource> {

@@ -8,8 +8,9 @@ pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};
 pub use manager::{JobManager, LogChunk, ServiceStatus};
 pub use store::{
-    CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobStatus, MaintenanceEvent, ModelPricing,
-    PricingSource, PricingSourceInput, RoundMetrics, Store, SubmitMiningJobRequest, WindowSnapshot,
+    CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobStatus, MaintenanceEvent,
+    ModelPricing, PricingSource, PricingSourceInput, RoundMetrics, Store, SubmitMiningJobRequest,
+    WindowSnapshot,
 };
 
 #[derive(Debug, thiserror::Error)]

@@ -39,6 +39,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "mining_runs_and_attempts",
         sql: include_str!("schema_v3.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 4,
+        name: "mining_messages",
+        sql: include_str!("schema_v4.sql"),
+    },
 ];
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 

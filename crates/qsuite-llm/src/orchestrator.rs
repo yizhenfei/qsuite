@@ -335,6 +335,20 @@ impl<'a> MineOrchestrator<'a> {
             };
             let budget = &self.config.budget;
             let system = build_system_prompt(llm, &self.config.gate0_complexity);
+            let record_prompt = |round_no, seq, role, content: &str| {
+                store.record_mining_message(CreateMiningMessageInput {
+                    run_id: run.id, round_no, seq, role, content,
+                    reasoning_content: None, parse_error: None, prompt_tokens: None,
+                    cached_tokens: None, completion_tokens: None, llm_ms: None,
+                })
+            };
+            let mut next_seq = if resume_run_id.is_some() {
+                store.list_mining_messages(run.id)?.last().map_or(1, |message| message.seq + 1)
+            } else {
+                record_prompt(0, 1, MiningMessageRole::System, &system)?;
+                record_prompt(0, 2, MiningMessageRole::User, &opening)?;
+                3
+            };
             let mut messages = vec![ChatMessage::system(system), ChatMessage::user(opening)];
             for round_no in 1..=run.rounds_completed {
                 let round = rounds.remove(&round_no).unwrap_or_default();
@@ -355,7 +369,17 @@ impl<'a> MineOrchestrator<'a> {
                 let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
                 let response = timed(&mut round.timing.llm_ms, || provider.complete_messages(&messages))?;
                 usage.add_assign(response.usage);
-                let candidates = parse_candidates_response(&response.content)?;
+                let parsed = parse_candidates_response(&response.content);
+                let parse_error = parsed.as_ref().err().map(ToString::to_string);
+                store.record_mining_message(CreateMiningMessageInput {
+                    run_id: run.id, round_no: round.round_no, seq: next_seq,
+                    role: MiningMessageRole::Assistant, content: &response.content,
+                    reasoning_content: response.reasoning_content.as_deref(), parse_error: parse_error.as_deref(),
+                    prompt_tokens: Some(response.usage.prompt_tokens), cached_tokens: Some(response.usage.cached_tokens),
+                    completion_tokens: Some(response.usage.completion_tokens), llm_ms: Some(round.timing.llm_ms),
+                })?;
+                next_seq += 1;
+                let candidates = parsed?;
                 (round.generated, round.usage) = (candidates.len(), response.usage);
                 let mut recorded = rounds.remove(&round.round_no).unwrap_or_default();
                 let offset = recorded.feedback.last().map_or(0, |item| item.candidate_index + 1);
@@ -420,7 +444,10 @@ impl<'a> MineOrchestrator<'a> {
                     return Ok("stop_requested");
                 }
                 messages.push(ChatMessage::assistant(assistant));
-                messages.push(ChatMessage::user(build_followup_user_prompt(round.round_no, llm.batch_size, &recorded.feedback)));
+                let followup = build_followup_user_prompt(round.round_no, llm.batch_size, &recorded.feedback);
+                record_prompt(round.round_no, next_seq, MiningMessageRole::User, &followup)?;
+                next_seq += 1;
+                messages.push(ChatMessage::user(followup));
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
                 round.timing.total_ms = elapsed_ms(round_start);

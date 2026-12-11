@@ -20,7 +20,7 @@ pub(super) type Summary = Vec<(&'static str, u64)>;
 
 const FACTOR: &[&str] = &["factors", "factor_parents", "factor_evals"];
 const FINGERPRINT: &[&str] = &["factor_fingerprints"];
-const MINING: &[&str] = &["mining_runs", "mining_attempts"];
+const MINING: &[&str] = &["mining_runs", "mining_attempts", "mining_messages"];
 const BACKTEST: &[&str] = &["backtest_runs", "backtest_equity", "backtest_trades"];
 const JOBS: &[&str] = &[
     "jobs",
@@ -106,7 +106,7 @@ impl Sources {
         }
 
         let tx = conn.transaction()?;
-        let research_tables = tables(&tx, research, 3, &[FACTOR, FINGERPRINT, MINING, BACKTEST])?;
+        let research_tables = tables(&tx, research, 4, &[FACTOR, FINGERPRINT, MINING, BACKTEST])?;
         let job_tables = self
             .scheduler
             .as_ref()
@@ -281,10 +281,11 @@ fn tables(
     for (index, group) in groups.iter().enumerate() {
         if index == 0 || group.iter().any(|table| found.contains(*table)) {
             for &table in *group {
-                if !found.contains(table) {
+                if found.contains(table) {
+                    selected.push(table);
+                } else if table != "mining_messages" {
                     return Err(format!("required table {schema}.{table} is missing").into());
                 }
-                selected.push(table);
             }
         }
     }
