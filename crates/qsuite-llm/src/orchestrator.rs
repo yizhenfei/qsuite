@@ -610,17 +610,48 @@ impl MiningSession {
         let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
         let mut cached: std::collections::BTreeMap<_, _> = store.list_accepted_fingerprints(&hash)?.into_iter().collect();
         self.fingerprints.clear();
-        for (id, spec) in specs {
-            let compatible = |fp: &FactorFingerprint| self.fingerprints.first().is_some_and(|(_, first)|
-                (first.security_count, first.sample_days) == (fp.security_count, fp.sample_days));
-            let fp = if let Some(fp) = cached.remove(&id).filter(compatible) {
-                fp
-            } else {
-                let fp = ctx.extract_fingerprint(&spec, &self.eval, &self.fp)?;
-                store.upsert_fingerprint(id, &fp)?;
-                fp
-            };
-            self.fingerprints.push((id, fp));
+        let mut iter = specs.into_iter();
+        if let Some((first_id, first_spec)) = iter.next() {
+            let first_fp = ctx.extract_fingerprint(&first_spec, &self.eval, &self.fp)?;
+            let expected = (first_fp.security_count, first_fp.sample_days);
+            if cached.get(&first_id).is_none_or(|old| (old.security_count, old.sample_days) != expected) {
+                store.upsert_fingerprint(first_id, &first_fp)?;
+            }
+            let rest: Vec<_> = iter.collect();
+            let mut results: Vec<Option<(i64, FactorFingerprint)>> = Vec::with_capacity(rest.len());
+            let mut misses: Vec<(usize, i64, &FactorSpec)> = Vec::new();
+            for (idx, (id, spec)) in rest.iter().enumerate() {
+                if let Some(fp) = cached.remove(id).filter(|fp| (fp.security_count, fp.sample_days) == expected) {
+                    results.push(Some((*id, fp)));
+                } else {
+                    results.push(None);
+                    misses.push((idx, *id, spec));
+                }
+            }
+            if !misses.is_empty() {
+                let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).min(misses.len());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let computed: Vec<std::sync::Mutex<Option<Result<FactorFingerprint, LlmError>>>> =
+                    (0..misses.len()).map(|_| std::sync::Mutex::new(None)).collect();
+                let (eval, fp_cfg) = (&self.eval, &self.fp);
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| loop {
+                            let job = next.fetch_add(1, Ordering::Relaxed);
+                            let Some((_, _, spec)) = misses.get(job) else { break; };
+                            let res = ctx.extract_fingerprint(spec, eval, fp_cfg).map_err(LlmError::from);
+                            *computed[job].lock().expect("fingerprint slot") = Some(res);
+                        });
+                    }
+                });
+                for ((idx, id, _), slot) in misses.into_iter().zip(computed) {
+                    let fp = slot.into_inner().expect("fingerprint slot").expect("computed fingerprint")?;
+                    store.upsert_fingerprint(id, &fp)?;
+                    results[idx] = Some((id, fp));
+                }
+            }
+            self.fingerprints.push((first_id, first_fp));
+            self.fingerprints.extend(results.into_iter().map(|item| item.expect("filled fingerprint")));
         }
         self.context = Some((max_warmup, ctx));
         self.panels.clear();
