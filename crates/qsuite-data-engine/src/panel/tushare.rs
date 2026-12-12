@@ -34,8 +34,9 @@ pub(crate) fn load_tushare_columns(
     for field in fields.into_iter().filter(|field| field.dataset().is_some()) {
         if field == BuiltinField::EvtForecastIsLoss {
             columns
-                .forecast_is_loss
-                .get_or_insert_with(|| vec![BoolVal::Missing; cells]);
+                .boolean
+                .entry(field)
+                .or_insert_with(|| vec![BoolVal::Missing; cells]);
         } else {
             columns
                 .numeric
@@ -43,7 +44,7 @@ pub(crate) fn load_tushare_columns(
                 .or_insert_with(|| vec![f64::NAN; cells]);
         }
     }
-    if cells == 0 || (columns.numeric.is_empty() && columns.forecast_is_loss.is_none()) {
+    if cells == 0 || (columns.numeric.is_empty() && columns.boolean.is_empty()) {
         return Ok(columns);
     }
 
@@ -74,7 +75,10 @@ pub(crate) fn load_tushare_columns(
             .filter(|(field, _)| field.dataset() == Some(dataset))
             .collect();
         let loss = if dataset == Dataset::Forecast {
-            columns.forecast_is_loss.as_deref_mut()
+            columns
+                .boolean
+                .get_mut(&BuiltinField::EvtForecastIsLoss)
+                .map(Vec::as_mut_slice)
         } else {
             None
         };
@@ -289,9 +293,7 @@ impl<'a> BatchValue<'a> {
     fn value(&self, row: usize, panel: &MarketPanel, cell: usize) -> f64 {
         match self {
             Self::Decimal(array, scale) if array.is_valid(row) => array.value(row) as f64 / scale,
-            Self::FreeCap(array) if array.is_valid(row) => {
-                panel.raw_close[cell] * array.value(row) as f64
-            }
+            Self::FreeCap(array) if array.is_valid(row) => array.value(row) as f64,
             Self::AdjustedVolume(array) if array.is_valid(row) => {
                 array.value(row) as f64 / panel.adj_factor[cell]
             }

@@ -4,13 +4,13 @@ use qsuite_core::TradeDate;
 use qsuite_data_engine::DataEngine;
 use qsuite_eval::{
     EvalConfig, EvalContext, ExactCorrResult, FactorFingerprint, FingerprintConfig, NeutralizeMode,
-    NeutralizedPanel, UniverseSpec, coarse_screen, exact_rank_corr,
+    NeutralizedPanel, UniverseSpec, coarse_screen, evaluate_batch, exact_rank_corr,
 };
-use qsuite_factor::{FactorSpec, check_factor};
-use qsuite_factor_store::{FactorStatus, FactorStore, ListFactorsQuery};
+use qsuite_factor::{FactorSpec, FieldSet, check_factor};
+use qsuite_factor_store::FactorStore;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::Path,
 };
@@ -125,12 +125,17 @@ struct AuditPair {
     rhs: Match,
 }
 
-struct Session<'a> {
-    store: &'a FactorStore,
+const WORKERS: usize = 4;
+struct Candidate {
+    panel: NeutralizedPanel,
+    fp: FactorFingerprint,
+}
+struct Session {
+    warmup: usize,
+    fingerprints: BTreeMap<i64, FactorFingerprint>,
     eval_config: EvalConfig,
     fp_config: FingerprintConfig,
-    context: EvalContext<'a>,
-    hash: String,
+
     specs: BTreeMap<i64, FactorSpec>,
 }
 
@@ -183,43 +188,48 @@ pub(super) fn run(
         coarse_margin: scope.coarse_margin,
         low_coverage_fallback: scope.low_coverage_fallback,
     };
-    let accepted = store.list_factors(&ListFactorsQuery {
-        status: Some(FactorStatus::Accepted),
-        kind: Some(qsuite_factor_store::FactorKind::Expr),
-        limit: usize::MAX,
-        ..Default::default()
-    })?;
-    let mut fields = qsuite_factor::FieldSet::new();
+    let accepted = store.list_accepted_expressions()?;
     let mut warmup = 0;
-    let mut include = |spec: &FactorSpec| -> Result<(), Failure> {
-        let checked = check_factor(spec)?;
-        warmup = warmup.max(checked.warmup_days);
-        fields = fields.union(&qsuite_factor::FieldSet::from_checked(&checked));
-        Ok(())
-    };
     if let Some((_, spec)) = &candidate {
-        include(spec)?;
+        warmup = check_factor(spec)?.warmup_days;
     }
     let mut specs = BTreeMap::new();
-    for item in accepted {
-        let spec = FactorSpec::parse_toml(&item.factor.expr_toml)?;
-        include(&spec)?;
-        specs.insert(item.factor.id, spec);
+    for record in accepted {
+        let spec = FactorSpec::parse_toml(&record.expr_toml)?;
+        warmup = warmup.max(check_factor(&spec)?.warmup_days);
+        specs.insert(record.id, spec);
     }
-    let context = EvalContext::prepare(data, &eval_config, warmup, fields)?;
-    let hash = context.fingerprint_config_hash(&eval_config, &fp_config);
-    let session = Session {
-        store,
+    let grid = EvalContext::load(data, &eval_config, warmup)?;
+    let hash = grid.fingerprint_config_hash(&eval_config, &fp_config);
+    let expected = grid.fingerprint_dimensions(&fp_config);
+    let force = matches!(args.command, DedupCommand::Build { force: true, .. });
+    let fingerprints = if force {
+        BTreeMap::new()
+    } else {
+        store
+            .list_accepted_fingerprints(&hash)?
+            .into_iter()
+            .filter(|(id, fp)| {
+                specs.contains_key(id) && (fp.security_count, fp.sample_days) == expected
+            })
+            .collect()
+    };
+    let mut session = Session {
+        warmup,
         eval_config,
         fp_config,
-        context,
-        hash,
         specs,
+        fingerprints,
     };
-
+    let (built, candidate_panel) =
+        session.fill_missing(data, store, candidate.as_ref().map(|(_, spec)| spec))?;
     match args.command {
-        DedupCommand::Build { force, json, .. } => {
-            let summary = session.build(force)?;
+        DedupCommand::Build { json, .. } => {
+            let summary = BuildReport {
+                built,
+                skipped: session.specs.len() - built,
+                fp_config_hash: &hash,
+            };
             if json {
                 return Ok(report::json(out, &summary)?);
             }
@@ -235,8 +245,14 @@ pub(super) fn run(
             json,
             ..
         } => {
-            let (id, spec) = candidate.expect("check has a target");
-            let summary = session.check(id, &spec, threshold, top)?;
+            let (id, _) = candidate.expect("check has a target");
+            let summary = session.check(
+                data,
+                id,
+                candidate_panel.expect("prepared candidate"),
+                threshold,
+                top,
+            )?;
             if json {
                 return Ok(report::json(out, &summary)?);
             }
@@ -256,7 +272,7 @@ pub(super) fn run(
         DedupCommand::Audit {
             threshold, json, ..
         } => {
-            let pairs = session.audit(threshold)?;
+            let pairs = session.audit(data, threshold)?;
             if json {
                 return Ok(report::json(out, &pairs)?);
             }
@@ -268,88 +284,92 @@ pub(super) fn run(
     Ok(())
 }
 
-impl Session<'_> {
-    fn build(&self, force: bool) -> Result<BuildReport<'_>, Failure> {
-        let targets = if force {
-            self.specs.keys().copied().collect()
-        } else {
-            self.store
-                .list_missing_fingerprint_factors(&self.hash)?
-                .into_iter()
-                .map(|factor| factor.id)
-                .collect::<Vec<_>>()
-        };
-        let mut built = 0;
-        for (id, spec) in targets
-            .into_iter()
-            .filter_map(|id| self.specs.get_key_value(&id))
-        {
-            self.persist(*id, spec)?;
-            built += 1;
+impl Session {
+    fn prepare<'a, 'b>(
+        &self,
+        data: &'a mut DataEngine,
+        specs: impl IntoIterator<Item = &'b FactorSpec>,
+    ) -> Result<EvalContext<'a>, Failure> {
+        let mut fields = FieldSet::new();
+        for spec in specs {
+            fields = fields.union(&FieldSet::from_factor(spec)?);
         }
-        Ok(BuildReport {
-            built,
-            skipped: self.specs.len() - built,
-            fp_config_hash: &self.hash,
-        })
+        Ok(EvalContext::prepare(
+            data,
+            &self.eval_config,
+            self.warmup,
+            fields,
+        )?)
     }
 
-    fn persist(&self, id: i64, spec: &FactorSpec) -> Result<FactorFingerprint, Failure> {
-        let fp = self
-            .context
-            .extract_fingerprint(spec, &self.eval_config, &self.fp_config)?;
-        self.store.upsert_fingerprint(id, &fp)?;
-        Ok(fp)
-    }
-
-    fn fingerprints(&self) -> Result<Vec<(i64, FactorFingerprint)>, Failure> {
-        let mut existing: BTreeMap<_, _> = self
-            .store
-            .list_accepted_fingerprints(&self.hash)?
-            .into_iter()
-            .collect();
-        self.specs
+    fn fill_missing(
+        &mut self,
+        data: &mut DataEngine,
+        store: &FactorStore,
+        candidate: Option<&FactorSpec>,
+    ) -> Result<(usize, Option<Candidate>), Failure> {
+        let missing: Vec<_> = self
+            .specs
             .iter()
-            .map(|(&id, spec)| {
-                let fp = match existing.remove(&id) {
-                    Some(fp) => fp,
-                    None => self.persist(id, spec)?,
-                };
-                Ok((id, fp))
-            })
-            .collect()
-    }
-
-    fn panel(&self, spec: &FactorSpec) -> Result<NeutralizedPanel, Failure> {
-        Ok(self
-            .context
-            .extract_neutralized_panel(spec, &self.eval_config)?)
+            .filter(|(id, _)| !self.fingerprints.contains_key(id))
+            .collect();
+        if missing.is_empty() && candidate.is_none() {
+            return Ok((0, None));
+        }
+        let ctx = self.prepare(data, missing.iter().map(|(_, spec)| *spec).chain(candidate))?;
+        let computed = evaluate_batch(missing, WORKERS, |(id, spec)| {
+            ctx.extract_fingerprint(spec, &self.eval_config, &self.fp_config)
+                .map(|fp| (*id, fp))
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+        let panel = candidate
+            .map(|spec| ctx.extract_neutralized_panel(spec, &self.eval_config))
+            .transpose()?
+            .map(|panel| Candidate {
+                fp: ctx.fingerprint_from_panel(&panel, &self.eval_config, &self.fp_config),
+                panel,
+            });
+        store.upsert_fingerprints(
+            &computed
+                .iter()
+                .map(|(id, fp)| (*id, fp))
+                .collect::<Vec<_>>(),
+        )?;
+        let built = computed.len();
+        self.fingerprints.extend(computed);
+        Ok((built, panel))
     }
 
     fn check(
         &self,
+        data: &mut DataEngine,
         id: Option<i64>,
-        spec: &FactorSpec,
+        candidate: Candidate,
         threshold: f64,
         top: usize,
     ) -> Result<CheckReport, Failure> {
-        let mut fingerprints = self.fingerprints()?;
-        fingerprints.retain(|(other, _)| Some(*other) != id);
-        let panel = self.panel(spec)?;
-        let candidate =
-            self.context
-                .fingerprint_from_panel(&panel, &self.eval_config, &self.fp_config);
-        for (id, fp) in &mut fingerprints {
-            if shape(fp) != shape(&candidate) {
-                *fp = self.persist(*id, &self.specs[id])?;
-            }
-        }
-        let existing: Vec<_> = fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
+        let existing: Vec<_> = self
+            .fingerprints
+            .iter()
+            .filter(|(other, _)| Some(**other) != id)
+            .map(|(&id, fp)| (id, fp))
+            .collect();
+        let Candidate {
+            panel,
+            fp: candidate,
+        } = candidate;
         let coarse = coarse_screen(&candidate, &existing, threshold, &self.fp_config)?;
         let mut matches = Vec::<Match>::with_capacity(coarse.len());
-        for hit in &coarse {
-            let other = self.panel(&self.specs[&hit.id])?;
-            matches.push(exact_rank_corr(hit.id, &panel, &other)?.into());
+        if !coarse.is_empty() {
+            let ctx = self.prepare(data, coarse.iter().map(|hit| &self.specs[&hit.id]))?;
+            matches = evaluate_batch(coarse.iter().collect(), WORKERS, |hit| {
+                let other =
+                    ctx.extract_neutralized_panel(&self.specs[&hit.id], &self.eval_config)?;
+                exact_rank_corr(hit.id, &panel, &other).map(Match::from)
+            })
+            .into_iter()
+            .collect::<Result<_, _>>()?;
         }
         matches.sort_by(|a, b| {
             b.abs_mean_rank_corr
@@ -367,35 +387,51 @@ impl Session<'_> {
         })
     }
 
-    fn audit(&self, threshold: f64) -> Result<Vec<AuditPair>, Failure> {
-        let mut fingerprints = self.fingerprints()?;
-        if fingerprints
-            .windows(2)
-            .any(|pair| shape(&pair[0].1) != shape(&pair[1].1))
-        {
-            for (id, fp) in &mut fingerprints {
-                *fp = self.persist(*id, &self.specs[id])?;
+    fn audit(&self, data: &mut DataEngine, threshold: f64) -> Result<Vec<AuditPair>, Failure> {
+        let existing: Vec<_> = self.fingerprints.iter().map(|(&id, fp)| (id, fp)).collect();
+        let mut edges = BTreeMap::<i64, Vec<i64>>::new();
+        let mut ids = BTreeSet::new();
+        for (index, &(lhs, fp)) in existing.iter().enumerate() {
+            for hit in coarse_screen(fp, &existing[index + 1..], threshold, &self.fp_config)? {
+                ids.extend([lhs, hit.id]);
+                edges.entry(hit.id).or_default().push(lhs);
             }
         }
-        let existing: Vec<_> = fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ctx = self.prepare(data, ids.iter().map(|id| &self.specs[id]))?;
         let mut panels = BTreeMap::new();
         let mut pairs = Vec::new();
-        for (index, &(lhs_id, lhs_fp)) in existing.iter().enumerate() {
-            for hit in coarse_screen(lhs_fp, &existing[index + 1..], threshold, &self.fp_config)? {
-                for id in [lhs_id, hit.id] {
-                    if let Entry::Vacant(slot) = panels.entry(id) {
-                        slot.insert(self.panel(&self.specs[&id])?);
+        let mut remaining = BTreeMap::new();
+        for &lhs in edges.values().flatten() {
+            *remaining.entry(lhs).or_insert(0usize) += 1;
+        }
+        for chunk in ids.into_iter().collect::<Vec<_>>().chunks(WORKERS) {
+            let batch = evaluate_batch(chunk.to_vec(), WORKERS, |id| {
+                ctx.extract_neutralized_panel(&self.specs[&id], &self.eval_config)
+                    .map(|p| (id, p))
+            });
+            for result in batch {
+                let (rhs, panel) = result?;
+                for &lhs_id in edges.get(&rhs).into_iter().flatten() {
+                    let result = exact_rank_corr(rhs, &panels[&lhs_id], &panel)?;
+                    if result.abs_mean_rank_corr >= threshold {
+                        pairs.push(AuditPair {
+                            lhs_id,
+                            rhs: result.into(),
+                        });
+                    }
+                    let count = remaining.get_mut(&lhs_id).expect("pending comparisons");
+                    *count -= 1;
+                    if *count == 0 {
+                        panels.remove(&lhs_id);
                     }
                 }
-                let result = exact_rank_corr(hit.id, &panels[&lhs_id], &panels[&hit.id])?;
-                if result.abs_mean_rank_corr >= threshold {
-                    pairs.push(AuditPair {
-                        lhs_id,
-                        rhs: result.into(),
-                    });
+                if remaining.contains_key(&rhs) {
+                    panels.insert(rhs, panel);
                 }
             }
-            panels.remove(&lhs_id);
         }
         pairs.sort_by(|a, b| {
             b.rhs
@@ -406,10 +442,6 @@ impl Session<'_> {
         });
         Ok(pairs)
     }
-}
-
-fn shape(fp: &FactorFingerprint) -> (usize, usize) {
-    (fp.sample_days, fp.security_count)
 }
 
 fn write_matches<'a>(

@@ -145,7 +145,6 @@ pub(super) fn load_panel_and_mask(
         obs_start - load,
         latest,
         securities,
-        benchmark,
         &filter,
     )?;
     timing.panel_load = panel_timing.into();

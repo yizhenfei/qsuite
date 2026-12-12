@@ -5,7 +5,7 @@ use std::collections::HashMap;
 #[derive(Debug, Default, Clone)]
 pub struct LoadedColumns {
     pub numeric: HashMap<BuiltinField, Vec<f64>>,
-    pub forecast_is_loss: Option<Vec<BoolVal>>,
+    pub boolean: HashMap<BuiltinField, Vec<BoolVal>>,
 }
 
 pub type PanelView<'a> = &'a MarketPanel;
@@ -78,34 +78,10 @@ pub struct MarketPanel {
     pub eval_start_idx: usize,
     pub latest_trade_date: TradeDate,
     pub securities: Vec<SecurityInfo>,
-    pub adj_open: Vec<f64>,
-    pub adj_high: Vec<f64>,
-    pub adj_low: Vec<f64>,
-    pub adj_close: Vec<f64>,
-    pub adj_vwap: Vec<f64>,
-    pub adj_volume: Vec<f64>,
     pub adj_factor: Vec<f64>,
-    pub amount: Vec<f64>,
-    pub cap: Vec<f64>,
-    pub circ_cap: Vec<f64>,
-    pub raw_open: Vec<f64>,
-    pub raw_high: Vec<f64>,
-    pub raw_low: Vec<f64>,
-    pub raw_close: Vec<f64>,
-    pub pre_close: Vec<f64>,
-    pub limit_up: Vec<f64>,
-    pub limit_down: Vec<f64>,
-    pub list_days: Vec<f64>,
-    pub last_adj_close: Vec<f64>,
-    pub volume: Vec<i64>,
     pub trade_status: Vec<Option<TradeStatus>>,
     pub risk_status: Vec<Option<RiskStatus>>,
     pub sector_group: Vec<u16>,
     pub industry_group: Vec<u16>,
     pub subindustry_group: Vec<u16>,
-    pub has_price_limit: Vec<BoolVal>,
-    pub is_st: Vec<BoolVal>,
-    pub bench_open: Vec<f64>,
-    pub bench_close: Vec<f64>,
-    pub bench_amount: Vec<f64>,
 }

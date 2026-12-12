@@ -1,5 +1,6 @@
 use crate::*;
 use qsuite_data_engine::DataEngine;
+use qsuite_eval::evaluate_batch;
 use qsuite_eval::{
     EvalConfig, EvalContext, FactorEvalReport, FactorFingerprint, FingerprintConfig,
     NeutralizedPanel, coarse_screen, exact_rank_corr,
@@ -8,8 +9,8 @@ use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -44,43 +45,6 @@ fn timed<T>(ms: &mut u64, work: impl FnOnce() -> T) -> T {
     let result = work();
     *ms = ms.saturating_add(elapsed_ms(start));
     result
-}
-
-fn evaluate_batch<T: Send, U: Send>(
-    jobs: Vec<T>,
-    max_concurrency: usize,
-    evaluate: impl Fn(T) -> U + Sync,
-) -> Vec<U> {
-    if jobs.is_empty() {
-        return Vec::new();
-    }
-    let workers = max_concurrency.min(jobs.len()).max(1);
-    let next = AtomicUsize::new(0);
-    let jobs: Vec<_> = jobs.into_iter().map(|job| Mutex::new(Some(job))).collect();
-    let mut results = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut results = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(job) = jobs.get(index) else {
-                            break;
-                        };
-                        let job = job.lock().expect("job slot").take().expect("unclaimed job");
-                        results.push((index, evaluate(job)));
-                    }
-                    results
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("evaluation worker"))
-            .collect::<Vec<_>>()
-    });
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
 }
 
 fn prepare_batch<'a, 'b>(
@@ -140,6 +104,8 @@ struct MiningSession {
     fingerprints: Vec<(i64, FactorFingerprint)>,
     panels: HashMap<i64, NeutralizedPanel>,
     accepted: Vec<FactorRecord>,
+    hashes: HashMap<String, (i64, FactorStatus)>,
+    round_ids: HashSet<i64>,
 }
 
 enum Precheck {
@@ -158,14 +124,14 @@ struct RejectedCandidate {
 }
 
 impl RejectedCandidate {
-    fn duplicate(existing: FactorRecord, hash: &str) -> Self {
+    fn duplicate((id, status): (i64, FactorStatus), hash: &str) -> Self {
         Self {
             outcome: MiningOutcome::HashDup,
-            factor_id: Some(existing.id),
+            factor_id: Some(id),
             expr_hash: Some(hash.into()),
             detail: Value::Null,
             feedback: SanitizedOutcome::ExactDuplicate {
-                previous_status: existing.status.to_string(),
+                previous_status: status.to_string(),
             },
         }
     }
@@ -194,6 +160,7 @@ struct PendingCandidate {
     expr_toml: String,
     flipped_hash: Option<String>,
     evaluation: Option<Result<QualityEvaluation, LlmError>>,
+    conflicts: Vec<(i64, f64)>,
 }
 
 #[derive(Default)]
@@ -292,8 +259,7 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     fn accepted(&self) -> Result<Vec<FactorRecord>, LlmError> {
-        let query = ListFactorsQuery { status: Some(FactorStatus::Accepted), limit: usize::MAX, ..Default::default() };
-        Ok(self.factor_store.list_factors(&query)?.into_iter().map(|item| item.factor).collect())
+        Ok(self.factor_store.list_accepted_expressions()?)
     }
     fn avoid_list(&self) -> Result<Vec<SanitizedAvoidEntry>, LlmError> {
         Ok(self.factor_store.list_frequent_rejected_factors(self.config.llm.rejected_avoid_limit)?
@@ -358,7 +324,7 @@ impl<'a> MineOrchestrator<'a> {
                     low_coverage_fallback: gate2.low_coverage_fallback,
                 },
                 context: None, fingerprints: Vec::new(), accepted: self.accepted()?,
-                panels: HashMap::new(),
+                panels: HashMap::new(), hashes:HashMap::new(),round_ids:HashSet::new(),
             };
             let llm = &self.config.llm;
             let mut rounds: BTreeMap<_, RecordedRound> = BTreeMap::new();
@@ -463,6 +429,19 @@ impl<'a> MineOrchestrator<'a> {
                     staged.push((index, candidate, stage));
                     if failed { break; }
                 }
+                session.round_ids.clear();
+                let hashes: Vec<_> = staged.iter().filter_map(|(_, _, stage)| match stage {
+                    Ok(Precheck::Ready(pending)) => Some(pending.checked.expr_hash.as_str()),
+                    _ => None,
+                }).collect();
+                session.hashes = store.lookup_factor_hashes(&hashes)?;
+                for (_, _, stage) in &mut staged {
+                    if let Ok(Precheck::Ready(pending)) = stage
+                        && let Some(&existing) = session.hashes.get(&pending.checked.expr_hash)
+                    {
+                        *stage = Ok(Precheck::Rejected(RejectedCandidate::duplicate(existing, &pending.checked.expr_hash)));
+                    }
+                }
                 let survivors: Vec<_> = staged.iter_mut().filter_map(|(_, _, stage)| match stage {
                     Ok(Precheck::Ready(pending)) => Some(pending.as_mut()),
                     _ => None,
@@ -482,6 +461,13 @@ impl<'a> MineOrchestrator<'a> {
                         });
                         Ok::<(), LlmError>(())
                     }).err();
+                }
+                if context_error.is_none() {
+                    let pending: Vec<_> = staged.iter_mut().filter_map(|(_, _, stage)| match stage {
+                        Ok(Precheck::Ready(pending)) => Some(pending.as_mut()),
+                        _ => None,
+                    }).collect();
+                    timed(&mut round.timing.dedup_ms, || session.prepare_gate2(&mut self.engine, store, &self.config.gate2_dedup, pending))?;
                 }
                 for (index, candidate, stage) in staged {
                     if self.stop_flag.load(Ordering::Relaxed) { break; }
@@ -583,11 +569,8 @@ impl<'a> MineOrchestrator<'a> {
                 detail: json!(reasons), feedback: SanitizedOutcome::TooComplex { reasons },
             }));
         }
-        if let Some(existing) = self.factor_store.find_factor_by_hash(&checked.expr_hash)? {
-            return Ok(Precheck::Rejected(RejectedCandidate::duplicate(existing, &checked.expr_hash)));
-        }
         Ok(Precheck::Ready(Box::new(PendingCandidate {
-            spec, checked, expr_toml, flipped_hash: None, evaluation: None,
+            spec, checked, expr_toml, flipped_hash: None, evaluation: None, conflicts:vec![],
         })))
     }
 
@@ -628,12 +611,12 @@ impl<'a> MineOrchestrator<'a> {
         let audit_rejection = |rejected: RejectedCandidate| {
             audit(rejected.outcome, rejected.factor_id, rejected.expr_hash.as_deref(), rejected.detail, rejected.feedback)
         };
-        let PendingCandidate { checked, expr_toml, flipped_hash, evaluation, .. } = match stage {
+        let PendingCandidate { checked, expr_toml, flipped_hash, evaluation, mut conflicts, .. } = match stage {
             Precheck::Rejected(rejected) => return audit_rejection(rejected),
             Precheck::Ready(pending) => *pending,
         };
         for hash in std::iter::once(checked.expr_hash.as_str()).chain(flipped_hash.as_deref()) {
-            if let Some(existing) = store.find_factor_by_hash(hash)? {
+            if let Some(&existing) = session.hashes.get(hash) {
                 return audit_rejection(RejectedCandidate::duplicate(existing, hash));
             }
         }
@@ -643,73 +626,22 @@ impl<'a> MineOrchestrator<'a> {
         let mut conflict = None;
         let dedup_start = Instant::now();
         if let Some((panel, fp)) = &panel_and_fp {
-            session.sync_accepted(&mut self.engine, store, (fp.security_count, fp.sample_days))?;
-            let warmup_days = session.context.as_ref().expect("loaded context").0;
-            let cached: Vec<_> = session.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
-            let hits = coarse_screen(fp, &cached, gate2.max_abs_rank_corr, &session.fp)?;
-            let mut resolved = Vec::with_capacity(hits.len());
-            for hit in hits {
-                let old = session.accepted.iter().find(|r| r.id == hit.id).expect("cached accepted factor");
-                resolved.push((hit.id, FactorSpec::parse_toml(&old.expr_toml)?));
+            let added: Vec<_> = session.fingerprints.iter()
+                .filter(|(id, _)| session.round_ids.contains(id))
+                .map(|(id, fp)| (*id, fp)).collect();
+            if gate2.allow_replace || conflicts.is_empty() {
+                for hit in coarse_screen(fp, &added, gate2.max_abs_rank_corr, &session.fp)? {
+                    let corr = exact_rank_corr(hit.id, panel, &session.panels[&hit.id])?.abs_mean_rank_corr;
+                    if corr >= gate2.max_abs_rank_corr {
+                        conflicts.push((hit.id, corr));
+                        if !gate2.allow_replace { break; }
+                    }
+                }
             }
-            if !gate2.allow_replace {
-                for (id, spec) in &resolved {
-                    if let Some(other) = session.panels.get(id) {
-                        let corr = exact_rank_corr(*id, panel, other)?.abs_mean_rank_corr;
-                        if corr >= gate2.max_abs_rank_corr {
-                            conflict = Some((*id, corr, spec.clone()));
-                            break;
-                        }
-                    }
-                }
-                if conflict.is_none() && resolved.iter().any(|(id,_)| !session.panels.contains_key(id)) {
-                    let missing: Vec<_> = resolved.into_iter()
-                        .filter(|(id, _)| !session.panels.contains_key(id))
-                        .collect();
-                    let eval_cfg = &session.eval;
-                    let chunk_size = session.max_eval_concurrency.max(1);
-                    let ctx = prepare_batch(&mut self.engine, warmup_days, eval_cfg, missing.iter().map(|(_, spec)| spec))?;
-                    for chunk in missing.chunks(chunk_size) {
-                        let jobs: Vec<_> = chunk.iter().map(|(id, spec)| (*id, spec)).collect();
-                        let extracted = evaluate_batch(jobs, session.max_eval_concurrency, |(id, spec)| {
-                            (id, ctx.extract_neutralized_panel(spec, eval_cfg))
-                        });
-                        for ((id, spec), (_, other)) in chunk.iter().zip(extracted) {
-                            let other = other?;
-                            let corr = exact_rank_corr(*id, panel, &other)?.abs_mean_rank_corr;
-                            session.panels.insert(*id, other);
-                            if corr >= gate2.max_abs_rank_corr && conflict.is_none() {
-                                conflict = Some((*id, corr, spec.clone()));
-                            }
-                        }
-                        if conflict.is_some() {
-                            break;
-                        }
-                    }
-                }
-            } else {
-                let missing: Vec<_> = resolved.iter()
-                    .filter(|(id, _)| !session.panels.contains_key(id))
-                    .map(|(id, spec)| (*id, spec))
-                    .collect();
-                if !missing.is_empty() {
-                    let eval_cfg = &session.eval;
-                    let ctx = prepare_batch(&mut self.engine, warmup_days, eval_cfg, missing.iter().map(|(_, spec)| *spec))?;
-                    let extracted = evaluate_batch(missing, session.max_eval_concurrency, |(id, spec)| {
-                        (id, ctx.extract_neutralized_panel(spec, eval_cfg))
-                    });
-                    for (id, other) in extracted {
-                        session.panels.insert(id, other?);
-                    }
-                }
-                for (id, spec) in resolved {
-                    let other = session.panels.get(&id).expect("extracted panel");
-                    let corr = exact_rank_corr(id, panel, other)?.abs_mean_rank_corr;
-                    if corr >= gate2.max_abs_rank_corr
-                        && conflict.as_ref().is_none_or(|(_, best, _)| corr > *best)
-                    {
-                        conflict = Some((id, corr, spec));
-                    }
+            for (id, corr) in conflicts {
+                if session.panels.contains_key(&id) && conflict.as_ref().is_none_or(|(_, best, _)| corr > *best) {
+                    let old = session.accepted.iter().find(|r| r.id == id).expect("active conflict");
+                    conflict = Some((id, corr, FactorSpec::parse_toml(&old.expr_toml)?));
                 }
             }
         }
@@ -727,7 +659,7 @@ impl<'a> MineOrchestrator<'a> {
             Ok(record) => record,
             Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => {
                 let existing = store.get_factor(&existing_id.to_string())?;
-                return audit_rejection(RejectedCandidate::duplicate(existing, &expr_hash));
+                return audit_rejection(RejectedCandidate::duplicate((existing.id,existing.status), &expr_hash));
             }
             Err(error) => return Err(error.into()),
         };
@@ -738,10 +670,15 @@ impl<'a> MineOrchestrator<'a> {
             let accepted = accept_factor(store, id, candidate.name.as_deref())?;
             if let Some((old, _, _)) = &conflict {
                 set_status(store, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
+                session.round_ids.remove(old);
+                for (other, status) in session.hashes.values_mut() {
+                    if other == old { *status = FactorStatus::Rejected; }
+                }
                 session.accepted.retain(|r| r.id != *old);
                 session.fingerprints.retain(|(other, _)| other != old);
                 session.panels.remove(old);
             }
+            session.round_ids.insert(id);
             session.accepted.push(accepted);
             session.fingerprints.push((id, fp));
             session.panels.insert(id, panel);
@@ -757,6 +694,8 @@ impl<'a> MineOrchestrator<'a> {
             let detail = json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
             (Gate1Failed, detail, SanitizedOutcome::from_gate1(&verdict))
         };
+        let status = if session.round_ids.contains(&id) { FactorStatus::Accepted } else { FactorStatus::Rejected };
+        session.hashes.insert(created.expr_hash.clone(), (id, status));
         audit(outcome, Some(id), Some(&created.expr_hash), detail, feedback)
     }
 }
@@ -784,46 +723,154 @@ impl MiningSession {
         }
         let ctx = EvalContext::load(data, &self.eval, max_warmup)?;
         let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
-        let mut cached: std::collections::BTreeMap<_, _> = store
-            .list_accepted_fingerprints(&hash)?
-            .into_iter()
-            .collect();
         let expected = ctx.fingerprint_dimensions(&self.fp);
-        let mut results = Vec::with_capacity(specs.len());
-        let mut misses = Vec::new();
-        for (idx, (id, spec)) in specs.iter().enumerate() {
-            let fp = cached
-                .remove(id)
-                .filter(|fp| (fp.security_count, fp.sample_days) == expected);
-            if fp.is_none() {
-                misses.push((idx, *id, spec));
-            }
-            results.push(fp.map(|fp| (*id, fp)));
-        }
-        if !misses.is_empty() {
-            let ctx = prepare_batch(
-                data,
-                max_warmup,
-                &self.eval,
-                misses.iter().map(|(_, _, spec)| *spec),
-            )?;
-            let (eval, fp_cfg) = (&self.eval, &self.fp);
-            let computed = evaluate_batch(misses, self.max_eval_concurrency, |(idx, id, spec)| {
-                (idx, id, ctx.extract_fingerprint(spec, eval, fp_cfg))
-            });
-            for (idx, id, fp) in computed {
-                let fp = fp?;
-                store.upsert_fingerprint(id, &fp)?;
-                results[idx] = Some((id, fp));
-            }
-        }
-        self.fingerprints = results
-            .into_iter()
-            .map(|item| item.expect("filled fingerprint"))
-            .collect();
+        self.fingerprints =
+            self.history_fingerprints(data, store, &hash, expected, max_warmup, &specs)?;
         self.context = Some((max_warmup, hash));
         self.panels.clear();
         Ok(())
+    }
+
+    fn prepare_gate2(
+        &mut self,
+        data: &mut DataEngine,
+        store: &FactorStore,
+        gate: &Gate2Config,
+        pending: Vec<&mut PendingCandidate>,
+    ) -> Result<(), LlmError> {
+        let flipped: Vec<_> = pending
+            .iter()
+            .filter_map(|p| p.flipped_hash.as_deref())
+            .collect();
+        self.hashes.extend(store.lookup_factor_hashes(&flipped)?);
+        let mut candidates = Vec::new();
+        for candidate in pending {
+            if candidate
+                .flipped_hash
+                .as_ref()
+                .is_some_and(|hash| self.hashes.contains_key(hash))
+            {
+                continue;
+            }
+            if let Some(Ok((_, _, Some((panel, fp))))) = &candidate.evaluation {
+                candidates.push((panel, fp, &mut candidate.conflicts));
+            }
+        }
+        let Some((_, fp, _)) = candidates.first() else {
+            return Ok(());
+        };
+        self.sync_accepted(data, store, (fp.security_count, fp.sample_days))?;
+        let cached: Vec<_> = self.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
+        let mut needed = HashSet::new();
+        let mut plans = Vec::new();
+        for (panel, fp, conflicts) in candidates {
+            let hits = coarse_screen(fp, &cached, gate.max_abs_rank_corr, &self.fp)?;
+            let mut missing = Vec::new();
+            for hit in hits {
+                if let Some(other) = self.panels.get(&hit.id) {
+                    let corr = exact_rank_corr(hit.id, panel, other)?.abs_mean_rank_corr;
+                    if corr >= gate.max_abs_rank_corr {
+                        conflicts.push((hit.id, corr));
+                        if !gate.allow_replace {
+                            break;
+                        }
+                    }
+                } else {
+                    missing.push(hit.id);
+                }
+            }
+            if !missing.is_empty() && (gate.allow_replace || conflicts.is_empty()) {
+                needed.extend(missing.iter().copied());
+                plans.push((panel, missing, conflicts));
+            }
+        }
+        if needed.is_empty() {
+            return Ok(());
+        }
+        let specs = self
+            .accepted
+            .iter()
+            .filter(|r| needed.contains(&r.id))
+            .map(|r| FactorSpec::parse_toml(&r.expr_toml).map(|spec| (r.id, spec)))
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        let warmup = self.context.as_ref().expect("loaded context").0;
+        let ctx = prepare_batch(data, warmup, &self.eval, specs.values())?;
+        let workers = self.max_eval_concurrency.max(1);
+        for (panel, missing, conflicts) in plans {
+            for chunk in missing.chunks(workers) {
+                let jobs = chunk
+                    .iter()
+                    .copied()
+                    .filter(|id| !self.panels.contains_key(id))
+                    .collect();
+                let panels = evaluate_batch(jobs, workers, |id| {
+                    ctx.extract_neutralized_panel(&specs[&id], &self.eval)
+                        .map(|p| (id, p))
+                });
+                for result in panels {
+                    let (id, other) = result?;
+                    self.panels.insert(id, other);
+                }
+                for &id in chunk {
+                    let corr = exact_rank_corr(id, panel, &self.panels[&id])?.abs_mean_rank_corr;
+                    if corr >= gate.max_abs_rank_corr {
+                        conflicts.push((id, corr));
+                        if !gate.allow_replace {
+                            break;
+                        }
+                    }
+                }
+                if !gate.allow_replace && !conflicts.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn history_fingerprints(
+        &self,
+        data: &mut DataEngine,
+        store: &FactorStore,
+        hash: &str,
+        expected: (usize, usize),
+        warmup: usize,
+        specs: &[(i64, FactorSpec)],
+    ) -> Result<Vec<(i64, FactorFingerprint)>, LlmError> {
+        let mut cached: BTreeMap<_, _> = store
+            .list_accepted_fingerprints(hash)?
+            .into_iter()
+            .filter(|(_, fp)| (fp.security_count, fp.sample_days) == expected)
+            .collect();
+        let missing: Vec<_> = specs
+            .iter()
+            .filter(|(id, _)| !cached.contains_key(id))
+            .collect();
+        if !missing.is_empty() {
+            let ctx = prepare_batch(
+                data,
+                warmup,
+                &self.eval,
+                missing.iter().map(|(_, spec)| spec),
+            )?;
+            let computed = evaluate_batch(missing, self.max_eval_concurrency, |(id, spec)| {
+                ctx.extract_fingerprint(spec, &self.eval, &self.fp)
+                    .map(|fp| (*id, fp))
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+            store.upsert_fingerprints(
+                &computed
+                    .iter()
+                    .map(|(id, fp)| (*id, fp))
+                    .collect::<Vec<_>>(),
+            )?;
+            cached.extend(computed);
+        }
+        Ok(specs
+            .iter()
+            .map(|(id, _)| (*id, cached.remove(id).expect("prepared fingerprint")))
+            .collect())
     }
 
     fn sync_accepted(
@@ -832,16 +879,7 @@ impl MiningSession {
         store: &FactorStore,
         expected: (usize, usize),
     ) -> Result<(), LlmError> {
-        let query = ListFactorsQuery {
-            status: Some(FactorStatus::Accepted),
-            limit: usize::MAX,
-            ..Default::default()
-        };
-        let current: Vec<FactorRecord> = store
-            .list_factors(&query)?
-            .into_iter()
-            .map(|item| item.factor)
-            .collect();
+        let current = store.list_accepted_expressions()?;
         let known: HashSet<i64> = self.accepted.iter().map(|record| record.id).collect();
         let active: HashSet<i64> = current.iter().map(|record| record.id).collect();
         if known == active {
@@ -852,6 +890,7 @@ impl MiningSession {
         self.panels.retain(|id, _| active.contains(id));
 
         let mut added = Vec::new();
+        let mut specs = Vec::new();
         let mut max_new_warmup = 0;
         for record in current {
             if known.contains(&record.id) {
@@ -859,7 +898,8 @@ impl MiningSession {
             }
             let spec = FactorSpec::parse_toml(&record.expr_toml)?;
             max_new_warmup = max_new_warmup.max(check_factor(&spec)?.warmup_days);
-            added.push((record, spec));
+            specs.push((record.id, spec));
+            added.push(record);
         }
         if added.is_empty() {
             return Ok(());
@@ -867,48 +907,14 @@ impl MiningSession {
 
         let loaded_warmup = self.context.as_ref().map_or(0, |(loaded, _)| *loaded);
         if max_new_warmup > loaded_warmup {
-            self.accepted
-                .extend(added.into_iter().map(|(record, _)| record));
+            self.accepted.extend(added);
             return self.prepare(data, store, max_new_warmup);
         }
 
         let hash = &self.context.as_ref().expect("loaded context").1;
-        let mut cached: BTreeMap<_, _> = store
-            .list_accepted_fingerprints(hash)?
-            .into_iter()
-            .collect();
-        let missing: Vec<_> = added
-            .iter()
-            .filter(|(record, _)| {
-                !cached
-                    .get(&record.id)
-                    .is_some_and(|fp| (fp.security_count, fp.sample_days) == expected)
-            })
-            .map(|(_, spec)| spec)
-            .collect();
-        let ctx = if missing.is_empty() {
-            None
-        } else {
-            Some(prepare_batch(data, loaded_warmup, &self.eval, missing)?)
-        };
-        for (record, spec) in added {
-            let fp = match cached
-                .remove(&record.id)
-                .filter(|fp| (fp.security_count, fp.sample_days) == expected)
-            {
-                Some(fp) => fp,
-                None => {
-                    let fp = ctx
-                        .as_ref()
-                        .expect("prepared missing fingerprints")
-                        .extract_fingerprint(&spec, &self.eval, &self.fp)?;
-                    store.upsert_fingerprint(record.id, &fp)?;
-                    fp
-                }
-            };
-            self.fingerprints.push((record.id, fp));
-            self.accepted.push(record);
-        }
+        let fps = self.history_fingerprints(data, store, hash, expected, loaded_warmup, &specs)?;
+        self.accepted.extend(added);
+        self.fingerprints.extend(fps);
         Ok(())
     }
 }
@@ -951,26 +957,4 @@ fn accept_factor(
         }
     }
     set_status(store, id, FactorStatus::Accepted, None)
-}
-
-#[cfg(test)]
-mod batch_tests {
-    use super::*;
-
-    #[test]
-    fn worker_pool_bounds_threads_and_returns_results_in_job_order() {
-        let jobs: Vec<_> = (0..24).collect();
-        for max_concurrency in [1, 2] {
-            let threads = Mutex::new(HashSet::new());
-            let results = evaluate_batch(jobs.clone(), max_concurrency, |job| {
-                threads.lock().unwrap().insert(std::thread::current().id());
-                job * job
-            });
-            assert_eq!(
-                results,
-                jobs.iter().map(|job| job * job).collect::<Vec<_>>()
-            );
-            assert!((1..=max_concurrency).contains(&threads.into_inner().unwrap().len()));
-        }
-    }
 }

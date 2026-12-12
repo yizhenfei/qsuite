@@ -1,3 +1,5 @@
+mod batch;
+pub use batch::evaluate_batch;
 mod config;
 mod dedup;
 mod display_serde {

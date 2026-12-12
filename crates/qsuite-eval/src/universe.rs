@@ -6,9 +6,9 @@ use qsuite_core::{RiskStatus, TradeDate};
 use qsuite_core::{SecurityId, SecurityType, TradeStatus};
 pub(crate) use qsuite_data_engine::Restrictions;
 use qsuite_data_engine::{DataEngine, DataView};
-#[cfg(test)]
-use qsuite_factor::{BoolVal, MarketPanel, UniverseMask};
 use qsuite_factor::{CheckedFactor, FieldSet, MISSING_GROUP, evaluate_on_panel_with_timing};
+#[cfg(test)]
+use qsuite_factor::{MarketPanel, UniverseMask};
 use std::borrow::Cow;
 pub(crate) struct Observation<'a> {
     pub date: TradeDate,
@@ -141,41 +141,20 @@ impl<'a> EvalContext<'a> {
         let end = c.end.unwrap_or(latest);
         let stop = dates.partition_point(|&date| date <= end);
         let panel = MarketPanel {
-            loaded: Default::default(),
+            loaded: qsuite_factor::LoadedColumns {
+                numeric: [(qsuite_factor::BuiltinField::AdjClose, adj_close)].into(),
+                ..Default::default()
+            },
             eval_start_idx,
             dates: dates.clone(),
             securities,
             latest_trade_date: latest,
-            adj_close,
-            adj_high: vec![1.0; cells],
-            adj_low: vec![1.0; cells],
-            adj_volume: vec![1.0; cells],
             adj_factor: vec![1.0; cells],
-            adj_open: vec![1.0; cells],
-            adj_vwap: vec![1.0; cells],
-            amount: vec![1.0; cells],
-            cap: vec![1.0; cells],
-            circ_cap: vec![1.0; cells],
-            raw_close: vec![1.0; cells],
-            pre_close: vec![1.0; cells],
-            raw_open: vec![1.0; cells],
-            raw_low: vec![1.0; cells],
-            raw_high: vec![1.0; cells],
-            last_adj_close: vec![1.0; cells],
-            list_days: vec![60.0; cells],
             sector_group: vec![MISSING_GROUP; cells],
             industry_group: vec![MISSING_GROUP; cells],
             subindustry_group: vec![MISSING_GROUP; cells],
-            is_st: vec![BoolVal::False; cells],
-            bench_open: vec![1.0; dates.len()],
-            bench_close: vec![1.0; dates.len()],
-            bench_amount: vec![1.0; dates.len()],
             risk_status,
             trade_status: vec![Some(TradeStatus::Trading); cells],
-            volume: vec![1; cells],
-            has_price_limit: vec![BoolVal::False; cells],
-            limit_up: vec![1.0; cells],
-            limit_down: vec![1.0; cells],
         };
         let mode = c.mode().unwrap();
         let groups = match mode {

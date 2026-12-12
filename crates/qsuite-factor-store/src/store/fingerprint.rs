@@ -5,18 +5,16 @@ use std::io::{Read, Write};
 
 impl FactorStore {
     pub fn upsert_fingerprint(&self, factor_id: i64, fp: &FactorFingerprint) -> Result<()> {
-        if fp.sample_days.checked_mul(fp.security_count) != Some(fp.data.len()) {
-            return Err(FactorStoreError::InvalidInput(
-                "fingerprint dimensions do not match its data length".into(),
-            ));
-        }
-        let bytes = fp.data.iter().map(|&b| b as u8).collect::<Vec<u8>>();
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&bytes)?;
-        let blob = encoder.finish()?;
+        self.upsert_fingerprints(&[(factor_id, fp)])
+    }
 
-        self.open_rw()?.execute(
-            "INSERT INTO factor_fingerprints (
+    pub fn upsert_fingerprints(&self, batch: &[(i64, &FactorFingerprint)]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction()?;
+        let mut stmt=tx.prepare("INSERT INTO factor_fingerprints (
                 factor_id, fp_config_hash, data_latest_date, start_date, end_date, universe,
                 neutralize, sample_days, security_count, coverage_ratio, fingerprint_blob, created_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -29,8 +27,19 @@ impl FactorStore {
                 sample_days = excluded.sample_days,
                 security_count = excluded.security_count,
                 coverage_ratio = excluded.coverage_ratio,
-                fingerprint_blob = excluded.fingerprint_blob",
-            params![
+                fingerprint_blob = excluded.fingerprint_blob")?;
+        for &(factor_id, fp) in batch {
+            if fp.sample_days.checked_mul(fp.security_count) != Some(fp.data.len()) {
+                return Err(FactorStoreError::InvalidInput(
+                    "fingerprint dimensions do not match its data length".into(),
+                ));
+            }
+            let bytes = fp.data.iter().map(|&b| b as u8).collect::<Vec<u8>>();
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&bytes)?;
+            let blob = encoder.finish()?;
+
+            stmt.execute(params![
                 factor_id,
                 fp.fp_config_hash,
                 fp.data_latest_date.to_string(),
@@ -43,8 +52,10 @@ impl FactorStore {
                 fp.coverage_ratio,
                 blob,
                 now(),
-            ],
-        )?;
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
         Ok(())
     }
 

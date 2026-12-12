@@ -38,45 +38,19 @@ enum Data<'a> {
     Boolean(Cow<'a, [BoolVal]>),
 }
 impl<'a> Data<'a> {
-    fn field(
-        f: BuiltinField,
-        p: &'a MarketPanel,
-        datasets: &'a LoadedColumns,
-    ) -> Result<Self, FactorError> {
-        use BuiltinField::*;
+    fn field(f: BuiltinField, datasets: &'a LoadedColumns) -> Result<Self, FactorError> {
         let missing = || {
             FactorError::DataError(format!(
                 "field '{}' is not loaded in pruned dataset",
                 f.as_str()
             ))
         };
-        Ok(Self::Numeric(Cow::Borrowed(match f {
-            AdjOpen => &p.adj_open,
-            AdjHigh => &p.adj_high,
-            AdjLow => &p.adj_low,
-            AdjClose => &p.adj_close,
-            AdjVwap => &p.adj_vwap,
-            AdjVolume => &p.adj_volume,
-            Amount => &p.amount,
-            RawClose => &p.raw_close,
-            PreClose => &p.pre_close,
-            LimitUp => &p.limit_up,
-            LimitDown => &p.limit_down,
-            ListDays => &p.list_days,
-            BenchOpen => &p.bench_open,
-            BenchClose => &p.bench_close,
-            BenchAmount => &p.bench_amount,
-            Cap => &p.cap,
-            CircCap => &p.circ_cap,
-            IsSt => return Ok(Self::Boolean(Cow::Borrowed(&p.is_st))),
-            HasPriceLimit => return Ok(Self::Boolean(Cow::Borrowed(&p.has_price_limit))),
-            EvtForecastIsLoss => {
-                return Ok(Self::Boolean(Cow::Borrowed(
-                    datasets.forecast_is_loss.as_deref().ok_or_else(missing)?,
-                )));
-            }
-            field => datasets.numeric.get(&field).ok_or_else(missing)?,
-        })))
+        if let Some(values) = datasets.boolean.get(&f) {
+            return Ok(Self::Boolean(Cow::Borrowed(values)));
+        }
+        Ok(Self::Numeric(Cow::Borrowed(
+            datasets.numeric.get(&f).ok_or_else(missing)?,
+        )))
     }
     fn numbers(&self) -> &[f64] {
         match self {
@@ -414,7 +388,7 @@ fn evaluate_on_panel_from_with_timing(
                 v.push(value.number());
                 Data::Numeric(Cow::Owned(v))
             }
-            Instruction::Field(f) => Data::field(*f, panel, datasets)?,
+            Instruction::Field(f) => Data::field(*f, datasets)?,
             Instruction::Call(op, ids) => {
                 let call = Instant::now();
                 let inputs: Vec<_> = ids

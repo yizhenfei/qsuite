@@ -116,8 +116,13 @@ fn shared_context_matches_individual_reports() {
         FactorSpec::parse_toml("[params]\nk = 2\n[steps]\noutput = 'cs_rank(ts_delta(close, k))'")
             .unwrap();
     let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
-    let (context, timing) =
-        EvalContext::load_with_timing(&mut engine, &config, 3, Default::default()).unwrap();
+    let (context, timing) = EvalContext::load_with_timing(
+        &mut engine,
+        &config,
+        3,
+        qsuite_factor::FieldSet::from_factor(&fast).unwrap(),
+    )
+    .unwrap();
     assert_eq!(timing.panel_load.cols, 13);
     for (spec, warmup) in [(&fast, 0), (&slow, 3)] {
         let (individual, timing) = qsuite_eval::evaluate_factor_report_with_timing(
@@ -170,22 +175,15 @@ fn signal_matrix_matches_factor_report_and_checks_observation_shape() {
     let spec = FactorSpec::parse_toml("[steps]\noutput = 'ts_delta(close, 2)'").unwrap();
     let checked = check_factor(&spec).unwrap();
     let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
-    let context = EvalContext::load(&mut engine, &config, checked.warmup_days).unwrap();
+    let context = EvalContext::prepare(
+        &mut engine,
+        &config,
+        checked.warmup_days,
+        qsuite_factor::FieldSet::from_checked(&checked),
+    )
+    .unwrap();
     let panel = context.panel();
-    assert_eq!(
-        [
-            panel.raw_open.capacity(),
-            panel.raw_high.capacity(),
-            panel.raw_low.capacity(),
-            panel.last_adj_close.capacity(),
-            panel.volume.capacity()
-        ],
-        [0; 5],
-    );
-    assert_eq!(
-        panel.raw_close.len(),
-        panel.dates.len() * panel.securities.len()
-    );
+    assert_eq!(panel.loaded.numeric.len(), 1);
     let mask = context.mask();
     let first = panel.eval_start_idx;
     let history = evaluate_on_panel_from(&checked, panel, mask, 0).unwrap();
@@ -238,16 +236,19 @@ fn resolved_benchmark_supplies_close_and_amount_independently_of_membership() {
     let mut config = EvalConfig::new(dates[5]);
     config.universe = "000905.SH".parse().unwrap();
     let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
-    let linked_context = EvalContext::load(&mut engine, &config, 1).unwrap();
+    use qsuite_factor::BuiltinField::*;
+    let fields: qsuite_factor::FieldSet = [AdjClose, BenchClose, BenchAmount].into_iter().collect();
+    let linked_context = EvalContext::prepare(&mut engine, &config, 1, fields.clone()).unwrap();
     let mut overridden = config.clone();
     overridden.benchmark = Some("000300.SH".parse().unwrap());
     let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
-    let override_context = EvalContext::load(&mut engine, &overridden, 1).unwrap();
+    let override_context =
+        EvalContext::prepare(&mut engine, &overridden, 1, fields.clone()).unwrap();
     let mut wide = config.clone();
     wide.universe = "000300.SH".parse().unwrap();
     wide.benchmark = Some("000905.SH".parse().unwrap());
     let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
-    let wide_context = EvalContext::load(&mut engine, &wide, 1).unwrap();
+    let wide_context = EvalContext::prepare(&mut engine, &wide, 1, fields.clone()).unwrap();
 
     for field in ["bench_close", "bench_amount"] {
         let spec =

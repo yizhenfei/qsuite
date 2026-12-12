@@ -100,8 +100,15 @@ fn record(conn: &Connection, id: i64) -> Result<FactorRecord> {
     let mut parents = conn.prepare_cached(
         "SELECT parent_id FROM factor_parents WHERE child_id=?1 ORDER BY parent_id",
     )?;
+    let parent_ids = parents
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    record_from_row(r, parent_ids)
+}
+
+fn record_from_row(r: &rusqlite::Row<'_>, parent_ids: Vec<i64>) -> Result<FactorRecord> {
     Ok(FactorRecord {
-        id,
+        id: r.get("id")?,
         kind: parse_stored(r.get("kind")?)?,
         name: r.get("name")?,
         description: r.get("description")?,
@@ -112,9 +119,7 @@ fn record(conn: &Connection, id: i64) -> Result<FactorRecord> {
         source: parse_stored(r.get("source")?)?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
-        parent_ids: parents
-            .query_map([id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?,
+        parent_ids,
     })
 }
 fn parse_stored<T: std::str::FromStr>(value: String) -> Result<T>
@@ -157,6 +162,54 @@ fn check_hash(conn: &Connection, hash: &str) -> Result<()> {
     Ok(())
 }
 impl FactorStore {
+    pub fn lookup_factor_hashes(
+        &self,
+        hashes: &[&str],
+    ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
+        let mut found = std::collections::HashMap::new();
+        if hashes.is_empty() {
+            return Ok(found);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(found);
+        };
+        for chunk in hashes.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT expr_hash,id,status FROM factors WHERE expr_hash IN ({placeholders})"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            while let Some(row) = rows.next()? {
+                found.insert(row.get(0)?, (row.get(1)?, parse_stored(row.get(2)?)?));
+            }
+        }
+        Ok(found)
+    }
+    pub fn list_accepted_expressions(&self) -> Result<Vec<FactorRecord>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT f.*,p.parent_id FROM factors f LEFT JOIN factor_parents p ON p.child_id=f.id
+            WHERE f.status='accepted' AND f.kind='expr' ORDER BY f.id,p.parent_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut records = Vec::<FactorRecord>::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get("id")?;
+            if records.last().is_none_or(|r| r.id != id) {
+                records.push(record_from_row(row, Vec::new())?);
+            }
+            if let Some(parent) = row.get::<_, Option<i64>>("parent_id")? {
+                records
+                    .last_mut()
+                    .expect("current record")
+                    .parent_ids
+                    .push(parent);
+            }
+        }
+        Ok(records)
+    }
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self::with_config(path, &SqliteConfig::default())
     }

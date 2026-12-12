@@ -1110,7 +1110,15 @@ fn negated_signal_reuse_matches_factor_evaluation_bit_for_bit() {
     config.param_overrides = vec![("window".into(), "3".into())];
     config.quantiles = true;
     let mut engine = qsuite_data_engine::DataEngine::new(fixture.data.clone());
-    let ctx = EvalContext::load(&mut engine, &config, 3).unwrap();
+    let ctx = EvalContext::prepare(
+        &mut engine,
+        &config,
+        3,
+        [qsuite_factor::BuiltinField::AdjClose]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
     let source = "[params]\nwindow = 2\n[steps]\noutput = 'ts_delta(close, window)'";
     let spec = FactorSpec::parse_toml(source).unwrap();
     let negated = FactorSpec::parse_toml(&negate_factor_toml(source).unwrap()).unwrap();

@@ -13,9 +13,9 @@ pub use error::DataEngineError;
 use grid::{Base, load_panel_and_mask};
 pub use panel::PanelLoadTiming;
 use qsuite_core::{SecurityId, TradeDate};
-use qsuite_factor::{BuiltinField, FieldSet, MarketPanel, PanelView, UniverseMask};
+use qsuite_factor::{FieldSet, MarketPanel, PanelView, UniverseMask};
 use qsuite_store::DataStore;
-use simulation::{QuoteInputs, build_sim};
+use simulation::build_sim;
 use std::time::Instant;
 use timing::dur_us;
 pub use timing::{ContextLoadTiming, PanelLoadTimingSummary};
@@ -159,7 +159,6 @@ impl DataView {
 
 struct Resident {
     view: DataView,
-    raw: Vec<QuoteInputs>,
     has_industry: bool,
     has_active_constituents: bool,
     lookback: usize,
@@ -203,13 +202,13 @@ impl DataEngine {
         if !same {
             self.resident = None;
             let Base {
-                mut panel,
+                panel,
                 mask,
                 has_industry,
                 has_active_constituents,
             } = load_panel_and_mask(&self.store, c, manifest, &mut timing)?;
             let start = panel.dates.partition_point(|date| *date < c.eval_start);
-            let raw = QuoteInputs::take(&mut panel);
+
             let view = DataView {
                 latest: panel.latest_trade_date,
                 eval_dates: panel.dates[start..].to_vec(),
@@ -235,7 +234,6 @@ impl DataEngine {
             };
             self.resident = Some(Resident {
                 view,
-                raw,
                 has_industry,
                 has_active_constituents,
                 lookback: c.lookback(),
@@ -243,26 +241,21 @@ impl DataEngine {
         }
         let Resident {
             view,
-            raw,
             has_industry,
             has_active_constituents,
             ..
         } = self.resident.as_mut().expect("prepared base");
         view.end = c.eval_end;
-        let requested = c.fields.tushare_fields();
         let columns = &mut view.panel.loaded;
-        columns.numeric.retain(|field, _| requested.contains(field));
-        let loss = BuiltinField::EvtForecastIsLoss;
-        if !requested.contains(&loss) {
-            columns.forecast_is_loss = None;
-        }
+        columns.numeric.retain(|field, _| c.fields.contains(field));
+        columns.boolean.retain(|field, _| c.fields.contains(field));
         let current = columns
             .numeric
             .keys()
+            .chain(columns.boolean.keys())
             .copied()
-            .chain(columns.forecast_is_loss.as_ref().map(|_| loss))
             .collect();
-        let missing = requested.difference(&current);
+        let missing = c.fields.difference(&current);
         let rebuild = view.sim_context != c.sim_context;
         if rebuild {
             view.sim_context = None;
@@ -275,15 +268,15 @@ impl DataEngine {
             view.first = 0;
         }
         if !missing.is_empty() {
-            let new = panel::tushare::load_tushare_columns(
+            let new = panel::load_columns(
                 &self.store,
                 &view.panel,
-                missing.iter().copied(),
+                view.benchmark,
+                &missing,
+                &mut timing.panel_load,
             )?;
             view.panel.loaded.numeric.extend(new.numeric);
-            if new.forecast_is_loss.is_some() {
-                view.panel.loaded.forecast_is_loss = new.forecast_is_loss;
-            }
+            view.panel.loaded.boolean.extend(new.boolean);
         }
         if rebuild && let Some(sim) = c.sim_context {
             if !*has_active_constituents {
@@ -297,7 +290,7 @@ impl DataEngine {
                     "security_industry missing from manifest".into(),
                 ));
             }
-            build_sim(view, raw, sim, &mut timing)?;
+            build_sim(view, &self.store, sim, &mut timing)?;
         }
         timing.total_us = dur_us(started.elapsed());
         view.load_timing = timing;

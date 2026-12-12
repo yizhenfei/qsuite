@@ -1,8 +1,22 @@
-use super::panel::{PanelFilter, load_filtered_with_timing, tushare::load_tushare_columns};
+use super::panel::{PanelFilter, load_filtered_with_timing};
 use qsuite_core::*;
 use qsuite_factor::*;
 use qsuite_store::DataStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn load_test_columns(
+    store: &DataStore,
+    panel: &MarketPanel,
+    fields: impl IntoIterator<Item = BuiltinField>,
+) -> Result<LoadedColumns, super::DataEngineError> {
+    super::panel::load_columns(
+        store,
+        panel,
+        DEFAULT_BENCHMARK_INDEX.parse()?,
+        &fields.into_iter().collect(),
+        &mut Default::default(),
+    )
+}
 
 fn formula(expr: &str) -> FactorSpec {
     FactorSpec::parse_toml(&format!("[steps]\noutput = '{expr}'")).unwrap()
@@ -192,8 +206,13 @@ fn market_panel_and_point_in_time_returns() {
     assert_eq!(p.sector_group, vec![MISSING_GROUP; dates.len() * 3]);
     assert_eq!(p.industry_group, vec![MISSING_GROUP; dates.len() * 3]);
     assert_eq!(p.subindustry_group, vec![MISSING_GROUP; dates.len() * 3]);
-    assert!(p.cap.iter().chain(&p.circ_cap).all(|value| value.is_nan()));
-    assert!(p.bench_close[5].is_nan());
+    assert!(
+        p.loaded.numeric[&BuiltinField::Cap]
+            .iter()
+            .chain(&p.loaded.numeric[&BuiltinField::CircCap])
+            .all(|value| value.is_nan())
+    );
+    assert!(p.loaded.numeric[&BuiltinField::BenchClose][5].is_nan());
     let col = |id| {
         p.securities
             .iter()
@@ -202,12 +221,13 @@ fn market_panel_and_point_in_time_returns() {
     };
     let a = col(ids[0]);
     let b = col(ids[1]);
-    assert_eq!(p.adj_volume[6 + a].to_bits(), 50_f64.to_bits());
-    assert!(p.adj_close[9 + b].is_nan());
-    assert!(p.limit_up[a].is_nan());
-    assert_eq!(p.is_st[9 + b], BoolVal::True);
-    assert_eq!(p.last_adj_close[9 + b].to_bits(), 20_f64.to_bits());
-    assert_eq!(p.last_adj_close[15 + b].to_bits(), 20_f64.to_bits());
+    assert_eq!(
+        p.loaded.numeric[&BuiltinField::AdjVolume][6 + a].to_bits(),
+        50_f64.to_bits()
+    );
+    assert!(p.loaded.numeric[&BuiltinField::AdjClose][9 + b].is_nan());
+    assert!(p.loaded.numeric[&BuiltinField::LimitUp][a].is_nan());
+    assert_eq!(p.loaded.boolean[&BuiltinField::IsSt][9 + b], BoolVal::True);
     assert_eq!(p.trade_status[15 + b], None);
     let output = evaluate_on_panel_from(
         &check_factor(&formula("ts_ret(close,1)")).unwrap(),
@@ -337,9 +357,18 @@ fn filtered_market_panel_preserves_selected_columns() {
     assert_eq!(timing.daily_bar_rows, 16);
 
     for (actual, expected) in [
-        (&filtered.bench_open, &unfiltered.bench_open),
-        (&filtered.bench_close, &unfiltered.bench_close),
-        (&filtered.bench_amount, &unfiltered.bench_amount),
+        (
+            &filtered.loaded.numeric[&BuiltinField::BenchOpen],
+            &unfiltered.loaded.numeric[&BuiltinField::BenchOpen],
+        ),
+        (
+            &filtered.loaded.numeric[&BuiltinField::BenchClose],
+            &unfiltered.loaded.numeric[&BuiltinField::BenchClose],
+        ),
+        (
+            &filtered.loaded.numeric[&BuiltinField::BenchAmount],
+            &unfiltered.loaded.numeric[&BuiltinField::BenchAmount],
+        ),
     ] {
         assert!(
             actual
@@ -367,30 +396,25 @@ fn filtered_market_panel_preserves_selected_columns() {
             )+
         };
     }
-    assert_cells!(
-        adj_open.to_bits(),
-        adj_high.to_bits(),
-        adj_low.to_bits(),
-        adj_close.to_bits(),
-        adj_vwap.to_bits(),
-        adj_volume.to_bits(),
-        adj_factor.to_bits(),
-        amount.to_bits(),
-        raw_open.to_bits(),
-        raw_high.to_bits(),
-        raw_low.to_bits(),
-        raw_close.to_bits(),
-        pre_close.to_bits(),
-        limit_up.to_bits(),
-        limit_down.to_bits(),
-        list_days.to_bits(),
-        last_adj_close.to_bits(),
-        volume,
-        trade_status,
-        risk_status,
-        has_price_limit,
-        is_st,
-    );
+    assert_cells!(adj_factor.to_bits(), trade_status, risk_status);
+    for row in 0..timing.rows {
+        for (col, &original) in columns.iter().enumerate() {
+            let k = row * timing.cols + col;
+            let old = row * unfiltered_cols + original;
+            for (field, values) in &filtered.loaded.numeric {
+                if values.len() != timing.rows {
+                    assert_eq!(
+                        values[k].to_bits(),
+                        unfiltered.loaded.numeric[field][old].to_bits(),
+                        "{field:?}"
+                    );
+                }
+            }
+            for (field, values) in &filtered.loaded.boolean {
+                assert_eq!(values[k], unfiltered.loaded.boolean[field][old]);
+            }
+        }
+    }
 }
 
 #[test]
@@ -602,9 +626,26 @@ fn ts_regbeta_if_broadcasts_benchmark_inputs() {
     let dates = &fixture.dates;
     let mut panel = load(&fixture.store, dates[0], dates[2], 0, None).unwrap();
     let width = panel.securities.len();
-    panel.bench_close.copy_from_slice(&[1., 3., 9.]);
-    panel.bench_open.fill(4.);
-    for (row, value) in panel.list_days.chunks_exact_mut(width).zip([5., 9., 100.]) {
+    panel
+        .loaded
+        .numeric
+        .get_mut(&BuiltinField::BenchClose)
+        .unwrap()
+        .copy_from_slice(&[1., 3., 9.]);
+    panel
+        .loaded
+        .numeric
+        .get_mut(&BuiltinField::BenchOpen)
+        .unwrap()
+        .fill(4.);
+    for (row, value) in panel
+        .loaded
+        .numeric
+        .get_mut(&BuiltinField::ListDays)
+        .unwrap()
+        .chunks_exact_mut(width)
+        .zip([5., 9., 100.])
+    {
         row.fill(value);
     }
     let checked = check_factor(&formula(
@@ -731,11 +772,14 @@ fn benchmark_open_loads_index_open_and_preserves_missing_dates() {
     let fixture = market_fixture();
     let dates = &fixture.dates;
     let panel = load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
-    for (&open, &close) in panel.bench_open[..5].iter().zip(&panel.bench_close[..5]) {
+    for (&open, &close) in panel.loaded.numeric[&BuiltinField::BenchOpen][..5]
+        .iter()
+        .zip(&panel.loaded.numeric[&BuiltinField::BenchClose][..5])
+    {
         assert_eq!(open.to_bits(), 8_f64.to_bits());
         assert_eq!(close.to_bits(), 10_f64.to_bits());
     }
-    assert!(panel.bench_open[5].is_nan());
+    assert!(panel.loaded.numeric[&BuiltinField::BenchOpen][5].is_nan());
 }
 
 fn tushare_values(
@@ -748,10 +792,13 @@ fn tushare_values(
         &check_factor(&formula(expr)).unwrap(),
         panel,
         &UniverseMask::all_trading(panel),
-        &load_tushare_columns(
+        &load_test_columns(
             store,
             panel,
-            required_tushare_fields(&formula(expr)).unwrap(),
+            FieldSet::from_factor(&formula(expr))
+                .unwrap()
+                .iter()
+                .copied(),
         )
         .unwrap(),
     )
@@ -773,8 +820,7 @@ fn pruned_dataset_reports_unloaded_numeric_and_boolean_fields() {
     let fixture = market_fixture();
     let panel = load(&fixture.store, fixture.dates[0], fixture.dates[5], 0, None).unwrap();
     let mask = UniverseMask::all_trading(&panel);
-    let loaded =
-        load_tushare_columns(&fixture.store, &panel, [BuiltinField::MarginBalance]).unwrap();
+    let loaded = load_test_columns(&fixture.store, &panel, [BuiltinField::MarginBalance]).unwrap();
     for (field, expression) in [
         (BuiltinField::FreeCap, "free_cap"),
         (
@@ -813,7 +859,7 @@ fn tushare_fields_are_nan_when_optional_tables_are_absent() {
             &checked,
             &panel,
             &mask,
-            &load_tushare_columns(&fixture.store, &panel, [*field]).unwrap(),
+            &load_test_columns(&fixture.store, &panel, [*field]).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -1020,6 +1066,21 @@ fn tushare_daily_fields_load_on_demand_and_use_existing_volume_adjustment() {
             .into(),
         )
         .unwrap();
+    let mut engine = super::DataEngine::new(fixture.store.clone());
+    let view = engine
+        .prepare(&request(&fixture, [BuiltinField::FreeCap]))
+        .unwrap();
+    assert_eq!(view.panel.loaded.numeric.len(), 1);
+    let k = view.dates().binary_search(&dates[2]).unwrap() * view.securities().len()
+        + view
+            .securities()
+            .iter()
+            .position(|s| s.security_id == id)
+            .unwrap();
+    assert_eq!(
+        view.panel.loaded.numeric[&BuiltinField::FreeCap][k].to_bits(),
+        12000_f64.to_bits()
+    );
     let daily_path = &manifest.tables.daily_basic.unwrap().partitions[0].path;
     let margin = MarginTrading {
         security_id: id,
@@ -1124,7 +1185,7 @@ fn tushare_daily_fields_load_on_demand_and_use_existing_volume_adjustment() {
         BuiltinField::MfMainNetVol,
         BuiltinField::MfNetVol,
     ];
-    let loaded = load_tushare_columns(&fixture.store, &panel, fields).unwrap();
+    let loaded = load_test_columns(&fixture.store, &panel, fields).unwrap();
     let col = panel
         .securities
         .iter()
@@ -1502,7 +1563,7 @@ fn etf_share_matches_exact_dates_and_uses_volume_adjustment() {
         .publish_fund_share(&[(2022, shares.into())].into())
         .unwrap();
     let panel = load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
-    let loaded = load_tushare_columns(&fixture.store, &panel, [BuiltinField::EtfShare]).unwrap();
+    let loaded = load_test_columns(&fixture.store, &panel, [BuiltinField::EtfShare]).unwrap();
     let col = panel
         .securities
         .iter()
@@ -1634,16 +1695,27 @@ fn prepare_drops_before_loading_and_reuses_surviving_columns() {
         .root()
         .join(&manifest.tables.margin_trading.unwrap().partitions[0].path);
     let mut engine = super::DataEngine::new(f.store.clone());
-    let mut req = request(&f, [FreeCap, EvtForecastIsLoss]);
+    let mut req = request(
+        &f,
+        [
+            BuiltinField::AdjClose,
+            BuiltinField::AdjHigh,
+            FreeCap,
+            EvtForecastIsLoss,
+        ],
+    );
     let view = engine.prepare(&req).unwrap();
-    let base = view.panel.adj_close.as_ptr();
+    let base = view.panel.loaded.numeric[&BuiltinField::AdjClose].as_ptr();
     let keep = view.panel.loaded.numeric[&FreeCap].as_ptr();
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
-    req.fields = [FreeCap, MarginBalance].into_iter().collect();
+    req.fields = [BuiltinField::AdjClose, FreeCap, MarginBalance]
+        .into_iter()
+        .collect();
     assert!(engine.prepare(&req).is_err());
     let resident = &engine.resident.as_ref().unwrap().view.panel.loaded;
-    assert!(resident.forecast_is_loss.is_none());
+    assert!(resident.boolean.is_empty());
+    assert!(!resident.numeric.contains_key(&BuiltinField::AdjHigh));
     assert_eq!(resident.numeric[&FreeCap].as_ptr(), keep);
     std::fs::write(&path, bytes).unwrap();
     let view = engine.prepare(&req).unwrap();
@@ -1651,12 +1723,30 @@ fn prepare_drops_before_loading_and_reuses_surviving_columns() {
     assert_eq!(margin[2].to_bits(), 900_f64.to_bits());
     let address = margin.as_ptr();
     std::fs::remove_file(path).unwrap();
-    req.fields = [MarginBalance, EvtForecastIsLoss].into_iter().collect();
+    std::fs::remove_file(
+        f.store.root().join(
+            &f.store
+                .read_manifest()
+                .unwrap()
+                .tables
+                .daily_bar
+                .unwrap()
+                .partitions[0]
+                .path,
+        ),
+    )
+    .unwrap();
+    req.fields = [BuiltinField::AdjClose, MarginBalance, EvtForecastIsLoss]
+        .into_iter()
+        .collect();
     let view = engine.prepare(&req).unwrap();
-    assert_eq!(base, view.panel.adj_close.as_ptr());
+    assert_eq!(
+        base,
+        view.panel.loaded.numeric[&BuiltinField::AdjClose].as_ptr()
+    );
     assert_eq!(address, view.panel.loaded.numeric[&MarginBalance].as_ptr());
     assert!(!view.panel.loaded.numeric.contains_key(&FreeCap));
-    assert!(view.panel.loaded.forecast_is_loss.is_some());
+    assert!(view.panel.loaded.boolean.contains_key(&EvtForecastIsLoss));
     let checked = check_factor(&formula("free_cap")).unwrap();
     assert_eq!(
         evaluate_on_panel(&checked, view.panel_view(), view.mask()).unwrap_err(),
@@ -1678,7 +1768,7 @@ fn simulation_can_be_added_reused_and_removed_on_a_resident_grid() {
     let f = market_fixture();
     let mut engine = super::DataEngine::new(f.store.clone());
     let mut req = request(&f, []);
-    let base = engine.prepare(&req).unwrap().panel.adj_close.as_ptr();
+    let base = engine.prepare(&req).unwrap().panel.adj_factor.as_ptr();
     req.sim_context = Some(super::SimContextRequest {
         neutralize: super::NeutralizeMode::Market,
         exec_price: super::ExecPriceMode::Open,
@@ -1686,7 +1776,7 @@ fn simulation_can_be_added_reused_and_removed_on_a_resident_grid() {
         history_days: Some(0),
     });
     let v = engine.prepare(&req).unwrap();
-    assert_eq!(v.panel.adj_close.as_ptr(), base);
+    assert_eq!(v.panel.adj_factor.as_ptr(), base);
     assert_eq!(v.prices.len(), 5);
     assert_eq!(v.price_history.len(), 12);
     let buffers = (v.prices.as_ptr(), v.limits.as_ptr(), v.obs_groups.as_ptr());
@@ -1739,21 +1829,32 @@ fn execution_history_matches_raw_panel_quotes_bit_for_bit() {
         });
         let v = engine.prepare(&req).unwrap();
         let n = v.securities().len();
-        let expected: Vec<_> = (0..reference.volume.len())
+        assert!(v.panel.loaded.numeric.is_empty() && v.panel.loaded.boolean.is_empty());
+        let mut last = vec![f64::NAN; n];
+        let expected: Vec<_> = (0..reference.adj_factor.len())
             .map(|k| {
                 if reference.trade_status[k] != Some(TradeStatus::Trading)
-                    || reference.volume[k] == 0
+                    || reference.loaded.numeric[&BuiltinField::AdjVolume][k] <= 0.0
                 {
-                    reference.last_adj_close[k]
+                    last[k % n]
                 } else {
+                    last[k % n] = reference.loaded.numeric[&BuiltinField::AdjClose][k];
                     match mode {
-                        ExecPriceMode::Open => reference.adj_open[k],
-                        ExecPriceMode::Vwap => reference.adj_vwap[k],
+                        ExecPriceMode::Open => reference.loaded.numeric[&BuiltinField::AdjOpen][k],
+                        ExecPriceMode::Vwap => reference.loaded.numeric[&BuiltinField::AdjVwap][k],
                     }
                 }
             })
             .map(f64::to_bits)
             .collect();
+        let second = v
+            .securities()
+            .iter()
+            .position(|s| s.security_id == f.ids[1])
+            .unwrap();
+        assert_eq!(v.initial_price_history[second], Some((2, 1)));
+        assert_eq!(v.prices[0][second].to_bits(), 20_f64.to_bits());
+        assert_eq!(v.prices[2][second].to_bits(), 20_f64.to_bits());
         assert_eq!(
             v.price_history
                 .iter()
@@ -1770,4 +1871,85 @@ fn execution_history_matches_raw_panel_quotes_bit_for_bit() {
             expected[3 * n..]
         );
     }
+}
+
+#[test]
+fn undeclared_base_fields_are_errors() {
+    let f = market_fixture();
+    let mut engine = super::DataEngine::new(f.store.clone());
+    let view = engine
+        .prepare(&request(&f, [BuiltinField::AdjClose]))
+        .unwrap();
+    for (name, expr) in [
+        ("high", "high"),
+        ("vwap", "vwap"),
+        ("cap", "cap"),
+        ("is_st", "where(is_st,1.0,0.0)"),
+    ] {
+        let checked = check_factor(&formula(expr)).unwrap();
+        assert_eq!(
+            evaluate_on_panel(&checked, view.panel_view(), view.mask()).unwrap_err(),
+            FactorError::DataError(format!("field '{name}' is not loaded in pruned dataset"))
+        );
+    }
+}
+
+#[test]
+fn open_context_and_close_feature_do_not_read_vwap_inputs() {
+    use super::{DataEngine, ExecPriceMode, NeutralizeMode, SimContextRequest};
+    let f = market_fixture();
+    let mut manifest = f.store.read_manifest().unwrap();
+    let part = &mut manifest.tables.daily_bar.as_mut().unwrap().partitions[0];
+    let path = f.store.root().join(&part.path);
+    let batch = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        std::fs::File::open(&path).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap();
+    let keep: Vec<_> = batch
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, field)| {
+            (!matches!(
+                field.name().as_str(),
+                "high" | "low" | "amount" | "pre_close"
+            ))
+            .then_some(i)
+        })
+        .collect();
+    let projected = batch.project(&keep).unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        projected.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(&projected).unwrap();
+    writer.close().unwrap();
+    (part.byte_size, part.sha256) = qsuite_store::hash_and_size_file(&path).unwrap();
+    std::fs::write(
+        f.store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let mut engine = DataEngine::new(f.store.clone());
+    let mut req = request(&f, [BuiltinField::AdjClose]);
+    req.sim_context = Some(SimContextRequest {
+        neutralize: NeutralizeMode::Market,
+        exec_price: ExecPriceMode::Open,
+        decay: 1,
+        history_days: None,
+    });
+    let view = engine.prepare(&req).unwrap();
+    assert_eq!(view.panel.loaded.numeric.len(), 1);
+    req.fields.insert(BuiltinField::AdjHigh);
+    assert!(
+        matches!(engine.prepare(&req),Err(super::DataEngineError::DataError(msg)) if msg.contains("missing column 'high'"))
+    );
 }

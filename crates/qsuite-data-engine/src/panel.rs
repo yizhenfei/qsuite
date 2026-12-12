@@ -1,6 +1,6 @@
 use crate::DataEngineError;
 use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradeStatus};
-use qsuite_factor::{BoolVal, MISSING_GROUP, MarketPanel};
+use qsuite_factor::{BoolVal, BuiltinField, FieldSet, LoadedColumns, MISSING_GROUP, MarketPanel};
 use qsuite_store::DataStore;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -57,15 +57,27 @@ pub fn load_filtered_with_timing(
     let load = start.saturating_sub(warmup_days);
     let dates = calendar.dates()[load..end].to_vec();
     let securities = store.read_security_info()?;
-    build(
+    let (mut panel, timing) = build(
         store,
         dates,
         start - load,
         latest_trade_date,
         securities,
-        benchmark_id.unwrap_or(qsuite_factor::DEFAULT_BENCHMARK_INDEX.parse()?),
         filter,
-    )
+    )?;
+    let fields = BuiltinField::ALL
+        .iter()
+        .copied()
+        .filter(|f| f.dataset().is_none())
+        .collect();
+    panel.loaded = load_columns(
+        store,
+        &panel,
+        benchmark_id.unwrap_or(qsuite_factor::DEFAULT_BENCHMARK_INDEX.parse()?),
+        &fields,
+        &mut Default::default(),
+    )?;
+    Ok((panel, timing))
 }
 pub(super) fn build(
     store: &DataStore,
@@ -73,7 +85,6 @@ pub(super) fn build(
     eval_start_idx: usize,
     latest_trade_date: TradeDate,
     mut securities: Vec<qsuite_core::SecurityInfo>,
-    benchmark: SecurityId,
     filter: &PanelFilter<'_>,
 ) -> Result<(MarketPanel, PanelLoadTiming), DataEngineError> {
     let started = Instant::now();
@@ -95,36 +106,12 @@ pub(super) fn build(
         securities,
         eval_start_idx,
         latest_trade_date,
-        adj_open: vec![f64::NAN; cells],
-        adj_high: vec![f64::NAN; cells],
-        adj_low: vec![f64::NAN; cells],
-        adj_close: vec![f64::NAN; cells],
-        adj_vwap: vec![f64::NAN; cells],
-        adj_volume: vec![f64::NAN; cells],
         adj_factor: vec![1.0; cells],
-        amount: vec![f64::NAN; cells],
-        cap: vec![f64::NAN; cells],
-        circ_cap: vec![f64::NAN; cells],
-        raw_open: vec![f64::NAN; cells],
-        raw_high: vec![f64::NAN; cells],
-        raw_low: vec![f64::NAN; cells],
-        raw_close: vec![f64::NAN; cells],
-        pre_close: vec![f64::NAN; cells],
-        limit_up: vec![f64::NAN; cells],
-        limit_down: vec![f64::NAN; cells],
-        list_days: vec![f64::NAN; cells],
-        last_adj_close: vec![f64::NAN; cells],
-        volume: vec![0; cells],
         trade_status: vec![None; cells],
         risk_status: vec![None; cells],
         sector_group: vec![MISSING_GROUP; cells],
         industry_group: vec![MISSING_GROUP; cells],
         subindustry_group: vec![MISSING_GROUP; cells],
-        has_price_limit: vec![BoolVal::Missing; cells],
-        is_st: vec![BoolVal::Missing; cells],
-        bench_open: vec![f64::NAN; rows],
-        bench_close: vec![f64::NAN; rows],
-        bench_amount: vec![f64::NAN; rows],
     };
 
     let mut timing = PanelLoadTiming {
@@ -133,12 +120,12 @@ pub(super) fn build(
         cols: panel.securities.len(),
         ..Default::default()
     };
-    math::populate(&mut panel, store, benchmark, &mut timing)?;
+    math::populate(&mut panel, store, &mut timing)?;
     timing.total = started.elapsed();
     Ok((panel, timing))
 }
 mod math {
-    #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
+    #![allow(clippy::float_arithmetic)]
     use super::*;
     use qsuite_core::{ADJ_FACTOR_SCALE, CorporateAction, Decimal, PRICE_SCALE, to_scaled_i64};
     use qsuite_store::StoreError;
@@ -171,7 +158,6 @@ mod math {
     pub(super) fn populate(
         p: &mut MarketPanel,
         store: &DataStore,
-        benchmark: SecurityId,
         timing: &mut PanelLoadTiming,
     ) -> Result<(), DataEngineError> {
         let stage = Instant::now();
@@ -186,98 +172,25 @@ mod math {
 
         let stage = Instant::now();
         let cols = p.securities.len();
-        let columns = p
-            .securities
-            .iter()
-            .enumerate()
-            .map(|(col, s)| {
-                (
-                    s.security_id.to_string(),
-                    (
-                        col,
-                        s.list_date.days_since_epoch(),
-                        s.delist_date.map(TradeDate::days_since_epoch),
-                    ),
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let first = p.dates[0];
-        let last = p.dates[p.dates.len() - 1];
-        let first_day = first.days_since_epoch();
-        let last_day = last.days_since_epoch();
-        if p.dates.len() > u32::MAX as usize {
-            return Err(DataEngineError::DataError(
-                "panel date index overflow".into(),
-            ));
-        }
-        let mut rows = vec![u32::MAX; (last_day - first_day) as usize + 1];
-        for (row, date) in p.dates.iter().enumerate() {
-            rows[(date.days_since_epoch() - first_day) as usize] = row as u32;
-        }
-        timing.daily_bar_rows = store.scan_daily_bar_range(first.year(), last.year(), |batch| {
-            for i in 0..batch.num_rows() {
-                let Some(&(col, listed, delisted)) = columns.get(batch.security_id(i)) else {
-                    continue;
-                };
-                let day = batch.trade_date_days(i);
-                if day < first_day
-                    || day > last_day
-                    || day < listed
-                    || delisted.is_some_and(|end| day >= end)
-                {
-                    continue;
+        let mut count = 0;
+        visit(
+            store,
+            &p.dates,
+            &p.securities,
+            &["trade_status", "risk_status"],
+            |batch, rows| {
+                count += batch.num_rows();
+                let trade = column::<StringArray>(batch, "trade_status")?;
+                let risk = column::<StringArray>(batch, "risk_status")?;
+                for &(i, k) in rows {
+                    p.trade_status[k] = Some(trade.value(i).parse::<TradeStatus>()?);
+                    p.risk_status[k] = Some(risk.value(i).parse::<RiskStatus>()?);
                 }
-                let row = rows[(day - first_day) as usize];
-                if row == u32::MAX {
-                    continue;
-                }
-                let k = row as usize * cols + col;
-                let trade_status = match batch.trade_status(i) {
-                    "trading" => TradeStatus::Trading,
-                    "suspended" => TradeStatus::Suspended,
-                    status => status.parse().map_err(StoreError::from)?,
-                };
-                let risk_status = match batch.risk_status(i) {
-                    "normal" => RiskStatus::Normal,
-                    "st" => RiskStatus::St,
-                    "delisting" => RiskStatus::Delisting,
-                    status => status.parse().map_err(StoreError::from)?,
-                };
-                let has_price_limit = batch.has_price_limit(i);
-                p.trade_status[k] = Some(trade_status);
-                p.risk_status[k] = Some(risk_status);
-                p.volume[k] = batch.volume(i);
-                p.has_price_limit[k] = has_price_limit.into();
-                p.is_st[k] = (risk_status == RiskStatus::St).into();
-                if trade_status == TradeStatus::Trading {
-                    p.raw_open[k] = scaled_price(batch.open_scaled(i));
-                    p.raw_high[k] = scaled_price(batch.high_scaled(i));
-                    p.raw_low[k] = scaled_price(batch.low_scaled(i));
-                    p.raw_close[k] = scaled_price(batch.close_scaled(i));
-                    p.pre_close[k] = scaled_price(batch.pre_close_scaled(i));
-                    p.amount[k] = scaled_price(batch.amount_scaled(i));
-                    if has_price_limit {
-                        p.limit_up[k] = scaled_price(batch.limit_up_scaled(i));
-                        p.limit_down[k] = scaled_price(batch.limit_down_scaled(i));
-                    }
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
+        timing.daily_bar_rows = count;
         timing.read_daily_bar = stage.elapsed();
-
-        let stage = Instant::now();
-        for b in store.read_index_daily_bar()? {
-            if b.index_id == benchmark
-                && let Ok(t) = p.dates.binary_search(&b.trade_date)
-            {
-                p.bench_open[t] = price(b.open)?;
-                p.bench_close[t] = price(b.close)?;
-                p.bench_amount[t] = price(b.amount)?;
-            }
-        }
-        timing.read_index_bar = stage.elapsed();
-
         let stage = Instant::now();
         let records = match store.read_security_industry() {
             Ok(records) => records,
@@ -306,37 +219,13 @@ mod math {
                 ));
             }
         }
-        let records = match store.read_share_capital() {
-            Ok(records) => records,
-            Err(StoreError::InvariantViolation(message))
-                if message == "share_capital missing from manifest" =>
-            {
-                Vec::new()
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let mut share_capital = HashMap::<SecurityId, Vec<_>>::new();
-        for record in records {
-            if security_ids.contains(&record.security_id) {
-                share_capital
-                    .entry(record.security_id)
-                    .or_default()
-                    .push(record);
-            }
-        }
         for (i, s) in p.securities.iter().enumerate() {
             let windows = assignments.get(&s.security_id);
             let mut history = actions.remove(&s.security_id).unwrap_or_default();
             history.sort_by_key(|a| a.ex_date);
             let mut history = history.into_iter().peekable();
-            let mut shares = share_capital
-                .remove(&s.security_id)
-                .unwrap_or_default()
-                .into_iter()
-                .peekable();
-            let mut current_shares = None;
             let mut factor = 1.0;
-            let mut last = f64::NAN;
+
             for (t, &date) in p.dates.iter().enumerate() {
                 let k = t * cols + i;
                 if let Some(windows) = windows
@@ -348,7 +237,7 @@ mod math {
                     p.industry_group[k] = industry;
                     p.subindustry_group[k] = subindustry;
                 }
-                p.last_adj_close[k] = last;
+
                 while history.peek().is_some_and(|a| a.ex_date <= date) {
                     factor =
                         to_scaled_i64(history.next().unwrap().cum_adj_factor, ADJ_FACTOR_SCALE)?
@@ -356,42 +245,308 @@ mod math {
                             / 10_000_000_000.0;
                 }
                 p.adj_factor[k] = factor;
-                while shares.peek().is_some_and(|row| row.change_date <= date) {
-                    let row = shares.next().unwrap();
-                    current_shares = Some((row.total_shares, row.circulating_shares));
-                }
-                if date < s.list_date || s.delist_date.is_some_and(|d| date >= d) {
-                    continue;
-                }
-                p.list_days[k] =
-                    f64::from(date.days_since_epoch() - s.list_date.days_since_epoch());
-                if p.trade_status[k] != Some(TradeStatus::Trading) {
-                    continue;
-                }
-                if s.security_type == SecurityType::Stock
-                    && p.raw_close[k].is_finite()
-                    && let Some((total_shares, circ_shares)) = current_shares
-                {
-                    p.cap[k] = p.raw_close[k] * total_shares as f64;
-                    if circ_shares > 0 {
-                        p.circ_cap[k] = p.raw_close[k] * circ_shares as f64;
-                    }
-                }
-                p.adj_open[k] = p.raw_open[k] * factor;
-                p.adj_high[k] = p.raw_high[k] * factor;
-                p.adj_low[k] = p.raw_low[k] * factor;
-                p.adj_close[k] = p.raw_close[k] * factor;
-                let volume = p.volume[k];
-                p.adj_volume[k] = volume as f64 / factor;
-                if volume > 0 {
-                    p.adj_vwap[k] =
-                        (p.amount[k] / volume as f64).clamp(p.raw_low[k], p.raw_high[k]) * factor;
-                    last = p.adj_close[k];
-                    p.last_adj_close[k] = last;
-                }
             }
         }
         timing.populate_matrix = stage.elapsed();
         Ok(())
     }
+    use BuiltinField::*;
+    use arrow_array::{
+        Array, BooleanArray, Date32Array, Decimal64Array, Int64Array, RecordBatch, StringArray,
+    };
+
+    fn column<'a, T: Array + 'static>(
+        batch: &'a RecordBatch,
+        name: &str,
+    ) -> Result<&'a T, StoreError> {
+        batch
+            .column_by_name(name)
+            .and_then(|a| a.as_any().downcast_ref())
+            .ok_or_else(|| {
+                StoreError::InvariantViolation(format!("invalid daily_bar column '{name}'"))
+            })
+    }
+
+    pub(crate) fn visit(
+        store: &DataStore,
+        dates: &[TradeDate],
+        securities: &[qsuite_core::SecurityInfo],
+        names: &[&str],
+        mut visitor: impl FnMut(&RecordBatch, &[(usize, usize)]) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let first = dates[0];
+        let last = dates[dates.len() - 1];
+        let start = first.days_since_epoch();
+        let mut rows = vec![None; (last.days_since_epoch() - start) as usize + 1];
+        for (row, date) in dates.iter().enumerate() {
+            rows[(date.days_since_epoch() - start) as usize] = Some(row);
+        }
+        let cols: HashMap<_, _> = securities
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.security_id.to_string(), i))
+            .collect();
+        let mut cells = Vec::new();
+        store.visit_daily_bar_columns(first.year(), last.year(), names, |batch| {
+            let ids = column::<StringArray>(batch, "security_id")?;
+            let days = column::<Date32Array>(batch, "trade_date")?;
+            cells.clear();
+            for i in 0..batch.num_rows() {
+                let Some(&col) = cols.get(ids.value(i)) else {
+                    continue;
+                };
+                let Some(&Some(row)) = rows.get(days.value(i).wrapping_sub(start) as usize) else {
+                    continue;
+                };
+                let s = &securities[col];
+                if dates[row] >= s.list_date && s.delist_date.is_none_or(|end| dates[row] < end) {
+                    cells.push((i, row * securities.len() + col));
+                }
+            }
+            visitor(batch, &cells)
+        })
+    }
+
+    pub(crate) struct Bars<'a> {
+        open: Option<&'a Decimal64Array>,
+        high: Option<&'a Decimal64Array>,
+        low: Option<&'a Decimal64Array>,
+        close: Option<&'a Decimal64Array>,
+        amount: Option<&'a Decimal64Array>,
+        pre_close: Option<&'a Decimal64Array>,
+        volume: Option<&'a Int64Array>,
+        limit_up: Option<&'a Decimal64Array>,
+        limit_down: Option<&'a Decimal64Array>,
+        limited: Option<&'a BooleanArray>,
+    }
+    impl<'a> Bars<'a> {
+        pub(crate) fn new(batch: &'a RecordBatch) -> Result<Self, StoreError> {
+            fn optional<'b, T: Array + 'static>(
+                b: &'b RecordBatch,
+                n: &str,
+            ) -> Result<Option<&'b T>, StoreError> {
+                b.column_by_name(n).map(|_| column(b, n)).transpose()
+            }
+            Ok(Self {
+                open: optional(batch, "open")?,
+                high: optional(batch, "high")?,
+                low: optional(batch, "low")?,
+                close: optional(batch, "close")?,
+                amount: optional(batch, "amount")?,
+                pre_close: optional(batch, "pre_close")?,
+                volume: optional(batch, "volume")?,
+                limit_up: optional(batch, "limit_up")?,
+                limit_down: optional(batch, "limit_down")?,
+                limited: optional(batch, "has_price_limit")?,
+            })
+        }
+        pub(crate) fn volume(&self, i: usize) -> i64 {
+            self.volume.expect("projected volume").value(i)
+        }
+        pub(crate) fn limited(&self, i: usize) -> bool {
+            self.limited.expect("projected has_price_limit").value(i)
+        }
+        pub(crate) fn value(&self, f: BuiltinField, i: usize, factor: f64) -> f64 {
+            let read =
+                |a: Option<&Decimal64Array>| scaled_price(a.expect("projected price").value(i));
+            match f {
+                AdjOpen => read(self.open) * factor,
+                AdjHigh => read(self.high) * factor,
+                AdjLow => read(self.low) * factor,
+                AdjClose => read(self.close) * factor,
+                RawClose => read(self.close),
+                PreClose => read(self.pre_close),
+                Amount => read(self.amount),
+                AdjVolume => self.volume(i) as f64 / factor,
+                AdjVwap if self.volume(i) > 0 => {
+                    (read(self.amount) / self.volume(i) as f64)
+                        .clamp(read(self.low), read(self.high))
+                        * factor
+                }
+                LimitUp if self.limited(i) => read(self.limit_up),
+                LimitDown if self.limited(i) => read(self.limit_down),
+                AdjVwap | LimitUp | LimitDown => f64::NAN,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn project(field: BuiltinField) -> &'static [&'static str] {
+        match field {
+            AdjOpen => &["open"],
+            AdjHigh => &["high"],
+            AdjLow => &["low"],
+            AdjClose | RawClose => &["close"],
+            AdjVolume => &["volume"],
+            AdjVwap => &["amount", "volume", "low", "high"],
+            Amount => &["amount"],
+            PreClose => &["pre_close"],
+            HasPriceLimit => &["has_price_limit"],
+            LimitUp => &["limit_up", "has_price_limit"],
+            LimitDown => &["limit_down", "has_price_limit"],
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn load_columns(
+        store: &DataStore,
+        p: &MarketPanel,
+        benchmark: SecurityId,
+        fields: &FieldSet,
+        timing: &mut crate::PanelLoadTimingSummary,
+    ) -> Result<LoadedColumns, DataEngineError> {
+        let started = Instant::now();
+        let mut out = tushare::load_tushare_columns(store, p, fields.iter().copied())?;
+        let n = p.securities.len();
+        let cells = p.adj_factor.len();
+        let mut projection = Vec::new();
+        for &field in fields.iter().filter(|f| f.dataset().is_none()) {
+            projection.extend_from_slice(project(field));
+            match field {
+                IsSt => {
+                    out.boolean.insert(
+                        field,
+                        p.risk_status
+                            .iter()
+                            .map(|v| v.map_or(BoolVal::Missing, |s| (s == RiskStatus::St).into()))
+                            .collect(),
+                    );
+                }
+                HasPriceLimit => {
+                    out.boolean.insert(field, vec![BoolVal::Missing; cells]);
+                }
+                BenchOpen | BenchClose | BenchAmount => {
+                    out.numeric.insert(field, vec![f64::NAN; p.dates.len()]);
+                }
+                _ => {
+                    out.numeric.insert(field, vec![f64::NAN; cells]);
+                }
+            }
+        }
+        if [BenchOpen, BenchClose, BenchAmount]
+            .iter()
+            .any(|f| fields.contains(f))
+        {
+            let stage = Instant::now();
+            for b in store.read_index_daily_bar()? {
+                if b.index_id == benchmark
+                    && let Ok(t) = p.dates.binary_search(&b.trade_date)
+                {
+                    for (f, v) in [
+                        (BenchOpen, b.open),
+                        (BenchClose, b.close),
+                        (BenchAmount, b.amount),
+                    ] {
+                        if let Some(values) = out.numeric.get_mut(&f) {
+                            values[t] = price(v)?;
+                        }
+                    }
+                }
+            }
+            timing.read_index_bar_us = crate::dur_us(stage.elapsed());
+        }
+        if let Some(days) = out.numeric.get_mut(&ListDays) {
+            for (i, s) in p.securities.iter().enumerate() {
+                for (t, &date) in p.dates.iter().enumerate() {
+                    if date >= s.list_date && s.delist_date.is_none_or(|d| date < d) {
+                        days[t * n + i] =
+                            f64::from(date.days_since_epoch() - s.list_date.days_since_epoch());
+                    }
+                }
+            }
+        }
+        if fields.contains(&Cap) || fields.contains(&CircCap) {
+            let records = match store.read_share_capital() {
+                Ok(records) => records,
+                Err(StoreError::InvariantViolation(msg))
+                    if msg == "share_capital missing from manifest" =>
+                {
+                    vec![]
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let mut shares = HashMap::new();
+            for r in records {
+                shares.entry(r.security_id).or_insert_with(Vec::new).push(r);
+            }
+            for (i, s) in p.securities.iter().enumerate() {
+                let Some(history) = shares.get(&s.security_id) else {
+                    continue;
+                };
+                if s.security_type != SecurityType::Stock {
+                    continue;
+                }
+                let mut next = history.iter().peekable();
+                let mut current = None;
+                for (t, &date) in p.dates.iter().enumerate() {
+                    while next.peek().is_some_and(|r| r.change_date <= date) {
+                        current = next.next();
+                    }
+                    let k = t * n + i;
+                    if p.trade_status[k] == Some(TradeStatus::Trading)
+                        && let Some(r) = current
+                    {
+                        if let Some(v) = out.numeric.get_mut(&Cap) {
+                            v[k] = r.total_shares as f64;
+                        }
+                        if r.circulating_shares > 0
+                            && let Some(v) = out.numeric.get_mut(&CircCap)
+                        {
+                            v[k] = r.circulating_shares as f64;
+                        }
+                    }
+                }
+            }
+        }
+        let mut daily = Vec::new();
+        for (&field, values) in &mut out.numeric {
+            if matches!(field, Cap | CircCap | FreeCap) {
+                if let Some(close) = p.loaded.numeric.get(&RawClose) {
+                    for (v, &price) in values.iter_mut().zip(close) {
+                        let shares = *v;
+                        *v = price * shares;
+                    }
+                    continue;
+                }
+                projection.push("close");
+            } else if project(field).is_empty() {
+                continue;
+            }
+            daily.push((field, values));
+        }
+        if !projection.is_empty() {
+            let stage = Instant::now();
+            let mut limited = out.boolean.get_mut(&HasPriceLimit);
+            visit(
+                store,
+                &p.dates,
+                &p.securities,
+                &projection,
+                |batch, rows| {
+                    let bars = Bars::new(batch)?;
+                    if let Some(flags) = limited.as_mut() {
+                        for &(i, k) in rows {
+                            flags[k] = bars.limited(i).into();
+                        }
+                    }
+                    for &(i, k) in rows {
+                        if p.trade_status[k] != Some(TradeStatus::Trading) {
+                            continue;
+                        }
+                        for (field, values) in &mut daily {
+                            values[k] = match field {
+                                Cap | CircCap | FreeCap => bars.value(RawClose, i, 1.0) * values[k],
+                                _ => bars.value(*field, i, p.adj_factor[k]),
+                            };
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            timing.read_daily_bar_us += crate::dur_us(stage.elapsed());
+        }
+        timing.total_us += crate::dur_us(started.elapsed());
+        Ok(out)
+    }
 }
+pub(crate) use math::{Bars, load_columns, visit};

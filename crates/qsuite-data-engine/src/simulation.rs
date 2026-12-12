@@ -2,47 +2,17 @@ use super::{
     ContextLoadTiming, DataEngineError, DataView, NeutralizeMode, Restrictions, SimContextRequest,
     dur_us, quotes,
 };
+use crate::{
+    ExecPriceMode,
+    panel::{Bars, visit},
+};
 use qsuite_core::TradeStatus;
-use qsuite_factor::{BoolVal, MISSING_GROUP, MarketPanel};
+use qsuite_factor::{BuiltinField::*, MISSING_GROUP};
 use std::time::Instant;
 
-pub(super) struct QuoteInputs {
-    traded: bool,
-    open: (bool, bool),
-    vwap: (bool, bool),
-}
-
-impl QuoteInputs {
-    pub(super) fn take(panel: &mut MarketPanel) -> Vec<Self> {
-        let inputs = (0..panel.volume.len())
-            .map(|k| {
-                let traded =
-                    panel.trade_status[k] == Some(TradeStatus::Trading) && panel.volume[k] > 0;
-                let limited = traded && panel.has_price_limit[k] == BoolVal::True;
-                let flags = |low, high| {
-                    (
-                        limited && quotes::at_upper(low, panel.limit_up[k]),
-                        limited && quotes::at_lower(high, panel.limit_down[k]),
-                    )
-                };
-                Self {
-                    traded,
-                    open: flags(panel.raw_open[k], panel.raw_open[k]),
-                    vwap: flags(panel.raw_low[k], panel.raw_high[k]),
-                }
-            })
-            .collect();
-        panel.raw_open = vec![];
-        panel.raw_low = vec![];
-        panel.raw_high = vec![];
-        panel.volume = vec![];
-        panel.last_adj_close = vec![];
-        inputs
-    }
-}
 pub(super) fn build_sim(
     view: &mut DataView,
-    raw: &[QuoteInputs],
+    store: &qsuite_store::DataStore,
     sim: SimContextRequest,
     timing: &mut ContextLoadTiming,
 ) -> Result<(), DataEngineError> {
@@ -76,78 +46,98 @@ pub(super) fn build_sim(
     let stage = Instant::now();
     let first = eval_start - panel.eval_start_idx - 1;
     let exec_start = eval_start;
-    let initial_price_history = (0..n)
-        .map(|col| {
-            let has_close = |row: usize| {
-                let k = row * n + col;
-                raw[k].traded
-            };
-            if has_close(exec_start) {
-                return None;
-            }
-            let source_row = (0..exec_start).rfind(|&row| has_close(row))?;
-            let first_new_day = (exec_start..panel.dates.len())
-                .position(has_close)
-                .unwrap_or(panel.dates.len() - exec_start);
-            Some((source_row, first_new_day))
-        })
-        .collect();
-    let mut prices = vec![];
-    let mut limits = vec![];
+    let end = panel.dates.len();
     let quote_start =
         history_days.map_or(exec_start, |days| panel.eval_start_idx.saturating_sub(days));
-    let mut price_history =
-        Vec::with_capacity(history_days.map_or(0, |_| (panel.dates.len() - quote_start) * n));
-    let mut last: Vec<_> = (0..n)
-        .map(|i| {
-            (0..quote_start)
-                .rev()
-                .find(|row| raw[row * n + i].traded)
-                .map_or(f64::NAN, |row| panel.adj_close[row * n + i])
-        })
-        .collect();
-    for row in quote_start..panel.dates.len() {
-        let (p, l): (Vec<_>, Vec<_>) = panel
-            .securities
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let k = row * n + i;
-                let delisted = s.delist_date.is_some_and(|d| panel.dates[row] >= d);
-                let trading = !delisted && raw[k].traded;
-                if trading {
-                    last[i] = panel.adj_close[k];
-                }
-                let (price, up, down) = quotes::execution_quote(
-                    sim.exec_price,
-                    trading,
-                    last[i],
-                    (panel.adj_open[k], raw[k].open),
-                    (panel.adj_vwap[k], raw[k].vwap),
-                );
-                (
-                    price,
-                    Restrictions::from_flags(
-                        delisted,
-                        !delisted && !trading,
-                        trading && up,
-                        trading && down,
-                    ),
-                )
-            })
-            .unzip();
+    let mut prices = vec![vec![f64::NAN; n]; end - exec_start];
+    let mut limits = vec![vec![Restrictions::default(); n]; end - exec_start - 1];
+    let mut price_history = vec![f64::NAN; history_days.map_or(0, |_| (end - quote_start) * n)];
+    let mut initial_price_history = vec![None; n];
+    let mut last = vec![f64::NAN; n];
+    let mut cursor = vec![quote_start; n];
+    let mut prior = vec![None; n];
+    let mut first_trade = vec![end; n];
+    let mut write = |row: usize, col: usize, price, flags: Option<(bool, bool)>| {
         if history_days.is_some() {
-            price_history.extend_from_slice(&p);
+            price_history[(row - quote_start) * n + col] = price;
         }
-        if row < exec_start {
-            continue;
+        if row >= exec_start {
+            prices[row - exec_start][col] = price;
+            if row + 1 < end {
+                let delisted = panel.securities[col]
+                    .delist_date
+                    .is_some_and(|d| panel.dates[row] >= d);
+                let (up, down) = flags.unwrap_or_default();
+                limits[row - exec_start][col] =
+                    Restrictions::from_flags(delisted, !delisted && flags.is_none(), up, down);
+            }
         }
-        prices.push(p);
-        if row + 1 < panel.dates.len() {
-            limits.push(l);
+    };
+    let mut names = vec![
+        "close",
+        "volume",
+        "has_price_limit",
+        "limit_up",
+        "limit_down",
+    ];
+    match sim.exec_price {
+        ExecPriceMode::Open => names.push("open"),
+        ExecPriceMode::Vwap => names.extend(["amount", "low", "high"]),
+    }
+    visit(
+        store,
+        &panel.dates,
+        &panel.securities,
+        &names,
+        |batch, rows| {
+            let bars = Bars::new(batch)?;
+            for &(i, k) in rows {
+                if panel.trade_status[k] != Some(TradeStatus::Trading) || bars.volume(i) <= 0 {
+                    continue;
+                }
+                let (row, col) = (k / n, k % n);
+                if row < exec_start {
+                    prior[col] = Some(row);
+                } else {
+                    first_trade[col] = first_trade[col].min(row);
+                }
+                for gap in cursor[col]..row {
+                    write(gap, col, last[col], None);
+                }
+                let factor = panel.adj_factor[k];
+                last[col] = bars.value(AdjClose, i, factor);
+                if row < quote_start {
+                    continue;
+                }
+                let (price, low, high) = match sim.exec_price {
+                    ExecPriceMode::Open => {
+                        let open = bars.value(AdjOpen, i, 1.0);
+                        (bars.value(AdjOpen, i, factor), open, open)
+                    }
+                    ExecPriceMode::Vwap => (
+                        bars.value(AdjVwap, i, factor),
+                        bars.value(AdjLow, i, 1.0),
+                        bars.value(AdjHigh, i, 1.0),
+                    ),
+                };
+                let flags = (
+                    bars.limited(i) && quotes::at_upper(low, bars.value(LimitUp, i, 1.0)),
+                    bars.limited(i) && quotes::at_lower(high, bars.value(LimitDown, i, 1.0)),
+                );
+                write(row, col, price, Some(flags));
+                cursor[col] = row + 1;
+            }
+            Ok(())
+        },
+    )?;
+    for col in 0..n {
+        for gap in cursor[col]..end {
+            write(gap, col, last[col], None);
+        }
+        if first_trade[col] > exec_start {
+            initial_price_history[col] = prior[col].map(|row| (row, first_trade[col] - exec_start));
         }
     }
-
     timing.read_industry_us = read_industry_us;
     timing.build_prices_limits_us = dur_us(stage.elapsed());
 
