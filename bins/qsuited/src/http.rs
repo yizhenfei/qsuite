@@ -15,7 +15,8 @@ use qsuite_factor_store::{
 };
 use qsuite_jobs::{
     CostPolicy, JobManager, JobSortField, JobSortOrder, JobStatusFilter, JobsError,
-    PricingSourceInput, ServiceStatus, SubmitMiningJobRequest, maintenance::maintenance_timestamps,
+    PricingSourceInput, ServiceStatus, SiteSettings, SubmitMiningJobRequest,
+    UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
@@ -47,6 +48,10 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/logs", get(logs))
         .route("/settings/pricing-parser", get(get_parser).put(set_parser))
+        .route(
+            "/settings/site",
+            get(get_site_settings).put(update_site_settings),
+        )
         .route("/llm/providers", get(list_providers).post(create_provider))
         .route(
             "/llm/providers/{id}",
@@ -794,6 +799,19 @@ async fn set_parser(
 ) -> Result<impl IntoResponse, ApiError> {
     blocking(move || manager.store().set_pricing_parser_model_id(input.model_id)).await?;
     Ok(Json(input))
+}
+
+async fn get_site_settings(State(manager): State<JobManager>) -> Json<SiteSettings> {
+    Json(manager.site_settings())
+}
+
+async fn update_site_settings(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<UpdateSiteSettingsInput>,
+) -> Result<Json<SiteSettings>, ApiError> {
+    Ok(Json(
+        blocking(move || manager.update_site_settings(body)).await?,
+    ))
 }
 
 async fn list_providers(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {

@@ -168,7 +168,6 @@ deepseek = "sk-..."
 token = "..."
 
 [scheduler]
-max_concurrent_jobs = 5
 cancel_grace_secs = 15
 retry_backoff_secs = [30, 60, 120, 300, 600]
 seed_defaults = true

@@ -1560,3 +1560,65 @@ fn window_probe_requires_local_raw_sign_support_and_breaks_ties() {
     samples[0].two_sided_turnover = 0.2;
     assert_eq!(select(&samples, true), Some(60));
 }
+
+#[test]
+fn openrouter_reasoning_none_maps_to_disabled_object() {
+    let mut cfg = LlmConfig {
+        endpoint: "https://openrouter.ai/api/v1".into(),
+        reasoning_effort: Some("none".into()),
+        ..LlmConfig::default()
+    };
+    let body = OpenAiCompatClient::with_api_key(cfg.clone(), "test".into())
+        .unwrap()
+        .payload(&[ChatMessage::user("hello")]);
+    assert!(body.get("reasoning_effort").is_none());
+    assert_eq!(body["reasoning"], json!({"enabled": false}));
+
+    cfg.endpoint = "https://api.openai.com/v1".into();
+    let openai_body = OpenAiCompatClient::with_api_key(cfg, "test".into())
+        .unwrap()
+        .payload(&[ChatMessage::user("hello")]);
+    assert_eq!(openai_body["reasoning_effort"], "none");
+    assert!(openai_body.get("reasoning").is_none());
+}
+
+#[test]
+fn parse_completion_does_not_retry_length_truncated_empty_content() {
+    let body = br#"{
+        "provider": "Together",
+        "choices": [{
+            "finish_reason": "length",
+            "message": {"content": null, "reasoning": "thinking..."}
+        }],
+        "usage": {
+            "prompt_tokens": 5441,
+            "completion_tokens": 24576,
+            "completion_tokens_details": {"reasoning_tokens": 24573}
+        }
+    }"#;
+    let (err, retryable) = client::parse_completion_with_retryability(body).unwrap_err();
+    assert!(!retryable);
+    let msg = err.to_string();
+    assert!(msg.contains("finish_reason=length"), "{msg}");
+    assert!(msg.contains("provider=Together"), "{msg}");
+    assert!(msg.contains("completion_tokens=24576"), "{msg}");
+    assert!(msg.contains("reasoning_tokens=24573"), "{msg}");
+
+    let blank_body = br#"{
+        "choices": [{
+            "finish_reason": "length",
+            "message": {"content": "   "}
+        }]
+    }"#;
+    let (_, blank_retryable) = client::parse_completion_with_retryability(blank_body).unwrap_err();
+    assert!(!blank_retryable);
+}
+
+#[test]
+fn parse_completion_surfaces_embedded_error_payload() {
+    let body = br#"{"error": {"message": "Provider returned error", "code": 502}}"#;
+    let (err, retryable) = client::parse_completion_with_retryability(body).unwrap_err();
+    assert!(retryable);
+    assert!(matches!(err, LlmError::Http(_)));
+    assert!(err.to_string().contains("Provider returned error"), "{err}");
+}

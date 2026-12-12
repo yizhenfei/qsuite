@@ -746,6 +746,18 @@ pub enum JobSortOrder {
     Desc,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SiteSettingsOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_jobs: Option<usize>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rust_decimal::serde::str_option"
+    )]
+    pub usd_to_cny: Option<Decimal>,
+}
+
 fn job_unit_cost_cny(job: &Job, usd_to_cny: Decimal) -> Option<Decimal> {
     if job.total_accepted == 0 {
         return None;
@@ -1538,6 +1550,31 @@ impl Store {
             } else {
                 tx.execute("DELETE FROM settings WHERE key='pricing_parser_model_id'",[])?;
             }
+            Ok(())
+        })
+    }
+
+    pub fn get_site_settings(&self) -> Result<SiteSettingsOverride> {
+        Ok(self
+            .read()
+            .query_row(
+                "SELECT value_json FROM settings WHERE key='site_settings'",
+                [],
+                |row| json_field(row, "value_json"),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_site_settings(&self, value: &SiteSettingsOverride) -> Result<()> {
+        let raw = serde_json::to_string(value)?;
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT INTO settings(key,value_json,updated_at)
+                VALUES ('site_settings',?1,?2)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                params![raw, now()],
+            )?;
             Ok(())
         })
     }

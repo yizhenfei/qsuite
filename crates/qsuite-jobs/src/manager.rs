@@ -39,6 +39,7 @@ pub struct JobManager {
 
 struct Inner {
     cfg: JobsConfig,
+    runtime: std::sync::RwLock<SiteSettingsValues>,
     store: Store,
     scheduler: tokio::sync::Mutex<()>,
     wake: Notify,
@@ -47,6 +48,28 @@ struct Inner {
     market_data: DataStore,
     calendar: Mutex<CalendarCache>,
     started: Instant,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteSettingsValues {
+    pub max_concurrent_jobs: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub usd_to_cny: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SiteSettings {
+    pub max_concurrent_jobs: usize,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub usd_to_cny: Decimal,
+    pub defaults: SiteSettingsValues,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateSiteSettingsInput {
+    pub max_concurrent_jobs: Option<usize>,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub usd_to_cny: Option<Decimal>,
 }
 
 #[derive(Default)]
@@ -186,10 +209,22 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
+        let saved = store.get_site_settings()?;
+        let runtime = SiteSettingsValues {
+            max_concurrent_jobs: saved
+                .max_concurrent_jobs
+                .filter(|&n| (1..=64).contains(&n))
+                .unwrap_or(cfg.max_concurrent_jobs),
+            usd_to_cny: saved
+                .usd_to_cny
+                .filter(|rate| *rate > Decimal::ZERO)
+                .unwrap_or(cfg.usd_to_cny),
+        };
         let market_data = DataStore::new(cfg.layout.market_dir());
         Ok(Self {
             inner: Arc::new(Inner {
                 cfg,
+                runtime: std::sync::RwLock::new(runtime),
                 store,
                 scheduler: tokio::sync::Mutex::new(()),
                 wake: Notify::new(),
@@ -269,21 +304,94 @@ impl JobManager {
             .collect())
     }
 
+    pub fn max_concurrent_jobs(&self) -> usize {
+        self.inner
+            .runtime
+            .read()
+            .expect("site settings lock")
+            .max_concurrent_jobs
+    }
+
     pub fn usd_to_cny(&self) -> Decimal {
-        self.inner.cfg.usd_to_cny
+        self.inner
+            .runtime
+            .read()
+            .expect("site settings lock")
+            .usd_to_cny
+    }
+
+    pub fn site_settings(&self) -> SiteSettings {
+        let current = self
+            .inner
+            .runtime
+            .read()
+            .expect("site settings lock")
+            .clone();
+        SiteSettings {
+            max_concurrent_jobs: current.max_concurrent_jobs,
+            usd_to_cny: current.usd_to_cny,
+            defaults: SiteSettingsValues {
+                max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
+                usd_to_cny: self.inner.cfg.usd_to_cny,
+            },
+        }
+    }
+
+    pub fn update_site_settings(&self, input: UpdateSiteSettingsInput) -> Result<SiteSettings> {
+        if let Some(limit) = input.max_concurrent_jobs
+            && !(1..=64).contains(&limit)
+        {
+            return Err(JobsError::Invalid(
+                "max_concurrent_jobs must be between 1 and 64".into(),
+            ));
+        }
+        if let Some(rate) = input.usd_to_cny
+            && rate <= Decimal::ZERO
+        {
+            return Err(JobsError::Invalid("usd_to_cny must be positive".into()));
+        }
+        let mut runtime = self.inner.runtime.write().expect("site settings lock");
+        let next = SiteSettingsValues {
+            max_concurrent_jobs: input
+                .max_concurrent_jobs
+                .unwrap_or(runtime.max_concurrent_jobs),
+            usd_to_cny: input.usd_to_cny.unwrap_or(runtime.usd_to_cny),
+        };
+        let saved = crate::store::SiteSettingsOverride {
+            max_concurrent_jobs: Some(next.max_concurrent_jobs),
+            usd_to_cny: Some(next.usd_to_cny),
+        };
+        self.store().set_site_settings(&saved)?;
+        *runtime = next.clone();
+        drop(runtime);
+        self.inner.wake.notify_one();
+        Ok(SiteSettings {
+            max_concurrent_jobs: next.max_concurrent_jobs,
+            usd_to_cny: next.usd_to_cny,
+            defaults: SiteSettingsValues {
+                max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
+                usd_to_cny: self.inner.cfg.usd_to_cny,
+            },
+        })
     }
 
     pub fn status(&self) -> Result<ServiceStatus> {
         let job_counts = self.store().job_counts()?;
+        let runtime = self
+            .inner
+            .runtime
+            .read()
+            .expect("site settings lock")
+            .clone();
         Ok(ServiceStatus {
             version: env!("CARGO_PKG_VERSION"),
             uptime_secs: self.inner.started.elapsed().as_secs(),
             running_jobs: job_counts[&JobStatus::Running],
             job_counts,
-            max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
+            max_concurrent_jobs: runtime.max_concurrent_jobs,
             pending_maintenance_events: self.store().pending_count()?,
             qworker_available: executable_available(&self.inner.cfg.qworker_bin),
-            usd_to_cny: self.inner.cfg.usd_to_cny,
+            usd_to_cny: runtime.usd_to_cny,
         })
     }
 
@@ -399,7 +507,7 @@ impl JobManager {
             if shutting_down(&shutdown) {
                 break Ok(());
             }
-            while tasks.len() < self.inner.cfg.max_concurrent_jobs && !shutting_down(&shutdown) {
+            while tasks.len() < self.max_concurrent_jobs() && !shutting_down(&shutdown) {
                 match self.blocking(|manager| manager.store().claim_job()).await {
                     Ok(Some(job)) => {
                         let manager = self.clone();

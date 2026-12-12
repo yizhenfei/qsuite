@@ -2,7 +2,7 @@ import type {
   AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  ServiceStatus, SourceInput, SubmitJobInput, UpdateFactor,
+  ServiceStatus, SiteSettings, SourceInput, SubmitJobInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -107,6 +107,8 @@ export const api = {
   deleteModel: (id: number) => write<{ id: number; deleted: boolean }>(`/llm/models/${id}`, 'DELETE'),
   parser: (signal: AbortSignal) => request<PricingParserSetting>('/settings/pricing-parser', { signal }),
   updateParser: (input: PricingParserSetting) => write<PricingParserSetting>('/settings/pricing-parser', 'PUT', input),
+  siteSettings: (signal: AbortSignal) => request<SiteSettings>('/settings/site', { signal }),
+  updateSiteSettings: (input: UpdateSiteSettings) => write<SiteSettings>('/settings/site', 'PUT', input),
   sources: (signal: AbortSignal) => request<PricingSource[]>('/pricing/sources', { signal }),
   createSource: (input: SourceInput) => write<PricingSource>('/pricing/sources', 'POST', input),
   updateSource: (id: number, input: SourceInput) =>

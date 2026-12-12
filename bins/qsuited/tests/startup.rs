@@ -27,7 +27,7 @@ fn occupied_home_is_rejected_before_opening_the_database() {
     let config = dir.path().join("qsuited.toml");
     fs::write(
         &config,
-        "[paths]\nhome_dir = 'home'\n[scheduler]\nmax_concurrent_jobs = 0\n",
+        "[paths]\nhome_dir = 'home'\n[scheduler]\nretry_backoff_secs = []\n",
     )
     .unwrap();
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Config);
