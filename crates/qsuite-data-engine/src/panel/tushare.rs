@@ -1,26 +1,20 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp_const)]
 
 use super::{BoolVal, MarketPanel};
-use crate::ast::Dataset;
-use crate::{BuiltinField, FactorError};
 use arrow_array::{Array, Date32Array, Decimal64Array, Int64Array, RecordBatch, StringArray};
 use qsuite_core::{
     Decimal, FinancialReport, SecurityId, SecurityInfo, SecurityType, TradeDate, TradeStatus,
 };
+use qsuite_factor::{BuiltinField, FactorError};
+use qsuite_factor::{Dataset, LoadedColumns};
 use qsuite_store::{
     DataStore, EXPRESS_TABLE_STEM, FORECAST_TABLE_STEM, FUND_SHARE_TABLE_STEM,
     HOLDER_NUMBER_TABLE_STEM, HOLDER_TRADE_TABLE_STEM, PLEDGE_STAT_TABLE_STEM,
     REPURCHASE_TABLE_STEM, SHARE_FLOAT_TABLE_STEM, StoreError,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 mod events;
-
-#[derive(Debug, Default)]
-pub struct LoadedColumns {
-    pub(crate) numeric: HashMap<BuiltinField, Vec<f64>>,
-    pub(crate) forecast_is_loss: Option<Vec<BoolVal>>,
-}
 
 type DatasetColumns<'a> = [(&'a BuiltinField, &'a mut Vec<f64>)];
 
@@ -30,7 +24,8 @@ fn decimal(value: Option<Decimal>) -> f64 {
     })
 }
 
-pub fn load_tushare_columns(
+pub(crate) fn load_tushare_columns(
+    store: &DataStore,
     panel: &MarketPanel,
     fields: impl IntoIterator<Item = BuiltinField>,
 ) -> Result<LoadedColumns, FactorError> {
@@ -48,9 +43,6 @@ pub fn load_tushare_columns(
                 .or_insert_with(|| vec![f64::NAN; cells]);
         }
     }
-    let Some(store) = &panel.dataset_store else {
-        return Ok(columns);
-    };
     if cells == 0 || (columns.numeric.is_empty() && columns.forecast_is_loss.is_none()) {
         return Ok(columns);
     }
@@ -158,7 +150,7 @@ fn optional_table<T>(result: Result<T, StoreError>, name: &str) -> Result<Option
             );
             Ok(None)
         }
-        Err(error) => Err(FactorError::Store(error.to_string())),
+        Err(error) => Err(FactorError::DataError(error.to_string())),
     }
 }
 

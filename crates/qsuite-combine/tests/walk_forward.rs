@@ -146,7 +146,15 @@ fn walk_forward_report_is_reproducible_and_covers_decay_observations() {
     let (_dir, store, dates) = fixture(false);
     let (eval, config) = configs(&dates);
     let inputs = inputs();
-    let run = || run_combine(&store, &inputs, &eval, &config).unwrap();
+    let run = || {
+        run_combine(
+            &mut qsuite_data_engine::DataEngine::new(store.clone()),
+            &inputs,
+            &eval,
+            &config,
+        )
+        .unwrap()
+    };
     let report = run();
     assert_eq!(report.combo_hash.len(), 64);
     assert_eq!(report.eval.expr_hash, report.combo_hash);
@@ -194,7 +202,13 @@ fn walk_forward_report_is_reproducible_and_covers_decay_observations() {
     );
 
     let (_future_dir, future_store, _) = fixture(true);
-    let changed = run_combine(&future_store, &inputs, &eval, &config).unwrap();
+    let changed = run_combine(
+        &mut qsuite_data_engine::DataEngine::new(future_store.clone()),
+        &inputs,
+        &eval,
+        &config,
+    )
+    .unwrap();
     assert_same_fold(&report.folds[0], &changed.folds[0]);
     assert_eq!(
         serde_json::to_vec(&report.eval.daily[..4]).unwrap(),
@@ -212,7 +226,13 @@ fn expanding_rank_model_runs_without_validation_and_checks_history() {
     config.label_mode = LabelMode::CsRank;
     config.preprocess = FeaturePreprocess::CsRank;
     let inputs = inputs();
-    let report = run_combine(&store, &inputs, &eval, &config).unwrap();
+    let report = run_combine(
+        &mut qsuite_data_engine::DataEngine::new(store.clone()),
+        &inputs,
+        &eval,
+        &config,
+    )
+    .unwrap();
     assert_eq!(report.eval.config.exec_price, ExecPriceMode::Vwap);
     assert_eq!(report.folds[0].train_start, report.folds[1].train_start);
     assert!(report.folds[1].train_samples > report.folds[0].train_samples);
@@ -223,7 +243,12 @@ fn expanding_rank_model_runs_without_validation_and_checks_history() {
 
     eval.start = dates[20];
     assert!(matches!(
-        run_combine(&store, &inputs, &eval, &config),
+        run_combine(
+            &mut qsuite_data_engine::DataEngine::new(store.clone()),
+            &inputs,
+            &eval,
+            &config
+        ),
         Err(CombineError::InsufficientHistory {
             required: 37,
             available: 17
@@ -237,14 +262,20 @@ fn archived_models_reproduce_training_predictions_and_cover_wider_signal_dates()
     let (eval, mut config) = configs(&dates);
     config.preprocess = FeaturePreprocess::None;
     let inputs = inputs();
-    let report = run_combine(&store, &inputs, &eval, &config).unwrap();
+    let report = run_combine(
+        &mut qsuite_data_engine::DataEngine::new(store.clone()),
+        &inputs,
+        &eval,
+        &config,
+    )
+    .unwrap();
     assert_eq!(report.folds.len(), report.fold_models.len());
     let specs = inputs.map(|input| input.spec);
     let start = dates[60];
     let end = dates[119];
     let universe = &eval.universe;
     let signals = predict_combo_signals(
-        &store,
+        &mut qsuite_data_engine::DataEngine::new(store.clone()),
         start,
         end,
         universe,
@@ -258,7 +289,16 @@ fn archived_models_reproduce_training_predictions_and_cover_wider_signal_dates()
     .unwrap();
     assert_eq!(signals.keys().copied().collect::<Vec<_>>(), dates[59..]);
     let factors = specs.each_ref().map(|spec| {
-        compute_factor_signals(&store, start, end, universe, eval.benchmark, 0, spec).unwrap()
+        compute_factor_signals(
+            &mut qsuite_data_engine::DataEngine::new(store.clone()),
+            start,
+            end,
+            universe,
+            eval.benchmark,
+            0,
+            spec,
+        )
+        .unwrap()
     });
     assert_eq!(factors[0].keys().copied().collect::<Vec<_>>(), dates[59..]);
     assert_eq!(
@@ -313,7 +353,8 @@ fn archived_models_reproduce_training_predictions_and_cover_wider_signal_dates()
     }
 
     let warmup = report.eval.config.warmup_days;
-    let ctx = EvalContext::load(&store, &eval, warmup).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
+    let ctx = EvalContext::load(&mut engine, &eval, warmup).unwrap();
     let mut oos = Vec::new();
     for date in ctx.obs_dates() {
         let daily: BTreeMap<_, _> = signals[date].iter().copied().collect();
@@ -337,7 +378,7 @@ fn archived_models_reproduce_training_predictions_and_cover_wider_signal_dates()
     );
 
     let first_day = compute_factor_signals(
-        &store,
+        &mut qsuite_data_engine::DataEngine::new(store.clone()),
         dates[0],
         dates[0],
         universe,
@@ -349,7 +390,7 @@ fn archived_models_reproduce_training_predictions_and_cover_wider_signal_dates()
     assert_eq!(first_day.keys().copied().collect::<Vec<_>>(), dates[..1]);
     assert_eq!(first_day[&dates[0]].len(), 10);
     let later_day = compute_factor_signals(
-        &store,
+        &mut qsuite_data_engine::DataEngine::new(store.clone()),
         dates[1],
         dates[1],
         universe,

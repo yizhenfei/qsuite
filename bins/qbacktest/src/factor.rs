@@ -61,6 +61,7 @@ pub fn resolve_factors(
 
     let store = FactorStore::with_config(layout.db_path(), sqlite);
     let models_dir = layout.models_artifacts_dir();
+    let mut engine = qsuite_data_engine::DataEngine::new(market.clone());
     let mut factors = BTreeMap::new();
     for target in targets {
         let load_error =
@@ -68,7 +69,7 @@ pub fn resolve_factors(
         let detail = store
             .get_factor_detail(target)
             .map_err(|error| load_error(&error))?;
-        let daily = resolve_source(&detail, &models_dir, market, config, library_path)
+        let daily = resolve_source(&detail, &models_dir, &mut engine, config, library_path)
             .map_err(|error| load_error(error.as_ref()))?;
         if let Some(name) = detail.factor.name
             && name != *target
@@ -83,7 +84,7 @@ pub fn resolve_factors(
 fn resolve_source(
     detail: &FactorDetail,
     models_dir: &Path,
-    market: &DataStore,
+    market: &mut qsuite_data_engine::DataEngine,
     config: &BacktestConfig,
     library_path: Option<&Path>,
 ) -> Result<DailyFactors, Box<dyn std::error::Error>> {

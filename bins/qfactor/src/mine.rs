@@ -3,10 +3,10 @@ use crate::{
     report::{self, Align},
 };
 use clap::Args;
+use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::FactorStore;
 use qsuite_llm::{LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary};
 use qsuite_storage::config::FactorConfig;
-use qsuite_store::DataStore;
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
@@ -91,7 +91,7 @@ fn bind_stop_signals(flag: &Arc<AtomicBool>) -> Result<(), Failure> {
 
 pub(super) fn run(
     args: MineArgs,
-    data_store: &DataStore,
+    data_store: DataEngine,
     factor_store: &FactorStore,
     factor_config: FactorConfig,
     out: &mut dyn Write,

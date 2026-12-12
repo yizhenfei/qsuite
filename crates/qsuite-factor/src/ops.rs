@@ -155,12 +155,6 @@ pub(crate) fn cross_grouped_demean(input: &[f64], mask: &[bool], groups: &[u16],
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    pub(crate) fn assert_forward_return(actual: f64, t: usize, raw: &[i32], factor: &[f64]) {
-        let forward: Vec<_> = (0..=t)
-            .map(|k| f64::from(raw[k]) * factor[k] / factor[t])
-            .collect();
-        assert!((actual - (forward[t] / forward[t - 1] - 1.0)).abs() <= 1e-12);
-    }
     #[test]
     fn domains_missing_and_boolean_logic() {
         use BoolVal::*;

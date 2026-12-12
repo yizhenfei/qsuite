@@ -3,10 +3,11 @@
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use qsuite_core::{RiskStatus, SecurityId, TradeDate};
-use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec, load_signal_panel};
+use qsuite_data_engine::{DataEngine, DataRequest, DataView};
+use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec};
+use qsuite_factor::{CheckedFactor, FieldSet};
 use qsuite_factor::{FactorSpec, MarketPanel, UniverseMask, check_factor, evaluate_on_panel_from};
 use qsuite_lgbm::{Booster, ImportanceType, LgbmLibrary};
-use qsuite_store::DataStore;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -216,7 +217,7 @@ fn normalize_importance(rows: &mut [FeatureImportanceRow], fold_count: usize) {
 }
 
 pub fn run_combine(
-    store: &DataStore,
+    store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
@@ -225,7 +226,7 @@ pub fn run_combine(
 }
 
 pub fn run_combine_with_library(
-    store: &DataStore,
+    store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
     combine_config: &CombineConfig,
@@ -250,12 +251,13 @@ pub fn run_combine_with_library(
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
     })?;
-    let (ctx, prices) = EvalContext::load_with_execution_price_history(
-        store,
-        eval_config,
-        total_warmup,
-        history_days,
-    )?;
+    let mut request = eval_config.data_request(total_warmup, FieldSet::from_batch(&checked))?;
+    request
+        .sim_context
+        .as_mut()
+        .expect("evaluation request")
+        .history_days = Some(history_days);
+    let ctx = EvalContext(store.prepare(&request)?);
     let panel = ctx.panel();
     if panel.eval_start_idx < total_warmup {
         return Err(CombineError::InsufficientHistory {
@@ -295,7 +297,7 @@ pub fn run_combine_with_library(
 
     let labels = forward_labels(
         &grid,
-        &prices,
+        &ctx.price_history,
         combine_config.label_horizon,
         combine_config.label_mode,
     );
@@ -401,7 +403,7 @@ type Signals = BTreeMap<TradeDate, Vec<(SecurityId, f64)>>;
 
 #[allow(clippy::too_many_arguments)]
 pub fn predict_combo_signals(
-    store: &DataStore,
+    store: &mut DataEngine,
     start: TradeDate,
     end: TradeDate,
     universe: &UniverseSpec,
@@ -431,25 +433,46 @@ pub fn predict_combo_signals(
         .map(|factor| factor.warmup_days)
         .max()
         .unwrap_or(0);
-    let (panel, mask) = load_signal_panel(
-        store,
-        start,
-        end,
-        universe,
+    let view = store.prepare(&DataRequest {
+        eval_start: start,
+        eval_end: Some(end),
+        warmup_days: warmup,
+        universe: universe.clone(),
         benchmark,
         min_list_days,
-        warmup,
-    )?;
+        fields: FieldSet::from_batch(&checked),
+        sim_context: None,
+    })?;
+    predict_on_view(view, preprocess, &checked, fold_models, library_path)
+}
+pub fn predict_on_view(
+    view: &DataView,
+    preprocess: FeaturePreprocess,
+    checked: &[CheckedFactor],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+) -> Result<Signals, CombineError> {
+    if checked.len() < 2 || fold_models.is_empty() {
+        return Err(CombineError::InvalidConfig(
+            "prediction requires two inputs and a fold model".into(),
+        ));
+    }
+    let panel = view.panel_view();
+    let mask = view.mask();
     let first = panel.eval_start_idx;
-    let dates = &panel.dates[first..];
+    let dates = if view.sim_context.is_some() {
+        view.obs_dates()
+    } else {
+        &panel.dates[first..]
+    };
     let library = LgbmLibrary::load(library_path)?;
     if panel.securities.is_empty() {
         return Ok(dates.iter().map(|&date| (date, Vec::new())).collect());
     }
 
-    let mut grid = FeatureGrid::new(&panel, &mask, first, checked.len())?;
+    let mut grid = FeatureGrid::new(panel, mask, first, checked.len())?;
     for (feature, factor) in checked.iter().enumerate() {
-        let output = evaluate_on_panel_from(factor, &panel, &mask, first)?;
+        let output = evaluate_on_panel_from(factor, panel, mask, first)?;
         grid.set_feature(feature, &output.values, preprocess);
     }
 
@@ -497,7 +520,7 @@ pub fn predict_combo_signals(
 }
 
 pub fn compute_factor_signals(
-    store: &DataStore,
+    store: &mut DataEngine,
     start: TradeDate,
     end: TradeDate,
     universe: &UniverseSpec,
@@ -506,15 +529,18 @@ pub fn compute_factor_signals(
     spec: &FactorSpec,
 ) -> Result<Signals, CombineError> {
     let factor = check_factor(spec)?;
-    let (panel, mask) = load_signal_panel(
-        store,
-        start,
-        end,
-        universe,
+    let view = store.prepare(&DataRequest {
+        eval_start: start,
+        eval_end: Some(end),
+        warmup_days: factor.warmup_days,
+        universe: universe.clone(),
         benchmark,
         min_list_days,
-        factor.warmup_days,
-    )?;
+        fields: FieldSet::from_checked(&factor),
+        sim_context: None,
+    })?;
+    let panel = view.panel_view();
+    let mask = view.mask();
     let first = panel.eval_start_idx;
     let dates = &panel.dates[first..];
     let securities = panel.securities.len();
@@ -522,7 +548,7 @@ pub fn compute_factor_signals(
         return Ok(dates.iter().map(|&date| (date, Vec::new())).collect());
     }
 
-    let output = evaluate_on_panel_from(&factor, &panel, &mask, first)?;
+    let output = evaluate_on_panel_from(&factor, panel, mask, first)?;
     Ok(dates
         .iter()
         .zip(output.values.chunks_exact(securities))
@@ -534,7 +560,7 @@ pub fn compute_factor_signals(
                 .zip(values)
                 .enumerate()
                 .filter(|&(col, (_, score))| {
-                    score.is_finite() && investable(&panel, &mask, first + row, col)
+                    score.is_finite() && investable(panel, mask, first + row, col)
                 })
                 .map(|(_, (security, &score))| (security.security_id, score))
                 .collect();

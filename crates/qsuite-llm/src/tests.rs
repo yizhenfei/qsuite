@@ -1103,20 +1103,18 @@ impl Drop for MiningFixture {
 #[test]
 fn negated_signal_reuse_matches_factor_evaluation_bit_for_bit() {
     use qsuite_eval::{EvalConfig, EvalContext};
-    use qsuite_factor::LoadedColumns;
 
     let fixture = MiningFixture::new();
     let mut config = EvalConfig::new("2024-01-05".parse().unwrap());
     config.neutralize = Some(NeutralizeMode::Market);
     config.param_overrides = vec![("window".into(), "3".into())];
     config.quantiles = true;
-    let ctx = EvalContext::load(&fixture.data, &config, 3).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(fixture.data.clone());
+    let ctx = EvalContext::load(&mut engine, &config, 3).unwrap();
     let source = "[params]\nwindow = 2\n[steps]\noutput = 'ts_delta(close, window)'";
     let spec = FactorSpec::parse_toml(source).unwrap();
     let negated = FactorSpec::parse_toml(&negate_factor_toml(source).unwrap()).unwrap();
-    let (original, mut signal) = ctx
-        .evaluate_with_loaded_and_signal(&spec, &config, &LoadedColumns::default())
-        .unwrap();
+    let (original, mut signal) = ctx.evaluate_with_signal(&spec, &config).unwrap();
     for value in &mut signal {
         *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
     }
@@ -1190,8 +1188,8 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
     let rejected = "[steps]\noutput = '-to_raw_number(volume)'";
     let first_provider = mining_provider(&config, &[&[rejected]]);
     let second_provider = mining_provider(&config, &[&[rejected]]);
-    let miner = MineOrchestrator::new(
-        &fixture.data,
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(fixture.data.clone()),
         &fixture.store,
         config,
         WAVE_CONFIG.into(),

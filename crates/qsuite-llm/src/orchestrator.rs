@@ -1,13 +1,11 @@
 use crate::*;
+use qsuite_data_engine::DataEngine;
 use qsuite_eval::{
     EvalConfig, EvalContext, FactorEvalReport, FactorFingerprint, FingerprintConfig,
     NeutralizedPanel, coarse_screen, exact_rank_corr,
 };
-use qsuite_factor::{
-    CheckedFactor, FactorSpec, LoadedColumns, check_factor, required_tushare_fields,
-};
+use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
-use qsuite_store::DataStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -85,17 +83,19 @@ fn evaluate_batch<T: Send, U: Send>(
     results.into_iter().map(|(_, result)| result).collect()
 }
 
-fn load_batch_columns<'a>(
-    ctx: &EvalContext,
+fn prepare_batch<'a, 'b>(
+    engine: &'a mut DataEngine,
+    warmup: usize,
     config: &EvalConfig,
-    specs: impl IntoIterator<Item = &'a FactorSpec>,
-) -> Result<LoadedColumns, LlmError> {
-    let mut fields = HashSet::new();
+    specs: impl IntoIterator<Item = &'b FactorSpec>,
+) -> Result<EvalContext<'a>, LlmError> {
+    let mut fields = FieldSet::new();
     for spec in specs {
-        let effective = spec.with_param_overrides(&config.param_overrides)?;
-        fields.extend(required_tushare_fields(&effective)?);
+        fields = fields.union(&FieldSet::from_factor(
+            &spec.with_param_overrides(&config.param_overrides)?,
+        )?);
     }
-    Ok(ctx.load_tushare_columns(fields)?)
+    Ok(EvalContext::prepare(engine, config, warmup, fields)?)
 }
 
 #[derive(Debug, Default)]
@@ -124,7 +124,7 @@ pub struct MineRunSummary {
 }
 
 pub struct MineOrchestrator<'a> {
-    data_store: &'a DataStore,
+    engine: DataEngine,
     factor_store: &'a FactorStore,
     config: MineConfig,
     raw_config_toml: String,
@@ -136,7 +136,7 @@ struct MiningSession {
     max_eval_concurrency: usize,
     eval: EvalConfig,
     fp: FingerprintConfig,
-    context: Option<(usize, EvalContext)>,
+    context: Option<(usize, String)>,
     fingerprints: Vec<(i64, FactorFingerprint)>,
     panels: HashMap<i64, NeutralizedPanel>,
     accepted: Vec<FactorRecord>,
@@ -266,12 +266,12 @@ fn legacy_feedback(
 #[rustfmt::skip]
 impl<'a> MineOrchestrator<'a> {
     pub fn new(
-        data_store: &'a DataStore, factor_store: &'a FactorStore, config: MineConfig,
+        engine: DataEngine, factor_store: &'a FactorStore, config: MineConfig,
         raw_config_toml: String, stop_flag: Arc<AtomicBool>,
     ) -> Self {
         let max_eval_concurrency = std::thread::available_parallelism()
             .map(usize::from).unwrap_or(4).min(4);
-        Self { data_store, factor_store, config, raw_config_toml, stop_flag, max_eval_concurrency }
+        Self { engine, factor_store, config, raw_config_toml, stop_flag, max_eval_concurrency }
     }
 
     pub fn with_max_eval_concurrency(mut self, n: usize) -> Self {
@@ -316,14 +316,14 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     pub fn run(
-        &self, provider: &dyn LlmProvider, resume_run_id: Option<i64>,
+        &mut self, provider: &dyn LlmProvider, resume_run_id: Option<i64>,
         on_round: Option<&mut dyn FnMut(&RoundSummary)>,
     ) -> Result<MineRunSummary, LlmError> {
         self.run_with_hooks(provider, resume_run_id, None, on_round)
     }
 
     pub fn run_with_hooks(
-        &self, provider: &dyn LlmProvider, resume_run_id: Option<i64>,
+        &mut self, provider: &dyn LlmProvider, resume_run_id: Option<i64>,
         on_start: Option<&mut dyn FnMut(i64)>,
         mut on_round: Option<&mut dyn FnMut(&RoundSummary)>,
     ) -> Result<MineRunSummary, LlmError> {
@@ -394,7 +394,7 @@ impl<'a> MineOrchestrator<'a> {
                 Some(opening) => opening,
                 None => self.opening_prompt(&session.accepted)?,
             };
-            let budget = &self.config.budget;
+            let batch_size = llm.batch_size;
             let system = build_system_prompt(llm, &self.config.gate0_complexity);
             let record_prompt = |round_no, seq, role, content: &str| {
                 store.record_mining_message(CreateMiningMessageInput {
@@ -414,13 +414,13 @@ impl<'a> MineOrchestrator<'a> {
             for round_no in 1..=run.rounds_completed {
                 let round = rounds.remove(&round_no).unwrap_or_default();
                 messages.push(ChatMessage::assistant(round.assistant_content()));
-                messages.push(ChatMessage::user(build_followup_user_prompt(round_no, llm.batch_size, &round.feedback)));
+                messages.push(ChatMessage::user(build_followup_user_prompt(round_no, batch_size, &round.feedback)));
             }
             loop {
                 let reason = match () {
                     _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
-                    _ if run.rounds_completed >= budget.max_rounds => "max_rounds",
-                    _ if budget.max_total_tokens.is_some_and(|limit| usage.total() >= limit) => "max_total_tokens",
+                    _ if run.rounds_completed >= self.config.budget.max_rounds => "max_rounds",
+                    _ if self.config.budget.max_total_tokens.is_some_and(|limit| usage.total() >= limit) => "max_total_tokens",
                     _ => "",
                 };
                 if !reason.is_empty() { return Ok(reason); }
@@ -468,16 +468,16 @@ impl<'a> MineOrchestrator<'a> {
                     _ => None,
                 }).collect();
                 let warmup = survivors.iter().map(|pending| pending.checked.warmup_days).max();
-                let mut context_error = warmup.and_then(|days| timed(&mut round.timing.ctx_ms, || session.prepare(self.data_store, store, days)).err());
+                let mut context_error = warmup.and_then(|days| timed(&mut round.timing.ctx_ms, || session.prepare(&mut self.engine, store, days)).err());
                 if warmup.is_some() && context_error.is_none() {
-                    let ctx = &session.context.as_ref().expect("loaded context").1;
+                    let warmup_days = session.context.as_ref().expect("loaded context").0;
                     let (eval, fp, gate1) = (&session.eval, &session.fp, &self.config.gate1_quality);
                     context_error = timed(&mut round.timing.eval_ms, || {
-                        let loaded = load_batch_columns(ctx, eval, survivors.iter().map(|pending| &pending.spec))?;
+                        let ctx = prepare_batch(&mut self.engine, warmup_days, eval, survivors.iter().map(|pending| &pending.spec))?;
                         let universe_avg = ctx.avg_universe_size();
                         evaluate_batch(survivors, self.max_eval_concurrency, |pending| {
                             pending.evaluation = Some(Self::evaluate_candidate(
-                                pending, ctx, eval, fp, gate1, (universe_avg, &loaded),
+                                pending, &ctx, eval, fp, gate1, universe_avg,
                             ));
                         });
                         Ok::<(), LlmError>(())
@@ -506,7 +506,7 @@ impl<'a> MineOrchestrator<'a> {
                     return Ok("stop_requested");
                 }
                 messages.push(ChatMessage::assistant(assistant));
-                let followup = build_followup_user_prompt(round.round_no, llm.batch_size, &recorded.feedback);
+                let followup = build_followup_user_prompt(round.round_no, batch_size, &recorded.feedback);
                 record_prompt(round.round_no, next_seq, MiningMessageRole::User, &followup)?;
                 next_seq += 1;
                 messages.push(ChatMessage::user(followup));
@@ -593,10 +593,10 @@ impl<'a> MineOrchestrator<'a> {
 
     fn evaluate_candidate(
         pending: &mut PendingCandidate, ctx: &EvalContext, eval: &EvalConfig, fp: &FingerprintConfig,
-        gate1: &Gate1Config, (universe_avg, loaded): (f64, &LoadedColumns),
+        gate1: &Gate1Config, universe_avg: f64,
     ) -> Result<QualityEvaluation, LlmError> {
         let (mut report, mut signal) =
-            ctx.evaluate_with_loaded_and_signal(&pending.spec, eval, loaded)?;
+            ctx.evaluate_with_signal(&pending.spec, eval)?;
         if should_flip_sign(&report, gate1) {
             pending.expr_toml = negate_factor_toml(&pending.expr_toml)?;
             pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
@@ -618,7 +618,7 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     fn process(
-        &self, session: &mut MiningSession, candidate: &GeneratedCandidate,
+        &mut self, session: &mut MiningSession, candidate: &GeneratedCandidate,
         position: (i64, usize, usize), (stage, context_error): (Precheck, &mut Option<LlmError>), timing: &mut RoundTiming,
         snapshot: &ConversationSnapshot<'_>,
     ) -> Result<AttemptOutcome, LlmError> {
@@ -643,8 +643,8 @@ impl<'a> MineOrchestrator<'a> {
         let mut conflict = None;
         let dedup_start = Instant::now();
         if let Some((panel, fp)) = &panel_and_fp {
-            session.sync_accepted(self.data_store, store, (fp.security_count, fp.sample_days))?;
-            let ctx = &session.context.as_ref().expect("loaded context").1;
+            session.sync_accepted(&mut self.engine, store, (fp.security_count, fp.sample_days))?;
+            let warmup_days = session.context.as_ref().expect("loaded context").0;
             let cached: Vec<_> = session.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
             let hits = coarse_screen(fp, &cached, gate2.max_abs_rank_corr, &session.fp)?;
             let mut resolved = Vec::with_capacity(hits.len());
@@ -662,19 +662,18 @@ impl<'a> MineOrchestrator<'a> {
                         }
                     }
                 }
-                if conflict.is_none() {
+                if conflict.is_none() && resolved.iter().any(|(id,_)| !session.panels.contains_key(id)) {
                     let missing: Vec<_> = resolved.into_iter()
                         .filter(|(id, _)| !session.panels.contains_key(id))
                         .collect();
                     let eval_cfg = &session.eval;
                     let chunk_size = session.max_eval_concurrency.max(1);
+                    let ctx = prepare_batch(&mut self.engine, warmup_days, eval_cfg, missing.iter().map(|(_, spec)| spec))?;
                     for chunk in missing.chunks(chunk_size) {
-                        let loaded = load_batch_columns(ctx, eval_cfg, chunk.iter().map(|(_, spec)| spec))?;
                         let jobs: Vec<_> = chunk.iter().map(|(id, spec)| (*id, spec)).collect();
                         let extracted = evaluate_batch(jobs, session.max_eval_concurrency, |(id, spec)| {
-                            (id, ctx.extract_neutralized_panel_with_loaded(spec, eval_cfg, &loaded))
+                            (id, ctx.extract_neutralized_panel(spec, eval_cfg))
                         });
-                        drop(loaded);
                         for ((id, spec), (_, other)) in chunk.iter().zip(extracted) {
                             let other = other?;
                             let corr = exact_rank_corr(*id, panel, &other)?.abs_mean_rank_corr;
@@ -695,11 +694,10 @@ impl<'a> MineOrchestrator<'a> {
                     .collect();
                 if !missing.is_empty() {
                     let eval_cfg = &session.eval;
-                    let loaded = load_batch_columns(ctx, eval_cfg, missing.iter().map(|(_, spec)| *spec))?;
+                    let ctx = prepare_batch(&mut self.engine, warmup_days, eval_cfg, missing.iter().map(|(_, spec)| *spec))?;
                     let extracted = evaluate_batch(missing, session.max_eval_concurrency, |(id, spec)| {
-                        (id, ctx.extract_neutralized_panel_with_loaded(spec, eval_cfg, &loaded))
+                        (id, ctx.extract_neutralized_panel(spec, eval_cfg))
                     });
-                    drop(loaded);
                     for (id, other) in extracted {
                         session.panels.insert(id, other?);
                     }
@@ -717,7 +715,8 @@ impl<'a> MineOrchestrator<'a> {
         }
         timing.dedup_ms += elapsed_ms(dedup_start);
         let replace = if let Some((_, _, spec)) = conflict.as_ref().filter(|_| gate2.allow_replace) {
-            let ctx = &session.context.as_ref().expect("loaded context").1;
+            let warmup_days = session.context.as_ref().expect("loaded context").0;
+            let ctx = prepare_batch(&mut self.engine, warmup_days, &session.eval, [spec])?;
             let old = timed(&mut timing.eval_ms, || ctx.evaluate(spec, &session.eval))?.portfolio;
             should_replace_existing(&report, old.fitness, old.two_sided_turnover, gate2)
         } else { false };
@@ -762,10 +761,20 @@ impl<'a> MineOrchestrator<'a> {
     }
 }
 
-#[rustfmt::skip]
 impl MiningSession {
-    fn prepare(&mut self, data: &DataStore, store: &FactorStore, warmup: usize) -> Result<(), LlmError> {
-        if self.context.as_ref().is_some_and(|(loaded, _)| warmup <= *loaded) { return Ok(()); }
+    fn prepare(
+        &mut self,
+        data: &mut DataEngine,
+        store: &FactorStore,
+        warmup: usize,
+    ) -> Result<(), LlmError> {
+        if self
+            .context
+            .as_ref()
+            .is_some_and(|(loaded, _)| warmup <= *loaded)
+        {
+            return Ok(());
+        }
         let mut max_warmup = warmup;
         let mut specs = Vec::with_capacity(self.accepted.len());
         for record in &self.accepted {
@@ -775,39 +784,51 @@ impl MiningSession {
         }
         let ctx = EvalContext::load(data, &self.eval, max_warmup)?;
         let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
-        let mut cached: std::collections::BTreeMap<_, _> = store.list_accepted_fingerprints(&hash)?.into_iter().collect();
+        let mut cached: std::collections::BTreeMap<_, _> = store
+            .list_accepted_fingerprints(&hash)?
+            .into_iter()
+            .collect();
         let expected = ctx.fingerprint_dimensions(&self.fp);
         let mut results = Vec::with_capacity(specs.len());
         let mut misses = Vec::new();
         for (idx, (id, spec)) in specs.iter().enumerate() {
-            let fp = cached.remove(id).filter(|fp| (fp.security_count, fp.sample_days) == expected);
+            let fp = cached
+                .remove(id)
+                .filter(|fp| (fp.security_count, fp.sample_days) == expected);
             if fp.is_none() {
                 misses.push((idx, *id, spec));
             }
             results.push(fp.map(|fp| (*id, fp)));
         }
         if !misses.is_empty() {
-            let loaded = load_batch_columns(&ctx, &self.eval, misses.iter().map(|(_, _, spec)| *spec))?;
+            let ctx = prepare_batch(
+                data,
+                max_warmup,
+                &self.eval,
+                misses.iter().map(|(_, _, spec)| *spec),
+            )?;
             let (eval, fp_cfg) = (&self.eval, &self.fp);
             let computed = evaluate_batch(misses, self.max_eval_concurrency, |(idx, id, spec)| {
-                (idx, id, ctx.extract_fingerprint_with_loaded(spec, eval, fp_cfg, &loaded))
+                (idx, id, ctx.extract_fingerprint(spec, eval, fp_cfg))
             });
-            drop(loaded);
             for (idx, id, fp) in computed {
                 let fp = fp?;
                 store.upsert_fingerprint(id, &fp)?;
                 results[idx] = Some((id, fp));
             }
         }
-        self.fingerprints = results.into_iter().map(|item| item.expect("filled fingerprint")).collect();
-        self.context = Some((max_warmup, ctx));
+        self.fingerprints = results
+            .into_iter()
+            .map(|item| item.expect("filled fingerprint"))
+            .collect();
+        self.context = Some((max_warmup, hash));
         self.panels.clear();
         Ok(())
     }
 
     fn sync_accepted(
         &mut self,
-        data: &DataStore,
+        data: &mut DataEngine,
         store: &FactorStore,
         expected: (usize, usize),
     ) -> Result<(), LlmError> {
@@ -846,16 +867,30 @@ impl MiningSession {
 
         let loaded_warmup = self.context.as_ref().map_or(0, |(loaded, _)| *loaded);
         if max_new_warmup > loaded_warmup {
-            self.accepted.extend(added.into_iter().map(|(record, _)| record));
+            self.accepted
+                .extend(added.into_iter().map(|(record, _)| record));
             return self.prepare(data, store, max_new_warmup);
         }
 
-        let ctx = &self.context.as_ref().expect("loaded context").1;
-        let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
+        let hash = &self.context.as_ref().expect("loaded context").1;
         let mut cached: BTreeMap<_, _> = store
-            .list_accepted_fingerprints(&hash)?
+            .list_accepted_fingerprints(hash)?
             .into_iter()
             .collect();
+        let missing: Vec<_> = added
+            .iter()
+            .filter(|(record, _)| {
+                !cached
+                    .get(&record.id)
+                    .is_some_and(|fp| (fp.security_count, fp.sample_days) == expected)
+            })
+            .map(|(_, spec)| spec)
+            .collect();
+        let ctx = if missing.is_empty() {
+            None
+        } else {
+            Some(prepare_batch(data, loaded_warmup, &self.eval, missing)?)
+        };
         for (record, spec) in added {
             let fp = match cached
                 .remove(&record.id)
@@ -863,7 +898,10 @@ impl MiningSession {
             {
                 Some(fp) => fp,
                 None => {
-                    let fp = ctx.extract_fingerprint(&spec, &self.eval, &self.fp)?;
+                    let fp = ctx
+                        .as_ref()
+                        .expect("prepared missing fingerprints")
+                        .extract_fingerprint(&spec, &self.eval, &self.fp)?;
                     store.upsert_fingerprint(record.id, &fp)?;
                     fp
                 }

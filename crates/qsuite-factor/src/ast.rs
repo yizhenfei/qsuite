@@ -52,7 +52,7 @@ pub enum ParamValue {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Dataset {
+pub enum Dataset {
     DailyBasic,
     MarginTrading,
     MoneyFlow,
@@ -70,7 +70,7 @@ pub(crate) enum Dataset {
 macro_rules! define_builtins {
     ($(($variant:ident, $name:literal $(, $dataset:ident)?)),+ $(,)?) => {
         /// Built-in market and index fields exposed to factor expressions.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum BuiltinField { $($variant),+ }
 
         impl BuiltinField {
@@ -88,7 +88,7 @@ macro_rules! define_builtins {
                 self as u8
             }
 
-            pub(crate) const fn dataset(self) -> Option<Dataset> {
+            pub const fn dataset(self) -> Option<Dataset> {
                 match self {
                     $(Self::$variant => define_builtins!(@dataset $($dataset)?),)+
                 }

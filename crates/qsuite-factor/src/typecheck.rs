@@ -56,6 +56,7 @@ pub struct ExprType {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedFactor {
+    pub(crate) fields: crate::FieldSet,
     pub spec: FactorSpec,
     pub step_types: Vec<(String, ExprType)>,
     pub output_type: ExprType,
@@ -528,6 +529,7 @@ pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
     };
     let node = &program.nodes[program.output];
     Ok(CheckedFactor {
+        fields: crate::engine::program_fields(&program),
         spec: spec.clone(),
         step_types: program.steps,
         output_type: node.ty,

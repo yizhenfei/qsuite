@@ -1,13 +1,13 @@
 use super::{Failure, read_factor_toml, report};
 use clap::{Args, Subcommand};
 use qsuite_core::TradeDate;
+use qsuite_data_engine::DataEngine;
 use qsuite_eval::{
     EvalConfig, EvalContext, ExactCorrResult, FactorFingerprint, FingerprintConfig, NeutralizeMode,
     NeutralizedPanel, UniverseSpec, coarse_screen, exact_rank_corr,
 };
 use qsuite_factor::{FactorSpec, check_factor};
 use qsuite_factor_store::{FactorStatus, FactorStore, ListFactorsQuery};
-use qsuite_store::DataStore;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -129,7 +129,7 @@ struct Session<'a> {
     store: &'a FactorStore,
     eval_config: EvalConfig,
     fp_config: FingerprintConfig,
-    context: EvalContext,
+    context: EvalContext<'a>,
     hash: String,
     specs: BTreeMap<i64, FactorSpec>,
 }
@@ -137,7 +137,7 @@ struct Session<'a> {
 pub(super) fn run(
     args: DedupArgs,
     store: &FactorStore,
-    data: &DataStore,
+    data: &mut DataEngine,
     stdin: &mut dyn Read,
     tty: bool,
     out: &mut dyn Write,
@@ -189,18 +189,24 @@ pub(super) fn run(
         limit: usize::MAX,
         ..Default::default()
     })?;
-    let mut warmup = candidate
-        .as_ref()
-        .map(|(_, spec)| check_factor(spec))
-        .transpose()?
-        .map_or(0, |checked| checked.warmup_days);
+    let mut fields = qsuite_factor::FieldSet::new();
+    let mut warmup = 0;
+    let mut include = |spec: &FactorSpec| -> Result<(), Failure> {
+        let checked = check_factor(spec)?;
+        warmup = warmup.max(checked.warmup_days);
+        fields = fields.union(&qsuite_factor::FieldSet::from_checked(&checked));
+        Ok(())
+    };
+    if let Some((_, spec)) = &candidate {
+        include(spec)?;
+    }
     let mut specs = BTreeMap::new();
     for item in accepted {
         let spec = FactorSpec::parse_toml(&item.factor.expr_toml)?;
-        warmup = warmup.max(check_factor(&spec)?.warmup_days);
+        include(&spec)?;
         specs.insert(item.factor.id, spec);
     }
-    let context = EvalContext::load(data, &eval_config, warmup)?;
+    let context = EvalContext::prepare(data, &eval_config, warmup, fields)?;
     let hash = context.fingerprint_config_hash(&eval_config, &fp_config);
     let session = Session {
         store,

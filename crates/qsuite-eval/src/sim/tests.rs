@@ -90,7 +90,13 @@ fn suspended_prices_telescope_and_limits_depend_on_execution_mode() {
         (ExecPriceMode::Vwap, 4., 16., false, false),
     ] {
         let quote = |trading, open, vwap| {
-            execution_quote(mode, trading, 16., [open, 10., 10.], [vwap, 9., 11.])
+            execution_quote(
+                mode,
+                trading,
+                16.,
+                (open, (at_upper(10., 10.), at_lower(10., 10.))),
+                (vwap, (at_upper(9., 10.), at_lower(11., 10.))),
+            )
         };
         let (first, buy, sell) = quote(true, 8., 4.);
         let prices = [
@@ -106,10 +112,11 @@ fn suspended_prices_telescope_and_limits_depend_on_execution_mode() {
                 .product::<f64>(),
             end / start
         );
-        assert_eq!(at_upper(buy, 10.), up);
-        assert_eq!(at_lower(sell, 10.), down);
-        let (_, buy, sell) = execution_quote(mode, true, 0., [10.; 3], [10.; 3]);
-        assert!(at_upper(buy, 10.) && at_lower(sell, 10.));
+        assert_eq!(buy, up);
+        assert_eq!(sell, down);
+        let (_, buy, sell) =
+            execution_quote(mode, true, 0., (10., (true, true)), (10., (true, true)));
+        assert!(buy && sell);
     }
 }
 #[test]

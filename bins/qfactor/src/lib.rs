@@ -5,10 +5,12 @@ mod mine;
 mod report;
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use qsuite_core::{SecurityId, TradeDate};
+use qsuite_data_engine::DataEngine;
 use qsuite_eval::{
     EvalConfig, EvalContext, EvalError, EvalTiming, ExecPriceMode, FactorEvalRunTiming,
     NeutralizeMode, UniverseSpec, evaluate_factor_report_with_timing,
 };
+use qsuite_factor::FieldSet;
 use qsuite_factor::{FactorError, FactorSpec, check_factor};
 use qsuite_factor_store::*;
 use qsuite_storage::{StorageLayout, config, sqlite::SqliteConfig};
@@ -265,6 +267,7 @@ fn execute(
             .map_err(|e| Failure(1, e.to_string()))?;
     let factors = FactorStore::with_config(layout.db_path(), &SqliteConfig::from(&settings));
     let market = DataStore::new(layout.market_dir());
+    let mut engine = DataEngine::new(market.clone());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
     match cli.command {
         Command::Check {
@@ -302,23 +305,23 @@ fn execute(
             })?;
             report::record(out, &factor)?;
         }
-        Command::Dedup(args) => dedup::run(args, &factors, &market, stdin, tty, out)?,
+        Command::Dedup(args) => dedup::run(args, &factors, &mut engine, stdin, tty, out)?,
         Command::Combine(args) => combine::execute(
             args,
             &factors,
-            &market,
+            &mut engine,
             &layout,
             lightgbm.library_path.as_deref(),
             out,
         )?,
-        Command::Mine(args) => mine::run(args, &market, &factors, factor_config, out, err)?,
+        Command::Mine(args) => mine::run(args, engine, &factors, factor_config, out, err)?,
         Command::Eval(a) => {
             let started = Instant::now();
             let config = a.eval.config(a.params.clone());
             if a.all || a.status.is_some() || a.targets.len() > 1 {
                 return evaluate_batch(
                     &factors,
-                    &market,
+                    &mut engine,
                     &layout,
                     lightgbm.library_path.as_deref(),
                     a,
@@ -344,20 +347,21 @@ fn execute(
             let load_spec_us = report::elapsed_us(started);
             let (r, eval, effective) = match input {
                 EvalInput::Expr(spec) => {
-                    let (r, eval) = evaluate_factor_report_with_timing(&market, &spec, &config)?;
+                    let (r, eval) =
+                        evaluate_factor_report_with_timing(&mut engine, &spec, &config)?;
                     let effective = effective_spec(&spec, &config)?;
                     (r, eval, Some(effective))
                 }
                 EvalInput::Lgbm(spec) => {
                     let stage = Instant::now();
                     let (context, load) = EvalContext::load_with_timing(
-                        &market,
+                        &mut engine,
                         &config,
                         combine::warmup_days(&spec),
+                        combine::fields(&spec)?,
                     )?;
                     let factor = registered.as_ref().expect("LightGBM factor is registered");
                     let r = combine::evaluate(
-                        &market,
                         &layout,
                         lightgbm.library_path.as_deref(),
                         &context,
@@ -457,7 +461,7 @@ fn execute(
 
 fn evaluate_batch(
     store: &FactorStore,
-    market: &DataStore,
+    market: &mut DataEngine,
     layout: &StorageLayout,
     library_path: Option<&Path>,
     args: EvalArgs,
@@ -503,19 +507,28 @@ fn evaluate_batch(
     if factors.is_empty() {
         return Err(Failure(1, "no matching factors found".into()));
     }
+    let mut fields = FieldSet::new();
     let mut max_warmup_days = 0;
     let mut inputs = Vec::with_capacity(factors.len());
     for factor in &factors {
         let input = EvalInput::registered(store, factor, config)?;
         let warmup = match &input {
-            EvalInput::Expr(spec) => check_factor(&effective_spec(spec, config)?)?.warmup_days,
-            EvalInput::Lgbm(spec) => combine::warmup_days(spec),
+            EvalInput::Expr(spec) => {
+                let checked = check_factor(&effective_spec(spec, config)?)?;
+                fields = fields.union(&FieldSet::from_checked(&checked));
+                checked.warmup_days
+            }
+            EvalInput::Lgbm(spec) => {
+                fields = fields.union(&combine::fields(spec)?);
+                combine::warmup_days(spec)
+            }
         };
         max_warmup_days = max_warmup_days.max(warmup);
         inputs.push(input);
     }
     let load_spec_us = report::elapsed_us(started);
-    let (context, context_load) = EvalContext::load_with_timing(market, config, max_warmup_days)?;
+    let (context, context_load) =
+        EvalContext::load_with_timing(market, config, max_warmup_days, fields)?;
     let mut results = Vec::with_capacity(factors.len());
     let mut timings = Vec::with_capacity(factors.len());
     for (factor, input) in factors.into_iter().zip(inputs) {
@@ -523,15 +536,8 @@ fn evaluate_batch(
             EvalInput::Expr(spec) => context.evaluate_with_timing(&spec, config)?,
             EvalInput::Lgbm(spec) => {
                 let stage = Instant::now();
-                let evaluation = combine::evaluate(
-                    market,
-                    layout,
-                    library_path,
-                    &context,
-                    config,
-                    &factor,
-                    &spec,
-                )?;
+                let evaluation =
+                    combine::evaluate(layout, library_path, &context, config, &factor, &spec)?;
                 let run = FactorEvalRunTiming {
                     total_us: report::elapsed_us(stage),
                     ..Default::default()

@@ -1480,6 +1480,7 @@ dependencies = [
  "qsuite-backtest-store",
  "qsuite-combine",
  "qsuite-core",
+ "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-store",
@@ -1521,6 +1522,7 @@ dependencies = [
  "ctrlc",
  "qsuite-combine",
  "qsuite-core",
+ "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-store",
@@ -1570,6 +1572,7 @@ name = "qsuite-combine"
 version = "0.1.0"
 dependencies = [
  "qsuite-core",
+ "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-lgbm",
@@ -1590,10 +1593,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "qsuite-data-engine"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "parquet",
+ "qsuite-core",
+ "qsuite-factor",
+ "qsuite-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "qsuite-eval"
 version = "0.1.0"
 dependencies = [
  "qsuite-core",
+ "qsuite-data-engine",
  "qsuite-factor",
  "qsuite-store",
  "serde",
@@ -1605,11 +1623,7 @@ dependencies = [
 name = "qsuite-factor"
 version = "0.1.0"
 dependencies = [
- "arrow-array",
- "parquet",
  "qsuite-core",
- "qsuite-store",
- "serde_json",
  "sha2",
  "toml",
 ]
@@ -1690,6 +1704,7 @@ dependencies = [
  "chrono",
  "log",
  "qsuite-core",
+ "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-store",

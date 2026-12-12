@@ -115,11 +115,17 @@ fn shared_context_matches_individual_reports() {
     let slow =
         FactorSpec::parse_toml("[params]\nk = 2\n[steps]\noutput = 'cs_rank(ts_delta(close, k))'")
             .unwrap();
-    let (context, timing) = EvalContext::load_with_timing(&store, &config, 3).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
+    let (context, timing) =
+        EvalContext::load_with_timing(&mut engine, &config, 3, Default::default()).unwrap();
     assert_eq!(timing.panel_load.cols, 13);
     for (spec, warmup) in [(&fast, 0), (&slow, 3)] {
-        let (individual, timing) =
-            qsuite_eval::evaluate_factor_report_with_timing(&store, spec, &config).unwrap();
+        let (individual, timing) = qsuite_eval::evaluate_factor_report_with_timing(
+            &mut qsuite_data_engine::DataEngine::new(store.clone()),
+            spec,
+            &config,
+        )
+        .unwrap();
         let shared = context.evaluate(spec, &config).unwrap();
         assert_eq!(timing.panel_load.cols, if warmup == 0 { 12 } else { 13 });
         assert_eq!(shared.config.warmup_days, warmup);
@@ -129,7 +135,8 @@ fn shared_context_matches_individual_reports() {
             serde_json::to_vec(&shared).unwrap()
         );
     }
-    let shallow = EvalContext::load(&store, &config, 0).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
+    let shallow = EvalContext::load(&mut engine, &config, 0).unwrap();
     assert!(matches!(
         shallow.evaluate(&slow, &config),
         Err(EvalError::InvalidConfig(_))
@@ -142,7 +149,15 @@ fn shared_context_matches_individual_reports() {
     ));
     config.ic_horizon = 2;
     assert_eq!(
-        serde_json::to_vec(&evaluate_factor_report(&store, &fast, &config).unwrap()).unwrap(),
+        serde_json::to_vec(
+            &evaluate_factor_report(
+                &mut qsuite_data_engine::DataEngine::new(store.clone()),
+                &fast,
+                &config
+            )
+            .unwrap()
+        )
+        .unwrap(),
         serde_json::to_vec(&context.evaluate(&fast, &config).unwrap()).unwrap(),
     );
 }
@@ -154,7 +169,8 @@ fn signal_matrix_matches_factor_report_and_checks_observation_shape() {
     config.decay = 2;
     let spec = FactorSpec::parse_toml("[steps]\noutput = 'ts_delta(close, 2)'").unwrap();
     let checked = check_factor(&spec).unwrap();
-    let context = EvalContext::load(&store, &config, checked.warmup_days).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
+    let context = EvalContext::load(&mut engine, &config, checked.warmup_days).unwrap();
     let panel = context.panel();
     assert_eq!(
         [
@@ -221,14 +237,17 @@ fn resolved_benchmark_supplies_close_and_amount_independently_of_membership() {
     let (_fixture, store, dates) = fixture();
     let mut config = EvalConfig::new(dates[5]);
     config.universe = "000905.SH".parse().unwrap();
-    let linked_context = EvalContext::load(&store, &config, 1).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
+    let linked_context = EvalContext::load(&mut engine, &config, 1).unwrap();
     let mut overridden = config.clone();
     overridden.benchmark = Some("000300.SH".parse().unwrap());
-    let override_context = EvalContext::load(&store, &overridden, 1).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
+    let override_context = EvalContext::load(&mut engine, &overridden, 1).unwrap();
     let mut wide = config.clone();
     wide.universe = "000300.SH".parse().unwrap();
     wide.benchmark = Some("000905.SH".parse().unwrap());
-    let wide_context = EvalContext::load(&store, &wide, 1).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(store.clone());
+    let wide_context = EvalContext::load(&mut engine, &wide, 1).unwrap();
 
     for field in ["bench_close", "bench_amount"] {
         let spec =
@@ -263,13 +282,29 @@ fn index_ranges_require_active_constituents_and_a_valid_benchmark() {
             "no active constituents for {id} in {}..={}",
             dates[1], dates[3]
         ));
-        assert_eq!(EvalContext::load(&store, &config, 0).err(), Some(expected));
+        assert_eq!(
+            EvalContext::load(
+                &mut qsuite_data_engine::DataEngine::new(store.clone()),
+                &config,
+                0
+            )
+            .err(),
+            Some(expected)
+        );
     }
 
     config.universe = "all-stock".parse().unwrap();
     for id in ["600000.SH", "000922.SH"] {
         config.benchmark = Some(id.parse().unwrap());
         let expected = EvalError::InvalidConfig(format!("unknown benchmark index {id}"));
-        assert_eq!(EvalContext::load(&store, &config, 0).err(), Some(expected));
+        assert_eq!(
+            EvalContext::load(
+                &mut qsuite_data_engine::DataEngine::new(store.clone()),
+                &config,
+                0
+            )
+            .err(),
+            Some(expected)
+        );
     }
 }
