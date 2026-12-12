@@ -367,6 +367,20 @@ export interface PricingParserSetting {
   model_id: number | null;
 }
 
+export interface SiteSettings {
+  max_concurrent_jobs: number;
+  usd_to_cny: Decimal;
+  defaults: {
+    max_concurrent_jobs: number;
+    usd_to_cny: Decimal;
+  };
+}
+
+export interface UpdateSiteSettings {
+  max_concurrent_jobs?: number;
+  usd_to_cny?: Decimal;
+}
+
 export interface SourceInput {
   provider_id: string;
   name: string;

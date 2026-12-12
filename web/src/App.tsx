@@ -6,6 +6,7 @@ import FactorsView from './components/FactorsView';
 import JobsView from './components/JobsView';
 import MaintenanceView from './components/MaintenanceView';
 import PricingView from './components/PricingView';
+import SiteSettingsView from './components/SiteSettingsView';
 import { BrandMark, ErrorText, errorMessage, useQuery } from './components/ui';
 import type { Notify } from './components/ui';
 
@@ -14,13 +15,14 @@ const views = {
   factors: '因子库',
   maintenance: '维护事件',
   pricing: '模型配置',
+  settings: '全站配置',
 };
 type View = keyof typeof views;
 
 type NavGroup = 'factor' | 'maintenance';
 const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
   { id: 'factor', label: '因子', items: ['jobs', 'factors'] },
-  { id: 'maintenance', label: '维护任务', items: ['maintenance', 'pricing'] },
+  { id: 'maintenance', label: '维护任务', items: ['maintenance', 'pricing', 'settings'] },
 ];
 
 export default function App() {
@@ -188,6 +190,7 @@ export default function App() {
         {view === 'factors' && <FactorsView notify={notify} />}
         {view === 'maintenance' && <MaintenanceView notify={notify} refreshStatus={refreshStatus} />}
         {view === 'pricing' && <PricingView notify={notify} refreshStatus={refreshStatus} />}
+        {view === 'settings' && <SiteSettingsView status={status.data} notify={notify} refreshStatus={refreshStatus} />}
       </main>
       {toast && <div className="toast" role="status"><span className={`dot ${toast.tone}`} />{toast.message}</div>}
     </>

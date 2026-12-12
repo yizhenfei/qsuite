@@ -248,6 +248,11 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .diff-value pre { max-width: min(46vw, 420px); max-height: 220px; overflow: auto; text-align: left; }
 
 .pricing-cards { display: grid; grid-template-columns: calc((100% - 24px) / 3) minmax(0, 1fr); gap: 12px; }
+.settings-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+.settings-card { display: grid; align-content: start; gap: 12px; padding: 16px; min-width: 0; }
+.settings-card input { margin-top: 4px; }
+.settings-hint { display: block; margin-top: 4px; font-size: 11px; }
+.settings-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 .parser-card { display: grid; align-content: start; gap: 10px; min-width: 0; padding: 14px; }
 .llm-badge { display: inline-block; padding: 1px 6px; border-radius: 4px; background: var(--raised); font-size: 11px; font-weight: 500; white-space: nowrap; }
 .model-capabilities { display: flex; flex-wrap: wrap; gap: 4px; margin-block: 3px; }
@@ -544,7 +549,7 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .factor-bar > span { display: block; height: 100%; border-radius: inherit; background: currentColor; }
 
 @media (max-width: 1023px) {
-  .pricing-cards { grid-template-columns: minmax(0, 1fr); }
+  .pricing-cards, .settings-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
   .factor-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
