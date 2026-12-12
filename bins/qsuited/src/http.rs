@@ -45,6 +45,10 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/metrics", get(metrics))
         .route("/jobs/{id}/conversations", get(conversations))
+        .route(
+            "/jobs/{id}/cost-policy",
+            axum::routing::put(update_cost_policy),
+        )
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/jobs/{id}/logs", get(logs))
@@ -776,6 +780,16 @@ async fn retry_job(
     ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(blocking(move || manager.retry_job(id)).await?))
+}
+
+async fn update_cost_policy(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(policy): ApiJson<CostPolicy>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.update_job_cost_policy(id, policy)).await?,
+    ))
 }
 
 async fn logs(

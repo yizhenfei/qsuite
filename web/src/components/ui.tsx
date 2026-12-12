@@ -282,6 +282,12 @@ export function moneyInCny(value: string, currency: string, usdToCny = DEFAULT_U
   return `¥${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`;
 }
 
+export function modelCurrencyToCnyInput(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY) {
+  if (!isUsd(currency)) return decimalText(value, 2);
+  const cents = cnyCents(value, currency, usdToCny, 1);
+  return `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`;
+}
+
 export function cnyToUsd(cnyValue: string, usdToCny = DEFAULT_USD_TO_CNY, decimals = 4) {
   const cny = decimalParts(cnyValue);
   const rate = decimalParts(usdToCny);

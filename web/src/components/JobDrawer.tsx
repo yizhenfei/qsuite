@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { Job, MiningMessage } from '../api/types';
+import type { Job, JobDetail, MiningMessage } from '../api/types';
+import { MiningConfigBody, parseTomlToForm } from './JobConfigForm';
+import type { ConfigMode } from './JobConfigForm';
+import { cleanProviderName } from './LlmOptions';
 import {
-  Costs, Dialog, Empty, ErrorText, JobState, Pagination, dateLabel, durationLabel,
-  errorMessage, isJobRetrying, money, tierLabel, useQuery,
+  Costs, DEFAULT_USD_TO_CNY, Dialog, Empty, ErrorText, JobState, Pagination, cnyToUsd,
+  dateLabel, decimalInput, durationLabel, errorMessage, isJobRetrying, isUsd,
+  modelCurrencyToCnyInput, money, tierLabel, useQuery,
 } from './ui';
 import type { Notify } from './ui';
 
@@ -306,19 +311,204 @@ function ConversationView({ id, running }: { id: number; running: boolean }) {
   );
 }
 
-export default function JobDrawer({ initialJob, notify, onChanged, onClose }: {
+function JobConfigTab({
+  job,
+  configToml,
+  configLoading,
+  usdToCny,
+  onSaved,
+}: {
+  job: Job;
+  configToml: string | null | undefined;
+  configLoading: boolean;
+  usdToCny: string;
+  onSaved: (updated: Job) => void;
+}) {
+  const providers = useQuery(api.providers);
+  const models = useQuery(api.models);
+  const selectedModel = models.data?.find((item) => item.id === job.model_id);
+  const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
+  const usdModel = isUsd(job.currency);
+  const editable = (job.status === 'queued' || job.status === 'running') && job.stop_reason === null;
+
+  const initialMaxCost = useMemo(
+    () => modelCurrencyToCnyInput(job.max_cost_per_factor, job.currency, usdToCny),
+    [job.max_cost_per_factor, job.currency, usdToCny],
+  );
+  const initialMinutes = useMemo(
+    () => String(Math.max(1, Math.round(job.window_secs / 60))),
+    [job.window_secs],
+  );
+  const initialTotal = useMemo(
+    () => (job.max_total_cost ? modelCurrencyToCnyInput(job.max_total_cost, job.currency, usdToCny) : ''),
+    [job.max_total_cost, job.currency, usdToCny],
+  );
+
+  const [maxCost, setMaxCost] = useState(initialMaxCost);
+  const [minutes, setMinutes] = useState(initialMinutes);
+  const [total, setTotal] = useState(initialTotal);
+  const [mode, setMode] = useState<ConfigMode>('ui');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    setMaxCost(initialMaxCost);
+    setMinutes(initialMinutes);
+    setTotal(initialTotal);
+  }, [initialMaxCost, initialMinutes, initialTotal]);
+
+  const parsedForm = useMemo(() => parseTomlToForm(configToml), [configToml]);
+  const maxCostChanged = maxCost.trim() !== initialMaxCost;
+  const minutesChanged = minutes.trim() !== initialMinutes;
+  const totalChanged = total.trim() !== initialTotal;
+  const dirty = maxCostChanged || minutesChanged || totalChanged;
+
+  const maxCostUsdHint = usdModel && decimalInput(maxCost, true)
+    ? `≈ $${maxCostChanged ? cnyToUsd(maxCost.trim(), usdToCny, 2) : Number(job.max_cost_per_factor).toFixed(2)}`
+    : undefined;
+  const totalUsdHint = usdModel && total.trim() && decimalInput(total, true)
+    ? `≈ $${totalChanged || !job.max_total_cost ? cnyToUsd(total.trim(), usdToCny, 2) : Number(job.max_total_cost).toFixed(2)}`
+    : undefined;
+
+  function resetCostFields() {
+    setMaxCost(initialMaxCost);
+    setMinutes(initialMinutes);
+    setTotal(initialTotal);
+    setError(undefined);
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!editable || !dirty) return;
+    setError(undefined);
+    const trimmedMaxCost = maxCost.trim();
+    const trimmedMinutes = minutes.trim();
+    const trimmedTotal = total.trim();
+    const windowSecs = Number(trimmedMinutes) * 60;
+    if (!decimalInput(trimmedMaxCost, true) || (trimmedTotal && !decimalInput(trimmedTotal, true))) {
+      return setError('费用上限须为大于零的十进制金额');
+    }
+    if (!/^\d+$/.test(trimmedMinutes) || !Number.isSafeInteger(windowSecs) || windowSecs <= 0) {
+      return setError('时间窗口须为正整数分钟');
+    }
+
+    const nextMaxCost = maxCostChanged
+      ? (usdModel ? cnyToUsd(trimmedMaxCost, usdToCny, 4) : trimmedMaxCost)
+      : job.max_cost_per_factor;
+    const nextWindowSecs = minutesChanged ? windowSecs : job.window_secs;
+    const nextMaxTotal = !trimmedTotal
+      ? null
+      : totalChanged
+        ? (usdModel ? cnyToUsd(trimmedTotal, usdToCny, 4) : trimmedTotal)
+        : job.max_total_cost;
+
+    setSaving(true);
+    try {
+      const updated = await api.updateJobCostPolicy(job.id, {
+        max_cost_per_factor: nextMaxCost,
+        window_secs: nextWindowSecs,
+        max_total_cost: nextMaxTotal,
+      });
+      onSaved(updated);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <form className="form-stack" onSubmit={save}>
+      <div className="field-grid two">
+        <label>任务名称
+          <input value={job.title} disabled />
+        </label>
+        <label>
+          <span className="label-row">
+            <span>选择模型</span>
+            {provider && <span className="muted">{cleanProviderName(provider.name)}</span>}
+          </span>
+          <select value={job.pricing_model} disabled>
+            <option value={job.pricing_model}>{selectedModel?.display_name ?? job.pricing_model}</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="field-grid three">
+        <label>
+          <span className="label-row">
+            <span>单因子上限 (¥)</span>
+            {maxCostUsdHint && <span className="mono muted" title={`按 1 USD = ¥${usdToCny} 折算`}>{maxCostUsdHint}</span>}
+          </span>
+          <input className="mono" required inputMode="decimal" disabled={!editable || saving}
+            value={maxCost} onChange={(event) => setMaxCost(event.target.value)} />
+        </label>
+        <label>时间窗口（分钟）
+          <input className="mono" type="number" min={1} step={1} required disabled={!editable || saving}
+            value={minutes} onChange={(event) => setMinutes(event.target.value)} />
+        </label>
+        <label>
+          <span className="label-row">
+            <span>总费用上限 (¥)（可选）</span>
+            {totalUsdHint && <span className="mono muted" title={`按 1 USD = ¥${usdToCny} 折算`}>{totalUsdHint}</span>}
+          </span>
+          <input className="mono" inputMode="decimal" placeholder="不限" disabled={!editable || saving}
+            value={total} onChange={(event) => setTotal(event.target.value)} />
+        </label>
+      </div>
+
+      <div className="config-heading">
+        <span className="muted" style={{ fontSize: 12 }}>
+          {editable
+            ? '可在线调整上方 3 项成本熔断与预算参数（下一轮结算立即生效）；下方挖掘配置已锁定。'
+            : '当前任务已结束或正在停止，所有配置均为锁定只读状态。'}
+        </span>
+        {editable && (
+          <span className="inline-actions">
+            {dirty && (
+              <button type="button" className="button muted" onClick={resetCostFields} disabled={saving}>
+                重置
+              </button>
+            )}
+            <button type="submit" className="button primary" disabled={!dirty || saving}>
+              {saving ? '保存中…' : '保存修改'}
+            </button>
+          </span>
+        )}
+      </div>
+
+      <ErrorText message={error} />
+
+      {configLoading && configToml === undefined ? (
+        <div className="surface"><Empty>正在加载任务配置…</Empty></div>
+      ) : (
+        <MiningConfigBody
+          mode={mode}
+          onModeChange={setMode}
+          form={parsedForm}
+          selectedModel={selectedModel}
+          toml={configToml ?? ''}
+          locked
+        />
+      )}
+    </form>
+  );
+}
+
+export default function JobDrawer({ initialJob, usdToCny = DEFAULT_USD_TO_CNY, notify, onChanged, onClose }: {
   initialJob: Job;
+  usdToCny?: string;
   notify?: Notify;
   onChanged?: () => void;
   onClose: () => void;
 }) {
   const id = initialJob.id;
-  const [tab, setTab] = useState<'rounds' | 'conversations' | 'logs'>('rounds');
+  const [tab, setTab] = useState<'rounds' | 'conversations' | 'logs' | 'config'>('rounds');
   const [retrying, setRetrying] = useState(false);
   const [retryError, setRetryError] = useState<string>();
   const readJob = useCallback((signal: AbortSignal) => api.job(id, signal), [id]);
   const detail = useQuery(readJob, { interval: 3000 });
-  const job = detail.data ?? initialJob;
+  const job: Job | JobDetail = detail.data ?? initialJob;
   const running = job.status === 'queued' || job.status === 'running';
 
   async function retryNow() {
@@ -347,10 +537,11 @@ export default function JobDrawer({ initialJob, notify, onChanged, onClose }: {
           <button type="button" aria-pressed={tab === 'rounds'} onClick={() => setTab('rounds')}>逐轮成交明细</button>
           <button type="button" aria-pressed={tab === 'conversations'} onClick={() => setTab('conversations')}>对话记录</button>
           <button type="button" aria-pressed={tab === 'logs'} onClick={() => setTab('logs')}>实时日志流</button>
+          <button type="button" aria-pressed={tab === 'config'} onClick={() => setTab('config')}>任务配置</button>
         </div>
         <span className="drawer-summary mono" title="边际成本 / 上限 · 累计花费 / 上限">
-          <span className="muted">{durationLabel(job.window_secs)} </span><Costs job={job} marginal />
-          <span className="muted"> · </span><Costs job={job} />
+          <span className="muted">{durationLabel(job.window_secs)} </span><Costs job={job} usdToCny={usdToCny} marginal />
+          <span className="muted"> · </span><Costs job={job} usdToCny={usdToCny} />
         </span>
       </div>
       <div className="drawer-body">
@@ -361,6 +552,19 @@ export default function JobDrawer({ initialJob, notify, onChanged, onClose }: {
         {tab === 'rounds' && <RoundDetails id={id} />}
         {tab === 'conversations' && <ConversationView id={id} running={running} />}
         <LogStream id={id} active={tab === 'logs'} />
+        {tab === 'config' && (
+          <JobConfigTab
+            job={job}
+            configToml={detail.data?.config_toml}
+            configLoading={detail.loading}
+            usdToCny={usdToCny}
+            onSaved={(updated) => {
+              detail.update((previous) => ({ ...previous, ...updated }));
+              onChanged?.();
+              notify?.(`已更新任务 #${id} 熔断与预算配置`, 'green');
+            }}
+          />
+        )}
       </div>
     </Dialog>
   );

@@ -1171,6 +1171,34 @@ impl Store {
         })
     }
 
+    pub(crate) fn update_cost_policy(&self, id: i64, policy: CostPolicy) -> Result<Job> {
+        self.write(move |tx| {
+            let job = find_job(tx, id)?;
+            if !matches!(job.status, JobStatus::Queued | JobStatus::Running)
+                || job.stop_reason.is_some()
+            {
+                return Err(JobsError::Conflict(
+                    "only active jobs can update cost policy".into(),
+                ));
+            }
+            tx.execute(
+                "UPDATE jobs SET max_cost_per_factor = ?2, window_secs = ?3,
+                max_total_cost = ?4, updated_at = ?5 WHERE id = ?1",
+                params![
+                    id,
+                    policy.max_cost_per_factor.to_string(),
+                    i64::try_from(policy.window_secs).expect("validated window_secs"),
+                    policy.max_total_cost.map(|value| value.to_string()),
+                    now()
+                ],
+            )?;
+            let mut updated = find_job(tx, id)?;
+            updated.window = window_snapshot(tx, &updated)?;
+            fill_gate_totals(tx, &mut updated)?;
+            Ok(updated)
+        })
+    }
+
     pub(crate) fn set_pid(&self, id: i64, pid: Option<u32>) -> Result<()> {
         self.write(move |tx| {
             tx.execute(

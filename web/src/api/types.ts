@@ -237,12 +237,14 @@ export interface CostPolicy {
   max_total_cost: Decimal | null;
 }
 
+export type UpdateCostPolicyInput = Omit<CostPolicy, 'max_total_cost'> & { max_total_cost?: Decimal | null };
+
 export interface SubmitJobInput {
   title: string;
   model_id: number;
   config_toml: string;
   extra_prompt?: string | null;
-  cost_policy: Omit<CostPolicy, 'max_total_cost'> & { max_total_cost?: Decimal | null };
+  cost_policy: UpdateCostPolicyInput;
 }
 
 export interface Job extends CostPolicy {

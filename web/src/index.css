@@ -139,6 +139,7 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .filter-list { max-width: 100%; gap: 4px; overflow-x: auto; padding: 2px; margin: -2px; }
 .filter { display: inline-flex; gap: 6px; align-items: center; flex: none; border-radius: 4px; padding: 4px 10px; white-space: nowrap; }
 .row-buttons { flex: none; gap: 8px; }
+.inline-actions { display: inline-flex; align-items: center; gap: 8px; }
 .icon-label { display: inline-flex; align-items: center; gap: 6px; }
 .text-button { white-space: nowrap; }
 .text-button:not(:disabled):hover { text-decoration: underline; text-underline-offset: 2px; }
@@ -326,9 +327,11 @@ input:not([type='checkbox']), select, textarea {
   color: var(--text);
   padding: 6px 10px;
 }
-.dialog-body input:not([type='checkbox']), .dialog-body select, .dialog-body textarea { padding: 7px 10px; margin-top: 4px; }
-.dialog-body textarea { resize: vertical; }
+:is(.dialog-body, .drawer-body) :is(input:not([type='checkbox']), select, textarea) { padding: 7px 10px; margin-top: 4px; }
+:is(.dialog-body, .drawer-body) textarea { resize: vertical; }
 .dialog-body input[readonly] { color: var(--muted); }
+:is(input, select, textarea):disabled { opacity: .62; cursor: not-allowed; }
+.check-label:has(input:disabled) { opacity: .62; cursor: not-allowed; }
 input::placeholder, textarea::placeholder { color: rgb(126 131 148 / 46%); }
 input:focus, select:focus, textarea:focus { outline: none; border-color: rgb(255 255 255 / 28%); }
 input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: var(--text); }

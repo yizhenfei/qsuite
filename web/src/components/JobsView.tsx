@@ -397,7 +397,7 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
         </table>
       </div>
       <Pagination page={page} hasNext={(jobs.data?.length ?? 0) > pageSize} onChange={setPage} />
-      {selected && <JobDrawer key={selected.id} initialJob={selected} notify={notify} onChanged={refresh} onClose={() => setSelected(undefined)} />}
+      {selected && <JobDrawer key={selected.id} initialJob={selected} usdToCny={usdToCny} notify={notify} onChanged={refresh} onClose={() => setSelected(undefined)} />}
       {creating && <NewJobModal usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
         const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;

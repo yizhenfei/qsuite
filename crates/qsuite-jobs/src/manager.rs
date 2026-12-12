@@ -1,6 +1,6 @@
 use crate::{
-    Job, JobRunRef, JobStatus, JobsConfig, JobsError, MaintenanceEvent, Result, RoundMetrics,
-    Store, SubmitMiningJobRequest,
+    CostPolicy, Job, JobRunRef, JobStatus, JobsConfig, JobsError, MaintenanceEvent, Result,
+    RoundMetrics, Store, SubmitMiningJobRequest,
     job_logs::{self, RollingLog},
     store::timestamp,
 };
@@ -463,6 +463,21 @@ impl JobManager {
             + 1;
         self.inner.retry_signal.send_replace((id, seq));
         Ok(job)
+    }
+
+    pub fn update_job_cost_policy(&self, id: i64, policy: CostPolicy) -> Result<Job> {
+        if policy.max_cost_per_factor <= Decimal::ZERO
+            || policy.window_secs == 0
+            || policy.window_secs > i64::MAX as u64
+            || policy
+                .max_total_cost
+                .is_some_and(|max| max <= Decimal::ZERO)
+        {
+            return Err(JobsError::Invalid(
+                "positive cost limits and window are required".into(),
+            ));
+        }
+        self.store().update_cost_policy(id, policy)
     }
 
     pub fn public_mining_config(&self, job: &Job) -> Option<String> {
