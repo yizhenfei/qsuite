@@ -19,6 +19,10 @@ pub enum Dataset {
     #[value(name = "moneyflow")]
     MoneyFlow,
     Financial,
+    Forecast,
+    IndexWeight,
+    Events,
+    FundShare,
 }
 
 impl Dataset {
@@ -35,6 +39,10 @@ impl Dataset {
             Self::Margin => "margin",
             Self::MoneyFlow => "moneyflow",
             Self::Financial => "financial",
+            Self::Forecast => "forecast",
+            Self::IndexWeight => "index-weight",
+            Self::Events => "events",
+            Self::FundShare => "fund-share",
         }
     }
 }

@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use qsuite_core::{
-    CALENDAR_START_DATE, DailyBasic, EtfNav, FinancialReport, MarginTrading, MoneyFlow,
-    SecurityInfo, ShareCapital, TradeDate, TradingCalendar,
+    CALENDAR_START_DATE, DailyBasic, EtfNav, Express, FinancialReport, Forecast, FundShare,
+    HolderNumber, HolderTrade, IndexWeight, MarginTrading, MoneyFlow, PledgeStat, Repurchase,
+    SecurityInfo, ShareCapital, ShareFloat, TradeDate, TradingCalendar,
 };
 use qsuite_storage::{StorageError, fs::atomic_write_bytes};
 
@@ -14,7 +15,9 @@ use crate::calendar::{
     CALENDAR_TABLE_STEM, read_trading_calendar_parquet, validate_trading_calendar,
     write_trading_calendar_parquet,
 };
-use crate::dataset_codec::{DailyDataset, SecurityReferences, validate_daily_refs, validate_year};
+use crate::dataset_codec::{
+    PartitionedDataset, SecurityReferences, validate_partitioned_refs, validate_year,
+};
 use crate::error::StoreError;
 use crate::etf_nav::*;
 use crate::financial::*;
@@ -26,6 +29,10 @@ use crate::manifest::{
 };
 use crate::market_gc::{
     archive_previous_manifest, gc_legacy, optional_metadata, validate_publish_references,
+};
+use crate::{
+    express::*, forecast::*, holder_number::*, holder_trade::*, index_weight::*,
+    phase2::phase2_refs, repurchase::*, share_float::*,
 };
 use qsuite_core::SecurityIndustry;
 use qsuite_core::{IndexConstituent, IndexDailyBar};
@@ -127,7 +134,7 @@ fn financial_refs(
 
 macro_rules! referenced_table_methods {
     ($field:ident, $row:ty, $stem:ident, $read:ident, $verify:ident, $publish:ident,
-     $decode:ident, $write:ident, $validate:ident, $visibility:vis $stage:ident) => {
+     $decode:ident, $write:ident, $validate:path, $visibility:vis $stage:ident) => {
         pub fn $read(&self) -> Result<Vec<$row>, StoreError> {
             let manifest = self.read_manifest()?;
             let entry = manifest.tables.$field.ok_or_else(|| missing_table($stem))?;
@@ -507,24 +514,44 @@ impl DataStore {
         let tables = &manifest.tables;
         let securities = SecurityReferences::new(securities);
         let refs = Some((calendar, &securities));
-        use crate::verify::{VerifyOptions, validate_daily_snapshot};
+        use crate::verify::{VerifyOptions, validate_partitioned_snapshot};
         let options = VerifyOptions {
             allow_coverage_lag: true,
         };
         if let Some(table) = &tables.daily_basic {
-            validate_daily_snapshot::<DailyBasic>(&self.root, table, refs, options)?;
+            validate_partitioned_snapshot::<DailyBasic>(
+                &self.root,
+                table,
+                refs,
+                calendar.last(),
+                options,
+            )?;
         }
         if let Some(table) = &tables.margin_trading {
-            validate_daily_snapshot::<MarginTrading>(&self.root, table, refs, options)?;
+            validate_partitioned_snapshot::<MarginTrading>(
+                &self.root,
+                table,
+                refs,
+                calendar.last(),
+                options,
+            )?;
         }
         if let Some(table) = &tables.money_flow {
-            validate_daily_snapshot::<MoneyFlow>(&self.root, table, refs, options)?;
+            validate_partitioned_snapshot::<MoneyFlow>(
+                &self.root,
+                table,
+                refs,
+                calendar.last(),
+                options,
+            )?;
         }
         if let Some(entry) = &tables.financial_report {
             verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
             let rows = read_financial_report_parquet(&self.root.join(&entry.path))?;
             validate_financial_refs(&rows, &securities, calendar.last())?;
         }
+        crate::verify::inspect_phase2(self.root(), tables, refs, calendar.last(), options)
+            .into_checked()?;
         Ok(())
     }
 
@@ -640,7 +667,116 @@ impl DataStore {
         publish_money_flow
     );
 
-    fn read_dataset_years<T: DailyDataset>(
+    referenced_table_methods!(
+        forecast,
+        Forecast,
+        FORECAST_TABLE_STEM,
+        read_forecast,
+        verify_forecast,
+        publish_forecast,
+        read_forecast_parquet,
+        write_forecast_parquet,
+        phase2_refs,
+        pub stage_forecast
+    );
+
+    referenced_table_methods!(
+        express,
+        Express,
+        EXPRESS_TABLE_STEM,
+        read_express,
+        verify_express,
+        publish_express,
+        read_express_parquet,
+        write_express_parquet,
+        phase2_refs,
+        pub stage_express
+    );
+
+    referenced_table_methods!(
+        index_weight,
+        IndexWeight,
+        INDEX_WEIGHT_TABLE_STEM,
+        read_index_weight,
+        verify_index_weight,
+        publish_index_weight,
+        read_index_weight_parquet,
+        write_index_weight_parquet,
+        phase2_refs,
+        pub stage_index_weight
+    );
+
+    referenced_table_methods!(
+        share_float,
+        ShareFloat,
+        SHARE_FLOAT_TABLE_STEM,
+        read_share_float,
+        verify_share_float,
+        publish_share_float,
+        read_share_float_parquet,
+        write_share_float_parquet,
+        phase2_refs,
+        pub stage_share_float
+    );
+
+    referenced_table_methods!(
+        holder_trade,
+        HolderTrade,
+        HOLDER_TRADE_TABLE_STEM,
+        read_holder_trade,
+        verify_holder_trade,
+        publish_holder_trade,
+        read_holder_trade_parquet,
+        write_holder_trade_parquet,
+        phase2_refs,
+        pub stage_holder_trade
+    );
+
+    referenced_table_methods!(
+        repurchase,
+        Repurchase,
+        REPURCHASE_TABLE_STEM,
+        read_repurchase,
+        verify_repurchase,
+        publish_repurchase,
+        read_repurchase_parquet,
+        write_repurchase_parquet,
+        phase2_refs,
+        pub stage_repurchase
+    );
+
+    referenced_table_methods!(
+        holder_number,
+        HolderNumber,
+        HOLDER_NUMBER_TABLE_STEM,
+        read_holder_number,
+        verify_holder_number,
+        publish_holder_number,
+        read_holder_number_parquet,
+        write_holder_number_parquet,
+        phase2_refs,
+        pub stage_holder_number
+    );
+
+    partitioned_table_methods!(
+        pledge_stat,
+        PledgeStat,
+        read_pledge_stat_year,
+        read_pledge_stat_range,
+        stage_pledge_stat,
+        publish_pledge_stat
+    );
+
+    partitioned_table_methods!(
+        fund_share,
+        FundShare,
+        read_fund_share_year,
+        read_fund_share_range,
+        stage_fund_share,
+        publish_fund_share
+    );
+
+    fn read_dataset_years<T: PartitionedDataset>(
         &self,
         table: &PartitionedTableManifest,
         years: std::ops::RangeInclusive<i32>,
@@ -779,7 +915,7 @@ pub struct PublishSession<'a> {
 }
 
 impl<'a> PublishSession<'a> {
-    fn stage_dataset<T: DailyDataset>(
+    fn stage_dataset<T: PartitionedDataset>(
         &mut self,
         calendar: &TradingCalendar,
         securities: &[SecurityInfo],
@@ -790,7 +926,7 @@ impl<'a> PublishSession<'a> {
         let mut latest = None;
         for (&year, rows) in rows_by_year {
             validate_year(year, rows)?;
-            validate_daily_refs(rows, calendar, &securities)?;
+            validate_partitioned_refs(rows, calendar, &securities, calendar.last())?;
             latest = latest.max(rows.iter().map(|row| row.key().1).max());
             let entry =
                 self.stage_file(T::DIR, &format!("{year:04}"), rows.len() as u64, |path| {
@@ -890,7 +1026,7 @@ use crate::{DailyBarManifest, YearPartition, market::*};
 use qsuite_core::{CorporateAction, DailyBar};
 use std::collections::BTreeMap;
 
-pub(crate) fn read_dataset_partition<T: DailyDataset>(
+pub(crate) fn read_dataset_partition<T: PartitionedDataset>(
     root: &Path,
     part: &YearPartition,
 ) -> Result<Vec<T>, StoreError> {

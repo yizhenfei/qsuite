@@ -21,6 +21,7 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 - [回测历史数据结构设计](docs/design/backtest-data.md)
 - [历史数据工具 qdata 设计](docs/design/qdata.md)
 - [Tushare Pro 基本面与资金面扩展数据设计](docs/design/tushare-datasets.md)
+- [Tushare Pro Phase 2 事件驱动、指数权重与 ETF 份额扩展数据设计](docs/design/tushare-phase2.md)
 - [因子表达与计算设计](docs/design/factor-compute.md)
 - [因子评测设计](docs/design/factor-eval.md)
 - [因子存储与命令行工具 qfactor 设计](docs/design/factor-store.md)

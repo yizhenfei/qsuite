@@ -55,6 +55,24 @@ pub struct ManifestTables {
     pub money_flow: Option<PartitionedTableManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub financial_report: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forecast: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub express: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_weight: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_float: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_trade: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repurchase: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_number: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pledge_stat: Option<PartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fund_share: Option<PartitionedTableManifest>,
 }
 
 /// Integrity metadata for a single-file Parquet table.
@@ -180,6 +198,13 @@ impl Manifest {
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
             self.tables.financial_report.as_ref(),
+            self.tables.forecast.as_ref(),
+            self.tables.express.as_ref(),
+            self.tables.index_weight.as_ref(),
+            self.tables.share_float.as_ref(),
+            self.tables.holder_trade.as_ref(),
+            self.tables.repurchase.as_ref(),
+            self.tables.holder_number.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -201,6 +226,14 @@ impl Manifest {
                 .map(|table| &table.partitions),
             self.tables
                 .money_flow
+                .as_ref()
+                .map(|table| &table.partitions),
+            self.tables
+                .pledge_stat
+                .as_ref()
+                .map(|table| &table.partitions),
+            self.tables
+                .fund_share
                 .as_ref()
                 .map(|table| &table.partitions),
         ]
@@ -233,6 +266,15 @@ impl ManifestTables {
             || self.margin_trading.is_some()
             || self.money_flow.is_some()
             || self.financial_report.is_some()
+            || self.forecast.is_some()
+            || self.express.is_some()
+            || self.index_weight.is_some()
+            || self.share_float.is_some()
+            || self.holder_trade.is_some()
+            || self.repurchase.is_some()
+            || self.holder_number.is_some()
+            || self.pledge_stat.is_some()
+            || self.fund_share.is_some()
     }
 }
 

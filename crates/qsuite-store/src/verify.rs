@@ -1,6 +1,7 @@
 use crate::*;
 use crate::{
-    dataset_codec::{DailyDataset, SecurityReferences, validate_daily_refs},
+    dataset_codec::{PartitionedDataset, SecurityReferences, validate_partitioned_refs},
+    phase2::Phase2Table,
     store::read_dataset_partition,
 };
 use parquet::{
@@ -266,13 +267,19 @@ impl DataStore {
             .map(SecurityReferences::new);
         let daily_refs = cal.as_ref().zip(tushare_securities.as_ref());
         if let Some(table) = &t.daily_basic {
-            verify_daily_dataset::<DailyBasic>(root, table, daily_refs, options, &mut report);
+            verify_partitioned_dataset::<DailyBasic>(root, table, daily_refs, options, &mut report);
         }
         if let Some(table) = &t.margin_trading {
-            verify_daily_dataset::<MarginTrading>(root, table, daily_refs, options, &mut report);
+            verify_partitioned_dataset::<MarginTrading>(
+                root,
+                table,
+                daily_refs,
+                options,
+                &mut report,
+            );
         }
         if let Some(table) = &t.money_flow {
-            verify_daily_dataset::<MoneyFlow>(root, table, daily_refs, options, &mut report);
+            verify_partitioned_dataset::<MoneyFlow>(root, table, daily_refs, options, &mut report);
         }
         if let Some(entry) = &t.financial_report {
             let financial = report.read(
@@ -291,6 +298,10 @@ impl DataStore {
                 );
             }
         }
+        let phase2 = inspect_phase2(root, t, daily_refs, latest, options);
+        report.tables.extend(phase2.tables);
+        report.issues.extend(phase2.issues);
+
         let index_required = t.index_daily_bar.is_some()
             || t.index_constituent.is_some()
             || securities
@@ -389,7 +400,54 @@ impl DataStore {
     }
 }
 
-fn verify_daily_dataset<T: DailyDataset>(
+pub(crate) fn inspect_phase2(
+    root: &Path,
+    tables: &ManifestTables,
+    refs: Option<(&TradingCalendar, &SecurityReferences)>,
+    latest: TradeDate,
+    options: VerifyOptions,
+) -> VerifyReport {
+    let mut report = VerifyReport {
+        latest_trade_date: latest,
+        tables: vec![],
+        issues: vec![],
+    };
+    verify_phase2_table::<Forecast>(root, tables.forecast.as_ref(), refs, &mut report);
+    verify_phase2_table::<Express>(root, tables.express.as_ref(), refs, &mut report);
+    verify_phase2_table::<IndexWeight>(root, tables.index_weight.as_ref(), refs, &mut report);
+    verify_phase2_table::<ShareFloat>(root, tables.share_float.as_ref(), refs, &mut report);
+    verify_phase2_table::<HolderTrade>(root, tables.holder_trade.as_ref(), refs, &mut report);
+    verify_phase2_table::<Repurchase>(root, tables.repurchase.as_ref(), refs, &mut report);
+    verify_phase2_table::<HolderNumber>(root, tables.holder_number.as_ref(), refs, &mut report);
+    if let Some(table) = &tables.pledge_stat {
+        verify_partitioned_dataset::<PledgeStat>(root, table, refs, options, &mut report);
+    }
+    if let Some(table) = &tables.fund_share {
+        verify_partitioned_dataset::<FundShare>(root, table, refs, options, &mut report);
+    }
+    report
+}
+
+fn verify_phase2_table<T: Phase2Table>(
+    root: &Path,
+    entry: Option<&TableEntry>,
+    refs: Option<(&TradingCalendar, &SecurityReferences)>,
+    report: &mut VerifyReport,
+) {
+    let Some(entry) = entry else {
+        return;
+    };
+    let rows = report.read(root, T::NAME, Some(entry), false, T::read, Vec::len);
+    if let (Some(rows), Some((calendar, securities))) = (rows, refs) {
+        report.check(
+            T::NAME,
+            "references",
+            T::validate_refs(&rows, calendar, securities, report.latest_trade_date),
+        );
+    }
+}
+
+fn verify_partitioned_dataset<T: PartitionedDataset>(
     root: &Path,
     table: &PartitionedTableManifest,
     refs: Option<(&TradingCalendar, &SecurityReferences)>,
@@ -405,46 +463,47 @@ fn verify_daily_dataset<T: DailyDataset>(
     report.check(
         T::NAME,
         "partitions",
-        validate_daily_snapshot::<T>(root, table, refs, options),
+        validate_partitioned_snapshot::<T>(root, table, refs, report.latest_trade_date, options),
     );
 }
 
-pub(crate) fn validate_daily_snapshot<T: DailyDataset>(
+pub(crate) fn validate_partitioned_snapshot<T: PartitionedDataset>(
     root: &Path,
     table: &PartitionedTableManifest,
     refs: Option<(&TradingCalendar, &SecurityReferences)>,
+    snapshot_latest: TradeDate,
     options: VerifyOptions,
 ) -> Result<(), StoreError> {
     table.validate_partitions(T::NAME)?;
     let mut latest = None;
     let mut covered = HashSet::new();
+    let coverage_start = T::START_DATE.filter(|_| !options.allow_coverage_lag);
     for part in &table.partitions {
         check_physical_layout(&root.join(&part.path))?;
         let rows = read_dataset_partition::<T>(root, part)?;
         if let Some((calendar, securities)) = refs {
-            validate_daily_refs(&rows, calendar, securities)?;
+            validate_partitioned_refs(&rows, calendar, securities, snapshot_latest)?;
         }
-        for row in &rows {
-            let date = row.key().1;
-            covered.insert(date);
-            latest = latest.max(Some(date));
+        let dates = rows.iter().map(|row| row.key().1);
+        if coverage_start.is_some() {
+            covered.extend(dates.clone());
         }
+        latest = latest.max(dates.max());
     }
     table.validate_latest(T::NAME, latest)?;
-    if !options.allow_coverage_lag
-        && let Some((calendar, _)) = refs
-    {
-        validate_daily_date_coverage::<T>(calendar, &covered, latest)?;
+    if let (Some((year, month, day)), Some((calendar, _))) = (coverage_start, refs) {
+        let start = TradeDate::from_ymd(year, month, day)?;
+        validate_daily_date_coverage::<T>(calendar, start, &covered, latest)?;
     }
     Ok(())
 }
 
-fn validate_daily_date_coverage<T: DailyDataset>(
+fn validate_daily_date_coverage<T: PartitionedDataset>(
     calendar: &TradingCalendar,
+    start: TradeDate,
     covered: &HashSet<TradeDate>,
     latest: Option<TradeDate>,
 ) -> Result<(), StoreError> {
-    let start = TradeDate::from_ymd(T::START_DATE.0, T::START_DATE.1, T::START_DATE.2)?;
     let expected: Vec<TradeDate> = calendar
         .dates()
         .iter()

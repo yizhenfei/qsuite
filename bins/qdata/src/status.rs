@@ -10,21 +10,8 @@ use qsuite_store::{DataStore, HASH_PREFIX_LEN, Manifest, StoreError};
 pub(crate) fn status(store: &DataStore, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     match store.read_manifest() {
         Ok(m) => {
-            let financial = m
-                .tables
-                .financial_report
-                .as_ref()
-                .map(|entry| entry.row_count);
-            print_manifest(m, out)?;
-            if let Some(row_count) = financial {
-                let rows = store.read_financial_report()?;
-                let latest_end_date = display_date(rows.iter().map(|row| row.end_date).max());
-                let latest_ann_date = display_date(rows.iter().map(|row| row.ann_date).max());
-                writeln!(
-                    out,
-                    "financial_report: partitions=1 row_count={row_count} latest_end_date={latest_end_date} latest_ann_date={latest_ann_date}"
-                )?;
-            }
+            print_manifest(&m, out)?;
+            print_single_file_datasets(store, &m, out)?;
         }
         Err(StoreError::ManifestNotFound(_)) => writeln!(out, "manifest: not initialized")?,
         Err(e) => return Err(e.into()),
@@ -39,22 +26,22 @@ pub(crate) fn status(store: &DataStore, out: &mut impl Write) -> Result<(), Box<
     Ok(())
 }
 
-fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
+fn print_manifest(m: &Manifest, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "schema_version={} generated_at={} calendar_start_date={} latest_trade_date={}",
         m.schema_version, m.generated_at, m.calendar_start_date, m.latest_trade_date
     )?;
-    let t = m.tables;
+    let t = &m.tables;
     for (name, table) in [
-        ("trading_calendar", t.trading_calendar),
-        ("security_info", t.security_info),
-        ("security_industry", t.security_industry),
-        ("share_capital", t.share_capital),
-        ("etf_nav", t.etf_nav),
-        ("corporate_action", t.corporate_action),
-        ("index_daily_bar", t.index_daily_bar),
-        ("index_constituent", t.index_constituent),
+        ("trading_calendar", &t.trading_calendar),
+        ("security_info", &t.security_info),
+        ("security_industry", &t.security_industry),
+        ("share_capital", &t.share_capital),
+        ("etf_nav", &t.etf_nav),
+        ("corporate_action", &t.corporate_action),
+        ("index_daily_bar", &t.index_daily_bar),
+        ("index_constituent", &t.index_constituent),
     ] {
         if let Some(e) = table {
             writeln!(
@@ -66,7 +53,7 @@ fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
             writeln!(out, "{name}: absent")?;
         }
     }
-    if let Some(d) = t.daily_bar {
+    if let Some(d) = &t.daily_bar {
         let total: u128 = d.partitions.iter().map(|p| u128::from(p.byte_size)).sum();
         writeln!(
             out,
@@ -74,7 +61,7 @@ fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
             d.partitions.len(),
             d.row_count
         )?;
-        for p in d.partitions {
+        for p in &d.partitions {
             writeln!(
                 out,
                 "  year={} path={} row_count={} byte_size={} sha256={:.HASH_PREFIX_LEN$}",
@@ -85,9 +72,10 @@ fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "daily_bar: absent")?;
     }
     for (name, table) in [
-        ("daily_basic", t.daily_basic),
-        ("margin_trading", t.margin_trading),
-        ("money_flow", t.money_flow),
+        ("daily_basic", &t.daily_basic),
+        ("margin_trading", &t.margin_trading),
+        ("money_flow", &t.money_flow),
+        ("fund_share", &t.fund_share),
     ] {
         if let Some(table) = table {
             writeln!(
@@ -99,6 +87,44 @@ fn print_manifest(m: Manifest, out: &mut impl Write) -> io::Result<()> {
             )?;
         }
     }
+    if let Some(table) = &t.pledge_stat {
+        writeln!(
+            out,
+            "pledge_stat: partitions={} row_count={} latest_end_date={}",
+            table.partitions.len(),
+            table.row_count,
+            table.latest_trade_date.as_deref().unwrap_or("none")
+        )?;
+    }
+    Ok(())
+}
+
+fn print_single_file_datasets(
+    store: &DataStore,
+    manifest: &Manifest,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    macro_rules! print_table {
+        ($table:ident, $read:ident, $($date:ident),+) => {
+            if let Some(entry) = &manifest.tables.$table {
+                let rows = store.$read()?;
+                write!(out, "{}: partitions=1 row_count={}", stringify!($table), entry.row_count)?;
+                $(
+                    let latest = display_date(rows.iter().map(|row| row.$date).max());
+                    write!(out, " latest_{}={latest}", stringify!($date))?;
+                )+
+                writeln!(out)?;
+            }
+        };
+    }
+    print_table!(financial_report, read_financial_report, end_date, ann_date);
+    print_table!(forecast, read_forecast, end_date, ann_date);
+    print_table!(express, read_express, end_date, ann_date);
+    print_table!(index_weight, read_index_weight, trade_date);
+    print_table!(share_float, read_share_float, float_date, ann_date);
+    print_table!(holder_trade, read_holder_trade, ann_date);
+    print_table!(repurchase, read_repurchase, ann_date);
+    print_table!(holder_number, read_holder_number, end_date, ann_date);
     Ok(())
 }
 

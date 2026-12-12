@@ -8,10 +8,10 @@ use qsuite_core::{
 
 use crate::{StoreError, security_info::optional};
 
-pub(crate) fn validate_rows<T, K: Ord>(
+pub(crate) fn validate_rows<'a, T, K: Ord>(
     table: &str,
-    rows: &[T],
-    key: impl Fn(&T) -> K,
+    rows: &'a [T],
+    key: impl Fn(&'a T) -> K,
     validate: impl Fn(&T) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     if !rows.iter().map(key).is_sorted_by(|a, b| a < b) {
@@ -36,16 +36,26 @@ pub(crate) fn non_negative<T: PartialOrd>(
     Ok(())
 }
 
-pub(crate) trait DailyDataset: Sized {
+pub(crate) trait PartitionedDataset: Sized {
     const NAME: &'static str;
     const DIR: &'static str;
-    const START_DATE: (i32, u8, u8);
+    const DATE_COLUMN: &'static str = "trade_date";
+    const START_DATE: Option<(i32, u8, u8)> = None;
     const MAX_LAG_TRADE_DAYS: usize = 0;
-    const ALLOW_ETF: bool = false;
+    const SECURITY_TYPES: &'static [SecurityType] = &[SecurityType::Stock];
 
     fn key(&self) -> (SecurityId, TradeDate);
     fn read(path: &Path) -> Result<Vec<Self>, StoreError>;
     fn write(path: &Path, rows: &[Self]) -> Result<(), StoreError>;
+
+    fn validate_date(
+        id: SecurityId,
+        date: TradeDate,
+        calendar: &TradingCalendar,
+        _: TradeDate,
+    ) -> Result<(), StoreError> {
+        check_trade_date(Self::NAME, id, date, calendar)
+    }
 }
 
 pub(crate) struct SecurityReferences(HashMap<SecurityId, SecurityType>);
@@ -66,9 +76,25 @@ impl SecurityReferences {
         id: SecurityId,
         allow_etf: bool,
     ) -> Result<(), StoreError> {
+        self.check_types(
+            table,
+            id,
+            if allow_etf {
+                &[SecurityType::Stock, SecurityType::Etf]
+            } else {
+                &[SecurityType::Stock]
+            },
+        )
+    }
+
+    fn check_types(
+        &self,
+        table: &str,
+        id: SecurityId,
+        allowed: &[SecurityType],
+    ) -> Result<(), StoreError> {
         match self.0.get(&id) {
-            Some(SecurityType::Stock) => Ok(()),
-            Some(SecurityType::Etf) if allow_etf => Ok(()),
+            Some(kind) if allowed.contains(kind) => Ok(()),
             _ => Err(StoreError::InvariantViolation(format!(
                 "{table} references missing or ineligible security {id}"
             ))),
@@ -76,30 +102,59 @@ impl SecurityReferences {
     }
 }
 
-pub(crate) fn validate_year<T: DailyDataset>(year: i32, rows: &[T]) -> Result<(), StoreError> {
+pub(crate) fn validate_year<T: PartitionedDataset>(
+    year: i32,
+    rows: &[T],
+) -> Result<(), StoreError> {
     if !rows.iter().all(|row| row.key().1.year() == year) {
         return Err(StoreError::InvariantViolation(format!(
-            "{} contains a trade_date outside partition year {year}",
-            T::NAME
+            "{} contains a {} outside partition year {year}",
+            T::NAME,
+            T::DATE_COLUMN,
         )));
     }
     Ok(())
 }
 
-pub(crate) fn validate_daily_refs<T: DailyDataset>(
+pub(crate) fn validate_partitioned_refs<T: PartitionedDataset>(
     rows: &[T],
     calendar: &TradingCalendar,
     securities: &SecurityReferences,
+    latest: TradeDate,
 ) -> Result<(), StoreError> {
     for row in rows {
         let (id, date) = row.key();
-        securities.check(T::NAME, id, T::ALLOW_ETF)?;
-        if !calendar.contains(date) {
-            return Err(StoreError::InvariantViolation(format!(
-                "{} {id} trade_date {date} is outside the trading calendar",
-                T::NAME
-            )));
-        }
+        securities.check_types(T::NAME, id, T::SECURITY_TYPES)?;
+        T::validate_date(id, date, calendar, latest)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_trade_date(
+    table: &str,
+    id: SecurityId,
+    date: TradeDate,
+    calendar: &TradingCalendar,
+) -> Result<(), StoreError> {
+    if !calendar.contains(date) {
+        return Err(StoreError::InvariantViolation(format!(
+            "{table} {id} trade_date {date} is outside the trading calendar"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_latest_date(
+    table: &str,
+    id: SecurityId,
+    column: &str,
+    date: TradeDate,
+    latest: TradeDate,
+) -> Result<(), StoreError> {
+    if date > latest {
+        return Err(StoreError::InvariantViolation(format!(
+            "{table} {id} {column} {date} exceeds latest_trade_date {latest}"
+        )));
     }
     Ok(())
 }
@@ -135,7 +190,7 @@ macro_rules! dataset_codec {
             use crate::dataset_codec::dataset_column;
             $validate(rows)?;
             crate::security_info::write_columns(path, schema(), vec![
-                $(dataset_column!(write $kind, rows.iter().map(|row| row.$field))?,)+
+                $(dataset_column!(write_field $kind, rows, $field)?,)+
             ])
         }
 
@@ -160,6 +215,23 @@ macro_rules! dataset_codec {
 }
 
 macro_rules! dataset_column {
+    (write_field string, $rows:ident, $field:ident) => {
+        Ok::<arrow_array::ArrayRef, crate::StoreError>(std::sync::Arc::new(
+            arrow_array::StringArray::from_iter_values($rows.iter().map(|row| row.$field.as_str())),
+        ))
+    };
+    (write_field $kind:ident, $rows:ident, $field:ident) => {
+        dataset_column!(write $kind, $rows.iter().map(|row| row.$field))
+    };
+    (field string, $name:expr) => {
+        dataset_column!(field id, $name)
+    };
+    (column string, $batch:expr, $name:expr) => {
+        dataset_column!(column id, $batch, $name)
+    };
+    (value string, $array:expr, $index:expr) => {
+        Ok::<_, crate::StoreError>($array.value($index).to_owned())
+    };
     (field id, $name:expr) => {
         arrow_schema::Field::new($name, arrow_schema::DataType::Utf8, false)
     };
@@ -192,6 +264,25 @@ macro_rules! dataset_column {
     };
     (value date, $array:expr, $index:expr) => {
         qsuite_core::TradeDate::from_days_since_epoch($array.value($index))
+            .map_err(crate::StoreError::from)
+    };
+    (field opt_date, $name:expr) => {
+        arrow_schema::Field::new($name, arrow_schema::DataType::Date32, true)
+    };
+    (column opt_date, $batch:expr, $name:expr) => {
+        dataset_column!(column date, $batch, $name)
+    };
+    (write opt_date, $values:expr) => {
+        Ok::<arrow_array::ArrayRef, crate::StoreError>(std::sync::Arc::new(
+            arrow_array::Date32Array::from_iter(
+                $values.map(|date| date.map(qsuite_core::TradeDate::days_since_epoch)),
+            ),
+        ))
+    };
+    (value opt_date, $array:expr, $index:expr) => {
+        crate::security_info::optional($array, $index)
+            .map(qsuite_core::TradeDate::from_days_since_epoch)
+            .transpose()
             .map_err(crate::StoreError::from)
     };
     (field int, $name:expr) => {
@@ -293,6 +384,26 @@ macro_rules! dataset_column {
     };
     (value ratio, $array:expr, $index:expr) => {
         crate::dataset_codec::optional_decimal($array, $index, qsuite_core::RATIO_SCALE)
+    };
+    (field required_ratio, $name:expr) => {
+        arrow_schema::Field::new(
+            $name,
+            arrow_schema::DataType::Decimal64(
+                qsuite_core::DECIMAL_PRECISION as u8,
+                qsuite_core::RATIO_SCALE as i8,
+            ),
+            false,
+        )
+    };
+    (column required_ratio, $batch:expr, $name:expr) => {
+        dataset_column!(column ratio, $batch, $name)
+    };
+    (write required_ratio, $values:expr) => {
+        crate::dataset_codec::decimal_column($values.map(Some), qsuite_core::RATIO_SCALE)
+    };
+    (value required_ratio, $array:expr, $index:expr) => {
+        qsuite_core::from_scaled_i64($array.value($index), qsuite_core::RATIO_SCALE)
+            .map_err(crate::StoreError::from)
     };
 }
 

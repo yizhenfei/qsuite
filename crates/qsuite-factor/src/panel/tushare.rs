@@ -1,16 +1,27 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp_const)]
 
-use super::MarketPanel;
+use super::{BoolVal, MarketPanel};
 use crate::ast::Dataset;
 use crate::{BuiltinField, FactorError};
 use qsuite_core::{
-    DailyBasic, Decimal, FinancialReport, MarginTrading, MoneyFlow, SecurityId, SecurityInfo,
-    TradeDate, TradeStatus,
+    DailyBasic, Decimal, FinancialReport, FundShare, MarginTrading, MoneyFlow, SecurityId,
+    SecurityInfo, SecurityType, TradeDate, TradeStatus,
 };
-use qsuite_store::StoreError;
+use qsuite_store::{
+    EXPRESS_TABLE_STEM, FORECAST_TABLE_STEM, FUND_SHARE_TABLE_STEM, HOLDER_NUMBER_TABLE_STEM,
+    HOLDER_TRADE_TABLE_STEM, PLEDGE_STAT_TABLE_STEM, REPURCHASE_TABLE_STEM, SHARE_FLOAT_TABLE_STEM,
+    StoreError,
+};
 use std::collections::{BTreeMap, HashMap};
 
-pub(crate) type Columns = HashMap<BuiltinField, Vec<f64>>;
+mod events;
+
+#[derive(Default)]
+pub(crate) struct Columns {
+    pub(crate) numeric: HashMap<BuiltinField, Vec<f64>>,
+    pub(crate) forecast_is_loss: Option<Vec<BoolVal>>,
+}
+
 type DatasetColumns<'a> = [(&'a BuiltinField, &'a mut Vec<f64>)];
 
 fn decimal(value: Option<Decimal>) -> f64 {
@@ -24,16 +35,23 @@ pub(crate) fn load(
     fields: impl Iterator<Item = BuiltinField>,
 ) -> Result<Columns, FactorError> {
     let cells = panel.dates.len() * panel.securities.len();
-    let mut columns = Columns::new();
+    let mut columns = Columns::default();
     for field in fields.filter(|field| field.dataset().is_some()) {
-        columns
-            .entry(field)
-            .or_insert_with(|| vec![f64::NAN; cells]);
+        if field == BuiltinField::EvtForecastIsLoss {
+            columns
+                .forecast_is_loss
+                .get_or_insert_with(|| vec![BoolVal::Missing; cells]);
+        } else {
+            columns
+                .numeric
+                .entry(field)
+                .or_insert_with(|| vec![f64::NAN; cells]);
+        }
     }
     let Some(store) = &panel.dataset_store else {
         return Ok(columns);
     };
-    if columns.is_empty() || cells == 0 {
+    if cells == 0 || (columns.numeric.is_empty() && columns.forecast_is_loss.is_none()) {
         return Ok(columns);
     }
 
@@ -45,37 +63,98 @@ pub(crate) fn load(
         (Dataset::MarginTrading, "margin_trading", (2010, 3, 31)),
         (Dataset::MoneyFlow, "money_flow", (2010, 1, 4)),
         (Dataset::FinancialReport, "financial_report", (2004, 3, 31)),
+        (Dataset::Forecast, FORECAST_TABLE_STEM, (2005, 3, 31)),
+        (Dataset::Express, EXPRESS_TABLE_STEM, (2005, 3, 31)),
+        (Dataset::ShareFloat, SHARE_FLOAT_TABLE_STEM, (2006, 1, 1)),
+        (Dataset::HolderTrade, HOLDER_TRADE_TABLE_STEM, (2008, 1, 1)),
+        (Dataset::Repurchase, REPURCHASE_TABLE_STEM, (2011, 1, 1)),
+        (Dataset::PledgeStat, PLEDGE_STAT_TABLE_STEM, (2014, 1, 1)),
+        (
+            Dataset::HolderNumber,
+            HOLDER_NUMBER_TABLE_STEM,
+            (2005, 1, 1),
+        ),
+        (Dataset::FundShare, FUND_SHARE_TABLE_STEM, (2010, 1, 4)),
     ] {
         let mut fields: Vec<_> = columns
+            .numeric
             .iter_mut()
             .filter(|(field, _)| field.dataset() == Some(dataset))
             .collect();
-        if fields.is_empty() {
+        let loss = if dataset == Dataset::Forecast {
+            columns.forecast_is_loss.as_deref_mut()
+        } else {
+            None
+        };
+        if fields.is_empty() && loss.is_none() {
             continue;
         }
         let start_date = TradeDate::from_ymd(coverage_start.0, coverage_start.1, coverage_start.2)
             .expect("valid static dataset coverage start date");
         if first_date < start_date {
             eprintln!(
-                "warning: dataset '{name}' coverage starts at {start_date}; earlier dates from {first_date} will evaluate to NaN"
+                "warning: dataset '{name}' coverage starts at {start_date}; panel starts at {first_date}"
             );
         }
         match dataset {
             Dataset::DailyBasic => {
-                let rows = optional_table(store.read_daily_basic_range(start, end), name)?;
+                let rows = optional_table(store.read_daily_basic_range(start, end), name)?
+                    .unwrap_or_default();
                 populate_daily(panel, &mut fields, rows, daily_basic_value);
             }
             Dataset::MarginTrading => {
-                let rows = optional_table(store.read_margin_trading_range(start, end), name)?;
+                let rows = optional_table(store.read_margin_trading_range(start, end), name)?
+                    .unwrap_or_default();
                 populate_daily(panel, &mut fields, rows, margin_value);
             }
             Dataset::MoneyFlow => {
-                let rows = optional_table(store.read_money_flow_range(start, end), name)?;
+                let rows = optional_table(store.read_money_flow_range(start, end), name)?
+                    .unwrap_or_default();
                 populate_daily(panel, &mut fields, rows, money_flow_value);
             }
             Dataset::FinancialReport => {
-                let rows = optional_table(store.read_financial_report(), name)?;
+                let rows = optional_table(store.read_financial_report(), name)?.unwrap_or_default();
                 populate_financial(panel, &mut fields, rows);
+            }
+            Dataset::Forecast => {
+                if let Some(rows) = optional_table(store.read_forecast(), name)? {
+                    events::forecast(panel, &mut fields, loss, rows);
+                }
+            }
+            Dataset::Express => {
+                if let Some(rows) = optional_table(store.read_express(), name)? {
+                    events::express(panel, &mut fields, rows);
+                }
+            }
+            Dataset::ShareFloat => {
+                if let Some(rows) = optional_table(store.read_share_float(), name)? {
+                    events::share_float(panel, &mut fields, rows);
+                }
+            }
+            Dataset::HolderTrade => {
+                if let Some(rows) = optional_table(store.read_holder_trade(), name)? {
+                    events::holder_trade(panel, &mut fields, rows);
+                }
+            }
+            Dataset::Repurchase => {
+                if let Some(rows) = optional_table(store.read_repurchase(), name)? {
+                    events::repurchase(panel, &mut fields, rows);
+                }
+            }
+            Dataset::PledgeStat => {
+                if let Some(rows) = optional_table(store.read_pledge_stat_range(1, end), name)? {
+                    events::pledge_stat(panel, &mut fields, rows);
+                }
+            }
+            Dataset::HolderNumber => {
+                if let Some(rows) = optional_table(store.read_holder_number(), name)? {
+                    events::holder_number(panel, &mut fields, rows);
+                }
+            }
+            Dataset::FundShare => {
+                let rows = optional_table(store.read_fund_share_range(start, end), name)?
+                    .unwrap_or_default();
+                populate_daily(panel, &mut fields, rows, fund_share_value);
             }
         }
     }
@@ -85,16 +164,16 @@ pub(crate) fn load(
 fn optional_table<T>(
     result: Result<Vec<T>, StoreError>,
     name: &str,
-) -> Result<Vec<T>, FactorError> {
+) -> Result<Option<Vec<T>>, FactorError> {
     match result {
-        Ok(rows) => Ok(rows),
+        Ok(rows) => Ok(Some(rows)),
         Err(StoreError::InvariantViolation(message))
             if message.strip_suffix(" missing from manifest") == Some(name) =>
         {
             eprintln!(
                 "warning: dataset '{name}' is absent from manifest; referenced fields will evaluate to NaN"
             );
-            Ok(Vec::new())
+            Ok(None)
         }
         Err(error) => Err(error.into()),
     }
@@ -114,7 +193,7 @@ macro_rules! daily_rows {
     )+};
 }
 
-daily_rows!(DailyBasic, MarginTrading, MoneyFlow);
+daily_rows!(DailyBasic, MarginTrading, MoneyFlow, FundShare);
 
 fn listed(security: &SecurityInfo, date: TradeDate) -> bool {
     security.list_date <= date && security.delist_date.is_none_or(|end| date < end)
@@ -214,6 +293,15 @@ fn money_flow_value(field: BuiltinField, row: &MoneyFlow, panel: &MarketPanel, c
         }
         _ => unreachable!(),
     }))
+}
+
+fn fund_share_value(_: BuiltinField, row: &FundShare, panel: &MarketPanel, cell: usize) -> f64 {
+    let security = &panel.securities[cell % panel.securities.len()];
+    if security.security_type == SecurityType::Etf {
+        row.fund_share as f64 / panel.adj_factor[cell]
+    } else {
+        f64::NAN
+    }
 }
 
 type VisibleReports<'a> = BTreeMap<TradeDate, &'a FinancialReport>;

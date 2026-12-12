@@ -742,3 +742,6 @@ fn financial_fetch_refreshes_six_periods_even_if_the_oldest_is_over_540_days() {
     assert_eq!(progress.len(), 10);
     assert_eq!(waits().len(), 23);
 }
+
+#[path = "tushare_phase2_tests.rs"]
+mod phase2;

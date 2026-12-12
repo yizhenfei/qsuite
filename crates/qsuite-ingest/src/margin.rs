@@ -1,4 +1,6 @@
-use qsuite_core::{Decimal, MarginTrading, PRICE_SCALE, SecurityId, TradeDate, TradingCalendar};
+use qsuite_core::{
+    Decimal, MarginTrading, PRICE_SCALE, SecurityId, SecurityType, TradeDate, TradingCalendar,
+};
 use qsuite_store::{DataStore, Manifest};
 
 use crate::tushare::{DailyEndpoint, FetchOptions, FetchProgress, TushareClient};
@@ -30,10 +32,10 @@ pub fn build(
 ) -> Result<Manifest, IngestError> {
     DailyBuild {
         endpoint: ENDPOINT,
-        include_etfs: true,
+        security_types: &[SecurityType::Stock, SecurityType::Etf],
         entry: |manifest| &mut manifest.tables.margin_trading,
         stage: DataStore::stage_margin_trading,
-        convert,
+        convert: |id, date, row, warnings| Some(convert(id, date, row, warnings)),
     }
     .build(store, cutoff, audit)
 }
