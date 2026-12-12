@@ -6,7 +6,7 @@ use std::path::PathBuf;
 pub struct JobsConfig {
     pub layout: StorageLayout,
     pub storage: StorageSettings,
-    pub qfactor_bin: PathBuf,
+    pub qworker_bin: PathBuf,
     pub max_concurrent_jobs: usize,
     pub cancel_grace_secs: u64,
     pub shutdown_grace_secs: u64,
@@ -20,7 +20,11 @@ impl JobsConfig {
         Self {
             layout,
             storage: StorageSettings::default(),
-            qfactor_bin: "qfactor".into(),
+            qworker_bin: std::env::current_exe()
+                .ok()
+                .map(|p| p.with_file_name(format!("qworker{}", std::env::consts::EXE_SUFFIX)))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| "qworker".into()),
             max_concurrent_jobs: 1,
             cancel_grace_secs: 15,
             shutdown_grace_secs: 300,

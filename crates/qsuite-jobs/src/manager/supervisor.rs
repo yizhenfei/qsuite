@@ -1,0 +1,255 @@
+use super::{JobsConfig, WaveExit, shutdown_requested, wait_deadline};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdout, Command},
+    sync::{mpsc, watch},
+    time::Instant,
+};
+
+#[derive(Clone)]
+pub(super) struct WorkerSupervisor {
+    tx: mpsc::UnboundedSender<Request>,
+    next: Arc<AtomicU64>,
+}
+
+enum Request {
+    Start(u64, Value, mpsc::UnboundedSender<Event>),
+    Cancel(u64),
+}
+
+pub(super) enum Event {
+    Started(u32),
+    Log(String),
+    Progress(Value),
+    Finished(WaveExit),
+}
+
+struct Route {
+    tx: mpsc::UnboundedSender<Event>,
+    cancel_deadline: Option<Instant>,
+}
+
+struct Process {
+    child: Child,
+    lines: Lines<BufReader<ChildStdout>>,
+    routes: HashMap<u64, Route>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Message {
+    WorkerReady,
+    TaskProgress {
+        task_id: u64,
+        progress: Value,
+    },
+    TaskLog {
+        task_id: u64,
+        line: String,
+    },
+    TaskFinished {
+        task_id: u64,
+        exit_code: i32,
+        interrupted: bool,
+        error: Option<String>,
+    },
+}
+
+impl Process {
+    fn spawn(cfg: &JobsConfig) -> io::Result<Self> {
+        let mut child = Command::new(&cfg.qworker_bin)
+            .arg("--config")
+            .arg(cfg.layout.config_path.as_ref().expect("validated path"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Ok(Self {
+            child,
+            lines,
+            routes: HashMap::new(),
+        })
+    }
+    async fn send(&mut self, command: Value) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(&command)?;
+        bytes.push(b'\n');
+        self.child.stdin.as_mut().unwrap().write_all(&bytes).await
+    }
+    fn route(&mut self, message: Message) {
+        let (id, event) = match message {
+            Message::WorkerReady => return,
+            Message::TaskProgress { task_id, progress } => (task_id, Event::Progress(progress)),
+            Message::TaskLog { task_id, line } => (task_id, Event::Log(line)),
+            Message::TaskFinished {
+                task_id,
+                exit_code,
+                interrupted,
+                error,
+            } => {
+                if let Some(route) = self.routes.remove(&task_id) {
+                    if let Some(line) = error {
+                        let _ = route.tx.send(Event::Log(line));
+                    }
+                    let _ = route.tx.send(Event::Finished(WaveExit {
+                        code: exit_code,
+                        interrupted,
+                    }));
+                }
+                return;
+            }
+        };
+        if let Some(route) = self.routes.get(&id) {
+            let _ = route.tx.send(event);
+        }
+    }
+    fn cancel_deadline(&self) -> Option<Instant> {
+        if self.routes.values().any(|r| r.cancel_deadline.is_none()) {
+            return None;
+        }
+        self.routes.values().filter_map(|r| r.cancel_deadline).max()
+    }
+}
+
+impl WorkerSupervisor {
+    pub(super) fn launch(
+        cfg: JobsConfig,
+        shutdown: watch::Receiver<bool>,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(supervise(cfg, shutdown, rx));
+        (
+            Self {
+                tx,
+                next: Arc::new(AtomicU64::new(1)),
+            },
+            task,
+        )
+    }
+    pub(super) fn start(&self, mut command: Value) -> (u64, mpsc::UnboundedReceiver<Event>) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        command["task_id"] = id.into();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = self.tx.send(Request::Start(id, command, tx));
+        (id, rx)
+    }
+    pub(super) fn cancel(&self, id: u64) {
+        let _ = self.tx.send(Request::Cancel(id));
+    }
+}
+
+async fn dispatch(
+    cfg: &JobsConfig,
+    process: &mut Option<Process>,
+    request: Request,
+) -> io::Result<()> {
+    match request {
+        Request::Start(id, command, tx) => {
+            if process.is_none() {
+                match Process::spawn(cfg) {
+                    Ok(worker) => *process = Some(worker),
+                    Err(error) => {
+                        let _ = tx.send(Event::Log(format!("cannot start qworker: {error}")));
+                        return Ok(());
+                    }
+                }
+            }
+            let worker = process.as_mut().unwrap();
+            let _ = tx.send(Event::Started(worker.child.id().unwrap()));
+            worker.routes.insert(
+                id,
+                Route {
+                    tx,
+                    cancel_deadline: None,
+                },
+            );
+            worker.send(command).await
+        }
+        Request::Cancel(id) => {
+            let Some(worker) = process else { return Ok(()) };
+            let Some(route) = worker.routes.get_mut(&id) else {
+                return Ok(());
+            };
+            if route.cancel_deadline.is_some() {
+                return Ok(());
+            }
+            route.cancel_deadline =
+                Some(Instant::now() + Duration::from_secs(cfg.cancel_grace_secs));
+            worker.send(json!({"cmd":"cancel_task","task_id":id})).await
+        }
+    }
+}
+
+async fn supervise(
+    cfg: JobsConfig,
+    mut shutdown: watch::Receiver<bool>,
+    mut requests: mpsc::UnboundedReceiver<Request>,
+) {
+    let mut process: Option<Process> = None;
+    let mut drain = None;
+    loop {
+        let deadline = drain.or_else(|| process.as_ref().and_then(Process::cancel_deadline));
+        tokio::select! {
+            biased;
+            _ = shutdown_requested(&mut shutdown), if drain.is_none() => {
+                let Some(worker) = process.as_mut() else { return };
+                let secs = cfg.shutdown_grace_secs;
+                drain = Some(Instant::now() + Duration::from_secs(secs));
+                let note = format!("[qsuited] daemon shutting down; waiting up to {secs}s for current round to finish");
+                for route in worker.routes.values() {
+                    let _ = route.tx.send(Event::Log(note.clone()));
+                }
+                if worker.send(json!({"cmd":"drain","grace_secs":secs})).await.is_ok() {
+                    continue;
+                }
+            }
+            _ = wait_deadline(deadline), if deadline.is_some() => {}
+            line = async { process.as_mut().unwrap().lines.next_line().await }, if process.is_some() => {
+                if let Ok(Some(line)) = line && let Ok(message) = serde_json::from_str(&line) {
+                    process.as_mut().unwrap().route(message);
+                    continue;
+                }
+            }
+            request = requests.recv(), if drain.is_none() => {
+                let Some(request) = request else { return };
+                if dispatch(&cfg, &mut process, request).await.is_ok() {
+                    continue;
+                }
+            }
+        }
+        if let Some(mut worker) = process.take() {
+            let end = drain.unwrap_or_else(Instant::now);
+            if !matches!(
+                tokio::time::timeout_at(end, worker.child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                let _ = worker.child.kill().await;
+            }
+            for route in worker.routes.into_values() {
+                let _ = route.tx.send(Event::Log(
+                    "[qsuited] qworker exited before task_finished".into(),
+                ));
+                let _ = route.tx.send(Event::Finished(WaveExit {
+                    code: 3,
+                    interrupted: true,
+                }));
+            }
+        }
+        if drain.is_some() {
+            return;
+        }
+    }
+}

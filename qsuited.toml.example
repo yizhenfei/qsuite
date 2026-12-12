@@ -11,7 +11,7 @@ market_read_only = false
 # backup_dir = "/mnt/backup/qsuite"
 
 [binaries]
-qfactor = "/usr/local/bin/qfactor"
+qworker = "/usr/local/bin/qworker"
 
 # [lightgbm]
 # library_path = "/usr/local/lib/lib_lightgbm.so"

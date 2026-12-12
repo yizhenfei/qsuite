@@ -222,7 +222,7 @@ export interface ServiceStatus {
   max_concurrent_jobs: number;
   running_jobs: number;
   pending_maintenance_events: number;
-  qfactor_available: boolean;
+  qworker_available: boolean;
   storage: StorageStatus;
 }
 

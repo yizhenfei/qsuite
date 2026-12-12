@@ -221,7 +221,7 @@ if within "$bin_dir" "$build_dir" || within "$web_dir" "$build_dir" ||
     fail "Release, executable and web directories must use separate paths"
 fi
 
-binaries=(qsuited qdata qfactor qbacktest)
+binaries=(qsuited qworker qdata qfactor qbacktest)
 binary_stage=
 web_stage=
 trap cleanup EXIT

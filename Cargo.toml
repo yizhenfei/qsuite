@@ -21,6 +21,7 @@ members = [
     "bins/qsuited",
     "bins/qdata",
     "bins/qfactor",
+    "bins/qworker",
     "bins/qbacktest",
 ]
 exclude = ["examples/etf-momentum", "reconcile/strategies"]
@@ -75,8 +76,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "proces
 axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs", "cors"] }
-ctrlc = { version = "3", features = ["termination"] }
-signal-hook = "0.3"
 thiserror = "2"
 tempfile = "3"
 

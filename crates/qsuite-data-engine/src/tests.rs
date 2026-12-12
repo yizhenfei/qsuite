@@ -2401,3 +2401,27 @@ fn queued_daily_fields_merge_without_leaking_into_other_sessions() {
     assert_eq!(a.active_blocks.keys().next().unwrap().field, TurnoverRate);
     assert_eq!(b.active_blocks.keys().next().unwrap().field, PeTtm);
 }
+
+#[test]
+fn retained_view_remains_immutable_when_session_changes_fields() {
+    use BuiltinField::{Cap, RawClose};
+    let f = shared_fixture();
+    let mut engine = super::DataEngine::new(f.store.clone());
+    let old = engine.prepare_shared(&request(&f, [RawClose])).unwrap();
+    let bits = old.panel.loaded.numeric[&RawClose]
+        .iter()
+        .map(|v| v.to_bits())
+        .collect::<Vec<_>>();
+    let next = engine.prepare_shared(&request(&f, [Cap])).unwrap();
+    assert!(!next.panel.loaded.numeric.contains_key(&RawClose));
+    assert!(!old.panel.loaded.numeric.contains_key(&Cap));
+    assert!(
+        bits.into_iter().eq(old.panel.loaded.numeric[&RawClose]
+            .iter()
+            .map(|v| v.to_bits()))
+    );
+    let weak = Arc::downgrade(&next);
+    drop(next);
+    engine.prepare(&request(&f, [RawClose])).unwrap();
+    assert!(weak.upgrade().is_none());
+}

@@ -1,17 +1,21 @@
 use crate::*;
-use qsuite_data_engine::DataEngine;
-use qsuite_eval::evaluate_batch;
+use qsuite_data_engine::{DataEngine, DataView};
 use qsuite_eval::{
-    EvalConfig, EvalContext, FactorEvalReport, FactorEvalRunTiming, FactorFingerprint,
-    FingerprintConfig, NeutralizedPanel, PrepareStats, coarse_screen, exact_rank_corr,
+    BatchPoolStats, ComputePool, EvalConfig, EvalContext, FactorEvalReport, FactorEvalRunTiming,
+    FactorFingerprint, FingerprintConfig, NeutralizedPanel, PrepareStats, coarse_screen,
+    default_compute_threads, exact_rank_corr,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
+
+fn write_guard(lock: Option<&Mutex<()>>) -> Option<MutexGuard<'_, ()>> {
+    lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+}
 
 const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
 
@@ -46,6 +50,10 @@ pub struct SlowCandidatePerf {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EvalBreakdownPerf {
     pub workers: usize,
+    #[serde(default)]
+    pub worker_busy_sum_ms: u64,
+    #[serde(default)]
+    pub tail_idle_ms: u64,
     pub evaluated_candidates: usize,
     pub sign_flips: usize,
     pub expr_eval_cpu_ms: u64,
@@ -165,9 +173,11 @@ struct CandidateTiming {
 }
 
 impl EvalBreakdownPerf {
-    fn aggregate(candidates: Vec<CandidateTiming>, concurrency: usize) -> Self {
+    fn aggregate(candidates: Vec<CandidateTiming>, stats: BatchPoolStats) -> Self {
         let mut result = Self {
-            workers: concurrency.max(1).min(candidates.len()),
+            workers: stats.active_workers,
+            worker_busy_sum_ms: stats.worker_busy_sum_ms,
+            tail_idle_ms: stats.tail_idle_ms,
             evaluated_candidates: candidates.len(),
             ..Self::default()
         };
@@ -240,21 +250,21 @@ fn timed<T>(ms: &mut u64, work: impl FnOnce() -> T) -> T {
     result
 }
 
-fn prepare_batch<'a, 'b>(
-    engine: &'a mut DataEngine,
+fn prepare_batch<'b>(
+    engine: &mut DataEngine,
     warmup: usize,
     config: &EvalConfig,
     specs: impl IntoIterator<Item = &'b FactorSpec>,
     perf: &mut DataEnginePerf,
     phase: PreparePhase,
-) -> Result<EvalContext<'a>, LlmError> {
+) -> Result<Arc<DataView>, LlmError> {
     let mut fields = FieldSet::new();
     for spec in specs {
         fields = fields.union(&FieldSet::from_factor(
             &spec.with_param_overrides(&config.param_overrides)?,
         )?);
     }
-    let ctx = EvalContext::prepare(engine, config, warmup, fields)?;
+    let ctx = engine.prepare_shared(&config.data_request(warmup, fields)?)?;
     perf.record(phase, ctx.last_prepare_stats());
     Ok(ctx)
 }
@@ -292,6 +302,9 @@ pub struct MineOrchestrator<'a> {
     stop_flag: Arc<AtomicBool>,
     drain_flag: Arc<AtomicBool>,
     max_eval_concurrency: usize,
+    pool: Option<&'a ComputePool>,
+    write_lock: Option<&'a Mutex<()>>,
+    log: Option<&'a dyn Fn(String)>,
 }
 
 #[derive(Default)]
@@ -328,9 +341,10 @@ impl RoundPerf {
     }
 }
 
-struct MiningSession {
+struct MiningSession<'a> {
     perf: RoundPerf,
-    max_eval_concurrency: usize,
+    pool: &'a ComputePool,
+    write_lock: Option<&'a Mutex<()>>,
     eval: EvalConfig,
     fp: FingerprintConfig,
     context: Option<(usize, String)>,
@@ -342,6 +356,7 @@ struct MiningSession {
 }
 
 enum Precheck {
+    Evaluating,
     Rejected(RejectedCandidate),
     Ready(Box<PendingCandidate>),
 }
@@ -463,15 +478,39 @@ fn legacy_feedback(
     Ok(outcome)
 }
 
-#[rustfmt::skip]
 impl<'a> MineOrchestrator<'a> {
     pub fn new(
-        engine: DataEngine, factor_store: &'a FactorStore, config: MineConfig,
-        raw_config_toml: String, stop_flag: Arc<AtomicBool>,
+        engine: impl Into<DataEngine>,
+        factor_store: &'a FactorStore,
+        config: MineConfig,
+        raw_config_toml: String,
+        stop_flag: Arc<AtomicBool>,
     ) -> Self {
-        let max_eval_concurrency = std::thread::available_parallelism()
-            .map(usize::from).unwrap_or(4).min(4);
-        Self { engine, factor_store, config, raw_config_toml, stop_flag, drain_flag: Arc::new(AtomicBool::new(false)), max_eval_concurrency }
+        Self {
+            engine: engine.into(),
+            factor_store,
+            config,
+            raw_config_toml,
+            stop_flag,
+            drain_flag: Arc::new(AtomicBool::new(false)),
+            max_eval_concurrency: default_compute_threads(),
+            pool: None,
+            write_lock: None,
+            log: None,
+        }
+    }
+
+    pub fn with_compute_pool(mut self, pool: &'a ComputePool) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+    pub fn with_store_write_lock(mut self, lock: &'a Mutex<()>) -> Self {
+        self.write_lock = Some(lock);
+        self
+    }
+    pub fn with_log(mut self, log: &'a dyn Fn(String)) -> Self {
+        self.log = Some(log);
+        self
     }
 
     pub fn with_drain_flag(mut self, drain_flag: Arc<AtomicBool>) -> Self {
@@ -483,7 +522,10 @@ impl<'a> MineOrchestrator<'a> {
         self.max_eval_concurrency = n.max(1);
         self
     }
+}
 
+#[rustfmt::skip]
+impl<'a> MineOrchestrator<'a> {
     fn audit_config_toml(&self) -> String {
         let Ok(mut raw) = self.raw_config_toml.parse::<toml::Table>() else {
             return self.raw_config_toml.clone();
@@ -533,7 +575,17 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Result<MineRunSummary, LlmError> {
         self.config.validate()?;
         let store = self.factor_store;
+        let local_pool;
+        let pool = match self.pool {
+            Some(pool) => pool,
+            None => {
+                local_pool = ComputePool::new(self.max_eval_concurrency);
+                &local_pool
+            }
+        };
+        let lock = self.write_lock;
         let config_hash = self.config.config_hash();
+        let guard = write_guard(lock);
         let mut run = match resume_run_id {
             Some(id) => store.get_mining_run(id)?,
             None => store.create_mining_run(CreateMiningRunInput {
@@ -541,6 +593,7 @@ impl<'a> MineOrchestrator<'a> {
                 config_hash: &config_hash, config_toml: &self.audit_config_toml(),
             })?,
         };
+        drop(guard);
         if run.config_hash != config_hash { return Err(LlmError::Config("resume config hash mismatch".into())); }
         if let Some(callback) = on_start { callback(run.id); }
         run.status = MiningRunStatus::Running;
@@ -553,11 +606,11 @@ impl<'a> MineOrchestrator<'a> {
         };
         let mut run_timing = RoundTiming::default();
         let result: Result<&str, LlmError> = (|| {
-            save_run(store, &run, usage)?;
+            save_run(store, &run, usage, lock)?;
             let gate2 = &self.config.gate2_dedup;
             let mut session = MiningSession {
                 perf: RoundPerf::default(),
-                max_eval_concurrency: self.max_eval_concurrency,
+                pool, write_lock: lock,
                 eval: self.config.eval.to_eval_config()?,
                 fp: FingerprintConfig {
                     sample_days: gate2.sample_days, coarse_margin: gate2.coarse_margin,
@@ -603,6 +656,7 @@ impl<'a> MineOrchestrator<'a> {
             let batch_size = llm.batch_size;
             let system = build_system_prompt(llm, &self.config.gate0_complexity);
             let record_prompt = |round_no, seq, role, content: &str| {
+                let _guard = write_guard(lock);
                 store.record_mining_message(CreateMiningMessageInput {
                     run_id: run.id, round_no, seq, role, content,
                     reasoning_content: None, parse_error: None, prompt_tokens: None,
@@ -625,11 +679,8 @@ impl<'a> MineOrchestrator<'a> {
             let mut consecutive_parse_errors = 0usize;
             loop {
                 let reason = match () {
-                    _ if self.stop_flag.load(Ordering::Relaxed)
-                        || self.drain_flag.load(Ordering::Relaxed) =>
-                    {
-                        "stop_requested"
-                    }
+                    _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
+                    _ if self.drain_flag.load(Ordering::Relaxed) => "drain_requested",
                     _ if run.rounds_completed >= self.config.budget.max_rounds => "max_rounds",
                     _ if self.config.budget.max_total_tokens.is_some_and(|limit| usage.total() >= limit) => "max_total_tokens",
                     _ => "",
@@ -637,10 +688,14 @@ impl<'a> MineOrchestrator<'a> {
                 if !reason.is_empty() { return Ok(reason); }
                 let round_start = Instant::now();
                 let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
-                let response = timed(&mut round.timing.llm_ms, || provider.complete_messages(&messages))?;
+                let response = match timed(&mut round.timing.llm_ms, || provider.complete_messages(&messages)) {
+                    Err(_) if self.stop_flag.load(Ordering::Relaxed) => return Ok("stop_requested"),
+                    result => result?,
+                };
                 usage.add_assign(response.usage);
                 let parsed = parse_candidates_response(&response.content);
                 let parse_error = parsed.as_ref().err().map(ToString::to_string);
+                let guard = write_guard(lock);
                 store.record_mining_message(CreateMiningMessageInput {
                     run_id: run.id, round_no: round.round_no, seq: next_seq,
                     role: MiningMessageRole::Assistant, content: &response.content,
@@ -648,6 +703,7 @@ impl<'a> MineOrchestrator<'a> {
                     prompt_tokens: Some(response.usage.prompt_tokens), cached_tokens: Some(response.usage.cached_tokens),
                     completion_tokens: Some(response.usage.completion_tokens), llm_ms: Some(round.timing.llm_ms),
                 })?;
+                drop(guard);
                 next_seq += 1;
                 let candidates = match parsed {
                     Ok(candidates) => {
@@ -656,10 +712,11 @@ impl<'a> MineOrchestrator<'a> {
                     }
                     Err(error) => {
                         consecutive_parse_errors += 1;
-                        eprintln!(
-                            "[qfactor] round {} parse error ({}/{}): {error}",
+                        let line = format!(
+                            "[qworker] round {} parse error ({}/{}): {error}",
                             round.round_no, consecutive_parse_errors, MAX_CONSECUTIVE_PARSE_ERRORS
                         );
+                        if let Some(log) = self.log { log(line); } else { eprintln!("{line}"); }
                         round.usage = response.usage;
                         round.timing.total_ms = elapsed_ms(round_start);
                         std::mem::take(&mut session.perf).finish(&mut round.timing);
@@ -669,7 +726,7 @@ impl<'a> MineOrchestrator<'a> {
                             return Err(error);
                         }
                         run.rounds_completed = round.round_no;
-                        save_run(store, &run, usage)?;
+                        save_run(store, &run, usage, lock)?;
                         if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
                         continue;
                     }
@@ -711,32 +768,20 @@ impl<'a> MineOrchestrator<'a> {
                         *stage = Ok(Precheck::Rejected(RejectedCandidate::duplicate(existing, &pending.checked.expr_hash)));
                     }
                 }
-                let survivors: Vec<_> = staged.iter_mut().filter_map(|(index, _, stage)| match stage {
-                    Ok(Precheck::Ready(pending)) => Some((*index + offset, pending.as_mut())),
+                let warmup = staged.iter().filter_map(|(_, _, stage)| match stage {
+                    Ok(Precheck::Ready(pending)) => Some(pending.checked.warmup_days),
                     _ => None,
-                }).collect();
-                let warmup = survivors.iter().map(|(_, pending)| pending.checked.warmup_days).max();
-                let mut context_error = warmup.and_then(|days| timed(&mut round.timing.ctx_ms, || session.prepare(&mut self.engine, store, days)).err());
+                }).max();
+                let mut context_error = warmup.and_then(|days| {
+                    timed(&mut round.timing.ctx_ms, || session.prepare(&mut self.engine, store, days)).err()
+                });
                 if warmup.is_some() && context_error.is_none() {
-                    let warmup_days = session.context.as_ref().expect("loaded context").0;
-                    let (eval, fp, gate1) = (&session.eval, &session.fp, &self.config.gate1_quality);
                     context_error = timed(&mut round.timing.eval_ms, || {
-                        let ctx = prepare_batch(&mut self.engine, warmup_days, eval, survivors.iter().map(|(_, pending)| &pending.spec),
-                            &mut session.perf.engine, PreparePhase::Eval)?;
-                        let universe_avg = ctx.avg_universe_size();
-                        let timings = evaluate_batch(survivors, self.max_eval_concurrency, |(candidate_index, pending)| {
-                            let start = Instant::now();
-                            let mut timing = CandidateTiming { candidate_index, ..Default::default() };
-                            pending.evaluation = Some(Self::evaluate_candidate(
-                                pending, &ctx, eval, fp, gate1, universe_avg, &mut timing,
-                            ));
-                            timing.total_ms = elapsed_ms(start);
-                            timing
-                        });
-                        session.perf.eval = EvalBreakdownPerf::aggregate(timings, self.max_eval_concurrency);
-                        Ok::<(), LlmError>(())
+                        session.evaluate_candidates(&mut self.engine, &mut staged, offset,
+                            &self.config.gate1_quality, self.stop_flag.clone())
                     }).err();
                 }
+                if self.stop_flag.load(Ordering::Relaxed) { return Ok("stop_requested"); }
                 if context_error.is_none() {
                     let pending: Vec<_> = staged.iter_mut().filter_map(|(_, _, stage)| match stage {
                         Ok(Precheck::Ready(pending)) => Some(pending.as_mut()),
@@ -772,7 +817,7 @@ impl<'a> MineOrchestrator<'a> {
                 next_seq += 1;
                 messages.push(ChatMessage::user(followup));
                 run.rounds_completed = round.round_no;
-                save_run(store, &run, usage)?;
+                save_run(store, &run, usage, lock)?;
                 round.timing.total_ms = elapsed_ms(round_start);
                 std::mem::take(&mut session.perf).finish(&mut round.timing);
                 run_timing.add_assign(&round.timing);
@@ -780,11 +825,11 @@ impl<'a> MineOrchestrator<'a> {
             }
         })();
         run.status = match &result {
-            Ok("stop_requested") => MiningRunStatus::Stopped,
+            Ok("stop_requested" | "drain_requested") => MiningRunStatus::Stopped,
             Ok(_) => MiningRunStatus::Completed,
             Err(_) => MiningRunStatus::Failed,
         };
-        let saved = save_run(store, &run, usage);
+        let saved = save_run(store, &run, usage, lock);
         let stop_reason = result?.into();
         saved?;
         Ok(MineRunSummary {
@@ -799,8 +844,10 @@ impl<'a> MineOrchestrator<'a> {
     ) -> impl Fn(MiningOutcome, Option<i64>, Option<&str>, Value, SanitizedOutcome)
         -> Result<AttemptOutcome, LlmError> + use<'a, 'c> {
         let store = self.factor_store;
+        let lock = self.write_lock;
         move |outcome, factor_id, expr_hash: Option<&str>, detail, feedback| {
             let feedback = RoundFeedbackItem { candidate_index: position.2, outcome: feedback };
+            let _guard = write_guard(lock);
             store.record_mining_attempt(CreateMiningAttemptInput {
                 run_id: position.0, round_no: position.1, candidate_index: position.2,
                 factor_id, expr_hash, hypothesis: Some(&candidate.hypothesis),
@@ -893,6 +940,7 @@ impl<'a> MineOrchestrator<'a> {
             audit(rejected.outcome, rejected.factor_id, rejected.expr_hash.as_deref(), rejected.detail, rejected.feedback)
         };
         let PendingCandidate { checked, expr_toml, flipped_hash, evaluation, mut conflicts, .. } = match stage {
+            Precheck::Evaluating => unreachable!(),
             Precheck::Rejected(rejected) => return audit_rejection(rejected),
             Precheck::Ready(pending) => *pending,
         };
@@ -933,15 +981,21 @@ impl<'a> MineOrchestrator<'a> {
             let warmup_days = session.context.as_ref().expect("loaded context").0;
             let ctx = prepare_batch(&mut self.engine, warmup_days, &session.eval, [spec],
                 &mut session.perf.engine, PreparePhase::Dedup)?;
-            let old = timed(&mut timing.eval_ms, || ctx.evaluate(spec, &session.eval))?.portfolio;
+            let eval = session.eval.clone();
+            let old = timed(&mut timing.eval_ms, || {
+                session.pool.evaluate(vec![spec.clone()], move |spec| EvalContext(&ctx).evaluate(&spec, &eval))
+                    .0.pop().expect("one evaluation")
+            })?.portfolio;
             should_replace_existing(&report, old.fitness, old.two_sided_turnover, gate2)
         } else { false };
         let description = (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
+        let guard = write_guard(self.write_lock);
         let created = match store.create_factor(CreateFactorInput {
             expr_toml: &expr_toml, name: None, description, parents: &[], source: FactorSource::Llm,
         }) {
             Ok(record) => record,
             Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => {
+                drop(guard);
                 let existing = store.get_factor(&existing_id.to_string())?;
                 return audit_rejection(RejectedCandidate::duplicate((existing.id,existing.status), &expr_hash));
             }
@@ -980,11 +1034,79 @@ impl<'a> MineOrchestrator<'a> {
         };
         let status = if session.round_ids.contains(&id) { FactorStatus::Accepted } else { FactorStatus::Rejected };
         session.hashes.insert(created.expr_hash.clone(), (id, status));
+        drop(guard);
         audit(outcome, Some(id), Some(&created.expr_hash), detail, feedback)
     }
 }
 
-impl MiningSession {
+type StagedCandidate<'a> = (usize, &'a GeneratedCandidate, Result<Precheck, LlmError>);
+
+impl MiningSession<'_> {
+    fn evaluate_candidates(
+        &mut self,
+        engine: &mut DataEngine,
+        staged: &mut [StagedCandidate<'_>],
+        offset: usize,
+        gate1: &Gate1Config,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(), LlmError> {
+        let specs = staged.iter().filter_map(|(_, _, stage)| match stage {
+            Ok(Precheck::Ready(pending)) => Some(&pending.spec),
+            _ => None,
+        });
+        let warmup = self.context.as_ref().expect("loaded context").0;
+        let view = prepare_batch(
+            engine,
+            warmup,
+            &self.eval,
+            specs,
+            &mut self.perf.engine,
+            PreparePhase::Eval,
+        )?;
+        let universe_avg = EvalContext(&view).avg_universe_size();
+        let (eval, fp, gate1) = (self.eval.clone(), self.fp.clone(), gate1.clone());
+        let mut jobs = Vec::new();
+        for (pos, (index, _, stage)) in staged.iter_mut().enumerate() {
+            if let Ok(slot @ Precheck::Ready(_)) = stage {
+                let Precheck::Ready(pending) = std::mem::replace(slot, Precheck::Evaluating) else {
+                    unreachable!()
+                };
+                jobs.push((pos, *index + offset, pending));
+            }
+        }
+        let (results, stats) =
+            self.pool
+                .evaluate(jobs, move |(pos, candidate_index, mut pending)| {
+                    let start = Instant::now();
+                    let mut timing = CandidateTiming {
+                        candidate_index,
+                        ..Default::default()
+                    };
+                    if !stop.load(Ordering::Relaxed) {
+                        pending.evaluation = Some(MineOrchestrator::evaluate_candidate(
+                            &mut pending,
+                            &EvalContext(&view),
+                            &eval,
+                            &fp,
+                            &gate1,
+                            universe_avg,
+                            &mut timing,
+                        ));
+                    }
+                    timing.total_ms = elapsed_ms(start);
+                    (pos, pending, timing)
+                });
+        let timings = results
+            .into_iter()
+            .map(|(pos, pending, timing)| {
+                staged[pos].2 = Ok(Precheck::Ready(pending));
+                timing
+            })
+            .collect();
+        self.perf.eval = EvalBreakdownPerf::aggregate(timings, stats);
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         data: &mut DataEngine,
@@ -1095,7 +1217,8 @@ impl MiningSession {
             &mut self.perf.engine,
             PreparePhase::Dedup,
         )?;
-        let workers = self.max_eval_concurrency.max(1);
+        let workers = self.pool.num_threads();
+        let specs = Arc::new(specs);
         for (panel, missing, conflicts) in plans {
             for chunk in missing.chunks(workers) {
                 let jobs = chunk
@@ -1104,8 +1227,10 @@ impl MiningSession {
                     .filter(|id| !self.panels.contains_key(id))
                     .collect();
                 let start = Instant::now();
-                let panels = evaluate_batch(jobs, workers, |id| {
-                    ctx.extract_neutralized_panel(&specs[&id], &self.eval)
+                let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
+                let (panels, _) = self.pool.evaluate(jobs, move |id| {
+                    EvalContext(&view)
+                        .extract_neutralized_panel(&specs[&id], &eval)
                         .map(|p| (id, p))
                 });
                 self.perf.extract += start.elapsed();
@@ -1159,12 +1284,18 @@ impl MiningSession {
                 &mut self.perf.engine,
                 PreparePhase::Sync,
             )?;
-            let computed = evaluate_batch(missing, self.max_eval_concurrency, |(id, spec)| {
-                ctx.extract_fingerprint(spec, &self.eval, &self.fp)
-                    .map(|fp| (*id, fp))
-            })
-            .into_iter()
-            .collect::<Result<Vec<_>, _>>()?;
+            let (eval, fp) = (self.eval.clone(), self.fp.clone());
+            let computed = self
+                .pool
+                .evaluate(missing.into_iter().cloned().collect(), move |(id, spec)| {
+                    EvalContext(&ctx)
+                        .extract_fingerprint(&spec, &eval, &fp)
+                        .map(|fp| (id, fp))
+                })
+                .0
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()?;
+            let _guard = write_guard(self.write_lock);
             store.upsert_fingerprints(
                 &computed
                     .iter()
@@ -1225,13 +1356,25 @@ impl MiningSession {
     }
 }
 
-#[rustfmt::skip]
-fn save_run(store: &FactorStore, run: &MiningRunRecord, usage: TokenUsage) -> Result<(), LlmError> {
-    store.update_mining_run(UpdateMiningRunInput {
-        run_id: run.id, status: run.status, rounds_completed: run.rounds_completed,
-        total_generated: run.total_generated, total_accepted: run.total_accepted,
-        prompt_tokens: usage.prompt_tokens, completion_tokens: usage.completion_tokens,
-    }).map(|_| ()).map_err(Into::into)
+fn save_run(
+    store: &FactorStore,
+    run: &MiningRunRecord,
+    usage: TokenUsage,
+    lock: Option<&Mutex<()>>,
+) -> Result<(), LlmError> {
+    let _guard = write_guard(lock);
+    store
+        .update_mining_run(UpdateMiningRunInput {
+            run_id: run.id,
+            status: run.status,
+            rounds_completed: run.rounds_completed,
+            total_generated: run.total_generated,
+            total_accepted: run.total_accepted,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+        })
+        .map(|_| ())
+        .map_err(Into::into)
 }
 
 #[rustfmt::skip]
@@ -1311,7 +1454,13 @@ mod telemetry_tests {
                 }
             })
             .collect();
-        let perf = EvalBreakdownPerf::aggregate(candidates, 8);
+        let perf = EvalBreakdownPerf::aggregate(
+            candidates,
+            BatchPoolStats {
+                active_workers: 4,
+                ..Default::default()
+            },
+        );
         assert_eq!(
             (
                 perf.workers,

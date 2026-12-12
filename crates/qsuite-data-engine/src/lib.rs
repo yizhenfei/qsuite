@@ -122,6 +122,7 @@ pub struct PrepareStats {
     pub elapsed_ms: u64,
 }
 
+#[derive(Clone)]
 pub struct DataView {
     pub prepare_stats: PrepareStats,
     pub load_timing: ContextLoadTiming,
@@ -185,7 +186,7 @@ impl DataView {
 
 struct Resident {
     layout: Layout,
-    view: DataView,
+    view: Arc<DataView>,
     has_industry: bool,
     has_active_constituents: bool,
     lookback: usize,
@@ -194,7 +195,16 @@ struct Resident {
 pub struct DataEngine {
     session: JobDataSession,
 }
+impl From<JobDataSession> for DataEngine {
+    fn from(session: JobDataSession) -> Self {
+        Self { session }
+    }
+}
 impl DataEngine {
+    pub fn prepare_shared(&mut self, c: &DataRequest) -> Result<Arc<DataView>, DataEngineError> {
+        self.prepare(c)?;
+        Ok(self.session.resident.as_ref().unwrap().view.clone())
+    }
     pub fn new(store: DataStore) -> Self {
         Self {
             session: Arc::new(SharedDataEngine::new(store)).new_session(),
@@ -220,6 +230,13 @@ impl JobDataSession {
         let snap = self.shared.snapshot()?;
         let end = c.eval_end.unwrap_or(snap.manifest.latest_trade_date()?);
         let mut timing = ContextLoadTiming::default();
+        if self
+            .resident
+            .as_mut()
+            .is_some_and(|r| Arc::get_mut(&mut r.view).is_none())
+        {
+            self.resident = None;
+        }
         let same = self.resident.as_ref().is_some_and(|state| {
             let v = &state.view;
             state.layout.keys[0][0].0 == snap.id
@@ -258,7 +275,7 @@ impl JobDataSession {
         }
         let mut fields_dropped = 0;
         if let Some(r) = &mut self.resident {
-            let columns = &mut r.view.panel.loaded;
+            let columns = &mut Arc::make_mut(&mut r.view).panel.loaded;
             fields_dropped = columns
                 .numeric
                 .keys()
@@ -333,7 +350,7 @@ impl JobDataSession {
             };
             self.resident = Some(Resident {
                 layout,
-                view,
+                view: Arc::new(view),
                 has_industry,
                 has_active_constituents,
                 lookback: c.lookback(),
@@ -347,6 +364,7 @@ impl JobDataSession {
             has_active_constituents,
             ..
         } = self.resident.as_mut().unwrap();
+        let view = Arc::make_mut(view);
         view.end = c.eval_end;
         for &f in c.fields.iter() {
             if !view.panel.loaded.numeric.contains_key(&f)
