@@ -965,3 +965,118 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
     assert_eq!(audit["passed"], json!([3]));
     assert!(!audit["tested"].as_array().unwrap().contains(&json!(2)));
 }
+
+#[test]
+fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_fields() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let shared = Arc::new(qsuite_data_engine::SharedDataEngine::new(data));
+
+    // Case 1: Empty DB -> R1 promotes warmup upward (1 -> 3) during window_probe; R1 dedup and R2
+    // must keep high-water warmup=3 with zero further grid/sim rebuilds.
+    let store = FactorStore::new(tmp.0.join("probe-promote.db"));
+    let raw = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
+        .replace("min_fitness = -100.0", "min_fitness = 100.0")
+        .replace("coarse_margin = 0.15", "coarse_margin = 2.0");
+    let mut miner = MineOrchestrator::new(
+        shared.new_session(),
+        &store,
+        MineConfig::parse_toml(&raw).unwrap(),
+        raw.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let provider = MockProvider::new([
+        json!({"candidates":[
+            candidate("[params]\nwin = 1\n[steps]\noutput = 'ts_ret(close, win)'", &[]),
+        ]}),
+        json!({"candidates":[
+            candidate("[params]\nwin = 1\n[steps]\noutput = 'ts_delta(close, win)'", &[]),
+        ]}),
+    ]);
+    let mut rounds = Vec::new();
+    miner
+        .run(
+            &provider,
+            None,
+            Some(&mut |round| rounds.push(round.timing.clone())),
+        )
+        .unwrap();
+    assert_eq!(rounds.len(), 2);
+    let r1_eval = rounds[0].eval_breakdown.as_ref().unwrap();
+    assert_eq!(
+        (r1_eval.evaluated_candidates, r1_eval.probe_variants),
+        (1, 2)
+    );
+    let ts_ret_calls: usize = r1_eval
+        .top_ops
+        .iter()
+        .filter(|op| op.op == "TsRet")
+        .map(|op| op.calls)
+        .sum();
+    assert_eq!(ts_ret_calls, 3, "top_ops must sum initial + probe calls");
+    let r2_engine = rounds[1].data_engine.as_ref().unwrap();
+    assert_eq!((r2_engine.grid_rebuilds, r2_engine.sim_rebuilds), (0, 0));
+
+    // Case 2: Seeded accepted factor with warmup=3 (`ts_ret(close, 3)`); probe grid=[1, 2] has
+    // smaller warmup=2 (`ts_delta(open, win)`), plus a passing `volume` candidate that enters
+    // Gate 2 dedup (reloading `close` after `volume` was dropped during probe).
+    // R1 must build grid & sim only once (1, 1) and R2 must have (0, 0) rebuilds.
+    let store2 = FactorStore::new(tmp.0.join("probe-seeded.db"));
+    let seed_raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let mut seeder = MineOrchestrator::new(
+        shared.new_session(),
+        &store2,
+        MineConfig::parse_toml(&seed_raw).unwrap(),
+        seed_raw,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let seed_run = seeder
+        .run(
+            &MockProvider::new([json!({
+                "candidates": [candidate(&expr("ts_ret(close, 3)"), &[])]
+            })]),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(seed_run.total_accepted, 1);
+
+    let raw_sub = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2]\n")
+        .replace("min_fitness = -100.0", "min_fitness = 100.0")
+        .replace("coarse_margin = 0.10", "coarse_margin = 1.0");
+    let mut miner2 = MineOrchestrator::new(
+        shared.new_session(),
+        &store2,
+        MineConfig::parse_toml(&raw_sub).unwrap(),
+        raw_sub,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let provider2 = MockProvider::new([
+        json!({"candidates":[
+            candidate("[params]\nwin = 1\n[steps]\noutput = 'ts_ret(open, win)'", &[]),
+            candidate(&expr("to_raw_number(volume)"), &[]),
+        ]}),
+        json!({"candidates":[
+            candidate("[params]\nwin = 1\n[steps]\noutput = 'ts_delta(open, win)'", &[]),
+            candidate(&expr("ts_mean(to_raw_number(volume), 2)"), &[]),
+        ]}),
+    ]);
+    let mut rounds2 = Vec::new();
+    miner2
+        .run(
+            &provider2,
+            None,
+            Some(&mut |round| rounds2.push(round.timing.clone())),
+        )
+        .unwrap();
+    assert_eq!(rounds2.len(), 2);
+    let r1 = rounds2[0].data_engine.as_ref().unwrap();
+    assert_eq!((r1.grid_rebuilds, r1.sim_rebuilds), (1, 1));
+    assert!(rounds2[0].eval_breakdown.as_ref().unwrap().probe_variants > 0);
+    let mut deduped = r1.fields_loaded.clone();
+    deduped.dedup();
+    assert_eq!(r1.fields_loaded, deduped);
+
+    let r2 = rounds2[1].data_engine.as_ref().unwrap();
+    assert_eq!((r2.grid_rebuilds, r2.sim_rebuilds), (0, 0));
+}
