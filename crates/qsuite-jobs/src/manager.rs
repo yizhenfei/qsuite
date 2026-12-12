@@ -1,6 +1,6 @@
 use crate::{
-    Job, JobRunRef, JobStatus, JobsConfig, JobsError, MaintenanceEvent, Result, RoundMetrics,
-    Store, SubmitMiningJobRequest,
+    CostPolicy, Job, JobRunRef, JobStatus, JobsConfig, JobsError, MaintenanceEvent, Result,
+    RoundMetrics, Store, SubmitMiningJobRequest,
     job_logs::{self, RollingLog},
     store::timestamp,
 };
@@ -154,6 +154,13 @@ pub struct ProviderKeyStatus {
     pub api_key_masked: Option<String>,
 }
 
+fn reasoning_effort(llm: &toml::Table) -> Option<&str> {
+    llm.get("reasoning_effort")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn validate_effort(llm: &toml::Table, model: &crate::LlmModelRecord) -> Result<()> {
     if let Some(value) = llm.get("reasoning_effort")
         && !value
@@ -215,6 +222,16 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
+        let efforts = store
+            .jobs_missing_effort()?
+            .into_iter()
+            .filter_map(|(id, path)| {
+                let config = read_mining_config(&path).ok()?;
+                let effort = reasoning_effort(config.get("llm")?.as_table()?)?;
+                Some((id, effort.to_owned()))
+            })
+            .collect();
+        store.backfill_efforts(efforts)?;
         let saved = store.get_site_settings()?;
         let runtime = SiteSettingsValues {
             max_concurrent_jobs: saved
@@ -423,6 +440,11 @@ impl JobManager {
 
     pub fn submit_mining_job(&self, req: SubmitMiningJobRequest) -> Result<Job> {
         let policy = &req.cost_policy;
+        if policy.max_total_output_tokens == Some(0) {
+            return Err(JobsError::Invalid(
+                "max_total_output_tokens must be positive".into(),
+            ));
+        }
         if req.model_id <= 0
             || policy.max_cost_per_factor <= Decimal::ZERO
             || policy.window_secs == 0
@@ -449,6 +471,13 @@ impl JobManager {
             .and_then(toml::Value::as_table_mut)
             .expect("validated llm table");
         let model = self.store().get_model(req.model_id)?;
+        if let Some(toml::Value::String(value)) = llm.get_mut("reasoning_effort") {
+            if value.trim().is_empty() {
+                llm.remove("reasoning_effort");
+            } else {
+                *value = value.trim().to_owned();
+            }
+        }
         validate_effort(llm, &model)?;
         llm.remove("endpoint");
         llm.remove("model");
@@ -465,7 +494,10 @@ impl JobManager {
         }
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
-        let job = self.store().submit(self.layout(), &req, &snapshot)?;
+        let effort = config["llm"].as_table().and_then(reasoning_effort);
+        let job = self
+            .store()
+            .submit(self.layout(), &req, &snapshot, effort)?;
         self.inner.wake.notify_one();
         Ok(job)
     }
@@ -485,6 +517,26 @@ impl JobManager {
             + 1;
         self.inner.retry_signal.send_replace((id, seq));
         Ok(job)
+    }
+
+    pub fn update_job_cost_policy(&self, id: i64, policy: CostPolicy) -> Result<Job> {
+        if policy.max_total_output_tokens == Some(0) {
+            return Err(JobsError::Invalid(
+                "max_total_output_tokens must be positive".into(),
+            ));
+        }
+        if policy.max_cost_per_factor <= Decimal::ZERO
+            || policy.window_secs == 0
+            || policy.window_secs > i64::MAX as u64
+            || policy
+                .max_total_cost
+                .is_some_and(|max| max <= Decimal::ZERO)
+        {
+            return Err(JobsError::Invalid(
+                "positive cost limits and window are required".into(),
+            ));
+        }
+        self.store().update_cost_policy(id, policy)
     }
 
     pub fn public_mining_config(&self, job: &Job) -> Option<String> {

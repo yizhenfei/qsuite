@@ -5,7 +5,7 @@ import type { Job, JobSortField, JobSortOrder, ServiceStatus } from '../api/type
 import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
-  Costs, DEFAULT_USD_TO_CNY, Empty, ErrorText, Icon, JobState, Pagination, averageMoney,
+  Costs, DEFAULT_USD_TO_CNY, Empty, ErrorText, Icon, JobState, Pagination, ReasoningBadge, averageMoney,
   dateLabel, durationLabel, errorMessage, isJobRetrying, isUsd, moneyInCny, unitCostTone, useQuery,
 } from './ui';
 import type { Notify } from './ui';
@@ -361,7 +361,9 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
                 <td className="job-name">
                   <button type="button" className="job-title" aria-label={`查看任务 #${job.id} ${job.title}`}
                     onClick={(event) => { event.stopPropagation(); setSelected(job); }}>
-                    <span className="mono muted">#{job.id}</span><span>{job.title}</span>
+                    <span className="mono muted">#{job.id}</span>
+                    <span className="job-title-text">{job.title}</span>
+                    <ReasoningBadge effort={job.reasoning_effort} />
                   </button>
                   <div className="mono muted">
                     {job.title.trim() !== job.pricing_model.trim() && <>{job.pricing_model} · </>}
@@ -397,7 +399,7 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
         </table>
       </div>
       <Pagination page={page} hasNext={(jobs.data?.length ?? 0) > pageSize} onChange={setPage} />
-      {selected && <JobDrawer key={selected.id} initialJob={selected} notify={notify} onChanged={refresh} onClose={() => setSelected(undefined)} />}
+      {selected && <JobDrawer key={selected.id} initialJob={selected} usdToCny={usdToCny} notify={notify} onChanged={refresh} onClose={() => setSelected(undefined)} />}
       {creating && <NewJobModal usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
         const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;

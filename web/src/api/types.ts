@@ -235,20 +235,24 @@ export interface CostPolicy {
   max_cost_per_factor: Decimal;
   window_secs: number;
   max_total_cost: Decimal | null;
+  max_total_output_tokens?: number | null;
 }
+
+export type UpdateCostPolicyInput = Omit<CostPolicy, 'max_total_cost'> & { max_total_cost?: Decimal | null };
 
 export interface SubmitJobInput {
   title: string;
   model_id: number;
   config_toml: string;
   extra_prompt?: string | null;
-  cost_policy: Omit<CostPolicy, 'max_total_cost'> & { max_total_cost?: Decimal | null };
+  cost_policy: UpdateCostPolicyInput;
 }
 
 export interface Job extends CostPolicy {
   id: number;
   model_id: number;
   pricing_model: string;
+  reasoning_effort: string | null;
   kind: string;
   status: JobStatus;
   title: string;
@@ -264,6 +268,8 @@ export interface Job extends CostPolicy {
   total_quality_failed: number;
   total_too_correlated: number;
   total_cost: Decimal;
+  max_total_output_tokens: number | null;
+  total_output_tokens: number;
   active_secs: number;
   waves_completed: number;
   consecutive_failures: number;

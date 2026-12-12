@@ -1027,3 +1027,75 @@ async fn static_spa_fallback_setup_hint_and_json_api_errors() {
         assert_eq!(error["error"]["code"], code);
     }
 }
+
+#[tokio::test]
+async fn jobs_http_updates_cost_policy_only_for_active_jobs() {
+    let (_dir, _manager, router) = fixture(None);
+    let job_id = submit(&router).await;
+    let policy_url = format!("/api/jobs/{job_id}/cost-policy");
+
+    let updated = api(
+        &router,
+        Method::PUT,
+        &policy_url,
+        Some(json!({
+            "max_cost_per_factor": "8.50",
+            "window_secs": 5400,
+            "max_total_cost": "120.00"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated["max_cost_per_factor"], "8.50");
+    assert_eq!(updated["window_secs"], 5400);
+    assert_eq!(updated["max_total_cost"], "120.00");
+
+    let cleared = api(
+        &router,
+        Method::PUT,
+        &policy_url,
+        Some(json!({
+            "max_cost_per_factor": "10",
+            "window_secs": 3600,
+            "max_total_cost": null
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cleared["max_cost_per_factor"], "10");
+    assert!(cleared["max_total_cost"].is_null());
+
+    api(
+        &router,
+        Method::PUT,
+        &policy_url,
+        Some(json!({
+            "max_cost_per_factor": "0",
+            "window_secs": 3600
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/jobs/{job_id}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+
+    let conflict = api(
+        &router,
+        Method::PUT,
+        &policy_url,
+        Some(json!({
+            "max_cost_per_factor": "12",
+            "window_secs": 3600
+        })),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(conflict["error"]["code"], "conflict");
+}

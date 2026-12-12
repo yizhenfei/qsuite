@@ -1618,6 +1618,28 @@ fn openrouter_reasoning_none_maps_to_disabled_object() {
 }
 
 #[test]
+fn openrouter_anthropic_models_enable_ephemeral_cache_control() {
+    let payload_for = |endpoint: &str, model: &str| {
+        let cfg = LlmConfig {
+            endpoint: endpoint.into(),
+            model: model.into(),
+            ..LlmConfig::default()
+        };
+        OpenAiCompatClient::with_api_key(cfg, "test".into())
+            .unwrap()
+            .payload(&[ChatMessage::user("hello")])
+    };
+    let claude = payload_for("https://openrouter.ai/api/v1", "anthropic/claude-opus-5.5");
+    assert_eq!(claude["cache_control"], json!({"type": "ephemeral"}));
+
+    let gpt = payload_for("https://openrouter.ai/api/v1", "openai/gpt-6.3-astra");
+    assert!(gpt.get("cache_control").is_none());
+
+    let non_or = payload_for("https://api.example.com/v1", "anthropic/claude-opus-5.5");
+    assert!(non_or.get("cache_control").is_none());
+}
+
+#[test]
 fn parse_completion_does_not_retry_length_truncated_empty_content() {
     let body = br#"{
         "provider": "Together",
@@ -1679,7 +1701,12 @@ fn universe_controls_etf_share_and_sparse_note() {
             universe,
         );
         assert_eq!(system.contains("etf_share"), etf);
-        assert_eq!(system.contains("\n\nSparse fields note:"), !etf);
+        assert_eq!(system.contains("- Sparse cross-sections:"), !etf);
+        assert_eq!(system.contains("- Periodic step-functions:"), !etf);
+        assert!(system.contains("- Monotonicity traps (poor_monotonicity):"));
+        assert!(system.contains("There is no ts_sum operator"));
+        assert!(system.contains("low_portfolio_ir, low_fitness, low_turnover_margin"));
+        assert!(!system.contains("WeakRankIc"));
         let stats =
             LibraryCoverageStats::build_for_universe(std::slice::from_ref(&record), true, universe);
         assert_eq!(

@@ -169,12 +169,25 @@ export function isJobRetrying(job: Job) {
   return job.status === 'running' && job.consecutive_failures > 0 && job.current_pid === null && job.stop_reason === null;
 }
 
+export function ReasoningBadge({ effort }: { effort?: string | null }) {
+  const value = effort?.trim();
+  if (!value || value.toLowerCase() === 'none') return null;
+  return (
+    <span className="reasoning-pill mono" title={`Reasoning Effort: ${value}`}>
+      {value}
+    </span>
+  );
+}
+
 export function JobState({ job }: { job: Job }) {
   const retrying = isJobRetrying(job);
+  const label = job.status === 'completed' && job.stop_reason === 'total_output_tokens_exceeded'
+    ? 'Token熔断'
+    : jobStatusLabels[job.status];
   return (
     <span className={`job-state ${retrying ? 'amber' : jobStatusTone[job.status]}`} title={job.error_message ?? job.stop_reason ?? undefined}>
       {job.status === 'running' && <span className="dot live" aria-hidden="true" />}
-      {retrying ? `重试等待 (${job.consecutive_failures})` : jobStatusLabels[job.status]}
+      {retrying ? `重试等待 (${job.consecutive_failures})` : label}
     </span>
   );
 }
@@ -269,17 +282,35 @@ export function isUsd(currency: string) {
   return currency.trim().toUpperCase() === 'USD';
 }
 
-function cnyCents(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY, count = 1) {
+function cnyScaled(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY, count = 1, decimals = 2) {
   const base = decimalParts(value);
   const rate = isUsd(currency) ? decimalParts(usdToCny) : { units: 1n, precision: 0 };
   const units = base.units * rate.units;
+  const scale = 10n ** BigInt(decimals);
   const divisor = BigInt(count) * 10n ** BigInt(base.precision + rate.precision);
-  return (units * 200n + divisor) / (2n * divisor);
+  return (units * 2n * scale + divisor) / (2n * divisor);
 }
 
-export function moneyInCny(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY, count = 1) {
-  const cents = cnyCents(value, currency, usdToCny, count);
-  return `¥${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`;
+function cnyCents(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY, count = 1) {
+  return cnyScaled(value, currency, usdToCny, count, 2);
+}
+
+export function moneyInCny(
+  value: string,
+  currency: string,
+  usdToCny = DEFAULT_USD_TO_CNY,
+  count = 1,
+  decimals = 2,
+) {
+  const scaled = cnyScaled(value, currency, usdToCny, count, decimals);
+  const scale = 10n ** BigInt(decimals);
+  return `¥${scaled / scale}.${String(scaled % scale).padStart(decimals, '0')}`;
+}
+
+export function modelCurrencyToCnyInput(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY) {
+  if (!isUsd(currency)) return decimalText(value, 2);
+  const cents = cnyCents(value, currency, usdToCny, 1);
+  return `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`;
 }
 
 export function cnyToUsd(cnyValue: string, usdToCny = DEFAULT_USD_TO_CNY, decimals = 4) {

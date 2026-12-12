@@ -2,7 +2,7 @@ import type {
   AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  ServiceStatus, SiteSettings, SourceInput, SubmitJobInput, UpdateFactor, UpdateSiteSettings,
+  ServiceStatus, SiteSettings, SourceInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -86,6 +86,7 @@ export const api = {
   factor: (id: number, signal: AbortSignal) => request<FactorFullDetail>(`/factors/${id}`, { signal }),
   updateFactor: (id: number, input: UpdateFactor) => write<FactorFullDetail>(`/factors/${id}`, 'PUT', input),
   submitJob: (input: SubmitJobInput) => write<Job>('/jobs', 'POST', input),
+  updateJobCostPolicy: (id: number, input: UpdateCostPolicyInput) => write<Job>(`/jobs/${id}/cost-policy`, 'PUT', input),
   cancelJob: (id: number) => write<Job>(`/jobs/${id}/cancel`, 'POST'),
   retryJob: (id: number) => write<Job>(`/jobs/${id}/retry`, 'POST'),
   metrics: (id: number, limit: number, offset: number, signal: AbortSignal) =>

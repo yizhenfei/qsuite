@@ -100,6 +100,7 @@ fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMining
             max_cost_per_factor: Decimal::ONE,
             window_secs,
             max_total_cost: max_total_cost.map(Decimal::from),
+            max_total_output_tokens: None,
         },
     }
 }
@@ -150,6 +151,51 @@ async fn terminal(manager: &JobManager, id: i64) -> Job {
         !matches!(job.status, JobStatus::Queued | JobStatus::Running)
     })
     .await
+}
+
+#[test]
+fn submissions_persist_optional_reasoning_effort() {
+    let (_dir, config) = fixture("finish(1)");
+    let manager = JobManager::new(config).unwrap();
+    let store = manager.store();
+    let mut model = store.get_model(1).unwrap().input;
+    model.reasoning_efforts = vec!["high".into()];
+    store.update_model(1, &model).unwrap();
+    for (value, expected) in [
+        ("high", Some("high")),
+        (" high ", Some("high")),
+        ("  ", None),
+    ] {
+        let job = manager
+            .submit_mining_job(SubmitMiningJobRequest {
+                config_toml: Some(format!("{CONFIG}reasoning_effort = '{value}'")),
+                ..mining_request(3600, None)
+            })
+            .unwrap();
+        assert_eq!(job.reasoning_effort.as_deref(), expected);
+        let listed = store.list_jobs(None, 1, 0).unwrap();
+        assert_eq!(listed[0].id, job.id);
+        assert_eq!(listed[0].reasoning_effort.as_deref(), expected);
+    }
+}
+
+#[test]
+fn startup_backfills_missing_reasoning_effort_from_snapshots() {
+    let (_dir, config) = fixture("finish(1)");
+    let manager = JobManager::new(config.clone()).unwrap();
+    let job = submit(&manager, 3600, None);
+    assert_eq!(job.reasoning_effort, None);
+    let missing = submit(&manager, 3600, None);
+    drop(manager);
+    fs::write(&job.config_toml_path, "[llm]\nreasoning_effort = 'medium'").unwrap();
+    fs::remove_file(&missing.config_toml_path).unwrap();
+    let reopened = JobManager::new(config).unwrap();
+    let store = reopened.store();
+    assert_eq!(
+        store.get_job(job.id).unwrap().reasoning_effort.as_deref(),
+        Some("medium")
+    );
+    assert_eq!(store.get_job(missing.id).unwrap().reasoning_effort, None);
 }
 
 #[test]
@@ -299,7 +345,9 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 4, "seed_kimi_provider"),
                 ("jobs", 5, "rename_gate_metric_columns"),
                 ("jobs", 6, "clean_llm_display_names"),
-                ("jobs", 7, "seed_codex_provider"),
+                ("jobs", 7, "max_total_output_tokens"),
+                ("jobs", 8, "job_reasoning_effort"),
+                ("jobs", 9, "seed_codex_provider"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -682,6 +730,93 @@ async fn mining_job_requires_a_configuration_file_to_launch_qworker() {
         Some("a QSuite configuration file is required to launch qworker")
     );
     assert!(!dir.path().join("child-ran").exists());
+}
+
+#[test]
+fn zero_output_token_limit_is_invalid_on_submit_and_update() {
+    let (_dir, config) = fixture("");
+    let manager = JobManager::new(config).unwrap();
+    let mut request = mining_request(3600, None);
+    request.cost_policy.max_total_output_tokens = Some(0);
+    assert!(matches!(
+        manager.submit_mining_job(request),
+        Err(JobsError::Invalid(message)) if message == "max_total_output_tokens must be positive"
+    ));
+    let mut job = submit(&manager, 3600, None);
+    job.cost_policy.max_total_output_tokens = Some(0);
+    assert!(matches!(
+        manager.update_job_cost_policy(job.id, job.cost_policy),
+        Err(JobsError::Invalid(message)) if message == "max_total_output_tokens must be positive"
+    ));
+}
+
+#[tokio::test]
+async fn output_token_limit_stops_at_the_cumulative_threshold() {
+    let (_dir, config) = fixture("start_run(41)\nround(1,1,200)\nround(2,1,300)");
+    let manager = JobManager::new(config).unwrap();
+    let mut request = mining_request(3600, None);
+    request.cost_policy.max_total_output_tokens = Some(500);
+    let job = manager.submit_mining_job(request).unwrap();
+    assert_eq!(job.total_output_tokens, 0);
+    let (stop, worker) = scheduler(&manager);
+    let job = terminal(&manager, job.id).await;
+    assert_eq!(job.total_rounds, 2);
+    assert_eq!(job.total_output_tokens, 500);
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(
+        job.stop_reason.as_deref(),
+        Some("total_output_tokens_exceeded")
+    );
+    stop_scheduler(stop, worker).await;
+}
+
+#[tokio::test]
+async fn output_token_limit_can_be_cleared_and_restored_while_running() {
+    let (dir, config) = fixture(
+        r#"start_run(41)
+round(1,1,100)
+for n in [2,3]:
+    while not Path(str(n)).exists():
+        time.sleep(0.02)
+    round(n,1,100)"#,
+    );
+    let manager = JobManager::new(config).unwrap();
+    let mut request = mining_request(3600, None);
+    request.cost_policy.max_total_output_tokens = Some(150);
+    let id = manager.submit_mining_job(request).unwrap().id;
+    let (stop, worker) = scheduler(&manager);
+    for (round, limit) in [(1, None), (2, Some(250))] {
+        let job = wait_for(&manager, id, |job| job.total_rounds == round).await;
+        assert_eq!(job.status, JobStatus::Running);
+        assert_eq!(job.stop_reason, None);
+        let mut policy = job.cost_policy;
+        policy.max_total_output_tokens = limit;
+        manager.update_job_cost_policy(id, policy).unwrap();
+        let saved = manager.store().get_job(id).unwrap();
+        assert_eq!(saved.cost_policy.max_total_output_tokens, limit);
+        fs::write(dir.path().join((round + 1).to_string()), "").unwrap();
+    }
+    let job = terminal(&manager, id).await;
+    assert_eq!(job.total_output_tokens, 300);
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(
+        job.stop_reason.as_deref(),
+        Some("total_output_tokens_exceeded")
+    );
+    stop_scheduler(stop, worker).await;
+}
+
+#[tokio::test]
+async fn unlimited_output_tokens_leave_the_cost_breaker_active() {
+    let (_dir, config) = fixture("start_run(41)\nround(1,1,1000000000)\nround(2,1,1000000000)");
+    let manager = JobManager::new(config).unwrap();
+    let job = submit(&manager, 3600, Some(6000));
+    assert_eq!(job.cost_policy.max_total_output_tokens, None);
+    let (stop, worker) = scheduler(&manager);
+    let job = terminal(&manager, job.id).await;
+    assert_eq!(job.total_output_tokens, 2_000_000_000);
+    assert_eq!(job.stop_reason.as_deref(), Some("total_cost_exceeded"));
+    stop_scheduler(stop, worker).await;
 }
 
 #[tokio::test]
@@ -1189,6 +1324,14 @@ fn v4_to_v5_preserves_round_metrics_and_indexes() {
          ) VALUES (8,1,1,22,1,'now',10,2,3,5,0,0,11,12,13,'peak','0.012','CNY',250,'{}');"
     ).unwrap();
     sqlite::migrate(&mut db, "jobs", JOBS_MIGRATIONS).unwrap();
+    let tokens: (Option<u64>, u64) = db
+        .query_row(
+            "SELECT max_total_output_tokens, total_output_tokens FROM jobs WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(tokens, (None, 13));
     let metrics: (i64,i64,String) = db.query_row(
         "SELECT quality_failed,too_correlated,round_cost FROM mining_round_metrics WHERE id = 8",
         [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
