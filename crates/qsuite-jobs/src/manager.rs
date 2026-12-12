@@ -150,6 +150,13 @@ pub struct ProviderKeyStatus {
     pub api_key_masked: Option<String>,
 }
 
+fn reasoning_effort(llm: &toml::Table) -> Option<&str> {
+    llm.get("reasoning_effort")
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn validate_effort(llm: &toml::Table, model: &crate::LlmModelRecord) -> Result<()> {
     if let Some(value) = llm.get("reasoning_effort")
         && !value
@@ -211,6 +218,16 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
+        let efforts = store
+            .jobs_missing_effort()?
+            .into_iter()
+            .filter_map(|(id, path)| {
+                let config = read_mining_config(&path).ok()?;
+                let effort = reasoning_effort(config.get("llm")?.as_table()?)?;
+                Some((id, effort.to_owned()))
+            })
+            .collect();
+        store.backfill_efforts(efforts)?;
         let saved = store.get_site_settings()?;
         let runtime = SiteSettingsValues {
             max_concurrent_jobs: saved
@@ -432,6 +449,13 @@ impl JobManager {
             .and_then(toml::Value::as_table_mut)
             .expect("validated llm table");
         let model = self.store().get_model(req.model_id)?;
+        if let Some(toml::Value::String(value)) = llm.get_mut("reasoning_effort") {
+            if value.trim().is_empty() {
+                llm.remove("reasoning_effort");
+            } else {
+                *value = value.trim().to_owned();
+            }
+        }
         validate_effort(llm, &model)?;
         llm.remove("endpoint");
         llm.remove("model");
@@ -448,7 +472,10 @@ impl JobManager {
         }
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
-        let job = self.store().submit(self.layout(), &req, &snapshot)?;
+        let effort = config["llm"].as_table().and_then(reasoning_effort);
+        let job = self
+            .store()
+            .submit(self.layout(), &req, &snapshot, effort)?;
         self.inner.wake.notify_one();
         Ok(job)
     }

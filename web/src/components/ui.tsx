@@ -169,6 +169,16 @@ export function isJobRetrying(job: Job) {
   return job.status === 'running' && job.consecutive_failures > 0 && job.current_pid === null && job.stop_reason === null;
 }
 
+export function ReasoningBadge({ effort }: { effort?: string | null }) {
+  const value = effort?.trim();
+  if (!value || value.toLowerCase() === 'none') return null;
+  return (
+    <span className="reasoning-pill mono" title={`Reasoning Effort: ${value}`}>
+      {value}
+    </span>
+  );
+}
+
 export function JobState({ job }: { job: Job }) {
   const retrying = isJobRetrying(job);
   const label = job.status === 'completed' && job.stop_reason === 'total_output_tokens_exceeded'

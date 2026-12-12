@@ -154,6 +154,51 @@ async fn terminal(manager: &JobManager, id: i64) -> Job {
 }
 
 #[test]
+fn submissions_persist_optional_reasoning_effort() {
+    let (_dir, config) = fixture("finish(1)");
+    let manager = JobManager::new(config).unwrap();
+    let store = manager.store();
+    let mut model = store.get_model(1).unwrap().input;
+    model.reasoning_efforts = vec!["high".into()];
+    store.update_model(1, &model).unwrap();
+    for (value, expected) in [
+        ("high", Some("high")),
+        (" high ", Some("high")),
+        ("  ", None),
+    ] {
+        let job = manager
+            .submit_mining_job(SubmitMiningJobRequest {
+                config_toml: Some(format!("{CONFIG}reasoning_effort = '{value}'")),
+                ..mining_request(3600, None)
+            })
+            .unwrap();
+        assert_eq!(job.reasoning_effort.as_deref(), expected);
+        let listed = store.list_jobs(None, 1, 0).unwrap();
+        assert_eq!(listed[0].id, job.id);
+        assert_eq!(listed[0].reasoning_effort.as_deref(), expected);
+    }
+}
+
+#[test]
+fn startup_backfills_missing_reasoning_effort_from_snapshots() {
+    let (_dir, config) = fixture("finish(1)");
+    let manager = JobManager::new(config.clone()).unwrap();
+    let job = submit(&manager, 3600, None);
+    assert_eq!(job.reasoning_effort, None);
+    let missing = submit(&manager, 3600, None);
+    drop(manager);
+    fs::write(&job.config_toml_path, "[llm]\nreasoning_effort = 'medium'").unwrap();
+    fs::remove_file(&missing.config_toml_path).unwrap();
+    let reopened = JobManager::new(config).unwrap();
+    let store = reopened.store();
+    assert_eq!(
+        store.get_job(job.id).unwrap().reasoning_effort.as_deref(),
+        Some("medium")
+    );
+    assert_eq!(store.get_job(missing.id).unwrap().reasoning_effort, None);
+}
+
+#[test]
 fn file_submissions_keep_an_independent_config_snapshot() {
     let (dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config).unwrap();
@@ -301,6 +346,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 5, "rename_gate_metric_columns"),
                 ("jobs", 6, "clean_llm_display_names"),
                 ("jobs", 7, "max_total_output_tokens"),
+                ("jobs", 8, "job_reasoning_effort"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();

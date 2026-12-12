@@ -67,6 +67,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "max_total_output_tokens",
         sql: include_str!("max_total_output_tokens.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 8,
+        name: "job_reasoning_effort",
+        sql: include_str!("job_reasoning_effort.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
@@ -183,6 +189,7 @@ pub struct SubmitMiningJobRequest {
 pub struct Job {
     pub model_id: i64,
     pub pricing_model: String,
+    pub reasoning_effort: Option<String>,
     pub id: i64,
     pub kind: String,
     pub status: JobStatus,
@@ -430,6 +437,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         config_toml_path: PathBuf::from(row.get::<_, String>("config_toml_path")?),
         model_id: row.get::<_, Option<i64>>("model_id")?.unwrap_or_default(),
         pricing_model: row.get("pricing_model")?,
+        reasoning_effort: row.get("reasoning_effort")?,
         cost_policy: CostPolicy {
             max_cost_per_factor: decimal_field(row, "max_cost_per_factor")?,
             max_total_output_tokens: row.get("max_total_output_tokens")?,
@@ -885,24 +893,53 @@ impl Store {
         })
     }
 
+    pub(crate) fn jobs_missing_effort(&self) -> Result<Vec<(i64, PathBuf)>> {
+        many(
+            &self.read(),
+            "SELECT id, config_toml_path FROM jobs WHERE reasoning_effort IS NULL AND config_toml_path != ''",
+            [],
+            |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
+        )
+    }
+
+    pub(crate) fn backfill_efforts(&self, efforts: Vec<(i64, String)>) -> Result<()> {
+        if efforts.is_empty() {
+            return Ok(());
+        }
+        self.write(move |tx| {
+            let mut update = tx.prepare(
+                "UPDATE jobs SET reasoning_effort = ?1 WHERE id = ?2 AND reasoning_effort IS NULL",
+            )?;
+            for (id, effort) in efforts {
+                update.execute(params![effort, id])?;
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn submit(
         &self,
         layout: &StorageLayout,
         req: &SubmitMiningJobRequest,
         snapshot: &str,
+        reasoning_effort: Option<&str>,
     ) -> Result<Job> {
         let layout = layout.clone();
         let title = req.title.clone();
         let policy = req.cost_policy.clone();
         let model_id = req.model_id;
         let snapshot = snapshot.to_owned();
+        let reasoning_effort = reasoning_effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         self.write_command(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let model = find_model(&tx, model_id)?;
             tx.execute(
                 "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, max_total_output_tokens, created_at, updated_at, model_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+                                  max_total_cost, max_total_output_tokens, created_at, updated_at, model_id, reasoning_effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
                 params![
                     title.as_deref().unwrap_or(&model.display_name),
                     model.display_name,
@@ -913,6 +950,7 @@ impl Store {
                     policy.max_total_output_tokens,
                     now(),
                     model_id,
+                    reasoning_effort,
                 ],
             )?;
             let id = tx.last_insert_rowid();

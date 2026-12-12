@@ -6,7 +6,7 @@ import { MiningConfigBody, parseTomlToForm } from './JobConfigForm';
 import type { ConfigMode } from './JobConfigForm';
 import { cleanProviderName } from './LlmOptions';
 import {
-  Costs, DEFAULT_USD_TO_CNY, Dialog, Empty, ErrorText, JobState, Pagination, cnyToUsd,
+  Costs, DEFAULT_USD_TO_CNY, Dialog, Empty, ErrorText, JobState, Pagination, ReasoningBadge, cnyToUsd,
   dateLabel, decimalInput, durationLabel, errorMessage, isJobRetrying, isUsd,
   modelCurrencyToCnyInput, money, moneyInCny, tierLabel, useQuery,
 } from './ui';
@@ -555,7 +555,10 @@ export default function JobDrawer({ initialJob, usdToCny = DEFAULT_USD_TO_CNY, n
   return (
     <Dialog drawer onClose={onClose} title={
       <span className="drawer-title">
-        <span className="mono muted">#{job.id}</span><span className="truncate" title={job.title}>{job.title}</span><JobState job={job} />
+        <span className="mono muted">#{job.id}</span>
+        <span className="truncate" title={job.title}>{job.title}</span>
+        <ReasoningBadge effort={job.reasoning_effort} />
+        <JobState job={job} />
       </span>
     }>
       <div className="drawer-toolbar">

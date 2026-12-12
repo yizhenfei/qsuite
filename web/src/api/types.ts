@@ -252,6 +252,7 @@ export interface Job extends CostPolicy {
   id: number;
   model_id: number;
   pricing_model: string;
+  reasoning_effort: string | null;
   kind: string;
   status: JobStatus;
   title: string;
