@@ -1353,3 +1353,29 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
         assert!(!prompt.contains(private), "leaked {private}");
     }
 }
+
+#[test]
+fn parse_completion_reads_top_level_cached_tokens_fallback() {
+    let body = br#"{
+        "choices": [{
+            "message": {
+                "content": "{\"candidates\":[]}",
+                "reasoning_content": "thinking step"
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 1000,
+            "cached_tokens": 600,
+            "completion_tokens": 250
+        }
+    }"#;
+    let completion = crate::client::parse_completion(body).unwrap();
+    assert_eq!(
+        completion.reasoning_content.as_deref(),
+        Some("thinking step")
+    );
+    assert_eq!(completion.usage.prompt_tokens, 1000);
+    assert_eq!(completion.usage.cached_tokens, 600);
+    assert_eq!(completion.usage.input_cache_miss_tokens(), 400);
+    assert_eq!(completion.usage.completion_tokens, 250);
+}

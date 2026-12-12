@@ -782,7 +782,7 @@ async fn pricing_crud_and_maintenance_endpoints() {
     .await;
 
     let models_url = "/api/llm/models";
-    assert_eq!(get(&router, models_url).await.as_array().unwrap().len(), 2);
+    assert_eq!(get(&router, models_url).await.as_array().unwrap().len(), 4);
     let mut model = json!({
         "provider_id":"deepseek","api_model":"manual","schedule":{"model":"ignored",
         "default_tier":{"input_cache_hit_per_1m":"0.02","input_cache_miss_per_1m":"1","output_per_1m":"4"}}

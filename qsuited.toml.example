@@ -18,6 +18,7 @@ qfactor = "/usr/local/bin/qfactor"
 
 [llm.api_keys]
 # deepseek = "sk-deepseek-..."
+# kimi = "sk-..."
 # bedrock = "ABSK..."
 
 [scheduler]

@@ -1,7 +1,8 @@
 use crate::{JobsError, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use qsuite_pricing::{
-    ModelPriceSchedule, PricingDiffItem, default_deepseek_schedules, diff_schedules,
+    ModelPriceSchedule, PricingDiffItem, default_deepseek_schedules, default_kimi_schedules,
+    diff_schedules,
 };
 use qsuite_storage::{
     StorageError, StorageLayout, StorageSettings,
@@ -41,6 +42,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "llm_providers_and_models",
         sql: include_str!("llm_providers_and_models.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 4,
+        name: "seed_kimi_provider",
+        sql: include_str!("seed_kimi_provider.sql"),
     },
 ];
 const READ_CONNECTIONS: usize = 4;
@@ -628,6 +635,9 @@ fn open_connections(
         if migration.version == 1 && seed_defaults {
             seed_pricing(tx)?;
         }
+        if migration.version == 4 && seed_defaults {
+            seed_kimi_defaults(tx)?;
+        }
         Ok::<_, JobsError>(())
     })?;
     let readers = (0..READ_CONNECTIONS)
@@ -648,6 +658,38 @@ fn seed_pricing(tx: &Transaction<'_>) -> Result<()> {
             params![
                 schedule.model, id, schedule.currency, schedule.timezone_offset_minutes,
                 serde_json::to_string(&schedule)?, now(),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn seed_kimi_defaults(tx: &Transaction<'_>) -> Result<()> {
+    let timestamp = now();
+    tx.execute(
+        "INSERT OR IGNORE INTO llm_providers(id, name, protocol, endpoint, created_at, updated_at)
+         VALUES ('kimi', 'Kimi 官方', 'openai_compat', 'https://api.moonshot.cn/v1', ?1, ?1)",
+        params![timestamp],
+    )?;
+    for schedule in default_kimi_schedules() {
+        let display_name = match schedule.model.as_str() {
+            "kimi-k3.1-pro" => "Kimi K3.1 Pro",
+            "kimi-k3.1-pro-highspeed" => "Kimi K3.1 Pro Highspeed",
+            other => other,
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO llm_models(
+                provider_id, api_model, display_name,
+                supports_temperature, supports_json_object, reasoning_efforts_json,
+                currency, timezone_offset_minutes, tiers_json, pricing_source_id, updated_at
+             ) VALUES ('kimi', ?1, ?2, 0, 1, '[\"low\",\"high\",\"max\"]', ?3, ?4, ?5, NULL, ?6)",
+            params![
+                schedule.model,
+                display_name,
+                schedule.currency,
+                schedule.timezone_offset_minutes,
+                serde_json::to_string(&schedule)?,
+                timestamp,
             ],
         )?;
     }
