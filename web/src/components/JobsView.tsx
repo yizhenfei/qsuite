@@ -212,14 +212,16 @@ function renderCell(job: Job, key: Column['key'], usdToCny: string): ReactNode {
   }
 }
 
-export default function JobsView({ status, pending, openMaintenance, notify, refreshStatus }: {
+export default function JobsView({ tab, onTabChange, status, pending, openMaintenance, notify, refreshStatus }: {
+  tab: Filter;
+  onTabChange: (tab: Filter) => void;
   status?: ServiceStatus;
   pending: number;
   openMaintenance: () => void;
   notify: Notify;
   refreshStatus: () => void;
 }) {
-  const [filter, setFilter] = useState<Filter>('running');
+  const filter = tab;
   const [sort, setSort] = useState<JobSortField>('id');
   const [order, setOrder] = useState<JobSortOrder>('desc');
   const [page, setPage] = useState(0);
@@ -230,6 +232,8 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
   const [actionError, setActionError] = useState<string>();
   const usdToCny = status?.usd_to_cny ?? DEFAULT_USD_TO_CNY;
+
+  useEffect(() => { setPage(0); }, [tab]);
   const readJobs = useCallback((signal: AbortSignal) =>
     api.jobs(filter, pageSize + 1, page * pageSize, signal, sort, order), [filter, page, sort, order]);
   const jobs = useQuery(readJobs, { refresh: revision, interval: 3000 });
@@ -243,7 +247,7 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
   }
 
   function selectFilter(next: Filter) {
-    setFilter(next);
+    onTabChange(next);
     setPage(0);
   }
 

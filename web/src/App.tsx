@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import LoginView from './components/LoginView';
 import type { AuthState } from './api/types';
 import { api, setUnauthorizedHandler } from './api/client';
@@ -9,15 +9,16 @@ import PricingView from './components/PricingView';
 import SiteSettingsView from './components/SiteSettingsView';
 import { BrandMark, ErrorText, errorMessage, useQuery } from './components/ui';
 import type { Notify } from './components/ui';
+import { defaultRouteForView, parseRoute, routePath } from './routes';
+import type { AppRoute, View } from './routes';
 
-const views = {
+const views: Record<View, string> = {
   jobs: '挖掘任务',
   factors: '因子库',
   maintenance: '维护事件',
   pricing: '模型配置',
   settings: '全站配置',
 };
-type View = keyof typeof views;
 
 type NavGroup = 'factor' | 'maintenance';
 const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
@@ -26,7 +27,8 @@ const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
 ];
 
 export default function App() {
-  const [view, setView] = useState<View>('jobs');
+  const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.pathname));
+  const view = route.view;
   const [openGroup, setOpenGroup] = useState<NavGroup | null>(null);
   const navRef = useRef<HTMLElement>(null);
   const [revision, setRevision] = useState(0);
@@ -36,6 +38,28 @@ export default function App() {
   const [checking, setChecking] = useState(true);
   const [checkError, setCheckError] = useState('');
   const [loggingOut, setLoggingOut] = useState(false);
+
+  const navigate = useCallback((next: AppRoute, options?: { replace?: boolean }) => {
+    const target = routePath(next);
+    if (window.location.pathname !== target) {
+      window.history[options?.replace ? 'replaceState' : 'pushState'](null, '', target);
+    }
+    setRoute(next);
+  }, []);
+
+  useEffect(() => {
+    const canonical = routePath(route);
+    if (window.location.pathname !== canonical) {
+      window.history.replaceState(null, '', canonical);
+    }
+    document.title = `${views[route.view]} · QSuite`;
+  }, [route]);
+
+  useEffect(() => {
+    const onPopState = () => setRoute(parseRoute(window.location.pathname));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   useEffect(() => {
     if (!checking) return;
@@ -158,7 +182,7 @@ export default function App() {
                       <button type="button" key={item} className="nav-dropdown-item" role="menuitem"
                         aria-current={view === item ? 'page' : undefined}
                         onClick={() => {
-                          setView(item);
+                          navigate(defaultRouteForView(item));
                           setOpenGroup(null);
                         }}>
                         {views[item]}
@@ -185,12 +209,19 @@ export default function App() {
       </header>
       <main className="console">
         <ErrorText message={status.error && `服务状态 · ${status.error}`} retry={status.retry} />
-        {view === 'jobs' && <JobsView status={status.data} pending={pending}
-          openMaintenance={() => setView('maintenance')} notify={notify} refreshStatus={refreshStatus} />}
-        {view === 'factors' && <FactorsView notify={notify} />}
-        {view === 'maintenance' && <MaintenanceView notify={notify} refreshStatus={refreshStatus} />}
-        {view === 'pricing' && <PricingView notify={notify} refreshStatus={refreshStatus} />}
-        {view === 'settings' && <SiteSettingsView status={status.data} notify={notify} refreshStatus={refreshStatus} />}
+        {route.view === 'jobs' && <JobsView tab={route.tab}
+          onTabChange={(tab) => navigate({ view: 'jobs', tab })}
+          status={status.data} pending={pending}
+          openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
+          notify={notify} refreshStatus={refreshStatus} />}
+        {route.view === 'factors' && <FactorsView statusTab={route.tab === 'all' ? undefined : route.tab}
+          onStatusTabChange={(next) => navigate({ view: 'factors', tab: next ?? 'all' })}
+          notify={notify} />}
+        {route.view === 'maintenance' && <MaintenanceView tab={route.tab}
+          onTabChange={(tab) => navigate({ view: 'maintenance', tab })}
+          notify={notify} refreshStatus={refreshStatus} />}
+        {route.view === 'pricing' && <PricingView notify={notify} refreshStatus={refreshStatus} />}
+        {route.view === 'settings' && <SiteSettingsView status={status.data} notify={notify} refreshStatus={refreshStatus} />}
       </main>
       {toast && <div className="toast" role="status"><span className={`dot ${toast.tone}`} />{toast.message}</div>}
     </>

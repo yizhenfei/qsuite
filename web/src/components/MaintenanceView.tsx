@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { EventStatus, MaintenanceEvent, ModelSchedule, PriceRates, PricingDiff, PricingEventPayload, TierRule } from '../api/types';
 import {
@@ -162,12 +162,22 @@ function DiffTable({ payload }: { payload: PricingEventPayload }) {
   );
 }
 
-export default function MaintenanceView({ refreshStatus, notify }: { refreshStatus: () => void; notify: Notify }) {
-  const [filter, setFilter] = useState<Filter>('pending');
+export default function MaintenanceView({ tab, onTabChange, refreshStatus, notify }: {
+  tab: Filter;
+  onTabChange: (tab: Filter) => void;
+  refreshStatus: () => void;
+  notify: Notify;
+}) {
+  const filter = tab;
   const [page, setPage] = useState(0);
   const [revision, setRevision] = useState(0);
   const [resolving, setResolving] = useState<number>();
   const [actionError, setActionError] = useState<string>();
+
+  useEffect(() => {
+    setPage(0);
+    setActionError(undefined);
+  }, [tab]);
   const readEvents = useCallback((signal: AbortSignal) =>
     api.events(filter === 'all' ? undefined : filter, pageSize + 1, page * pageSize, signal), [filter, page]);
   const events = useQuery(readEvents, { refresh: revision, interval: 15000 });
@@ -189,7 +199,7 @@ export default function MaintenanceView({ refreshStatus, notify }: { refreshStat
   }
 
   function selectFilter(next: EventStatus | 'all') {
-    setFilter(next);
+    onTabChange(next);
     setPage(0);
     setActionError(undefined);
   }

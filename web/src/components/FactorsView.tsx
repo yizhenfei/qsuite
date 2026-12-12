@@ -24,12 +24,21 @@ const columns: { label: string; numeric?: boolean; sort?: FactorSort; defaultOrd
   { label: '更新时间', sort: 'updated_at', defaultOrder: 'desc' },
 ];
 
-export default function FactorsView({ notify }: { notify: Notify }) {
+export default function FactorsView({ statusTab, onStatusTabChange, notify }: {
+  statusTab?: FactorStatus;
+  onStatusTabChange: (status?: FactorStatus) => void;
+  notify: Notify;
+}) {
   const [filters, setFilters] = useState<FactorQuery & { sort: FactorSort; order: FactorSortOrder; offset: number }>({
+    status: statusTab,
     sort: 'fitness',
     order: 'desc',
     offset: 0,
   });
+
+  useEffect(() => {
+    setFilters((current) => (current.status === statusTab ? current : { ...current, status: statusTab, offset: 0 }));
+  }, [statusTab]);
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<number>();
   const [revision, setRevision] = useState(0);
@@ -79,7 +88,7 @@ export default function FactorsView({ notify }: { notify: Notify }) {
             const label = status ? factorStatuses[status].label : '全部';
             return (
               <button type="button" key={key} className={`filter ${filters.status === status ? 'selected' : ''}`}
-                aria-pressed={filters.status === status} onClick={() => changeFilters({ status })}>
+                aria-pressed={filters.status === status} onClick={() => onStatusTabChange(status)}>
                 {label}<span className="mono muted">{counts?.[key] ?? '—'}</span>
               </button>
             );
