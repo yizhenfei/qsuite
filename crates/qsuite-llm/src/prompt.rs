@@ -14,10 +14,14 @@ pub fn build_system_prompt(
     universe: &str,
 ) -> String {
     let etf = is_etf_universe(universe);
-    let sparse_note = if etf {
-        ""
+    let data_pitfalls = if etf {
+        "Data distribution & numerical pitfalls:\n\
+- Monotonicity traps (poor_monotonicity): multiplying two signed quantities (mul(a, b)) maps two negative values to a positive product, mixing bottom-tail and top-tail securities in the same quantile; dividing a signed numerator by a near-zero positive denominator (such as low volatility) blows small negative values out to extreme negative outliers and scrambles quantile ordering; adding raw features with mismatched magnitudes lets the larger-scale leg dominate."
     } else {
-        "\n\nSparse fields note: margin/short fields (margin_*, short_*) and event fields (evt_*) are NaN for non-eligible or non-event stocks (~40%-55% market coverage). Use fill_nan(x, 0) (or fill_nan on a derived ratio/change) when building market-wide signals from sparse fields so non-event stocks receive a neutral value instead of failing coverage."
+        "Data distribution & numerical pitfalls:\n\
+- Sparse cross-sections: margin/short fields (margin_*, short_*) and event fields (evt_*) are NaN on ~45%-60% of the equity universe (non-eligible or no recent event), failing low_coverage unless missing stocks receive a finite value via fill_nan. However, if a constant (such as 0) is filled before rolling variance/correlation or division (ts_std, ts_corr, or a denominator), every constant-filled stock evaluates to zero variance or 0/0 -> NaN, causing low_coverage again.\n\
+- Periodic step-functions: financial statement fields (fin_*) and trailing dividend yield (dv_ttm) update only on periodic filings and remain constant for ~63 trading days at a time; over short daily windows (<= 60 days), ts_delta and ts_std evaluate to 0 across most stocks (turning z-score divisions into 0/0 -> NaN).\n\
+- Monotonicity traps (poor_monotonicity): multiplying two signed quantities (mul(a, b)) maps two negative values to a positive product, mixing bottom-tail and top-tail stocks in the same quantile; dividing a signed numerator by a near-zero positive denominator (such as low volatility) blows small negative values out to extreme negative outliers and scrambles quantile ordering; adding raw features with mismatched magnitudes lets the larger-scale leg dominate."
     };
     let fields = allowed_fields(cfg.exclude_market_specific_fields, etf)
         .map(|field| {
@@ -71,6 +75,7 @@ Allowed functions (name/arity):
 Typing rules:
 T and U denote numeric value types. S, S1, and S2 denote Series or Panel, with Panel larger than Series.
 {rules}
+There is no ts_sum operator (ts_mean(x, d) computes the rolling window average); for sign, log1p, and sqrt on Amount or AdjVolume inputs, convert to dimensionless Number via to_raw_number(x) first.
 
 Complexity limits: max_ast_nodes = {}, max_ast_depth = {}, max_params = {}.
 
@@ -85,7 +90,9 @@ momentum = 'ts_ret(close, lookback)'
 output = 'cs_rank(momentum)'
 ```
 
-{auto_mechanics}{sparse_note}
+{auto_mechanics}
+
+{data_pitfalls}
 
 Return only a JSON object in this exact shape, without extra keys or Markdown:
 {{"candidates": [{{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}}]}}
@@ -101,7 +108,7 @@ Each round feedback item has a zero-based candidate_index (and candidate name, w
 Coverage and stability are reported as low, medium, or high; too_correlated correlation is reported as moderate, high, or very_high.
 
 How to use round feedback:
-- Refine selectively: if a quality_failed candidate failed only 1-2 fixable checks (e.g., HighTurnover or WeakStability) with decent coverage, you may structurally improve it (e.g., {refine_examples}) instead of repeating it. Abandon directions that fail multiple core signal checks (e.g., WeakRankIc + WeakIr + WeakFitness).
+- Refine promising near-misses selectively: when quality_failed does NOT include weak_rank_ic in failed_checks (for example, failing only 1-2 checks such as low_portfolio_ir, low_fitness, low_turnover_margin, unstable_periods, or poor_monotonicity) with decent coverage, the core rank-predictive signal passed—diagnose the specific failure mode (e.g., daily rank churn/turnover drag or unhedged group exposure behind low_portfolio_ir / low_fitness / low_turnover_margin, or tail outliers and signed-product/ratio distortion behind poor_monotonicity) and address it structurally (e.g., {refine_examples}) instead of discarding the idea. Abandon directions that fail core signal checks together (e.g., weak_rank_ic + low_rank_ic_ir + low_fitness).
 - Move away from crowded space: treat too_correlated (inspect conflict_expr_preview) and exact_duplicate as saturated regions; pivot to underused fields, operators, or distinct economic mechanisms.
 - Do not tweak accepted factors: avoid trivial parameter tweaks of accepted factors; expand into orthogonal directions instead.
 - Fix syntax_or_type_error or too_complex only if the underlying idea is genuinely promising; otherwise move on."#,

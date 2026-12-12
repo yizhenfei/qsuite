@@ -1701,7 +1701,12 @@ fn universe_controls_etf_share_and_sparse_note() {
             universe,
         );
         assert_eq!(system.contains("etf_share"), etf);
-        assert_eq!(system.contains("\n\nSparse fields note:"), !etf);
+        assert_eq!(system.contains("- Sparse cross-sections:"), !etf);
+        assert_eq!(system.contains("- Periodic step-functions:"), !etf);
+        assert!(system.contains("- Monotonicity traps (poor_monotonicity):"));
+        assert!(system.contains("There is no ts_sum operator"));
+        assert!(system.contains("low_portfolio_ir, low_fitness, low_turnover_margin"));
+        assert!(!system.contains("WeakRankIc"));
         let stats =
             LibraryCoverageStats::build_for_universe(std::slice::from_ref(&record), true, universe);
         assert_eq!(
