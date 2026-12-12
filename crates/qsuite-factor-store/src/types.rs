@@ -5,7 +5,7 @@ use qsuite_combine::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-pub const CURRENT_DB_VERSION: i32 = 5;
+pub const CURRENT_DB_VERSION: i32 = 6;
 
 macro_rules! controlled_enum {
     ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {

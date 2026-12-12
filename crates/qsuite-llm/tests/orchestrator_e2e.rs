@@ -183,10 +183,10 @@ universe = "all-stock"
 neutralize = "none"
 truncation = 0.25
 
-[gate0_complexity]
+[complexity_gate]
 max_ast_depth = 4
 
-[gate1_quality]
+[quality_gate]
 auto_flip_sign = false
 min_ic_periods = 3
 min_rank_ic_mean = 0.1
@@ -199,7 +199,7 @@ min_margin_bps = -1000000.0
 min_positive_year_ratio = 0.0
 max_single_year_pnl_share = 1.0
 
-[gate2_dedup]
+[dedup_gate]
 max_abs_rank_corr = 0.8
 
 [budget]
@@ -269,7 +269,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
                     store.list_mining_attempts(1).unwrap()
                 );
                 assert_eq!(
-                    (round.gate1_failed, round.gate2_dup, round.hash_dup),
+                    (round.quality_failed, round.too_correlated, round.hash_dup),
                     (1, 1, 1)
                 );
                 assert_eq!(round.rejected_syntax, 3);
@@ -292,8 +292,8 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
             MiningOutcome::ComplexityExceeded,
             MiningOutcome::Accepted,
             MiningOutcome::HashDup,
-            MiningOutcome::Gate1Failed,
-            MiningOutcome::Gate2Dup,
+            MiningOutcome::QualityFailed,
+            MiningOutcome::TooCorrelated,
             MiningOutcome::TypeError,
         ]
     );
@@ -456,7 +456,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
 
     let attempts = store.list_mining_attempts(resumed.run_id).unwrap();
     assert_eq!(attempts[7].outcome, MiningOutcome::HashDup);
-    assert_eq!(attempts[8].outcome, MiningOutcome::Gate2Dup);
+    assert_eq!(attempts[8].outcome, MiningOutcome::TooCorrelated);
     let derived = store
         .get_factor(&attempts[8].factor_id.unwrap().to_string())
         .unwrap();
@@ -586,8 +586,8 @@ fn sign_flip_and_replacement_update_the_active_library() {
     let raw = CONFIG
         .replace("auto_flip_sign = false", "auto_flip_sign = true")
         .replace(
-            "[gate2_dedup]",
-            "[gate2_dedup]\nallow_replace = true\nreplace_min_fitness_gain = 0.0",
+            "[dedup_gate]",
+            "[dedup_gate]\nallow_replace = true\nreplace_min_fitness_gain = 0.0",
         );
     let config = MineConfig::parse_toml(&raw).unwrap();
     let mut miner = MineOrchestrator::new(
@@ -719,7 +719,7 @@ fn resume_replays_all_completed_rounds_beyond_legacy_window() {
 }
 
 #[test]
-fn gate2_syncs_factors_accepted_externally_mid_run() {
+fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
     let store = FactorStore::new(tmp.0.join("factors.db"));
@@ -760,7 +760,7 @@ fn gate2_syncs_factors_accepted_externally_mid_run() {
         .unwrap();
     let attempts = store.list_mining_attempts(run.run_id).unwrap();
     assert_eq!(attempts.len(), 2);
-    assert_eq!(attempts[1].outcome, MiningOutcome::Gate2Dup);
+    assert_eq!(attempts[1].outcome, MiningOutcome::TooCorrelated);
 }
 
 #[test]
@@ -843,7 +843,7 @@ fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
     assert_eq!((warm.grid_rebuilds, warm.fields_reused), (0, 1));
     let dedup = rounds[1].dedup_breakdown.as_ref().unwrap();
     assert_eq!(
-        (dedup.gate1_passed, dedup.coarse_hits, dedup.early_exits),
+        (dedup.quality_passed, dedup.coarse_hits, dedup.early_exits),
         (1, 1, 1)
     );
     let legacy = json!(summary.timing);

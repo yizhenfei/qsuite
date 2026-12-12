@@ -256,8 +256,8 @@ export interface Job extends CostPolicy {
   total_accepted: number;
   total_rejected_syntax: number;
   total_hash_dup: number;
-  total_gate1_failed: number;
-  total_gate2_dup: number;
+  total_quality_failed: number;
+  total_too_correlated: number;
   total_cost: Decimal;
   active_secs: number;
   waves_completed: number;
@@ -291,8 +291,8 @@ export interface RoundMetrics {
   recorded_at: string;
   generated: number;
   accepted: number;
-  gate1_failed: number;
-  gate2_dup: number;
+  quality_failed: number;
+  too_correlated: number;
   hash_dup: number;
   rejected_syntax: number;
   input_cache_hit_tokens: number;

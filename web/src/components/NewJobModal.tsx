@@ -116,19 +116,19 @@ function buildTomlFromForm(form: MiningFormState, model?: LlmModel) {
   if (differs(form.decay, DEFAULTS.decay)) lines.push(`decay = ${num(form.decay)}`);
   if (differs(form.icHorizon, DEFAULTS.icHorizon)) lines.push(`ic_horizon = ${num(form.icHorizon)}`);
 
-  const gate1: string[] = [];
-  if (differs(form.minIr, DEFAULTS.minIr)) gate1.push(`min_ir = ${num(form.minIr)}`);
-  if (differs(form.minFitness, DEFAULTS.minFitness)) gate1.push(`min_fitness = ${num(form.minFitness)}`);
-  if (differs(form.minRankIc, DEFAULTS.minRankIc)) gate1.push(`min_rank_ic_mean = ${num(form.minRankIc)}`);
-  if (differs(form.maxTurnover, DEFAULTS.maxTurnover)) gate1.push(`max_two_sided_turnover = ${num(form.maxTurnover)}`);
-  if (differs(form.posYear, DEFAULTS.posYear)) gate1.push(`min_positive_year_ratio = ${num(form.posYear)}`);
-  if (form.autoFlip !== DEFAULTS.autoFlip) gate1.push(`auto_flip_sign = ${form.autoFlip}`);
-  if (gate1.length) lines.push('', '[gate1_quality]', ...gate1);
+  const qualityGate: string[] = [];
+  if (differs(form.minIr, DEFAULTS.minIr)) qualityGate.push(`min_ir = ${num(form.minIr)}`);
+  if (differs(form.minFitness, DEFAULTS.minFitness)) qualityGate.push(`min_fitness = ${num(form.minFitness)}`);
+  if (differs(form.minRankIc, DEFAULTS.minRankIc)) qualityGate.push(`min_rank_ic_mean = ${num(form.minRankIc)}`);
+  if (differs(form.maxTurnover, DEFAULTS.maxTurnover)) qualityGate.push(`max_two_sided_turnover = ${num(form.maxTurnover)}`);
+  if (differs(form.posYear, DEFAULTS.posYear)) qualityGate.push(`min_positive_year_ratio = ${num(form.posYear)}`);
+  if (form.autoFlip !== DEFAULTS.autoFlip) qualityGate.push(`auto_flip_sign = ${form.autoFlip}`);
+  if (qualityGate.length) lines.push('', '[quality_gate]', ...qualityGate);
 
-  const gate2: string[] = [];
-  if (differs(form.maxCorr, DEFAULTS.maxCorr)) gate2.push(`max_abs_rank_corr = ${num(form.maxCorr)}`);
-  if (form.allowReplace !== DEFAULTS.allowReplace) gate2.push(`allow_replace = ${form.allowReplace}`);
-  if (gate2.length) lines.push('', '[gate2_dedup]', ...gate2);
+  const dedupGate: string[] = [];
+  if (differs(form.maxCorr, DEFAULTS.maxCorr)) dedupGate.push(`max_abs_rank_corr = ${num(form.maxCorr)}`);
+  if (form.allowReplace !== DEFAULTS.allowReplace) dedupGate.push(`allow_replace = ${form.allowReplace}`);
+  if (dedupGate.length) lines.push('', '[dedup_gate]', ...dedupGate);
 
   const budget: string[] = [`max_rounds = ${num(form.maxRounds)}`];
   if (form.maxTokens.trim()) budget.push(`max_total_tokens = ${num(form.maxTokens)}`);

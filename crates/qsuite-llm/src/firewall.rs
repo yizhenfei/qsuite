@@ -4,7 +4,7 @@ use qsuite_factor::{BuiltinField, ExprKind, FactorSpec, Op};
 use qsuite_factor_store::{FactorRecord, FactorStatus};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{Gate1Failure, Gate1Verdict};
+use crate::{QualityFailure, QualityVerdict};
 
 pub(crate) fn allowed_fields(
     exclude_market_specific_fields: bool,
@@ -118,7 +118,7 @@ pub enum SanitizedOutcome {
         coverage: BucketLabel,
         #[serde(deserialize_with = "deserialize_bucket")]
         stability: BucketLabel,
-        failed_checks: Vec<Gate1Failure>,
+        failed_checks: Vec<QualityFailure>,
     },
     TooCorrelated {
         #[serde(
@@ -141,7 +141,7 @@ pub enum SanitizedOutcome {
 }
 
 impl SanitizedOutcome {
-    pub(crate) fn from_gate1(verdict: &Gate1Verdict) -> Self {
+    pub(crate) fn from_quality_verdict(verdict: &QualityVerdict) -> Self {
         Self::QualityFailed {
             coverage: bucket(verdict.coverage_ratio, 0.6, 0.9),
             stability: bucket(verdict.positive_period_ratio, 0.5, 0.85),
@@ -149,7 +149,10 @@ impl SanitizedOutcome {
         }
     }
 
-    pub(crate) fn from_gate2_dup(mut conflict_expr_preview: String, abs_corr: f64) -> Self {
+    pub(crate) fn from_correlated_conflict(
+        mut conflict_expr_preview: String,
+        abs_corr: f64,
+    ) -> Self {
         conflict_expr_preview.truncate(preview(&conflict_expr_preview).len());
         Self::TooCorrelated {
             conflict_expr_preview,

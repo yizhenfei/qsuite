@@ -96,9 +96,9 @@ struct RoundProgress {
     generated: u64,
     accepted: u64,
     #[serde(default)]
-    gate1_failed: u64,
+    quality_failed: u64,
     #[serde(default)]
-    gate2_dup: u64,
+    too_correlated: u64,
     #[serde(default)]
     hash_dup: u64,
     #[serde(default)]
@@ -765,8 +765,8 @@ impl JobManager {
                     recorded_at: timestamp(round.timestamp),
                     generated: round.generated,
                     accepted: round.accepted,
-                    gate1_failed: round.gate1_failed,
-                    gate2_dup: round.gate2_dup,
+                    quality_failed: round.quality_failed,
+                    too_correlated: round.too_correlated,
                     hash_dup: round.hash_dup,
                     rejected_syntax: round.rejected_syntax,
                     input_cache_hit_tokens: round.input_cache_hit_tokens,
@@ -1068,8 +1068,8 @@ mod cost_tests {
             recorded_at: "2026-12-12T00:00:00Z".into(),
             generated: 5,
             accepted: 1,
-            gate1_failed: 0,
-            gate2_dup: 0,
+            quality_failed: 0,
+            too_correlated: 0,
             hash_dup: 0,
             rejected_syntax: 0,
             input_cache_hit_tokens: 1_000_000,

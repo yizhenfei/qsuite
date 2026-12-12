@@ -59,7 +59,7 @@ pub struct EvalBreakdownPerf {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DedupBreakdownPerf {
-    pub gate1_passed: usize,
+    pub quality_passed: usize,
     pub coarse_hits: usize,
     pub panels_recomputed: usize,
     pub early_exits: usize,
@@ -264,8 +264,8 @@ pub struct RoundSummary {
     pub round_no: usize,
     pub generated: usize,
     pub accepted: usize,
-    pub gate1_failed: usize,
-    pub gate2_dup: usize,
+    pub quality_failed: usize,
+    pub too_correlated: usize,
     pub hash_dup: usize,
     pub rejected_syntax: usize,
     pub usage: TokenUsage,
@@ -383,7 +383,7 @@ impl RejectedCandidate {
 
 type QualityEvaluation = (
     FactorEvalReport,
-    Gate1Verdict,
+    QualityVerdict,
     Option<(NeutralizedPanel, FactorFingerprint)>,
 );
 
@@ -444,14 +444,14 @@ fn legacy_feedback(
                 None => "unknown".into(),
             },
         },
-        MiningOutcome::Gate2Dup => SanitizedOutcome::from_gate2_dup(
+        MiningOutcome::TooCorrelated => SanitizedOutcome::from_correlated_conflict(
             match detail["conflict_id"].as_i64() {
                 Some(id) => store.get_factor(&id.to_string())?.expr_toml,
                 None => String::new(),
             },
             detail["corr"].as_f64().unwrap_or_default(),
         ),
-        MiningOutcome::Gate1Failed => {
+        MiningOutcome::QualityFailed => {
             serde_json::from_value(json!({"kind": "quality_failed", "details": {
                 "coverage": feedback["coverage_bucket"].as_str().unwrap_or("low"),
                 "stability": feedback["stability_bucket"].as_str().unwrap_or("low"),
@@ -514,7 +514,7 @@ impl<'a> MineOrchestrator<'a> {
 
     pub fn build_dry_run_prompt(&self) -> Result<(String, String), LlmError> {
         Ok((
-            build_system_prompt(&self.config.llm, &self.config.gate0_complexity),
+            build_system_prompt(&self.config.llm, &self.config.complexity_gate),
             self.opening_prompt(&self.accepted()?)?,
         ))
     }
@@ -554,14 +554,14 @@ impl<'a> MineOrchestrator<'a> {
         let mut run_timing = RoundTiming::default();
         let result: Result<&str, LlmError> = (|| {
             save_run(store, &run, usage)?;
-            let gate2 = &self.config.gate2_dedup;
+            let dedup_gate = &self.config.dedup_gate;
             let mut session = MiningSession {
                 perf: RoundPerf::default(),
                 max_eval_concurrency: self.max_eval_concurrency,
                 eval: self.config.eval.to_eval_config()?,
                 fp: FingerprintConfig {
-                    sample_days: gate2.sample_days, coarse_margin: gate2.coarse_margin,
-                    low_coverage_fallback: gate2.low_coverage_fallback,
+                    sample_days: dedup_gate.sample_days, coarse_margin: dedup_gate.coarse_margin,
+                    low_coverage_fallback: dedup_gate.low_coverage_fallback,
                 },
                 context: None, fingerprints: Vec::new(), accepted: self.accepted()?,
                 panels: HashMap::new(), hashes:HashMap::new(),round_ids:HashSet::new(),
@@ -601,7 +601,7 @@ impl<'a> MineOrchestrator<'a> {
                 None => self.opening_prompt(&session.accepted)?,
             };
             let batch_size = llm.batch_size;
-            let system = build_system_prompt(llm, &self.config.gate0_complexity);
+            let system = build_system_prompt(llm, &self.config.complexity_gate);
             let record_prompt = |round_no, seq, role, content: &str| {
                 store.record_mining_message(CreateMiningMessageInput {
                     run_id: run.id, round_no, seq, role, content,
@@ -719,7 +719,7 @@ impl<'a> MineOrchestrator<'a> {
                 let mut context_error = warmup.and_then(|days| timed(&mut round.timing.ctx_ms, || session.prepare(&mut self.engine, store, days)).err());
                 if warmup.is_some() && context_error.is_none() {
                     let warmup_days = session.context.as_ref().expect("loaded context").0;
-                    let (eval, fp, gate1) = (&session.eval, &session.fp, &self.config.gate1_quality);
+                    let (eval, fp, quality_gate) = (&session.eval, &session.fp, &self.config.quality_gate);
                     context_error = timed(&mut round.timing.eval_ms, || {
                         let ctx = prepare_batch(&mut self.engine, warmup_days, eval, survivors.iter().map(|(_, pending)| &pending.spec),
                             &mut session.perf.engine, PreparePhase::Eval)?;
@@ -728,7 +728,7 @@ impl<'a> MineOrchestrator<'a> {
                             let start = Instant::now();
                             let mut timing = CandidateTiming { candidate_index, ..Default::default() };
                             pending.evaluation = Some(Self::evaluate_candidate(
-                                pending, &ctx, eval, fp, gate1, universe_avg, &mut timing,
+                                pending, &ctx, eval, fp, quality_gate, universe_avg, &mut timing,
                             ));
                             timing.total_ms = elapsed_ms(start);
                             timing
@@ -742,7 +742,7 @@ impl<'a> MineOrchestrator<'a> {
                         Ok(Precheck::Ready(pending)) => Some(pending.as_mut()),
                         _ => None,
                     }).collect();
-                    timed(&mut round.timing.dedup_ms, || session.prepare_gate2(&mut self.engine, store, &self.config.gate2_dedup, pending))?;
+                    timed(&mut round.timing.dedup_ms, || session.prepare_dedup_gate(&mut self.engine, store, &self.config.dedup_gate, pending))?;
                 }
                 for (index, candidate, stage) in staged {
                     if self.stop_flag.load(Ordering::Relaxed) { break; }
@@ -756,8 +756,8 @@ impl<'a> MineOrchestrator<'a> {
                             round.accepted += 1;
                             run.total_accepted += 1;
                         }
-                        MiningOutcome::Gate1Failed => round.gate1_failed += 1,
-                        MiningOutcome::Gate2Dup => round.gate2_dup += 1,
+                        MiningOutcome::QualityFailed => round.quality_failed += 1,
+                        MiningOutcome::TooCorrelated => round.too_correlated += 1,
                         MiningOutcome::HashDup => round.hash_dup += 1,
                         _ => round.rejected_syntax += 1,
                     }
@@ -838,7 +838,7 @@ impl<'a> MineOrchestrator<'a> {
             Ok(checked) => checked,
             Err(error) => return Ok(Precheck::Rejected(RejectedCandidate::invalid(TypeError, error))),
         };
-        if let Err(failures) = check_gate0(&spec, &self.config.gate0_complexity) {
+        if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
             let reasons: Vec<_> = failures.iter().map(|failure| format!("{failure:?}")).collect();
             return Ok(Precheck::Rejected(RejectedCandidate {
                 outcome: ComplexityExceeded, factor_id: None, expr_hash: Some(checked.expr_hash),
@@ -852,12 +852,12 @@ impl<'a> MineOrchestrator<'a> {
 
     fn evaluate_candidate(
         pending: &mut PendingCandidate, ctx: &EvalContext, eval: &EvalConfig, fp: &FingerprintConfig,
-        gate1: &Gate1Config, universe_avg: f64, timing: &mut CandidateTiming,
+        quality_gate: &QualityGateConfig, universe_avg: f64, timing: &mut CandidateTiming,
     ) -> Result<QualityEvaluation, LlmError> {
         let (mut report, mut signal, initial) =
             ctx.evaluate_with_signal_and_timing(&pending.spec, eval)?;
         timing.initial = initial;
-        if should_flip_sign(&report, gate1) {
+        if should_flip_sign(&report, quality_gate) {
             pending.expr_toml = negate_factor_toml(&pending.expr_toml)?;
             pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
             let hash = check_factor(&pending.spec)?.expr_hash;
@@ -869,7 +869,7 @@ impl<'a> MineOrchestrator<'a> {
             report = flipped;
             timing.flipped = Some(run);
         }
-        let verdict = evaluate_gate1(&report, universe_avg, gate1);
+        let verdict = evaluate_quality_gate(&report, universe_avg, quality_gate);
         let panel_and_fp = if verdict.passed {
             let start = Instant::now();
             let panel =
@@ -903,21 +903,21 @@ impl<'a> MineOrchestrator<'a> {
         }
         if let Some(error) = context_error.take() { return Err(error); }
         let (report, verdict, panel_and_fp) = evaluation.expect("evaluated candidate")?;
-        let gate2 = &self.config.gate2_dedup;
+        let dedup_gate = &self.config.dedup_gate;
         let mut conflict = None;
         let dedup_start = Instant::now();
         if let Some((panel, fp)) = &panel_and_fp {
             let added: Vec<_> = session.fingerprints.iter()
                 .filter(|(id, _)| session.round_ids.contains(id))
                 .map(|(id, fp)| (*id, fp)).collect();
-            if gate2.allow_replace || conflicts.is_empty() {
-                let hits = coarse_screen(fp, &added, gate2.max_abs_rank_corr, &session.fp)?;
+            if dedup_gate.allow_replace || conflicts.is_empty() {
+                let hits = coarse_screen(fp, &added, dedup_gate.max_abs_rank_corr, &session.fp)?;
                 session.perf.dedup.coarse_hits += hits.len();
                 for hit in hits {
                     let corr = session.perf.correlation(hit.id, panel, &session.panels[&hit.id])?;
-                    if corr >= gate2.max_abs_rank_corr {
+                    if corr >= dedup_gate.max_abs_rank_corr {
                         conflicts.push((hit.id, corr));
-                        if !gate2.allow_replace { session.perf.dedup.early_exits += 1; break; }
+                        if !dedup_gate.allow_replace { session.perf.dedup.early_exits += 1; break; }
                     }
                 }
             }
@@ -929,12 +929,12 @@ impl<'a> MineOrchestrator<'a> {
             }
         }
         timing.dedup_ms += elapsed_ms(dedup_start);
-        let replace = if let Some((_, _, spec)) = conflict.as_ref().filter(|_| gate2.allow_replace) {
+        let replace = if let Some((_, _, spec)) = conflict.as_ref().filter(|_| dedup_gate.allow_replace) {
             let warmup_days = session.context.as_ref().expect("loaded context").0;
             let ctx = prepare_batch(&mut self.engine, warmup_days, &session.eval, [spec],
                 &mut session.perf.engine, PreparePhase::Dedup)?;
             let old = timed(&mut timing.eval_ms, || ctx.evaluate(spec, &session.eval))?.portfolio;
-            should_replace_existing(&report, old.fitness, old.two_sided_turnover, gate2)
+            should_replace_existing(&report, old.fitness, old.two_sided_turnover, dedup_gate)
         } else { false };
         let description = (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
         let created = match store.create_factor(CreateFactorInput {
@@ -971,12 +971,12 @@ impl<'a> MineOrchestrator<'a> {
         } else if let Some((old, corr, _)) = conflict {
             set_status(store, id, FactorStatus::Rejected, Some(&format!("dup of #{old} (corr={corr:.3})")))?;
             let old_expr = &session.accepted.iter().find(|record| record.id == old).expect("accepted conflict").expr_toml;
-            let feedback = SanitizedOutcome::from_gate2_dup(old_expr.clone(), corr);
-            (Gate2Dup, json!({"conflict_id": old, "corr": corr}), feedback)
+            let feedback = SanitizedOutcome::from_correlated_conflict(old_expr.clone(), corr);
+            (TooCorrelated, json!({"conflict_id": old, "corr": corr}), feedback)
         } else {
             set_status(store, id, FactorStatus::Rejected, None)?;
             let detail = json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
-            (Gate1Failed, detail, SanitizedOutcome::from_gate1(&verdict))
+            (QualityFailed, detail, SanitizedOutcome::from_quality_verdict(&verdict))
         };
         let status = if session.round_ids.contains(&id) { FactorStatus::Accepted } else { FactorStatus::Rejected };
         session.hashes.insert(created.expr_hash.clone(), (id, status));
@@ -1018,14 +1018,14 @@ impl MiningSession {
         Ok(())
     }
 
-    fn prepare_gate2(
+    fn prepare_dedup_gate(
         &mut self,
         data: &mut DataEngine,
         store: &FactorStore,
-        gate: &Gate2Config,
+        gate: &DedupGateConfig,
         pending: Vec<&mut PendingCandidate>,
     ) -> Result<(), LlmError> {
-        self.perf.dedup.gate1_passed += pending
+        self.perf.dedup.quality_passed += pending
             .iter()
             .filter(|p| matches!(&p.evaluation, Some(Ok((_, _, Some(_))))))
             .count();

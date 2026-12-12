@@ -165,7 +165,7 @@ fn seed_market(root: &Path) {
 
 fn seed_research(path: &Path) {
     let db = Connection::open(path).unwrap();
-    for migration in FACTOR_MIGRATIONS
+    for migration in FACTOR_MIGRATIONS[..5]
         .iter()
         .filter(|migration| migration.version != 4)
         .chain(BACKTEST_MIGRATIONS)

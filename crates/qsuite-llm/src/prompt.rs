@@ -3,11 +3,11 @@ use std::fmt::Write;
 use qsuite_factor::{Op, dsl_typing_rules};
 
 use crate::{
-    Gate0Config, LibraryCoverageStats, LlmConfig, RoundFeedbackItem, SanitizedAvoidEntry,
+    ComplexityGateConfig, LibraryCoverageStats, LlmConfig, RoundFeedbackItem, SanitizedAvoidEntry,
     firewall::allowed_fields,
 };
 
-pub fn build_system_prompt(cfg: &LlmConfig, gate0: &Gate0Config) -> String {
+pub fn build_system_prompt(cfg: &LlmConfig, complexity_gate: &ComplexityGateConfig) -> String {
     let fields = allowed_fields(cfg.exclude_market_specific_fields)
         .map(|field| {
             let ty = field.expr_type();
@@ -63,7 +63,7 @@ Each round feedback item has a zero-based candidate_index into the preceding can
 - too_complex gives reasons (the complexity limits exceeded).
 - syntax_or_type_error gives error (the syntax or type diagnostic). If the idea is worth keeping, you may fix it and resubmit it in the next round. You may also move on to a new idea.
 Coverage, stability, and correlation are reported as low, medium, or high."#,
-        gate0.max_ast_nodes, gate0.max_ast_depth, gate0.max_params,
+        complexity_gate.max_ast_nodes, complexity_gate.max_ast_depth, complexity_gate.max_params,
     )
 }
 

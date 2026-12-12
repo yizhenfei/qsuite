@@ -42,6 +42,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "llm_providers_and_models",
         sql: include_str!("llm_providers_and_models.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 4,
+        name: "rename_gate_metric_columns",
+        sql: include_str!("rename_gate_metric_columns.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
@@ -170,8 +176,8 @@ pub struct Job {
     pub total_accepted: u64,
     pub total_rejected_syntax: u64,
     pub total_hash_dup: u64,
-    pub total_gate1_failed: u64,
-    pub total_gate2_dup: u64,
+    pub total_quality_failed: u64,
+    pub total_too_correlated: u64,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_cost: Decimal,
     pub active_secs: u64,
@@ -209,8 +215,8 @@ pub struct RoundMetrics {
     pub recorded_at: String,
     pub generated: u64,
     pub accepted: u64,
-    pub gate1_failed: u64,
-    pub gate2_dup: u64,
+    pub quality_failed: u64,
+    pub too_correlated: u64,
     pub hash_dup: u64,
     pub rejected_syntax: u64,
     pub input_cache_hit_tokens: u64,
@@ -418,8 +424,8 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         total_accepted: row.get("total_accepted")?,
         total_rejected_syntax: 0,
         total_hash_dup: 0,
-        total_gate1_failed: 0,
-        total_gate2_dup: 0,
+        total_quality_failed: 0,
+        total_too_correlated: 0,
         total_cost: decimal_field(row, "total_cost")?,
         active_secs: row.get("active_secs")?,
         active_ms,
@@ -447,8 +453,8 @@ fn round_row(row: &Row<'_>) -> rusqlite::Result<RoundMetrics> {
         recorded_at: row.get("recorded_at")?,
         generated: row.get("generated")?,
         accepted: row.get("accepted")?,
-        gate1_failed: row.get("gate1_failed")?,
-        gate2_dup: row.get("gate2_dup")?,
+        quality_failed: row.get("quality_failed")?,
+        too_correlated: row.get("too_correlated")?,
         hash_dup: row.get("hash_dup")?,
         rejected_syntax: row.get("rejected_syntax")?,
         input_cache_hit_tokens: row.get("input_cache_hit_tokens")?,
@@ -984,12 +990,12 @@ impl Store {
             price(&model.schedule, &mut round)?;
             let inserted = tx.execute(
                 "INSERT INTO mining_round_metrics(job_id, wave_no, run_id, round_no, recorded_at,
-                    generated, accepted, gate1_failed, gate2_dup, hash_dup, rejected_syntax, input_cache_hit_tokens,
+                    generated, accepted, quality_failed, too_correlated, hash_dup, rejected_syntax, input_cache_hit_tokens,
                     input_cache_miss_tokens, output_tokens, pricing_tier, round_cost, currency, active_ms, timing_json)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
                  ON CONFLICT(job_id, wave_no, run_id, round_no) DO NOTHING",
                 params![round.job_id, round.wave_no, round.run_id, round.round_no, round.recorded_at, round.generated,
-                    round.accepted, round.gate1_failed, round.gate2_dup, round.hash_dup, round.rejected_syntax,
+                    round.accepted, round.quality_failed, round.too_correlated, round.hash_dup, round.rejected_syntax,
                     round.input_cache_hit_tokens, round.input_cache_miss_tokens, round.output_tokens, round.pricing_tier,
                     round.round_cost.to_string(), round.currency, round.active_ms, round.timing.to_string()],
             )?;
@@ -1795,19 +1801,20 @@ fn apply_event(tx: &Transaction<'_>, event: &MaintenanceEvent) -> Result<()> {
 }
 
 fn fill_gate_totals(db: &Connection, job: &mut Job) -> Result<()> {
-    let (rejected_syntax, hash_dup, gate1_failed, gate2_dup): (u64, u64, u64, u64) = db.query_row(
-        "SELECT COALESCE(SUM(rejected_syntax), 0),
+    let (rejected_syntax, hash_dup, quality_failed, too_correlated): (u64, u64, u64, u64) = db
+        .query_row(
+            "SELECT COALESCE(SUM(rejected_syntax), 0),
                 COALESCE(SUM(hash_dup), 0),
-                COALESCE(SUM(gate1_failed), 0),
-                COALESCE(SUM(gate2_dup), 0)
+                COALESCE(SUM(quality_failed), 0),
+                COALESCE(SUM(too_correlated), 0)
          FROM mining_round_metrics WHERE job_id = ?1",
-        [job.id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
+            [job.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
     job.total_rejected_syntax = rejected_syntax;
     job.total_hash_dup = hash_dup;
-    job.total_gate1_failed = gate1_failed;
-    job.total_gate2_dup = gate2_dup;
+    job.total_quality_failed = quality_failed;
+    job.total_too_correlated = too_correlated;
     Ok(())
 }
 

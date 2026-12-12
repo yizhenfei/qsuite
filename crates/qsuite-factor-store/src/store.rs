@@ -52,6 +52,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_lgbm_specs",
         sql: include_str!("schema_v5.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 6,
+        name: "rename_mining_outcomes",
+        sql: include_str!("schema_v6.sql"),
+    },
 ];
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 

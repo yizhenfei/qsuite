@@ -1,27 +1,27 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
-use crate::{Gate0Config, Gate1Config, Gate2Config, LlmError};
+use crate::{ComplexityGateConfig, DedupGateConfig, LlmError, QualityGateConfig};
 use qsuite_eval::FactorEvalReport;
 use qsuite_factor::{AstComplexity, FactorSpec, measure_complexity};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Gate0Failure {
+pub enum ComplexityFailure {
     TooManyNodes { actual: usize, max: usize },
     TooDeep { actual: usize, max: usize },
     TooManyParams { actual: usize, max: usize },
 }
 
-pub fn check_gate0(
+pub fn check_complexity_gate(
     spec: &FactorSpec,
-    cfg: &Gate0Config,
-) -> Result<AstComplexity, Vec<Gate0Failure>> {
+    cfg: &ComplexityGateConfig,
+) -> Result<AstComplexity, Vec<ComplexityFailure>> {
     let complexity = measure_complexity(spec);
     let mut failures = Vec::new();
     macro_rules! check {
         ($field:ident, $limit:ident, $reason:ident) => {
             let (actual, max) = (complexity.$field, cfg.$limit);
             if actual > max {
-                failures.push(Gate0Failure::$reason { actual, max });
+                failures.push(ComplexityFailure::$reason { actual, max });
             }
         };
     }
@@ -32,7 +32,7 @@ pub fn check_gate0(
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Gate1Failure {
+pub enum QualityFailure {
     LowCoverage,
     InsufficientPeriods,
     HighExecutionFriction,
@@ -49,19 +49,19 @@ pub enum Gate1Failure {
 }
 
 #[derive(Debug, Clone)]
-pub struct Gate1Verdict {
+pub struct QualityVerdict {
     pub passed: bool,
     pub coverage_ratio: f64,
     pub positive_period_ratio: f64,
     pub max_single_period_share: f64,
-    pub failures: Vec<Gate1Failure>,
+    pub failures: Vec<QualityFailure>,
 }
 
-pub fn evaluate_gate1(
+pub fn evaluate_quality_gate(
     report: &FactorEvalReport,
     universe_avg_size: f64,
-    cfg: &Gate1Config,
-) -> Gate1Verdict {
+    cfg: &QualityGateConfig,
+) -> QualityVerdict {
     let p = &report.portfolio;
     let ic = &report.rank_ic;
     let coverage = p.avg_pool_count / universe_avg_size;
@@ -93,7 +93,7 @@ pub fn evaluate_gate1(
     macro_rules! check {
         ($($reason:ident: $passed:expr,)*) => {
             $(if !($passed) {
-                failures.push(Gate1Failure::$reason);
+                failures.push(QualityFailure::$reason);
             })*
         };
     }
@@ -113,7 +113,7 @@ pub fn evaluate_gate1(
         UnstablePeriods: yearly_valid && positive_period_ratio >= cfg.min_positive_year_ratio,
         SinglePeriodConcentration: share_valid && max_single_period_share <= cfg.max_single_year_pnl_share,
     }
-    Gate1Verdict {
+    QualityVerdict {
         passed: failures.is_empty(),
         coverage_ratio,
         positive_period_ratio,
@@ -122,7 +122,7 @@ pub fn evaluate_gate1(
     }
 }
 
-pub fn should_flip_sign(report: &FactorEvalReport, cfg: &Gate1Config) -> bool {
+pub fn should_flip_sign(report: &FactorEvalReport, cfg: &QualityGateConfig) -> bool {
     let mean = report.rank_ic.mean;
     cfg.auto_flip_sign && mean.is_some_and(|m| m.is_finite() && m <= -cfg.min_rank_ic_mean)
 }
@@ -147,7 +147,7 @@ pub fn should_replace_existing(
     new_report: &FactorEvalReport,
     old_fitness: Option<f64>,
     old_turnover: Option<f64>,
-    cfg: &Gate2Config,
+    cfg: &DedupGateConfig,
 ) -> bool {
     let p = &new_report.portfolio;
     let (gain, ratio) = (cfg.replace_min_fitness_gain, cfg.replace_max_turnover_ratio);

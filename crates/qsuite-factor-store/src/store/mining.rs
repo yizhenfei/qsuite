@@ -2,7 +2,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 controlled_enum!(MiningRunStatus, "lowercase", Running => "running", Completed => "completed", Stopped => "stopped", Failed => "failed");
-controlled_enum!(MiningOutcome, "snake_case", ParseError => "parse_error", TypeError => "type_error", ComplexityExceeded => "complexity_exceeded", HashDup => "hash_dup", Gate1Failed => "gate1_failed", Gate2Dup => "gate2_dup", Accepted => "accepted");
+controlled_enum!(MiningOutcome, "snake_case", ParseError => "parse_error", TypeError => "type_error", ComplexityExceeded => "complexity_exceeded", HashDup => "hash_dup", QualityFailed => "quality_failed", TooCorrelated => "too_correlated", Accepted => "accepted");
 controlled_enum!(MiningMessageRole, "lowercase", System => "system", User => "user", Assistant => "assistant");
 macro_rules! mining_record {
     ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty),+ $(,)?) => {
@@ -170,7 +170,7 @@ impl FactorStore {
         let mut stmt = conn.prepare(
             "SELECT f.id, f.expr_toml,
                     COALESCE(SUM(CASE WHEN ma.outcome = 'hash_dup' THEN 1 ELSE 0 END), 0) AS dup_count,
-                    COALESCE(MAX(CASE WHEN ma.outcome IN ('gate1_failed', 'gate2_dup')
+                    COALESCE(MAX(CASE WHEN ma.outcome IN ('quality_failed', 'too_correlated')
                                       THEN ma.outcome END), 'rejected') AS reason
              FROM factors f LEFT JOIN mining_attempts ma ON ma.factor_id = f.id
              WHERE f.source = 'llm' AND f.status = 'rejected'

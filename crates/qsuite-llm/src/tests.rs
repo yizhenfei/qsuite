@@ -41,8 +41,8 @@ fn config_defaults_and_conversion() {
     assert_eq!(cfg.llm.api_key_env, "QSUITE_DEEPSEEK_APIKEY");
     assert_eq!(cfg.llm.max_tokens, None);
     assert_eq!(cfg.llm.rejected_avoid_limit, 20);
-    assert_eq!(cfg.gate0_complexity.max_ast_nodes, 64);
-    let quality = cfg.gate1_quality;
+    assert_eq!(cfg.complexity_gate.max_ast_nodes, 64);
+    let quality = cfg.quality_gate;
     assert_eq!(quality.min_ic_periods, 200);
     for (actual, expected) in [
         (quality.min_rank_ic_mean, 0.015_f64),
@@ -57,7 +57,7 @@ fn config_defaults_and_conversion() {
     ] {
         assert_eq!(actual.to_bits(), expected.to_bits());
     }
-    assert_eq!(cfg.gate2_dedup.sample_days, 60);
+    assert_eq!(cfg.dedup_gate.sample_days, 60);
     assert_eq!(cfg.budget.max_total_tokens, None);
 }
 
@@ -69,7 +69,7 @@ fn config_hash_is_stable_across_toml_order_and_explicit_defaults() {
 [eval]
 start_date = "2018-01-01"
 universe = "all-stock"
-[gate1_quality]
+[quality_gate]
 min_ic_periods = 200
 [llm]
 model = "test-model"
@@ -117,12 +117,12 @@ fn config_rejects_malformed_and_out_of_range_settings() {
         "booksize = inf",
         "ic_horizon = 0",
         "unknown = 1",
-        "[gate0_complexity]\nmax_ast_depth = 0",
-        "[gate1_quality]\nmin_coverage_ratio = 1.01",
-        "[gate1_quality]\nmin_rank_ic_t_stat = nan",
-        "[gate1_quality]\nmax_two_sided_turnover = -0.01",
-        "[gate2_dedup]\ncoarse_margin = 0.9",
-        "[gate2_dedup]\nsample_days = 0",
+        "[complexity_gate]\nmax_ast_depth = 0",
+        "[quality_gate]\nmin_coverage_ratio = 1.01",
+        "[quality_gate]\nmin_rank_ic_t_stat = nan",
+        "[quality_gate]\nmax_two_sided_turnover = -0.01",
+        "[dedup_gate]\ncoarse_margin = 0.9",
+        "[dedup_gate]\nsample_days = 0",
         "[budget]\nmax_rounds = 0",
     ] {
         assert!(
@@ -508,13 +508,13 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
     }
 }
 
-fn failed_gate1(coverage_ratio: f64, positive_period_ratio: f64) -> Gate1Verdict {
-    Gate1Verdict {
+fn failed_quality_gate(coverage_ratio: f64, positive_period_ratio: f64) -> QualityVerdict {
+    QualityVerdict {
         passed: false,
         coverage_ratio,
         positive_period_ratio,
         max_single_period_share: 0.7654321,
-        failures: vec![Gate1Failure::WeakRankIc],
+        failures: vec![QualityFailure::WeakRankIc],
     }
 }
 
@@ -606,14 +606,14 @@ fn llm_extra_prompt_is_optional_and_legacy_mining_fields_still_parse() {
 #[test]
 fn system_prompt_lists_supported_fields_functions_and_limits() {
     let mut llm = LlmConfig::default();
-    let gate0 = Gate0Config {
+    let complexity_gate = ComplexityGateConfig {
         max_ast_nodes: 21,
         max_ast_depth: 7,
         max_params: 4,
     };
-    let filtered = build_system_prompt(&llm, &gate0);
+    let filtered = build_system_prompt(&llm, &complexity_gate);
     llm.exclude_market_specific_fields = false;
-    let unfiltered = build_system_prompt(&llm, &gate0);
+    let unfiltered = build_system_prompt(&llm, &complexity_gate);
     let market_specific = ["limit_up", "limit_down", "has_price_limit", "is_st"];
     let expected_fields = |exclude_market_specific: bool| {
         BuiltinField::ALL
@@ -663,13 +663,13 @@ fn system_prompt_lists_supported_fields_functions_and_limits() {
 
 #[test]
 fn system_prompt_toml_example_parses_and_type_checks() {
-    let gate0 = Gate0Config::default();
-    let system = build_system_prompt(&LlmConfig::default(), &gate0);
+    let complexity_gate = ComplexityGateConfig::default();
+    let system = build_system_prompt(&LlmConfig::default(), &complexity_gate);
     let (_, example) = system.split_once("```toml\n").unwrap();
     let (example, _) = example.split_once("\n```").unwrap();
     let spec = FactorSpec::parse_toml(example).unwrap();
     check_factor(&spec).unwrap();
-    check_gate0(&spec, &gate0).unwrap();
+    check_complexity_gate(&spec, &complexity_gate).unwrap();
 }
 
 #[test]
@@ -681,20 +681,20 @@ fn feedback_buckets_gate_outcomes_and_caps_unicode_previews() {
         (0.95, "high"),
         (f64::NAN, "low"),
     ] {
-        let quality = SanitizedOutcome::from_gate1(&failed_gate1(ratio, ratio));
+        let quality = SanitizedOutcome::from_quality_verdict(&failed_quality_gate(ratio, ratio));
         assert_eq!(
             quality,
             SanitizedOutcome::QualityFailed {
                 coverage: expected,
                 stability: expected,
-                failed_checks: vec![Gate1Failure::WeakRankIc],
+                failed_checks: vec![QualityFailure::WeakRankIc],
             }
         );
     }
     for (corr, expected) in [(0.69, "low"), (0.70, "medium"), (0.85, "high")] {
         let duplicate = RoundFeedbackItem {
             candidate_index: 2,
-            outcome: SanitizedOutcome::from_gate2_dup(raw.clone(), corr),
+            outcome: SanitizedOutcome::from_correlated_conflict(raw.clone(), corr),
         };
         let mut wire = serde_json::to_value(duplicate).unwrap();
         assert_eq!(
@@ -726,15 +726,15 @@ fn feedback_buckets_gate_outcomes_and_caps_unicode_previews() {
 }
 
 #[test]
-fn gate0_accepts_limits_and_returns_all_exceeded_limits() {
+fn complexity_gate_accepts_limits_and_returns_all_exceeded_limits() {
     let spec = FactorSpec::parse_toml(FORMULA).unwrap();
-    let mut config = Gate0Config {
+    let mut config = ComplexityGateConfig {
         max_ast_nodes: 6,
         max_ast_depth: 2,
         max_params: 1,
     };
     assert_eq!(
-        check_gate0(&spec, &config),
+        check_complexity_gate(&spec, &config),
         Ok(AstComplexity {
             nodes: 6,
             depth: 2,
@@ -745,11 +745,11 @@ fn gate0_accepts_limits_and_returns_all_exceeded_limits() {
     config.max_ast_depth = 1;
     config.max_params = 0;
     assert_eq!(
-        check_gate0(&spec, &config),
+        check_complexity_gate(&spec, &config),
         Err(vec![
-            Gate0Failure::TooManyNodes { actual: 6, max: 5 },
-            Gate0Failure::TooDeep { actual: 2, max: 1 },
-            Gate0Failure::TooManyParams { actual: 1, max: 0 },
+            ComplexityFailure::TooManyNodes { actual: 6, max: 5 },
+            ComplexityFailure::TooDeep { actual: 2, max: 1 },
+            ComplexityFailure::TooManyParams { actual: 1, max: 0 },
         ])
     );
 }
@@ -839,8 +839,8 @@ fn boundary_report() -> FactorEvalReport {
 }
 
 #[test]
-fn gate1_includes_the_threshold_for_every_metric() {
-    let verdict = evaluate_gate1(&boundary_report(), 100.0, &Gate1Config::default());
+fn quality_gate_includes_the_threshold_for_every_metric() {
+    let verdict = evaluate_quality_gate(&boundary_report(), 100.0, &QualityGateConfig::default());
     assert!(verdict.passed);
     assert!(verdict.failures.is_empty());
     assert_eq!(verdict.coverage_ratio.to_bits(), 0.70_f64.to_bits());
@@ -852,9 +852,9 @@ fn gate1_includes_the_threshold_for_every_metric() {
 }
 
 #[test]
-fn gate1_reports_each_failed_threshold() {
-    use Gate1Failure::*;
-    type Case = (Gate1Failure, fn(&mut FactorEvalReport));
+fn quality_gate_reports_each_failed_threshold() {
+    use QualityFailure::*;
+    type Case = (QualityFailure, fn(&mut FactorEvalReport));
     let cases: [Case; 13] = [
         (LowCoverage, |r| r.portfolio.avg_pool_count = 69.99),
         (InsufficientPeriods, |r| r.rank_ic.periods = 199),
@@ -884,23 +884,23 @@ fn gate1_reports_each_failed_threshold() {
     for (failure, change) in cases {
         let mut report = boundary_report();
         change(&mut report);
-        let verdict = evaluate_gate1(&report, 100.0, &Gate1Config::default());
+        let verdict = evaluate_quality_gate(&report, 100.0, &QualityGateConfig::default());
         assert!(!verdict.passed, "{failure:?}");
         assert_eq!(verdict.failures, [failure]);
     }
 }
 
 #[test]
-fn gate1_handles_missing_and_nonfinite_data() {
-    use Gate1Failure::*;
+fn quality_gate_handles_missing_and_nonfinite_data() {
+    use QualityFailure::*;
     let mut report = boundary_report();
     report.rank_ic.mean = Some(f64::NAN);
     report.portfolio.fitness = Some(f64::INFINITY);
     report.portfolio.two_sided_turnover = None;
     report.quantiles = None;
     report.yearly_breakdown.clear();
-    let mut cfg = Gate1Config::default();
-    let verdict = evaluate_gate1(&report, 0.0, &cfg);
+    let mut cfg = QualityGateConfig::default();
+    let verdict = evaluate_quality_gate(&report, 0.0, &cfg);
     assert_eq!(
         verdict.failures,
         [
@@ -915,14 +915,14 @@ fn gate1_handles_missing_and_nonfinite_data() {
     );
     assert_eq!(verdict.coverage_ratio.to_bits(), 0.0_f64.to_bits());
     cfg.max_two_sided_turnover = None;
-    let verdict = evaluate_gate1(&report, 100.0, &cfg);
+    let verdict = evaluate_quality_gate(&report, 100.0, &cfg);
     assert!(!verdict.failures.contains(&HighTurnover));
 }
 
 #[test]
 fn flip_sign_requires_a_negative_ic_at_or_beyond_the_cutoff() {
     let mut report = boundary_report();
-    let mut cfg = Gate1Config::default();
+    let mut cfg = QualityGateConfig::default();
     for (mean, expected) in [
         (Some(-0.016), true),
         (Some(-0.015), true),
@@ -967,7 +967,7 @@ fn replacement_needs_opt_in_and_both_inclusive_thresholds() {
     let mut report = boundary_report();
     report.portfolio.fitness = Some(1.2);
     report.portfolio.two_sided_turnover = Some(1.1);
-    let mut cfg = Gate2Config::default();
+    let mut cfg = DedupGateConfig::default();
     assert!(!should_replace_existing(
         &report,
         Some(1.0),
@@ -1274,7 +1274,7 @@ universe = "all-stock"
 neutralize = "none"
 truncation = 0.25
 
-[gate1_quality]
+[quality_gate]
 auto_flip_sign = false
 min_ic_periods = 3
 min_rank_ic_mean = 0.1
@@ -1287,7 +1287,7 @@ min_margin_bps = -1000000.0
 min_positive_year_ratio = 0.0
 max_single_year_pnl_share = 1.0
 
-[gate2_dedup]
+[dedup_gate]
 max_abs_rank_corr = 0.8
 "#;
 
@@ -1303,7 +1303,7 @@ fn mining_provider(cfg: &MineConfig, batches: &[&[&str]]) -> MockProvider {
             usage: usage(12, 3),
         })
     }));
-    provider.system_prompt = Some(build_system_prompt(&cfg.llm, &cfg.gate0_complexity));
+    provider.system_prompt = Some(build_system_prompt(&cfg.llm, &cfg.complexity_gate));
     provider
 }
 
@@ -1324,7 +1324,7 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
     );
     let first = miner.run(&first_provider, None, None).unwrap();
     let attempts = fixture.store.list_mining_attempts(first.run_id).unwrap();
-    assert_eq!(attempts[0].outcome, MiningOutcome::Gate1Failed);
+    assert_eq!(attempts[0].outcome, MiningOutcome::QualityFailed);
 
     let (_, dry_run) = miner.build_dry_run_prompt().unwrap();
     assert!(dry_run.contains("Previously rejected or frequently duplicated expressions"));
@@ -1340,7 +1340,7 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
     assert!(!prompt.contains("Round 1 evaluation results"));
     let avoid = serde_json::from_str::<Vec<SanitizedAvoidEntry>>(avoid).unwrap();
     assert_eq!(avoid.len(), 1);
-    assert_eq!(avoid[0].reason, "gate1_failed");
+    assert_eq!(avoid[0].reason, "quality_failed");
     assert!(avoid[0].expr_preview.contains("-to_raw_number(volume)"));
     assert_eq!(avoid[0].repeat_count, 0);
     for private in [
@@ -1352,4 +1352,19 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
     ] {
         assert!(!prompt.contains(private), "leaked {private}");
     }
+}
+
+#[test]
+fn legacy_gate_aliases_serialize_and_hash_as_canonical_sections() {
+    let legacy = MineConfig::parse_toml(&format!(
+        "{CONFIG}[gate0_complexity]\nmax_ast_nodes = 33\n[gate1_quality]\nmin_ir = 2.5\n[gate2_dedup]\nsample_days = 45"
+    )).unwrap();
+    let canonical = MineConfig::parse_toml(&format!(
+        "{CONFIG}[complexity_gate]\nmax_ast_nodes = 33\n[quality_gate]\nmin_ir = 2.5\n[dedup_gate]\nsample_days = 45"
+    )).unwrap();
+    let json = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(json["complexity_gate"]["max_ast_nodes"], 33);
+    assert_eq!(json["quality_gate"]["min_ir"], 2.5);
+    assert_eq!(json["dedup_gate"]["sample_days"], 45);
+    assert_eq!(legacy.config_hash(), canonical.config_hash());
 }

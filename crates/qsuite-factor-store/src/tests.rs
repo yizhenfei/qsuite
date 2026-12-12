@@ -1481,10 +1481,10 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
     let accepted = create("close", FactorSource::Llm, FactorStatus::Accepted);
     let manual = create("vwap", FactorSource::Manual, FactorStatus::Rejected);
     for (candidate_index, (factor, outcome)) in [
-        (&repeated, MiningOutcome::Gate1Failed),
+        (&repeated, MiningOutcome::QualityFailed),
         (&repeated, MiningOutcome::HashDup),
         (&repeated, MiningOutcome::HashDup),
-        (&correlated, MiningOutcome::Gate2Dup),
+        (&correlated, MiningOutcome::TooCorrelated),
         (&accepted, MiningOutcome::HashDup),
         (&manual, MiningOutcome::HashDup),
     ]
@@ -1513,9 +1513,9 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
         reason: reason.into(),
     };
     let expected = [
-        entry(repeated, 2, "gate1_failed"),
+        entry(repeated, 2, "quality_failed"),
         entry(no_attempts, 0, "rejected"),
-        entry(correlated, 0, "gate2_dup"),
+        entry(correlated, 0, "too_correlated"),
     ];
     assert_eq!(store.list_frequent_rejected_factors(3).unwrap(), expected);
     assert_eq!(
@@ -1523,4 +1523,65 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
         expected[..1]
     );
     assert!(store.list_frequent_rejected_factors(0).unwrap().is_empty());
+}
+
+#[test]
+fn v5_to_v6_preserves_mining_attempts_and_sequence() {
+    use qsuite_storage::sqlite::migrate;
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..5]).unwrap();
+    db.execute_batch(
+        "INSERT INTO mining_runs (id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
+         VALUES (7,'model','endpoint','hash','config','completed','start','end');
+         INSERT INTO mining_attempts VALUES
+         (9,7,2,0,NULL,'hash','idea','raw',1,'gate1_failed','{}','created'),
+         (10,7,2,1,NULL,NULL,NULL,'raw2',0,'gate2_dup','{}','created'),
+         (11,7,2,2,NULL,NULL,NULL,'raw3',0,'hash_dup','{}','created'),
+         (20,7,2,3,NULL,NULL,NULL,'raw4',0,'accepted','{}','created');
+         DELETE FROM mining_attempts WHERE id = 20;"
+    ).unwrap();
+    migrate(&mut db, "factor", FACTOR_MIGRATIONS).unwrap();
+    assert_eq!(factor_version(&db), 6);
+    let outcomes: String = db
+        .query_row(
+            "SELECT group_concat(outcome, ',') FROM (
+            SELECT outcome FROM mining_attempts INDEXED BY idx_mining_attempts_run
+            WHERE run_id = 7 AND round_no = 2 ORDER BY id
+         )",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(outcomes, "quality_failed,too_correlated,hash_dup");
+    assert_eq!(
+        db.query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'mining_attempts'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        20
+    );
+    assert!(
+        db.execute(
+            "UPDATE mining_attempts SET outcome = 'gate1_failed' WHERE id = 9",
+            []
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn fresh_database_accepts_canonical_mining_outcomes() {
+    let fixture = Fixture::new();
+    let run_id = mining_run(&fixture.store);
+    let db = Connection::open(fixture.store.path()).unwrap();
+    assert_eq!(factor_version(&db), 6);
+    for outcome in ["quality_failed", "too_correlated"] {
+        db.execute(
+            "INSERT INTO mining_attempts (run_id,round_no,candidate_index,raw_expr_toml,outcome,diagnostic_json,created_at)
+             VALUES (?1,1,0,'raw',?2,'{}','created')",
+            rusqlite::params![run_id, outcome],
+        ).unwrap();
+    }
 }

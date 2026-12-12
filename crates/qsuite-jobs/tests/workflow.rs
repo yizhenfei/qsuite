@@ -37,7 +37,7 @@ start_run() {
     printf '{"event":"run_started","run_id":%s,"model":"deepseek-flash","timestamp":"2026-12-12T07:00:00Z"}\n' "$run_id" >&2
 }
 round() {
-    printf '{"event":"round_completed","run_id":%s,"round_no":%s,"timestamp":"2026-12-12T07:00:00Z","generated":2,"accepted":%s,"gate1_failed":1,"input_cache_hit_tokens":0,"input_cache_miss_tokens":0,"output_tokens":%s,"timing":{"total_ms":10}}\n' "$run_id" "$1" "$2" "$3" >&2
+    printf '{"event":"round_completed","run_id":%s,"round_no":%s,"timestamp":"2026-12-12T07:00:00Z","generated":2,"accepted":%s,"quality_failed":1,"input_cache_hit_tokens":0,"input_cache_miss_tokens":0,"output_tokens":%s,"timing":{"total_ms":10}}\n' "$run_id" "$1" "$2" "$3" >&2
 }
 wait_for_term() {
     while :; do /bin/sleep 0.02; done
@@ -268,9 +268,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 3, "mining_runs_and_attempts"),
                 ("factor", 4, "mining_messages"),
                 ("factor", 5, "factor_lgbm_specs"),
+                ("factor", 6, "rename_mining_outcomes"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
+                ("jobs", 4, "rename_gate_metric_columns"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -1119,4 +1121,34 @@ async fn provider_scoped_sync_and_wave_use_model_capabilities_and_rotated_key() 
     stop_scheduler(stop, worker).await;
     assert_eq!(job.status, JobStatus::Completed);
     assert_eq!(job.currency, "USD");
+}
+
+#[test]
+fn v3_to_v4_preserves_round_metrics_and_indexes() {
+    let mut db = Connection::open_in_memory().unwrap();
+    sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..3]).unwrap();
+    db.execute_batch(
+        "INSERT INTO jobs (id,title,pricing_model,currency,max_cost_per_factor,window_secs,created_at,updated_at)
+         VALUES (1,'test','model','CNY','10',60,'start','end');
+         INSERT INTO mining_round_metrics (
+            id,job_id,wave_no,run_id,round_no,recorded_at,generated,accepted,gate1_failed,gate2_dup,
+            hash_dup,rejected_syntax,input_cache_hit_tokens,input_cache_miss_tokens,output_tokens,
+            pricing_tier,round_cost,currency,active_ms,timing_json
+         ) VALUES (8,1,1,22,1,'now',10,2,3,5,0,0,11,12,13,'peak','0.012','CNY',250,'{}');"
+    ).unwrap();
+    sqlite::migrate(&mut db, "jobs", JOBS_MIGRATIONS).unwrap();
+    let metrics: (i64,i64,String) = db.query_row(
+        "SELECT quality_failed,too_correlated,round_cost FROM mining_round_metrics WHERE id = 8",
+        [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))
+    ).unwrap();
+    assert_eq!(metrics, (3, 5, "0.012".into()));
+    let indexes: i64 = db
+        .query_row(
+            "SELECT count(*) FROM pragma_index_list('mining_round_metrics')
+         WHERE name IN ('mining_active_window','mining_recorded_at') OR origin = 'u'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 3);
 }

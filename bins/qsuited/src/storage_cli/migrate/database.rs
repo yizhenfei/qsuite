@@ -80,7 +80,7 @@ impl Sources {
         let dry_run = inspect_assets.is_some();
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")?;
         for (namespace, migrations) in [
-            ("factor", FACTOR_MIGRATIONS),
+            ("factor", &FACTOR_MIGRATIONS[..5]),
             ("backtest", BACKTEST_MIGRATIONS),
             ("jobs", &JOBS_MIGRATIONS[..2]),
         ] {
@@ -165,6 +165,7 @@ impl Sources {
         for (_, schema) in sources {
             conn.execute_batch(&format!("DETACH DATABASE {schema}"))?;
         }
+        sqlite::migrate(conn, "factor", FACTOR_MIGRATIONS)?;
         sqlite::migrate(conn, "jobs", JOBS_MIGRATIONS)?;
         Ok(summary)
     }

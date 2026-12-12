@@ -9,12 +9,12 @@ use sha2::{Digest, Sha256};
 pub struct MineConfig {
     pub llm: LlmConfig,
     pub eval: MineEvalConfig,
-    #[serde(default)]
-    pub gate0_complexity: Gate0Config,
-    #[serde(default)]
-    pub gate1_quality: Gate1Config,
-    #[serde(default)]
-    pub gate2_dedup: Gate2Config,
+    #[serde(default, alias = "gate0_complexity")]
+    pub complexity_gate: ComplexityGateConfig,
+    #[serde(default, alias = "gate1_quality")]
+    pub quality_gate: QualityGateConfig,
+    #[serde(default, alias = "gate2_dedup")]
+    pub dedup_gate: DedupGateConfig,
     #[serde(default)]
     pub budget: BudgetConfig,
 }
@@ -80,13 +80,13 @@ section! { MineEvalConfig, "eval",
     ic_horizon: usize = 1 => |v| (1..=60).contains(v),
 }
 
-section! { Gate0Config, "gate0_complexity",
+section! { ComplexityGateConfig, "complexity_gate",
     max_ast_nodes: usize = 64 => |v| *v > 0,
     max_ast_depth: usize = 10 => |v| *v > 0,
     max_params: usize = 6,
 }
 
-section! { Gate1Config, "gate1_quality",
+section! { QualityGateConfig, "quality_gate",
     auto_flip_sign: bool = true,
     min_coverage_ratio: f64 = 0.70 => |v| (0.0..=1.0).contains(v),
     min_ic_periods: usize = 200,
@@ -103,7 +103,7 @@ section! { Gate1Config, "gate1_quality",
     max_single_year_pnl_share: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
 }
 
-section! { Gate2Config, "gate2_dedup",
+section! { DedupGateConfig, "dedup_gate",
     max_abs_rank_corr: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
     coarse_margin: f64 = 0.10 => |v| (0.0..=1.0).contains(v),
     sample_days: usize = 60 => |v| *v > 0,
@@ -184,11 +184,11 @@ impl MineConfig {
             return Err(LlmError::Config("llm.api_key_env".into()));
         }
         self.eval.to_eval_config()?;
-        self.gate0_complexity.validate()?;
-        self.gate1_quality.validate()?;
-        self.gate2_dedup.validate()?;
-        if self.gate2_dedup.coarse_margin > self.gate2_dedup.max_abs_rank_corr {
-            return Err(LlmError::Config("gate2_dedup.coarse_margin".into()));
+        self.complexity_gate.validate()?;
+        self.quality_gate.validate()?;
+        self.dedup_gate.validate()?;
+        if self.dedup_gate.coarse_margin > self.dedup_gate.max_abs_rank_corr {
+            return Err(LlmError::Config("dedup_gate.coarse_margin".into()));
         }
         self.budget.validate()
     }

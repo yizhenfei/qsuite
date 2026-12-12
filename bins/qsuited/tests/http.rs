@@ -333,7 +333,7 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
         r#"
         trap 'echo stopped-via-term >&2; exit 0' TERM
         printf '%s\n' '{"event":"run_started","run_id":100,"model":"deepseek-flash"}' >&2
-        printf '%s\n' '{"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":3,"accepted":1,"gate1_failed":2,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}}' >&2
+        printf '%s\n' '{"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":4,"accepted":1,"quality_failed":2,"too_correlated":1,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}}' >&2
         while :; do /bin/sleep 0.02; done
     "#,
     ));
@@ -376,6 +376,11 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
     })
     .await
     .unwrap();
+    assert_eq!(rounds[0]["quality_failed"], 2);
+    assert_eq!(rounds[0]["too_correlated"], 1);
+    let detail = get(&router, &format!("/api/jobs/{first}")).await;
+    assert_eq!(detail["total_quality_failed"], 2);
+    assert_eq!(detail["total_too_correlated"], 1);
     assert_eq!(rounds[0]["pricing_tier"], "peak");
     assert_eq!(rounds[0]["round_cost"], "0.0002804");
     assert_eq!(rounds[0]["input_cache_miss_tokens"], 20);
@@ -508,8 +513,8 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
     let record_metric = |wave_no: u64, run_id: i64, round_no: u64| {
         db.execute(
             "INSERT INTO mining_round_metrics (
-                job_id, wave_no, run_id, round_no, recorded_at, generated, accepted, gate1_failed,
-                gate2_dup, hash_dup, rejected_syntax, input_cache_hit_tokens, input_cache_miss_tokens,
+                job_id, wave_no, run_id, round_no, recorded_at, generated, accepted, quality_failed,
+                too_correlated, hash_dup, rejected_syntax, input_cache_hit_tokens, input_cache_miss_tokens,
                 output_tokens, pricing_tier, round_cost, currency, active_ms, timing_json
             ) VALUES (?1, ?2, ?3, ?4, '2026-12-07T06:00:00Z', 0, 0, 0, 0, 0, 0,
                 0, 0, 0, 'peak', '0', 'CNY', 0, '{}')",
