@@ -131,6 +131,11 @@ function buildTomlFromForm(form: MiningFormState) {
   return lines.join('\n');
 }
 
+function estimateWaveTokens(maxRounds: number): number {
+  const estimated = (800 * maxRounds * maxRounds + 9700 * maxRounds) * 1.3;
+  return Math.ceil(estimated / 10000) * 10000;
+}
+
 function validateForm(form: MiningFormState): string | undefined {
   const intPositive = (raw: string, label: string) => {
     const value = num(raw);
@@ -268,6 +273,16 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
       setBusy(false);
     }
   }
+
+  const parsedRounds = num(form.maxRounds);
+  const parsedTokens = num(form.maxTokens);
+  const recommendedTokens = Number.isInteger(parsedRounds) && parsedRounds > 0
+    ? estimateWaveTokens(parsedRounds)
+    : undefined;
+  const tokenBudgetLow = recommendedTokens !== undefined
+    && Number.isInteger(parsedTokens)
+    && parsedTokens > 0
+    && parsedTokens < recommendedTokens;
 
   return (
     <Dialog title="新建持续挖掘任务" wide onClose={onClose} busy={busy}>
@@ -445,6 +460,11 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
                             onChange={(event) => patchForm('maxTokens', event.target.value)} />
                         </label>
                       </div>
+                      {tokenBudgetLow && recommendedTokens !== undefined && (
+                        <div className="amber" style={{ fontSize: 12 }}>
+                          当前 Token 上限低于 {parsedRounds} 轮估算合理值（约 {recommendedTokens.toLocaleString()}），可能导致本波次提前中断。
+                        </div>
+                      )}
                     </div>
 
                     <div className="advanced-group">
