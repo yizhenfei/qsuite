@@ -25,6 +25,7 @@ const FACTOR_LIST_FILTERS: &str = r"
         AND (?6 IS NULL OR CAST(f.id AS TEXT) LIKE ?6 ESCAPE '\'
             OR coalesce(f.name, '') LIKE ?6 ESCAPE '\'
             OR coalesce(f.description, '') LIKE ?6 ESCAPE '\'
+            OR lower(coalesce(f.source_model, '')) LIKE ?6 ESCAPE '\'
             OR f.expr_toml LIKE ?6 ESCAPE '\')
 ";
 

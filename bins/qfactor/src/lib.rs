@@ -294,6 +294,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 description: desc.as_deref(),
                 parents: &parents,
                 source,
+                source_model: None,
             })?;
             report::record(out, &factor)?;
         }

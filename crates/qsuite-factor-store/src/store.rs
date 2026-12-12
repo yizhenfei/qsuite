@@ -58,6 +58,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "rename_mining_outcomes",
         sql: include_str!("schema_v6.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 7,
+        name: "factor_source_model",
+        sql: include_str!("schema_v7.sql"),
+    },
 ];
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 
@@ -123,6 +129,7 @@ fn record_from_row(r: &rusqlite::Row<'_>, parent_ids: Vec<i64>) -> Result<Factor
         status: parse_stored(r.get("status")?)?,
         status_note: r.get("status_note")?,
         source: parse_stored(r.get("source")?)?,
+        source_model: r.get("source_model")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
         parent_ids,
@@ -281,9 +288,10 @@ impl FactorStore {
             .iter()
             .map(|p| resolve(&tx, p))
             .collect::<Result<BTreeSet<_>>>()?;
-        tx.execute("INSERT INTO factors (name,description,expr_toml,expr_hash,status,source,created_at,updated_at)
-                    VALUES (?1,?2,?3,?4,'draft',?5,?6,?6)",
-                    params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),now()])?;
+        let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
+        tx.execute("INSERT INTO factors (name,description,expr_toml,expr_hash,status,source,source_model,created_at,updated_at)
+                    VALUES (?1,?2,?3,?4,'draft',?5,?6,?7,?7)",
+                    params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now()])?;
         let id = tx.last_insert_rowid();
         for parent in parents {
             tx.execute(

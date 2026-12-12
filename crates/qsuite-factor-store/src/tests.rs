@@ -45,6 +45,7 @@ fn create(
         description: None,
         parents,
         source: FactorSource::Manual,
+        source_model: None,
     })
 }
 fn status(
@@ -478,6 +479,7 @@ fn creation_validates_identity_and_lineage() {
             description: None,
             parents: &[],
             source: FactorSource::Llm,
+            source_model: None,
         })
         .unwrap_err();
     assert_eq!(dup.exit_code(), 2);
@@ -671,6 +673,7 @@ fn lists_factors_by_timestamp_and_filters_by_source_and_since() {
                 description: None,
                 parents: &[],
                 source,
+                source_model: None,
             })
             .unwrap();
         Connection::open(store.path())
@@ -759,6 +762,70 @@ fn factor_page_handles_missing_and_empty_databases() {
 }
 
 #[test]
+fn llm_source_model_is_stored_and_searchable() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    for (name, expr, model) in [("signal_a", "open", "glm-5.4"), ("signal_b", "high", "   ")] {
+        let factor = store
+            .create_factor(CreateFactorInput {
+                name: Some(name),
+                description: None,
+                expr_toml: &formula("signal", expr),
+                parents: &[],
+                source: FactorSource::Llm,
+                source_model: Some(model),
+            })
+            .unwrap();
+        let expected = (name == "signal_a").then_some("glm-5.4");
+        assert_eq!(factor.source_model.as_deref(), expected);
+        assert_eq!(
+            store.get_factor(name).unwrap().source_model.as_deref(),
+            expected
+        );
+    }
+    let page = store
+        .list_factors_page(&ListFactorsQuery {
+            query: Some("glm".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(
+        page.items[0].factor.source_model.as_deref(),
+        Some("glm-5.4")
+    );
+}
+
+#[test]
+fn v7_backfills_only_llm_factors_from_the_earliest_attempt() {
+    use qsuite_storage::sqlite::migrate;
+    let mut db = Connection::open_in_memory().unwrap();
+    migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..6]).unwrap();
+    db.execute_batch(
+        "INSERT INTO factors (id,expr_toml,expr_hash,status,source,created_at,updated_at) VALUES
+         (1,'a','hash1','draft','llm','start','end'),
+         (2,'b','hash2','draft','manual','start','end'),
+         (3,'c','hash3','draft','llm','start','end');
+         INSERT INTO mining_runs (id,model,endpoint,config_hash,config_toml,status,started_at,updated_at) VALUES
+         (1,'later','endpoint','hash','config','completed','start','end'),
+         (2,'glm-5.4','endpoint','hash','config','completed','start','end');
+         INSERT INTO mining_attempts (id,run_id,round_no,candidate_index,factor_id,raw_expr_toml,outcome,diagnostic_json,created_at) VALUES
+         (1,2,1,0,1,'a','accepted','{}','start'),
+         (2,1,1,0,1,'a','hash_dup','{}','end'),
+         (3,1,1,1,2,'b','hash_dup','{}','end');"
+    ).unwrap();
+    migrate(&mut db, "factor", FACTOR_MIGRATIONS).unwrap();
+    let models = db
+        .prepare("SELECT source_model FROM factors ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Option<String>>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(models, [Some("glm-5.4".to_owned()), None, None]);
+}
+
+#[test]
 fn factor_page_filters_and_sorts_with_global_counts() {
     let fixture = Fixture::new();
     let store = &fixture.store;
@@ -769,6 +836,7 @@ fn factor_page_filters_and_sorts_with_global_counts() {
             expr_toml: &formula("signal", "open"),
             parents: &[],
             source: FactorSource::Llm,
+            source_model: None,
         })
         .unwrap();
     let other = create(store, "alphaxbeta", "high", &[]).unwrap();
@@ -992,6 +1060,7 @@ fn v2_migrates_and_persists_mining_audit() {
          DROP TABLE mining_attempts;
          DROP TABLE mining_runs;
          DROP TABLE factor_lgbm_specs;
+         ALTER TABLE factors DROP COLUMN source_model;
          ALTER TABLE factors DROP COLUMN kind;
          DELETE FROM schema_migrations WHERE namespace = 'factor' AND version > 2;",
     )
@@ -1319,6 +1388,7 @@ fn v3_migration_preserves_runs_with_empty_conversations() {
     conn.execute_batch(
         "DROP TABLE mining_messages;
          DROP TABLE factor_lgbm_specs;
+         ALTER TABLE factors DROP COLUMN source_model;
          ALTER TABLE factors DROP COLUMN kind;
          DELETE FROM schema_migrations WHERE namespace = 'factor' AND version > 3;",
     )
@@ -1466,6 +1536,7 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
                 description: None,
                 parents: &[],
                 source,
+                source_model: None,
             })
             .unwrap();
         if new_status == FactorStatus::Accepted {
@@ -1540,7 +1611,7 @@ fn v5_to_v6_preserves_mining_attempts_and_sequence() {
          (20,7,2,3,NULL,NULL,NULL,'raw4',0,'accepted','{}','created');
          DELETE FROM mining_attempts WHERE id = 20;"
     ).unwrap();
-    migrate(&mut db, "factor", FACTOR_MIGRATIONS).unwrap();
+    migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..6]).unwrap();
     assert_eq!(factor_version(&db), 6);
     let outcomes: String = db
         .query_row(
@@ -1576,7 +1647,7 @@ fn fresh_database_accepts_canonical_mining_outcomes() {
     let fixture = Fixture::new();
     let run_id = mining_run(&fixture.store);
     let db = Connection::open(fixture.store.path()).unwrap();
-    assert_eq!(factor_version(&db), 6);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     for outcome in ["quality_failed", "too_correlated"] {
         db.execute(
             "INSERT INTO mining_attempts (run_id,round_no,candidate_index,raw_expr_toml,outcome,diagnostic_json,created_at)

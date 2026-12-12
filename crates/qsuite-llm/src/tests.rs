@@ -504,6 +504,7 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         status,
         status_note: Some("private-status-note".into()),
         source: FactorSource::Manual,
+        source_model: None,
         created_at: "2018-01-01".into(),
         updated_at: "2019-02-03".into(),
         parent_ids: vec![739_102],

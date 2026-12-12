@@ -136,6 +136,7 @@ fn create_factor(store: &FactorStore, name: &str, formula: &str, parents: &[Stri
             description: Some("factor from test"),
             parents,
             source: FactorSource::Manual,
+            source_model: None,
         })
         .unwrap()
         .id
