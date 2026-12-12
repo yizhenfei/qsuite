@@ -103,23 +103,96 @@ impl<'a> Input<'a> {
         };
         self.rows(v, rows)
     }
-    fn read<T: Copy>(&self, v: &Values<'_, T>, t: usize, i: usize) -> T {
+    fn row<T>(&self, v: &'a Values<'a, T>, t: usize) -> &'a [T] {
         match self.ty.shape {
-            Shape::Scalar => v.row(0, 1)[0],
-            Shape::Series => v.row(t, 1)[0],
-            Shape::Panel => v.row(t, self.cols)[i],
+            Shape::Scalar => v.row(0, 1),
+            Shape::Series => v.row(t, 1),
+            Shape::Panel => v.row(t, self.cols),
         }
     }
-    fn number(&self, t: usize, i: usize) -> f64 {
-        self.read(self.data.numbers(), t, i)
+    fn numbers(&self, t: usize) -> &'a [f64] {
+        self.row(self.data.numbers(), t)
     }
-    fn boolean(&self, t: usize, i: usize) -> BoolVal {
+    fn booleans(&self, t: usize) -> &'a [BoolVal] {
         let Data::Boolean(v) = self.data else {
             unreachable!()
         };
-        self.read(v, t, i)
+        self.row(v, t)
     }
 }
+
+fn at<T: Copy>(row: &[T], i: usize) -> T {
+    row[if row.len() == 1 { 0 } else { i }]
+}
+
+fn binary<T: Copy, U>(out: &mut Vec<U>, a: &[T], b: &[T], op: impl Fn(T, T) -> U) {
+    match (a, b) {
+        ([x], _) => out.extend(b.iter().map(|&y| op(*x, y))),
+        (_, [y]) => out.extend(a.iter().map(|&x| op(x, *y))),
+        _ => out.extend(a.iter().zip(b).map(|(&x, &y)| op(x, y))),
+    }
+}
+
+fn pointwise(
+    op: Op,
+    args: &[Input<'_>],
+    rows: usize,
+    width: usize,
+    mask: &UniverseMask,
+    out: &mut Vec<f64>,
+) {
+    use Op::*;
+    out.reserve(rows * width);
+    for t in 0..rows {
+        let numbers = |i: usize| args[i].numbers(t);
+        match op {
+            Where => {
+                let (cond, x, y) = (args[0].booleans(t), numbers(1), numbers(2));
+                out.extend((0..width).map(|i| match at(cond, i) {
+                    BoolVal::Missing => f64::NAN,
+                    BoolVal::True => at(x, i),
+                    BoolVal::False => at(y, i),
+                }));
+            }
+            FillNan => {
+                let (x, y) = (numbers(0), numbers(1));
+                let panel = args.iter().any(|a| a.ty.shape == Shape::Panel);
+                let universe = panel.then(|| mask.row(t));
+                out.extend((0..width).map(|i| {
+                    let value = at(x, i);
+                    if value.is_nan() && universe.is_none_or(|m| m[i]) {
+                        at(y, i)
+                    } else {
+                        value
+                    }
+                }));
+            }
+            Clip => {
+                let (x, y, z) = (numbers(0), numbers(1), numbers(2));
+                out.extend((0..width).map(|i| ops::numeric(Clip, at(x, i), at(y, i), at(z, i))));
+            }
+            Add => binary(out, numbers(0), numbers(1), |x, y| {
+                ops::numeric(Add, x, y, 0.0)
+            }),
+            Sub => binary(out, numbers(0), numbers(1), |x, y| {
+                ops::numeric(Sub, x, y, 0.0)
+            }),
+            Mul => binary(out, numbers(0), numbers(1), |x, y| {
+                ops::numeric(Mul, x, y, 0.0)
+            }),
+            SafeDiv => binary(out, numbers(0), numbers(1), |x, y| {
+                ops::numeric(SafeDiv, x, y, 0.0)
+            }),
+            _ if args.len() == 1 => {
+                out.extend(numbers(0).iter().map(|&x| ops::numeric(op, x, 0.0, 0.0)))
+            }
+            _ => binary(out, numbers(0), numbers(1), |x, y| {
+                ops::numeric(op, x, y, 0.0)
+            }),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Pool {
     numeric: Vec<Vec<f64>>,
@@ -128,7 +201,7 @@ struct Pool {
 impl Pool {
     fn recycle(&mut self, data: Data<'_>) {
         match data {
-            Data::Numeric(Values::Owned(mut v)) => {
+            Data::Numeric(Values::Owned(mut v)) if v.capacity() > 1 => {
                 v.clear();
                 self.numeric.push(v);
             }
@@ -159,14 +232,26 @@ fn execute_call(
     use Op::*;
     if ty == ValueType::Bool {
         let mut out = pool.boolean.pop().unwrap_or_default();
-        out.extend((0..len).map(|k| {
-            let (t, i) = (k / width, k % width);
+        out.reserve(len);
+        for t in 0..len.checked_div(width).unwrap_or(0) {
             match op {
-                Not => ops::logic(op, args[0].boolean(t, i), BoolVal::False),
-                And | Or => ops::logic(op, args[0].boolean(t, i), args[1].boolean(t, i)),
-                _ => ops::compare(op, args[0].number(t, i), args[1].number(t, i)),
+                Not => out.extend(
+                    args[0]
+                        .booleans(t)
+                        .iter()
+                        .map(|&x| ops::logic(Not, x, BoolVal::False)),
+                ),
+                And | Or => binary(
+                    &mut out,
+                    args[0].booleans(t),
+                    args[1].booleans(t),
+                    |x, y| ops::logic(op, x, y),
+                ),
+                _ => binary(&mut out, args[0].numbers(t), args[1].numbers(t), |x, y| {
+                    ops::compare(op, x, y)
+                }),
             }
-        }));
+        }
         return Data::Boolean(Values::Owned(out));
     }
     let mut out = pool.numeric.pop().unwrap_or_default();
@@ -210,6 +295,7 @@ fn execute_call(
                 CsIndNeutralizeSubindustry => Some(cross.subindustry_group),
                 _ => None,
             };
+            let mut scratch = ops::CrossScratch::default();
             for (t, row) in out.chunks_exact_mut(width).enumerate() {
                 let mut input_row = input.row(t, width);
                 if let Some(buf) = &mut row_buf {
@@ -221,15 +307,15 @@ fn execute_call(
                     input_row = buf;
                 }
                 if let Some(groups) = groups {
-                    ops::cross_grouped_demean(input_row, cross.mask.row(t), groups.row(t), row);
+                    scratch.grouped_demean(input_row, cross.mask.row(t), groups.row(t), row);
                 } else {
-                    ops::cross(op, input_row, cross.mask.row(t), row);
+                    scratch.cross(op, input_row, cross.mask.row(t), row);
                 }
             }
         }
     } else if op == TsSma {
-        let n = args[1].number(0, 0) as usize;
-        let m = args[2].number(0, 0) as usize;
+        let n = args[1].numbers(0)[0] as usize;
+        let m = args[2].numbers(0)[0] as usize;
         out.resize(len, f64::NAN);
         ts_ops::sma_panel(
             |t| args[0].data.numbers().row(t, width),
@@ -244,7 +330,7 @@ fn execute_call(
             let rows = len / width;
             ts_ops::rolling_panel(
                 op,
-                args.last().unwrap().number(0, 0) as usize,
+                args.last().unwrap().numbers(0)[0] as usize,
                 width,
                 args[0].numeric_rows(rows),
                 matches!(op, TsCorr | TsRegBetaIf).then(|| args[1].numeric_rows(rows)),
@@ -253,32 +339,14 @@ fn execute_call(
             );
         }
     } else {
-        out.extend((0..len).map(|k| {
-            let (t, i) = (k / width, k % width);
-            if op == FillNan {
-                let x = args[0].number(t, i);
-                let is_panel = args[0].ty.shape == Shape::Panel || args[1].ty.shape == Shape::Panel;
-                let in_universe = !is_panel || cross.mask.row(t).get(i).copied().unwrap_or(false);
-                return if x.is_nan() && in_universe {
-                    args[1].number(t, i)
-                } else {
-                    x
-                };
-            }
-            if op == Where {
-                return match args[0].boolean(t, i) {
-                    BoolVal::Missing => f64::NAN,
-                    BoolVal::True => args[1].number(t, i),
-                    BoolVal::False => args[2].number(t, i),
-                };
-            }
-            ops::numeric(
-                op,
-                args[0].number(t, i),
-                args.get(1).map_or(0.0, |v| v.number(t, i)),
-                args.get(2).map_or(0.0, |v| v.number(t, i)),
-            )
-        }));
+        pointwise(
+            op,
+            args,
+            len.checked_div(width).unwrap_or(0),
+            width,
+            cross.mask,
+            &mut out,
+        );
     }
     Data::Numeric(Values::Owned(out))
 }
@@ -430,11 +498,7 @@ fn evaluate_on_panel_from_with_timing(
             Shape::Panel => (rows * cols, cols),
         };
         let data = match &node.instruction {
-            Instruction::Constant(value) => {
-                let mut v = pool.numeric.pop().unwrap_or_default();
-                v.push(value.number());
-                Data::Numeric(Values::Owned(v))
-            }
+            Instruction::Constant(value) => Data::Numeric(Values::Owned(vec![value.number()])),
             Instruction::Field(f) => Data::field(*f, datasets)?,
             Instruction::Call(op, ids) => {
                 let call = Instant::now();
@@ -530,6 +594,100 @@ fn evaluate_on_panel_from_with_timing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn broadcast_rows_match_scalar_ops_with_partitioned_inputs() {
+        let panel = ColumnBuffer::Partitioned {
+            blocks: vec![
+                vec![0., -0., 1e-12, -3., f64::NAN].into(),
+                vec![2., f64::NAN, 0., 1., -0.].into(),
+            ],
+            rows: vec![(1, 0), (0, 0)],
+            cols: 5,
+        };
+        let fields = [
+            Data::Numeric(Values::Owned(vec![2.])),
+            Data::Numeric(Values::Owned(vec![-0., 3.])),
+            Data::Numeric(Values::Borrowed(&panel)),
+        ];
+        let shapes = [Shape::Scalar, Shape::Series, Shape::Panel];
+        let input = |k: usize| Input {
+            data: &fields[k],
+            ty: ExprType {
+                shape: shapes[k],
+                value_type: ValueType::Number,
+            },
+            cols: 5,
+        };
+        let read = |k, t, i| match k {
+            0 => 2.,
+            1 => [-0., 3.][t],
+            _ => panel.row(t)[i],
+        };
+        let mask = UniverseMask::new(
+            2,
+            5,
+            vec![
+                true, false, true, false, true, false, true, true, false, true,
+            ],
+        )
+        .unwrap();
+        for (a, b) in [(0, 2), (1, 2), (2, 0), (2, 1), (2, 2)] {
+            for op in [
+                Op::Add,
+                Op::Sub,
+                Op::Mul,
+                Op::SafeDiv,
+                Op::Min,
+                Op::Max,
+                Op::Power,
+            ] {
+                let mut out = Vec::new();
+                pointwise(op, &[input(a), input(b)], 2, 5, &mask, &mut out);
+                assert_eq!(out.len(), 10);
+                for (k, value) in out.into_iter().enumerate() {
+                    let (t, i) = (k / 5, k % 5);
+                    let expected = ops::numeric(op, read(a, t, i), read(b, t, i), 0.);
+                    assert_eq!(value.to_bits(), expected.to_bits(), "{op:?} {a} {b} {k}");
+                }
+            }
+        }
+        let flags = Data::Boolean(Values::Owned(vec![BoolVal::True, BoolVal::Missing]));
+        let cond = Input {
+            data: &flags,
+            ty: ExprType {
+                shape: Shape::Series,
+                value_type: ValueType::Bool,
+            },
+            cols: 5,
+        };
+        let mut out = Vec::new();
+        pointwise(
+            Op::Where,
+            &[cond, input(2), input(0)],
+            2,
+            5,
+            &mask,
+            &mut out,
+        );
+        for (i, &v) in out.iter().enumerate() {
+            let expected = if i < 5 { panel.row(0)[i] } else { f64::NAN };
+            assert_eq!(v.to_bits(), expected.to_bits());
+        }
+        out.clear();
+        pointwise(
+            Op::Clip,
+            &[input(2), input(1), input(0)],
+            2,
+            5,
+            &mask,
+            &mut out,
+        );
+        for (k, value) in out.into_iter().enumerate() {
+            let expected = ops::numeric(Op::Clip, read(2, k / 5, k % 5), read(1, k / 5, k % 5), 2.);
+            assert_eq!(value.to_bits(), expected.to_bits());
+        }
+    }
+
     #[test]
     fn released_numeric_and_boolean_buffers_are_reused() {
         let data = Data::Numeric(Values::Owned(vec![1., 2.]));

@@ -13,7 +13,7 @@ use std::borrow::Cow;
 pub(crate) struct Observation<'a> {
     pub date: TradeDate,
     pub members: Vec<usize>,
-    pub signal: Vec<f64>,
+    pub signal: &'a [f64],
     // Group identifiers refer to sector/industry names interned across the snapshot.
     pub groups: &'a [u16],
 }
@@ -202,9 +202,7 @@ impl<'a> EvalContext<'a> {
     }
     pub(crate) fn observation_mask_count(&self, observation: usize) -> usize {
         let row = self.panel.eval_start_idx + observation;
-        (0..self.security_count())
-            .filter(|&i| self.mask.get(row, i))
-            .count()
+        self.mask.row(row).iter().filter(|&&member| member).count()
     }
 
     pub(crate) fn check_config(&self, c: &EvalConfig) -> Result<(), EvalError> {
@@ -244,11 +242,11 @@ impl<'a> EvalContext<'a> {
         Ok(())
     }
 
-    pub(crate) fn build_sample_from_factor_signal(
-        &self,
-        values: &[f64],
+    pub(crate) fn build_sample_from_factor_signal<'s>(
+        &'s self,
+        values: &'s [f64],
         warmup_days: usize,
-    ) -> Result<Sample<'_>, EvalError> {
+    ) -> Result<Sample<'s>, EvalError> {
         self.check_warmup(warmup_days)?;
         let cols = self.security_count();
         let full_len = (self.panel.dates.len() - self.panel.eval_start_idx) * cols;
@@ -260,11 +258,11 @@ impl<'a> EvalContext<'a> {
         self.build_sample_from_values(values, warmup_days)
     }
 
-    pub(crate) fn build_sample_from_values(
-        &self,
-        signal_values: &[f64],
+    pub(crate) fn build_sample_from_values<'s>(
+        &'s self,
+        signal_values: &'s [f64],
         warmup_days: usize,
-    ) -> Result<Sample<'_>, EvalError> {
+    ) -> Result<Sample<'s>, EvalError> {
         let n = self.security_count();
         let expected = self.obs_dates.len() * n;
         if signal_values.len() != expected {
@@ -273,6 +271,7 @@ impl<'a> EvalContext<'a> {
                 signal_values.len()
             )));
         }
+        let mode = self.mode();
         let observations = self
             .obs_dates
             .iter()
@@ -280,17 +279,11 @@ impl<'a> EvalContext<'a> {
             .enumerate()
             .map(|(o, (&date, groups))| {
                 let row = self.panel.eval_start_idx + o;
-                let signal = signal_values[o * n..(o + 1) * n].to_vec();
+                let signal = &signal_values[o * n..(o + 1) * n];
+                let mask = self.mask.row(row);
+                let risk = self.panel.risk_status.row(row);
                 let members = (0..n)
-                    .filter(|&i| {
-                        investable(
-                            self.mask.get(row, i),
-                            self.panel.risk_status[row * n + i],
-                            signal[i],
-                            self.mode(),
-                            groups[i],
-                        )
-                    })
+                    .filter(|&i| investable(mask[i], risk[i], signal[i], mode, groups[i]))
                     .collect();
                 Observation {
                     date,

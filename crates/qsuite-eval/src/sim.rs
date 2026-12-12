@@ -7,7 +7,7 @@ use crate::{
 use qsuite_core::TradeDate;
 use qsuite_factor::MISSING_GROUP;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -46,28 +46,58 @@ pub(crate) struct Simulation {
     pub quantiles: [Vec<f64>; 5],
     pub ic: Vec<crate::IcPeriodRow>,
 }
-pub(crate) type Groups = BTreeMap<u16, Vec<usize>>;
-pub(crate) fn groups(obs: &Observation<'_>) -> Groups {
-    let mut groups = Groups::new();
-    for &i in &obs.members {
-        groups.entry(obs.groups[i]).or_default().push(i);
-    }
-    groups
+#[derive(Default)]
+pub(crate) struct GroupMeans {
+    slots: Vec<(f64, usize)>,
 }
-pub(crate) fn demean(values: &mut [f64], groups: &Groups, capped: &[bool]) {
-    for group in groups.values() {
-        let free = group.iter().filter(|&&i| !capped[i]).count();
-        if free == 0 {
-            continue;
+
+impl GroupMeans {
+    fn index(group: u16) -> usize {
+        match group {
+            MISSING_GROUP => 0,
+            _ => usize::from(group) + 1,
         }
-        let correction = group.iter().map(|&i| values[i]).sum::<f64>() / free as f64;
-        for &i in group {
-            if !capped[i] {
-                values[i] -= correction;
+    }
+
+    pub(crate) fn compute(
+        &mut self,
+        obs: &Observation<'_>,
+        values: &[f64],
+        capped: Option<&[bool]>,
+    ) {
+        self.slots.clear();
+        for &i in &obs.members {
+            let slot = Self::index(obs.groups[i]);
+            if slot >= self.slots.len() {
+                self.slots.resize(slot + 1, (-0.0, 0));
+            }
+            let (sum, free) = &mut self.slots[slot];
+            *sum += values[i];
+            *free += usize::from(capped.is_none_or(|caps| !caps[i]));
+        }
+        for (sum, free) in &mut self.slots {
+            if *free > 0 {
+                *sum /= *free as f64;
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, group: u16) -> Option<f64> {
+        self.slots
+            .get(Self::index(group))
+            .and_then(|&(mean, free)| (free > 0).then_some(mean))
+    }
+
+    fn demean(&mut self, obs: &Observation<'_>, values: &mut [f64], capped: Option<&[bool]>) {
+        self.compute(obs, values, capped);
+        for &i in &obs.members {
+            if capped.is_none_or(|caps| !caps[i]) {
+                values[i] -= self.slots[Self::index(obs.groups[i])].0;
             }
         }
     }
 }
+
 fn normalize(w: &mut [f64]) {
     let norm = w.iter().map(|x| x.abs()).sum::<f64>();
     if norm <= 1e-24 {
@@ -78,7 +108,13 @@ fn normalize(w: &mut [f64]) {
         }
     }
 }
-fn truncate(w: &mut [f64], obs: &Observation<'_>, groups: &Groups, mode: NeutralizeMode, tau: f64) {
+fn truncate(
+    w: &mut [f64],
+    obs: &Observation<'_>,
+    means: &mut GroupMeans,
+    mode: NeutralizeMode,
+    tau: f64,
+) {
     if tau <= 0.0 {
         return;
     }
@@ -105,7 +141,7 @@ fn truncate(w: &mut [f64], obs: &Observation<'_>, groups: &Groups, mode: Neutral
             break;
         }
         if mode != NeutralizeMode::None {
-            demean(w, groups, &capped);
+            means.demean(obs, w, Some(&capped));
         }
         let free_norm = obs
             .members
@@ -145,38 +181,87 @@ fn execute(target: f64, prev: f64, limit: Restrictions, stats: &mut ConstraintSt
         target
     }
 }
-fn quantile_day(
-    prev: &mut [Vec<f64>; 5],
-    series: &mut [Vec<f64>; 5],
-    obs: &Observation<'_>,
-    alpha: &[f64],
-    limits: &[Restrictions],
-    excess: &[f64],
-    book: f64,
-) {
-    let mut order = obs.members.clone();
-    order.sort_by(|&a, &b| {
+fn partition_quintiles(order: &mut [usize], alpha: &[f64]) {
+    let n = order.len();
+    let compare = |&a: &usize, &b: &usize| {
         alpha[b]
             .partial_cmp(&alpha[a])
             .expect("finite signal")
             .then(a.cmp(&b))
-    });
-    for q in 0..5 {
-        let mut target = prev[q].clone();
-        if order.len() >= 5 {
-            target.fill(0.0);
-            let bucket = &order[q * order.len() / 5..(q + 1) * order.len() / 5];
-            for &i in bucket {
-                target[i] = book / bucket.len() as f64;
+    };
+    let mid = 2 * n / 5;
+    order.select_nth_unstable_by(mid, compare);
+    order[..mid].select_nth_unstable_by(n / 5, compare);
+    let fourth = 4 * n / 5;
+    order[mid..].select_nth_unstable_by(fourth - mid, compare);
+    order[mid..fourth].select_nth_unstable_by(3 * n / 5 - mid, compare);
+}
+
+struct Quintiles {
+    positions: Vec<[f64; 5]>,
+    order: Vec<usize>,
+    bucket: Vec<u8>,
+}
+
+impl Quintiles {
+    fn new(n: usize) -> Self {
+        Self {
+            positions: vec![[0.0; 5]; n],
+            order: Vec::with_capacity(n),
+            bucket: vec![u8::MAX; n],
+        }
+    }
+
+    fn update(
+        &mut self,
+        series: &mut [Vec<f64>; 5],
+        obs: &Observation<'_>,
+        alpha: &[f64],
+        limits: &[Restrictions],
+        excess: &[f64],
+        book: f64,
+    ) {
+        let n = obs.members.len();
+        let mut weights = [0.0; 5];
+        if n >= 5 {
+            self.order.clone_from(&obs.members);
+            partition_quintiles(&mut self.order, alpha);
+            self.bucket.fill(u8::MAX);
+            for (q, weight) in weights.iter_mut().enumerate() {
+                let bucket = &self.order[q * n / 5..(q + 1) * n / 5];
+                *weight = book / bucket.len() as f64;
+                for &i in bucket {
+                    self.bucket[i] = q as u8;
+                }
             }
         }
-        let mut pnl = 0.0;
+        let mut pnl = [0.0; 5];
         let mut unused = ConstraintStats::default();
-        for (i, pos) in prev[q].iter_mut().enumerate() {
-            *pos = execute(target[i], *pos, limits[i], &mut unused);
-            pnl += *pos * excess[i];
+        for (i, positions) in self.positions.iter_mut().enumerate() {
+            let mut target = [0.0; 5];
+            if n < 5 {
+                target = *positions;
+            } else {
+                let q = self.bucket[i] as usize;
+                if q < 5 {
+                    target[q] = weights[q];
+                }
+            }
+            let limit = limits[i];
+            if limit.delisted() || limit.suspended() || limit.up() || limit.down() {
+                for q in 0..5 {
+                    positions[q] = execute(target[q], positions[q], limit, &mut unused);
+                }
+            } else {
+                *positions = target;
+            }
+            for q in 0..5 {
+                pnl[q] += positions[q] * excess[i];
+            }
         }
-        series[q].push(pnl / book);
+        for (returns, value) in series.iter_mut().zip(pnl) {
+            returns.push(value / book);
+        }
     }
 }
 #[cfg(test)]
@@ -192,11 +277,12 @@ pub(crate) fn simulate_with_timing(
     let started = Instant::now();
     let mut weights_and_neutralize = Duration::ZERO;
     let mut ic = Duration::ZERO;
+    let mut ic_workspace = crate::metrics::IcWorkspace::default();
     let mut portfolio_exec = Duration::ZERO;
     let mut quantiles = Duration::ZERO;
     let n = sample.prices[0].len();
     let mut prev = vec![0.0; n];
-    let mut q_prev = std::array::from_fn(|_| if c.quantiles { prev.clone() } else { vec![] });
+    let mut quintiles = c.quantiles.then(|| Quintiles::new(n));
     let mut result = Simulation {
         daily: vec![],
         constraints: ConstraintStats::default(),
@@ -205,25 +291,33 @@ pub(crate) fn simulate_with_timing(
     };
     let mut history = VecDeque::new();
     let mut cum = 0.0;
-    let uncapped = vec![false; n];
+    let mut means = GroupMeans::default();
+    let mut alpha = vec![0.0; n];
+    let mut weights = vec![0.0; n];
+    let mut returns = vec![0.0; n];
+    let mut excess = vec![0.0; n];
     let mut last_group = vec![MISSING_GROUP; n];
     for (o, obs) in sample.observations.iter().enumerate() {
         let stage = Instant::now();
-        let groups = groups(obs);
-        let mut alpha = vec![0.0; n];
+        alpha.fill(0.0);
         for &i in &obs.members {
             alpha[i] = obs.signal[i];
         }
         if mode != NeutralizeMode::None {
-            demean(&mut alpha, &groups, &uncapped);
+            means.demean(obs, &mut alpha, None);
         }
-        let mut weights = alpha.clone();
+        weights.copy_from_slice(&alpha);
         normalize(&mut weights);
-        truncate(&mut weights, obs, &groups, mode, c.truncation);
+        truncate(&mut weights, obs, &mut means, mode, c.truncation);
         if c.decay > 1 {
             history.push_front(weights);
-            history.truncate(c.decay);
-            weights = vec![0.0; n];
+            weights = if history.len() > c.decay {
+                history.pop_back().unwrap()
+            } else {
+                Vec::with_capacity(n)
+            };
+            weights.clear();
+            weights.resize(n, 0.0);
             let denom = (c.decay * (c.decay + 1) / 2) as f64;
             for (k, past) in history.iter().enumerate() {
                 for &i in &obs.members {
@@ -231,7 +325,7 @@ pub(crate) fn simulate_with_timing(
                 }
             }
             if mode != NeutralizeMode::None {
-                demean(&mut weights, &groups, &uncapped);
+                means.demean(obs, &mut weights, None);
             }
             normalize(&mut weights);
         }
@@ -241,37 +335,25 @@ pub(crate) fn simulate_with_timing(
         };
         if t % c.ic_horizon == 0 && t + c.ic_horizon < sample.prices.len() {
             let stage = Instant::now();
-            let row = crate::metrics::ic_period(sample, t, c.ic_horizon, obs, &alpha);
+            let row = ic_workspace.period(sample, t, c.ic_horizon, obs, &alpha);
             ic += stage.elapsed();
             if let Some(row) = row {
                 result.ic.push(row);
             }
         }
         let stage = Instant::now();
-        let returns: Vec<_> = (0..n)
-            .map(|i| period_return(sample.price(t, i), sample.price(t + 1, i)).unwrap_or(0.0))
-            .collect();
+        for (i, value) in returns.iter_mut().enumerate() {
+            *value = period_return(sample.price(t, i), sample.price(t + 1, i)).unwrap_or(0.0);
+        }
         let pool_mean =
             obs.members.iter().map(|&i| returns[i]).sum::<f64>() / obs.members.len().max(1) as f64;
-        let means: BTreeMap<_, _> = groups
-            .iter()
-            .map(|(&g, ids)| {
-                (
-                    g,
-                    ids.iter().map(|&i| returns[i]).sum::<f64>() / ids.len() as f64,
-                )
-            })
-            .collect();
-        let excess: Vec<_> = (0..n)
-            .map(|i| {
-                let group = if obs.groups[i] == MISSING_GROUP {
-                    last_group[i]
-                } else {
-                    obs.groups[i]
-                };
-                returns[i] - means.get(&group).unwrap_or(&pool_mean)
-            })
-            .collect();
+        means.compute(obs, &returns, None);
+        for i in 0..n {
+            if obs.groups[i] != MISSING_GROUP {
+                last_group[i] = obs.groups[i];
+            }
+            excess[i] = returns[i] - means.get(last_group[i]).unwrap_or(pool_mean);
+        }
         let positive = weights.iter().map(|x| x.max(0.0)).sum::<f64>();
         let cap = if c.truncation > 0.0 {
             (2.0 * c.truncation).min(1.0)
@@ -279,6 +361,7 @@ pub(crate) fn simulate_with_timing(
             1.0
         };
         let (mut raw, mut pnl, mut traded) = (0.0, 0.0, 0.0);
+        let mut long_count = 0;
         for i in 0..n {
             let target = if positive <= 1e-24 {
                 0.0
@@ -295,9 +378,7 @@ pub(crate) fn simulate_with_timing(
             prev[i] = actual;
             raw += actual * returns[i];
             pnl += actual * excess[i];
-            if obs.groups[i] != MISSING_GROUP {
-                last_group[i] = obs.groups[i];
-            }
+            long_count += usize::from(actual > 1e-9);
         }
         cum += pnl;
         result.daily.push(DailyEvalRow {
@@ -307,14 +388,13 @@ pub(crate) fn simulate_with_timing(
             raw_pnl: raw,
             one_sided_turnover: traded / (2.0 * c.booksize),
             two_sided_turnover: traded / c.booksize,
-            long_count: prev.iter().filter(|&&v| v > 1e-9).count(),
+            long_count,
             pool_count: obs.members.len(),
         });
         portfolio_exec += stage.elapsed();
-        if c.quantiles {
+        if let Some(quintiles) = &mut quintiles {
             let stage = Instant::now();
-            quantile_day(
-                &mut q_prev,
+            quintiles.update(
                 &mut result.quantiles,
                 obs,
                 &alpha,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{ExecPriceMode, metrics};
-fn sample<'a>(signals: &[Vec<f64>], prices: Vec<Vec<f64>>, groups: &'a [u16]) -> Sample<'a> {
+fn sample<'a>(signals: &'a [Vec<f64>], prices: Vec<Vec<f64>>, groups: &'a [u16]) -> Sample<'a> {
     let dates: Vec<TradeDate> = [
         "2023-12-28",
         "2023-12-29",
@@ -19,7 +19,7 @@ fn sample<'a>(signals: &[Vec<f64>], prices: Vec<Vec<f64>>, groups: &'a [u16]) ->
             .map(|(t, s)| Observation {
                 date: dates[t],
                 members: (0..n).collect(),
-                signal: s.clone(),
+                signal: s,
                 groups,
             })
             .collect(),
@@ -57,11 +57,8 @@ fn one_holding_day_and_nonoverlapping_ic() {
         p.margin_bps.is_none() && p.two_sided_turnover.is_none() && p.one_sided_turnover.is_none()
     );
     assert_eq!(s.ic[0].obs_date, two_dates.observations[0].date);
-    let mut three = sample(
-        &[signal.clone(), signal.clone(), signal],
-        vec![vec![10.; 10]; 4],
-        &[MISSING_GROUP; 10],
-    );
+    let signals = [signal.clone(), signal.clone(), signal];
+    let mut three = sample(&signals, vec![vec![10.; 10]; 4], &[MISSING_GROUP; 10]);
     let mut c = config(&three);
     c.ic_horizon = 2;
     let s = simulate(&three, &c, NeutralizeMode::Market);
@@ -74,8 +71,9 @@ fn one_holding_day_and_nonoverlapping_ic() {
 
 #[test]
 fn sector_beta_cancels_with_unequal_positive_legs() {
+    let signals = [vec![-3., 3., -1., 1.]];
     let s = sample(
-        &[vec![-3., 3., -1., 1.]],
+        &signals,
         vec![vec![100.; 4], vec![110., 110., 100., 100.]],
         &[0, 0, 1, 1],
     );
@@ -142,14 +140,17 @@ fn freezes_block_only_the_constrained_direction() {
 }
 #[test]
 fn iterative_cap_redistributes_and_decay_reduces_turnover() {
-    let s = sample(
-        &[vec![1., 0., 0.], vec![0., 1., 0.], vec![1., 0., 0.]],
-        vec![vec![1.; 3]; 4],
-        &[MISSING_GROUP; 3],
-    );
+    let signals = [vec![1., 0., 0.], vec![0., 1., 0.], vec![1., 0., 0.]];
+    let s = sample(&signals, vec![vec![1.; 3]; 4], &[MISSING_GROUP; 3]);
     let obs = &s.observations[0];
     let mut weights = [0.8, 0.15, 0.05];
-    truncate(&mut weights, obs, &groups(obs), NeutralizeMode::None, 0.4);
+    truncate(
+        &mut weights,
+        obs,
+        &mut GroupMeans::default(),
+        NeutralizeMode::None,
+        0.4,
+    );
     for (a, b) in weights.into_iter().zip([0.4, 0.4, 0.2]) {
         near(a, b);
     }
@@ -175,7 +176,8 @@ fn predictive_panel_matches_ic_pnl_and_year_boundaries() {
         .enumerate()
         .map(|(i, p)| p * (1. + (9 - i) as f64 * 0.02))
         .collect();
-    let s = sample(&[x, y], vec![vec![100.; 10], p1, p2], &[MISSING_GROUP; 10]);
+    let signals = [x, y];
+    let s = sample(&signals, vec![vec![100.; 10], p1, p2], &[MISSING_GROUP; 10]);
     let c = config(&s);
     let sim = simulate(&s, &c, NeutralizeMode::None);
     assert_eq!(sim.ic.len(), 2);
@@ -212,4 +214,107 @@ fn predictive_panel_matches_ic_pnl_and_year_boundaries() {
     let p = metrics::portfolio(&loss, 100., true);
     near(p.max_drawdown, 0.05);
     assert_eq!(p.max_dd_days, 2);
+}
+
+#[test]
+fn quintiles_match_sorted_buckets_and_restricted_positions_bitwise() {
+    let width = 173;
+    let date = "2024-04-08".parse().unwrap();
+    let groups = vec![0; width];
+    let mut state = Quintiles::new(width);
+    let mut series = std::array::from_fn(|_| Vec::new());
+    let mut expected = vec![vec![0.0; width]; 5];
+    let book = 1_000_003.0;
+    for t in 0..=width * 2 {
+        let count = (t * 37) % (width + 1);
+        let signal: Vec<_> = (0..width)
+            .map(|i| match (i * 31 + t) % 11 {
+                0..=3 => -0.0,
+                4..=6 => 0.0,
+                value => (value % 3) as f64 - 1.0,
+            })
+            .collect();
+        let excess: Vec<_> = (0..width)
+            .map(|i| (i as f64 - 77.0) / (t + i + 1) as f64)
+            .collect();
+        let limits: Vec<_> = (0..width)
+            .map(|i| {
+                let k = (i * 17 + t) % 23;
+                Restrictions::from_flags(k == 0, k == 1, k == 2, k == 3)
+            })
+            .collect();
+        let obs = Observation {
+            date,
+            members: (0..width).filter(|i| (i * 7 + t) % width < count).collect(),
+            signal: &signal,
+            groups: &groups,
+        };
+        state.update(&mut series, &obs, &signal, &limits, &excess, book);
+        let mut order = obs.members.clone();
+        order.sort_by(|&a, &b| signal[b].partial_cmp(&signal[a]).unwrap().then(a.cmp(&b)));
+        for (q, positions) in expected.iter_mut().enumerate() {
+            let mut target = positions.clone();
+            if count >= 5 {
+                target.fill(0.0);
+                let bucket = &order[q * count / 5..(q + 1) * count / 5];
+                for &i in bucket {
+                    target[i] = book / bucket.len() as f64;
+                }
+            }
+            let mut pnl = 0.0;
+            for i in 0..width {
+                positions[i] = execute(
+                    target[i],
+                    positions[i],
+                    limits[i],
+                    &mut ConstraintStats::default(),
+                );
+                pnl += positions[i] * excess[i];
+            }
+            assert_eq!(
+                series[q][t].to_bits(),
+                (pnl / book).to_bits(),
+                "n={count} q={q}"
+            );
+        }
+    }
+}
+
+#[test]
+fn group_means_preserve_member_order_caps_and_empty_groups() {
+    let groups = [0, 7, 0, MISSING_GROUP, 0, 65534, 7, 65534, MISSING_GROUP];
+    let signal = [1e16, 3.0, -1e16, -0.0, 1.0, 8.0, -5.0, 6.0, -0.0];
+    let caps = [false, true, false, false, true, true, false, true, false];
+    let mut obs = Observation {
+        date: "2024-04-08".parse().unwrap(),
+        members: (0..signal.len()).collect(),
+        signal: &signal,
+        groups: &groups,
+    };
+    let mut means = GroupMeans::default();
+    for capped in [None, Some(caps.as_slice())] {
+        let mut actual = signal;
+        means.demean(&obs, &mut actual, capped);
+        for i in 0..signal.len() {
+            let peers = obs
+                .members
+                .iter()
+                .copied()
+                .filter(|&j| groups[i] == groups[j]);
+            let sum = peers.clone().map(|j| signal[j]).sum::<f64>();
+            let free = peers.filter(|&j| capped.is_none_or(|v| !v[j])).count();
+            let expected = if capped.is_some_and(|v| v[i]) {
+                signal[i]
+            } else {
+                signal[i] - sum / free as f64
+            };
+            assert_eq!(actual[i].to_bits(), expected.to_bits());
+        }
+    }
+    obs.members = vec![1, 6];
+    means.compute(&obs, &signal, None);
+    assert_eq!(means.get(0), None);
+    assert_eq!(means.get(65534), None);
+    assert_eq!(means.get(MISSING_GROUP), None);
+    assert_eq!(means.get(7), Some(-1.0));
 }

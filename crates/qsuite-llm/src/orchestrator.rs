@@ -63,6 +63,12 @@ pub struct EvalBreakdownPerf {
     #[serde(default)]
     pub worker_busy_sum_ms: u64,
     #[serde(default)]
+    pub queue_wait_sum_ms: u64,
+    #[serde(default)]
+    pub queue_wait_max_ms: u64,
+    #[serde(default)]
+    pub probe_busy_sum_ms: u64,
+    #[serde(default)]
     pub tail_idle_ms: u64,
     #[serde(default)]
     pub probe_wall_ms: u64,
@@ -73,6 +79,14 @@ pub struct EvalBreakdownPerf {
     pub expr_eval_cpu_ms: u64,
     pub sample_build_cpu_ms: u64,
     pub simulate_cpu_ms: u64,
+    #[serde(default)]
+    pub weights_and_neutralize_cpu_ms: u64,
+    #[serde(default)]
+    pub ic_cpu_ms: u64,
+    #[serde(default)]
+    pub portfolio_exec_cpu_ms: u64,
+    #[serde(default)]
+    pub quantiles_cpu_ms: u64,
     pub metrics_cpu_ms: u64,
     pub panel_extract_cpu_ms: u64,
     pub top_ops: Vec<OpPerf>,
@@ -93,6 +107,10 @@ pub struct DedupBreakdownPerf {
     pub early_exits: usize,
     pub prepare_ms: u64,
     pub extract_ms: u64,
+    #[serde(default)]
+    pub extract_busy_sum_ms: u64,
+    #[serde(default)]
+    pub extract_queue_wait_sum_ms: u64,
     pub corr_ms: u64,
 }
 
@@ -211,6 +229,7 @@ struct EvalPerfAcc {
     evaluated_candidates: usize,
     probe_variants: usize,
     probe_wall_ms: u64,
+    probe_busy_sum_ms: u64,
 }
 
 impl EvalPerfAcc {
@@ -222,11 +241,14 @@ impl EvalPerfAcc {
     ) {
         if is_probe {
             self.probe_variants += timings.len();
+            self.probe_busy_sum_ms += stats.worker_busy_sum_ms;
         } else {
             self.evaluated_candidates += timings.len();
         }
         self.stats.active_workers = self.stats.active_workers.max(stats.active_workers);
         self.stats.worker_busy_sum_ms += stats.worker_busy_sum_ms;
+        self.stats.queue_wait_sum_ms += stats.queue_wait_sum_ms;
+        self.stats.queue_wait_max_ms = self.stats.queue_wait_max_ms.max(stats.queue_wait_max_ms);
         self.stats.tail_idle_ms += stats.tail_idle_ms;
         self.timings.extend(timings);
     }
@@ -239,6 +261,7 @@ impl EvalPerfAcc {
             self.probe_variants,
         );
         perf.probe_wall_ms = self.probe_wall_ms;
+        perf.probe_busy_sum_ms = self.probe_busy_sum_ms;
         perf
     }
 }
@@ -263,6 +286,8 @@ impl EvalBreakdownPerf {
         let mut result = Self {
             workers: stats.active_workers,
             worker_busy_sum_ms: stats.worker_busy_sum_ms,
+            queue_wait_sum_ms: stats.queue_wait_sum_ms,
+            queue_wait_max_ms: stats.queue_wait_max_ms,
             tail_idle_ms: stats.tail_idle_ms,
             evaluated_candidates,
             probe_variants,
@@ -270,6 +295,7 @@ impl EvalBreakdownPerf {
         };
         let mut ops = HashMap::<String, (usize, u64)>::new();
         let (mut expr, mut sample, mut sim, mut metrics) = (0, 0, 0, 0);
+        let (mut weights, mut ic, mut portfolio, mut quantiles) = (0, 0, 0, 0);
         let mut panel = std::time::Duration::ZERO;
         for candidate in candidates {
             result.sign_flips += usize::from(candidate.flipped.is_some());
@@ -284,6 +310,10 @@ impl EvalBreakdownPerf {
             for run in std::iter::once(candidate.initial).chain(candidate.flipped) {
                 expr_us += run.expr_eval.total_us;
                 sim_us += run.simulate.total_us;
+                weights += run.simulate.weights_and_neutralize_us;
+                ic += run.simulate.ic_us;
+                portfolio += run.simulate.portfolio_exec_us;
+                quantiles += run.simulate.quantiles_us;
                 sample += run.build_observations_us;
                 metrics += run.compute_metrics_us;
                 for op in run.expr_eval.op_timings {
@@ -301,6 +331,10 @@ impl EvalBreakdownPerf {
         result.expr_eval_cpu_ms = expr / 1000;
         result.sample_build_cpu_ms = sample / 1000;
         result.simulate_cpu_ms = sim / 1000;
+        result.weights_and_neutralize_cpu_ms = weights / 1000;
+        result.ic_cpu_ms = ic / 1000;
+        result.portfolio_exec_cpu_ms = portfolio / 1000;
+        result.quantiles_cpu_ms = quantiles / 1000;
         result.metrics_cpu_ms = metrics / 1000;
         result.panel_extract_cpu_ms = duration_ms(panel);
         result.top_ops = ops
@@ -1782,12 +1816,14 @@ impl MiningSession<'_> {
                     .collect();
                 let start = Instant::now();
                 let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
-                let (panels, _) = self.pool.evaluate(jobs, move |id| {
+                let (panels, stats) = self.pool.evaluate(jobs, move |id| {
                     EvalContext(&view)
                         .extract_neutralized_panel(&specs[&id], &eval)
                         .map(|p| (id, p))
                 });
                 self.perf.extract += start.elapsed();
+                self.perf.dedup.extract_busy_sum_ms += stats.worker_busy_sum_ms;
+                self.perf.dedup.extract_queue_wait_sum_ms += stats.queue_wait_sum_ms;
                 self.perf.dedup.panels_recomputed += panels.len();
                 for result in panels {
                     let (id, other) = result?;
@@ -1998,6 +2034,8 @@ mod telemetry_tests {
                 let mut initial = FactorEvalRunTiming::default();
                 initial.expr_eval.total_us = 500;
                 initial.simulate.total_us = 600;
+                initial.simulate.weights_and_neutralize_us = 250;
+                initial.simulate.ic_us = 350;
                 initial.expr_eval.op_timings = ["f", "b", "c", "d", "e", "a"]
                     .map(|op| qsuite_eval::OpTimingSummary {
                         op: op.into(),
@@ -2007,6 +2045,8 @@ mod telemetry_tests {
                     .into();
                 let mut flipped = FactorEvalRunTiming::default();
                 flipped.simulate.total_us = 500;
+                flipped.simulate.portfolio_exec_us = 250;
+                flipped.simulate.quantiles_us = 250;
                 CandidateTiming {
                     candidate_index,
                     initial,
@@ -2040,6 +2080,10 @@ mod telemetry_tests {
             ["f", "a", "b", "c", "d"]
         );
         assert_eq!((perf.top_ops[0].calls, perf.top_ops[0].cpu_ms), (4, 2));
+        assert_eq!(perf.weights_and_neutralize_cpu_ms, 1);
+        assert_eq!(perf.ic_cpu_ms, 1);
+        assert_eq!(perf.portfolio_exec_cpu_ms, 1);
+        assert_eq!(perf.quantiles_cpu_ms, 1);
         assert_eq!(
             perf.slowest_candidates
                 .iter()
@@ -2074,6 +2118,8 @@ mod telemetry_tests {
             BatchPoolStats {
                 active_workers: 2,
                 worker_busy_sum_ms: 4,
+                queue_wait_sum_ms: 3,
+                queue_wait_max_ms: 3,
                 tail_idle_ms: 1,
                 ..Default::default()
             },
@@ -2087,6 +2133,8 @@ mod telemetry_tests {
             BatchPoolStats {
                 active_workers: 4,
                 worker_busy_sum_ms: 18,
+                queue_wait_sum_ms: 12,
+                queue_wait_max_ms: 8,
                 tail_idle_ms: 6,
                 ..Default::default()
             },
@@ -2108,6 +2156,9 @@ mod telemetry_tests {
         assert_eq!(eval.evaluated_candidates, 1);
         assert_eq!(eval.probe_variants, 2);
         assert_eq!(eval.worker_busy_sum_ms, 22);
+        assert_eq!(eval.probe_busy_sum_ms, 18);
+        assert_eq!(eval.queue_wait_sum_ms, 15);
+        assert_eq!(eval.queue_wait_max_ms, 8);
         assert_eq!(eval.tail_idle_ms, 7);
         assert_eq!(eval.expr_eval_cpu_ms, 3);
         assert_eq!(

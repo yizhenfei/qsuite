@@ -1,6 +1,5 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use crate::{BoolVal, MISSING_GROUP, Op, ValueType};
-use std::collections::HashMap;
 
 pub(crate) fn rescale_adjusted(value: f64, factor: f64, value_type: ValueType) -> f64 {
     match value_type {
@@ -10,6 +9,7 @@ pub(crate) fn rescale_adjusted(value: f64, factor: f64, value_type: ValueType) -
     }
 }
 
+#[inline]
 pub(crate) fn numeric(op: Op, x: f64, y: f64, z: f64) -> f64 {
     use Op::*;
     if x.is_nan() || y.is_nan() || z.is_nan() {
@@ -62,99 +62,136 @@ pub(crate) fn logic(op: Op, x: BoolVal, y: BoolVal) -> BoolVal {
     .into()
 }
 
-fn median(sorted: &[f64]) -> f64 {
-    let n = sorted.len();
-    sorted[(n - 1) / 2].midpoint(sorted[n / 2])
-}
-pub(crate) fn cross(op: Op, input: &[f64], mask: &[bool], out: &mut [f64]) {
-    out.fill(f64::NAN);
-    let mut valid: Vec<_> = (0..out.len())
-        .filter(|&i| mask[i] && input[i].is_finite())
-        .collect();
-    let n = valid.len();
-    if n < 2 {
-        if op == Op::CsZscore && n == 1 {
-            out[valid[0]] = 0.0;
-        }
-        return;
-    }
-    match op {
-        Op::CsRank => {
-            valid.sort_unstable_by(|&i, &j| input[i].total_cmp(&input[j]));
-            let mut start = 0;
-            while start < n {
-                let mut end = start + 1;
-                while end < n && input[valid[end]] == input[valid[start]] {
-                    end += 1;
-                }
-                let rank = (start as f64).midpoint((end - 1) as f64) / (n - 1) as f64;
-                for &i in &valid[start..end] {
-                    out[i] = rank;
-                }
-                start = end;
-            }
-        }
-        Op::CsScale => {
-            let denom = valid.iter().map(|&i| input[i].abs()).sum::<f64>();
-            if denom > 1e-24 {
-                for i in valid {
-                    out[i] = input[i] / denom;
-                }
-            }
-        }
-        Op::CsZscore => {
-            let mut values: Vec<_> = valid.iter().map(|&i| input[i]).collect();
-            values.sort_unstable_by(f64::total_cmp);
-            let med = median(&values);
-            for x in &mut values {
-                *x = (*x - med).abs();
-            }
-            values.sort_unstable_by(f64::total_cmp);
-            let radius = 3.0 * 1.4826 * median(&values);
-            for &i in &valid {
-                out[i] = input[i].clamp(med - radius, med + radius);
-            }
-            let mean = valid.iter().map(|&i| out[i]).sum::<f64>() / n as f64;
-            let std = (valid.iter().map(|&i| (out[i] - mean).powi(2)).sum::<f64>()
-                / (n - 1) as f64)
-                .sqrt();
-            for i in valid {
-                out[i] = if std <= 1e-12 {
-                    0.0
-                } else {
-                    (out[i] - mean) / std
-                };
-            }
-        }
-        _ => unreachable!(),
+fn median(values: &mut [f64]) -> f64 {
+    let n = values.len();
+    let (lower, mid, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n.is_multiple_of(2) {
+        lower
+            .iter()
+            .max_by(|a, b| a.total_cmp(b))
+            .unwrap()
+            .midpoint(*mid)
+    } else {
+        mid.midpoint(*mid)
     }
 }
 
-pub(crate) fn cross_grouped_demean(input: &[f64], mask: &[bool], groups: &[u16], out: &mut [f64]) {
-    out.fill(f64::NAN);
-    let valid = (0..out.len()).filter_map(|i| {
-        let group = groups[i];
-        (mask[i] && input[i].is_finite() && group != MISSING_GROUP).then_some((i, group))
-    });
-    let mut totals = HashMap::<u16, (f64, usize)>::new();
-    for (i, g) in valid.clone() {
-        let (sum, count) = totals.entry(g).or_default();
-        *sum += input[i];
-        *count += 1;
+#[derive(Default)]
+pub(crate) struct CrossScratch {
+    valid: Vec<usize>,
+    values: Vec<f64>,
+    totals: Vec<(f64, usize)>,
+}
+
+impl CrossScratch {
+    pub(crate) fn cross(&mut self, op: Op, input: &[f64], mask: &[bool], out: &mut [f64]) {
+        debug_assert!(out.iter().all(|v| v.is_nan()));
+        let Self { valid, values, .. } = self;
+        valid.clear();
+        valid.extend((0..out.len()).filter(|&i| mask[i] && input[i].is_finite()));
+        let n = valid.len();
+        if n < 2 {
+            if op == Op::CsZscore && n == 1 {
+                out[valid[0]] = 0.0;
+            }
+            return;
+        }
+        match op {
+            Op::CsRank => {
+                valid.sort_unstable_by(|&i, &j| input[i].total_cmp(&input[j]));
+                let mut start = 0;
+                while start < n {
+                    let mut end = start + 1;
+                    while end < n && input[valid[end]] == input[valid[start]] {
+                        end += 1;
+                    }
+                    let rank = (start as f64).midpoint((end - 1) as f64) / (n - 1) as f64;
+                    for &i in &valid[start..end] {
+                        out[i] = rank;
+                    }
+                    start = end;
+                }
+            }
+            Op::CsScale => {
+                let denom = valid.iter().map(|&i| input[i].abs()).sum::<f64>();
+                if denom > 1e-24 {
+                    for &i in valid.iter() {
+                        out[i] = input[i] / denom;
+                    }
+                }
+            }
+            Op::CsZscore => {
+                values.clear();
+                values.extend(valid.iter().map(|&i| input[i]));
+                let med = median(values);
+                for x in values.iter_mut() {
+                    *x = (*x - med).abs();
+                }
+                let radius = 3.0 * 1.4826 * median(values);
+                for &i in valid.iter() {
+                    out[i] = input[i].clamp(med - radius, med + radius);
+                }
+                let mean = valid.iter().map(|&i| out[i]).sum::<f64>() / n as f64;
+                let std = (valid.iter().map(|&i| (out[i] - mean).powi(2)).sum::<f64>()
+                    / (n - 1) as f64)
+                    .sqrt();
+                for &i in valid.iter() {
+                    out[i] = if std <= 1e-12 {
+                        0.0
+                    } else {
+                        (out[i] - mean) / std
+                    };
+                }
+            }
+            _ => unreachable!(),
+        }
     }
-    for (i, g) in valid {
-        let (sum, count) = totals[&g];
-        out[i] = if count < 2 {
-            0.0
-        } else {
-            input[i] - sum / count as f64
-        };
+
+    pub(crate) fn grouped_demean(
+        &mut self,
+        input: &[f64],
+        mask: &[bool],
+        groups: &[u16],
+        out: &mut [f64],
+    ) {
+        debug_assert!(out.iter().all(|v| v.is_nan()));
+        let Self { valid, totals, .. } = self;
+        totals.clear();
+        valid.clear();
+        for i in 0..out.len() {
+            if !mask[i] || !input[i].is_finite() || groups[i] == MISSING_GROUP {
+                continue;
+            }
+            let g = usize::from(groups[i]);
+            if g >= totals.len() {
+                totals.resize(g + 1, (0.0, 0));
+            }
+            let (sum, count) = &mut totals[g];
+            *sum += input[i];
+            *count += 1;
+            valid.push(i);
+        }
+        for (sum, count) in totals.iter_mut() {
+            if *count >= 2 {
+                *sum /= *count as f64;
+            }
+        }
+        for &i in valid.iter() {
+            let (mean, count) = totals[usize::from(groups[i])];
+            out[i] = if count < 2 { 0.0 } else { input[i] - mean };
+        }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    fn cross(op: Op, input: &[f64], mask: &[bool], out: &mut [f64]) {
+        out.fill(f64::NAN);
+        CrossScratch::default().cross(op, input, mask, out);
+    }
+
     #[test]
     fn domains_missing_and_boolean_logic() {
         use BoolVal::*;
@@ -201,5 +238,56 @@ pub(crate) mod tests {
         );
         assert_eq!(out[0], 0.);
         assert!(out[1..].iter().all(|x| x.is_nan()));
+    }
+
+    #[test]
+    fn cross_section_medians_preserve_midpoint_rounding() {
+        for mut row in [
+            vec![-0.0, 0.0],
+            vec![f64::MAX, f64::MAX],
+            vec![-f64::MAX, f64::MAX],
+            vec![f64::from_bits(1), f64::from_bits(2), f64::from_bits(3)],
+            (0..109).map(|n| ((n * 29) % 31) as f64).collect(),
+            (0..1024).map(|n| ((n * 47) % 257) as f64).collect(),
+        ] {
+            let mut sorted = row.clone();
+            sorted.sort_unstable_by(f64::total_cmp);
+            let n = row.len();
+            let expected = sorted[(n - 1) / 2].midpoint(sorted[n / 2]);
+            assert_eq!(median(&mut row).to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn sparse_groups_and_mask_changes_do_not_leak_between_rows() {
+        let groups = [65534, 0, 65534, 1, 0, MISSING_GROUP, 65534, 0];
+        let input = [1e16, 1.0, -1e16, -0.0, 2.0, 5.0, 1.0, f64::NAN];
+        let mut scratch = CrossScratch::default();
+        for mask in [
+            [true; 8],
+            [false; 8],
+            [false, true, false, true, false, true, true, true],
+        ] {
+            let mut out = [f64::NAN; 8];
+            scratch.grouped_demean(&input, &mask, &groups, &mut out);
+            for i in 0..input.len() {
+                let peers: Vec<_> = (0..input.len())
+                    .filter(|&j| {
+                        groups[j] != MISSING_GROUP
+                            && mask[j]
+                            && input[j].is_finite()
+                            && groups[j] == groups[i]
+                    })
+                    .collect();
+                let expected = if !peers.contains(&i) {
+                    f64::NAN
+                } else if peers.len() == 1 {
+                    0.0
+                } else {
+                    input[i] - peers.iter().fold(0.0, |sum, &j| sum + input[j]) / peers.len() as f64
+                };
+                assert_eq!(out[i].to_bits(), expected.to_bits());
+            }
+        }
     }
 }

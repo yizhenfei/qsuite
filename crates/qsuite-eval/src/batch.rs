@@ -60,6 +60,8 @@ pub struct BatchPoolStats {
     pub active_workers: usize,
     pub wall_ms: u64,
     pub worker_busy_sum_ms: u64,
+    pub queue_wait_sum_ms: u64,
+    pub queue_wait_max_ms: u64,
     pub tail_idle_ms: u64,
 }
 
@@ -141,7 +143,7 @@ impl ComputePool {
                 Box::new(move || {
                     let start = Instant::now();
                     let result = catch_unwind(AssertUnwindSafe(move || evaluate(job)));
-                    let _ = tx.send((index, result, start.elapsed()));
+                    let _ = tx.send((index, result, start, start.elapsed()));
                 }) as Work
             })
             .collect();
@@ -151,8 +153,13 @@ impl ComputePool {
         self.shared.queue.lock().unwrap().batches.push_back(batch);
         self.shared.ready.notify_all();
         let mut busy = Duration::ZERO;
+        let mut queue_wait = Duration::ZERO;
+        let mut max_wait = Duration::ZERO;
         let mut results = Vec::with_capacity(count);
-        for (index, result, elapsed) in rx {
+        for (index, result, started, elapsed) in rx {
+            let wait = started.saturating_duration_since(start);
+            queue_wait += wait;
+            max_wait = max_wait.max(wait);
             busy += elapsed;
             results.push((index, result));
         }
@@ -174,6 +181,8 @@ impl ComputePool {
                 active_workers,
                 wall_ms,
                 worker_busy_sum_ms,
+                queue_wait_sum_ms: queue_wait.as_millis() as u64,
+                queue_wait_max_ms: max_wait.as_millis() as u64,
                 tail_idle_ms,
             },
         )
@@ -224,6 +233,8 @@ mod batch_tests {
         let ids: HashSet<_> = threads.into_iter().collect();
         assert_eq!(ids.len(), 2);
         assert_eq!(stats.active_workers, 2);
+        assert!(stats.queue_wait_max_ms <= stats.wall_ms);
+        assert!(stats.queue_wait_sum_ms >= stats.queue_wait_max_ms);
         assert_eq!(
             stats.tail_idle_ms,
             stats

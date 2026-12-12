@@ -86,22 +86,53 @@ fn std(x: &[f64], avg: f64) -> Option<f64> {
         .then(|| (x.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / (x.len() - 1) as f64).sqrt())
 }
 pub(crate) fn ranks(x: &[f64]) -> Vec<f64> {
-    let mut order: Vec<_> = (0..x.len()).collect();
-    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
-    let mut r = vec![0.0; x.len()];
+    let mut result = Vec::new();
+    rank_into(x, &mut Vec::new(), &mut result);
+    result
+}
+
+fn rank_into(x: &[f64], order: &mut Vec<usize>, result: &mut Vec<f64>) {
+    order.clear();
+    order.extend(0..x.len());
+    let by_value = |&a: &usize, &b: &usize| x[a].total_cmp(&x[b]);
+    if x.iter().any(|v| v.is_nan()) {
+        order.sort_by(by_value);
+    } else {
+        order.sort_unstable_by(by_value);
+    }
+    result.resize(x.len(), 0.0);
     let mut start = 0;
     while start < x.len() {
         let mut end = start + 1;
         while end < x.len() && x[order[end]] == x[order[start]] {
             end += 1;
         }
+        let rank = (start + end - 1) as f64 / (2.0 * (x.len() - 1) as f64);
         for &i in &order[start..end] {
-            r[i] = (start + end - 1) as f64 / (2.0 * (x.len() - 1) as f64);
+            result[i] = rank;
         }
         start = end;
     }
-    r
 }
+
+#[derive(Default)]
+pub(crate) struct RankCorrelation {
+    order: Vec<usize>,
+    x_ranks: Vec<f64>,
+    y_ranks: Vec<f64>,
+}
+
+impl RankCorrelation {
+    pub(crate) fn correlation_and_x_median(&mut self, x: &[f64], y: &[f64]) -> (f64, f64) {
+        let n = x.len();
+        debug_assert!(n >= 2 && n == y.len());
+        rank_into(x, &mut self.order, &mut self.x_ranks);
+        let median = (x[self.order[(n - 1) / 2]] + x[self.order[n / 2]]) / 2.0;
+        rank_into(y, &mut self.order, &mut self.y_ranks);
+        (pearson(&self.x_ranks, &self.y_ranks), median)
+    }
+}
+
 pub(crate) fn pearson(x: &[f64], y: &[f64]) -> f64 {
     let (mx, my) = (mean(x), mean(y));
     let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
@@ -119,44 +150,71 @@ pub(crate) fn pearson(x: &[f64], y: &[f64]) -> f64 {
         (xy / denom).clamp(-1.0, 1.0)
     }
 }
-fn median(mut x: Vec<f64>) -> f64 {
-    x.sort_by(f64::total_cmp);
-    (x[(x.len() - 1) / 2] + x[x.len() / 2]) / 2.0
+fn median(x: &mut [f64]) -> f64 {
+    let n = x.len();
+    let (lower, mid, _) = x.select_nth_unstable_by(n / 2, f64::total_cmp);
+    let left = if n.is_multiple_of(2) {
+        *lower.iter().max_by(|a, b| a.total_cmp(b)).unwrap()
+    } else {
+        *mid
+    };
+    (left + *mid) / 2.0
 }
-pub(crate) fn ic_period(
-    sample: &Sample<'_>,
-    t: usize,
-    h: usize,
-    obs: &Observation<'_>,
-    alpha: &[f64],
-) -> Option<IcPeriodRow> {
-    let (mut x, y): (Vec<_>, Vec<_>) = obs
-        .members
-        .iter()
-        .filter_map(|&i| {
+
+#[derive(Default)]
+pub(crate) struct IcWorkspace {
+    x: Vec<f64>,
+    y: Vec<f64>,
+    deviations: Vec<f64>,
+    ranks: RankCorrelation,
+}
+
+impl IcWorkspace {
+    pub(crate) fn period(
+        &mut self,
+        sample: &Sample<'_>,
+        t: usize,
+        h: usize,
+        obs: &Observation<'_>,
+        alpha: &[f64],
+    ) -> Option<IcPeriodRow> {
+        let Self {
+            x,
+            y,
+            deviations,
+            ranks,
+        } = self;
+        x.clear();
+        y.clear();
+        for &i in &obs.members {
             let f = sample.limits[t][i];
             if f.up() || f.suspended() || f.delisted() {
-                return None;
+                continue;
             }
-            period_return(sample.price(t, i), sample.price(t + h, i)).map(|v| (alpha[i], v))
+            if let Some(v) = period_return(sample.price(t, i), sample.price(t + h, i)) {
+                x.push(alpha[i]);
+                y.push(v);
+            }
+        }
+        if x.len() < 10 {
+            return None;
+        }
+        let (rank_ic, mid) = ranks.correlation_and_x_median(x, y);
+        deviations.clear();
+        deviations.extend(x.iter().map(|v| (v - mid).abs()));
+        let bound = 3.0 * 1.4826 * median(deviations);
+        for v in x.iter_mut() {
+            *v = v.clamp(mid - bound, mid + bound);
+        }
+        Some(IcPeriodRow {
+            obs_date: obs.date,
+            sample_count: x.len(),
+            ic: pearson(x, y),
+            rank_ic,
         })
-        .unzip();
-    if x.len() < 10 {
-        return None;
     }
-    let rank_ic = pearson(&ranks(&x), &ranks(&y));
-    let mid = median(x.clone());
-    let bound = 3.0 * 1.4826 * median(x.iter().map(|v| (v - mid).abs()).collect());
-    for v in &mut x {
-        *v = v.clamp(mid - bound, mid + bound);
-    }
-    Some(IcPeriodRow {
-        obs_date: obs.date,
-        sample_count: x.len(),
-        ic: pearson(&x, &y),
-        rank_ic,
-    })
 }
+
 pub(crate) fn ic_summary(x: Vec<f64>, h: usize) -> IcSummary {
     let periods = x.len();
     let avg = (periods > 0).then(|| mean(&x));
@@ -245,5 +303,53 @@ pub(crate) fn quantiles(series: [Vec<f64>; 5]) -> QuantileSummary {
         buckets,
         top_bottom_spread_ann: returns[0] - returns[4],
         monotonicity_corr: Some(pearson(&ranks(&returns), &[1.0, 0.75, 0.5, 0.25, 0.0])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranks_and_medians_match_stable_sort_across_reused_rows() {
+        let mut correlation = RankCorrelation::default();
+        let cases = [
+            -0.0,
+            0.0,
+            0.0,
+            -1e-290,
+            2.0,
+            2.0,
+            1.0,
+            f64::MAX,
+            -f64::MAX,
+            f64::NAN,
+            f64::NAN,
+        ];
+        for n in [1007, 10, 2, 3, 11, 129, 20, 8, 7, 4] {
+            let x: Vec<_> = (0..n).map(|i| cases[i % cases.len()]).collect();
+            let mut order: Vec<_> = (0..n).collect();
+            order.sort_by(|&i, &j| x[i].total_cmp(&x[j]));
+            let left = x[order[(n - 1) / 2]];
+            let right = x[order[n / 2]];
+            let expected = ((left + right) / 2.0).to_bits();
+            assert_eq!(median(&mut x.clone()).to_bits(), expected);
+            let y: Vec<_> = (0..n).map(|i| i as f64).collect();
+            let (_, mid) = correlation.correlation_and_x_median(&x, &y);
+            assert_eq!(mid.to_bits(), expected);
+            for (pos, &i) in order.iter().enumerate() {
+                let lo = order[..pos]
+                    .iter()
+                    .rev()
+                    .take_while(|&&j| x[i] == x[j])
+                    .count();
+                let hi = order[pos + 1..]
+                    .iter()
+                    .take_while(|&&j| x[i] == x[j])
+                    .count();
+                let rank = (pos - lo + pos + hi) as f64 / (2.0 * (n - 1) as f64);
+                assert_eq!(correlation.x_ranks[i].to_bits(), rank.to_bits());
+            }
+        }
     }
 }

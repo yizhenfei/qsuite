@@ -303,7 +303,6 @@ impl EvalContext<'_> {
         let stage = Instant::now();
         let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
         let build_observations_us = dur_us(stage.elapsed());
-        drop(values);
         let (report, simulate, compute_metrics_us) =
             self.evaluate_sample_for_spec(effective, checked, config, &sample);
         Ok((

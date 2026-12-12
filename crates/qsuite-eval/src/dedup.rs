@@ -2,9 +2,9 @@
 
 use crate::{
     EvalConfig, EvalContext, EvalError, NeutralizeMode,
-    metrics::{pearson, ranks},
+    metrics::{RankCorrelation, ranks},
     prepare_factor,
-    sim::{demean, groups},
+    sim::GroupMeans,
 };
 use qsuite_core::TradeDate;
 use qsuite_factor::FactorSpec;
@@ -351,6 +351,7 @@ pub fn exact_rank_corr(
         ));
     }
     let (mut sum, mut overlap_days, mut overlap_securities) = (0.0, 0, 0);
+    let mut correlation = RankCorrelation::default();
     let (mut x, mut y) = (Vec::new(), Vec::new());
     for day in 0..a.day_count() {
         let (a_row, a_values) = a.row(day);
@@ -371,7 +372,7 @@ pub fn exact_rank_corr(
             }
         }
         if x.len() >= 2 {
-            sum += pearson(&ranks(&x), &ranks(&y));
+            sum += correlation.correlation_and_x_median(&x, &y).0;
             overlap_days += 1;
             overlap_securities += x.len();
         }
@@ -455,7 +456,6 @@ impl EvalContext<'_> {
         let (_, checked) = prepare_factor(spec, config)?;
         let (values, _) = self.evaluate_factor_signal(&checked)?;
         let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
-        drop(values);
         Ok(self.neutralized_panel_from_sample(sample))
     }
 
@@ -475,24 +475,28 @@ impl EvalContext<'_> {
         sample: crate::universe::Sample<'_>,
     ) -> NeutralizedPanel {
         let security_count = self.security_count();
-        let uncapped = vec![false; security_count];
+        let mut means = GroupMeans::default();
         let days = sample.observations.len() - sample.first;
         let mut panel = NeutralizedPanel::empty(Vec::with_capacity(days), security_count, 0.0);
+        let observations = &sample.observations[sample.first..];
+        let cells = observations.iter().map(|obs| obs.members.len()).sum();
+        panel.cols.reserve_exact(cells);
+        panel.values.reserve_exact(cells);
         let mut coverage = 0.0;
-        for (day, mut obs) in sample
-            .observations
-            .into_iter()
-            .enumerate()
-            .skip(sample.first)
-        {
-            if self.mode() != NeutralizeMode::None {
-                let groups = groups(&obs);
-                demean(&mut obs.signal, &groups, &uncapped);
-            }
+        for (offset, obs) in observations.iter().enumerate() {
             panel.dates.push(obs.date);
-            let mask_count = self.observation_mask_count(day).max(1);
+            let mask_count = self.observation_mask_count(sample.first + offset).max(1);
             coverage += obs.members.len() as f64 / mask_count as f64;
-            panel.push_row(obs.members.into_iter().map(|i| (i, obs.signal[i])));
+            if self.mode() == NeutralizeMode::None {
+                panel.push_row(obs.members.iter().map(|&i| (i, obs.signal[i])));
+            } else {
+                means.compute(obs, obs.signal, None);
+                panel.push_row(
+                    obs.members
+                        .iter()
+                        .map(|&i| (i, obs.signal[i] - means.get(obs.groups[i]).unwrap())),
+                );
+            }
         }
         panel.coverage_ratio = (coverage / days.max(1) as f64).clamp(0.0, 1.0);
         panel.compact();

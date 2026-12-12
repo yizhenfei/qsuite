@@ -359,9 +359,14 @@ pub(crate) fn rolling_panel(
                 },
             ));
         }
-        TsRank | TsRegBetaIf => {
-            let mut valid = vec![0u32; rows + 1];
-            tiles(&mut |lane, dst| lane.scan(op, d, &mut valid, dst));
+        TsRank => {
+            let mut valid = vec![0usize; rows + 1];
+            tiles(&mut |lane, dst| lane.rank(d, &mut valid, dst));
+        }
+        TsRegBetaIf => {
+            let mut valid = vec![0usize; rows + 1];
+            let mut samples = Vec::with_capacity(rows);
+            tiles(&mut |lane, dst| lane.regression(d, &mut valid, &mut samples, dst));
         }
         _ => unreachable!(),
     }
@@ -507,31 +512,42 @@ impl Moments {
 }
 
 impl Lane<'_> {
-    fn scan(&self, op: Op, d: usize, valid: &mut [u32], out: &mut [f64]) {
-        let rank = op == Op::TsRank;
-        let min = if rank { (3 * d).div_ceil(5) } else { 2 };
+    fn rank(&self, d: usize, valid: &mut [usize], out: &mut [f64]) {
+        let min = (3 * d).div_ceil(5);
         for (k, &v) in self.x.iter().enumerate() {
-            let ok =
-                v.is_finite() && (rank || (self.cond[k] == BoolVal::True && self.y[k].is_finite()));
-            valid[k + 1] = valid[k] + u32::from(ok);
+            valid[k + 1] = valid[k] + usize::from(v.is_finite());
         }
         out.fill(f64::NAN);
         for (t, dst) in out.iter_mut().enumerate().skip(d - 1) {
-            let today = self.x[t];
-            if !today.is_finite() {
-                continue;
-            }
             let start = t + 1 - d;
-            let n = (valid[t + 1] - valid[start]) as usize;
-            if n < min {
-                continue;
+            let n = valid[t + 1] - valid[start];
+            if self.x[t].is_finite() && n >= min {
+                *dst = rank_window(&self.x[start..=t], self.x[t], n);
             }
-            let first = &self.x[start..=t];
-            *dst = if rank {
-                rank_window(first, today, n)
-            } else {
-                beta_window(first, &self.y[start..=t], &self.cond[start..=t], n)
-            };
+        }
+    }
+
+    fn regression(
+        &self,
+        d: usize,
+        valid: &mut [usize],
+        samples: &mut Vec<(f64, f64)>,
+        out: &mut [f64],
+    ) {
+        samples.clear();
+        for (k, &response) in self.x.iter().enumerate() {
+            let predictor = self.y[k];
+            if self.cond[k] == BoolVal::True && response.is_finite() && predictor.is_finite() {
+                samples.push((predictor, response));
+            }
+            valid[k + 1] = samples.len();
+        }
+        out.fill(f64::NAN);
+        for (t, dst) in out.iter_mut().enumerate().skip(d - 1) {
+            let range = valid[t + 1 - d]..valid[t + 1];
+            if self.x[t].is_finite() && range.len() >= 2 {
+                *dst = beta_window(&samples[range]);
+            }
         }
     }
 }
@@ -557,16 +573,14 @@ fn rank_window(x: &[f64], today: f64, n: usize) -> f64 {
     (less as f64 + 0.5 * (equal - 1) as f64) / (n - 1) as f64
 }
 
-fn beta_window(y: &[f64], x: &[f64], cond: &[BoolVal], n: usize) -> f64 {
-    let samples = x.iter().zip(y).zip(cond).filter_map(|((&x, &y), &c)| {
-        (c == BoolVal::True && x.is_finite() && y.is_finite()).then_some((x, y))
-    });
-    let (bx, by) = samples.clone().next().unwrap();
+fn beta_window(samples: &[(f64, f64)]) -> f64 {
+    let (bx, by) = samples[0];
     let (sx, sy) = samples
-        .clone()
-        .fold((0., 0.), |(sx, sy), (x, y)| (sx + (x - bx), sy + (y - by)));
-    let (mx, my) = (sx / n as f64, sy / n as f64);
-    let (xx, xy) = samples.fold((0., 0.), |(xx, xy), (x, y)| {
+        .iter()
+        .fold((0., 0.), |(sx, sy), &(x, y)| (sx + (x - bx), sy + (y - by)));
+    let n = samples.len() as f64;
+    let (mx, my) = (sx / n, sy / n);
+    let (xx, xy) = samples.iter().fold((0., 0.), |(xx, xy), &(x, y)| {
         let (dx, dy) = (x - bx - mx, y - by - my);
         (xx + dx * dx, xy + dx * dy)
     });
