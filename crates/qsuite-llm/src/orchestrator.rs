@@ -1,16 +1,17 @@
 use crate::*;
 use qsuite_data_engine::{DataEngine, DataView};
 use qsuite_eval::{
-    BatchPoolStats, ComputePool, DedupPanelCache, EvalBatch, EvalConfig, EvalContext,
-    FactorEvalReport, FactorEvalRunTiming, FactorFingerprint, FingerprintConfig, NeutralizedPanel,
-    PrepareStats, PreparedFingerprint, default_compute_threads, exact_rank_corr, screen_prepared,
+    BatchPoolStats, ComputePool, DedupPanelCache, DedupRankPanel, EvalBatch, EvalConfig,
+    EvalContext, FactorEvalReport, FactorEvalRunTiming, FactorFingerprint, FingerprintConfig,
+    NeutralizedPanel, PrepareStats, PreparedFingerprint, RecomputedPanelSource,
+    default_compute_threads, screen_prepared,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 fn write_guard(lock: Option<&Mutex<()>>) -> Option<MutexGuard<'_, ()>> {
@@ -131,6 +132,12 @@ pub struct DedupBreakdownPerf {
     pub historical_fingerprints: usize,
     #[serde(default)]
     pub panel_cache_hits: usize,
+    #[serde(default)]
+    pub panels_reused: usize,
+    #[serde(default)]
+    pub rank_panel_raw_bytes: u64,
+    #[serde(default)]
+    pub rank_panel_stored_bytes: u64,
     #[serde(default)]
     pub dedup_panel_cache_entries: usize,
     #[serde(default)]
@@ -598,11 +605,11 @@ impl RoundPerf {
     fn correlation(
         &mut self,
         id: i64,
-        panel: &NeutralizedPanel,
-        other: &NeutralizedPanel,
+        panel: &CandidatePanel,
+        other: &DedupRankPanel,
     ) -> Result<f64, LlmError> {
         let start = Instant::now();
-        let corr = exact_rank_corr(id, panel, other)?.abs_mean_rank_corr;
+        let corr = panel.ranks().correlate(id, other)?.abs_mean_rank_corr;
         self.corr += start.elapsed();
         Ok(corr)
     }
@@ -617,7 +624,7 @@ struct MiningSession<'a> {
     fp: FingerprintConfig,
     context: Option<(usize, String, String)>,
     fingerprints: Vec<(i64, Arc<PreparedFingerprint>)>,
-    round_panels: HashMap<i64, Arc<NeutralizedPanel>>,
+    round_panels: HashMap<i64, DedupRankPanel>,
     round_fields: FieldSet,
     accepted: Vec<FactorRecord>,
     hashes: HashMap<String, (i64, FactorStatus)>,
@@ -665,10 +672,32 @@ impl RejectedCandidate {
     }
 }
 
+struct CandidatePanel {
+    raw: Arc<NeutralizedPanel>,
+    ranked: OnceLock<DedupRankPanel>,
+}
+impl CandidatePanel {
+    fn new(panel: NeutralizedPanel) -> Self {
+        Self {
+            raw: Arc::new(panel),
+            ranked: OnceLock::new(),
+        }
+    }
+    fn ranks(&self) -> &DedupRankPanel {
+        self.ranked
+            .get_or_init(|| DedupRankPanel::new(self.raw.clone()))
+    }
+    fn into_ranks(self) -> DedupRankPanel {
+        self.ranked
+            .into_inner()
+            .unwrap_or_else(|| DedupRankPanel::new(self.raw))
+    }
+}
+
 type QualityEvaluation = (
     FactorEvalReport,
     QualityVerdict,
-    Option<(Arc<NeutralizedPanel>, FactorFingerprint)>,
+    Option<(CandidatePanel, FactorFingerprint)>,
 );
 
 struct PendingCandidate {
@@ -1306,6 +1335,8 @@ impl<'a> MineOrchestrator<'a> {
             })?.portfolio;
             should_replace_existing(&report, old.fitness, old.two_sided_turnover, dedup_gate)
         } else { false };
+        let panel_and_fp = panel_and_fp.filter(|_| conflict.is_none() || replace)
+            .map(|(panel, fp)| timed(&mut timing.dedup_ms, || (panel.into_ranks(), fp)));
         let description = (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
         let guard = write_guard(self.write_lock);
         let created = match store.create_factor(CreateFactorInput {
@@ -1322,7 +1353,7 @@ impl<'a> MineOrchestrator<'a> {
         };
         let id = created.id;
         store.save_factor_eval(&id.to_string(), &report)?;
-        let (outcome, detail, feedback) = if let Some((panel, fp)) = panel_and_fp.filter(|_| conflict.is_none() || replace) {
+        let (outcome, detail, feedback) = if let Some((panel, fp)) = panel_and_fp {
             timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
             let accepted = accept_factor(store, id, candidate.name.as_deref())?;
             if let Some((old, _, _)) = &conflict {
@@ -1338,7 +1369,7 @@ impl<'a> MineOrchestrator<'a> {
             }
             let (warmup, _, panel_scope) = session.context.as_mut().expect("loaded context");
             *warmup = (*warmup).max(checked.warmup_days);
-            session.panel_cache.insert(panel_scope, id, Arc::clone(&panel));
+            session.panel_cache.insert(panel_scope, id, panel.clone(), None);
             session.round_ids.insert(id);
             session.accepted.push(accepted);
             session.fingerprints.push((id, session.panel_cache.share_fingerprint(id, fp).0));
@@ -1480,7 +1511,7 @@ impl MineOrchestrator<'_> {
             )?;
             timing.panel_extract = start.elapsed();
             let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
-            Some((Arc::new(panel), fingerprint))
+            Some((CandidatePanel::new(panel), fingerprint))
         } else {
             None
         };
@@ -1843,7 +1874,7 @@ impl MiningSession<'_> {
                 let panel = eval.extract_neutralized_panel(&candidate.spec, &self.eval)?;
                 let fp = eval.fingerprint_from_panel(&panel, &self.eval, &self.fp);
                 if let Some(Ok((_, _, slot))) = &mut candidate.evaluation {
-                    *slot = Some((Arc::new(panel), fp));
+                    *slot = Some((CandidatePanel::new(panel), fp));
                 }
             }
         }
@@ -1938,30 +1969,66 @@ impl MiningSession<'_> {
             &mut self.perf.engine,
             PreparePhase::Dedup,
         )?;
+        let sources: HashMap<_, _> = self
+            .accepted
+            .iter()
+            .filter(|r| needed.contains(&r.id))
+            .filter_map(|r| {
+                Some((
+                    r.id,
+                    RecomputedPanelSource::new(data.manifest_id()?, &ctx, &r.expr_toml),
+                ))
+            })
+            .collect();
         let workers = self.pool.num_threads();
         let specs = Arc::new(specs);
         for (panel, missing, conflicts) in plans {
             for chunk in missing.chunks(workers) {
-                let jobs = chunk
-                    .iter()
-                    .copied()
-                    .filter(|id| !self.round_panels.contains_key(id))
-                    .collect();
+                let mut results = HashMap::new();
+                let mut jobs = Vec::new();
+                for &id in chunk {
+                    if self.round_panels.contains_key(&id)
+                        || results.contains_key(&id)
+                        || jobs.contains(&id)
+                    {
+                        continue;
+                    }
+                    if let Some(hit) = sources
+                        .get(&id)
+                        .and_then(|origin| self.panel_cache.reusable(panel_scope, id, origin))
+                    {
+                        results.insert(id, Ok(hit));
+                    } else {
+                        jobs.push(id);
+                    }
+                }
+                self.perf.dedup.panels_reused += results.len();
                 let start = Instant::now();
                 let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
                 let (panels, stats) = self.pool.evaluate(jobs, move |id| {
-                    EvalContext(&view)
+                    let result = EvalContext(&view)
                         .extract_neutralized_panel(&specs[&id], &eval)
-                        .map(|p| (id, p))
+                        .map(|p| DedupRankPanel::new(Arc::new(p)));
+                    (id, result)
                 });
                 self.perf.extract += start.elapsed();
                 self.perf.dedup.extract_busy_sum_ms += stats.worker_busy_sum_ms;
                 self.perf.dedup.extract_queue_wait_sum_ms += stats.queue_wait_sum_ms;
                 self.perf.dedup.panels_recomputed += panels.len();
-                for result in panels {
-                    let (id, other) = result?;
-                    let other = Arc::new(other);
-                    self.panel_cache.insert(panel_scope, id, Arc::clone(&other));
+                results.extend(panels);
+                for &id in chunk {
+                    if self.round_panels.contains_key(&id) {
+                        continue;
+                    }
+                    let other = results.remove(&id).expect("scheduled panel")?;
+                    self.perf.dedup.rank_panel_raw_bytes += other.raw_bytes() as u64;
+                    self.perf.dedup.rank_panel_stored_bytes += other.heap_bytes() as u64;
+                    self.panel_cache.insert(
+                        panel_scope,
+                        id,
+                        other.clone(),
+                        sources.get(&id).cloned(),
+                    );
                     self.round_panels.insert(id, other);
                 }
                 for &id in chunk {

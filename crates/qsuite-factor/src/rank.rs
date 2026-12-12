@@ -10,22 +10,63 @@ pub struct RankSorter {
     scratch: Vec<u64>,
 }
 
+struct Magnitudes {
+    min: u64,
+    max: u64,
+}
+
+impl Magnitudes {
+    fn new() -> Self {
+        Self {
+            min: u64::MAX,
+            max: 0,
+        }
+    }
+
+    fn include(&mut self, value: f64) {
+        let bits = value.abs().to_bits();
+        if bits != 0 {
+            self.min = self.min.min(bits);
+        }
+        self.max = self.max.max(bits);
+    }
+}
+
 impl RankSorter {
     pub fn sort(&mut self, values: &[f64], indices: &mut [usize]) {
+        self.sort_with_bounds(values, indices, None);
+    }
+
+    pub(crate) fn sort_masked(&mut self, values: &[f64], mask: &[bool], indices: &mut Vec<usize>) {
+        indices.clear();
+        let mut bounds = Magnitudes::new();
+        for (i, (&value, &present)) in values.iter().zip(mask).enumerate() {
+            if present && value.is_finite() {
+                indices.push(i);
+                bounds.include(value);
+            }
+        }
+        self.sort_with_bounds(values, indices, Some(bounds));
+    }
+
+    fn sort_with_bounds(
+        &mut self,
+        values: &[f64],
+        indices: &mut [usize],
+        bounds: Option<Magnitudes>,
+    ) {
         let by_value = |&i: &usize, &j: &usize| values[i].total_cmp(&values[j]);
         if indices.len() < 256 || indices.len().max(values.len()) > u32::MAX as usize {
             indices.sort_by(by_value);
             return;
         }
-        let mut min = u64::MAX;
-        let mut max = 0;
-        for &i in indices.iter() {
-            let bits = values[i].abs().to_bits();
-            if bits != 0 {
-                min = min.min(bits);
+        let Magnitudes { min, max } = bounds.unwrap_or_else(|| {
+            let mut range = Magnitudes::new();
+            for &i in indices.iter() {
+                range.include(values[i]);
             }
-            max = max.max(bits);
-        }
+            range
+        });
         // Pack sign + top 19 bits of magnitude spread into a 20-bit key that preserves f64::total_cmp.
         let shift =
             (u64::BITS - max.saturating_sub(min).leading_zeros()).saturating_sub(MAGNITUDE_BITS);
@@ -68,19 +109,25 @@ impl RankSorter {
         for (idx, &entry) in indices.iter_mut().zip(&self.entries) {
             *idx = entry as u32 as usize;
         }
-        let mut start = 0;
-        for bucket in self.entries.chunk_by(|a, b| a >> 32 == b >> 32) {
-            let end = start + bucket.len();
-            match &mut indices[start..end] {
-                [_] => {}
-                [a, b] => {
-                    if by_value(a, b) == Ordering::Greater {
-                        std::mem::swap(a, b);
-                    }
-                }
-                run => run.sort_by(by_value),
+        let mut end = 1;
+        while end < indices.len() {
+            let prefix = self.entries[end - 1] >> 32;
+            if prefix != self.entries[end] >> 32 {
+                end += 1;
+                continue;
             }
-            start = end;
+            let start = end - 1;
+            end += 1;
+            while end < indices.len() && self.entries[end] >> 32 == prefix {
+                end += 1;
+            }
+            if end == start + 2 {
+                if by_value(&indices[start], &indices[start + 1]) == Ordering::Greater {
+                    indices.swap(start, start + 1);
+                }
+            } else {
+                indices[start..end].sort_by(by_value);
+            }
         }
     }
 }
@@ -136,6 +183,11 @@ mod tests {
                 expected.sort_by(|&i, &j| data[i].total_cmp(&data[j]));
                 sorter.sort(&data, &mut actual);
                 assert_eq!(actual, expected, "n={n} dist={dist}");
+                let mask: Vec<_> = (0..n).map(|i| (i + dist) % 5 != 1).collect();
+                expected.retain(|&i| mask[i] && data[i].is_finite());
+                expected.sort_by(|&i, &j| data[i].total_cmp(&data[j]).then(i.cmp(&j)));
+                sorter.sort_masked(&data, &mask, &mut actual);
+                assert_eq!(actual, expected, "masked n={n} dist={dist}");
             }
         }
     }

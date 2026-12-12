@@ -88,8 +88,13 @@ impl CrossScratch {
     pub(crate) fn cross(&mut self, op: Op, input: &[f64], mask: &[bool], out: &mut [f64]) {
         debug_assert!(out.iter().all(|v| v.is_nan()));
         let Self { valid, values, .. } = self;
-        valid.clear();
-        valid.extend((0..out.len()).filter(|&i| mask[i] && input[i].is_finite()));
+        if op == Op::CsRank {
+            self.sorter
+                .sort_masked(&input[..out.len()], &mask[..out.len()], valid);
+        } else {
+            valid.clear();
+            valid.extend((0..out.len()).filter(|&i| mask[i] && input[i].is_finite()));
+        }
         let n = valid.len();
         if n < 2 {
             if op == Op::CsZscore && n == 1 {
@@ -99,14 +104,20 @@ impl CrossScratch {
         }
         match op {
             Op::CsRank => {
-                self.sorter.sort(input, valid);
+                let denominator = (n - 1) as f64;
                 let mut start = 0;
                 while start < n {
-                    let mut end = start + 1;
-                    while end < n && input[valid[end]] == input[valid[start]] {
+                    let i = valid[start];
+                    if start + 1 == n || input[valid[start + 1]] != input[i] {
+                        out[i] = start as f64 / denominator;
+                        start += 1;
+                        continue;
+                    }
+                    let mut end = start + 2;
+                    while end < n && input[valid[end]] == input[i] {
                         end += 1;
                     }
-                    let rank = (start as f64).midpoint((end - 1) as f64) / (n - 1) as f64;
+                    let rank = (start as f64).midpoint((end - 1) as f64) / denominator;
                     for &i in &valid[start..end] {
                         out[i] = rank;
                     }
@@ -214,6 +225,49 @@ pub(crate) mod tests {
         assert_eq!(logic(And, Missing, False), Missing);
         assert_eq!(logic(Not, Missing, False), Missing);
     }
+    #[test]
+    fn masked_rank_matches_sorted_ties_and_singletons_bit_for_bit() {
+        let mut scratch = CrossScratch::default();
+        for n in [0, 1, 2, 19, 255, 256, 257, 401, 5568, 8193] {
+            let values: Vec<_> = (0..n)
+                .map(|i| match i % 17 {
+                    0 => -0.,
+                    1 => 0.,
+                    2 => f64::INFINITY,
+                    3 => f64::NEG_INFINITY,
+                    4 => f64::NAN,
+                    5 => f64::MIN_POSITIVE,
+                    6 => f64::MAX,
+                    _ => f64::from_bits(1.0_f64.to_bits() + ((i * 817) % 2309) as u64),
+                })
+                .collect();
+            let mask: Vec<_> = (0..n).map(|i| i % 11 != 8).collect();
+            let mut order: Vec<_> = (0..n)
+                .filter(|&i| mask[i] && values[i].is_finite())
+                .collect();
+            order.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
+            let mut expected = vec![f64::NAN; n];
+            let mut start = 0;
+            if order.len() >= 2 {
+                for ties in order.chunk_by(|&a, &b| values[a] == values[b]) {
+                    let end = start + ties.len();
+                    let rank = (start as f64).midpoint((end - 1) as f64) / (order.len() - 1) as f64;
+                    for &i in ties {
+                        expected[i] = rank;
+                    }
+                    start = end;
+                }
+            }
+            let mut out = vec![f64::NAN; n];
+            scratch.cross(Op::CsRank, &values, &mask, &mut out);
+            assert!(
+                out.iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+
     #[test]
     fn cross_section_statistics() {
         let input = [1., 2., 2., 4., 1000., -99., f64::NAN];

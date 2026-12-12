@@ -371,23 +371,22 @@ impl<'a> IcEvaluator<'a> {
         Some((returns, order))
     }
 
-    fn period(
+    fn rank_period(
         &mut self,
         sample: &Sample<'_>,
         t: usize,
         alpha: &[f64],
         returns: &mut [f64],
         quintiles: Option<&mut Quintiles>,
-    ) -> Option<crate::IcPeriodRow> {
+    ) -> Option<crate::metrics::RankedPeriod> {
         let obs = &sample.observations[sample.first + t];
         let cached = self.cached_returns(sample, t, returns);
         let signal =
             quintiles.and_then(|q| q.prepare_order(&obs.members, alpha, self.workspace.sorter()));
-        self.workspace.period(
+        self.workspace.rank_period(
             sample,
             t,
             self.horizon,
-            obs,
             alpha,
             crate::metrics::IcOrder {
                 signal,
@@ -398,14 +397,18 @@ impl<'a> IcEvaluator<'a> {
 }
 
 pub(crate) struct PreparedIc {
-    rows: Vec<crate::IcPeriodRow>,
+    // Defer MAD + linear Pearson to survivors; slots align with t / ic_horizon.
+    rows: Vec<Option<crate::metrics::RankedPeriod>>,
     buckets: Option<Vec<u8>>,
     pub(crate) avg_pool_count: f64,
 }
 
 impl PreparedIc {
     pub(crate) fn summary(&self, horizon: usize) -> crate::IcSummary {
-        crate::metrics::ic_summary(self.rows.iter().map(|r| r.rank_ic).collect(), horizon)
+        crate::metrics::ic_summary(
+            self.rows.iter().flatten().map(|r| r.rank_ic).collect(),
+            horizon,
+        )
     }
 }
 
@@ -437,9 +440,7 @@ pub(crate) fn prepare_ic(
             break;
         }
         prepare_alpha(obs, mode, &mut means, &mut alpha);
-        if let Some(row) = evaluator.period(sample, t, &alpha, &mut returns, quintiles.as_mut()) {
-            rows.push(row);
-        }
+        rows.push(evaluator.rank_period(sample, t, &alpha, &mut returns, quintiles.as_mut()));
         if let (Some(saved), Some(q)) = (&mut buckets, &mut quintiles) {
             q.assign_buckets(obs, &alpha);
             saved.extend_from_slice(&q.bucket);
@@ -467,7 +468,7 @@ pub(crate) fn simulate_with_timing(
     c: &EvalConfig,
     mode: NeutralizeMode,
     forward: Option<&crate::ForwardReturns>,
-    mut prepared: Option<PreparedIc>,
+    prepared: Option<PreparedIc>,
 ) -> (Simulation, SimTimingSummary) {
     let started = Instant::now();
     let mut weights_and_neutralize = Duration::ZERO;
@@ -482,9 +483,7 @@ pub(crate) fn simulate_with_timing(
         daily: vec![],
         constraints: ConstraintStats::default(),
         quantiles: Default::default(),
-        ic: prepared
-            .as_mut()
-            .map_or_else(Vec::new, |cache| std::mem::take(&mut cache.rows)),
+        ic: vec![],
     };
     let mut history = VecDeque::new();
     let mut cum = 0.0;
@@ -528,12 +527,24 @@ pub(crate) fn simulate_with_timing(
         let mut buckets_ready = false;
         if ic_day {
             let stage = Instant::now();
-            if let Some(cache) = &prepared {
-                if c.ic_horizon == 1
+            let rank = if let Some(cache) = &prepared {
+                let rank = cache.rows[t / c.ic_horizon];
+                if (c.ic_horizon == 1 || rank.is_some())
                     && let Some(data) = forward
                 {
-                    // Fill `returns` when IC is reused so ic_horizon == 1 PnL stays bit-exact.
+                    // Refresh h == 1 forward returns even on None slot before NaN-to-0 PnL masking.
                     data.copy_prepared_returns(sample, t, &mut returns);
+                }
+                if rank.is_some() {
+                    // Re-collect x/y in obs.members order before NaN zeroing for bit-exact linear IC.
+                    evaluator.workspace.collect_pairs(
+                        sample,
+                        t,
+                        c.ic_horizon,
+                        &alpha,
+                        forward.map(|_| returns.as_slice()),
+                        false,
+                    );
                 }
                 if let Some(q) = &mut quintiles {
                     if let Some(buckets) = &cache.buckets {
@@ -544,10 +555,12 @@ pub(crate) fn simulate_with_timing(
                         q.prepare_order(&obs.members, &alpha, evaluator.workspace.sorter());
                     }
                 }
-            } else if let Some(row) =
-                evaluator.period(sample, t, &alpha, &mut returns, quintiles.as_mut())
-            {
-                result.ic.push(row);
+                rank
+            } else {
+                evaluator.rank_period(sample, t, &alpha, &mut returns, quintiles.as_mut())
+            };
+            if let Some(rank) = rank {
+                result.ic.push(evaluator.workspace.finish_period(obs, rank));
             }
             ic += stage.elapsed();
         }

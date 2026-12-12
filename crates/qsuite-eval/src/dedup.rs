@@ -1,5 +1,8 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
+mod rank_panel;
+pub use rank_panel::DedupRankPanel;
+
 use crate::{
     EvalConfig, EvalContext, EvalError, NeutralizeMode,
     metrics::{RankCorrelation, RankWorkspace},
@@ -126,25 +129,78 @@ pub const DEFAULT_DEDUP_PANEL_CACHE_BYTES: usize = 2048 * 1024 * 1024;
 
 type PanelKey = (String, i64);
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecomputedPanelSource {
+    manifest: String,
+    warmup: usize,
+    eval_start_idx: usize,
+    sim_context: Option<qsuite_data_engine::SimContextRequest>,
+    expression: Arc<str>,
+}
+
+impl RecomputedPanelSource {
+    pub fn new(
+        manifest: &qsuite_data_engine::ManifestId,
+        view: &qsuite_data_engine::DataView,
+        expression: &str,
+    ) -> Self {
+        Self {
+            manifest: manifest.as_str().to_owned(),
+            warmup: view.max_warmup_days,
+            eval_start_idx: view.panel.eval_start_idx,
+            sim_context: view.sim_context,
+            expression: Arc::from(expression),
+        }
+    }
+}
+
 struct CachedEntry {
     tick: u64,
-    bytes: usize,
-    panel: Arc<NeutralizedPanel>,
+    panel: DedupRankPanel,
+    source: Option<RecomputedPanelSource>,
 }
 
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<PanelKey, CachedEntry>,
-    order: BTreeMap<u64, PanelKey>,
+    // Mirror raw-byte LRU in L1Index to keep early-exit conflict_id exact;
+    // compact_bytes <= raw_bytes keeps L1 pinned while L2 uses spare RAM.
+    priority: BTreeMap<u64, PanelKey>,
+    secondary: BTreeMap<u64, PanelKey>,
     tick: u64,
+    priority_bytes: usize,
     used_bytes: usize,
 }
 
 impl CacheState {
     fn remove(&mut self, key: &PanelKey) {
         if let Some(entry) = self.entries.remove(key) {
-            self.order.remove(&entry.tick);
-            self.used_bytes -= entry.bytes;
+            if self.priority.remove(&entry.tick).is_some() {
+                self.priority_bytes -= entry.panel.raw_bytes();
+            } else {
+                self.secondary.remove(&entry.tick);
+            }
+            self.used_bytes -= entry.panel.heap_bytes();
+        }
+    }
+
+    fn trim(&mut self, limit: usize) {
+        while self.priority_bytes > limit {
+            let (tick, key) = self.priority.pop_first().expect("nonempty priority cache");
+            let entry = &self.entries[&key];
+            self.priority_bytes -= entry.panel.raw_bytes();
+            if entry.source.is_some() {
+                self.secondary.insert(tick, key);
+            } else {
+                self.used_bytes -= self.entries.remove(&key).unwrap().panel.heap_bytes();
+            }
+        }
+        while self.used_bytes > limit {
+            let (_, key) = self
+                .secondary
+                .pop_first()
+                .expect("compact panels fit the priority budget");
+            self.used_bytes -= self.entries.remove(&key).unwrap().panel.heap_bytes();
         }
     }
 }
@@ -185,42 +241,62 @@ impl DedupPanelCache {
         self.len() == 0
     }
 
-    pub fn get(&self, scope: &str, factor_id: i64) -> Option<Arc<NeutralizedPanel>> {
+    pub fn get(&self, scope: &str, factor_id: i64) -> Option<DedupRankPanel> {
         let key = (scope.to_owned(), factor_id);
         let mut state = self.lock();
         let CacheState {
             entries,
-            order,
+            priority,
             tick,
             ..
         } = &mut *state;
         let entry = entries.get_mut(&key)?;
-        order.remove(&entry.tick);
+        priority.remove(&entry.tick)?;
         *tick += 1;
         entry.tick = *tick;
-        order.insert(*tick, key);
-        Some(Arc::clone(&entry.panel))
+        priority.insert(*tick, key);
+        Some(entry.panel.clone())
     }
 
-    pub fn insert(&self, scope: &str, factor_id: i64, panel: Arc<NeutralizedPanel>) {
-        let bytes = panel.heap_bytes();
+    pub fn reusable(
+        &self,
+        scope: &str,
+        factor_id: i64,
+        source: &RecomputedPanelSource,
+    ) -> Option<DedupRankPanel> {
+        let state = self.lock();
+        let entry = state.entries.get(&(scope.to_owned(), factor_id))?;
+        (entry.source.as_ref() == Some(source)).then(|| entry.panel.clone())
+    }
+
+    pub fn insert(
+        &self,
+        scope: &str,
+        factor_id: i64,
+        panel: DedupRankPanel,
+        source: Option<RecomputedPanelSource>,
+    ) {
         let key = (scope.to_owned(), factor_id);
         let mut state = self.lock();
         state.remove(&key);
-        if self.max_bytes == 0 || bytes > self.max_bytes {
+        if panel.raw_bytes() > self.max_bytes {
             return;
         }
+        debug_assert!(panel.heap_bytes() <= panel.raw_bytes());
         state.tick += 1;
         let tick = state.tick;
-        state.order.insert(tick, key.clone());
-        state
-            .entries
-            .insert(key, CachedEntry { tick, bytes, panel });
-        state.used_bytes += bytes;
-        while state.used_bytes > self.max_bytes {
-            let (_, key) = state.order.pop_first().expect("nonempty cache");
-            state.used_bytes -= state.entries.remove(&key).expect("cached panel").bytes;
-        }
+        state.priority.insert(tick, key.clone());
+        state.priority_bytes += panel.raw_bytes();
+        state.used_bytes += panel.heap_bytes();
+        state.entries.insert(
+            key,
+            CachedEntry {
+                tick,
+                panel,
+                source,
+            },
+        );
+        state.trim(self.max_bytes);
     }
 
     pub fn share_fingerprint(
@@ -712,14 +788,14 @@ mod tests {
 
     #[test]
     fn panel_cache_refreshes_recency_and_invalidates_all_scopes() {
-        let p = Arc::new(panel(2, vec![vec![(0, 1.0)]]));
+        let p = DedupRankPanel::new(Arc::new(panel(2, vec![vec![(0, 1.0)]])));
         let bytes = p.heap_bytes();
         let cache = DedupPanelCache::new(2 * bytes);
-        cache.insert("a", 1, p.clone());
-        cache.insert("a", 2, p.clone());
+        cache.insert("a", 1, p.clone(), None);
+        cache.insert("a", 2, p.clone(), None);
         assert!(cache.get("b", 1).is_none());
-        assert!(Arc::ptr_eq(&cache.get("a", 1).unwrap(), &p));
-        cache.insert("b", 1, p.clone());
+        assert!(cache.get("a", 1).unwrap().shares_storage(&p));
+        cache.insert("b", 1, p.clone(), None);
         assert!(cache.get("a", 2).is_none());
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.used_bytes(), cache.max_bytes());
@@ -730,16 +806,155 @@ mod tests {
 
     #[test]
     fn panel_cache_skips_disabled_and_oversized_replacements() {
-        let small = Arc::new(panel(2, vec![vec![]]));
-        let large = Arc::new(panel(2, vec![vec![(1, 1.0)]]));
+        let small = DedupRankPanel::new(Arc::new(panel(2, vec![vec![]])));
+        let large = DedupRankPanel::new(Arc::new(panel(2, vec![vec![(1, 1.0)]])));
         for limit in [0, small.heap_bytes()] {
             let cache = DedupPanelCache::new(limit);
-            cache.insert("a", 1, small.clone());
-            cache.insert("a", 1, small.clone());
+            cache.insert("a", 1, small.clone(), None);
+            cache.insert("a", 1, small.clone(), None);
             assert_eq!(cache.used_bytes(), limit);
-            cache.insert("a", 1, large.clone());
+            cache.insert("a", 1, large.clone(), None);
             assert_eq!(cache.used_bytes(), 0);
             assert!(cache.get("a", 1).is_none());
+        }
+    }
+
+    fn panel_source() -> RecomputedPanelSource {
+        RecomputedPanelSource {
+            manifest: "snapshot".to_owned(),
+            warmup: 80,
+            eval_start_idx: 79,
+            sim_context: None,
+            expression: Arc::from("close"),
+        }
+    }
+
+    #[test]
+    fn compact_cache_preserves_priority_eviction_and_verifies_recomputation_context() {
+        let source = panel_source();
+        let p = DedupRankPanel::new(Arc::new(panel(
+            768,
+            vec![(0..768).map(|i| (i, i as f64)).collect()],
+        )));
+        assert!(p.heap_bytes() * 4 < p.raw_bytes());
+        let cache = DedupPanelCache::new(2 * p.raw_bytes());
+        for id in 1..=4 {
+            cache.insert("a", id, p.clone(), Some(source.clone()));
+        }
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.used_bytes(), 4 * p.heap_bytes());
+        assert!(cache.get("a", 1).is_none());
+        assert!(cache.get("a", 2).is_none());
+        assert!(cache.get("a", 3).is_some());
+        assert!(cache.reusable("a", 1, &source).is_some());
+        assert!(cache.reusable("b", 1, &source).is_none());
+        for different in [
+            RecomputedPanelSource {
+                warmup: 81,
+                ..source.clone()
+            },
+            RecomputedPanelSource {
+                eval_start_idx: 80,
+                ..source.clone()
+            },
+            RecomputedPanelSource {
+                manifest: "changed".to_owned(),
+                ..source.clone()
+            },
+            RecomputedPanelSource {
+                expression: Arc::from("open"),
+                ..source.clone()
+            },
+        ] {
+            assert!(cache.reusable("a", 1, &different).is_none());
+        }
+        let saved = cache.reusable("a", 1, &source).unwrap();
+        cache.insert("a", 1, saved, Some(source.clone()));
+        assert!(cache.get("a", 4).is_none());
+        assert!(cache.get("a", 3).is_some());
+        assert!(cache.get("a", 1).is_some());
+        cache.invalidate_factor(2);
+        assert!(cache.reusable("a", 2, &source).is_none());
+        for id in 5..=35 {
+            cache.insert("a", id, p.clone(), Some(source.clone()));
+            assert!(cache.used_bytes() <= cache.max_bytes());
+        }
+        assert!(cache.reusable("a", 1, &source).is_none());
+        assert_eq!(cache.len(), cache.max_bytes() / p.heap_bytes());
+        cache.insert("a", 33, p.clone(), None);
+        assert!(cache.reusable("a", 33, &source).is_none());
+        assert!(cache.get("a", 33).is_some());
+    }
+
+    #[test]
+    fn compressed_priority_hits_match_raw_lru_after_mixed_updates() {
+        let panels: Vec<_> = [500, 10, 901, 129, 19, 2000]
+            .map(|n| {
+                DedupRankPanel::new(Arc::new(panel(
+                    n,
+                    vec![(0..n).map(|i| (i, i as f64)).collect()],
+                )))
+            })
+            .into();
+        let cap = panels[2].raw_bytes() * 2;
+        let cache = DedupPanelCache::new(cap);
+        let mut lru = Vec::<(i64, usize)>::new();
+        let mut seed = 91u64;
+        for _ in 0..800 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let id = (seed >> 32) as i64 % 11;
+            let prev = lru.iter().position(|&(k, _)| k == id);
+            match seed % 6 {
+                0 => {
+                    cache.invalidate_factor(id);
+                    lru.retain(|&(k, _)| k != id);
+                }
+                1 | 2 => {
+                    let actual = cache.get("s", id);
+                    assert_eq!(actual.is_some(), prev.is_some());
+                    if let Some(i) = prev {
+                        let item = lru.remove(i);
+                        lru.push(item);
+                    }
+                }
+                _ => {
+                    let p = panels[(seed >> 24) as usize % panels.len()].clone();
+                    let size = p.raw_bytes();
+                    cache.insert("s", id, p, Some(panel_source()));
+                    lru.retain(|&(k, _)| k != id);
+                    if size <= cap {
+                        lru.push((id, size));
+                        while lru.iter().map(|&(_, n)| n).sum::<usize>() > cap {
+                            lru.remove(0);
+                        }
+                    }
+                }
+            }
+            let state = cache.lock();
+            assert!(state.used_bytes <= cap);
+            assert_eq!(
+                state.priority_bytes,
+                lru.iter().map(|&(_, n)| n).sum::<usize>()
+            );
+            assert!(
+                state
+                    .priority
+                    .values()
+                    .map(|(_, id)| *id)
+                    .eq(lru.iter().map(|&(k, _)| k))
+            );
+            assert_eq!(
+                state.priority.len() + state.secondary.len(),
+                state.entries.len()
+            );
+            assert_eq!(
+                state.used_bytes,
+                state
+                    .entries
+                    .values()
+                    .map(|e| e.panel.heap_bytes())
+                    .sum::<usize>()
+            );
         }
     }
 

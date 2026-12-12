@@ -91,6 +91,9 @@ fn ranks(x: &[f64]) -> Vec<f64> {
     result
 }
 
+pub(crate) fn rank_fraction(start: usize, end: usize, len: usize) -> f64 {
+    (start + end - 1) as f64 / (2.0 * (len - 1) as f64)
+}
 #[derive(Default)]
 pub(crate) struct RankWorkspace {
     sorter: qsuite_factor::RankSorter,
@@ -130,7 +133,7 @@ impl RankWorkspace {
             while end < x.len() && x[order[end]] == x[order[start]] {
                 end += 1;
             }
-            let rank = (start + end - 1) as f64 / (2.0 * (x.len() - 1) as f64);
+            let rank = rank_fraction(start, end, x.len());
             for &i in &order[start..end] {
                 result[i] = rank;
             }
@@ -224,30 +227,33 @@ pub(crate) struct IcWorkspace {
     positions: Vec<u16>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RankedPeriod {
+    pub(crate) rank_ic: f64,
+    median: f64,
+    count: usize,
+}
+
 impl IcWorkspace {
     pub(crate) fn sorter(&mut self) -> &mut qsuite_factor::RankSorter {
         &mut self.ranks.workspace.sorter
     }
 
-    pub(crate) fn period(
+    pub(crate) fn collect_pairs(
         &mut self,
         sample: &Sample<'_>,
         t: usize,
         h: usize,
-        obs: &Observation<'_>,
         alpha: &[f64],
-        orders: IcOrder<'_>,
-    ) -> Option<IcPeriodRow> {
+        returns: Option<&[f64]>,
+        indexed: bool,
+    ) {
+        let obs = &sample.observations[sample.first + t];
         let Self {
-            x,
-            y,
-            deviations,
-            ranks,
-            positions,
+            x, y, positions, ..
         } = self;
         x.clear();
         y.clear();
-        let indexed = orders.signal.is_some() || orders.returns.is_some();
         if indexed {
             debug_assert!(u16::try_from(alpha.len()).is_ok());
             positions.clear();
@@ -258,7 +264,7 @@ impl IcWorkspace {
             if f.up() || f.suspended() || f.delisted() {
                 continue;
             }
-            let v = if let Some((returns, _)) = orders.returns {
+            let v = if let Some(returns) = returns {
                 let v = returns[i];
                 if !v.is_finite() {
                     continue;
@@ -276,22 +282,65 @@ impl IcWorkspace {
             x.push(alpha[i]);
             y.push(v);
         }
+    }
+
+    pub(crate) fn rank_period(
+        &mut self,
+        sample: &Sample<'_>,
+        t: usize,
+        h: usize,
+        alpha: &[f64],
+        orders: IcOrder<'_>,
+    ) -> Option<RankedPeriod> {
+        let indexed = orders.signal.is_some() || orders.returns.is_some();
+        self.collect_pairs(
+            sample,
+            t,
+            h,
+            alpha,
+            orders.returns.map(|(values, _)| values),
+            indexed,
+        );
+        let Self {
+            x,
+            y,
+            ranks,
+            positions,
+            ..
+        } = self;
         if x.len() < 10 {
             return None;
         }
-        let (rank_ic, mid) = ranks.compute(x, y, orders, positions);
+        let (rank_ic, median) = ranks.compute(x, y, orders, positions);
+        Some(RankedPeriod {
+            rank_ic,
+            median,
+            count: x.len(),
+        })
+    }
+
+    pub(crate) fn finish_period(
+        &mut self,
+        obs: &Observation<'_>,
+        rank: RankedPeriod,
+    ) -> IcPeriodRow {
+        let Self {
+            x, y, deviations, ..
+        } = self;
+        debug_assert_eq!(rank.count, x.len());
+        let mid = rank.median;
         deviations.clear();
         deviations.extend(x.iter().map(|v| (v - mid).abs()));
         let bound = 3.0 * 1.4826 * median(deviations);
         for v in x.iter_mut() {
             *v = v.clamp(mid - bound, mid + bound);
         }
-        Some(IcPeriodRow {
+        IcPeriodRow {
             obs_date: obs.date,
             sample_count: x.len(),
             ic: pearson(x, y),
-            rank_ic,
-        })
+            rank_ic: rank.rank_ic,
+        }
     }
 }
 

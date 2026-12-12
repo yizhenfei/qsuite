@@ -61,12 +61,20 @@ impl<T: Copy> Rows<'_, T> {
             Self::Shared(_) => Vec::new(),
         }
     }
-    fn transpose(&self, buf: &mut [T], rows: usize, width: usize, c0: usize, w: usize) {
+    fn transpose(
+        &self,
+        buf: &mut [T],
+        rows: usize,
+        width: usize,
+        c0: usize,
+        w: usize,
+        map: impl Fn(T) -> T,
+    ) {
         if let Self::Panel(v) = self {
             for t in 0..rows {
                 let row = &v.row(t, width)[c0..c0 + w];
                 for (i, &value) in row.iter().enumerate() {
-                    buf[i * rows + t] = value;
+                    buf[i * rows + t] = map(value);
                 }
             }
         }
@@ -123,14 +131,19 @@ pub(crate) fn rolling_panel(
         }
         return;
     }
-    if matches!(op, TsRank | TsRegBetaIf) {
-        return scan_panel(op, d, width, x, y, cond, out);
-    }
-    if op == TsMean && d == 1 {
+    if matches!(op, TsMean | TsRank) && d == 1 {
         for (t, dst) in out.chunks_exact_mut(width).enumerate() {
             let row = x.row(t, width);
             // Add +0.0 to canonicalize -0.0 to +0.0, matching the general TsMean path.
-            let one = |v: f64| if v.is_finite() { v + 0.0 } else { f64::NAN };
+            let one = |v: f64| {
+                if !v.is_finite() {
+                    f64::NAN
+                } else if op == TsRank {
+                    0.5
+                } else {
+                    v + 0.0
+                }
+            };
             if let [v] = row {
                 dst.fill(one(*v));
             } else {
@@ -140,6 +153,9 @@ pub(crate) fn rolling_panel(
             }
         }
         return;
+    }
+    if matches!(op, TsRank | TsRegBetaIf) {
+        return scan_panel(op, d, width, x, y, cond, out);
     }
     let mut panel = RollingBlocks {
         x: &x,
@@ -355,13 +371,22 @@ fn scan_panel(
     op: Op,
     d: usize,
     width: usize,
-    x: Rows<'_, f64>,
+    mut x: Rows<'_, f64>,
     y: Option<Rows<'_, f64>>,
     cond: Option<Rows<'_, BoolVal>>,
     out: &mut [f64],
 ) {
     use Op::*;
     let rows = out.len() / width;
+    // Canonicalize non-finite inputs to NaN so branchless < and == counts skip +-Inf identically.
+    let finite = |x: f64| if x.is_finite() { x } else { f64::NAN };
+    if op == TsRank
+        && let Rows::Shared(values) = &mut x
+    {
+        for v in values {
+            *v = finite(*v);
+        }
+    }
     let size = rows * TILE.min(width);
     let mut tx = x.scratch(size, 0.);
     let mut ty = y.as_ref().map_or_else(Vec::new, |v| v.scratch(size, 0.));
@@ -372,12 +397,16 @@ fn scan_panel(
     let mut tiles = |compute: &mut dyn FnMut(Lane<'_>, &mut [f64])| {
         for c0 in (0..width).step_by(TILE) {
             let w = TILE.min(width - c0);
-            x.transpose(&mut tx, rows, width, c0, w);
+            if op == TsRank {
+                x.transpose(&mut tx, rows, width, c0, w, finite);
+            } else {
+                x.transpose(&mut tx, rows, width, c0, w, std::convert::identity);
+            }
             if let Some(v) = &y {
-                v.transpose(&mut ty, rows, width, c0, w);
+                v.transpose(&mut ty, rows, width, c0, w, std::convert::identity);
             }
             if let Some(v) = &cond {
-                v.transpose(&mut tc, rows, width, c0, w);
+                v.transpose(&mut tc, rows, width, c0, w, std::convert::identity);
             }
             for (i, dst) in result.chunks_exact_mut(rows).take(w).enumerate() {
                 compute(
@@ -621,6 +650,7 @@ impl Lane<'_> {
         out: &mut [f64],
     ) {
         samples.clear();
+        let mut beta = BetaWindow::default();
         for (k, &response) in self.x.iter().enumerate() {
             let predictor = self.y[k];
             if self.cond[k] == BoolVal::True && response.is_finite() && predictor.is_finite() {
@@ -632,7 +662,7 @@ impl Lane<'_> {
         for (t, dst) in out.iter_mut().enumerate().skip(d - 1) {
             let range = valid[t + 1 - d]..valid[t + 1];
             if self.x[t].is_finite() && range.len() >= 2 {
-                *dst = beta_window(&samples[range]);
+                *dst = beta.update(samples, range);
             }
         }
     }
@@ -642,39 +672,56 @@ fn rank_window(x: &[f64], today: f64, n: usize) -> f64 {
     if n == 1 {
         return 0.5;
     }
-    let (mut less, mut equal) = (0usize, 0usize);
-    if n == x.len() {
-        for &v in x {
-            less += usize::from(v < today);
-            equal += usize::from(v == today);
-        }
-    } else {
-        for &v in x {
-            if v.is_finite() {
-                less += usize::from(v < today);
-                equal += usize::from(v == today);
-            }
-        }
+    let mut less = 0usize;
+    let mut equal = 0usize;
+    for &value in x {
+        less += usize::from(value < today);
+        equal += usize::from(value == today);
     }
     (less as f64 + 0.5 * (equal - 1) as f64) / (n - 1) as f64
 }
 
-fn beta_window(samples: &[(f64, f64)]) -> f64 {
-    let (bx, by) = samples[0];
-    let (sx, sy) = samples
-        .iter()
-        .fold((0., 0.), |(sx, sy), &(x, y)| (sx + (x - bx), sy + (y - by)));
-    let n = samples.len() as f64;
-    let (mx, my) = (sx / n, sy / n);
-    let (xx, xy) = samples.iter().fold((0., 0.), |(xx, xy), &(x, y)| {
-        let (dx, dy) = (x - bx - mx, y - by - my);
-        (xx + dx * dx, xy + dx * dy)
-    });
-    let beta = xy / xx;
-    if xx <= 1e-24 || !beta.is_finite() {
-        f64::NAN
-    } else {
-        beta
+#[derive(Default)]
+struct BetaWindow {
+    start: usize,
+    end: usize,
+    sums: (f64, f64),
+    beta: f64,
+}
+
+impl BetaWindow {
+    fn update(&mut self, all: &[(f64, f64)], range: std::ops::Range<usize>) -> f64 {
+        // Reuse exact range beta or extend same-start (sx, sy) in order; keep (xx, xy) scalar fold exact.
+        if self.start == range.start && self.end == range.end {
+            return self.beta;
+        }
+        if self.start != range.start || range.end < self.end {
+            self.start = range.start;
+            self.end = self.start;
+            self.sums = (0., 0.);
+        }
+        let samples = &all[range.clone()];
+        let (bx, by) = samples[0];
+        self.sums = all[self.end..range.end]
+            .iter()
+            .fold(self.sums, |(sx, sy), &(x, y)| {
+                (sx + (x - bx), sy + (y - by))
+            });
+        self.end = range.end;
+        let (sx, sy) = self.sums;
+        let n = samples.len() as f64;
+        let (mx, my) = (sx / n, sy / n);
+        let (xx, xy) = samples.iter().fold((0., 0.), |(xx, xy), &(x, y)| {
+            let (dx, dy) = (x - bx - mx, y - by - my);
+            (xx + dx * dx, xy + dx * dy)
+        });
+        let beta = xy / xx;
+        self.beta = if xx <= 1e-24 || !beta.is_finite() {
+            f64::NAN
+        } else {
+            beta
+        };
+        self.beta
     }
 }
 
@@ -1234,6 +1281,92 @@ mod tests {
                 for actual in row {
                     assert_eq!(actual.to_bits(), expected.to_bits(), "d={d}, t={t}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rank_counts_exclude_nonfinite_values_and_preserve_signed_zero_ties() {
+        let xs = vec![
+            -0.,
+            f64::NEG_INFINITY,
+            0.,
+            1.,
+            -0.,
+            f64::INFINITY,
+            -2.,
+            -2.,
+            f64::NAN,
+            0.,
+            2.,
+            -2.,
+        ];
+        let width = TILE + 1;
+        let panel = crate::engine::Values::Owned(
+            xs.iter()
+                .flat_map(|&v| std::iter::repeat_n(v, width))
+                .collect(),
+        );
+        for d in 1..=xs.len() {
+            for data in [Rows::Shared(xs.clone()), Rows::Panel(&panel)] {
+                let mut out = vec![0.; width * xs.len()];
+                rolling_panel(TsRank, d, width, data, None, None, &mut out);
+                for (t, row) in out.chunks_exact(width).enumerate() {
+                    let expected = rolling(TsRank, t, d, |i| xs[i], |_| 0.);
+                    for v in row {
+                        assert_eq!(v.to_bits(), expected.to_bits(), "d={d}, t={t}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_and_growing_beta_windows_match_both_original_folds() {
+        let xs: Vec<_> = (0..311)
+            .map(|i| {
+                let x = if i < 7 {
+                    1e12
+                } else {
+                    1e12 + ((i * 13) % 71) as f64 * 1e-4
+                };
+                (x, ((i * 97) % 103) as f64 - 37.)
+            })
+            .collect();
+        let reference = |points: &[(f64, f64)]| {
+            let (bx, by) = points[0];
+            let n = points.len() as f64;
+            let mx = points.iter().fold(0., |sum, p| sum + (p.0 - bx)) / n;
+            let my = points.iter().fold(0., |sum, p| sum + (p.1 - by)) / n;
+            let (mut xx, mut xy) = (0., 0.);
+            for &(x, y) in points {
+                let dx = x - bx - mx;
+                xx += dx * dx;
+                xy += dx * (y - by - my);
+            }
+            let value = xy / xx;
+            if xx <= 1e-24 || !value.is_finite() {
+                f64::NAN
+            } else {
+                value
+            }
+        };
+        let mut state = BetaWindow::default();
+        for range in [0..24, 0..13, 0..2] {
+            let expected = reference(&xs[range.clone()]);
+            assert_eq!(state.update(&xs, range).to_bits(), expected.to_bits());
+        }
+        for end in 2usize..=xs.len() {
+            if end.is_multiple_of(7) {
+                continue;
+            }
+            let range = (end / 4 * 4).saturating_sub(60)..end;
+            let expected = reference(&xs[range.clone()]);
+            for _ in 0..2 {
+                assert_eq!(
+                    state.update(&xs, range.clone()).to_bits(),
+                    expected.to_bits()
+                );
             }
         }
     }

@@ -223,6 +223,9 @@ impl DataEngine {
     pub fn prepare(&mut self, c: &DataRequest) -> Result<&DataView, DataEngineError> {
         self.session.prepare(c)
     }
+    pub fn manifest_id(&self) -> Option<&ManifestId> {
+        self.session.manifest_id()
+    }
     pub fn field_cache_used_bytes(&self) -> usize {
         self.session.shared.field_cache_used_bytes()
     }
