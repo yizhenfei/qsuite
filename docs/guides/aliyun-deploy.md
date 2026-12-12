@@ -294,17 +294,17 @@ curl -s http://127.0.0.1:7878/api/health
 
 ---
 
-## 5. 开发与部署解耦：服务器侧自动拉取发布
+## 5. 开发与部署解耦：GitHub Actions 自动推送发布
 
-开发者与生产服务器完全解耦：开发机（Mac 或任意协作者环境）**只执行标准的 Git 流程**，无需持有服务器 SSH 权限或运行远程推送脚本；阿里云主机通过用户级 `systemd timer` 每 **30 秒**检查一次远端 `main` 分支，发现新提交后自动拉取、增量编译并原子更新。
+开发者与生产服务器完全解耦：开发机（Mac 或任意协作者环境）**只执行标准的 Git 流程**，无需持有服务器 SSH 权限；当 `main` 有新提交时，由 GitHub Actions（[.github/workflows/deploy.yml](../../.github/workflows/deploy.yml)）从海外 Runner 通过 SSH 直接把最新 `main` 推送至阿里云 `/data/src/qsuite`，并触发云端编译与平滑重启（完全不依赖阿里云直连 GitHub，编译依赖全走 `rsproxy.cn` 与 `npmmirror.com` 国内镜像）。
 
 ```mermaid
 flowchart LR
     A["Mac 本地开发 / 单测 / 沙盒调试"] --> B["合并 main 并 git push"]
-    B -. "仅通过 Git 远端解耦" .-> C["云端 timer 每 30 秒 ls-remote 探测"]
-    C --> D["发现新提交：git pull + cargo fetch"]
-    D --> E["执行 scripts/deploy-local.sh"]
-    E --> F["原子替换 + systemctl 平滑重启 + /api/health 探活"]
+    B --> C["GitHub Actions (push main)"]
+    C --> D["SSH git push -> 阿里云 /data/src/qsuite"]
+    D --> E["云端 cargo fetch + scripts/deploy-local.sh"]
+    E --> F["原子替换 + Drain 平滑重启 + /api/health 探活"]
 ```
 
 ### 5.1 本机日常开发
@@ -312,56 +312,22 @@ flowchart LR
 - 保持现有节奏不变：在 Mac 上开发、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`；需要连库或看界面时使用 `scripts/init-dev-home.sh` 隔离沙盒。
 - 完成后合并进 `main` 并 `git push origin main` 即可，开发侧工作到此结束。
 
-### 5.2 配置云端 30 秒自动拉取发布（`systemd timer`）
+### 5.2 配置阿里云接收推送与 GitHub Secrets
 
-仓库已内置通用的 `scripts/pull-deploy.sh`：
-- 每次触发先执行一次极轻量的 `git ls-remote origin main`（约 100 字节握手，耗时 ~0.2 秒）；
-- 若远端 `main` 与本地一致，立即退出，几乎零 CPU/磁盘开销；
-- 若检测到新提交，自动执行 `git pull --ff-only`、`cargo fetch`，再调用 `scripts/deploy-local.sh`（自带文件锁、独立目录增量编译、原子替换 `/data/app/bin` 与 `/data/app/web/dist`、平滑重启 `qsuited.service` 并校验 `/api/health`）。
+1. **允许阿里云 `/data/src/qsuite` 接收非裸仓库推送，并生成专用部署密钥**：
+   ```bash
+   git -C /data/src/qsuite config receive.denyCurrentBranch updateInstead
+   ssh-keygen -t ed25519 -N "" -C "qsuite-github-deploy" -f ~/.ssh/qsuite_deploy_ed25519
+   cat ~/.ssh/qsuite_deploy_ed25519.pub >> ~/.ssh/authorized_keys
+   chmod 600 ~/.ssh/authorized_keys
+   ```
+2. **在 GitHub 仓库 `Settings → Secrets and variables → Actions` 新增 3 个 Repository Secrets**（未配置时 Workflow 会自动跳过，不影响开源 fork）：
+   - `DEPLOY_HOST`：阿里云公网 IP
+   - `DEPLOY_USER`：阿里云运行用户名（如 `yizhenfei`）
+   - `DEPLOY_SSH_KEY`：`~/.ssh/qsuite_deploy_ed25519` 私钥内容（建议在 Mac 上执行 `ssh aliyun 'cat ~/.ssh/qsuite_deploy_ed25519' | pbcopy` 直接进剪贴板粘贴，贴完后删除阿里云上的临时私钥文件，仅保留公钥在 `authorized_keys`）
 
-在阿里云主机上配置 `qsuite-deploy.service` 与 `qsuite-deploy.timer`：
-
-```bash
-cat <<'EOF' > ~/.config/systemd/user/qsuite-deploy.service
-[Unit]
-Description=QSuite Auto Pull and Deploy
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-Environment=CARGO_HOME=/data/cargo
-Environment=RUSTUP_HOME=/data/rustup
-Environment=QSUITE_BIN_DIR=/data/app/bin
-Environment=QSUITE_WEB_DIR=/data/app/web/dist
-Environment=GIT_HTTP_LOW_SPEED_LIMIT=1000
-Environment=GIT_HTTP_LOW_SPEED_TIME=15
-Environment=PATH=/data/app/bin:/data/cargo/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/data/src/qsuite/scripts/pull-deploy.sh
-EOF
-
-cat <<'EOF' > ~/.config/systemd/user/qsuite-deploy.timer
-[Unit]
-Description=Poll Git main every 30s and deploy QSuite
-
-[Timer]
-OnBootSec=30s
-OnUnitInactiveSec=30s
-AccuracySec=5s
-Unit=qsuite-deploy.service
-
-[Install]
-WantedBy=timers.target
-EOF
-
-systemctl --user daemon-reload
-systemctl --user enable --now qsuite-deploy.timer
-systemctl --user list-timers qsuite-deploy.timer
-```
-
-> - 使用 `OnUnitInactiveSec=30s`（上一次检查或构建结束后再等 30 秒）而非固定日历时间，因此编译期间绝不会重入触发，空闲时则每 30 秒探测一次；
-> - 如需临时暂停自动发布（例如维护期间），执行 `systemctl --user stop qsuite-deploy.timer` 即可；需要立即手动触发一次则运行 `systemctl --user start qsuite-deploy.service`；
-> - `qsuited` 重启期间，`auth_session.key` 持久化在 `/data/qsuite` 中，浏览器 30 天登录态不会失效；正在运行的因子挖掘任务也会按设计自动重入队续挖。
+> - `qsuited` 升级重启时采用 `SIGUSR1` Drain 机制（最长等待 `shutdown_grace_secs = 300s`），会等当前正在跑的挖掘轮完整落盘后再重启，期间 Web 控制台保持在线；
+> - 如需在无 GitHub Actions 环境下自托管，仓库仍保留了通用的 `scripts/pull-deploy.sh` 可配合 `systemd timer` 做拉取式更新。
 
 ### 5.3 从阿里云同步最新数据回 Mac（按需调试）
 
