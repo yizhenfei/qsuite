@@ -90,7 +90,7 @@ export default function FactorsView({ notify }: { notify: Notify }) {
 
       <div className="surface factor-filters">
         <div className="factor-search">
-          <input aria-label="搜索因子" placeholder="搜索 ID、名称、描述或表达式" value={search}
+          <input aria-label="搜索因子" placeholder="搜索 ID、名称、描述、模型或表达式" value={search}
             onChange={(event) => setSearch(event.target.value)} />
           {search && <button type="button" className="icon-button" aria-label="清除搜索" title="清除搜索"
             onClick={() => { setSearch(''); changeFilters({ q: undefined }); }}>×</button>}
@@ -154,7 +154,9 @@ export default function FactorsView({ notify }: { notify: Notify }) {
                 <td className={`numeric mono ${returnTone(evaluation?.ann_excess_return)}`}>{percent(evaluation?.ann_excess_return)}</td>
                 <td className={`numeric mono ${evaluation?.max_drawdown != null ? 'red' : 'muted'}`}>{percent(evaluation?.max_drawdown)}</td>
                 <td className="numeric mono">{percent(evaluation?.two_sided_turnover)}</td>
-                <td className="muted nowrap">{factorSources[factor.source]}</td>
+                {factor.source_model
+                  ? <td className="mono muted nowrap" title={`LLM 挖掘 · ${factor.source_model}`}>{factor.source_model}</td>
+                  : <td className="muted nowrap">{factorSources[factor.source]}</td>}
                 <td className="mono muted nowrap"><time dateTime={factor.updated_at} title={factor.updated_at}>
                   {dateLabel(factor.updated_at)}
                 </time></td>

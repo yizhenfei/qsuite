@@ -2041,6 +2041,81 @@ fn blocks<T>(column: &ColumnBuffer<T>) -> &[Arc<[T]>] {
 }
 
 #[test]
+fn field_cache_survives_column_and_session_release() {
+    use BuiltinField::{PeTtm, TurnoverRate};
+    let f = shared_fixture();
+    let engine = Arc::new(SharedDataEngine::with_field_cache_bytes(
+        f.store.clone(),
+        1024 * 1024,
+    ));
+    let mut first = engine.new_session();
+    first.prepare(&request(&f, [TurnoverRate, PeTtm])).unwrap();
+    first.prepare(&request(&f, [TurnoverRate])).unwrap();
+    let daily = f.store.read_manifest().unwrap().tables.daily_basic.unwrap();
+    for part in daily.partitions {
+        std::fs::remove_file(f.store.root().join(part.path)).unwrap();
+    }
+    drop(first);
+    let mut next = engine.new_session();
+    let view = next.prepare(&request(&f, [PeTtm])).unwrap();
+    assert!(view.prepare_stats.fields_loaded.is_empty());
+    assert_eq!(view.prepare_stats.fields_reused, 1);
+    assert_eq!(*view.panel.loaded.numeric[&PeTtm].get(2, 0), 15.0);
+}
+
+#[test]
+fn field_cache_evicts_least_recently_used_block() {
+    use BuiltinField::{AdjHigh, AdjLow, AdjOpen};
+    let f = market_fixture();
+    let req = request(&f, [AdjOpen, AdjHigh]);
+    let mut sizing = Arc::new(SharedDataEngine::new(f.store.clone())).new_session();
+    sizing.prepare(&req).unwrap();
+    let max_bytes = 2 * sizing.active_blocks.values().next().unwrap().heap_bytes();
+    drop(sizing);
+    let engine = Arc::new(SharedDataEngine::with_field_cache_bytes(
+        f.store.clone(),
+        max_bytes,
+    ));
+    let mut session = engine.new_session();
+    session.prepare(&req).unwrap();
+    session.prepare(&request(&f, [AdjOpen])).unwrap();
+    session.prepare(&request(&f, [AdjLow])).unwrap();
+    drop(session);
+    assert_eq!(engine.field_cache_len(), 2);
+    assert_eq!(engine.field_cache_used_bytes(), max_bytes);
+    let mut next = engine.new_session();
+    let view = next.prepare(&request(&f, [AdjOpen, AdjLow])).unwrap();
+    assert_eq!(view.prepare_stats.fields_reused, 2);
+    let view = next.prepare(&request(&f, [AdjHigh])).unwrap();
+    assert_eq!(view.prepare_stats.fields_loaded, ["high"]);
+}
+
+#[test]
+fn field_cache_clears_on_manifest_publish_even_without_requested_fields() {
+    use BuiltinField::AdjOpen;
+    let f = shared_fixture();
+    let engine = Arc::new(SharedDataEngine::with_field_cache_bytes(
+        f.store.clone(),
+        1024 * 1024,
+    ));
+    let mut session = engine.new_session();
+    session.prepare(&request(&f, [AdjOpen])).unwrap();
+    assert_eq!(engine.field_cache_len(), 1);
+    let mut bars = f.store.read_daily_bar_year(1990).unwrap();
+    bars[0].volume += 1;
+    f.store
+        .publish_market_tables(
+            &f.store.read_corporate_action().unwrap(),
+            &[(1990, bars)].into(),
+            true,
+        )
+        .unwrap();
+    session.prepare(&request(&f, [])).unwrap();
+    assert_eq!(engine.field_cache_len(), 0);
+    assert_eq!(engine.field_cache_used_bytes(), 0);
+}
+
+#[test]
 fn concurrent_sessions_share_one_load_and_the_same_slices() {
     use BuiltinField::{AdjClose, TurnoverRate};
     let f = shared_fixture();

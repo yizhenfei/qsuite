@@ -97,7 +97,10 @@ function Overview({ detail, navigate, busy }: {
         <p className="factor-note muted">{factor.status_note || '暂无备注'}</p>
       </section>
       <FactGrid items={[
-        ['来源', factorSources[factor.source]], ['表达式哈希', <span className="mono">{factor.expr_hash || '—'}</span>],
+        ['来源', factor.source_model
+          ? <>{factorSources[factor.source]} · <span className="mono">{factor.source_model}</span></>
+          : factorSources[factor.source]],
+        ['表达式哈希', <span className="mono">{factor.expr_hash || '—'}</span>],
         ['历史评估数', <span className="mono">{evals.length}</span>],
         ['血缘统计', `${parents.length} 个父因子 / ${children.length} 个子因子`],
       ]} />

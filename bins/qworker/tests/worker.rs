@@ -41,6 +41,9 @@ async fn concurrent_waves_reuse_blocks_and_cancel_only_the_waiting_request() {
     assert_eq!(progress["input_cache_miss_tokens"], 25);
     assert_eq!(progress["output_tokens"], 10);
     assert_eq!(progress["timing"]["eval_breakdown"]["workers"], 2);
+    let engine = &progress["timing"]["data_engine"];
+    assert!(engine["field_cache_mb"].is_u64());
+    assert!(engine["field_cache_blocks"].as_u64().unwrap() > 0);
     assert_eq!(progress["accepted"], 1);
     assert_eq!(progress["quality_failed"], 1);
     assert_eq!(progress["too_correlated"], 0);

@@ -264,21 +264,42 @@ export function isUsd(currency: string) {
   return currency.trim().toUpperCase() === 'USD';
 }
 
-export function moneyInCny(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY, count = 1) {
+function cnyCents(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY, count = 1) {
   const base = decimalParts(value);
   const rate = isUsd(currency) ? decimalParts(usdToCny) : { units: 1n, precision: 0 };
   const units = base.units * rate.units;
   const divisor = BigInt(count) * 10n ** BigInt(base.precision + rate.precision);
-  const cents = (units * 200n + divisor) / (2n * divisor);
+  return (units * 200n + divisor) / (2n * divisor);
+}
+
+export function moneyInCny(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY, count = 1) {
+  const cents = cnyCents(value, currency, usdToCny, count);
   return `¥${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`;
 }
 
-export function unitCostTone(totalCost: string, accepted: number, maxCostPerFactor: string) {
-  const count = BigInt(accepted);
-  if (scaledCompare(totalCost, maxCostPerFactor, 1n, count)) return 'red';
-  if (scaledCompare(totalCost, maxCostPerFactor, 20n, 17n * count)) return 'amber';
-  if (!scaledCompare(totalCost, maxCostPerFactor, 5n, 2n * count)) return 'green';
-  return '';
+export function cnyToUsd(cnyValue: string, usdToCny = DEFAULT_USD_TO_CNY, decimals = 4) {
+  const cny = decimalParts(cnyValue);
+  const rate = decimalParts(usdToCny);
+  const scale = 10n ** BigInt(decimals);
+  const numerator = cny.units * 10n ** BigInt(rate.precision + decimals);
+  const denominator = rate.units * 10n ** BigInt(cny.precision);
+  if (denominator === 0n) return '0';
+  let scaled = (numerator * 2n + denominator) / (2n * denominator);
+  if (scaled === 0n && cny.units > 0n) scaled = 1n;
+  return `${scaled / scale}.${String(scaled % scale).padStart(decimals, '0')}`;
+}
+
+export function unitCostTone(
+  totalCost: string,
+  accepted: number,
+  currency: string,
+  usdToCny = DEFAULT_USD_TO_CNY,
+) {
+  const cents = cnyCents(totalCost, currency, usdToCny, accepted);
+  if (cents > 300n) return 'red';
+  if (cents >= 100n) return 'amber';
+  if (cents >= 50n) return '';
+  return 'green';
 }
 
 export function averageMoney(value: string, count: number, currency: string) {

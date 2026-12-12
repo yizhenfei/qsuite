@@ -77,6 +77,7 @@ impl JobDataSession {
                 .get(&key)
                 .and_then(|w| w.upgrade());
             if let Some(block) = hit {
+                self.shared.touch_block(&key, &block);
                 self.active_blocks.insert(key, block);
                 continue;
             }
@@ -136,14 +137,15 @@ impl JobDataSession {
                 let mut missing = FieldSet::new();
                 for &field in queued.union(&job.fields).iter() {
                     let key = BlockKey::new(&job.key, field, benchmark);
-                    if let Some(block) = self
+                    let hit = self
                         .shared
                         .blocks
                         .read()
                         .unwrap()
                         .get(&key)
-                        .and_then(|w| w.upgrade())
-                    {
+                        .and_then(|w| w.upgrade());
+                    if let Some(block) = hit {
+                        self.shared.touch_block(&key, &block);
                         if job.fields.contains(&field) {
                             self.active_blocks.insert(key, block);
                         }
@@ -208,6 +210,7 @@ impl JobDataSession {
                         .write()
                         .unwrap()
                         .insert(k.clone(), Arc::downgrade(&block));
+                    self.shared.touch_block(&k, &block);
                     result.blocks.push(block.clone());
                     if job.fields.contains(&f) {
                         self.active_blocks.insert(k, block);

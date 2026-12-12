@@ -27,7 +27,7 @@ const columnSpecs = {
   generated: { label: '总生成', numeric: true, visible: true },
   accepted: { label: '有效因子', numeric: true, visible: true },
   pass_rate: { label: '通过率', title: '有效因子数 ÷ 总生成因子数', numeric: true, visible: true },
-  throughput: { label: '吞吐', title: '每小时产出的有效因子数（有效因子 ÷ 活跃小时数）', numeric: true, visible: true },
+  throughput: { label: '有效吞吐', title: '每小时产出的有效因子数（有效因子 ÷ 活跃小时数）', numeric: true, visible: true },
   rejected_syntax: { label: '语法错误', title: '语法解析与复杂度拦截', numeric: true, visible: false },
   hash_dup: { label: '哈希去重', title: '表达式 Hash 重复拦截', numeric: true, visible: false },
   quality_failed: { label: '质量拦截', title: '评测质量门控拦截', numeric: true, visible: true },
@@ -196,7 +196,7 @@ function renderCell(job: Job, key: Column['key'], usdToCny: string): ReactNode {
     case 'cost': return <Costs job={job} usdToCny={usdToCny} />;
     case 'average': {
       if (!job.total_accepted) return <span className="mono muted">—</span>;
-      const tone = unitCostTone(job.total_cost, job.total_accepted, job.max_cost_per_factor);
+      const tone = unitCostTone(job.total_cost, job.total_accepted, job.currency, usdToCny);
       const usd = isUsd(job.currency);
       const cny = moneyInCny(job.total_cost, job.currency, usdToCny, job.total_accepted);
       const orig = averageMoney(job.total_cost, job.total_accepted, job.currency);
@@ -368,7 +368,7 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
       </div>
       <Pagination page={page} hasNext={(jobs.data?.length ?? 0) > pageSize} onChange={setPage} />
       {selected && <JobDrawer key={selected.id} initialJob={selected} onClose={() => setSelected(undefined)} />}
-      {creating && <NewJobModal onClose={() => setCreating(false)} onCreated={(job) => {
+      {creating && <NewJobModal usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
         const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;
         selectFilter(slotsFull ? 'queued' : 'running');

@@ -103,6 +103,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
                 description: None,
                 parents: &[],
                 source: FactorSource::Manual,
+                source_model: None,
             })
             .unwrap()
     });

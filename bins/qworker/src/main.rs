@@ -232,7 +232,10 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         .compute_threads
         .unwrap_or_else(default_compute_threads);
     let worker = Arc::new(Worker {
-        engine: Arc::new(SharedDataEngine::new(DataStore::new(layout.market_dir()))),
+        engine: Arc::new(SharedDataEngine::with_field_cache_bytes(
+            DataStore::new(layout.market_dir()),
+            config.field_cache_mb.saturating_mul(1024 * 1024),
+        )),
         pool: Arc::new(ComputePool::new(threads)),
         panel_cache: Arc::new(DedupPanelCache::new(
             config.dedup_panel_cache_mb.saturating_mul(1024 * 1024),
@@ -259,7 +262,8 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     });
     worker.emit(json!({
         "event":"worker_ready", "pid":std::process::id(), "compute_threads":threads,
-        "dedup_panel_cache_mb":config.dedup_panel_cache_mb
+        "dedup_panel_cache_mb":config.dedup_panel_cache_mb,
+        "field_cache_mb":config.field_cache_mb
     }));
     let mut active = HashMap::<u64, Arc<Control>>::new();
     let mut deadline: Option<Instant> = None;
