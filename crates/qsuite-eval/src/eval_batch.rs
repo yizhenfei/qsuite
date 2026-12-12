@@ -333,6 +333,52 @@ mod tests {
     }
 
     #[test]
+    fn cached_cross_section_retains_warmup_for_other_temporal_consumers() {
+        use qsuite_factor::{BuiltinField, evaluate_on_panel_from};
+        let (mut view, _) = fixture();
+        let p = Arc::make_mut(&mut view);
+        let width = p.securities().len();
+        let rows = p.panel.dates.len();
+        assert!(p.panel.eval_start_idx >= 2);
+        p.mask = UniverseMask::new(rows, width, vec![true; width * rows]).unwrap();
+        p.panel.loaded.numeric.insert(
+            BuiltinField::AdjClose,
+            ColumnBuffer::contiguous(
+                (0..rows * width)
+                    .map(|i| ((i + i / width) % width) as f64 + 1.)
+                    .collect(),
+                width,
+            ),
+        );
+        let factors = [
+            checked("cs_rank(close)"),
+            checked("ts_mean(cs_rank(close),2)"),
+            checked("ts_sma(cs_rank(close),2,1)"),
+            checked("ts_delta(cs_rank(close),2)+cs_rank(close)"),
+        ];
+        for sequences in [[0, 1, 2, 3], [1, 0, 3, 2], [2, 3, 0, 1]] {
+            let plan =
+                SharedExpressions::new(view.clone(), &factors, width * rows * size_of::<f64>())
+                    .unwrap();
+            for (pass, i) in sequences.into_iter().enumerate() {
+                let (output, timing) = plan.evaluate(&factors[i]).unwrap();
+                let full =
+                    evaluate_on_panel_from(&factors[i], view.panel(), view.mask(), 0).unwrap();
+                assert!(output.values.iter().any(|v| v.is_finite()));
+                assert_eq!(
+                    bits(&output.values),
+                    bits(&full.values[view.panel.eval_start_idx * width..])
+                );
+                if pass == 0 {
+                    assert_eq!(timing.shared_builds, 1);
+                } else {
+                    assert!(timing.shared_hits > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn one_initializer_per_shared_subtree_even_across_parallel_evaluations() {
         let (view, _) = fixture();
         let common = "cs_rank(fill_nan(close, 0))";

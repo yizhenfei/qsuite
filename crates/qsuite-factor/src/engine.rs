@@ -139,14 +139,15 @@ fn binary<T: Copy, U>(out: &mut Vec<U>, a: &[T], b: &[T], op: impl Fn(T, T) -> U
 fn pointwise(
     op: Op,
     args: &[Input<'_>],
-    rows: usize,
+    rows: std::ops::Range<usize>,
     width: usize,
     mask: &UniverseMask,
     out: &mut Vec<f64>,
 ) {
     use Op::*;
-    out.reserve(rows * width);
-    for t in 0..rows {
+    out.reserve(rows.end * width);
+    out.resize(rows.start * width, f64::NAN);
+    for t in rows {
         let numbers = |i: usize| args[i].numbers(t);
         match op {
             Where => {
@@ -228,7 +229,7 @@ fn execute_call(
     op: Op,
     args: &[Input<'_>],
     ty: ValueType,
-    (len, width): (usize, usize),
+    (len, width, first): (usize, usize, usize),
     cross: &CrossSection<'_>,
     pool: &mut Pool,
 ) -> Data<'static> {
@@ -236,7 +237,8 @@ fn execute_call(
     if ty == ValueType::Bool {
         let mut out = pool.boolean.pop().unwrap_or_default();
         out.reserve(len);
-        for t in 0..len.checked_div(width).unwrap_or(0) {
+        out.resize(first * width, BoolVal::Missing);
+        for t in first..len.checked_div(width).unwrap_or(0) {
             match op {
                 Not => out.extend(
                     args[0]
@@ -261,7 +263,9 @@ fn execute_call(
     if op == ToRawNumber {
         let arg0_vt = args[0].ty.value_type;
         let input = args[0].data.numbers();
-        for t in 0..len.checked_div(width).unwrap_or(0) {
+        out.reserve(len);
+        out.resize(first * width, f64::NAN);
+        for t in first..len.checked_div(width).unwrap_or(0) {
             let row = input.row(t, width);
             if args[0].ty.shape == Shape::Panel
                 && matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume)
@@ -299,7 +303,7 @@ fn execute_call(
                 _ => None,
             };
             let mut scratch = ops::CrossScratch::default();
-            for (t, row) in out.chunks_exact_mut(width).enumerate() {
+            for (t, row) in out.chunks_exact_mut(width).enumerate().skip(first) {
                 let mut input_row = input.row(t, width);
                 if let Some(buf) = &mut row_buf {
                     for ((value, &input), &factor) in
@@ -331,10 +335,10 @@ fn execute_call(
         out.resize(len, f64::NAN);
         if width != 0 && len != 0 {
             let rows = len / width;
-            ts_ops::rolling_panel(
+            ts_ops::rolling_panel_from(
                 op,
                 args.last().unwrap().numbers(0)[0] as usize,
-                width,
+                (width, first),
                 args[0].numeric_rows(rows),
                 matches!(op, TsCorr | TsRegBetaIf).then(|| args[1].numeric_rows(rows)),
                 (op == TsRegBetaIf).then(|| args[2].boolean_rows(rows)),
@@ -345,7 +349,7 @@ fn execute_call(
         pointwise(
             op,
             args,
-            len.checked_div(width).unwrap_or(0),
+            first..len.checked_div(width).unwrap_or(0),
             width,
             cross.mask,
             &mut out,
@@ -432,24 +436,44 @@ pub(crate) fn program_fields(p: &Program) -> crate::FieldSet {
         .collect()
 }
 pub(crate) fn reachable_uses(p: &Program) -> Vec<usize> {
-    node_uses(p, p.output, |_| false)
+    node_plan(p, p.output, 0, |_| false).0
 }
 
-fn node_uses(p: &Program, root: usize, cached: impl Fn(usize) -> bool) -> Vec<usize> {
+fn node_plan(
+    p: &Program,
+    root: usize,
+    start: usize,
+    cached: impl Fn(usize) -> bool,
+) -> (Vec<usize>, Vec<usize>) {
+    // Pin Scalar, TsSma subtrees, unknown d, and shared inits to 0; clamp first <= rows.
+    let mut first = vec![start; p.nodes.len()];
     let mut uses = vec![0usize; p.nodes.len()];
     uses[root] = 1;
     // Only dependencies reachable from output need storage or execution.
     for (i, node) in p.nodes.iter().enumerate().rev() {
         if uses[i] > 0
             && !cached(i)
-            && let Instruction::Call(_, args) = &node.instruction
+            && let Instruction::Call(op, args) = &node.instruction
         {
+            let begin = if *op == Op::TsSma || first[i] == 0 {
+                0
+            } else if op.rolling() || *op == Op::TsRegBetaIf {
+                match args.last().map(|&window| &p.nodes[window].instruction) {
+                    Some(Instruction::Constant(crate::ParamValue::Int(window))) => {
+                        first[i].saturating_sub(*window as usize)
+                    }
+                    _ => 0,
+                }
+            } else {
+                first[i]
+            };
             for &j in args {
                 uses[j] += 1;
+                first[j] = first[j].min(begin);
             }
         }
     }
-    uses
+    (uses, first)
 }
 
 fn evaluate_on_panel_from_with_timing(
@@ -514,6 +538,7 @@ pub(crate) fn evaluate_planned(
         program: p,
         datasets,
         cross,
+        start_idx,
         rows,
         cols,
         shared,
@@ -562,6 +587,7 @@ struct Execution<'a> {
     program: &'a Program,
     datasets: &'a LoadedColumns,
     cross: CrossSection<'a>,
+    start_idx: usize,
     rows: usize,
     cols: usize,
     shared: &'a [Option<SharedColumn>],
@@ -583,7 +609,13 @@ impl<'a> Execution<'a> {
                 self.shared.get(id).and_then(Option::as_ref)
             }
         };
-        let mut uses = node_uses(p, root, |id| cached(id).is_some());
+        // Compute from 0 when !reuse_root to protect SharedColumn.
+        let start = if reuse_root {
+            self.start_idx.min(rows)
+        } else {
+            0
+        };
+        let (mut uses, first) = node_plan(p, root, start, |id| cached(id).is_some());
         let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
         let mut pool = Pool::default();
         for (id, node) in p.nodes.iter().enumerate() {
@@ -633,7 +665,15 @@ impl<'a> Execution<'a> {
                         *op,
                         &inputs,
                         node.ty.value_type,
-                        (len, width),
+                        (
+                            len,
+                            width,
+                            if node.ty.shape == Shape::Panel {
+                                first[id]
+                            } else {
+                                0
+                            },
+                        ),
                         &self.cross,
                         &mut pool,
                     );
@@ -720,7 +760,7 @@ mod tests {
                 Op::Power,
             ] {
                 let mut out = Vec::new();
-                pointwise(op, &[input(a), input(b)], 2, 5, &mask, &mut out);
+                pointwise(op, &[input(a), input(b)], 0..2, 5, &mask, &mut out);
                 assert_eq!(out.len(), 10);
                 for (k, value) in out.into_iter().enumerate() {
                     let (t, i) = (k / 5, k % 5);
@@ -742,7 +782,7 @@ mod tests {
         pointwise(
             Op::Where,
             &[cond, input(2), input(0)],
-            2,
+            0..2,
             5,
             &mask,
             &mut out,
@@ -755,7 +795,7 @@ mod tests {
         pointwise(
             Op::Clip,
             &[input(2), input(1), input(0)],
-            2,
+            0..2,
             5,
             &mask,
             &mut out,
@@ -787,10 +827,24 @@ mod tests {
         };
         let mut pool = Pool::default();
         let args = [input];
-        let first = execute_call(Op::Neg, &args, ValueType::Number, (2, 2), &cross, &mut pool);
+        let first = execute_call(
+            Op::Neg,
+            &args,
+            ValueType::Number,
+            (2, 2, 0),
+            &cross,
+            &mut pool,
+        );
         let address = first.numbers().row(0, 2).as_ptr();
         pool.recycle(first);
-        let next = execute_call(Op::Abs, &args, ValueType::Number, (2, 2), &cross, &mut pool);
+        let next = execute_call(
+            Op::Abs,
+            &args,
+            ValueType::Number,
+            (2, 2, 0),
+            &cross,
+            &mut pool,
+        );
         assert_eq!(address, next.numbers().row(0, 2).as_ptr());
         let data = Data::Boolean(Values::Owned(vec![BoolVal::Missing, BoolVal::False]));
         let args = [Input {
@@ -801,15 +855,27 @@ mod tests {
             data: &data,
             cols: 2,
         }];
-        let first = execute_call(Op::Not, &args, ValueType::Bool, (2, 2), &cross, &mut pool);
+        let first = execute_call(
+            Op::Not,
+            &args,
+            ValueType::Bool,
+            (2, 2, 0),
+            &cross,
+            &mut pool,
+        );
         let Data::Boolean(Values::Owned(v)) = &first else {
             unreachable!()
         };
         let address = v.as_ptr();
         pool.recycle(first);
-        let Data::Boolean(Values::Owned(next)) =
-            execute_call(Op::Not, &args, ValueType::Bool, (2, 2), &cross, &mut pool)
-        else {
+        let Data::Boolean(Values::Owned(next)) = execute_call(
+            Op::Not,
+            &args,
+            ValueType::Bool,
+            (2, 2, 0),
+            &cross,
+            &mut pool,
+        ) else {
             unreachable!()
         };
         assert_eq!(address, next.as_ptr());

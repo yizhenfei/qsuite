@@ -93,10 +93,23 @@ struct Lane<'a> {
     cond: &'a [BoolVal],
 }
 
+#[cfg(test)]
 pub(crate) fn rolling_panel(
     op: Op,
     d: usize,
     width: usize,
+    x: Rows<'_, f64>,
+    y: Option<Rows<'_, f64>>,
+    cond: Option<Rows<'_, BoolVal>>,
+    out: &mut [f64],
+) {
+    rolling_panel_from(op, d, (width, 0), x, y, cond, out)
+}
+
+pub(crate) fn rolling_panel_from(
+    op: Op,
+    d: usize,
+    (width, first): (usize, usize),
     x: Rows<'_, f64>,
     y: Option<Rows<'_, f64>>,
     cond: Option<Rows<'_, BoolVal>>,
@@ -107,13 +120,15 @@ pub(crate) fn rolling_panel(
         return;
     }
     let rows = out.len() / width;
+    let first = first.min(rows);
     if d == 0 || rows < d {
         out.fill(f64::NAN);
         return;
     }
     if matches!(op, TsDelay | TsDelta | TsRet) {
-        out[..d * width].fill(f64::NAN);
-        for (t, row) in out.chunks_exact_mut(width).enumerate().skip(d) {
+        let begin = first.max(d);
+        out[..begin * width].fill(f64::NAN);
+        for (t, row) in out.chunks_exact_mut(width).enumerate().skip(begin) {
             let today = x.row(t, width);
             let past = x.row(t - d, width);
             for ((dst, &a), &b) in row.iter_mut().zip(today).zip(past) {
@@ -132,7 +147,8 @@ pub(crate) fn rolling_panel(
         return;
     }
     if matches!(op, TsMean | TsRank) && d == 1 {
-        for (t, dst) in out.chunks_exact_mut(width).enumerate() {
+        out[..first * width].fill(f64::NAN);
+        for (t, dst) in out.chunks_exact_mut(width).enumerate().skip(first) {
             let row = x.row(t, width);
             // Add +0.0 to canonicalize -0.0 to +0.0, matching the general TsMean path.
             let one = |v: f64| {
@@ -155,12 +171,13 @@ pub(crate) fn rolling_panel(
         return;
     }
     if matches!(op, TsRank | TsRegBetaIf) {
-        return scan_panel(op, d, width, x, y, cond, out);
+        return scan_panel(op, d, (width, first), x, y, cond, out);
     }
     let mut panel = RollingBlocks {
         x: &x,
         y: y.as_ref(),
         width,
+        first,
         d,
         out,
     };
@@ -370,7 +387,7 @@ pub(crate) fn rolling_panel(
 fn scan_panel(
     op: Op,
     d: usize,
-    width: usize,
+    (width, first): (usize, usize),
     mut x: Rows<'_, f64>,
     y: Option<Rows<'_, f64>>,
     cond: Option<Rows<'_, BoolVal>>,
@@ -428,12 +445,12 @@ fn scan_panel(
     match op {
         TsRank => {
             let mut valid = vec![0usize; rows + 1];
-            tiles(&mut |lane, dst| lane.rank(d, &mut valid, dst));
+            tiles(&mut |lane, dst| lane.rank(d, first, &mut valid, dst));
         }
         TsRegBetaIf => {
             let mut valid = vec![0usize; rows + 1];
             let mut samples = Vec::with_capacity(rows);
-            tiles(&mut |lane, dst| lane.regression(d, &mut valid, &mut samples, dst));
+            tiles(&mut |lane, dst| lane.regression(d, first, &mut valid, &mut samples, dst));
         }
         _ => unreachable!(),
     }
@@ -463,6 +480,7 @@ struct RollingBlocks<'a, 'b> {
     y: Option<&'a Rows<'b, f64>>,
     width: usize,
     d: usize,
+    first: usize,
     out: &'a mut [f64],
 }
 
@@ -485,7 +503,9 @@ impl RollingBlocks<'_, '_> {
         let blank = vec![empty; strip];
         let mut accum = vec![empty; strip];
         let required = (3 * d).div_ceil(5).max(min) as u32;
-        out[..(d - 1) * width].fill(f64::NAN);
+        // Keep base aligned to d for exact split and FP order on t >= first.
+        let first_block = self.first / d * d;
+        out[..first_block.max(d - 1) * width].fill(f64::NAN);
         let add = |s: &mut State<T>, k, pos, back, x: f64, y: f64| {
             let valid = x.is_finite() && y.is_finite();
             update(
@@ -517,7 +537,7 @@ impl RollingBlocks<'_, '_> {
                     )
                 }
             };
-            for base in (0..rows).step_by(d) {
+            for base in (first_block..rows).step_by(d) {
                 if base > 0 {
                     accum.fill(empty);
                     for i in (1..d).rev() {
@@ -627,13 +647,13 @@ impl Moments {
 }
 
 impl Lane<'_> {
-    fn rank(&self, d: usize, valid: &mut [usize], out: &mut [f64]) {
+    fn rank(&self, d: usize, first: usize, valid: &mut [usize], out: &mut [f64]) {
         let min = (3 * d).div_ceil(5);
         for (k, &v) in self.x.iter().enumerate() {
             valid[k + 1] = valid[k] + usize::from(v.is_finite());
         }
         out.fill(f64::NAN);
-        for (t, dst) in out.iter_mut().enumerate().skip(d - 1) {
+        for (t, dst) in out.iter_mut().enumerate().skip(first.max(d - 1)) {
             let start = t + 1 - d;
             let n = valid[t + 1] - valid[start];
             if self.x[t].is_finite() && n >= min {
@@ -645,11 +665,13 @@ impl Lane<'_> {
     fn regression(
         &self,
         d: usize,
+        first: usize,
         valid: &mut [usize],
         samples: &mut Vec<(f64, f64)>,
         out: &mut [f64],
     ) {
         samples.clear();
+        // Skipping t < first is bit-exact: BetaWindow left-fold matches full run (len >= 2).
         let mut beta = BetaWindow::default();
         for (k, &response) in self.x.iter().enumerate() {
             let predictor = self.y[k];
@@ -659,7 +681,7 @@ impl Lane<'_> {
             valid[k + 1] = samples.len();
         }
         out.fill(f64::NAN);
-        for (t, dst) in out.iter_mut().enumerate().skip(d - 1) {
+        for (t, dst) in out.iter_mut().enumerate().skip(first.max(d - 1)) {
             let range = valid[t + 1 - d]..valid[t + 1];
             if self.x[t].is_finite() && range.len() >= 2 {
                 *dst = beta.update(samples, range);
@@ -1090,6 +1112,79 @@ mod tests {
             sector_group: groups(),
             industry_group: groups(),
             subindustry_group: groups(),
+        }
+    }
+
+    #[test]
+    fn requested_suffix_is_bit_identical_across_temporal_branches() {
+        use crate::{FactorSpec, UniverseMask, check_factor, evaluate_on_panel_from};
+        let rows = 337;
+        let width = 21;
+        let mask = UniverseMask::new(
+            rows,
+            width,
+            (0..rows * width).map(|i| i % 23 != 7).collect(),
+        )
+        .unwrap();
+        for split in [false, true] {
+            let mut market = fixture(rows, width, split);
+            market.eval_start_idx = 190;
+            let evaluate = |text: &str, offset: usize| {
+                let factor = FactorSpec::parse_toml(text).unwrap();
+                let checked = check_factor(&factor).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+                evaluate_on_panel_from(&checked, &market, &mask, offset)
+            };
+            for e in [
+                "cs_rank(list_days)",
+                "cs_zscore(cs_rank(list_days))",
+                "cs_scale(cs_rank(list_days))",
+                "cs_ind_neutralize_sector(cs_rank(list_days))",
+                "ts_mean(cs_rank(list_days),7)",
+                "ts_sma(cs_rank(list_days),17,3)",
+                "ts_rank(cs_rank(list_days),13)",
+                "ts_max(cs_rank(list_days),11)",
+                "ts_delta(cs_rank(list_days),3)",
+                "ts_delay(cs_rank(list_days),3)",
+                "ts_ret(cs_rank(list_days),3)",
+                "ts_product(cs_rank(list_days),5)",
+                "ts_std(ts_mean(cs_rank(list_days),7),11)",
+                "ts_corr(cs_rank(list_days),to_raw_number(bench_close), 60)",
+                "ts_regbeta_if(cs_rank(list_days),to_raw_number(amount),is_st,20)",
+                "ts_regbeta_if(cs_rank(list_days),to_raw_number(amount),cs_rank(list_days) > 0.1,23)",
+                "ts_decay_linear(where(is_st,cs_rank(list_days),0.0),5)",
+                "ts_sma(ts_mean(cs_rank(list_days),5),8,2)",
+                "ts_wma(fill_nan(cs_rank(list_days),0.0),20)",
+                "cs_rank(ts_argmax(list_days,21)) + ts_sumac_min(cs_rank(list_days),8)",
+            ] {
+                let text = format!("[steps]\noutput='{e}'");
+                let full = evaluate(&text, 0).unwrap().values;
+                for from in [1, 4, 5, 6, 8, 19, 20, 21, 60, 191, 252, 334, 336, 337] {
+                    let got = evaluate(&text, from).unwrap().values;
+                    assert_eq!(got.len(), (rows - from) * width);
+                    for (i, (a, b)) in got.iter().zip(&full[from * width..]).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{e} start={from}, split={split}, index={i}"
+                        );
+                    }
+                }
+            }
+            let branch = "[params]\nw=20\n[steps]\na='cs_rank(list_days)'\noutput='a+ts_mean(a,w)+ts_sma(a,11,3)+ts_delay(a,w)'";
+            let full = evaluate(branch, 0).unwrap().values;
+            for from in [11, 12, 20, 31, 312, 334, 337] {
+                let got = evaluate(branch, from).unwrap().values;
+                assert!(
+                    got.iter()
+                        .zip(&full[from * width..])
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                );
+            }
+            let missing = "[steps]\noutput='cs_rank(open)'";
+            assert_eq!(
+                evaluate(missing, 0).unwrap_err(),
+                evaluate(missing, rows).unwrap_err()
+            );
         }
     }
 
