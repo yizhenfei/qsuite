@@ -39,7 +39,9 @@ fn config_defaults_and_conversion() {
     assert!(eval.quantiles && eval.param_overrides.is_empty());
     assert_eq!(eval.ic_horizon, 1);
     assert_eq!(cfg.llm.api_key_env, "QSUITE_DEEPSEEK_APIKEY");
-    assert_eq!(cfg.llm.max_tokens, None);
+    assert_eq!(cfg.llm.max_tokens, Some(24_576));
+    assert_eq!(cfg.llm.batch_size, 8);
+    assert_eq!(cfg.budget.max_rounds, 100);
     assert_eq!(cfg.llm.rejected_avoid_limit, 20);
     assert_eq!(cfg.complexity_gate.max_ast_nodes, 64);
     let quality = cfg.quality_gate;
@@ -694,6 +696,7 @@ fn feedback_buckets_gate_outcomes_and_caps_unicode_previews() {
     for (corr, expected) in [(0.69, "low"), (0.70, "medium"), (0.85, "high")] {
         let duplicate = RoundFeedbackItem {
             candidate_index: 2,
+            name: None,
             outcome: SanitizedOutcome::from_correlated_conflict(raw.clone(), corr),
         };
         let mut wire = serde_json::to_value(duplicate).unwrap();

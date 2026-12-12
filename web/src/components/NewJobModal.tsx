@@ -37,10 +37,10 @@ interface MiningFormState {
 
 const DEFAULTS: MiningFormState = {
   extraPrompt: '',
-  batchSize: '64',
+  batchSize: '8',
   temperature: '0.7',
   reasoningEffort: '',
-  maxOutputTokens: '',
+  maxOutputTokens: '24576',
   universe: 'all-stock',
   neutralize: 'sector',
   execPrice: 'open',
@@ -55,7 +55,7 @@ const DEFAULTS: MiningFormState = {
   autoFlip: true,
   windowProbe: true,
   allowReplace: false,
-  maxRounds: '15',
+  maxRounds: '100',
   maxTokens: '',
   minListDays: '60',
   truncation: '0.08',

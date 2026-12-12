@@ -56,10 +56,10 @@ section! { LlmConfig, "llm",
     supports_json_object: bool = true,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String> = None => |v| v.as_deref().is_none_or(|s| !s.trim().is_empty()),
-    max_tokens: Option<u32> = None => |v| v.is_none_or(|n| n > 0),
+    max_tokens: Option<u32> = Some(24_576) => |v| v.is_none_or(|n| n > 0),
     timeout_secs: u64 = 300 => |v| *v > 0,
     max_retries: usize = 3,
-    batch_size: usize = 6 => |v| *v > 0,
+    batch_size: usize = 8 => |v| *v > 0,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extra_prompt: Option<String> = None,
     max_repairs: usize = 2,
@@ -131,7 +131,7 @@ section! { DedupGateConfig, "dedup_gate",
 }
 
 section! { BudgetConfig, "budget",
-    max_rounds: usize = 10 => |v| *v > 0,
+    max_rounds: usize = 100 => |v| *v > 0,
     max_accepted: usize = 20,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_total_tokens: Option<u64> = None => |v| v.is_none_or(|n| n > 0),

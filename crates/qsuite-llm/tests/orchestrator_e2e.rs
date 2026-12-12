@@ -489,7 +489,7 @@ fn feedback_from(prompt: &str, round: usize) -> Vec<Value> {
     let (results, next) = feedback.split_once("\n\n").unwrap();
     assert_eq!(
         next,
-        "Propose 6 new diverse, novel candidate factors orthogonal to the library and to each other."
+        "Propose 8 new diverse, novel candidate factors orthogonal to the library and to each other."
     );
     serde_json::from_str(results).unwrap()
 }
