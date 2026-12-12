@@ -43,6 +43,11 @@ fn market_fixture() -> MarketFixture {
     market_fixture_with_first_stock_closes([18, 20, 12, 10, 9, 10])
 }
 
+pub(super) fn daily_dataset_panel() -> MarketPanel {
+    let f = market_fixture();
+    load(&f.store, f.dates[0], f.dates[5], 0, None).unwrap()
+}
+
 fn market_fixture_with_first_stock_closes(first_stock_closes: [i32; 6]) -> MarketFixture {
     market_fixture_for_year(1990, first_stock_closes)
 }

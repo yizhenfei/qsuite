@@ -1,7 +1,6 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp_const)]
 
-use super::Buffers;
-use super::{BoolVal, MarketPanel};
+use super::{BoolVal, Buffers, MarketPanel, TradingDayRows};
 use arrow_array::{Array, Date32Array, Decimal64Array, Int64Array, RecordBatch, StringArray};
 use qsuite_core::{
     Decimal, FinancialReport, SecurityId, SecurityInfo, SecurityType, TradeDate, TradeStatus,
@@ -202,9 +201,10 @@ fn load_daily(
             field => requested.push(parquet_column(**field)),
         }
     }
+    let day_rows = TradingDayRows::new(&panel.dates);
     let mut batch_error = None;
     let visit = |batch: &RecordBatch| {
-        populate_batch(panel, fields, dataset, batch).map_err(|error| {
+        populate_batch(panel, &day_rows, fields, dataset, batch).map_err(|error| {
             let message = error.to_string();
             batch_error = Some(error);
             StoreError::InvariantViolation(message)
@@ -311,6 +311,7 @@ impl<'a> BatchValue<'a> {
 
 fn populate_batch(
     panel: &MarketPanel,
+    day_rows: &TradingDayRows,
     fields: &mut DatasetColumns<'_>,
     dataset: Dataset,
     batch: &RecordBatch,
@@ -322,27 +323,37 @@ fn populate_batch(
         .map(|(field, values)| Ok((BatchValue::new(batch, **field)?, values)))
         .collect::<Result<Vec<_>, FactorError>>()?;
     let width = panel.securities.len();
+    let mut last_id = None;
+    let mut current = None;
+    let nullable = ids.null_count() != 0 || dates.null_count() != 0;
     for row in 0..batch.num_rows() {
-        if ids.is_null(row) || dates.is_null(row) {
+        if nullable && (ids.is_null(row) || dates.is_null(row)) {
             return Err(FactorError::DataError(
                 "null security_id or trade_date in daily dataset".into(),
             ));
         }
-        let id: SecurityId = ids.value(row).parse().map_err(|error| {
-            FactorError::DataError(format!("invalid security_id in daily dataset: {error}"))
-        })?;
-        let date = TradeDate::from_days_since_epoch(dates.value(row)).map_err(|error| {
-            FactorError::DataError(format!("invalid trade_date in daily dataset: {error}"))
-        })?;
-        let Ok(t) = panel.dates.binary_search(&date) else {
+        let symbol = ids.value(row);
+        if last_id != Some(symbol) {
+            let id: SecurityId = symbol.parse().map_err(|error| {
+                FactorError::DataError(format!("invalid security_id in daily dataset: {error}"))
+            })?;
+            last_id = Some(symbol);
+            current = panel
+                .securities
+                .binary_search_by_key(&id, |security| security.security_id)
+                .ok();
+        }
+        let day = dates.value(row);
+        let Some(t) = day_rows.get(day) else {
+            TradeDate::from_days_since_epoch(day).map_err(|error| {
+                FactorError::DataError(format!("invalid trade_date in daily dataset: {error}"))
+            })?;
             continue;
         };
-        let Ok(col) = panel
-            .securities
-            .binary_search_by_key(&id, |security| security.security_id)
-        else {
+        let Some(col) = current else {
             continue;
         };
+        let date = panel.dates[t];
         let security = &panel.securities[col];
         let cell = t * width + col;
         if !listed(security, date)
@@ -539,4 +550,120 @@ fn yoy(
     let current = single_quarter(latest, visible, metric)?;
     let denominator = previous.abs();
     (denominator > Decimal::new(1, 6)).then(|| (current - previous) / denominator)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::ArrayRef;
+    use std::sync::Arc;
+
+    fn batch(ids: &[Option<&str>], days: &[Option<i32>], values: Vec<Option<i64>>) -> RecordBatch {
+        RecordBatch::try_from_iter([
+            (
+                "security_id",
+                Arc::new(StringArray::from(ids.to_vec())) as ArrayRef,
+            ),
+            (
+                "trade_date",
+                Arc::new(Date32Array::from(days.to_vec())) as ArrayRef,
+            ),
+            ("free_share", Arc::new(Int64Array::from(values)) as ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn daily_key_validation_also_covers_skipped_cells() {
+        let panel = crate::tests::daily_dataset_panel();
+        let rows = TradingDayRows::new(&panel.dates);
+        let mut output = vec![f64::NAN; panel.dates.len() * panel.securities.len()];
+        let unknown = Some("000001.SZ");
+        let day = Some(panel.dates[0].days_since_epoch());
+        for (id, date, error) in [
+            (unknown, Some(i32::MAX), "invalid trade_date"),
+            (unknown, Some(i32::MIN), "invalid trade_date"),
+            (Some("wrong"), Some(0), "invalid security_id"),
+            (Some(""), day, "invalid security_id"),
+            (None, day, "null security_id"),
+            (unknown, None, "null security_id"),
+        ] {
+            let record = batch(&[unknown, id], &[day, date], vec![Some(10), Some(11)]);
+            let result = populate_batch(
+                &panel,
+                &rows,
+                &mut [(&BuiltinField::FreeCap, &mut output)],
+                Dataset::DailyBasic,
+                &record,
+            );
+            assert!(matches!(result, Err(FactorError::DataError(msg)) if msg.starts_with(error)));
+        }
+    }
+
+    #[test]
+    fn daily_rows_follow_symbol_changes_and_trading_calendar() {
+        let panel = crate::tests::daily_dataset_panel();
+        let rows = TradingDayRows::new(&panel.dates);
+        let a = Some("600000.SH");
+        let b = Some("600001.SH");
+        let etf = Some("510300.SH");
+        let days: Vec<_> = panel
+            .dates
+            .iter()
+            .map(|d| Some(d.days_since_epoch()))
+            .collect();
+        let gap = Some(panel.dates[2].days_since_epoch() + 1);
+        let width = panel.securities.len();
+        let mut output = vec![f64::NAN; days.len() * width];
+        let first = batch(
+            &[a, a, b, b, b, etf, etf, a],
+            &[
+                days[0], gap, days[1], days[3], days[5], days[0], days[1], days[2],
+            ],
+            vec![
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+            ],
+        );
+        let second = batch(
+            &[a, a, Some("000001.SZ"), a],
+            &[days[3], days[4], days[4], days[5]],
+            vec![Some(9), None, Some(10), Some(11)],
+        );
+        for record in [first, second] {
+            populate_batch(
+                &panel,
+                &rows,
+                &mut [(&BuiltinField::FreeCap, &mut output)],
+                Dataset::DailyBasic,
+                &record,
+            )
+            .unwrap();
+        }
+        for (symbol, expected) in [
+            (a, [1, 0, 8, 9, 0, 11]),
+            (b, [0, 3, 0, 0, 0, 0]),
+            (etf, [0, 7, 0, 0, 0, 0]),
+        ] {
+            let col = panel
+                .securities
+                .iter()
+                .position(|s| s.security_id.to_string() == symbol.unwrap())
+                .unwrap();
+            for (t, v) in expected.into_iter().enumerate() {
+                let actual = output[t * width + col];
+                if v == 0 {
+                    assert!(actual.is_nan())
+                } else {
+                    assert_eq!(actual.to_bits(), f64::from(v).to_bits());
+                }
+            }
+        }
+    }
 }

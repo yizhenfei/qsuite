@@ -46,6 +46,28 @@ pub(crate) struct Metadata {
 
 pub(crate) mod tushare;
 
+struct TradingDayRows {
+    start: i32,
+    rows: Vec<usize>,
+}
+
+impl TradingDayRows {
+    fn new(dates: &[TradeDate]) -> Self {
+        let start = dates[0].days_since_epoch();
+        let end = dates[dates.len() - 1].days_since_epoch();
+        let mut rows = vec![usize::MAX; (end - start) as usize + 1];
+        for (row, date) in dates.iter().enumerate() {
+            rows[(date.days_since_epoch() - start) as usize] = row;
+        }
+        Self { start, rows }
+    }
+
+    fn get(&self, day: i32) -> Option<usize> {
+        let row = *self.rows.get(day.wrapping_sub(self.start) as usize)?;
+        (row != usize::MAX).then_some(row)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PanelLoadTiming {
     pub total: Duration,
@@ -338,11 +360,7 @@ mod math {
     ) -> Result<(), StoreError> {
         let first = dates[0];
         let last = dates[dates.len() - 1];
-        let start = first.days_since_epoch();
-        let mut rows = vec![None; (last.days_since_epoch() - start) as usize + 1];
-        for (row, date) in dates.iter().enumerate() {
-            rows[(date.days_since_epoch() - start) as usize] = Some(row);
-        }
+        let rows = TradingDayRows::new(dates);
         let cols: HashMap<_, _> = securities
             .iter()
             .enumerate()
@@ -353,15 +371,30 @@ mod math {
             let ids = column::<StringArray>(batch, "security_id")?;
             let days = column::<Date32Array>(batch, "trade_date")?;
             cells.clear();
+            cells.reserve(batch.num_rows());
+            let mut last_id = None;
+            let mut current = None;
             for i in 0..batch.num_rows() {
-                let Some(&col) = cols.get(ids.value(i)) else {
+                let id = ids.value(i);
+                if last_id != Some(id) {
+                    last_id = Some(id);
+                    current = cols.get(id).map(|&col| {
+                        let s = &securities[col];
+                        (
+                            col,
+                            s.list_date.days_since_epoch(),
+                            s.delist_date.map_or(i32::MAX, TradeDate::days_since_epoch),
+                        )
+                    });
+                }
+                let Some((col, list, delist)) = current else {
                     continue;
                 };
-                let Some(&Some(row)) = rows.get(days.value(i).wrapping_sub(start) as usize) else {
-                    continue;
-                };
-                let s = &securities[col];
-                if dates[row] >= s.list_date && s.delist_date.is_none_or(|end| dates[row] < end) {
+                let day = days.value(i);
+                if day >= list
+                    && day < delist
+                    && let Some(row) = rows.get(day)
+                {
                     cells.push((i, row * securities.len() + col));
                 }
             }
@@ -520,6 +553,7 @@ mod math {
         }
         if fields.contains(&Cap) || fields.contains(&CircCap) {
             let shares = &metadata.shares;
+            let [mut cap, mut circ_cap] = out.numeric.get_disjoint_mut([&Cap, &CircCap]);
             for (i, s) in p.securities.iter().enumerate() {
                 let Some(history) = shares.get(&s.security_id) else {
                     continue;
@@ -537,11 +571,11 @@ mod math {
                     if p.trade_status[k] == Some(TradeStatus::Trading)
                         && let Some(r) = current
                     {
-                        if let Some(v) = out.numeric.get_mut(&Cap) {
+                        if let Some(v) = &mut cap {
                             v[k] = r.total_shares as f64;
                         }
                         if r.circulating_shares > 0
-                            && let Some(v) = out.numeric.get_mut(&CircCap)
+                            && let Some(v) = &mut circ_cap
                         {
                             v[k] = r.circulating_shares as f64;
                         }
@@ -584,10 +618,11 @@ mod math {
                         if p.trade_status[k] != Some(TradeStatus::Trading) {
                             continue;
                         }
+                        let factor = p.adj_factor[k];
                         for (field, values) in &mut daily {
                             values[k] = match field {
                                 Cap | CircCap | FreeCap => bars.value(RawClose, i, 1.0) * values[k],
-                                _ => bars.value(*field, i, p.adj_factor[k]),
+                                _ => bars.value(*field, i, factor),
                             };
                         }
                     }
