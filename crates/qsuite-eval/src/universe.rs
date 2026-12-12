@@ -165,6 +165,7 @@ impl<'a> EvalContext<'a> {
         let eval_dates = dates[start..stop].to_vec();
         let obs_dates = dates[eval_start_idx..stop - 2].to_vec();
         DataView {
+            prepare_stats: Default::default(),
             load_timing: Default::default(),
             price_history: vec![],
             sim_context: c.data_request(0, FieldSet::new()).unwrap().sim_context,

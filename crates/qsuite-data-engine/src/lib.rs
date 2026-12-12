@@ -101,7 +101,18 @@ impl DataRequest {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrepareStats {
+    pub grid_rebuilt: bool,
+    pub sim_rebuilt: bool,
+    pub fields_loaded: Vec<String>,
+    pub fields_reused: usize,
+    pub fields_dropped: usize,
+    pub elapsed_ms: u64,
+}
+
 pub struct DataView {
+    pub prepare_stats: PrepareStats,
     pub load_timing: ContextLoadTiming,
     pub price_history: Vec<f64>,
     pub sim_context: Option<SimContextRequest>,
@@ -124,6 +135,10 @@ pub struct DataView {
 }
 
 impl DataView {
+    pub fn last_prepare_stats(&self) -> &PrepareStats {
+        &self.prepare_stats
+    }
+
     pub fn panel(&self) -> &MarketPanel {
         &self.panel
     }
@@ -199,6 +214,10 @@ impl DataEngine {
                 && v.min_list_days == c.min_list_days
                 && state.lookback == c.lookback()
         });
+        let previous = self.resident.as_ref().map_or(0, |state| {
+            let columns = &state.view.panel.loaded;
+            columns.numeric.len() + columns.boolean.len()
+        });
         if !same {
             self.resident = None;
             let Base {
@@ -210,6 +229,7 @@ impl DataEngine {
             let start = panel.dates.partition_point(|date| *date < c.eval_start);
 
             let view = DataView {
+                prepare_stats: PrepareStats::default(),
                 latest: panel.latest_trade_date,
                 eval_dates: panel.dates[start..].to_vec(),
                 obs_dates: vec![],
@@ -249,6 +269,7 @@ impl DataEngine {
         let columns = &mut view.panel.loaded;
         columns.numeric.retain(|field, _| c.fields.contains(field));
         columns.boolean.retain(|field, _| c.fields.contains(field));
+        let fields_reused = columns.numeric.len() + columns.boolean.len();
         let current = columns
             .numeric
             .keys()
@@ -292,7 +313,17 @@ impl DataEngine {
             }
             build_sim(view, &self.store, sim, &mut timing)?;
         }
+        let mut fields_loaded: Vec<_> = missing.iter().map(|f| f.as_str().to_owned()).collect();
+        fields_loaded.sort_unstable();
         timing.total_us = dur_us(started.elapsed());
+        view.prepare_stats = PrepareStats {
+            grid_rebuilt: !same,
+            sim_rebuilt: rebuild && c.sim_context.is_some(),
+            fields_loaded,
+            fields_reused,
+            fields_dropped: previous - fields_reused,
+            elapsed_ms: timing.total_us / 1000,
+        };
         view.load_timing = timing;
         Ok(view)
     }

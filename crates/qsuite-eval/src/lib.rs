@@ -32,7 +32,7 @@ pub use metrics::{
 };
 use qsuite_core::TradeDate;
 use qsuite_data_engine::DataEngine;
-pub use qsuite_data_engine::DataEngineError as EvalError;
+pub use qsuite_data_engine::{DataEngineError as EvalError, PrepareStats};
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, ParamValue, check_factor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -218,12 +218,27 @@ impl EvalContext<'_> {
         spec: &FactorSpec,
         config: &EvalConfig,
     ) -> Result<(FactorEvalReport, Vec<f64>), EvalError> {
+        self.evaluate_with_signal_and_timing(spec, config)
+            .map(|(report, values, _)| (report, values))
+    }
+
+    pub fn evaluate_with_signal_and_timing(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+    ) -> Result<(FactorEvalReport, Vec<f64>, FactorEvalRunTiming), EvalError> {
+        let started = Instant::now();
         self.check_config(config)?;
+        let stage = Instant::now();
         let (effective, checked) = prepare_factor(spec, config)?;
-        let (values, _) = self.evaluate_factor_signal(&checked)?;
-        let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
-        let (report, _, _) = self.evaluate_sample_for_spec(&effective, checked, config, &sample);
-        Ok((report, values))
+        let check_factor_us = dur_us(stage.elapsed());
+        let (values, expr_eval) = self.evaluate_factor_signal(&checked)?;
+        let (report, mut timing) =
+            self.evaluate_prepared_signal(&effective, checked, &values, config)?;
+        timing.check_factor_us = check_factor_us;
+        timing.expr_eval = expr_eval;
+        timing.total_us = dur_us(started.elapsed());
+        Ok((report, values, timing))
     }
 
     pub fn evaluate_signal_for_spec(
@@ -232,11 +247,49 @@ impl EvalContext<'_> {
         values: &[f64],
         config: &EvalConfig,
     ) -> Result<FactorEvalReport, EvalError> {
+        self.evaluate_signal_for_spec_with_timing(spec, values, config)
+            .map(|(report, _)| report)
+    }
+
+    pub fn evaluate_signal_for_spec_with_timing(
+        &self,
+        spec: &FactorSpec,
+        values: &[f64],
+        config: &EvalConfig,
+    ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
+        let started = Instant::now();
         self.check_config(config)?;
+        let stage = Instant::now();
         let (effective, checked) = prepare_factor(spec, config)?;
+        let check_factor_us = dur_us(stage.elapsed());
+        let (report, mut timing) =
+            self.evaluate_prepared_signal(&effective, checked, values, config)?;
+        timing.check_factor_us = check_factor_us;
+        timing.total_us = dur_us(started.elapsed());
+        Ok((report, timing))
+    }
+
+    fn evaluate_prepared_signal(
+        &self,
+        effective: &FactorSpec,
+        checked: CheckedFactor,
+        values: &[f64],
+        config: &EvalConfig,
+    ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
+        let stage = Instant::now();
         let sample = self.build_sample_from_factor_signal(values, checked.warmup_days)?;
-        let (report, _, _) = self.evaluate_sample_for_spec(&effective, checked, config, &sample);
-        Ok(report)
+        let build_observations_us = dur_us(stage.elapsed());
+        let (report, simulate, compute_metrics_us) =
+            self.evaluate_sample_for_spec(effective, checked, config, &sample);
+        Ok((
+            report,
+            FactorEvalRunTiming {
+                build_observations_us,
+                simulate,
+                compute_metrics_us,
+                ..Default::default()
+            },
+        ))
     }
 
     fn evaluate_checked_with_timing(

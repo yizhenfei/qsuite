@@ -234,7 +234,7 @@ pub(super) fn run(
             let _ = writeln!(err, "{ROUND_HEADER}");
             header_printed = true;
         }
-        let t = round.timing;
+        let t = &round.timing;
         let _ = writeln!(
             err,
             "{:>5} | {:>3} | {:>3} | {:>3} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6} | {:>5} | {:>6} | {:>5} | {:>5} | {:>5}",
@@ -277,7 +277,7 @@ pub(super) fn run(
             }),
         )?;
     } else {
-        let t = summary.timing;
+        let t = &summary.timing;
         if header_printed {
             let _ = writeln!(err);
         }
