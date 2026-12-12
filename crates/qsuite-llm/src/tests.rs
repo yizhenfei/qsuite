@@ -219,6 +219,31 @@ fn malformed_candidate_response_reports_parse_error_with_tail() {
     ));
 }
 
+#[test]
+fn normalize_expr_toml_repairs_unquoted_and_unclosed_step_strings() {
+    let unquoted = "[params]\nwin = 20\n\n[steps]\nr1 = ts_ret(close, 1)\noutput = cs_rank(r1)";
+    let repaired = normalize_expr_toml(unquoted).expect("unquoted steps repaired");
+    let spec = FactorSpec::parse_toml(&repaired).unwrap();
+    check_factor(&spec).unwrap();
+
+    let unclosed_double =
+        "[params]\nwin = 15\n\n[steps]\nprev = \"ts_delay(close, 1)\noutput = \"cs_rank(prev)\"";
+    let repaired = normalize_expr_toml(unclosed_double).expect("unclosed double quote repaired");
+    let spec = FactorSpec::parse_toml(&repaired).unwrap();
+    check_factor(&spec).unwrap();
+
+    let unclosed_single = "[steps]\nprev = 'ts_delay(close, 1)\noutput = 'cs_rank(prev)'";
+    let repaired = normalize_expr_toml(unclosed_single).expect("unclosed single quote repaired");
+    let spec = FactorSpec::parse_toml(&repaired).unwrap();
+    check_factor(&spec).unwrap();
+
+    assert_eq!(
+        normalize_expr_toml("[params]\nwin = 5\n[steps]\noutput = 'cs_rank(close)'"),
+        None
+    );
+    assert_eq!(normalize_expr_toml("["), None);
+}
+
 #[derive(Default)]
 struct MockProvider {
     replies: RefCell<VecDeque<Result<CompletionResponse, LlmError>>>,

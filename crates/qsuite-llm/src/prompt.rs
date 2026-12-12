@@ -40,15 +40,15 @@ T and U denote numeric value types. S, S1, and S2 denote Series or Panel, with P
 
 Complexity limits: max_ast_nodes = {}, max_ast_depth = {}, max_params = {}.
 
-Use an optional [params] table for numeric constants and a [steps] table for ordered expression strings. Each step can reference fields, parameters, and earlier steps. The final step must be named output.
+Use an optional [params] table for numeric constants and a [steps] table for ordered expression strings. Quote every [steps] expression with single quotes ('...') so no JSON escaping is needed, and do not name any step or parameter after an allowed field. Each step can reference fields, parameters, and earlier steps. The final step must be named output.
 
 ```toml
 [params]
 lookback = 5
 
 [steps]
-momentum = "ts_ret(close, lookback)"
-output = "cs_rank(momentum)"
+momentum = 'ts_ret(close, lookback)'
+output = 'cs_rank(momentum)'
 ```
 
 Return only a JSON object in this exact shape, without extra keys or Markdown:

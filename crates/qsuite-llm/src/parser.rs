@@ -90,3 +90,73 @@ fn salvage_candidates(raw: &str) -> Vec<GeneratedCandidate> {
     }
     candidates
 }
+
+fn is_step_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Deterministically repairs unambiguous quoting omissions inside `[steps]`
+/// when an LLM omits TOML quotes or drops a closing quote inside JSON strings.
+/// Returns `Some(repaired)` only if at least one `[steps]` line was modified.
+pub fn normalize_expr_toml(raw: &str) -> Option<String> {
+    let mut in_steps = false;
+    let mut changed = false;
+    let mut out = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+            let header = trimmed
+                .split_once('#')
+                .map_or(trimmed, |(before, _)| before.trim());
+            if header.ends_with(']') {
+                in_steps = header == "[steps]";
+                out.push(line.to_owned());
+                continue;
+            }
+        }
+
+        if in_steps
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && let Some((lhs, rhs)) = line.split_once('=')
+        {
+            let key = lhs.trim();
+            let val = rhs.trim();
+            if is_step_ident(key) && !val.is_empty() {
+                if val.starts_with('"')
+                    && !val.starts_with("\"\"")
+                    && !val.ends_with('"')
+                    && !val[1..].contains(['"', '\''])
+                {
+                    out.push(format!("{lhs}= {val}\""));
+                    changed = true;
+                    continue;
+                }
+                if val.starts_with('\'')
+                    && !val.starts_with("''")
+                    && !val.ends_with('\'')
+                    && !val[1..].contains('\'')
+                {
+                    out.push(format!("{lhs}= {val}'"));
+                    changed = true;
+                    continue;
+                }
+                if !val.contains(['"', '\'']) && !val.starts_with(['[', '{']) {
+                    out.push(format!("{lhs}= '{val}'"));
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+
+        out.push(line.to_owned());
+    }
+
+    changed.then(|| out.join("\n"))
+}

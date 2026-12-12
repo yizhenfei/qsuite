@@ -13,7 +13,9 @@ pub use firewall::{
 };
 pub use gate::*;
 pub use orchestrator::*;
-pub use parser::{GeneratedCandidate, parse_candidates_response, strip_code_fence};
+pub use parser::{
+    GeneratedCandidate, normalize_expr_toml, parse_candidates_response, strip_code_fence,
+};
 pub use policy::*;
 pub use prompt::{build_followup_user_prompt, build_opening_user_prompt, build_system_prompt};
 

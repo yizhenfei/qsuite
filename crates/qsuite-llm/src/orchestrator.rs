@@ -492,8 +492,22 @@ impl<'a> MineOrchestrator<'a> {
 
     fn precheck(&self, raw: &str) -> Result<Precheck, LlmError> {
         use MiningOutcome::*;
+        let mut expr_toml = raw.to_owned();
         let spec = match FactorSpec::parse_toml(raw) {
             Ok(spec) => spec,
+            Err(error @ qsuite_factor::FactorError::TomlParse(_)) => {
+                match normalize_expr_toml(raw).and_then(|normalized| {
+                    FactorSpec::parse_toml(&normalized)
+                        .ok()
+                        .map(|spec| (normalized, spec))
+                }) {
+                    Some((normalized, spec)) => {
+                        expr_toml = normalized;
+                        spec
+                    }
+                    None => return Ok(Precheck::Rejected(RejectedCandidate::invalid(ParseError, error))),
+                }
+            }
             Err(error) => return Ok(Precheck::Rejected(RejectedCandidate::invalid(ParseError, error))),
         };
         let checked = match check_factor(&spec) {
@@ -511,7 +525,7 @@ impl<'a> MineOrchestrator<'a> {
             return Ok(Precheck::Rejected(RejectedCandidate::duplicate(existing, &checked.expr_hash)));
         }
         Ok(Precheck::Ready(Box::new(PendingCandidate {
-            spec, checked, expr_toml: raw.into(), flipped_hash: None, evaluation: None,
+            spec, checked, expr_toml, flipped_hash: None, evaluation: None,
         })))
     }
 
