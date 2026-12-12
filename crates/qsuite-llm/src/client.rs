@@ -148,6 +148,7 @@ impl OpenAiCompatClient {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(cfg.timeout_secs)))
             .max_redirects(0)
+            .http_status_as_error(false)
             .build()
             .into();
         Ok(Self {
@@ -186,17 +187,27 @@ impl OpenAiCompatClient {
         payload
     }
 
-    fn send(&self, authorization: &HeaderValue, body: &str) -> Result<Vec<u8>, ureq::Error> {
+    fn send(&self, authorization: &HeaderValue, body: &str) -> Result<Vec<u8>, SendError> {
         let mut response = self
             .agent
             .post(&self.cfg.endpoint)
             .header(AUTHORIZATION, authorization.clone())
             .header(CONTENT_TYPE, "application/json")
-            .send(body)?;
-        if !response.status().is_success() {
-            return Err(ureq::Error::StatusCode(response.status().as_u16()));
+            .send(body)
+            .map_err(SendError::Transport)?;
+        let status = response.status();
+        if !status.is_success() {
+            let detail = response
+                .body_mut()
+                .read_to_vec()
+                .ok()
+                .and_then(|bytes| extract_error_detail(&bytes));
+            return Err(SendError::Status(status.as_u16(), detail));
         }
-        response.body_mut().read_to_vec()
+        response
+            .body_mut()
+            .read_to_vec()
+            .map_err(SendError::Transport)
     }
 }
 
@@ -238,11 +249,11 @@ impl LlmProvider for OpenAiCompatClient {
                     }
                     Err(error) => return Err(error),
                 },
-                Err(error) if attempt < self.cfg.max_retries && is_transient(&error) => {
+                Err(error) if attempt < self.cfg.max_retries && error.is_transient() => {
                     thread::sleep(Duration::from_millis(500 << attempt.min(4)));
                     attempt += 1;
                 }
-                Err(error) => return Err(request_error(&error)),
+                Err(error) => return Err(error.into_llm_error()),
             }
         }
     }
@@ -261,6 +272,56 @@ pub(crate) fn is_transient(error: &ureq::Error) -> bool {
         ),
         _ => false,
     }
+}
+
+enum SendError {
+    Status(u16, Option<String>),
+    Transport(ureq::Error),
+}
+
+impl SendError {
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Status(429 | 500..=599, _) => true,
+            Self::Status(_, _) => false,
+            Self::Transport(error) => is_transient(error),
+        }
+    }
+
+    fn into_llm_error(self) -> LlmError {
+        match self {
+            Self::Status(status, Some(detail)) => LlmError::Http(format!(
+                "completion endpoint returned status {status}: {detail}"
+            )),
+            Self::Status(status, None) => {
+                LlmError::Http(format!("completion endpoint returned status {status}"))
+            }
+            Self::Transport(error) => request_error(&error),
+        }
+    }
+}
+
+pub(crate) fn extract_error_detail(body: &[u8]) -> Option<String> {
+    let raw = if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("error").and_then(Value::as_str))
+            .or_else(|| value.get("message").and_then(Value::as_str))
+            .map(str::to_owned)
+            .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
+    } else {
+        String::from_utf8_lossy(body).into_owned()
+    };
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    let end = compact
+        .char_indices()
+        .nth(300)
+        .map_or(compact.len(), |(idx, _)| idx);
+    Some(compact[..end].to_owned())
 }
 
 fn request_error(error: &ureq::Error) -> LlmError {

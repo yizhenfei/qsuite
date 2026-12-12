@@ -12,6 +12,7 @@ interface MiningFormState {
   batchSize: string;
   temperature: string;
   reasoningEffort: string;
+  maxOutputTokens: string;
   universe: string;
   neutralize: string;
   execPrice: string;
@@ -35,9 +36,10 @@ interface MiningFormState {
 
 const DEFAULTS: MiningFormState = {
   extraPrompt: '',
-  batchSize: '6',
+  batchSize: '64',
   temperature: '0.7',
   reasoningEffort: '',
+  maxOutputTokens: '',
   universe: 'all-stock',
   neutralize: 'sector',
   execPrice: 'open',
@@ -51,7 +53,7 @@ const DEFAULTS: MiningFormState = {
   posYear: '0.60',
   autoFlip: true,
   allowReplace: false,
-  maxRounds: '10',
+  maxRounds: '15',
   maxTokens: '',
   minListDays: '60',
   truncation: '0.08',
@@ -97,6 +99,9 @@ function buildTomlFromForm(form: MiningFormState, model?: LlmModel) {
   if (form.reasoningEffort && model?.reasoning_efforts.includes(form.reasoningEffort)) {
     lines.push(`reasoning_effort = ${escapeTomlString(form.reasoningEffort)}`);
   }
+  if (form.maxOutputTokens.trim()) {
+    lines.push(`max_tokens = ${num(form.maxOutputTokens)}`);
+  }
   const prompt = form.extraPrompt.trim();
   if (prompt) lines.push(`extra_prompt = ${escapeTomlString(prompt)}`);
 
@@ -125,10 +130,9 @@ function buildTomlFromForm(form: MiningFormState, model?: LlmModel) {
   if (form.allowReplace !== DEFAULTS.allowReplace) gate2.push(`allow_replace = ${form.allowReplace}`);
   if (gate2.length) lines.push('', '[gate2_dedup]', ...gate2);
 
-  const budget: string[] = [];
-  if (differs(form.maxRounds, DEFAULTS.maxRounds)) budget.push(`max_rounds = ${num(form.maxRounds)}`);
+  const budget: string[] = [`max_rounds = ${num(form.maxRounds)}`];
   if (form.maxTokens.trim()) budget.push(`max_total_tokens = ${num(form.maxTokens)}`);
-  if (budget.length) lines.push('', '[budget]', ...budget);
+  lines.push('', '[budget]', ...budget);
 
   return lines.join('\n');
 }
@@ -157,8 +161,9 @@ function validateForm(form: MiningFormState, model: LlmModel): string | undefine
   if (!form.startDate.trim()) return '请选择评测开始日期';
   if (form.endDate.trim() && form.endDate < form.startDate) return '结束日期不能早于开始日期';
   return (
-    intRange(form.batchSize, 1, 64, '每轮生成因子数')
+    intRange(form.batchSize, 1, 128, '每轮生成因子数')
     ?? (model.supports_temperature && form.temperature.trim() ? floatRange(form.temperature, 0, 2, '采样温度') : undefined)
+    ?? (form.maxOutputTokens.trim() ? intPositive(form.maxOutputTokens, '单次输出上限') : undefined)
     ?? finiteNum(form.minIr, '最低 IR')
     ?? finiteNum(form.minFitness, '最低 Fitness')
     ?? floatRange(form.minRankIc, 0, 1, '最低 RankIC')
@@ -349,8 +354,12 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
                   placeholder="补充研究方向、偏好字段或约束要求，支持多行输入" />
                 <div className="field-grid two">
                   <label>每轮生成因子数
-                    <input className="mono" type="number" min={1} max={64} step={1} value={form.batchSize}
+                    <input className="mono" type="number" min={1} max={128} step={1} value={form.batchSize}
                       onChange={(event) => patchForm('batchSize', event.target.value)} />
+                  </label>
+                  <label>单次输出上限（max_tokens，可选）
+                    <input className="mono" type="number" min={1} step={1} placeholder="不限" value={form.maxOutputTokens}
+                      onChange={(event) => patchForm('maxOutputTokens', event.target.value)} />
                   </label>
                   {selectedModel?.supports_temperature && <label>采样温度
                     <input className="mono" type="number" min={0} max={2} step={0.1} value={form.temperature}

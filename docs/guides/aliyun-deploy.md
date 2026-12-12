@@ -160,8 +160,9 @@ qfactor = "/data/app/bin/qfactor"
 # 建议设为 vCPU 核数 - 1（如 8 核设 6 或 7），避免评测打满 CPU 时影响 Web 响应
 max_eval_concurrency = 6
 
-[llm]
-api_key = "sk-..."
+[llm.api_keys]
+deepseek = "sk-..."
+# bedrock = "ABSK..."
 
 [tushare]
 token = "..."

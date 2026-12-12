@@ -466,6 +466,29 @@ fn retries_are_limited_to_transient_errors() {
     ));
 }
 
+#[test]
+fn extract_error_detail_parses_json_and_truncates_plain_text() {
+    let openrouter = br#"{"error":{"message":"This request requires more credits, or fewer max_tokens.","code":402}}"#;
+    assert_eq!(
+        client::extract_error_detail(openrouter).as_deref(),
+        Some("This request requires more credits, or fewer max_tokens.")
+    );
+    let plain = b"  unsupported\n  region  ";
+    assert_eq!(
+        client::extract_error_detail(plain).as_deref(),
+        Some("unsupported region")
+    );
+    let long = "x".repeat(400);
+    assert_eq!(
+        client::extract_error_detail(long.as_bytes())
+            .unwrap()
+            .chars()
+            .count(),
+        300
+    );
+    assert_eq!(client::extract_error_detail(b"   \n\t "), None);
+}
+
 fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
     FactorRecord {
         id,
