@@ -30,6 +30,10 @@ pub struct DataEnginePerf {
     pub eval_prepare_ms: u64,
     pub dedup_prepare_ms: u64,
     pub sync_prepare_ms: u64,
+    #[serde(default)]
+    pub panel_load_ms: u64,
+    #[serde(default)]
+    pub sim_build_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -56,6 +60,8 @@ pub struct EvalBreakdownPerf {
     pub worker_busy_sum_ms: u64,
     #[serde(default)]
     pub tail_idle_ms: u64,
+    #[serde(default)]
+    pub probe_wall_ms: u64,
     pub evaluated_candidates: usize,
     #[serde(default)]
     pub probe_variants: usize,
@@ -75,6 +81,10 @@ pub struct DedupBreakdownPerf {
     pub coarse_hits: usize,
     #[serde(default)]
     pub panel_cache_hits: usize,
+    #[serde(default)]
+    pub dedup_panel_cache_entries: usize,
+    #[serde(default)]
+    pub dedup_panel_cache_mb: u64,
     pub panels_recomputed: usize,
     pub early_exits: usize,
     pub prepare_ms: u64,
@@ -87,6 +97,10 @@ pub struct MemoryPerf {
     pub rss_mb: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwm_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_panel_cache_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_panel_cache_entries: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -133,6 +147,8 @@ fn parse_proc_status_memory(text: &str) -> Option<MemoryPerf> {
     Some(MemoryPerf {
         rss_mb: mib("VmRSS:")?,
         hwm_mb: mib("VmHWM:"),
+        dedup_panel_cache_mb: None,
+        dedup_panel_cache_entries: None,
     })
 }
 
@@ -160,6 +176,8 @@ impl DataEnginePerf {
         self.fields_loaded.extend_from_slice(&stats.fields_loaded);
         self.fields_reused += stats.fields_reused;
         self.fields_dropped += stats.fields_dropped;
+        self.panel_load_ms += stats.panel_load_ms;
+        self.sim_build_ms += stats.sim_build_ms;
         let ms = match phase {
             PreparePhase::Eval => &mut self.eval_prepare_ms,
             PreparePhase::Dedup => &mut self.dedup_prepare_ms,
@@ -185,6 +203,7 @@ struct EvalPerfAcc {
     stats: BatchPoolStats,
     evaluated_candidates: usize,
     probe_variants: usize,
+    probe_wall_ms: u64,
 }
 
 impl EvalPerfAcc {
@@ -206,12 +225,14 @@ impl EvalPerfAcc {
     }
 
     fn finish(self) -> EvalBreakdownPerf {
-        EvalBreakdownPerf::aggregate_with_probes(
+        let mut perf = EvalBreakdownPerf::aggregate_with_probes(
             self.timings,
             self.stats,
             self.evaluated_candidates,
             self.probe_variants,
-        )
+        );
+        perf.probe_wall_ms = self.probe_wall_ms;
+        perf
     }
 }
 
@@ -346,6 +367,51 @@ pub struct RoundSummary {
     pub timing: RoundTiming,
 }
 
+impl RoundSummary {
+    pub fn format_log_line(&self) -> String {
+        let t = &self.timing;
+        let probe_ms = t.eval_breakdown.as_ref().map_or(0, |eb| eb.probe_wall_ms);
+        let init_eval_ms = t.eval_ms.saturating_sub(probe_ms);
+        let probe_vars = t.eval_breakdown.as_ref().map_or(0, |eb| eb.probe_variants);
+        let (cache_hits, coarse_hits, cache_mb, cache_entries) =
+            t.dedup_breakdown.as_ref().map_or((0, 0, 0, 0), |db| {
+                (
+                    db.panel_cache_hits,
+                    db.coarse_hits,
+                    db.dedup_panel_cache_mb,
+                    db.dedup_panel_cache_entries,
+                )
+            });
+        let rss_suffix = t
+            .memory
+            .as_ref()
+            .map_or_else(String::new, |m| format!(" rss={}MB", m.rss_mb));
+        let sec = |ms: u64| format!("{}.{}s", ms / 1000, (ms % 1000) / 100);
+        format!(
+            "[round {}] gen={} acc={} qf={} corr={} dup={} err={} | total={} (llm={} ctx={} eval={} probe={} dedup={}) | probe_vars={} cache={}/{} ({}MB/{}){}",
+            self.round_no,
+            self.generated,
+            self.accepted,
+            self.quality_failed,
+            self.too_correlated,
+            self.hash_dup,
+            self.rejected_syntax,
+            sec(t.total_ms),
+            sec(t.llm_ms),
+            sec(t.ctx_ms),
+            sec(init_eval_ms),
+            sec(probe_ms),
+            sec(t.dedup_ms),
+            probe_vars,
+            cache_hits,
+            coarse_hits,
+            cache_mb,
+            cache_entries,
+            rss_suffix,
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct MineRunSummary {
     pub run_id: i64,
@@ -382,16 +448,24 @@ struct RoundPerf {
 }
 
 impl RoundPerf {
-    fn finish(mut self, timing: &mut RoundTiming) {
+    fn finish(mut self, timing: &mut RoundTiming, panel_cache: &DedupPanelCache) {
+        let cache_entries = panel_cache.len();
+        let cache_mb = (panel_cache.used_bytes() as u64) / (1024 * 1024);
         self.engine.fields_loaded.sort_unstable();
         self.engine.fields_loaded.dedup();
         self.dedup.prepare_ms = self.engine.dedup_prepare_ms;
         self.dedup.corr_ms = duration_ms(self.corr);
         self.dedup.extract_ms = duration_ms(self.extract);
+        self.dedup.dedup_panel_cache_entries = cache_entries;
+        self.dedup.dedup_panel_cache_mb = cache_mb;
         timing.data_engine = Some(self.engine);
         timing.eval_breakdown = Some(self.eval.finish());
         timing.dedup_breakdown = Some(self.dedup);
-        timing.memory = sample_process_memory();
+        timing.memory = sample_process_memory().map(|mut mem| {
+            mem.dedup_panel_cache_mb = Some(cache_mb);
+            mem.dedup_panel_cache_entries = Some(cache_entries);
+            mem
+        });
     }
 
     fn correlation(
@@ -809,7 +883,7 @@ impl<'a> MineOrchestrator<'a> {
                         if let Some(log) = self.log { log(line); } else { eprintln!("{line}"); }
                         round.usage = response.usage;
                         round.timing.total_ms = elapsed_ms(round_start);
-                        std::mem::take(&mut session.perf).finish(&mut round.timing);
+                        std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache);
                         run_timing.add_assign(&round.timing);
                         if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
                             if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
@@ -878,7 +952,10 @@ impl<'a> MineOrchestrator<'a> {
                         _ => None,
                     }).collect();
                     if self.config.window_probe.enabled {
-                        timed(&mut round.timing.eval_ms, || self.probe_windows(&mut session, &mut pending))?;
+                        let mut probe_ms = 0;
+                        timed(&mut probe_ms, || self.probe_windows(&mut session, &mut pending))?;
+                        round.timing.eval_ms = round.timing.eval_ms.saturating_add(probe_ms);
+                        session.perf.eval.probe_wall_ms = session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
                     }
                     let pending = pending.into_iter().map(|(_, p)| p).collect();
                     timed(&mut round.timing.dedup_ms, || session.prepare_dedup_gate(&mut self.engine, store, &self.config.dedup_gate, pending))?;
@@ -914,8 +991,11 @@ impl<'a> MineOrchestrator<'a> {
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage, lock)?;
                 round.timing.total_ms = elapsed_ms(round_start);
-                std::mem::take(&mut session.perf).finish(&mut round.timing);
+                std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache);
                 run_timing.add_assign(&round.timing);
+                if let Some(log) = self.log {
+                    log(round.format_log_line());
+                }
                 if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
             }
         })();
@@ -1828,7 +1908,9 @@ mod telemetry_tests {
             parse_proc_status_memory(status),
             Some(MemoryPerf {
                 rss_mb: 3,
-                hwm_mb: Some(8)
+                hwm_mb: Some(8),
+                dedup_panel_cache_mb: None,
+                dedup_panel_cache_entries: None,
             })
         );
         let rss = parse_proc_status_memory("VmRSS: 1024 kB").unwrap();
@@ -1940,7 +2022,9 @@ mod telemetry_tests {
             true,
         );
         let mut timing = RoundTiming::default();
-        perf.finish(&mut timing);
+        let cache = DedupPanelCache::new(16 * 1024 * 1024);
+        perf.eval.probe_wall_ms = 9;
+        perf.finish(&mut timing, &cache);
 
         assert_eq!(
             timing.data_engine.as_ref().unwrap().fields_loaded,
@@ -1948,6 +2032,7 @@ mod telemetry_tests {
         );
         let eval = timing.eval_breakdown.as_ref().unwrap();
         assert_eq!(eval.workers, 4);
+        assert_eq!(eval.probe_wall_ms, 9);
         assert_eq!(eval.evaluated_candidates, 1);
         assert_eq!(eval.probe_variants, 2);
         assert_eq!(eval.worker_busy_sum_ms, 22);
