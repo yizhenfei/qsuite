@@ -90,6 +90,9 @@ async fn concurrent_waves_reuse_blocks_and_cancel_only_the_waiting_request() {
         timing["data_engine"]["fields_reused"].as_u64().unwrap() > 0,
         "{event}"
     );
+    let dedup = &timing["dedup_breakdown"];
+    assert!(dedup["panel_cache_hits"].as_u64().unwrap() > 0, "{event}");
+    assert_eq!(dedup["panels_recomputed"], 0);
     let eval = &timing["eval_breakdown"];
     assert_eq!(eval["workers"], 2);
     assert!(eval["worker_busy_sum_ms"].is_u64() && eval["tail_idle_ms"].is_u64());

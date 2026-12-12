@@ -1,6 +1,6 @@
 use clap::Parser;
 use qsuite_data_engine::SharedDataEngine;
-use qsuite_eval::{ComputePool, default_compute_threads};
+use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
 use qsuite_factor_store::FactorStore;
 use qsuite_llm::{LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary};
 use qsuite_storage::{config, sqlite::SqliteConfig};
@@ -53,6 +53,7 @@ struct Wave {
 struct Worker {
     engine: Arc<SharedDataEngine>,
     pool: Arc<ComputePool>,
+    panel_cache: Arc<DedupPanelCache>,
     db: PathBuf,
     sqlite: SqliteConfig,
     write_lock: Arc<Mutex<()>>,
@@ -122,6 +123,7 @@ impl Worker {
             control.stop.clone(),
         )
         .with_compute_pool(&self.pool)
+        .with_dedup_panel_cache(&self.panel_cache)
         .with_store_write_lock(&self.write_lock)
         .with_drain_flag(control.drain.clone())
         .with_log(&log);
@@ -232,6 +234,9 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let worker = Arc::new(Worker {
         engine: Arc::new(SharedDataEngine::new(DataStore::new(layout.market_dir()))),
         pool: Arc::new(ComputePool::new(threads)),
+        panel_cache: Arc::new(DedupPanelCache::new(
+            config.dedup_panel_cache_mb.saturating_mul(1024 * 1024),
+        )),
         db: layout.db_path(),
         sqlite: SqliteConfig::from(&settings),
         write_lock: Arc::default(),
@@ -253,7 +258,8 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
         let _ = input.send(Input::Eof);
     });
     worker.emit(json!({
-        "event":"worker_ready", "pid":std::process::id(), "compute_threads":threads
+        "event":"worker_ready", "pid":std::process::id(), "compute_threads":threads,
+        "dedup_panel_cache_mb":config.dedup_panel_cache_mb
     }));
     let mut active = HashMap::<u64, Arc<Control>>::new();
     let mut deadline: Option<Instant> = None;
