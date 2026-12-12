@@ -129,6 +129,7 @@ export function Dialog({ title, children, onClose, busy, drawer, wide, closeOnBa
     const dialog = ref.current!;
     const trigger = document.activeElement;
     dialog.showModal();
+    dialog.focus({ preventScroll: true });
     return () => {
       dialog.close();
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
@@ -136,7 +137,7 @@ export function Dialog({ title, children, onClose, busy, drawer, wide, closeOnBa
   }, []);
 
   return (
-    <dialog ref={ref} className={drawer ? 'dialog drawer' : wide ? 'dialog dialog-wide' : 'dialog'}
+    <dialog ref={ref} tabIndex={-1} className={drawer ? 'dialog drawer' : wide ? 'dialog dialog-wide' : 'dialog'}
       aria-labelledby={titleId}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
       onClick={(event) => {

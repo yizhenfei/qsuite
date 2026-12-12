@@ -258,6 +258,7 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
   box-shadow: 0 24px 60px #0009;
   overflow: hidden;
 }
+.dialog:focus, .dialog:focus-visible { outline: none; }
 .dialog::backdrop { background: rgb(0 0 0 / 65%); }
 .dialog-wide { width: min(680px, calc(100vw - 32px)); }
 .dialog-panel { display: flex; flex-direction: column; max-height: inherit; }
