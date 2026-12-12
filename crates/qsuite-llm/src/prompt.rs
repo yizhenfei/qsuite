@@ -55,14 +55,20 @@ Return only a JSON object in this exact shape, without extra keys or Markdown:
 {{"candidates": [{{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}}]}}
 Give each candidate a descriptive name matching ^[a-z][a-z0-9_]*$, a brief hypothesis, and the complete TOML string.
 
-Each round feedback item has a zero-based candidate_index into the preceding candidates array and an outcome described by kind and, when present, details.
+Each round feedback item has a zero-based candidate_index (and candidate name, when provided) into the preceding candidates array and an outcome described by kind and, when present, details.
 - accepted means the factor entered the library.
 - quality_failed gives coverage (how much of the universe had a factor value), stability (how consistently the factor produced positive results across periods), and failed_checks (the quality checks it failed).
 - too_correlated gives conflict_expr_preview (a truncated expression for the conflicting library factor) and correlation (the absolute rank correlation with that factor).
 - exact_duplicate gives previous_status (the status of the stored factor with the same expression).
 - too_complex gives reasons (the complexity limits exceeded).
 - syntax_or_type_error gives error (the syntax or type diagnostic). If the idea is worth keeping, you may fix it and resubmit it in the next round. You may also move on to a new idea.
-Coverage, stability, and correlation are reported as low, medium, or high."#,
+Coverage, stability, and correlation are reported as low, medium, or high.
+
+How to use round feedback:
+- Refine selectively: if a quality_failed candidate failed only 1-2 fixable checks (e.g., HighTurnover or WeakStability) with decent coverage, you may structurally improve it (e.g., smoothing, longer horizon, neutralization) instead of repeating it. Abandon directions that fail multiple core signal checks (e.g., WeakRankIc + WeakIr + WeakFitness).
+- Move away from crowded space: treat too_correlated (inspect conflict_expr_preview) and exact_duplicate as saturated regions; pivot to underused fields, operators, or distinct economic mechanisms.
+- Do not tweak accepted factors: avoid trivial parameter tweaks of accepted factors; expand into orthogonal directions instead.
+- Fix syntax_or_type_error or too_complex only if the underlying idea is genuinely promising; otherwise move on."#,
         complexity_gate.max_ast_nodes, complexity_gate.max_ast_depth, complexity_gate.max_params,
     )
 }
@@ -101,8 +107,16 @@ pub fn build_followup_user_prompt(
     batch_size: usize,
     results: &[RoundFeedbackItem],
 ) -> String {
-    let results_json = serde_json::to_string_pretty(results).expect("serializable round results");
+    let results_json = if results.is_empty() {
+        "[]".to_owned()
+    } else {
+        let lines: Vec<_> = results
+            .iter()
+            .map(|item| serde_json::to_string(item).expect("serializable round result"))
+            .collect();
+        format!("[\n{}\n]", lines.join(",\n"))
+    };
     format!(
-        "Round {round_no} evaluation results:\n{results_json}\n\nPropose {batch_size} new diverse, novel candidate factors orthogonal to the library and to each other."
+        "Round {round_no} evaluation results:\n{results_json}\n\nUse the Round {round_no} results above to guide your next batch: refine only the few promising near-misses or fixable errors, drop saturated or weak directions, and propose {batch_size} diverse, novel candidate factors orthogonal to the library and to each other."
     )
 }

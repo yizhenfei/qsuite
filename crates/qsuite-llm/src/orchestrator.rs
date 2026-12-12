@@ -639,6 +639,11 @@ impl<'a> MineOrchestrator<'a> {
                         Ok(item) => item,
                         Err(_) => RoundFeedbackItem {
                             candidate_index: attempt.candidate_index,
+                            name: diagnostic["candidate_name"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned),
                             outcome: legacy_feedback(store, &attempt, &diagnostic)?,
                         },
                     };
@@ -852,7 +857,17 @@ impl<'a> MineOrchestrator<'a> {
         let store = self.factor_store;
         let lock = self.write_lock;
         move |outcome, factor_id, expr_hash: Option<&str>, detail, feedback| {
-            let feedback = RoundFeedbackItem { candidate_index: position.2, outcome: feedback };
+            let name = candidate
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
+            let feedback = RoundFeedbackItem {
+                candidate_index: position.2,
+                name,
+                outcome: feedback,
+            };
             let mut diagnostic = json!({
                 "detail": detail, "feedback": feedback, "conversation": snapshot,
                 "candidate_name": candidate.name,

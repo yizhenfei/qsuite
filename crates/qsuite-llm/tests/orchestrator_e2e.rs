@@ -430,7 +430,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     assert_eq!(feedback[1]["outcome"]["kind"], "too_complex");
     assert_eq!(
         feedback[2],
-        json!({"candidate_index": 2, "outcome": {"kind": "accepted"}})
+        json!({"candidate_index": 2, "name": "volume_signal", "outcome": {"kind": "accepted"}})
     );
     assert_eq!(
         feedback[3],
@@ -489,7 +489,9 @@ fn feedback_from(prompt: &str, round: usize) -> Vec<Value> {
     let (results, next) = feedback.split_once("\n\n").unwrap();
     assert_eq!(
         next,
-        "Propose 8 new diverse, novel candidate factors orthogonal to the library and to each other."
+        format!(
+            "Use the Round {round} results above to guide your next batch: refine only the few promising near-misses or fixable errors, drop saturated or weak directions, and propose 8 diverse, novel candidate factors orthogonal to the library and to each other."
+        )
     );
     serde_json::from_str(results).unwrap()
 }

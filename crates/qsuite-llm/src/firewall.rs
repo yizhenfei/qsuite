@@ -99,6 +99,8 @@ pub struct SanitizedAvoidEntry {
 #[serde(deny_unknown_fields)]
 pub struct RoundFeedbackItem {
     pub candidate_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub outcome: SanitizedOutcome,
 }
 
