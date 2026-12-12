@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 #[derive(Debug, Clone)]
@@ -152,6 +152,7 @@ impl CacheState {
 pub struct DedupPanelCache {
     max_bytes: usize,
     state: Mutex<CacheState>,
+    fingerprints: Mutex<HashMap<PanelKey, Weak<PreparedFingerprint>>>,
 }
 
 impl Default for DedupPanelCache {
@@ -165,6 +166,7 @@ impl DedupPanelCache {
         Self {
             max_bytes,
             state: Mutex::default(),
+            fingerprints: Mutex::default(),
         }
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
@@ -219,6 +221,30 @@ impl DedupPanelCache {
             let (_, key) = state.order.pop_first().expect("nonempty cache");
             state.used_bytes -= state.entries.remove(&key).expect("cached panel").bytes;
         }
+    }
+
+    pub fn share_fingerprint(
+        &self,
+        factor_id: i64,
+        fingerprint: FactorFingerprint,
+    ) -> (Arc<PreparedFingerprint>, bool) {
+        let key = (fingerprint.fp_config_hash.clone(), factor_id);
+        let mut entries = self.fingerprints.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = entries.get(&key).and_then(Weak::upgrade)
+            && current.matches(&fingerprint)
+        {
+            return (current, true);
+        }
+        let prepared = Arc::new(PreparedFingerprint::new(fingerprint));
+        entries.insert(key, Arc::downgrade(&prepared));
+        (prepared, false)
+    }
+
+    pub fn prune_fingerprints(&self) {
+        self.fingerprints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, fp| fp.strong_count() > 0);
     }
 
     pub fn invalidate_factor(&self, factor_id: i64) {
@@ -285,21 +311,70 @@ fn quantize_row(
     }
 }
 
-fn mean_cosine(a: &[i8], b: &[i8], width: usize) -> f64 {
+#[derive(Debug)]
+pub struct PreparedFingerprint {
+    raw: FactorFingerprint,
+    norms: Vec<i64>,
+}
+
+impl PreparedFingerprint {
+    pub fn new(raw: FactorFingerprint) -> Self {
+        let norms = day_norms(&raw);
+        Self { raw, norms }
+    }
+
+    fn matches(&self, other: &FactorFingerprint) -> bool {
+        let fp = &self.raw;
+        fp.fp_config_hash == other.fp_config_hash
+            && fp.data_latest_date == other.data_latest_date
+            && fp.start_date == other.start_date
+            && fp.end_date == other.end_date
+            && fp.universe == other.universe
+            && fp.neutralize == other.neutralize
+            && fp.sample_days == other.sample_days
+            && fp.security_count == other.security_count
+            && fp.coverage_ratio.to_bits() == other.coverage_ratio.to_bits()
+            && fp.data == other.data
+    }
+}
+
+fn dot(a: &[i8], b: &[i8]) -> i64 {
+    // Chunk <= 4096 keeps i32 dot sums overflow-free even for i8::MIN.
+    a.chunks(4096)
+        .zip(b.chunks(4096))
+        .map(|(x, y)| {
+            i64::from(
+                x.iter()
+                    .zip(y)
+                    .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                    .sum::<i32>(),
+            )
+        })
+        .sum()
+}
+
+fn day_norms(fp: &FactorFingerprint) -> Vec<i64> {
+    fp.data
+        .chunks_exact(fp.security_count.max(1))
+        .map(|day| dot(day, day))
+        .collect()
+}
+
+fn mean_cosine(a: &[i8], b: &[i8], width: usize, norms: &[i64], other: Option<&[i64]>) -> f64 {
     let mut sum = 0.0;
     let mut days = 0;
-    for (a_day, b_day) in a
+    for (i, (a_day, b_day)) in a
         .chunks_exact(width.max(1))
         .zip(b.chunks_exact(width.max(1)))
+        .enumerate()
     {
-        let (mut dot, mut aa, mut bb) = (0_i64, 0_i64, 0_i64);
-        for (&a, &b) in a_day.iter().zip(b_day) {
-            let (a, b) = (i64::from(a), i64::from(b));
-            dot += a * b;
-            aa += a * a;
-            bb += b * b;
+        let aa = norms[i];
+        if aa == 0 {
+            continue;
         }
-        if aa != 0 && bb != 0 {
+        let bb = other.map_or_else(|| dot(b_day, b_day), |norms| norms[i]);
+        if bb != 0 {
+            let dot = dot(a_day, b_day);
             sum += (dot as f64 / (aa as f64 * bb as f64).sqrt()).clamp(-1.0, 1.0);
             days += 1;
         }
@@ -313,6 +388,34 @@ pub fn coarse_screen(
     threshold: f64,
     cfg: &FingerprintConfig,
 ) -> Result<Vec<CoarseMatch>, EvalError> {
+    screen(
+        candidate,
+        existing.iter().map(|&(id, fp)| (id, fp, None)),
+        threshold,
+        cfg,
+    )
+}
+
+pub fn screen_prepared<'a>(
+    candidate: &FactorFingerprint,
+    existing: impl Iterator<Item = (i64, &'a PreparedFingerprint)>,
+    threshold: f64,
+    cfg: &FingerprintConfig,
+) -> Result<Vec<CoarseMatch>, EvalError> {
+    screen(
+        candidate,
+        existing.map(|(id, fp)| (id, &fp.raw, Some(fp.norms.as_slice()))),
+        threshold,
+        cfg,
+    )
+}
+
+fn screen<'a>(
+    candidate: &FactorFingerprint,
+    existing: impl Iterator<Item = (i64, &'a FactorFingerprint, Option<&'a [i64]>)>,
+    threshold: f64,
+    cfg: &FingerprintConfig,
+) -> Result<Vec<CoarseMatch>, EvalError> {
     let shape = (candidate.sample_days, candidate.security_count);
     if shape.0.checked_mul(shape.1) != Some(candidate.data.len()) {
         return Err(EvalError::InvalidConfig(
@@ -320,7 +423,8 @@ pub fn coarse_screen(
         ));
     }
     let mut matches = Vec::new();
-    for &(id, fingerprint) in existing {
+    let mut norms = None;
+    for (id, fingerprint, cached) in existing {
         if (fingerprint.sample_days, fingerprint.security_count) != shape
             || fingerprint.data.len() != candidate.data.len()
         {
@@ -328,7 +432,14 @@ pub fn coarse_screen(
                 "fingerprint {id} dimensions or data length do not match the candidate"
             )));
         }
-        let approx_abs_corr = mean_cosine(&candidate.data, &fingerprint.data, shape.1).abs();
+        let approx_abs_corr = mean_cosine(
+            &candidate.data,
+            &fingerprint.data,
+            shape.1,
+            norms.get_or_insert_with(|| day_norms(candidate)),
+            cached,
+        )
+        .abs();
         let low_coverage_fallback = candidate.coverage_ratio < cfg.low_coverage_fallback
             || fingerprint.coverage_ratio < cfg.low_coverage_fallback;
         if approx_abs_corr >= threshold - cfg.coarse_margin || low_coverage_fallback {
@@ -816,6 +927,88 @@ mod tests {
                 .abs_mean_rank_corr
                 < 0.05
         );
+    }
+
+    #[test]
+    fn shared_fingerprints_are_exact_and_released_with_sessions() {
+        let cache = DedupPanelCache::new(0);
+        let config = config();
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
+        let fp = ctx.fingerprint_from_panel(
+            &panel(3, vec![vec![(0, 3.), (2, 5.)]]),
+            &config,
+            &FingerprintConfig::default(),
+        );
+        let (first, hit) = cache.share_fingerprint(42, fp.clone());
+        assert!(!hit);
+        let (duplicate, hit) = cache.share_fingerprint(42, fp.clone());
+        assert!(hit && Arc::ptr_eq(&first, &duplicate));
+        let mut changed = fp.clone();
+        changed.data[0] = 0;
+        let (different, hit) = cache.share_fingerprint(42, changed);
+        assert!(!hit && !Arc::ptr_eq(&first, &different));
+        let mut revised = fp.clone();
+        revised.coverage_ratio = 0.2;
+        let (_, hit) = cache.share_fingerprint(42, fp.clone());
+        assert!(!hit);
+        let (again, _) = cache.share_fingerprint(42, fp);
+        let (latest, hit) = cache.share_fingerprint(42, revised);
+        assert!(!hit && !Arc::ptr_eq(&again, &latest));
+        let weak = Arc::downgrade(&latest);
+        drop(latest);
+        assert!(weak.upgrade().is_none());
+        cache.prune_fingerprints();
+        assert!(cache.fingerprints.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prepared_screen_matches_scalar_cosine_and_stable_order() {
+        let config = config();
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
+        let cfg = FingerprintConfig::default();
+        let fp = ctx.fingerprint_from_panel(&panel(3, vec![vec![(0, 1.), (2, 2.)]]), &config, &cfg);
+        for width in [1, 4095, 4096, 4097, 5568, 131073] {
+            let mut a = fp.clone();
+            a.sample_days = 4;
+            a.security_count = width;
+            a.data = (0..width * 4)
+                .map(|i| match i / width {
+                    0 => 0,
+                    1 => i8::MIN,
+                    _ => i as i8,
+                })
+                .collect();
+            let mut b = a.clone();
+            for (i, x) in b.data.iter_mut().enumerate().skip(width * 2) {
+                *x = if i < width * 3 {
+                    0
+                } else {
+                    (i * 177 + 23) as i8
+                };
+            }
+            let mut sum = 0.0;
+            let mut days = 0;
+            for (x, y) in a.data.chunks(width).zip(b.data.chunks(width)) {
+                let (mut aa, mut bb, mut ab) = (0i64, 0i64, 0i64);
+                for (&u, &v) in x.iter().zip(y) {
+                    let (u, v) = (i64::from(u), i64::from(v));
+                    aa += u * u;
+                    bb += v * v;
+                    ab += u * v;
+                }
+                if aa != 0 && bb != 0 {
+                    sum += (ab as f64 / (aa as f64 * bb as f64).sqrt()).clamp(-1., 1.);
+                    days += 1;
+                }
+            }
+            let expected = (sum / days as f64).abs();
+            let old = coarse_screen(&a, &[(42, &b)], 0., &cfg).unwrap();
+            let b = PreparedFingerprint::new(b);
+            let new = screen_prepared(&a, [(42, &b), (12, &b)].into_iter(), 0., &cfg).unwrap();
+            assert_eq!(old[0].approx_abs_corr.to_bits(), expected.to_bits());
+            assert_eq!(new[0].approx_abs_corr.to_bits(), expected.to_bits());
+            assert_eq!(new.iter().map(|m| m.id).collect::<Vec<_>>(), [42, 12]);
+        }
     }
 
     #[test]

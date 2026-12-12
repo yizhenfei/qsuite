@@ -3,7 +3,7 @@ use qsuite_data_engine::{DataEngine, DataView};
 use qsuite_eval::{
     BatchPoolStats, ComputePool, DedupPanelCache, EvalBatch, EvalConfig, EvalContext,
     FactorEvalReport, FactorEvalRunTiming, FactorFingerprint, FingerprintConfig, NeutralizedPanel,
-    PrepareStats, coarse_screen, default_compute_threads, exact_rank_corr,
+    PrepareStats, PreparedFingerprint, default_compute_threads, exact_rank_corr, screen_prepared,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
@@ -107,6 +107,18 @@ pub struct EvalBreakdownPerf {
 pub struct DedupBreakdownPerf {
     pub quality_passed: usize,
     pub coarse_hits: usize,
+    #[serde(default)]
+    pub coarse_ms: u64,
+    #[serde(default)]
+    pub fingerprint_read_ms: u64,
+    #[serde(default)]
+    pub fingerprints_read: usize,
+    #[serde(default)]
+    pub fingerprints_shared: usize,
+    #[serde(default)]
+    pub fingerprints_computed: usize,
+    #[serde(default)]
+    pub historical_fingerprints: usize,
     #[serde(default)]
     pub panel_cache_hits: usize,
     #[serde(default)]
@@ -525,6 +537,7 @@ struct RoundPerf {
     engine: DataEnginePerf,
     dedup: DedupBreakdownPerf,
     eval: EvalPerfAcc,
+    coarse: std::time::Duration,
     corr: std::time::Duration,
     extract: std::time::Duration,
 }
@@ -545,6 +558,7 @@ impl RoundPerf {
         self.engine.fields_loaded.dedup();
         self.dedup.prepare_ms = self.engine.dedup_prepare_ms;
         self.dedup.corr_ms = duration_ms(self.corr);
+        self.dedup.coarse_ms = duration_ms(self.coarse);
         self.dedup.extract_ms = duration_ms(self.extract);
         self.dedup.dedup_panel_cache_entries = cache_entries;
         self.dedup.dedup_panel_cache_mb = cache_mb;
@@ -580,7 +594,7 @@ struct MiningSession<'a> {
     eval: EvalConfig,
     fp: FingerprintConfig,
     context: Option<(usize, String, String)>,
-    fingerprints: Vec<(i64, FactorFingerprint)>,
+    fingerprints: Vec<(i64, Arc<PreparedFingerprint>)>,
     round_panels: HashMap<i64, Arc<NeutralizedPanel>>,
     round_fields: FieldSet,
     accepted: Vec<FactorRecord>,
@@ -1272,11 +1286,13 @@ impl<'a> MineOrchestrator<'a> {
         let mut conflict = None;
         let dedup_start = Instant::now();
         if let Some((panel, fp)) = &panel_and_fp {
-            let added: Vec<_> = session.fingerprints.iter()
-                .filter(|(id, _)| session.round_ids.contains(id))
-                .map(|(id, fp)| (*id, fp)).collect();
             if dedup_gate.allow_replace || conflicts.is_empty() {
-                let hits = coarse_screen(fp, &added, dedup_gate.max_abs_rank_corr, &session.fp)?;
+                let added = session.fingerprints.iter()
+                    .filter(|(id, _)| session.round_ids.contains(id))
+                    .map(|(id, fp)| (*id, fp.as_ref()));
+                let coarse_start = Instant::now();
+                let hits = screen_prepared(fp, added, dedup_gate.max_abs_rank_corr, &session.fp)?;
+                session.perf.coarse += coarse_start.elapsed();
                 session.perf.dedup.coarse_hits += hits.len();
                 for hit in hits {
                     let corr = session.perf.correlation(hit.id, panel, &session.round_panels[&hit.id])?;
@@ -1340,7 +1356,7 @@ impl<'a> MineOrchestrator<'a> {
             session.panel_cache.insert(panel_scope, id, Arc::clone(&panel));
             session.round_ids.insert(id);
             session.accepted.push(accepted);
-            session.fingerprints.push((id, fp));
+            session.fingerprints.push((id, session.panel_cache.share_fingerprint(id, fp).0));
             session.round_panels.insert(id, panel);
             let detail = json!({"replaced": conflict.map(|(old, _, _)| old)});
             (Accepted, detail, SanitizedOutcome::Accepted)
@@ -1781,11 +1797,14 @@ impl MiningSession<'_> {
         };
         self.sync_accepted(data, store, (fp.security_count, fp.sample_days))?;
         let panel_scope = &self.context.as_ref().expect("loaded context").2;
-        let cached: Vec<_> = self.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
+        self.perf.dedup.historical_fingerprints = self.fingerprints.len();
         let mut needed = HashSet::new();
         let mut plans = Vec::new();
         for (panel, fp, conflicts) in candidates {
-            let hits = coarse_screen(fp, &cached, gate.max_abs_rank_corr, &self.fp)?;
+            let coarse_start = Instant::now();
+            let cached = self.fingerprints.iter().map(|(id, fp)| (*id, fp.as_ref()));
+            let hits = screen_prepared(fp, cached, gate.max_abs_rank_corr, &self.fp)?;
+            self.perf.coarse += coarse_start.elapsed();
             self.perf.dedup.coarse_hits += hits.len();
             let mut missing = Vec::new();
             for hit in hits {
@@ -1884,12 +1903,18 @@ impl MiningSession<'_> {
         expected: (usize, usize),
         warmup: usize,
         specs: &[(i64, FactorSpec)],
-    ) -> Result<Vec<(i64, FactorFingerprint)>, LlmError> {
-        let mut cached: BTreeMap<_, _> = store
-            .list_accepted_fingerprints(hash)?
-            .into_iter()
-            .filter(|(_, fp)| (fp.security_count, fp.sample_days) == expected)
-            .collect();
+    ) -> Result<Vec<(i64, Arc<PreparedFingerprint>)>, LlmError> {
+        let started = Instant::now();
+        let mut cached = BTreeMap::new();
+        let ids: Vec<_> = specs.iter().map(|(id, _)| *id).collect();
+        self.panel_cache.prune_fingerprints();
+        store.visit_accepted_fingerprints(hash, expected, &ids, |id, fp| {
+            let (shared, hit) = self.panel_cache.share_fingerprint(id, fp);
+            cached.insert(id, shared);
+            self.perf.dedup.fingerprints_read += 1;
+            self.perf.dedup.fingerprints_shared += usize::from(hit);
+        })?;
+        self.perf.dedup.fingerprint_read_ms += elapsed_ms(started);
         let missing: Vec<_> = specs
             .iter()
             .filter(|(id, _)| !cached.contains_key(id))
@@ -1921,7 +1946,13 @@ impl MiningSession<'_> {
                     .map(|(id, fp)| (*id, fp))
                     .collect::<Vec<_>>(),
             )?;
-            cached.extend(computed);
+            drop(_guard);
+            self.perf.dedup.fingerprints_computed += computed.len();
+            cached.extend(
+                computed
+                    .into_iter()
+                    .map(|(id, fp)| (id, self.panel_cache.share_fingerprint(id, fp).0)),
+            );
         }
         Ok(specs
             .iter()

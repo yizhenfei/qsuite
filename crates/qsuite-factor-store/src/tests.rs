@@ -376,6 +376,40 @@ fn fingerprints_round_trip_update_and_filter() {
 }
 
 #[test]
+fn incremental_fingerprint_reads_filter_before_decoding_and_span_chunks() {
+    let fixture = Fixture::new();
+    let s = &fixture.store;
+    let a = create_accepted(s, "first", "close");
+    let b = create_accepted(s, "second", "open");
+    let draft = create(s, "draft", "high", &[]).unwrap();
+    let fp = fingerprint("config");
+    s.upsert_fingerprints(&[(a.id, &fp), (b.id, &fp), (draft.id, &fp)])
+        .unwrap();
+    let lookup = |ids: &[i64], shape| {
+        let mut found = Vec::new();
+        s.visit_accepted_fingerprints("config", shape, ids, |id, actual| {
+            assert_fingerprint_eq(&actual, &fp);
+            found.push(id);
+        })
+        .map(|_| found)
+    };
+    let mut ids: Vec<i64> = (-899..0).collect();
+    ids.extend([b.id, a.id, draft.id, a.id, -1]);
+    assert_eq!(lookup(&ids, (3, 2)).unwrap(), [a.id, b.id]);
+    assert!(lookup(&[], (3, 2)).unwrap().is_empty());
+    assert!(lookup(&ids, (2, 3)).unwrap().is_empty());
+    Connection::open(s.path())
+        .unwrap()
+        .execute(
+            "UPDATE factor_fingerprints SET fingerprint_blob=x'00' WHERE factor_id=?1",
+            [a.id],
+        )
+        .unwrap();
+    assert_eq!(lookup(&[b.id], (3, 2)).unwrap(), [b.id]);
+    assert!(lookup(&[a.id], (3, 2)).is_err());
+}
+
+#[test]
 fn fingerprint_batch_rolls_back_if_a_later_shape_is_invalid() {
     let fixture = Fixture::new();
     let store = &fixture.store;

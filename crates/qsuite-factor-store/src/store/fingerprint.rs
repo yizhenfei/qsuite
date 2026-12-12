@@ -81,6 +81,48 @@ impl FactorStore {
         Ok(fingerprints)
     }
 
+    pub fn visit_accepted_fingerprints(
+        &self,
+        fp_config_hash: &str,
+        (security_count, sample_days): (usize, usize),
+        ids: &[i64],
+        mut visit: impl FnMut(i64, FactorFingerprint),
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(());
+        };
+        let tx = conn.transaction()?;
+        let ids: Vec<_> = ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for chunk in ids.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = tx.prepare(&format!(
+                "SELECT fp.* FROM factor_fingerprints fp JOIN factors f ON f.id=fp.factor_id
+                 WHERE f.status='accepted' AND fp.fp_config_hash=? AND fp.security_count=?
+                 AND fp.sample_days=? AND fp.factor_id IN ({placeholders})
+                 ORDER BY fp.factor_id"
+            ))?;
+            stmt.raw_bind_parameter(1, fp_config_hash)?;
+            stmt.raw_bind_parameter(2, security_count)?;
+            stmt.raw_bind_parameter(3, sample_days)?;
+            for (index, id) in chunk.iter().enumerate() {
+                stmt.raw_bind_parameter(index + 4, id)?;
+            }
+            let mut rows = stmt.raw_query();
+            while let Some(row) = rows.next()? {
+                visit(row.get("factor_id")?, read_fingerprint(row)?);
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_missing_fingerprint_factors(
         &self,
         fp_config_hash: &str,
@@ -124,9 +166,12 @@ fn read_fingerprint(row: &rusqlite::Row<'_>) -> Result<FactorFingerprint> {
     let expected = sample_days.checked_mul(security_count).ok_or_else(|| {
         FactorStoreError::Storage("stored fingerprint dimensions overflow".into())
     })?;
-    let blob: Vec<u8> = row.get("fingerprint_blob")?;
-    let mut bytes = Vec::new();
-    ZlibDecoder::new(blob.as_slice())
+    let blob = row
+        .get_ref("fingerprint_blob")?
+        .as_blob()
+        .map_err(|err| FactorStoreError::Storage(err.to_string()))?;
+    let mut bytes = Vec::with_capacity(expected.min(1024 * 1024));
+    ZlibDecoder::new(blob)
         .take((expected as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() != expected {
