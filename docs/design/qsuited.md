@@ -76,7 +76,7 @@ stateDiagram-v2
     running --> queued: 服务重启后自动重入队续挖
 ```
 
-- **自动接力**：单个 `qfactor mine` 子进程跑满自身 TOML 中的 `[budget]`（如 `max_rounds` / `max_accepted` / `patience_rounds`）正常退出时，原 TOML 作为**单波次**参数保留不篡改；只要 `qsuited` 判定当前尚未触发时间窗口边际成本熔断且未达总费用上限，便自动拉起下一波子进程（新波次会自动读取 `qsuite.db` 中最新的全部已通过因子做库样本与 Gate2 去重）。
+- **自动接力**：单个 `qfactor mine` 子进程跑满自身 TOML 中的 `[budget]`（如 `max_rounds` / `max_accepted` / `max_total_tokens`）正常退出时，原 TOML 作为**单波次**参数保留不篡改；只要 `qsuited` 判定当前尚未触发时间窗口边际成本熔断且未达总费用上限，便自动拉起下一波子进程（新波次会自动读取 `qsuite.db` 中最新的全部已通过因子做库样本与 Gate2 去重）。
 - **无人值守重启恢复**：`qsuited` 服务或宿主机意外重启后，启动时自动将数据库中遗留的 `running` 任务重置回 `queued` 重新拉起继续挖（若上次已收到 `run_started` 事件拿到 `current_run_id`，优先使用 `--resume <run_id>` 续完该波次，否则直接新开波次），全程继续受外层边际成本与总费用上限保护。
 - **长周期故障退避**：
   - 确定性配置/解析错误（`qfactor mine` 退出码 `1`）立即标记任务为 `failed`，不盲目重试；

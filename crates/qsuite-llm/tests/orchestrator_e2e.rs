@@ -726,3 +726,24 @@ fn gate2_syncs_factors_accepted_externally_mid_run() {
     assert_eq!(attempts.len(), 2);
     assert_eq!(attempts[1].outcome, MiningOutcome::Gate2Dup);
 }
+
+#[test]
+fn mining_runs_until_max_rounds_without_patience_early_stop() {
+    let tmp = Temp::new();
+    let data = DataStore::new(tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let raw = format!(
+        "{}\npatience_rounds = 1\n",
+        CONFIG.replace("max_rounds = 2", "max_rounds = 3")
+    );
+    let config = MineConfig::parse_toml(&raw).unwrap();
+    let miner = MineOrchestrator::new(&data, &store, config, raw, Arc::new(AtomicBool::new(false)));
+    let provider = MockProvider::new([
+        json!({"candidates": []}),
+        json!({"candidates": []}),
+        json!({"candidates": []}),
+    ]);
+    let run = miner.run(&provider, None, None).unwrap();
+    assert_eq!(run.rounds_completed, 3);
+    assert_eq!(run.stop_reason, "max_rounds");
+}

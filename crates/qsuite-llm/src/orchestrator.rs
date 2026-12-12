@@ -300,10 +300,9 @@ impl<'a> MineOrchestrator<'a> {
             };
             let llm = &self.config.llm;
             let mut rounds: BTreeMap<_, RecordedRound> = BTreeMap::new();
-            let (mut persisted_opening, mut last_accept) = (None, 0);
+            let mut persisted_opening = None;
             if resume_run_id.is_some() {
                 for attempt in store.list_mining_attempts(run.id)? {
-                    if attempt.outcome == MiningOutcome::Accepted { last_accept = attempt.round_no; }
                     let diagnostic: Value = serde_json::from_str(&attempt.diagnostic_json).unwrap_or_default();
                     if let Some(opening) = diagnostic["conversation"]["opening_prompt"].as_str() {
                         persisted_opening.get_or_insert_with(|| opening.to_owned());
@@ -361,7 +360,6 @@ impl<'a> MineOrchestrator<'a> {
                     _ if run.rounds_completed >= budget.max_rounds => "max_rounds",
                     _ if run.total_accepted >= budget.max_accepted => "max_accepted",
                     _ if usage.total() >= budget.max_total_tokens => "max_total_tokens",
-                    _ if run.rounds_completed.saturating_sub(last_accept) >= budget.patience_rounds => "patience_rounds",
                     _ => "",
                 };
                 if !reason.is_empty() { return Ok(reason); }
@@ -431,7 +429,6 @@ impl<'a> MineOrchestrator<'a> {
                         MiningOutcome::Accepted => {
                             round.accepted += 1;
                             run.total_accepted += 1;
-                            last_accept = round.round_no;
                         }
                         MiningOutcome::Gate1Failed => round.gate1_failed += 1,
                         MiningOutcome::Gate2Dup => round.gate2_dup += 1,

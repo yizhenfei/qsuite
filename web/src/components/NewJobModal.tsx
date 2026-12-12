@@ -26,7 +26,6 @@ interface MiningFormState {
   maxRounds: string;
   maxAccepted: string;
   maxTokens: string;
-  patience: string;
   minListDays: string;
   truncation: string;
   decay: string;
@@ -55,7 +54,6 @@ const DEFAULTS: MiningFormState = {
   maxRounds: '10',
   maxAccepted: '20',
   maxTokens: '500000',
-  patience: '5',
   minListDays: '60',
   truncation: '0.08',
   decay: '0',
@@ -65,7 +63,7 @@ const DEFAULTS: MiningFormState = {
 const ADVANCED_KEYS: (keyof MiningFormState)[] = [
   'minIr', 'minFitness', 'minRankIc', 'maxTurnover', 'maxCorr', 'posYear',
   'autoFlip', 'allowReplace', 'maxRounds', 'maxAccepted', 'maxTokens',
-  'patience', 'minListDays', 'truncation', 'decay', 'icHorizon',
+  'minListDays', 'truncation', 'decay', 'icHorizon',
 ];
 
 const PROMPT_PRESETS = [
@@ -128,7 +126,6 @@ function buildTomlFromForm(form: MiningFormState) {
   if (differs(form.maxRounds, DEFAULTS.maxRounds)) budget.push(`max_rounds = ${num(form.maxRounds)}`);
   if (differs(form.maxAccepted, DEFAULTS.maxAccepted)) budget.push(`max_accepted = ${num(form.maxAccepted)}`);
   if (differs(form.maxTokens, DEFAULTS.maxTokens)) budget.push(`max_total_tokens = ${num(form.maxTokens)}`);
-  if (differs(form.patience, DEFAULTS.patience)) budget.push(`patience_rounds = ${num(form.patience)}`);
   if (budget.length) lines.push('', '[budget]', ...budget);
 
   return lines.join('\n');
@@ -164,7 +161,6 @@ function validateForm(form: MiningFormState): string | undefined {
     ?? intPositive(form.maxRounds, '最大轮次')
     ?? intPositive(form.maxAccepted, '最大通过数')
     ?? intPositive(form.maxTokens, 'Token 上限')
-    ?? intPositive(form.patience, '早停耐心轮数')
     ?? (Number.isInteger(num(form.minListDays)) && num(form.minListDays) >= 0 ? undefined : '最小上市天数须为非负整数')
     ?? floatRange(form.truncation, 0, 0.5, '单票权重上限')
     ?? intRange(form.decay, 0, 60, '信号衰减天数')
@@ -435,7 +431,7 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
 
                     <div className="advanced-group">
                       <div className="muted">单波预算</div>
-                      <div className="field-grid four">
+                      <div className="field-grid three">
                         <label>最大轮次
                           <input className="mono" type="number" min={1} step={1} value={form.maxRounds}
                             onChange={(event) => patchForm('maxRounds', event.target.value)} />
@@ -445,12 +441,8 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
                             onChange={(event) => patchForm('maxAccepted', event.target.value)} />
                         </label>
                         <label>Token 上限
-                          <input className="mono" type="number" min={1000} step={50000} value={form.maxTokens}
+                          <input className="mono" type="number" min={1000} step={1} value={form.maxTokens}
                             onChange={(event) => patchForm('maxTokens', event.target.value)} />
-                        </label>
-                        <label>早停耐心轮数
-                          <input className="mono" type="number" min={1} step={1} value={form.patience}
-                            onChange={(event) => patchForm('patience', event.target.value)} />
                         </label>
                       </div>
                     </div>
