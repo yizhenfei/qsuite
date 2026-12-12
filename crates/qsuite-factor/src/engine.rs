@@ -255,6 +255,16 @@ fn execute_call(
     } else {
         out.extend((0..len).map(|k| {
             let (t, i) = (k / width, k % width);
+            if op == FillNan {
+                let x = args[0].number(t, i);
+                let is_panel = args[0].ty.shape == Shape::Panel || args[1].ty.shape == Shape::Panel;
+                let in_universe = !is_panel || cross.mask.row(t).get(i).copied().unwrap_or(false);
+                return if x.is_nan() && in_universe {
+                    args[1].number(t, i)
+                } else {
+                    x
+                };
+            }
             if op == Where {
                 return match args[0].boolean(t, i) {
                     BoolVal::Missing => f64::NAN,

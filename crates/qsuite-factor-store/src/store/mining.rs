@@ -1,6 +1,7 @@
 use super::*;
+use qsuite_factor::{BuiltinField, Dataset, ExprKind};
 use serde::{Deserialize, Serialize};
-use std::{fmt, str::FromStr};
+use std::{cmp::Reverse, collections::VecDeque, fmt, str::FromStr};
 controlled_enum!(MiningRunStatus, "lowercase", Running => "running", Completed => "completed", Stopped => "stopped", Failed => "failed");
 controlled_enum!(MiningOutcome, "snake_case", ParseError => "parse_error", TypeError => "type_error", ComplexityExceeded => "complexity_exceeded", HashDup => "hash_dup", QualityFailed => "quality_failed", TooCorrelated => "too_correlated", Accepted => "accepted");
 controlled_enum!(MiningMessageRole, "lowercase", System => "system", User => "user", Assistant => "assistant");
@@ -43,6 +44,44 @@ pub struct RejectedAvoidEntry {
     pub expr_toml: String,
     pub dup_count: usize,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrowdedFactorEntry {
+    pub factor_id: i64,
+    pub expr_toml: String,
+    pub blocked_count: usize,
+}
+
+fn dataset_family(expr_toml: &str) -> usize {
+    use Dataset::*;
+    let Ok(spec) = FactorSpec::parse_toml(expr_toml) else {
+        return 5;
+    };
+    let mut family = 5;
+    let mut pending: Vec<_> = spec.steps.iter().map(|step| &step.expr).collect();
+    while let Some(expr) = pending.pop() {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                family = family.min(
+                    match BuiltinField::from_ident(name).and_then(BuiltinField::dataset) {
+                        Some(
+                            Forecast | Express | ShareFloat | HolderTrade | Repurchase | PledgeStat
+                            | HolderNumber,
+                        ) => return 0,
+                        Some(MarginTrading) => 1,
+                        Some(FinancialReport) => 2,
+                        Some(MoneyFlow) => 3,
+                        Some(DailyBasic | FundShare) => 4,
+                        None => 5,
+                    },
+                );
+            }
+            ExprKind::Call { args, .. } => pending.extend(args),
+            ExprKind::IntLit(_) | ExprKind::FloatLit(_) => {}
+        }
+    }
+    family
 }
 
 pub struct CreateMiningRunInput<'a> {
@@ -164,6 +203,25 @@ impl FactorStore {
         Ok(stmt.query_map([limit], MiningAttemptRecord::read)?.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn list_crowded_accepted_factors(&self, limit: usize) -> Result<Vec<CrowdedFactorEntry>> {
+        if limit == 0 { return Ok(Vec::new()); }
+        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
+        let mut stmt = conn.prepare(
+            "SELECT f.id, f.expr_toml, COUNT(ma.id) AS blocked_count
+             FROM mining_attempts ma
+             JOIN factors f ON f.id = CAST(json_extract(ma.diagnostic_json, '$.detail.conflict_id') AS INTEGER)
+             WHERE ma.outcome = 'too_correlated' AND f.status = 'accepted'
+             GROUP BY f.id
+             ORDER BY blocked_count DESC, f.id DESC
+             LIMIT ?1"
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let entries = stmt.query_map([limit], |row| Ok(CrowdedFactorEntry {
+            factor_id: row.get(0)?, expr_toml: row.get(1)?, blocked_count: row.get(2)?,
+        }))?;
+        Ok(entries.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn list_frequent_rejected_factors(&self, limit: usize) -> Result<Vec<RejectedAvoidEntry>> {
         if limit == 0 { return Ok(Vec::new()); }
         let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
@@ -176,8 +234,8 @@ impl FactorStore {
              WHERE f.source = 'llm' AND f.status = 'rejected'
              GROUP BY f.id ORDER BY dup_count DESC, f.id DESC LIMIT ?1"
         )?;
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let entries = stmt.query_map([limit], |row| {
+        let fetch_limit = i64::try_from(limit.saturating_mul(8).max(200)).unwrap_or(i64::MAX);
+        let entries = stmt.query_map([fetch_limit], |row| {
             Ok(RejectedAvoidEntry {
                 factor_id: row.get(0)?,
                 expr_toml: row.get(1)?,
@@ -185,6 +243,23 @@ impl FactorStore {
                 reason: row.get(3)?,
             })
         })?;
-        Ok(entries.collect::<rusqlite::Result<_>>()?)
+        let mut buckets: [VecDeque<_>; 6] = std::array::from_fn(|_| VecDeque::new());
+        for entry in entries {
+            let entry = entry?;
+            buckets[dataset_family(&entry.expr_toml)].push_back(entry);
+        }
+        let mut result = Vec::new();
+        let mut round = Vec::with_capacity(buckets.len());
+        while result.len() < limit {
+            round.extend(buckets.iter().enumerate().filter_map(|(i, bucket)| {
+                bucket.front().map(|entry| (Reverse((entry.dup_count, entry.factor_id)), i))
+            }));
+            if round.is_empty() { break; }
+            round.sort_unstable();
+            for (_, i) in round.drain(..).take(limit - result.len()) {
+                result.push(buckets[i].pop_front().unwrap());
+            }
+        }
+        Ok(result)
     }
 }

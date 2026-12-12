@@ -395,3 +395,87 @@ fn field_sets_follow_reachable_dependencies_and_batch_union() {
     );
     assert_eq!(a, FieldSet::from_checked(&check_factor(&spec).unwrap()));
 }
+
+#[test]
+fn fill_nan_checks_shapes_units_and_warmup() {
+    let check = |expr: &str| {
+        check_factor(
+            &FactorSpec::parse_toml(&format!("[steps]\nvalue = '{expr}'\noutput = 'close'"))
+                .unwrap(),
+        )
+    };
+    for expr in [
+        "fill_nan(amount, 0)",
+        "fill_nan(volume, 0.0)",
+        "fill_nan(close, open)",
+        "fill_nan(list_days, 1.5)",
+        "fill_nan(bench_amount, 0)",
+    ] {
+        check(expr).unwrap();
+    }
+    for expr in [
+        "fill_nan(amount, 1.0)",
+        "fill_nan(1.0, 0.0)",
+        "fill_nan(is_st, 0)",
+        "fill_nan(close, raw_close)",
+    ] {
+        assert!(
+            matches!(check(expr), Err(FactorError::TypeError { .. })),
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        check_factor(&formula("fill_nan(ts_mean(close, 3), ts_mean(open, 5))"))
+            .unwrap()
+            .warmup_days,
+        5
+    );
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn fill_nan_respects_universe_before_rolling() {
+    use qsuite_core::{Board, SecurityInfo, TradeDate};
+    let dates: Vec<TradeDate> = (1..=4)
+        .map(|day| TradeDate::from_ymd(2024, 1, day).unwrap())
+        .collect();
+    let mut loaded = LoadedColumns::default();
+    loaded.numeric.insert(
+        BuiltinField::Amount,
+        ColumnBuffer::contiguous(vec![f64::NAN, 6., f64::NAN, 8.], 1),
+    );
+    let panel = MarketPanel {
+        loaded,
+        eval_start_idx: 0,
+        latest_trade_date: dates[3],
+        securities: vec![
+            SecurityInfo::stock(
+                "600000.SH".parse().unwrap(),
+                Board::Main,
+                "A",
+                dates[1],
+                None,
+            )
+            .unwrap(),
+        ],
+        dates,
+        adj_factor: ColumnBuffer::contiguous(vec![1.; 4], 1),
+        trade_status: ColumnBuffer::contiguous(vec![None; 4], 1),
+        risk_status: ColumnBuffer::contiguous(vec![None; 4], 1),
+        sector_group: ColumnBuffer::contiguous(vec![0; 4], 1),
+        industry_group: ColumnBuffer::contiguous(vec![0; 4], 1),
+        subindustry_group: ColumnBuffer::contiguous(vec![0; 4], 1),
+    };
+    let mask = UniverseMask::new(4, 1, vec![false, true, true, false]).unwrap();
+    let eval = |expr| {
+        evaluate_on_panel(&check_factor(&formula(expr)).unwrap(), &panel, &mask)
+            .unwrap()
+            .values
+    };
+    let filled = eval("fill_nan(amount, 0)");
+    assert!(filled[0].is_nan());
+    assert_eq!(filled[1..], [6., 0., 8.]);
+    let mean = eval("ts_mean(fill_nan(amount, 0), 2)");
+    assert!(mean[1].is_nan());
+    assert_eq!(mean[2], 3.);
+}

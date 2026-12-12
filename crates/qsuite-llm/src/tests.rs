@@ -42,7 +42,8 @@ fn config_defaults_and_conversion() {
     assert_eq!(cfg.llm.max_tokens, Some(24_576));
     assert_eq!(cfg.llm.batch_size, 8);
     assert_eq!(cfg.budget.max_rounds, 100);
-    assert_eq!(cfg.llm.rejected_avoid_limit, 20);
+    assert_eq!(cfg.llm.rejected_avoid_limit, 36);
+    assert_eq!(cfg.llm.crowded_library_limit, 12);
     assert_eq!(cfg.complexity_gate.max_ast_nodes, 64);
     let quality = cfg.quality_gate;
     assert_eq!(quality.min_ic_periods, 200);
@@ -550,19 +551,20 @@ fn library_coverage_counts_unique_accepted_factors_and_keeps_zeroes() {
     let all = LibraryCoverageStats::build(&records, false);
     assert_eq!(all.field_usage["limit_up"], 1);
     assert_eq!(all.field_usage["is_st"], 0);
-    assert_eq!(all.field_usage.len(), BuiltinField::ALL.len());
+    assert_eq!(all.field_usage.len(), BuiltinField::ALL.len() - 1);
     assert_eq!(all.operator_usage, filtered.operator_usage);
 }
 
 #[test]
 fn opening_prompt_includes_optional_guidance_and_coverage_without_factor_metadata() {
     let coverage = LibraryCoverageStats::build(&[factor_record(42, FactorStatus::Accepted)], true);
-    let plain = build_opening_user_prompt(3, Some("   "), &coverage, &[]);
-    let guided = build_opening_user_prompt(3, Some("  Explore price trends.  "), &coverage, &[]);
+    let plain = build_opening_user_prompt(3, Some("   "), &coverage, &[], &[]);
+    let guided =
+        build_opening_user_prompt(3, Some("  Explore price trends.  "), &coverage, &[], &[]);
     let (opening, stats) = plain.split_once("\n\nLibrary coverage stats (accepted_count and number of accepted factors using each allowed field / operator):\n").unwrap();
     assert_eq!(
         opening,
-        "Propose 3 diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other."
+        "Propose 3 diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial single-field cross-sectional ranks/neutralizations or textbook two-field bare ratios, which have already been exhaustively tested; build multi-step signals combining economic interactions, time-series dynamics, or conditional regimes."
     );
     assert_eq!(
         serde_json::from_str::<LibraryCoverageStats>(stats).unwrap(),
@@ -613,13 +615,15 @@ fn system_prompt_lists_supported_fields_functions_and_limits() {
         max_ast_depth: 7,
         max_params: 4,
     };
-    let filtered = build_system_prompt(&llm, &complexity_gate);
+    let probe = WindowProbeConfig::default();
+    let filtered = build_system_prompt(&llm, &complexity_gate, &probe, "all-stock");
     llm.exclude_market_specific_fields = false;
-    let unfiltered = build_system_prompt(&llm, &complexity_gate);
+    let unfiltered = build_system_prompt(&llm, &complexity_gate, &probe, "all-stock");
     let market_specific = ["limit_up", "limit_down", "has_price_limit", "is_st"];
     let expected_fields = |exclude_market_specific: bool| {
         BuiltinField::ALL
             .iter()
+            .filter(|f| **f != BuiltinField::EtfShare)
             .filter(|f| !exclude_market_specific || !market_specific.contains(&f.as_str()))
             .map(|field| {
                 let ty = field.expr_type();
@@ -658,15 +662,32 @@ fn system_prompt_lists_supported_fields_functions_and_limits() {
         assert!(typing.lines().any(|line| line == *rule), "{rule}");
     }
     assert!(filtered.contains("max_ast_nodes = 21, max_ast_depth = 7, max_params = 4"));
+    assert!(filtered.contains("automatically probes multiple horizons ([5, 20, 60, 120, 250])"));
     assert!(filtered.contains(
         r#"{"candidates": [{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}]}"#
     ));
+    let no_probe = build_system_prompt(
+        &llm,
+        &complexity_gate,
+        &WindowProbeConfig {
+            enabled: false,
+            ..WindowProbeConfig::default()
+        },
+        "all-stock",
+    );
+    assert!(!no_probe.contains("automatically probes multiple horizons"));
+    assert!(no_probe.contains("smoothing, longer horizon, neutralization"));
 }
 
 #[test]
 fn system_prompt_toml_example_parses_and_type_checks() {
     let complexity_gate = ComplexityGateConfig::default();
-    let system = build_system_prompt(&LlmConfig::default(), &complexity_gate);
+    let system = build_system_prompt(
+        &LlmConfig::default(),
+        &complexity_gate,
+        &WindowProbeConfig::default(),
+        "all-stock",
+    );
     let (_, example) = system.split_once("```toml\n").unwrap();
     let (example, _) = example.split_once("\n```").unwrap();
     let spec = FactorSpec::parse_toml(example).unwrap();
@@ -693,7 +714,14 @@ fn feedback_buckets_gate_outcomes_and_caps_unicode_previews() {
             }
         );
     }
-    for (corr, expected) in [(0.69, "low"), (0.70, "medium"), (0.85, "high")] {
+    for (corr, expected) in [
+        (f64::NAN, "moderate"),
+        (f64::INFINITY, "moderate"),
+        (0.71, "moderate"),
+        (0.72, "high"),
+        (0.849, "high"),
+        (0.85, "very_high"),
+    ] {
         let duplicate = RoundFeedbackItem {
             candidate_index: 2,
             name: None,
@@ -1306,7 +1334,12 @@ fn mining_provider(cfg: &MineConfig, batches: &[&[&str]]) -> MockProvider {
             usage: usage(12, 3),
         })
     }));
-    provider.system_prompt = Some(build_system_prompt(&cfg.llm, &cfg.complexity_gate));
+    provider.system_prompt = Some(build_system_prompt(
+        &cfg.llm,
+        &cfg.complexity_gate,
+        &cfg.window_probe,
+        &cfg.eval.universe,
+    ));
     provider
 }
 
@@ -1410,6 +1443,7 @@ fn window_probe_config_validation_and_legacy_hash() {
     let llm = legacy["llm"].as_object_mut().unwrap();
     llm.remove("api_key");
     llm.remove("rejected_avoid_limit");
+    llm.remove("crowded_library_limit");
     legacy.sort_all_objects();
     assert_eq!(
         cfg.config_hash(),
@@ -1621,4 +1655,75 @@ fn parse_completion_surfaces_embedded_error_payload() {
     assert!(retryable);
     assert!(matches!(err, LlmError::Http(_)));
     assert!(err.to_string().contains("Provider returned error"), "{err}");
+}
+
+#[test]
+fn legacy_correlation_labels_remain_readable() {
+    for label in ["low", "medium"] {
+        let outcome = json!({"kind":"too_correlated","details":{"conflict_expr_preview":"close","correlation":label}});
+        let decoded: SanitizedOutcome = serde_json::from_value(outcome.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), outcome);
+    }
+}
+
+#[test]
+fn universe_controls_etf_share_and_sparse_note() {
+    let mut record = factor_record(1, FactorStatus::Accepted);
+    record.expr_toml = "[steps]\noutput = 'etf_share'".into();
+    for (universe, etf) in [("all-stock", false), ("all-etf", true), (" All-ETF ", true)] {
+        let system = build_system_prompt(
+            &LlmConfig::default(),
+            &ComplexityGateConfig::default(),
+            &WindowProbeConfig::default(),
+            universe,
+        );
+        assert_eq!(system.contains("etf_share"), etf);
+        assert_eq!(system.contains("\n\nSparse fields note:"), !etf);
+        let stats =
+            LibraryCoverageStats::build_for_universe(std::slice::from_ref(&record), true, universe);
+        assert_eq!(
+            stats.field_usage.get("etf_share").copied(),
+            etf.then_some(1)
+        );
+    }
+}
+
+#[test]
+fn opening_lists_use_one_json_line_per_preview() {
+    let crowded = ["open", "close"].map(|expr| SanitizedCrowdedEntry {
+        expr_preview: expr.into(),
+        blocked_count: 3,
+    });
+    let avoid = ["high", "low"].map(|expr| SanitizedAvoidEntry {
+        expr_preview: expr.into(),
+        reason: "rejected".into(),
+        repeat_count: 2,
+    });
+    let prompt = build_opening_user_prompt(
+        2,
+        None,
+        &LibraryCoverageStats::build(&[], true),
+        &crowded,
+        &avoid,
+    );
+    let (_, lists) = prompt
+        .split_once("steer clear of these signal mechanisms):\n")
+        .unwrap();
+    let (first,second)=lists.split_once("\n\nPreviously rejected or frequently duplicated expressions (do NOT repeat these or trivial parameter tweaks):\n").unwrap();
+    assert_eq!(
+        first,
+        format!(
+            "[\n{},\n{}\n]",
+            serde_json::to_string(&crowded[0]).unwrap(),
+            serde_json::to_string(&crowded[1]).unwrap()
+        )
+    );
+    assert_eq!(
+        second,
+        format!(
+            "[\n{},\n{}\n]",
+            serde_json::to_string(&avoid[0]).unwrap(),
+            serde_json::to_string(&avoid[1]).unwrap()
+        )
+    );
 }

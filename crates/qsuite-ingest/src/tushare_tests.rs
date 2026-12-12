@@ -684,7 +684,7 @@ fn financial_build_enforces_pit_and_keeps_distinct_restatements() {
             ("600000", latest, 1),
             ("600001", date("2004-04-10"), 1),
             ("600003", date("2004-04-30"), 0),
-            ("600004", date("2004-04-16"), 1),
+            ("600004", date("2004-04-10"), 1),
         ]
     );
     assert_eq!(rows[0].roe, Some(Decimal::new(5808, 6)));
@@ -693,11 +693,11 @@ fn financial_build_enforces_pit_and_keeps_distinct_restatements() {
     assert_eq!(rows[1].total_assets, Some(Decimal::from(800)));
     assert_eq!(rows[2].total_revenue, Some(Decimal::from(2)));
     assert_eq!(rows[3].total_revenue, None);
-    assert_eq!(rows[4].roe, Some(Decimal::new(4, 2)));
+    assert_eq!(rows[4].roe, None);
 
     financial::build(&store, date("2004-04-15"), &mut audit).unwrap();
     let rows = store.read_financial_report().unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|row| row.ann_date <= date("2004-04-15")));
     let log = fs::read_to_string(audit.path()).unwrap();
     assert!(log.contains("statutory_disclosure_deadline") && log.contains("total_revenue"));
@@ -745,3 +745,69 @@ fn financial_fetch_refreshes_six_periods_even_if_the_oldest_is_over_540_days() {
 
 #[path = "tushare_phase2_tests.rs"]
 mod phase2;
+
+#[test]
+fn q3_partial_restatement_backfills_only_disclosed_statements() {
+    let dir = tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let cutoff = date("2004-10-31");
+    let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, cutoff]).unwrap();
+    setup_store(&store, &calendar, &["600000.SH", "600001.SH"]);
+    let mut audit = AuditLog::create(&store.logs_dir(), "test").unwrap();
+    let mut client = client(|req: &Value| {
+        let body = match (req["params"]["period"].as_str(), req["api_name"].as_str()) {
+            (Some("20040930"), Some("income_vip")) => page(
+                &["ts_code", "end_date", "ann_date", "update_flag", "revenue"],
+                json!([
+                    ["600000.SH", "20040930", "20041025", "1", "50"],
+                    ["600001.SH", "20040930", "20041025", "1", "60"]
+                ]),
+                Some(false),
+            ),
+            (Some("20040930"), Some("balancesheet_vip")) => page(
+                &[
+                    "ts_code",
+                    "end_date",
+                    "ann_date",
+                    "update_flag",
+                    "total_assets",
+                ],
+                json!([
+                    ["600000.SH", "20040930", "20041025", "0", "1000"],
+                    ["600001.SH", "20040930", "20041026", "0", "1100"]
+                ]),
+                Some(false),
+            ),
+            _ => page(&[], json!([]), None),
+        };
+        Ok(reply(200, body))
+    });
+    financial::fetch(
+        &mut client,
+        &RawCache::new(store.raw_dir()),
+        FetchOptions {
+            cutoff,
+            force: false,
+            allow_coverage_lag: false,
+        },
+        |_| {},
+    )
+    .unwrap();
+    financial::build(&store, cutoff, &mut audit).unwrap();
+    let rows = store.verify_financial_report().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (
+                r.security_id.code(),
+                r.ann_date,
+                r.update_flag,
+                r.total_assets
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("600000", date("2004-10-25"), 1, Some(Decimal::from(1000))),
+            ("600001", date("2004-10-25"), 1, None),
+            ("600001", date("2004-10-26"), 0, Some(Decimal::from(1100))),
+        ]
+    );
+}

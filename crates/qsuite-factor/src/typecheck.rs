@@ -190,6 +190,7 @@ impl Op {
             Gt | Ge | Lt | Le => "(T, T) | (T, literal 0) | (literal 0, T) -> Bool",
             And | Or => "(Bool, Bool) -> Bool",
             Not => "(Bool) -> Bool",
+            FillNan => "(S<T>, T) | (S<T>, literal 0) -> S<T>",
             Where => "(Bool, T, T) | (Bool, T, literal 0) | (Bool, literal 0, T) -> T",
             CsRank
             | CsZscore
@@ -369,6 +370,15 @@ impl Program {
             Gt | Ge | Lt | Le if aligned(0, 1).is_some() => Bool,
             And | Or if first == Bool && vt(1) == Bool => Bool,
             Not if first == Bool => Bool,
+            FillNan => {
+                if ty(0).shape == Shape::Scalar || first == Bool {
+                    return Err(err(
+                        "fill_nan first argument requires a numeric series or panel",
+                    ));
+                }
+                aligned(0, 1)
+                    .ok_or_else(|| err("fill_nan requires compatible numeric units or literal 0"))?
+            }
             Where if first == Bool => aligned(1, 2)
                 .ok_or_else(|| err("where branches require compatible numeric units"))?,
             CsRank

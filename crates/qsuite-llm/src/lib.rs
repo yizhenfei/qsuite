@@ -10,7 +10,8 @@ pub mod prompt;
 pub use client::{ChatMessage, CompletionResponse, LlmProvider, OpenAiCompatClient, TokenUsage};
 pub use error::LlmError;
 pub use firewall::{
-    LibraryCoverageStats, RoundFeedbackItem, SanitizedAvoidEntry, SanitizedOutcome,
+    LibraryCoverageStats, RoundFeedbackItem, SanitizedAvoidEntry, SanitizedCrowdedEntry,
+    SanitizedOutcome, is_etf_universe,
 };
 pub use gate::*;
 pub use orchestrator::*;

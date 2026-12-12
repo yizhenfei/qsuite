@@ -297,6 +297,7 @@ define_ops!(
         "time_series",
         "y, x, cond, d"
     ),
+    (FillNan, "fill_nan", 2, "conditional", "x, fallback"),
 );
 
 /// Abstract syntax tree node annotated with byte offset in the step expression.
@@ -362,7 +363,7 @@ mod metadata_tests {
 
     #[test]
     fn ops_have_unique_metadata_and_callable_names_round_trip() {
-        assert_eq!(Op::ALL.len(), Op::TsRegBetaIf.code() as usize + 1);
+        assert_eq!(Op::ALL.len(), Op::FillNan.code() as usize + 1);
         for (code, &op) in Op::ALL.iter().enumerate() {
             assert_eq!(op.code() as usize, code);
             assert!((1..=4).contains(&op.arity()));
