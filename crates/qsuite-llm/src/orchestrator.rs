@@ -358,8 +358,7 @@ impl<'a> MineOrchestrator<'a> {
                 let reason = match () {
                     _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
                     _ if run.rounds_completed >= budget.max_rounds => "max_rounds",
-                    _ if run.total_accepted >= budget.max_accepted => "max_accepted",
-                    _ if usage.total() >= budget.max_total_tokens => "max_total_tokens",
+                    _ if budget.max_total_tokens.is_some_and(|limit| usage.total() >= limit) => "max_total_tokens",
                     _ => "",
                 };
                 if !reason.is_empty() { return Ok(reason); }
@@ -419,7 +418,7 @@ impl<'a> MineOrchestrator<'a> {
                     }));
                 }
                 for (index, candidate, stage) in staged {
-                    if run.total_accepted >= budget.max_accepted || self.stop_flag.load(Ordering::Relaxed) { break; }
+                    if self.stop_flag.load(Ordering::Relaxed) { break; }
                     let (outcome, item) = self.process(&mut session, candidate,
                         (run.id, round.round_no, index + offset), (stage?, &mut context_error), &mut round.timing,
                         &snapshot)?;

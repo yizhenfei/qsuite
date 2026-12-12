@@ -30,8 +30,6 @@ pub(super) struct MineArgs {
     dry_run: bool,
     #[arg(long)]
     max_rounds: Option<usize>,
-    #[arg(long)]
-    max_accepted: Option<usize>,
     #[arg(long, value_name = "RUN_ID")]
     resume: Option<i64>,
     #[arg(long)]
@@ -109,9 +107,6 @@ pub(super) fn run(
     }
     if let Some(max_rounds) = args.max_rounds {
         config.budget.max_rounds = max_rounds;
-    }
-    if let Some(max_accepted) = args.max_accepted {
-        config.budget.max_accepted = max_accepted;
     }
     config.validate()?;
 

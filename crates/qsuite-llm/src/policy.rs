@@ -111,8 +111,9 @@ section! { Gate2Config, "gate2_dedup",
 
 section! { BudgetConfig, "budget",
     max_rounds: usize = 10 => |v| *v > 0,
-    max_accepted: usize = 20 => |v| *v > 0,
-    max_total_tokens: u64 = 500_000 => |v| *v > 0,
+    max_accepted: usize = 20,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_total_tokens: Option<u64> = None => |v| v.is_none_or(|n| n > 0),
     patience_rounds: usize = 5,
 }
 

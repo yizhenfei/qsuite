@@ -58,7 +58,7 @@ fn config_defaults_and_conversion() {
         assert_eq!(actual.to_bits(), expected.to_bits());
     }
     assert_eq!(cfg.gate2_dedup.sample_days, 60);
-    assert_eq!(cfg.budget.max_total_tokens, 500_000);
+    assert_eq!(cfg.budget.max_total_tokens, None);
 }
 
 #[test]

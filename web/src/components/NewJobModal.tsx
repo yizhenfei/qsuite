@@ -51,7 +51,7 @@ const DEFAULTS: MiningFormState = {
   autoFlip: true,
   allowReplace: false,
   maxRounds: '10',
-  maxTokens: '500000',
+  maxTokens: '',
   minListDays: '60',
   truncation: '0.08',
   decay: '0',
@@ -122,7 +122,7 @@ function buildTomlFromForm(form: MiningFormState) {
 
   const budget: string[] = [];
   if (differs(form.maxRounds, DEFAULTS.maxRounds)) budget.push(`max_rounds = ${num(form.maxRounds)}`);
-  if (differs(form.maxTokens, DEFAULTS.maxTokens)) budget.push(`max_total_tokens = ${num(form.maxTokens)}`);
+  if (form.maxTokens.trim()) budget.push(`max_total_tokens = ${num(form.maxTokens)}`);
   if (budget.length) lines.push('', '[budget]', ...budget);
 
   return lines.join('\n');
@@ -161,7 +161,7 @@ function validateForm(form: MiningFormState): string | undefined {
     ?? floatRange(form.maxCorr, 0, 1, '去重相关上限')
     ?? floatRange(form.posYear, 0, 1, '正收益年占比')
     ?? intPositive(form.maxRounds, '最大轮次')
-    ?? intPositive(form.maxTokens, 'Token 上限')
+    ?? (form.maxTokens.trim() ? intPositive(form.maxTokens, 'Token 上限') : undefined)
     ?? (Number.isInteger(num(form.minListDays)) && num(form.minListDays) >= 0 ? undefined : '最小上市天数须为非负整数')
     ?? floatRange(form.truncation, 0, 0.5, '单票权重上限')
     ?? intRange(form.decay, 0, 60, '信号衰减天数')
@@ -275,7 +275,8 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
   const recommendedTokens = Number.isInteger(parsedRounds) && parsedRounds > 0
     ? estimateWaveTokens(parsedRounds)
     : undefined;
-  const tokenBudgetLow = recommendedTokens !== undefined
+  const tokenBudgetLow = form.maxTokens.trim() !== ''
+    && recommendedTokens !== undefined
     && Number.isInteger(parsedTokens)
     && parsedTokens > 0
     && parsedTokens < recommendedTokens;
@@ -447,8 +448,8 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
                           <input className="mono" type="number" min={1} step={1} value={form.maxRounds}
                             onChange={(event) => patchForm('maxRounds', event.target.value)} />
                         </label>
-                        <label>Token 上限
-                          <input className="mono" type="number" min={1000} step={1} value={form.maxTokens}
+                        <label>Token 上限（可选）
+                          <input className="mono" type="number" min={1000} step={1} placeholder="不限" value={form.maxTokens}
                             onChange={(event) => patchForm('maxTokens', event.target.value)} />
                         </label>
                       </div>

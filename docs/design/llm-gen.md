@@ -100,7 +100,7 @@
         └── 通过 ──► 写入 factors(accepted) + factor_evals + factor_fingerprints
         │
         ▼
-[6. 预算检查] (轮数 / 入库数 / Token 上限) ──► 下一轮或结束
+[6. 预算检查] (轮数 / Token 上限) ──► 下一轮或结束
 ```
 
 ### 3.1 结构化响应协议
