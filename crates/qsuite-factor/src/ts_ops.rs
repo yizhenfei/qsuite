@@ -33,6 +33,552 @@ pub(crate) fn sma_panel<'a>(
     }
 }
 
+const TILE: usize = 16;
+
+pub(crate) enum Rows<'a, T> {
+    Panel(&'a crate::engine::Values<'a, T>),
+    Shared(Vec<T>),
+}
+
+impl<T: Copy> Rows<'_, T> {
+    fn row(&self, t: usize, width: usize) -> &[T] {
+        match self {
+            Self::Panel(v) => v.row(t, width),
+            Self::Shared(v) => &v[t..=t],
+        }
+    }
+    fn scratch(&self, size: usize, init: T) -> Vec<T> {
+        match self {
+            Self::Panel(_) => vec![init; size],
+            Self::Shared(_) => Vec::new(),
+        }
+    }
+    fn transpose(&self, buf: &mut [T], rows: usize, width: usize, c0: usize, w: usize) {
+        if let Self::Panel(v) = self {
+            for t in 0..rows {
+                let row = &v.row(t, width)[c0..c0 + w];
+                for (i, &value) in row.iter().enumerate() {
+                    buf[i * rows + t] = value;
+                }
+            }
+        }
+    }
+    fn lane<'b>(&'b self, buf: &'b [T], rows: usize, i: usize) -> &'b [T] {
+        match self {
+            Self::Panel(_) => &buf[i * rows..(i + 1) * rows],
+            Self::Shared(v) => v,
+        }
+    }
+}
+
+struct Lane<'a> {
+    x: &'a [f64],
+    y: &'a [f64],
+    cond: &'a [BoolVal],
+}
+
+pub(crate) fn rolling_panel(
+    op: Op,
+    d: usize,
+    width: usize,
+    x: Rows<'_, f64>,
+    y: Option<Rows<'_, f64>>,
+    cond: Option<Rows<'_, BoolVal>>,
+    out: &mut [f64],
+) {
+    use Op::*;
+    if width == 0 || out.is_empty() {
+        return;
+    }
+    let rows = out.len() / width;
+    if d == 0 || rows < d {
+        out.fill(f64::NAN);
+        return;
+    }
+    if matches!(op, TsDelay | TsDelta | TsRet) {
+        out[..d * width].fill(f64::NAN);
+        for (t, row) in out.chunks_exact_mut(width).enumerate().skip(d) {
+            let today = x.row(t, width);
+            let past = x.row(t - d, width);
+            for ((dst, &a), &b) in row.iter_mut().zip(today).zip(past) {
+                *dst = if a.is_nan() {
+                    f64::NAN
+                } else {
+                    match op {
+                        TsDelay => b,
+                        TsDelta => a - b,
+                        TsRet if b > 0. => a / b - 1.,
+                        _ => f64::NAN,
+                    }
+                };
+            }
+        }
+        return;
+    }
+    let size = rows * TILE.min(width);
+    let mut tx = x.scratch(size, 0.);
+    let mut ty = y.as_ref().map_or_else(Vec::new, |v| v.scratch(size, 0.));
+    let mut tc = cond
+        .as_ref()
+        .map_or_else(Vec::new, |v| v.scratch(size, BoolVal::Missing));
+    let mut result = vec![f64::NAN; size];
+    let mut tiles = |compute: &mut dyn FnMut(Lane<'_>, &mut [f64])| {
+        for c0 in (0..width).step_by(TILE) {
+            let w = TILE.min(width - c0);
+            x.transpose(&mut tx, rows, width, c0, w);
+            if let Some(v) = &y {
+                v.transpose(&mut ty, rows, width, c0, w);
+            }
+            if let Some(v) = &cond {
+                v.transpose(&mut tc, rows, width, c0, w);
+            }
+            for (i, dst) in result.chunks_exact_mut(rows).take(w).enumerate() {
+                compute(
+                    Lane {
+                        x: x.lane(&tx, rows, i),
+                        y: y.as_ref().map_or(&[][..], |v| v.lane(&ty, rows, i)),
+                        cond: cond.as_ref().map_or(&[][..], |v| v.lane(&tc, rows, i)),
+                    },
+                    dst,
+                );
+            }
+            for (t, row) in out.chunks_exact_mut(width).enumerate() {
+                for (i, v) in row[c0..c0 + w].iter_mut().enumerate() {
+                    *v = result[i * rows + t];
+                }
+            }
+        }
+    };
+    match op {
+        TsMax | TsMin => {
+            let max = op == TsMax;
+            let best = move |a: f64, b: f64| if max { a.max(b) } else { a.min(b) };
+            tiles(&mut blocks(
+                d,
+                1,
+                if max {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                },
+                move |s, p| {
+                    if p.valid {
+                        s.value = if p.back {
+                            best(p.x, s.value)
+                        } else {
+                            best(s.value, p.x)
+                        };
+                    }
+                },
+                move |a, b, _| best(a.value, b.value),
+            ));
+        }
+        TsArgMax | TsArgMin => {
+            let max = op == TsArgMax;
+            let better = move |a: f64, b: f64| if max { a > b } else { a < b };
+            tiles(&mut blocks(
+                d,
+                1,
+                (0u32, 0.),
+                move |s, p| {
+                    if p.valid
+                        && (s.n == 0 || better(p.x, s.value.1) || (p.back && p.x == s.value.1))
+                    {
+                        s.value = (p.k as u32, p.x);
+                    }
+                },
+                move |a, b, w| {
+                    let idx = if a.n == 0 || (b.n != 0 && better(b.value.1, a.value.1)) {
+                        b.value.0
+                    } else {
+                        a.value.0
+                    };
+                    (idx as usize - w.start + 1) as f64
+                },
+            ));
+        }
+        TsMean => tiles(&mut blocks(
+            d,
+            1,
+            (0., 0.),
+            |s, p| {
+                if p.valid {
+                    if s.n == 0 {
+                        s.value.0 = p.x;
+                    } else {
+                        s.value.1 += p.x - s.value.0;
+                    }
+                }
+            },
+            |a, b, _| {
+                let mean = |s: State<(f64, f64)>| s.value.0 + s.value.1 / f64::from(s.n);
+                if a.n == 0 {
+                    return mean(b);
+                }
+                if b.n == 0 {
+                    return mean(a);
+                }
+                let left = mean(a);
+                left + (mean(b) - left) * (f64::from(b.n) / f64::from(a.n + b.n))
+            },
+        )),
+        TsStd => tiles(&mut blocks(
+            d,
+            2,
+            (0., 0.),
+            |s, p| {
+                if p.valid {
+                    let (mean, m2) = &mut s.value;
+                    if s.n == 0 {
+                        *mean = p.x;
+                    } else {
+                        let delta = p.x - *mean;
+                        *mean += delta / f64::from(s.n + 1);
+                        *m2 += delta * (p.x - *mean);
+                    }
+                }
+            },
+            |a, b, _| {
+                let n = a.n + b.n;
+                let delta = b.value.0 - a.value.0;
+                let m2 = if a.n == 0 {
+                    b.value.1
+                } else if b.n == 0 {
+                    a.value.1
+                } else {
+                    a.value.1
+                        + b.value.1
+                        + delta * delta * (f64::from(a.n) * f64::from(b.n) / f64::from(n))
+                };
+                (m2.max(0.) / f64::from(n - 1)).sqrt()
+            },
+        )),
+        TsCorr => tiles(&mut blocks(
+            d,
+            2,
+            Moments::default(),
+            Moments::update,
+            Moments::correlation,
+        )),
+        TsDecayLinear => tiles(&mut blocks(
+            d,
+            1,
+            Linear::default(),
+            |s, p| {
+                let v = &mut s.value;
+                if p.valid {
+                    v.sum += p.x;
+                }
+                if p.back {
+                    v.weighted += v.sum;
+                    v.weights += u64::from(s.n + u32::from(p.valid));
+                } else if p.valid {
+                    v.weighted += p.pos as f64 * p.x;
+                    v.weights += p.pos as u64;
+                }
+            },
+            |a, b, w| {
+                let num = a.value.weighted + b.value.weighted + w.left as f64 * b.value.sum;
+                let den = a.value.weights + b.value.weights + w.left as u64 * u64::from(b.n);
+                num / den as f64
+            },
+        )),
+        TsWma => {
+            let pow: Vec<_> = (0..=d).map(|m| 0.9_f64.powi(m as i32)).collect();
+            tiles(&mut blocks(
+                d,
+                1,
+                (0., 0.),
+                |s, p| {
+                    let (num, den) = &mut s.value;
+                    if p.back {
+                        if p.valid {
+                            let weight = pow[p.pos - 1];
+                            *num += weight * p.x;
+                            *den += weight;
+                        }
+                    } else {
+                        *num *= 0.9;
+                        *den *= 0.9;
+                        if p.valid {
+                            *num += p.x;
+                            *den += 1.;
+                        }
+                    }
+                },
+                |a, b, w| {
+                    let shift = pow[d - w.left];
+                    (b.value.0 + shift * a.value.0) / (b.value.1 + shift * a.value.1)
+                },
+            ));
+        }
+        TsProduct => tiles(&mut blocks(
+            d,
+            1,
+            1.,
+            |s, p| {
+                if p.valid {
+                    s.value *= p.x;
+                }
+            },
+            |a, b, w| {
+                let prod = a.value * b.value;
+                if prod.is_finite() {
+                    return prod;
+                }
+                let retry = w.values.iter().filter(|v| v.is_finite()).product::<f64>();
+                if retry.is_finite() { retry } else { f64::NAN }
+            },
+        )),
+        TsSumacMax | TsSumacMin => {
+            let best = move |a: f64, b: f64| if op == TsSumacMax { a.max(b) } else { a.min(b) };
+            tiles(&mut blocks(
+                d,
+                1,
+                (0., 0.),
+                move |s, p| {
+                    if p.valid {
+                        let (sum, extreme) = s.value;
+                        s.value = if s.n == 0 {
+                            (p.x, p.x)
+                        } else if p.back {
+                            (p.x + sum, best(p.x, p.x + extreme))
+                        } else {
+                            (sum + p.x, best(extreme, sum + p.x))
+                        };
+                    }
+                },
+                move |a, b, _| {
+                    if a.n == 0 {
+                        b.value.1
+                    } else if b.n == 0 {
+                        a.value.1
+                    } else {
+                        best(a.value.1, a.value.0 + b.value.1)
+                    }
+                },
+            ));
+        }
+        TsRank | TsRegBetaIf => {
+            let mut valid = vec![0u32; rows + 1];
+            tiles(&mut |lane, dst| lane.scan(op, d, &mut valid, dst));
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct State<T> {
+    n: u32,
+    value: T,
+}
+struct Sample {
+    k: usize,
+    pos: usize,
+    back: bool,
+    valid: bool,
+    x: f64,
+    y: f64,
+}
+struct Window<'a> {
+    start: usize,
+    left: usize,
+    values: &'a [f64],
+}
+
+fn blocks<T: Copy>(
+    d: usize,
+    min: usize,
+    init: T,
+    update: impl Fn(&mut State<T>, Sample),
+    finish: impl Fn(State<T>, State<T>, Window<'_>) -> f64,
+) -> impl FnMut(Lane<'_>, &mut [f64]) {
+    let empty = State { n: 0, value: init };
+    let mut suffix = vec![empty; d];
+    let required = (3 * d).div_ceil(5).max(min) as u32;
+    move |lane, out| {
+        let add = |s: &mut State<T>, k: usize, pos, back| {
+            let x = lane.x[k];
+            let y = if lane.y.is_empty() { 0. } else { lane.y[k] };
+            let valid = x.is_finite() && y.is_finite();
+            update(
+                s,
+                Sample {
+                    k,
+                    pos,
+                    back,
+                    valid,
+                    x,
+                    y,
+                },
+            );
+            s.n += u32::from(valid);
+            valid
+        };
+        for (block, dst) in out.chunks_mut(d).enumerate() {
+            let base = block * d;
+            if base != 0 {
+                let mut acc = empty;
+                for (i, slot) in suffix.iter_mut().enumerate().rev() {
+                    add(&mut acc, base - d + i, d - i, true);
+                    *slot = acc;
+                }
+            }
+            let mut prefix = empty;
+            for (i, value) in dst.iter_mut().enumerate() {
+                let t = base + i;
+                let pos = i + 1;
+                let today = add(&mut prefix, t, pos, false);
+                *value = f64::NAN;
+                if !today || t + 1 < d {
+                    continue;
+                }
+                let left = if pos == d { empty } else { suffix[pos] };
+                if left.n + prefix.n >= required {
+                    let start = t + 1 - d;
+                    *value = finish(
+                        left,
+                        prefix,
+                        Window {
+                            start,
+                            left: d - pos,
+                            values: &lane.x[start..=t],
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Linear {
+    sum: f64,
+    weighted: f64,
+    weights: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Moments {
+    mx: f64,
+    my: f64,
+    xx: f64,
+    yy: f64,
+    xy: f64,
+}
+impl Moments {
+    fn update(s: &mut State<Self>, p: Sample) {
+        if !p.valid {
+            return;
+        }
+        let m = &mut s.value;
+        if s.n == 0 {
+            m.mx = p.x;
+            m.my = p.y;
+            return;
+        }
+        let inv = 1. / f64::from(s.n + 1);
+        let dx = p.x - m.mx;
+        let dy = p.y - m.my;
+        m.mx += dx * inv;
+        m.my += dy * inv;
+        m.xx += dx * (p.x - m.mx);
+        m.yy += dy * (p.y - m.my);
+        m.xy += dx * (p.y - m.my);
+    }
+    fn correlation(a: State<Self>, b: State<Self>, _: Window<'_>) -> f64 {
+        let n = a.n + b.n;
+        let mut m = if a.n == 0 { b.value } else { a.value };
+        if a.n != 0 && b.n != 0 {
+            let scale = f64::from(a.n) * f64::from(b.n) / f64::from(n);
+            let dx = b.value.mx - m.mx;
+            let dy = b.value.my - m.my;
+            m.xx = m.xx + b.value.xx + dx * dx * scale;
+            m.yy = m.yy + b.value.yy + dy * dy * scale;
+            m.xy = m.xy + b.value.xy + dx * dy * scale;
+        }
+        let df = f64::from(n - 1);
+        if m.xx / df <= 1e-24 || m.yy / df <= 1e-24 {
+            f64::NAN
+        } else {
+            (m.xy / m.xx.sqrt() / m.yy.sqrt()).clamp(-1., 1.)
+        }
+    }
+}
+
+impl Lane<'_> {
+    fn scan(&self, op: Op, d: usize, valid: &mut [u32], out: &mut [f64]) {
+        let rank = op == Op::TsRank;
+        let min = if rank { (3 * d).div_ceil(5) } else { 2 };
+        for (k, &v) in self.x.iter().enumerate() {
+            let ok =
+                v.is_finite() && (rank || (self.cond[k] == BoolVal::True && self.y[k].is_finite()));
+            valid[k + 1] = valid[k] + u32::from(ok);
+        }
+        out.fill(f64::NAN);
+        for (t, dst) in out.iter_mut().enumerate().skip(d - 1) {
+            let today = self.x[t];
+            if !today.is_finite() {
+                continue;
+            }
+            let start = t + 1 - d;
+            let n = (valid[t + 1] - valid[start]) as usize;
+            if n < min {
+                continue;
+            }
+            let first = &self.x[start..=t];
+            *dst = if rank {
+                rank_window(first, today, n)
+            } else {
+                beta_window(first, &self.y[start..=t], &self.cond[start..=t], n)
+            };
+        }
+    }
+}
+
+fn rank_window(x: &[f64], today: f64, n: usize) -> f64 {
+    if n == 1 {
+        return 0.5;
+    }
+    let (mut less, mut equal) = (0usize, 0usize);
+    if n == x.len() {
+        for &v in x {
+            less += usize::from(v < today);
+            equal += usize::from(v == today);
+        }
+    } else {
+        for &v in x {
+            if v.is_finite() {
+                less += usize::from(v < today);
+                equal += usize::from(v == today);
+            }
+        }
+    }
+    (less as f64 + 0.5 * (equal - 1) as f64) / (n - 1) as f64
+}
+
+fn beta_window(y: &[f64], x: &[f64], cond: &[BoolVal], n: usize) -> f64 {
+    let samples = x.iter().zip(y).zip(cond).filter_map(|((&x, &y), &c)| {
+        (c == BoolVal::True && x.is_finite() && y.is_finite()).then_some((x, y))
+    });
+    let (bx, by) = samples.clone().next().unwrap();
+    let (sx, sy) = samples
+        .clone()
+        .fold((0., 0.), |(sx, sy), (x, y)| (sx + (x - bx), sy + (y - by)));
+    let (mx, my) = (sx / n as f64, sy / n as f64);
+    let (xx, xy) = samples.fold((0., 0.), |(xx, xy), (x, y)| {
+        let (dx, dy) = (x - bx - mx, y - by - my);
+        (xx + dx * dx, xy + dx * dy)
+    });
+    let beta = xy / xx;
+    if xx <= 1e-24 || !beta.is_finite() {
+        f64::NAN
+    } else {
+        beta
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn rolling(
     op: Op,
     t: usize,
@@ -152,6 +698,7 @@ pub(crate) fn rolling(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn regbeta_if(
     t: usize,
     d: usize,
@@ -197,6 +744,354 @@ pub(crate) fn regbeta_if(
 mod tests {
     use super::*;
     use Op::*;
+
+    #[test]
+    #[ignore]
+    fn bench_rolling_panel_5568x1460() {
+        use crate::engine::Values;
+        use std::{hint::black_box, time::Instant};
+        let (rows, width) = (1460, 5568);
+        let len = rows * width;
+        let mut seed = 937u64;
+        let mut generate = || {
+            partition(
+                (0..len)
+                    .map(|k| {
+                        let r = random(&mut seed);
+                        if r.is_multiple_of(20) {
+                            f64::NAN
+                        } else {
+                            10. + (k % width) as f64 * 0.01 + (r % 10000) as f64 * 0.0001
+                        }
+                    })
+                    .collect(),
+                width,
+            )
+        };
+        let x = generate();
+        let y = generate();
+        let vx = Values::Borrowed(&x);
+        let vy = Values::Borrowed(&y);
+        let mut metrics = Vec::new();
+        for d in [20, 120] {
+            for op in [
+                TsMean,
+                TsStd,
+                TsCorr,
+                TsDecayLinear,
+                TsWma,
+                TsMax,
+                TsArgMax,
+                TsRank,
+                TsRet,
+            ] {
+                let mut old = Vec::with_capacity(len);
+                let mut new = Vec::with_capacity(len);
+                let start = Instant::now();
+                old.extend((0..len).map(|k| {
+                    let (t, i) = (k / width, k % width);
+                    rolling(
+                        op,
+                        t,
+                        d,
+                        |day| vx.row(day, width)[i],
+                        |day| vy.row(day, width)[i],
+                    )
+                }));
+                black_box(&old);
+                let legacy = start.elapsed().as_secs_f64() * 1000.;
+                let start = Instant::now();
+                new.resize(len, f64::NAN);
+                rolling_panel(
+                    op,
+                    d,
+                    width,
+                    Rows::Panel(&vx),
+                    (op == TsCorr).then_some(Rows::Panel(&vy)),
+                    None,
+                    &mut new,
+                );
+                black_box(&new);
+                let tiled = start.elapsed().as_secs_f64() * 1000.;
+                metrics.push(format!(r#"{{"op":"{op:?}","d":{d},"legacy_ms":{legacy:.3},"tiled_ms":{tiled:.3},"speedup":{:.3}}}"#,legacy/tiled));
+            }
+        }
+        println!(
+            r#"{{"rows":1460,"cols":5568,"partitions":6,"metrics":[{}]}}"#,
+            metrics.join(",")
+        );
+    }
+
+    const WINDOWS: [usize; 9] = [1, 2, 3, 5, 10, 20, 60, 120, 252];
+
+    fn compare(op: Op, d: usize, k: usize, actual: f64, expected: f64) {
+        let ok = if matches!(
+            op,
+            TsDelay | TsDelta | TsRet | TsMax | TsMin | TsArgMax | TsArgMin | TsRank | TsRegBetaIf
+        ) {
+            actual.to_bits() == expected.to_bits()
+        } else if expected.is_nan() {
+            actual.is_nan()
+        } else {
+            (actual - expected).abs() <= 1e-10 * expected.abs().max(1.)
+        };
+        assert!(
+            ok,
+            "{op:?} d={d} k={k} actual={actual:?} expected={expected:?}"
+        );
+    }
+
+    fn fixture(rows: usize, width: usize, split: bool) -> crate::MarketPanel {
+        use crate::{BuiltinField::*, LoadedColumns, MarketPanel};
+        use qsuite_core::{Board, Exchange, SecurityId, SecurityInfo, SecurityType, TradeDate};
+        let dates: Vec<_> = (0..rows)
+            .map(|i| TradeDate::from_days_since_epoch(18000 + i as i32).unwrap())
+            .collect();
+        let securities = (0..width)
+            .map(|i| SecurityInfo {
+                security_id: SecurityId::new(&format!("{:06}", 600000 + i), Exchange::Sse).unwrap(),
+                security_type: SecurityType::Stock,
+                exchange: Exchange::Sse,
+                board: Board::Main,
+                display_name: String::new(),
+                list_date: dates[0],
+                delist_date: None,
+                tick_size: None,
+                min_order_qty: None,
+                order_qty_step: None,
+                settlement_cycle: None,
+                fee_type: None,
+            })
+            .collect();
+        let mut seed = 2319;
+        let mut sample = || {
+            let r = random(&mut seed);
+            match r % 40 {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                3 => 0.,
+                4 => -0.,
+                5..=8 => 0.1,
+                _ => ((r % 101) as f64 - 50.) / 32.,
+            }
+        };
+        let len = rows * width;
+        let a = (0..len)
+            .map(|k| match k % width {
+                0 => 0.1,
+                1 => {
+                    if k / width == 253 {
+                        1e12
+                    } else {
+                        1e-3
+                    }
+                }
+                2 => {
+                    if (k / width).is_multiple_of(2) {
+                        0.
+                    } else {
+                        -0.
+                    }
+                }
+                3 => [2., -2., 2., f64::NAN, -2.][k / width % 5],
+                _ => sample(),
+            })
+            .collect();
+        let b = (0..len).map(|_| sample()).collect();
+        let series = (0..rows).map(|_| sample()).collect();
+        let cond = (0..len)
+            .map(|_| match random(&mut seed) % 5 {
+                0 => BoolVal::Missing,
+                1 => BoolVal::False,
+                _ => BoolVal::True,
+            })
+            .collect();
+        let mut loaded = LoadedColumns::default();
+        for (field, data, cols) in [
+            (ListDays, a, width),
+            (Amount, b, width),
+            (BenchClose, series, 1),
+        ] {
+            loaded.numeric.insert(
+                field,
+                if split {
+                    partition(data, cols)
+                } else {
+                    ColumnBuffer::contiguous(data, cols)
+                },
+            );
+        }
+        loaded.boolean.insert(
+            IsSt,
+            if split {
+                partition(cond, width)
+            } else {
+                ColumnBuffer::contiguous(cond, width)
+            },
+        );
+        let groups = || ColumnBuffer::contiguous(vec![0; len], width);
+        MarketPanel {
+            loaded,
+            latest_trade_date: dates[rows - 1],
+            dates,
+            eval_start_idx: 0,
+            securities,
+            adj_factor: ColumnBuffer::contiguous(vec![1.; len], width),
+            trade_status: ColumnBuffer::contiguous(vec![None; len], width),
+            risk_status: ColumnBuffer::contiguous(vec![None; len], width),
+            sector_group: groups(),
+            industry_group: groups(),
+            subindustry_group: groups(),
+        }
+    }
+
+    #[test]
+    fn rolling_panel_matches_legacy() {
+        use crate::{BuiltinField::*, FactorSpec, UniverseMask, check_factor, evaluate_on_panel};
+        let (rows, width) = (517, 19);
+        let mask = UniverseMask::new(rows, width, vec![true; rows * width]).unwrap();
+        for split in [false, true] {
+            let panel = fixture(rows, width, split);
+            let eval = |expr: String| {
+                let spec = FactorSpec::parse_toml(&format!("[steps]\noutput = '{expr}'")).unwrap();
+                let checked = check_factor(&spec).unwrap_or_else(|e| panic!("{expr}: {e:?}"));
+                let values = evaluate_on_panel(&checked, &panel, &mask).unwrap().values;
+                assert_eq!(values.len(), rows * width);
+                values
+            };
+            let inputs = &panel.loaded.numeric;
+            let a = &inputs[&ListDays];
+            let b = &inputs[&Amount];
+            let series = &inputs[&BenchClose];
+            let cond = &panel.loaded.boolean[&IsSt];
+            for d in WINDOWS {
+                for op in [
+                    TsDelay,
+                    TsDelta,
+                    TsRet,
+                    TsMax,
+                    TsMin,
+                    TsArgMax,
+                    TsArgMin,
+                    TsMean,
+                    TsStd,
+                    TsDecayLinear,
+                    TsWma,
+                    TsProduct,
+                    TsSumacMax,
+                    TsSumacMin,
+                    TsRank,
+                ] {
+                    let values = eval(format!("{}(list_days, {d})", op.func_name()));
+                    for (k, v) in values.into_iter().enumerate() {
+                        let (t, i) = (k / width, k % width);
+                        let expected = rolling(op, t, d, |j| a.row(j)[i], |_| 0.);
+                        compare(op, d, k, v, expected);
+                        if i == 0 && expected.is_finite() && matches!(op, TsMean | TsStd) {
+                            assert_eq!(v.to_bits(), expected.to_bits());
+                        }
+                    }
+                }
+                let bench = "to_raw_number(bench_close)";
+                for (lhs, rhs, x, y) in [
+                    ("list_days", "to_raw_number(amount)", a, b),
+                    ("list_days", bench, a, series),
+                    (bench, "list_days", series, a),
+                    (bench, bench, series, series),
+                ] {
+                    let both_series = x.cols() == 1 && y.cols() == 1;
+                    for (op, condition) in [
+                        (TsCorr, ""),
+                        (TsRegBetaIf, "is_st"),
+                        (TsRegBetaIf, "bench_close > 0"),
+                    ] {
+                        if (op == TsRegBetaIf && d == 1) || (both_series && condition != "is_st") {
+                            continue;
+                        }
+                        let expr = if op == TsCorr {
+                            format!("ts_corr({lhs}, {rhs}, {d})")
+                        } else {
+                            format!("ts_regbeta_if({lhs}, {rhs}, {condition}, {d})")
+                        };
+                        for (k, v) in eval(expr).into_iter().enumerate() {
+                            let (t, i) = (k / width, k % width);
+                            let first = |j| x.row(j)[i % x.cols()];
+                            let second = |j| y.row(j)[i % y.cols()];
+                            let expected = if op == TsCorr {
+                                rolling(op, t, d, first, second)
+                            } else {
+                                regbeta_if(t, d, first, second, |j| {
+                                    if condition == "is_st" {
+                                        cond.row(j)[i]
+                                    } else {
+                                        BoolVal::from(series.row(j)[0] > 0.)
+                                    }
+                                })
+                            };
+                            compare(op, d, k, v, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_lanes_and_short_windows() {
+        let x = vec![1., f64::NAN, 3., 4., 5., 6., 7.];
+        for d in [0, 1, 3, 8] {
+            for op in [TsDelay, TsMean, TsRank, TsCorr] {
+                let mut out = vec![0.; x.len()];
+                rolling_panel(
+                    op,
+                    d,
+                    1,
+                    Rows::Shared(x.clone()),
+                    (op == TsCorr).then(|| Rows::Shared(x.clone())),
+                    None,
+                    &mut out,
+                );
+                for (t, v) in out.into_iter().enumerate() {
+                    let expected = if d == 0 {
+                        f64::NAN
+                    } else {
+                        rolling(op, t, d, |j| x[j], |j| x[j])
+                    };
+                    compare(op, d, t, v, expected);
+                }
+            }
+        }
+        let mut out = [0.; 4];
+        rolling_panel(
+            TsProduct,
+            2,
+            1,
+            Rows::Shared(vec![f64::MAX, 2., 1., 1.]),
+            None,
+            None,
+            &mut out,
+        );
+        assert!(out[1].is_nan());
+        assert_eq!(out[2..], [2., 1.]);
+    }
+
+    use crate::ColumnBuffer;
+
+    fn partition<T: Clone>(data: Vec<T>, cols: usize) -> ColumnBuffer<T> {
+        let size = (data.len() / cols).div_ceil(6);
+        ColumnBuffer::Partitioned {
+            blocks: data.chunks(size * cols).map(Into::into).collect(),
+            rows: (0..data.len() / cols)
+                .map(|t| ((t / size) as u16, ((t % size) * cols) as u32))
+                .collect(),
+            cols,
+        }
+    }
+    fn random(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *seed >> 16
+    }
 
     #[test]
     fn sma_resumes_after_gaps_with_independent_column_state() {
