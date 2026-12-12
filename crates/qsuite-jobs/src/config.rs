@@ -21,7 +21,7 @@ impl JobsConfig {
             layout,
             storage: StorageSettings::default(),
             qfactor_bin: "qfactor".into(),
-            max_concurrent_jobs: 1,
+            max_concurrent_jobs: 5,
             cancel_grace_secs: 15,
             shutdown_grace_secs: 300,
             retry_backoff_secs: vec![30, 60, 120, 300, 600],
