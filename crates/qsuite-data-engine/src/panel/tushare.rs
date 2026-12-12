@@ -1,12 +1,13 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp_const)]
 
+use super::Buffers;
 use super::{BoolVal, MarketPanel};
 use arrow_array::{Array, Date32Array, Decimal64Array, Int64Array, RecordBatch, StringArray};
 use qsuite_core::{
     Decimal, FinancialReport, SecurityId, SecurityInfo, SecurityType, TradeDate, TradeStatus,
 };
+use qsuite_factor::Dataset;
 use qsuite_factor::{BuiltinField, FactorError};
-use qsuite_factor::{Dataset, LoadedColumns};
 use qsuite_store::{
     DataStore, EXPRESS_TABLE_STEM, FORECAST_TABLE_STEM, FUND_SHARE_TABLE_STEM,
     HOLDER_NUMBER_TABLE_STEM, HOLDER_TRADE_TABLE_STEM, PLEDGE_STAT_TABLE_STEM,
@@ -28,9 +29,9 @@ pub(crate) fn load_tushare_columns(
     store: &DataStore,
     panel: &MarketPanel,
     fields: impl IntoIterator<Item = BuiltinField>,
-) -> Result<LoadedColumns, FactorError> {
+) -> Result<Buffers, FactorError> {
     let cells = panel.dates.len() * panel.securities.len();
-    let mut columns = LoadedColumns::default();
+    let mut columns = Buffers::default();
     for field in fields.into_iter().filter(|field| field.dataset().is_some()) {
         if field == BuiltinField::EvtForecastIsLoss {
             columns

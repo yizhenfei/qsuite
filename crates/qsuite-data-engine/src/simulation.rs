@@ -29,13 +29,10 @@ pub(super) fn build_sim(
     let stage = Instant::now();
     let obs_dates = panel.dates[panel.eval_start_idx..panel.dates.len() - 2].to_vec();
     let obs_groups = (panel.eval_start_idx..panel.dates.len() - 2)
-        .map(|row| {
-            let cells = row * n..(row + 1) * n;
-            match mode {
-                NeutralizeMode::Sector => panel.sector_group[cells].to_vec(),
-                NeutralizeMode::Industry => panel.industry_group[cells].to_vec(),
-                _ => vec![MISSING_GROUP; n],
-            }
+        .map(|row| match mode {
+            NeutralizeMode::Sector => panel.sector_group.row(row).to_vec(),
+            NeutralizeMode::Industry => panel.industry_group.row(row).to_vec(),
+            _ => vec![MISSING_GROUP; n],
         })
         .collect();
     let read_industry_us = if mode.grouped() {
@@ -92,10 +89,12 @@ pub(super) fn build_sim(
         |batch, rows| {
             let bars = Bars::new(batch)?;
             for &(i, k) in rows {
-                if panel.trade_status[k] != Some(TradeStatus::Trading) || bars.volume(i) <= 0 {
+                let (row, col) = (k / n, k % n);
+                if panel.trade_status.row(row)[col] != Some(TradeStatus::Trading)
+                    || bars.volume(i) <= 0
+                {
                     continue;
                 }
-                let (row, col) = (k / n, k % n);
                 if row < exec_start {
                     prior[col] = Some(row);
                 } else {
@@ -104,7 +103,7 @@ pub(super) fn build_sim(
                 for gap in cursor[col]..row {
                     write(gap, col, last[col], None);
                 }
-                let factor = panel.adj_factor[k];
+                let factor = panel.adj_factor.row(row)[col];
                 last[col] = bars.value(AdjClose, i, factor);
                 if row < quote_start {
                     continue;

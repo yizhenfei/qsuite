@@ -11,11 +11,13 @@ fn load_test_columns(
 ) -> Result<LoadedColumns, super::DataEngineError> {
     super::panel::load_columns(
         store,
+        &super::panel::Metadata::read(store)?,
         panel,
         DEFAULT_BENCHMARK_INDEX.parse()?,
         &fields.into_iter().collect(),
         &mut Default::default(),
     )
+    .map(|b| b.contiguous(panel.securities.len()))
 }
 
 fn formula(expr: &str) -> FactorSpec {
@@ -203,13 +205,22 @@ fn market_panel_and_point_in_time_returns() {
     assert_eq!(p.eval_start_idx, 1);
     assert_eq!(p.securities.len(), 3);
     assert_eq!(std::mem::size_of_val(&p.sector_group[0]), 2);
-    assert_eq!(p.sector_group, vec![MISSING_GROUP; dates.len() * 3]);
-    assert_eq!(p.industry_group, vec![MISSING_GROUP; dates.len() * 3]);
-    assert_eq!(p.subindustry_group, vec![MISSING_GROUP; dates.len() * 3]);
+    assert_eq!(
+        p.sector_group.iter().copied().collect::<Vec<_>>(),
+        vec![MISSING_GROUP; dates.len() * 3]
+    );
+    assert_eq!(
+        p.industry_group.iter().copied().collect::<Vec<_>>(),
+        vec![MISSING_GROUP; dates.len() * 3]
+    );
+    assert_eq!(
+        p.subindustry_group.iter().copied().collect::<Vec<_>>(),
+        vec![MISSING_GROUP; dates.len() * 3]
+    );
     assert!(
         p.loaded.numeric[&BuiltinField::Cap]
             .iter()
-            .chain(&p.loaded.numeric[&BuiltinField::CircCap])
+            .chain(p.loaded.numeric[&BuiltinField::CircCap].iter())
             .all(|value| value.is_nan())
     );
     assert!(p.loaded.numeric[&BuiltinField::BenchClose][5].is_nan());
@@ -626,28 +637,24 @@ fn ts_regbeta_if_broadcasts_benchmark_inputs() {
     let dates = &fixture.dates;
     let mut panel = load(&fixture.store, dates[0], dates[2], 0, None).unwrap();
     let width = panel.securities.len();
-    panel
-        .loaded
-        .numeric
-        .get_mut(&BuiltinField::BenchClose)
-        .unwrap()
-        .copy_from_slice(&[1., 3., 9.]);
-    panel
-        .loaded
-        .numeric
-        .get_mut(&BuiltinField::BenchOpen)
-        .unwrap()
-        .fill(4.);
-    for (row, value) in panel
-        .loaded
-        .numeric
-        .get_mut(&BuiltinField::ListDays)
-        .unwrap()
-        .chunks_exact_mut(width)
-        .zip([5., 9., 100.])
-    {
-        row.fill(value);
-    }
+    panel.loaded.numeric.insert(
+        BuiltinField::BenchClose,
+        ColumnBuffer::contiguous(vec![1., 3., 9.], 1),
+    );
+    panel.loaded.numeric.insert(
+        BuiltinField::BenchOpen,
+        ColumnBuffer::contiguous(vec![4.; 3], 1),
+    );
+    panel.loaded.numeric.insert(
+        BuiltinField::ListDays,
+        ColumnBuffer::contiguous(
+            [5., 9., 100.]
+                .into_iter()
+                .flat_map(|v| std::iter::repeat_n(v, width))
+                .collect(),
+            width,
+        ),
+    );
     let checked = check_factor(&formula(
         "ts_regbeta_if(list_days, to_raw_number(bench_close), bench_close < bench_open, 3)",
     ))
@@ -772,9 +779,10 @@ fn benchmark_open_loads_index_open_and_preserves_missing_dates() {
     let fixture = market_fixture();
     let dates = &fixture.dates;
     let panel = load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
-    for (&open, &close) in panel.loaded.numeric[&BuiltinField::BenchOpen][..5]
+    for (&open, &close) in panel.loaded.numeric[&BuiltinField::BenchOpen]
         .iter()
-        .zip(&panel.loaded.numeric[&BuiltinField::BenchClose][..5])
+        .take(5)
+        .zip(panel.loaded.numeric[&BuiltinField::BenchClose].iter())
     {
         assert_eq!(open.to_bits(), 8_f64.to_bits());
         assert_eq!(close.to_bits(), 10_f64.to_bits());
@@ -1705,23 +1713,25 @@ fn prepare_drops_before_loading_and_reuses_surviving_columns() {
         ],
     );
     let view = engine.prepare(&req).unwrap();
-    let base = view.panel.loaded.numeric[&BuiltinField::AdjClose].as_ptr();
-    let keep = view.panel.loaded.numeric[&FreeCap].as_ptr();
+    let base = view.panel.loaded.numeric[&BuiltinField::AdjClose]
+        .row(0)
+        .as_ptr();
+    let keep = view.panel.loaded.numeric[&FreeCap].row(0).as_ptr();
     let bytes = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     req.fields = [BuiltinField::AdjClose, FreeCap, MarginBalance]
         .into_iter()
         .collect();
     assert!(engine.prepare(&req).is_err());
-    let resident = &engine.resident.as_ref().unwrap().view.panel.loaded;
+    let resident = &engine.session.resident.as_ref().unwrap().view.panel.loaded;
     assert!(resident.boolean.is_empty());
     assert!(!resident.numeric.contains_key(&BuiltinField::AdjHigh));
-    assert_eq!(resident.numeric[&FreeCap].as_ptr(), keep);
+    assert_eq!(resident.numeric[&FreeCap].row(0).as_ptr(), keep);
     std::fs::write(&path, bytes).unwrap();
     let view = engine.prepare(&req).unwrap();
     let margin = &view.panel.loaded.numeric[&MarginBalance];
     assert_eq!(margin[2].to_bits(), 900_f64.to_bits());
-    let address = margin.as_ptr();
+    let address = margin.row(0).as_ptr();
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(
         f.store.root().join(
@@ -1742,9 +1752,14 @@ fn prepare_drops_before_loading_and_reuses_surviving_columns() {
     let view = engine.prepare(&req).unwrap();
     assert_eq!(
         base,
-        view.panel.loaded.numeric[&BuiltinField::AdjClose].as_ptr()
+        view.panel.loaded.numeric[&BuiltinField::AdjClose]
+            .row(0)
+            .as_ptr()
     );
-    assert_eq!(address, view.panel.loaded.numeric[&MarginBalance].as_ptr());
+    assert_eq!(
+        address,
+        view.panel.loaded.numeric[&MarginBalance].row(0).as_ptr()
+    );
     assert!(!view.panel.loaded.numeric.contains_key(&FreeCap));
     assert!(view.panel.loaded.boolean.contains_key(&EvtForecastIsLoss));
     let checked = check_factor(&formula("free_cap")).unwrap();
@@ -1768,7 +1783,13 @@ fn simulation_can_be_added_reused_and_removed_on_a_resident_grid() {
     let f = market_fixture();
     let mut engine = super::DataEngine::new(f.store.clone());
     let mut req = request(&f, []);
-    let base = engine.prepare(&req).unwrap().panel.adj_factor.as_ptr();
+    let base = engine
+        .prepare(&req)
+        .unwrap()
+        .panel
+        .adj_factor
+        .row(0)
+        .as_ptr();
     req.sim_context = Some(super::SimContextRequest {
         neutralize: super::NeutralizeMode::Market,
         exec_price: super::ExecPriceMode::Open,
@@ -1776,7 +1797,7 @@ fn simulation_can_be_added_reused_and_removed_on_a_resident_grid() {
         history_days: Some(0),
     });
     let v = engine.prepare(&req).unwrap();
-    assert_eq!(v.panel.adj_factor.as_ptr(), base);
+    assert_eq!(v.panel.adj_factor.row(0).as_ptr(), base);
     assert_eq!(v.prices.len(), 5);
     assert_eq!(v.price_history.len(), 12);
     let buffers = (v.prices.as_ptr(), v.limits.as_ptr(), v.obs_groups.as_ptr());
@@ -1853,6 +1874,11 @@ fn execution_history_matches_raw_panel_quotes_bit_for_bit() {
             .position(|s| s.security_id == f.ids[1])
             .unwrap();
         assert_eq!(v.initial_price_history[second], Some((2, 1)));
+        assert!(v.limits[0][second].suspended());
+        assert!(!v.limits[1][second].suspended());
+        for limit in v.limits.iter().flatten() {
+            assert!(!limit.up() && !limit.down() && !limit.delisted());
+        }
         assert_eq!(v.prices[0][second].to_bits(), 20_f64.to_bits());
         assert_eq!(v.prices[2][second].to_bits(), 20_f64.to_bits());
         assert_eq!(
@@ -1975,4 +2001,403 @@ fn prepare_stats_track_cold_and_incremental_loads() {
     assert!(!diff.grid_rebuilt && !diff.sim_rebuilt);
     assert_eq!(diff.fields_loaded, ["open"]);
     assert_eq!((diff.fields_reused, diff.fields_dropped), (1, 1));
+}
+
+use super::{FieldBlock, SharedDataEngine, TimePartition, UniverseSpec};
+use std::sync::{Arc, Barrier};
+
+fn shared_fixture() -> MarketFixture {
+    let f = market_fixture();
+    f.store
+        .publish_daily_basic(
+            &[(
+                1990,
+                vec![DailyBasic {
+                    security_id: f.ids[0],
+                    trade_date: f.dates[2],
+                    turnover_rate: Some(Decimal::new(5807, 6)),
+                    pe_ttm: Some(15.into()),
+                    free_share: Some(1000),
+                    turnover_rate_f: None,
+                    pe: None,
+                    pb: None,
+                    ps: None,
+                    ps_ttm: None,
+                    dv_ratio: None,
+                    dv_ttm: None,
+                }],
+            )]
+            .into(),
+        )
+        .unwrap();
+    f
+}
+
+fn blocks<T>(column: &ColumnBuffer<T>) -> &[Arc<[T]>] {
+    let ColumnBuffer::Partitioned { blocks, .. } = column else {
+        panic!("expected partitioned column")
+    };
+    blocks
+}
+
+#[test]
+fn concurrent_sessions_share_one_load_and_the_same_slices() {
+    use BuiltinField::{AdjClose, TurnoverRate};
+    let f = shared_fixture();
+    let engine = Arc::new(SharedDataEngine::new(f.store.clone()));
+    let req = request(&f, [AdjClose, TurnoverRate]);
+    let barrier = Barrier::new(8);
+    let sessions = std::thread::scope(|scope| {
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut session = engine.new_session();
+                    barrier.wait();
+                    session.prepare(&req).unwrap();
+                    session
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let mut loads = Vec::new();
+    for session in &sessions {
+        let v = &session.resident.as_ref().unwrap().view;
+        loads.extend(v.prepare_stats.fields_loaded.clone());
+        assert_eq!(
+            v.prepare_stats.fields_loaded.len() + v.prepare_stats.fields_reused,
+            2
+        );
+        for (key, block) in &session.active_blocks {
+            assert!(Arc::ptr_eq(block, &sessions[0].active_blocks[key]));
+            let FieldBlock::Numeric(data) = block.as_ref() else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(
+                data,
+                &blocks(&v.panel.loaded.numeric[&key.field])[0]
+            ));
+        }
+        for (key, base) in &session.active_bases {
+            assert!(Arc::ptr_eq(base, &sessions[0].active_bases[key]));
+            assert!(Arc::ptr_eq(
+                &base.adj_factor,
+                &blocks(&v.panel.adj_factor)[0]
+            ));
+        }
+    }
+    loads.sort();
+    assert_eq!(loads, ["close", "turnover_rate"]);
+    let mut last = engine.new_session();
+    let stats = last.prepare(&req).unwrap().last_prepare_stats();
+    assert!(stats.fields_loaded.is_empty());
+    assert_eq!(stats.fields_reused, 2);
+}
+
+#[test]
+fn index_shares_canonical_blocks_and_drops_exclusive_fields() {
+    use BuiltinField::{PeTtm, TurnoverRate};
+    let f = shared_fixture();
+    let engine = Arc::new(SharedDataEngine::new(f.store.clone()));
+    let mut index = engine.new_session();
+    let mut all = engine.new_session();
+    let mut req = request(&f, [TurnoverRate, PeTtm]);
+    req.universe = UniverseSpec::Index(f.ids[3]);
+    let narrow = index.prepare(&req).unwrap();
+    assert_eq!(narrow.securities().len(), 1);
+    let value = narrow.panel.loaded.numeric[&TurnoverRate]
+        .get(2, 0)
+        .to_bits();
+    let manifest = f.store.read_manifest().unwrap();
+    for path in [
+        &manifest.tables.daily_basic.unwrap().partitions[0].path,
+        &manifest.tables.daily_bar.unwrap().partitions[0].path,
+    ] {
+        std::fs::remove_file(f.store.root().join(path)).unwrap();
+    }
+    let v = all.prepare(&request(&f, [TurnoverRate])).unwrap();
+    assert_eq!(v.securities().len(), 2);
+    assert_eq!(
+        v.panel.loaded.numeric[&TurnoverRate].get(2, 0).to_bits(),
+        value
+    );
+    assert!(v.prepare_stats.fields_loaded.is_empty());
+    let (k, b) = all.active_blocks.iter().next().unwrap();
+    assert!(Arc::ptr_eq(b, &index.active_blocks[k]));
+    let weak = engine
+        .blocks
+        .read()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.field == PeTtm)
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(weak.strong_count(), 1);
+    req.fields = [TurnoverRate].into_iter().collect();
+    assert_eq!(index.prepare(&req).unwrap().prepare_stats.fields_dropped, 1);
+    assert!(weak.upgrade().is_none());
+    let weak = Arc::downgrade(b);
+    drop(index);
+    assert_eq!(weak.strong_count(), 1);
+    drop(all);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn expanding_window_reads_only_missing_year() {
+    use BuiltinField::{AdjClose, BenchClose, IsSt};
+    let f = market_fixture_for_year(2024, [18, 20, 12, 10, 9, 10]);
+    let mut calendar = f.store.read_trading_calendar().unwrap().dates().to_vec();
+    let mut bars = std::collections::BTreeMap::new();
+    let template = f
+        .store
+        .read_daily_bar_year(2024)
+        .unwrap()
+        .into_iter()
+        .find(|bar| bar.security_id == f.ids[0])
+        .unwrap();
+    for year in [2022, 2023] {
+        let mut rows = vec![];
+        for day in [19, 20] {
+            let date = TradeDate::from_ymd(year, 12, day).unwrap();
+            calendar.push(date);
+            rows.push(DailyBar {
+                security_id: f.ids[0],
+                trade_date: date,
+                ..template.clone()
+            });
+        }
+        bars.insert(year, rows);
+    }
+    calendar.sort();
+    f.store
+        .publish_trading_calendar(&TradingCalendar::new(calendar.clone()).unwrap())
+        .unwrap();
+    let mut securities = f.store.read_security_info().unwrap();
+    securities
+        .iter_mut()
+        .find(|s| s.security_id == f.ids[0])
+        .unwrap()
+        .list_date = calendar[1];
+    f.store.publish_security_info(&securities).unwrap();
+    let manifest = f
+        .store
+        .publish_market_tables(&f.store.read_corporate_action().unwrap(), &bars, false)
+        .unwrap();
+    f.store
+        .publish_forecast(&[Forecast {
+            security_id: f.ids[0],
+            end_date: "2023-12-31".parse().unwrap(),
+            ann_date: calendar[3],
+            first_ann_date: None,
+            forecast_type: "预增".into(),
+            p_change_min: Some(Decimal::new(1, 1)),
+            p_change_max: Some(Decimal::new(3, 1)),
+            net_profit_min: Some(1000.into()),
+            net_profit_max: None,
+            last_parent_net: None,
+            update_flag: 0,
+        }])
+        .unwrap();
+    let engine = Arc::new(SharedDataEngine::new(f.store.clone()));
+    let mut a = engine.new_session();
+    let mut b = engine.new_session();
+    let mut req = request(&f, [AdjClose, BenchClose, IsSt]);
+    req.eval_start = calendar[4];
+    a.prepare(&req).unwrap();
+    for part in manifest
+        .tables
+        .daily_bar
+        .unwrap()
+        .partitions
+        .iter()
+        .filter(|p| p.year >= 2023)
+    {
+        std::fs::remove_file(f.store.root().join(&part.path)).unwrap();
+    }
+    req.eval_start = calendar[2];
+    let view = b.prepare(&req).unwrap();
+    assert_eq!(view.load_timing.panel_load.daily_bar_rows, 2);
+    assert_eq!(view.dates(), &calendar[1..]);
+    assert_eq!(view.panel.loaded.numeric[&BenchClose].cols(), 1);
+    assert_eq!(
+        view.panel.loaded.numeric[&BenchClose].get(4, 0).to_bits(),
+        10f64.to_bits()
+    );
+    for (key, block) in &a.active_blocks {
+        assert!(matches!(key.partition, TimePartition::Year(2023 | 2024)));
+        assert!(Arc::ptr_eq(block, &b.active_blocks[key]));
+    }
+    assert_eq!(a.active_blocks.len(), 6);
+    assert_eq!(b.active_blocks.len(), 9);
+    req.fields.insert(BuiltinField::EvtForecastPchg);
+    req.fields.insert(BuiltinField::EvtForecastIsLoss);
+    let view = b.prepare(&req).unwrap();
+    let pct = &view.panel.loaded.numeric[&BuiltinField::EvtForecastPchg];
+    assert!(pct.get(0, 0).is_nan());
+    assert_eq!(pct.get(2, 0).to_bits(), 0.2f64.to_bits());
+    assert!(pct.get(4, 0).is_nan());
+    assert_eq!(
+        *view.panel.loaded.boolean[&BuiltinField::EvtForecastIsLoss].get(2, 0),
+        BoolVal::False
+    );
+    let checked = check_factor(&formula("cs_rank(ts_sma(close,2,1))")).unwrap();
+    let output = evaluate_on_panel_from(&checked, view.panel_view(), view.mask(), 1).unwrap();
+    assert_eq!(output.dates, &calendar[2..]);
+}
+
+#[test]
+fn publish_rebinds_explicit_end_and_preserves_previous_view() {
+    use BuiltinField::AdjClose;
+    let f = market_fixture();
+    let engine = Arc::new(SharedDataEngine::new(f.store.clone()));
+    let mut a = engine.new_session();
+    let mut b = engine.new_session();
+    let req = request(&f, [AdjClose]);
+    let old = a.prepare(&req).unwrap();
+    let before = old.panel.loaded.numeric[&AdjClose][0].to_bits();
+    b.prepare(&req).unwrap();
+    let id = b.manifest_id().unwrap().clone();
+    let mut bars = f.store.read_daily_bar_year(1990).unwrap();
+    let first = bars
+        .iter_mut()
+        .find(|r| r.security_id == f.ids[0] && r.trade_date == f.dates[0])
+        .unwrap();
+    first.close = 19.into();
+    f.store
+        .publish_market_tables(
+            &f.store.read_corporate_action().unwrap(),
+            &[(1990, bars)].into(),
+            true,
+        )
+        .unwrap();
+    let new = b.prepare(&req).unwrap();
+    assert_eq!(
+        new.panel.loaded.numeric[&AdjClose][0].to_bits(),
+        19f64.to_bits()
+    );
+    assert_eq!(old.panel.loaded.numeric[&AdjClose][0].to_bits(), before);
+    assert_ne!(id, b.manifest_id().unwrap().clone());
+    assert_eq!(a.manifest_id(), Some(&id));
+}
+
+#[test]
+fn implicit_raw_close_is_shared_but_not_declared() {
+    use BuiltinField::{Cap, CircCap, FreeCap, RawClose};
+    let f = shared_fixture();
+    let engine = Arc::new(SharedDataEngine::new(f.store.clone()));
+    let mut session = engine.new_session();
+    let view = session
+        .prepare(&request(&f, [Cap, CircCap, FreeCap]))
+        .unwrap();
+    assert_eq!(view.panel.loaded.numeric.len(), 3);
+    for expr in ["raw_close", "turnover_rate", "high", "where(is_st,1.0,0.0)"] {
+        let checked = check_factor(&formula(expr)).unwrap();
+        assert!(matches!(
+            evaluate_on_panel(&checked, view.panel_view(), view.mask()),
+            Err(FactorError::DataError(_))
+        ));
+    }
+    let mut other = engine.new_session();
+    let raw = other.prepare(&request(&f, [RawClose])).unwrap();
+    assert!(raw.prepare_stats.fields_loaded.is_empty());
+    assert_eq!(
+        raw.panel.loaded.numeric[&RawClose][4].to_bits(),
+        12f64.to_bits()
+    );
+}
+
+#[test]
+fn benchmark_changes_only_replace_series_blocks() {
+    use BuiltinField::{AdjClose, BenchClose};
+    let f = market_fixture();
+    let other = "000905.SH".parse().unwrap();
+    let mut securities = f.store.read_security_info().unwrap();
+    securities.push(SecurityInfo::index(other, "other", f.dates[0], None).unwrap());
+    securities.sort_by_key(|s| s.security_id);
+    f.store.publish_security_info(&securities).unwrap();
+    let mut bars = f.store.read_index_daily_bar().unwrap();
+    bars.push(
+        IndexDailyBar::new(
+            other,
+            f.dates[0],
+            20.into(),
+            20.into(),
+            20.into(),
+            20.into(),
+            20.into(),
+            100,
+            2000.into(),
+        )
+        .unwrap(),
+    );
+    bars.sort_by_key(|b| (b.index_id, b.trade_date));
+    f.store
+        .publish_index_tables(&bars, &f.store.read_index_constituent().unwrap())
+        .unwrap();
+    let engine = Arc::new(SharedDataEngine::new(f.store.clone()));
+    let mut a = engine.new_session();
+    let mut b = engine.new_session();
+    let mut req = request(&f, [BenchClose, AdjClose]);
+    let old = a.prepare(&req).unwrap();
+    req.benchmark = Some(other);
+    let new = b.prepare(&req).unwrap();
+    assert_eq!(new.prepare_stats.fields_loaded, ["bench_close"]);
+    assert_eq!(new.prepare_stats.fields_reused, 1);
+    assert_eq!(
+        old.panel.loaded.numeric[&BenchClose][0].to_bits(),
+        10f64.to_bits()
+    );
+    assert_eq!(
+        new.panel.loaded.numeric[&BenchClose][0].to_bits(),
+        20f64.to_bits()
+    );
+    for key in b.active_blocks.keys() {
+        assert_eq!(key.benchmark, (key.field == BenchClose).then_some(other));
+    }
+}
+
+#[test]
+fn queued_daily_fields_merge_without_leaking_into_other_sessions() {
+    use BuiltinField::{PeTtm, TurnoverRate};
+    let f = shared_fixture();
+    let engine = Arc::new(SharedDataEngine::new(f.store.clone()));
+    let mut a = engine.new_session();
+    let mut b = engine.new_session();
+    let req = request(&f, []);
+    a.prepare(&req).unwrap();
+    b.prepare(&req).unwrap();
+    let snap = engine.snapshot().unwrap();
+    let key = a.active_bases.keys().next().unwrap();
+    let schedule = |f| [super::BlockKey::new(key, f, req.resolved_benchmark())].into();
+    let first = schedule(TurnoverRate);
+    let second = schedule(PeTtm);
+    let jobs_a = a.schedule(first);
+    let jobs_b = b.schedule(second);
+    let benchmark = req.resolved_benchmark();
+    a.load_fields(&snap, jobs_a, benchmark, &mut Default::default())
+        .unwrap();
+    let path = snap
+        .manifest
+        .tables
+        .daily_basic
+        .as_ref()
+        .unwrap()
+        .partitions[0]
+        .path
+        .clone();
+    std::fs::remove_file(f.store.root().join(path)).unwrap();
+    assert!(
+        b.load_fields(&snap, jobs_b, benchmark, &mut Default::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(a.active_blocks.len(), 1);
+    assert_eq!(b.active_blocks.len(), 1);
+    assert_eq!(a.active_blocks.keys().next().unwrap().field, TurnoverRate);
+    assert_eq!(b.active_blocks.keys().next().unwrap().field, PeTtm);
 }

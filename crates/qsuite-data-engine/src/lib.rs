@@ -1,8 +1,10 @@
 mod config;
 mod error;
 mod grid;
+mod loader;
 mod panel;
 pub mod quotes;
+mod shared;
 mod simulation;
 #[cfg(test)]
 mod tests;
@@ -10,13 +12,22 @@ mod timing;
 
 pub use config::*;
 pub use error::DataEngineError;
-use grid::{Base, load_panel_and_mask};
+use grid::Layout;
 pub use panel::PanelLoadTiming;
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_factor::{FieldSet, MarketPanel, PanelView, UniverseMask};
 use qsuite_store::DataStore;
+pub use shared::{
+    AssetAxis, BlockKey, DatasetKey, FieldBlock, ManifestId, PartitionBase, SharedDataEngine,
+    TimePartition,
+};
+use shared::{BaseKey, ManifestSnapshot, series};
 use simulation::build_sim;
 use std::time::Instant;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use timing::dur_us;
 pub use timing::{ContextLoadTiming, PanelLoadTimingSummary};
 
@@ -173,6 +184,7 @@ impl DataView {
 }
 
 struct Resident {
+    layout: Layout,
     view: DataView,
     has_industry: bool,
     has_active_constituents: bool,
@@ -180,33 +192,38 @@ struct Resident {
 }
 
 pub struct DataEngine {
-    store: DataStore,
-    resident: Option<Resident>,
+    session: JobDataSession,
 }
-
 impl DataEngine {
     pub fn new(store: DataStore) -> Self {
         Self {
-            store,
-            resident: None,
+            session: Arc::new(SharedDataEngine::new(store)).new_session(),
         }
     }
-
     pub fn prepare(&mut self, c: &DataRequest) -> Result<&DataView, DataEngineError> {
+        self.session.prepare(c)
+    }
+}
+pub struct JobDataSession {
+    shared: Arc<SharedDataEngine>,
+    active_blocks: HashMap<BlockKey, Arc<FieldBlock>>,
+    active_bases: HashMap<BaseKey, Arc<PartitionBase>>,
+    resident: Option<Resident>,
+}
+impl JobDataSession {
+    pub fn manifest_id(&self) -> Option<&ManifestId> {
+        self.resident.as_ref().map(|r| &r.layout.keys[0][0].0)
+    }
+    pub fn prepare(&mut self, c: &DataRequest) -> Result<&DataView, DataEngineError> {
+        use qsuite_factor::BuiltinField::*;
         let started = Instant::now();
-        let manifest = c
-            .eval_end
-            .is_none()
-            .then(|| self.store.read_manifest())
-            .transpose()?;
-        let end = match &manifest {
-            Some(manifest) => manifest.latest_trade_date()?,
-            None => c.eval_end.expect("explicit end"),
-        };
+        let snap = self.shared.snapshot()?;
+        let end = c.eval_end.unwrap_or(snap.manifest.latest_trade_date()?);
         let mut timing = ContextLoadTiming::default();
         let same = self.resident.as_ref().is_some_and(|state| {
             let v = &state.view;
-            v.start == c.eval_start
+            state.layout.keys[0][0].0 == snap.id
+                && v.start == c.eval_start
                 && v.end.unwrap_or(v.latest) == end
                 && v.max_warmup_days == c.warmup_days
                 && v.universe == c.universe
@@ -214,18 +231,80 @@ impl DataEngine {
                 && v.min_list_days == c.min_list_days
                 && state.lookback == c.lookback()
         });
-        let previous = self.resident.as_ref().map_or(0, |state| {
-            let columns = &state.view.panel.loaded;
-            columns.numeric.len() + columns.boolean.len()
-        });
+        let mut fields = c.fields.clone();
+        if c.fields
+            .iter()
+            .any(|f| matches!(f, Cap | CircCap | FreeCap))
+        {
+            fields.insert(RawClose);
+        }
+        let benchmark = c.resolved_benchmark();
+        let grid = (!same).then(|| grid::plan(&snap, c)).transpose()?;
+        timing.load_metadata_us = dur_us(started.elapsed());
+        let layout = match &grid {
+            Some(g) => &g.layout,
+            None => &self.resident.as_ref().unwrap().layout,
+        };
+        let bases: HashSet<_> = layout.keys.iter().flatten().cloned().collect();
+        let mut required = HashSet::new();
+        for (axis, keys) in layout.keys.iter().enumerate() {
+            for key in keys {
+                for &f in fields.iter() {
+                    if axis == 0 || !series(f) {
+                        required.insert(BlockKey::new(key, f, benchmark));
+                    }
+                }
+            }
+        }
+        let mut fields_dropped = 0;
+        if let Some(r) = &mut self.resident {
+            let columns = &mut r.view.panel.loaded;
+            fields_dropped = columns
+                .numeric
+                .keys()
+                .chain(columns.boolean.keys())
+                .filter(|f| {
+                    !c.fields.contains(f)
+                        || !self
+                            .active_blocks
+                            .keys()
+                            .any(|k| k.field == **f && required.contains(k))
+                })
+                .count();
+            columns.numeric.retain(|field, _| c.fields.contains(field));
+            columns.boolean.retain(|field, _| c.fields.contains(field));
+        }
         if !same {
             self.resident = None;
-            let Base {
-                panel,
-                mask,
-                has_industry,
-                has_active_constituents,
-            } = load_panel_and_mask(&self.store, c, manifest, &mut timing)?;
+        }
+        self.active_blocks.retain(|key, _| required.contains(key));
+        self.active_bases.retain(|key, _| bases.contains(key));
+        self.shared.prune();
+        let batches = self.schedule(required);
+        if let Some(grid::Grid {
+            layout,
+            securities,
+            dates,
+            latest,
+            eval_start_idx,
+            membership,
+            has_active_constituents,
+        }) = grid
+        {
+            self.load_bases(&snap, &layout, &mut timing.panel_load)?;
+            timing.panel_load.rows = dates.len();
+            timing.panel_load.cols = securities.len();
+            let panel = layout.panel(
+                &self.active_bases,
+                dates,
+                securities,
+                eval_start_idx,
+                latest,
+            );
+            let stage = Instant::now();
+            let mask = grid::mask(&panel, c, membership)?;
+            timing.build_universe_mask_us = dur_us(stage.elapsed());
+            let has_industry = snap.manifest.tables.security_industry.is_some();
             let start = panel.dates.partition_point(|date| *date < c.eval_start);
 
             let view = DataView {
@@ -253,30 +332,29 @@ impl DataEngine {
                 sim_context: None,
             };
             self.resident = Some(Resident {
+                layout,
                 view,
                 has_industry,
                 has_active_constituents,
                 lookback: c.lookback(),
             });
         }
+        let loaded = self.load_fields(&snap, batches, benchmark, &mut timing.panel_load)?;
         let Resident {
             view,
+            layout,
             has_industry,
             has_active_constituents,
             ..
-        } = self.resident.as_mut().expect("prepared base");
+        } = self.resident.as_mut().unwrap();
         view.end = c.eval_end;
-        let columns = &mut view.panel.loaded;
-        columns.numeric.retain(|field, _| c.fields.contains(field));
-        columns.boolean.retain(|field, _| c.fields.contains(field));
-        let fields_reused = columns.numeric.len() + columns.boolean.len();
-        let current = columns
-            .numeric
-            .keys()
-            .chain(columns.boolean.keys())
-            .copied()
-            .collect();
-        let missing = c.fields.difference(&current);
+        for &f in c.fields.iter() {
+            if !view.panel.loaded.numeric.contains_key(&f)
+                && !view.panel.loaded.boolean.contains_key(&f)
+            {
+                layout.attach(&mut view.panel, &self.active_blocks, f, benchmark);
+            }
+        }
         let rebuild = view.sim_context != c.sim_context;
         if rebuild {
             view.sim_context = None;
@@ -287,17 +365,6 @@ impl DataEngine {
             view.initial_price_history = vec![];
             view.price_history = vec![];
             view.first = 0;
-        }
-        if !missing.is_empty() {
-            let new = panel::load_columns(
-                &self.store,
-                &view.panel,
-                view.benchmark,
-                &missing,
-                &mut timing.panel_load,
-            )?;
-            view.panel.loaded.numeric.extend(new.numeric);
-            view.panel.loaded.boolean.extend(new.boolean);
         }
         if rebuild && let Some(sim) = c.sim_context {
             if !*has_active_constituents {
@@ -311,9 +378,16 @@ impl DataEngine {
                     "security_industry missing from manifest".into(),
                 ));
             }
-            build_sim(view, &self.store, sim, &mut timing)?;
+            build_sim(view, &self.shared.store, sim, &mut timing)?;
         }
-        let mut fields_loaded: Vec<_> = missing.iter().map(|f| f.as_str().to_owned()).collect();
+        self.shared.ensure_current(&snap.id)?;
+        let fields_reused = c.fields.difference(&loaded).iter().count();
+        let mut fields_loaded: Vec<_> = c
+            .fields
+            .intersection(&loaded)
+            .iter()
+            .map(|f| f.as_str().to_owned())
+            .collect();
         fields_loaded.sort_unstable();
         timing.total_us = dur_us(started.elapsed());
         view.prepare_stats = PrepareStats {
@@ -321,7 +395,7 @@ impl DataEngine {
             sim_rebuilt: rebuild && c.sim_context.is_some(),
             fields_loaded,
             fields_reused,
-            fields_dropped: previous - fields_reused,
+            fields_dropped,
             elapsed_ms: timing.total_us / 1000,
         };
         view.load_timing = timing;
