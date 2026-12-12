@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
 import {
@@ -6,8 +6,12 @@ import {
 } from './JobConfigForm';
 import type { ConfigMode, MiningFormState } from './JobConfigForm';
 import { ModelOptions, cleanProviderName } from './LlmOptions';
-import type { Job } from '../api/types';
+import type { Job, LlmModel } from '../api/types';
 import { DEFAULT_USD_TO_CNY, Dialog, ErrorText, cnyToUsd, decimalInput, errorMessage, isUsd, useQuery } from './ui';
+
+function defaultReasoningEffort(model?: LlmModel) {
+  return model?.reasoning_efforts.includes('low') ? 'low' : '';
+}
 
 export default function NewJobModal({
   usdToCny = DEFAULT_USD_TO_CNY,
@@ -22,7 +26,7 @@ export default function NewJobModal({
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
   const [chosenModel, setChosenModel] = useState<number>();
-  const [maxCost, setMaxCost] = useState('5.00');
+  const [maxCost, setMaxCost] = useState('');
   const [minutes, setMinutes] = useState('60');
   const [total, setTotal] = useState('');
   const [maxTotalOutputTokens, setMaxTotalOutputTokens] = useState('');
@@ -33,6 +37,7 @@ export default function NewJobModal({
   const [error, setError] = useState<string>();
 
   const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
+  const selectedModelId = selectedModel?.id;
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
   const usdModel = currency ? isUsd(currency) : false;
@@ -40,6 +45,13 @@ export default function NewJobModal({
   const toml = manualToml ?? generatedToml;
   const maxCostUsdHint = usdModel && decimalInput(maxCost, true) ? `≈ $${cnyToUsd(maxCost, usdToCny, 2)}` : undefined;
   const totalUsdHint = usdModel && total.trim() && decimalInput(total, true) ? `≈ $${cnyToUsd(total, usdToCny, 2)}` : undefined;
+
+  useEffect(() => {
+    if (selectedModelId === undefined) return;
+    setForm((current) => ({ ...current, reasoningEffort: defaultReasoningEffort(selectedModel) }));
+  // Sync default reasoning effort only when the selected model changes (including initial load).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedModelId]);
 
   function patchForm<K extends keyof MiningFormState>(key: K, value: MiningFormState[K]) {
     setForm((current) => {
@@ -65,7 +77,7 @@ export default function NewJobModal({
   }
 
   function resetAll() {
-    setForm(DEFAULTS);
+    setForm({ ...DEFAULTS, reasoningEffort: defaultReasoningEffort(selectedModel) });
     setManualToml(undefined);
     setError(undefined);
   }
@@ -138,8 +150,10 @@ export default function NewJobModal({
               </span>
               <select required value={selectedModel?.id ?? ''} disabled={!models.data?.length}
                 onChange={(event) => {
-                  setChosenModel(Number(event.target.value));
-                  patchForm('reasoningEffort', '');
+                  const nextId = Number(event.target.value);
+                  const nextModel = models.data?.find((item) => item.id === nextId);
+                  setChosenModel(nextId);
+                  patchForm('reasoningEffort', defaultReasoningEffort(nextModel));
                 }}>
                 {!models.data?.length && <option value="">{models.loading ? '正在加载模型…' : '暂无可选模型'}</option>}
                 <ModelOptions models={models.data} providers={providers.data} />
