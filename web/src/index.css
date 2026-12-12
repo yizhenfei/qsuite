@@ -193,10 +193,11 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .jobs-table .row-action { position: sticky; right: 0; min-width: 68px; z-index: 1; background: var(--surface); }
 .jobs-table tbody tr:hover .row-action { background: #1A1B21; }
 .clickable-row { cursor: pointer; }
-.job-name { min-width: 174px; }
-.job-name > div { margin-top: 2px; overflow-wrap: anywhere; }
-.job-title { display: inline-flex; gap: 8px; align-items: baseline; text-align: left; font-size: 14px; font-weight: 500; }
-.job-title .mono { font-size: 12px; font-weight: 400; }
+.job-name { width: 240px; min-width: 180px; max-width: 260px; }
+.job-name > div { margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-title { display: flex; gap: 8px; align-items: baseline; max-width: 100%; text-align: left; font-size: 14px; font-weight: 500; }
+.job-title > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-title .mono { flex: none; font-size: 12px; font-weight: 400; }
 .job-state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-weight: 500; }
 .unit-cost-cell { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.25; }
 .unit-cost-value { font-size: 14px; font-weight: 600; color: var(--text); }
