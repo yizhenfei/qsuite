@@ -17,36 +17,50 @@ type Filter = typeof filters[number];
 const columnSpecs = {
   status: { label: '状态', numeric: false, visible: true },
   rounds: { label: '轮次', numeric: true, visible: true },
-  marginal: { label: '近 1h 边际成本 / 上限', numeric: true, visible: true },
+  marginal: { label: '边际成本', title: '滑动窗口内单个有效因子的边际成本 / 上限', numeric: true, visible: true },
   generated: { label: '总生成', numeric: true, visible: true },
   accepted: { label: '有效因子', numeric: true, visible: true },
-  gate1_failed: { label: 'Gate1 拦截', numeric: true, visible: true },
-  gate2_dup: { label: 'Gate2 去重', numeric: true, visible: true },
-  hash_dup: { label: 'Hash 重复', numeric: true, visible: false },
-  rejected_syntax: { label: '语法 / G0', numeric: true, visible: false },
-  cost: { label: '累计花费 / 上限', numeric: true, visible: true },
-  average: { label: '平均单因子成本', numeric: true, visible: true },
+  pass_rate: { label: '通过率', title: '有效因子数 ÷ 总生成因子数', numeric: true, visible: true },
+  rejected_syntax: { label: '语法拦截', title: 'G0 语法解析与复杂度拦截', numeric: true, visible: false },
+  hash_dup: { label: '哈希重复', title: '表达式 Hash 重复拦截', numeric: true, visible: false },
+  gate1_failed: { label: '质量拦截', title: 'Gate1 评测质量门控拦截', numeric: true, visible: true },
+  gate2_dup: { label: '相关去重', title: 'Gate2 截面相关性去重拦截', numeric: true, visible: true },
+  cost: { label: '累计花费', title: '任务累计花费 / 总费用上限', numeric: true, visible: true },
+  average: { label: '单因子成本', title: '任务累计花费 ÷ 有效因子总数', numeric: true, visible: true },
   model: { label: '模型', numeric: false, visible: false },
   duration: { label: '活跃时长', numeric: true, visible: false },
-};
+} satisfies Record<string, { label: string; title?: string; numeric: boolean; visible: boolean }>;
 type Column = { key: keyof typeof columnSpecs; visible: boolean };
 const defaults = (Object.keys(columnSpecs) as Column['key'][]).map((key) => ({
   key, visible: columnSpecs[key].visible,
 }));
-const storageKey = 'qsuite.jobs.columns.v2';
+const storageKey = 'qsuite.jobs.columns.v3';
 
 function savedColumns(): Column[] {
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(storageKey) ?? 'null');
-    if (!Array.isArray(stored)) return defaults;
-    const result: Column[] = [];
-    for (const item of stored) {
-      if (item && Object.hasOwn(columnSpecs, item.key) &&
-          typeof item.visible === 'boolean' && !result.some((column) => column.key === item.key)) {
-        result.push({ key: item.key, visible: item.visible });
+    const raw = localStorage.getItem(storageKey);
+    if (raw) {
+      const stored: unknown = JSON.parse(raw);
+      if (Array.isArray(stored)) {
+        const result: Column[] = [];
+        for (const item of stored) {
+          if (item && Object.hasOwn(columnSpecs, item.key) &&
+              typeof item.visible === 'boolean' && !result.some((column) => column.key === item.key)) {
+            result.push({ key: item.key, visible: item.visible });
+          }
+        }
+        return [...result, ...defaults.filter((column) => !result.some(({ key }) => key === column.key))];
       }
     }
-    return [...result, ...defaults.filter((column) => !result.some(({ key }) => key === column.key))];
+    const legacy: unknown = JSON.parse(localStorage.getItem('qsuite.jobs.columns.v2') ?? 'null');
+    if (Array.isArray(legacy)) {
+      const vis = new Map<string, boolean>();
+      for (const item of legacy) {
+        if (item && typeof item.key === 'string' && typeof item.visible === 'boolean') vis.set(item.key, item.visible);
+      }
+      return defaults.map((col) => ({ key: col.key, visible: vis.get(col.key) ?? col.visible }));
+    }
+    return defaults;
   } catch {
     return defaults;
   }
@@ -142,10 +156,20 @@ function renderCell(job: Job, key: Column['key']): ReactNode {
     case 'generated': return <span className="mono">{job.total_generated}</span>;
     case 'accepted': return (
       <span className={`mono ${job.total_accepted ? 'green' : 'muted'}`}
-        title={`总生成 ${job.total_generated} · 通过 ${job.total_accepted} · 语法/G0 ${job.total_rejected_syntax} · Hash重复 ${job.total_hash_dup} · Gate1 ${job.total_gate1_failed} · Gate2 ${job.total_gate2_dup}`}>
+        title={`总生成 ${job.total_generated} · 有效 ${job.total_accepted} · 语法拦截 ${job.total_rejected_syntax} · 哈希重复 ${job.total_hash_dup} · 质量拦截 ${job.total_gate1_failed} · 相关去重 ${job.total_gate2_dup}`}>
         +{job.total_accepted}
       </span>
     );
+    case 'pass_rate': {
+      if (!job.total_generated) return <span className="mono muted">—</span>;
+      const rate = (job.total_accepted / job.total_generated) * 100;
+      return (
+        <span className={`mono ${job.total_accepted ? '' : 'muted'}`}
+          title={`${job.total_accepted} / ${job.total_generated}`}>
+          {rate.toFixed(1)}%
+        </span>
+      );
+    }
     case 'gate1_failed': return <span className="mono muted">{job.total_gate1_failed}</span>;
     case 'gate2_dup': return <span className="mono muted">{job.total_gate2_dup}</span>;
     case 'hash_dup': return <span className="mono muted">{job.total_hash_dup}</span>;
@@ -178,10 +202,6 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
   const items = jobs.data?.slice(0, pageSize) ?? [];
   const visible = columns.filter((column) => column.visible);
   const counts = status?.job_counts;
-  const windows = new Set(items.map((job) => job.window_secs));
-  const marginalHeading = windows.size === 1
-    ? `近 ${durationLabel(items[0].window_secs)} 边际成本 / 上限`
-    : windows.size > 1 ? '窗口边际成本 / 上限' : columnSpecs.marginal.label;
 
   function changeColumns(next: Column[]) {
     setColumns(next);
@@ -244,9 +264,14 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
         <table className="data-table jobs-table" aria-label="任务列表">
           <thead><tr>
             <th scope="col">任务</th>
-            {visible.map(({ key }) => <th key={key} scope="col" className={columnSpecs[key].numeric ? 'numeric' : undefined}>
-              {key === 'marginal' ? marginalHeading : columnSpecs[key].label}
-            </th>)}
+            {visible.map(({ key }) => {
+              const spec: { label: string; title?: string; numeric: boolean; visible: boolean } = columnSpecs[key];
+              return (
+                <th key={key} scope="col" title={spec.title} className={spec.numeric ? 'numeric' : undefined}>
+                  {spec.label}
+                </th>
+              );
+            })}
             <th scope="col" className="row-action numeric">操作</th>
           </tr></thead>
           <tbody>
