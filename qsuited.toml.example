@@ -13,6 +13,11 @@ market_read_only = false
 [binaries]
 qworker = "/usr/local/bin/qworker"
 
+[worker]
+# compute_threads = 7
+idle_timeout_secs = 300
+dedup_panel_cache_mb = 2048
+
 # [lightgbm]
 # library_path = "/usr/local/lib/lib_lightgbm.so"
 
