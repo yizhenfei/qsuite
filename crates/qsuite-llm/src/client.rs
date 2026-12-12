@@ -373,6 +373,7 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
         prompt_cache_hit_tokens: Option<u64>,
         #[serde(default)]
         pub prompt_cache_miss_tokens: Option<u64>,
+        cache_read_input_tokens: Option<u64>,
         prompt_tokens_details: Option<PromptTokensDetails>,
         cost: Option<Value>,
     }
@@ -410,6 +411,7 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
             cached_tokens: usage
                 .prompt_cache_hit_tokens
                 .or_else(|| usage.prompt_tokens_details.and_then(|d| d.cached_tokens))
+                .or(usage.cache_read_input_tokens)
                 .unwrap_or(0),
             reported_cost,
         },

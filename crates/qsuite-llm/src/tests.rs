@@ -1091,6 +1091,16 @@ fn openrouter_reported_cost_parses_decimals_and_aggregates_safely() {
     // Partial reporting drops back to None so callers fall back to local schedule consistently.
     total.add_assign(usage(10, 5));
     assert_eq!(total.reported_cost, None);
+
+    let cache_read = client::parse_completion(
+        br#"{
+        "choices":[{"message":{"content":"ok"}}],
+        "usage":{"prompt_tokens":200,"completion_tokens":30,"cache_read_input_tokens":150}
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(cache_read.usage.cached_tokens, 150);
+    assert_eq!(cache_read.usage.input_cache_miss_tokens(), 50);
 }
 
 struct MiningFixture {
