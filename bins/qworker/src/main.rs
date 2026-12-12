@@ -2,7 +2,10 @@ use clap::Parser;
 use qsuite_data_engine::SharedDataEngine;
 use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
 use qsuite_factor_store::FactorStore;
-use qsuite_llm::{LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary};
+use qsuite_llm::{
+    CodexCliClient, LlmError, LlmProvider, MINING_CANDIDATES_JSON_SCHEMA, MineConfig,
+    MineOrchestrator, OpenAiCompatClient, RoundSummary,
+};
 use qsuite_storage::{config, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
 use serde::Deserialize;
@@ -36,8 +39,14 @@ enum Command {
     Drain { grace_secs: u64 },
 }
 
+fn default_protocol() -> String {
+    "openai_compat".into()
+}
+
 #[derive(Deserialize)]
 struct Wave {
+    #[serde(default = "default_protocol")]
+    protocol: String,
     task_id: u64,
     job_id: i64,
     mine_config: String,
@@ -93,6 +102,7 @@ impl Worker {
                 std::fs::read_to_string(&wave.mine_config)?
             };
         let mut config = MineConfig::deserialize_toml(&raw)?;
+        config.llm.protocol.clone_from(&wave.protocol);
         config.llm.model.clone_from(&wave.model);
         config.llm.endpoint.clone_from(&wave.endpoint);
         if !wave.supports_temperature {
@@ -105,15 +115,29 @@ impl Worker {
         config.validate()?;
         let worker = self.clone();
         let key = wave.api_key.clone();
-        if key.trim().is_empty() {
+        if wave.protocol != "codex_cli" && key.trim().is_empty() {
             return Err(LlmError::Config("API key is empty".into()));
         }
         let log = move |line: String| {
-            worker
-                .emit(json!({"event":"task_log","task_id":task_id,"line":line.replace(&key,"***")}))
+            let line = if key.is_empty() {
+                line
+            } else {
+                line.replace(&key, "***")
+            };
+            worker.emit(json!({"event":"task_log","task_id":task_id,"line":line}))
         };
-        let client = OpenAiCompatClient::from_config(config.llm.clone())?.with_log(log.clone());
-        *control.abort.lock().unwrap() = Some(Box::new(client.cancel_handle()));
+        let client: Box<dyn LlmProvider> = if wave.protocol == "codex_cli" {
+            let mut client = CodexCliClient::from_config(config.llm.clone())?.with_log(log.clone());
+            if config.llm.supports_json_object {
+                client = client.with_output_schema(MINING_CANDIDATES_JSON_SCHEMA);
+            }
+            *control.abort.lock().unwrap() = Some(Box::new(client.cancel_handle()));
+            Box::new(client)
+        } else {
+            let client = OpenAiCompatClient::from_config(config.llm.clone())?.with_log(log.clone());
+            *control.abort.lock().unwrap() = Some(Box::new(client.cancel_handle()));
+            Box::new(client)
+        };
         let store = FactorStore::with_config(&self.db, &self.sqlite);
         let mut miner = MineOrchestrator::new(
             self.engine.new_session(),
@@ -162,7 +186,7 @@ impl Worker {
             }));
         };
         let summary = miner.run_with_hooks(
-            &client,
+            client.as_ref(),
             wave.resume_run_id,
             Some(&mut started),
             Some(&mut completed),
@@ -180,7 +204,7 @@ impl Worker {
             Ok(Ok(reason)) => (0, Some(reason), None),
             Ok(Err(err)) => {
                 let code = match err {
-                    LlmError::Config(_) => 1,
+                    LlmError::Config(_) | LlmError::Quota(_) => 1,
                     LlmError::Eval(_) | LlmError::Factor(_) => 2,
                     _ => 3,
                 };

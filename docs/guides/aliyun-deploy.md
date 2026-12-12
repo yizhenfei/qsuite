@@ -188,6 +188,30 @@ disk_warn_free_bytes = 10737418240
 disk_warn_free_percent = 15
 ```
 
+### 2.5 接入 OpenAI Codex CLI 套餐额度（可选）
+
+如果希望在云端使用个人或团队 ChatGPT / Codex 套餐额度跑因子挖掘（前提是主机已具备访问 OpenAI / `chatgpt.com` 的出网环境），只需以运行 `qsuited` 的同一系统用户安装并登录官方 `codex` CLI：
+
+```bash
+# 1. 全局安装官方 Codex CLI（或将预编译二进制放到 /data/app/bin/codex）
+sudo npm install -g @openai/codex
+
+# 2. 使用设备码方式完成无头登录（终端会打印验证码与验证链接，在本地浏览器授权即可）
+codex login --device-auth
+
+# 3. 确认登录态就绪（期望输出 Logged in using ChatGPT 且退出码为 0）
+codex login status
+```
+
+登录完成后打开 Web 控制台 **「模型与定价」**：
+
+1. 系统已默认预置 **`OpenAI Codex`** 供应商（协议 `codex_cli`，CLI 路径默认为 `codex`；若安装在非标准路径，可点「编辑」填写绝对路径如 `/data/app/bin/codex`），凭据状态列会自动显示 **`CLI 已登录`**。
+2. 点击 **「手动新增模型」**，选择 `OpenAI Codex` 供应商，按当前套餐支持的模型标识（如 `gpt-5.5`、`gpt-6.2-sol`、`gpt-6.3-astra` 等，可通过 `codex debug models` 查看）填写 API 模型名与 `Reasoning Effort`（推荐配置 `low, medium, high`，日常挖掘选 `medium` 或 `low`），并按等价 API 参考价填写每百万 Tokens 影子单价——任务将直接复用现有的单因子边际成本熔断与跨模型性价比对比。
+3. **运行与保护机制**：
+   - `qsuited` 对 `codex_cli` 协议自动限制**最多同时运行 1 个挖掘任务**（其余 Codex 任务自动在队列中等候接力，不影响 DeepSeek / Kimi 等 HTTP API 任务并发），避免单账号并发触发限流；
+   - 一旦撞上套餐 5 小时滑窗或周配额上限（Usage limit / 429）或登录态过期，任务会立即停止并记录原因，不会在后台死循环重试；
+   - 每轮挖掘在隔离只读空目录运行，Wave 结束时自动执行 `codex delete --force <thread_id>` 清理会话文件，不会挤占 40G 系统盘空间。
+
 ---
 
 ## 3. 本机存量数据迁移上云（可选）
@@ -370,4 +394,5 @@ git worktree remove --force ../.qsuite-release-build
 - **手动触发一次拉取发布**：`systemctl --user start qsuite-deploy.service`
 - **手动重启服务**：`systemctl --user restart qsuited.service`
 - **修改登录密码并强制踢出全部旧登录**：重新执行 `qsuited auth hash-password`，替换 `/data/qsuite/qsuited.toml` 中的 `password_hash` 后重启 `qsuited.service`，所有旧浏览器 Cookie 立即失效。
+- **检查或续期 Codex CLI 登录态**：`codex login status`；若凭证过期，重新执行 `codex login --device-auth` 即可恢复，无需重启 `qsuited.service`。
 - **巡检数据库与磁盘**：`qsuited storage check` 与 `df -h / /data`。

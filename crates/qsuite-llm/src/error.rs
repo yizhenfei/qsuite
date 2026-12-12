@@ -32,6 +32,7 @@ macro_rules! llm_errors {
 llm_errors! {
     Factor(FactorError), Eval(EvalError), Store(FactorStoreError), Io(io::Error),;
     Config: "invalid mining config",
+    Quota: "LLM quota exceeded",
     Http: "HTTP error",
     Parse: "parse error",
 }

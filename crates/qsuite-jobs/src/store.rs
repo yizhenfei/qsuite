@@ -61,6 +61,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "clean_llm_display_names",
         sql: include_str!("clean_llm_display_names.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 7,
+        name: "seed_codex_provider",
+        sql: include_str!("seed_codex_provider.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
@@ -650,6 +656,9 @@ fn open_connections(
         if migration.version == 4 && seed_defaults {
             seed_kimi_defaults(tx)?;
         }
+        if migration.version == 7 && seed_defaults {
+            seed_codex_defaults(tx)?;
+        }
         Ok::<_, JobsError>(())
     })?;
     let readers = (0..READ_CONNECTIONS)
@@ -673,6 +682,15 @@ fn seed_pricing(tx: &Transaction<'_>) -> Result<()> {
             ],
         )?;
     }
+    Ok(())
+}
+
+fn seed_codex_defaults(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO llm_providers(id, name, protocol, endpoint, created_at, updated_at)
+         VALUES ('codex', 'OpenAI Codex', 'codex_cli', 'codex', ?1, ?1)",
+        [now()],
+    )?;
     Ok(())
 }
 
@@ -1117,7 +1135,22 @@ impl Store {
         self.write(move |tx| {
             tx.query_row(
                 "UPDATE jobs SET status = 'running', started_at = coalesce(started_at, ?1), updated_at = ?1
-                 WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+                 WHERE id = (
+                     SELECT q.id FROM jobs q
+                     LEFT JOIN llm_models qm ON qm.id = q.model_id
+                     LEFT JOIN llm_providers qp ON qp.id = qm.provider_id
+                     WHERE q.status = 'queued'
+                       AND (
+                           coalesce(qp.protocol, 'openai_compat') != 'codex_cli'
+                           OR NOT EXISTS (
+                               SELECT 1 FROM jobs r
+                               JOIN llm_models rm ON rm.id = r.model_id
+                               JOIN llm_providers rp ON rp.id = rm.provider_id
+                               WHERE r.status = 'running' AND rp.protocol = 'codex_cli'
+                           )
+                       )
+                     ORDER BY q.id LIMIT 1
+                 )
                  RETURNING *", [now()], job_row,
             ).optional().map_err(Into::into)
         })
@@ -1851,12 +1884,21 @@ fn validate_provider(input: &LlmProviderInput) -> Result<()> {
     {
         return Err(JobsError::Invalid("invalid provider id".into()));
     }
-    if input.name.trim().is_empty() || input.protocol != "openai_compat" {
-        return Err(JobsError::Invalid(
-            "provider name and openai_compat protocol required".into(),
-        ));
+    if input.name.trim().is_empty() {
+        return Err(JobsError::Invalid("provider name required".into()));
     }
-    validate_url(&input.endpoint)
+    match input.protocol.as_str() {
+        "openai_compat" => validate_url(&input.endpoint),
+        "codex_cli"
+            if input.endpoint.trim().is_empty() || input.endpoint.contains(['\0', '\n', '\r']) =>
+        {
+            Err(JobsError::Invalid("invalid Codex CLI endpoint".into()))
+        }
+        "codex_cli" => Ok(()),
+        _ => Err(JobsError::Invalid(
+            "supported provider protocol required (openai_compat or codex_cli)".into(),
+        )),
+    }
 }
 
 fn write_model(

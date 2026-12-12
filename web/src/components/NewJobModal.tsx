@@ -332,7 +332,11 @@ export default function NewJobModal({
             </label>
           </div>
           {provider?.api_key_configured === false && (
-            <p className="amber">{provider.name} 尚未配置 API Key，请在 qsuited.toml 的 [llm.api_keys] 中配置。</p>
+            <p className="amber">
+              {provider.protocol === 'codex_cli'
+                ? `${provider.name} 尚未检测到可用登录态${provider.api_key_masked ? `（${provider.api_key_masked}）` : ''}，请在服务器执行 codex login --device-auth。`
+                : `${provider.name} 尚未配置 API Key，请在 qsuited.toml 的 [llm.api_keys] 中配置。`}
+            </p>
           )}
           <ErrorText message={providers.error} retry={providers.retry} />
           <ErrorText message={models.error && `模型报价 · ${models.error}`} retry={models.retry} />

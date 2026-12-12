@@ -299,3 +299,45 @@ async fn scheduler_recovers_both_runs_after_sigkill_then_respawns_after_idle() {
     assert!(log.contains("daemon shutting down"));
     assert!(!log.contains("mock-cli-key"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_wave_reports_cache_usage_and_stops_on_quota() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let server = Server::new(0).await;
+    let binary = server.dir.path().join("mock-codex");
+    fs::write(&binary,r#"#!/bin/sh
+case "$1" in
+features|delete) exit 0 ;;
+esac
+cat >/dev/null
+if [ "$2" = resume ]; then
+    echo '{"type":"turn.failed","error":{"message":"429 usage limit"}}'
+    exit 1
+fi
+echo '{"type":"thread.started","thread_id":"run"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"candidates\":[]}"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":55,"cached_input_tokens":30,"output_tokens":10}}'
+"#).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut wave = server.wave(1);
+    wave["protocol"] = json!("codex_cli");
+    wave["endpoint"] = json!(binary);
+    wave["api_key"] = json!("");
+    wave["supports_json_object"] = json!(true);
+    wave["mine_config"] =
+        json!(CONFIG.replace("api_key = \"mock-toml-key\"", "api_key_env = \"\""));
+    let mut worker = launch(&server).await;
+    worker.send(wave).await;
+    assert_eq!(worker.event().await["progress"]["event"], "run_started");
+    let event = worker.event().await;
+    let progress = &event["progress"];
+    assert_eq!(progress["event"], "round_completed", "{event}");
+    assert_eq!(progress["input_cache_hit_tokens"], 30);
+    assert_eq!(progress["input_cache_miss_tokens"], 25);
+    assert_eq!(progress["output_tokens"], 10);
+    let done = worker.event().await;
+    assert_eq!(done["exit_code"], 1, "{done}");
+    drop(worker.child.stdin.take());
+    worker.exit().await;
+}

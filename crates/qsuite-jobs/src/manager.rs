@@ -6,7 +6,10 @@ use crate::{
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
-use qsuite_llm::{LlmConfig, LlmProvider, OpenAiCompatClient};
+use qsuite_llm::{
+    CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
+    probe_codex_login_status,
+};
 use qsuite_pricing::{
     ModelPriceSchedule, PricingError, checked_calculate_cost, fetch_url_text,
     parse_pricing_with_known_models, select_rates,
@@ -16,7 +19,7 @@ use qsuite_store::DataStore;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -47,6 +50,7 @@ struct Inner {
     retry_seq: std::sync::atomic::AtomicU64,
     retry_signal: watch::Sender<(i64, u64)>,
     sync_lock: Mutex<()>,
+    codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
     calendar: Mutex<CalendarCache>,
     started: Instant,
@@ -227,6 +231,7 @@ impl JobManager {
             inner: Arc::new(Inner {
                 cfg,
                 runtime: std::sync::RwLock::new(runtime),
+                codex_probe_cache: Mutex::default(),
                 store,
                 scheduler: tokio::sync::Mutex::new(()),
                 wake: Notify::new(),
@@ -290,6 +295,23 @@ impl JobManager {
             .list_providers()?
             .into_iter()
             .map(|provider| {
+                if provider.protocol == "codex_cli" {
+                    let key = format!(
+                        "{}:{}:{}",
+                        provider.id, provider.updated_at, provider.endpoint
+                    );
+                    let mut cache = self.inner.codex_probe_cache.lock().unwrap();
+                    cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(5));
+                    let (_, probe) = cache.entry(key).or_insert_with(|| {
+                        let probe = probe_codex_login_status(&provider.endpoint);
+                        (std::time::Instant::now(), probe)
+                    });
+                    return ProviderKeyStatus {
+                        provider,
+                        api_key_configured: probe.logged_in,
+                        api_key_masked: probe.detail.clone(),
+                    };
+                }
                 let key = keys.get(&provider.id).filter(|key| !key.trim().is_empty());
                 let api_key_masked = key.map(|key| {
                     let len = key.chars().count();
@@ -594,8 +616,10 @@ impl JobManager {
                 &log,
                 &wave,
                 &format!(
-                    "[qsuited] qworker model={} resume_run_id={} api_key=***",
-                    wave.api_model, wave.command["resume_run_id"]
+                    "[qsuited] qworker model={} protocol={} resume_run_id={} api_key=***",
+                    wave.api_model,
+                    wave.command["protocol"].as_str().unwrap_or_default(),
+                    wave.command["resume_run_id"]
                 ),
             )
             .await?;
@@ -678,20 +702,24 @@ impl JobManager {
             .get("api_key_env")
             .and_then(toml::Value::as_str)
             .and_then(|name| std::env::var(name).ok());
-        let cli_key = [
-            keys.get(&provider.id).map(String::as_str),
-            toml_key,
-            env_key.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|key| !key.trim().is_empty())
-        .ok_or_else(|| {
-            JobsError::Invalid(format!(
-                "missing API key for provider {} in [llm.api_keys] or task configuration",
-                provider.id
-            ))
-        })?;
+        let cli_key = if provider.protocol == "codex_cli" {
+            ""
+        } else {
+            [
+                keys.get(&provider.id).map(String::as_str),
+                toml_key,
+                env_key.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|key| !key.trim().is_empty())
+            .ok_or_else(|| {
+                JobsError::Invalid(format!(
+                    "missing API key for provider {} in [llm.api_keys] or task configuration",
+                    provider.id
+                ))
+            })?
+        };
         if self.layout().config_path.is_none() {
             return Err(JobsError::Invalid(
                 "a QSuite configuration file is required to launch qworker".into(),
@@ -699,7 +727,7 @@ impl JobManager {
         }
         let command = serde_json::json!({
             "cmd":"start_mining_wave","job_id":job.id,"mine_config":job.config_toml_path,
-            "model":model.api_model,"endpoint":provider.endpoint,"api_key":cli_key,
+            "protocol":provider.protocol,"model":model.api_model,"endpoint":provider.endpoint,"api_key":cli_key,
             "resume_run_id":job.current_run_id,"supports_temperature":model.supports_temperature,
             "supports_json_object":model.supports_json_object,
         });
@@ -889,16 +917,8 @@ impl JobManager {
             let model = manager.store().get_model(model_id)?;
             let provider = manager.store().get_provider(&model.provider_id)?;
             let keys = manager.api_keys()?;
-            let key = keys
-                .get(&provider.id)
-                .filter(|key| !key.trim().is_empty())
-                .ok_or_else(|| {
-                    JobsError::Conflict(format!(
-                        "missing pricing parser API key for {} in [llm.api_keys]",
-                        provider.id
-                    ))
-                })?;
             let mut cfg = LlmConfig {
+                protocol: provider.protocol.clone(),
                 model: model.api_model.clone(),
                 endpoint: provider.endpoint.clone(),
                 supports_json_object: model.supports_json_object,
@@ -909,9 +929,24 @@ impl JobManager {
             if !model.supports_temperature {
                 cfg.temperature = None;
             }
-            let client = OpenAiCompatClient::with_api_key(cfg, key.clone())
-                .map_err(|_| JobsError::Invalid("invalid pricing parser configuration".into()))?;
-            manager.sync_with_keys(id, fetch_url_text, &client, keys)
+            let client: Box<dyn LlmProvider> = if provider.protocol == "codex_cli" {
+                CodexCliClient::from_config(cfg)
+                    .map(|client| Box::new(client) as Box<dyn LlmProvider>)
+            } else {
+                let key = keys
+                    .get(&provider.id)
+                    .filter(|key| !key.trim().is_empty())
+                    .ok_or_else(|| {
+                        JobsError::Conflict(format!(
+                            "missing pricing parser API key for {} in [llm.api_keys]",
+                            provider.id
+                        ))
+                    })?;
+                OpenAiCompatClient::with_api_key(cfg, key.clone())
+                    .map(|client| Box::new(client) as Box<dyn LlmProvider>)
+            }
+            .map_err(|_| JobsError::Invalid("invalid pricing parser configuration".into()))?;
+            manager.sync_with_keys(id, fetch_url_text, client.as_ref(), keys)
         })
         .await
         .map_err(|error| JobsError::External(error.to_string()))?

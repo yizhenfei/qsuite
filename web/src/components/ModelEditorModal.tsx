@@ -133,8 +133,16 @@ export default function ModelEditorModal({ providers, sources, initial, onClose,
           <div className="field-grid two">
             <label>供应商
               <select required value={providerId} onChange={(event) => {
-                setProviderId(event.target.value);
+                const nextId = event.target.value;
+                setProviderId(nextId);
                 setSourceId(null);
+                if (!initial) {
+                  const selected = providers.find((item) => item.id === nextId);
+                  if (selected?.protocol === 'codex_cli') {
+                    setTemperature(false);
+                    setCurrency('USD');
+                  }
+                }
               }}>
                 <ProviderOptions providers={providers} />
               </select>

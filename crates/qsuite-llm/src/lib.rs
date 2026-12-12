@@ -1,4 +1,9 @@
 pub mod client;
+pub mod codex;
+pub use codex::{
+    CodexCliClient, CodexLoginProbe, MINING_CANDIDATES_JSON_SCHEMA, probe_codex_login_status,
+    resolve_codex_binary,
+};
 pub mod error;
 pub mod firewall;
 pub mod gate;

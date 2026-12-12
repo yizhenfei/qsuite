@@ -30,14 +30,25 @@ function ProviderEditor({ initial, onClose, onSaved }: {
 }) {
   const [id, setId] = useState(initial?.id ?? '');
   const [name, setName] = useState(initial?.name ?? '');
+  const [protocol, setProtocol] = useState(initial?.protocol ?? 'openai_compat');
   const [endpoint, setEndpoint] = useState(initial?.endpoint ?? '');
-  const protocol = initial?.protocol ?? 'openai_compat';
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const isCodexCli = protocol === 'codex_cli';
+
+  function handleProtocolChange(next: string) {
+    setProtocol(next);
+    if (next === 'codex_cli' && !endpoint.trim()) {
+      setEndpoint('codex');
+    } else if (next !== 'codex_cli' && endpoint.trim() === 'codex') {
+      setEndpoint('');
+    }
+  }
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const input: LlmProviderInput = { id: id.trim(), name: name.trim(), endpoint: endpoint.trim(), protocol };
+    const trimmedEndpoint = endpoint.trim() || (isCodexCli ? 'codex' : '');
+    const input: LlmProviderInput = { id: id.trim(), name: name.trim(), endpoint: trimmedEndpoint, protocol };
     if (!input.id || !input.name) return setError('请填写供应商 ID 和名称');
     setBusy(true);
     setError(undefined);
@@ -58,8 +69,21 @@ function ProviderEditor({ initial, onClose, onSaved }: {
         <div className="dialog-body form-stack">
           <label>供应商 ID<input className="mono" required readOnly={!!initial} value={id} onChange={(event) => setId(event.target.value)} /></label>
           <label>名称<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
-          <label>协议<input className="mono" readOnly value={protocol} /></label>
-          <label>Endpoint<input className="mono" type="url" required value={endpoint} onChange={(event) => setEndpoint(event.target.value)} /></label>
+          <label>协议
+            <select className="mono" value={protocol} onChange={(event) => handleProtocolChange(event.target.value)}>
+              <option value="openai_compat">openai_compat（HTTP API）</option>
+              <option value="codex_cli">codex_cli（本机 Codex CLI）</option>
+            </select>
+          </label>
+          {isCodexCli ? (
+            <label>CLI 命令或路径
+              <input className="mono" type="text" required placeholder="codex 或 /data/app/bin/codex" value={endpoint} onChange={(event) => setEndpoint(event.target.value)} />
+            </label>
+          ) : (
+            <label>Endpoint
+              <input className="mono" type="url" required placeholder="https://api.example.com/v1" value={endpoint} onChange={(event) => setEndpoint(event.target.value)} />
+            </label>
+          )}
           <ErrorText message={error} />
         </div>
         <footer className="dialog-footer">
@@ -309,7 +333,7 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
         <div className="panel-heading bordered">
           <div className="pricing-heading">
             <h2>供应商 (Providers)</h2>
-            <span className="muted">在 <code>qsuited.toml</code> 的 <code>[llm.api_keys]</code> 中按供应商 ID 配置密钥。</span>
+            <span className="muted">API 供应商在 <code>qsuited.toml</code> 的 <code>[llm.api_keys]</code> 中配置密钥；<code>codex_cli</code> 复用服务器本机 <code>codex</code> 登录态。</span>
           </div>
           <button type="button" className="text-button muted" onClick={() => setProviderEditor('new')}>+ 添加供应商</button>
         </div>
@@ -317,20 +341,27 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
         <div className="table-scroll">
           <table className="data-table">
             <thead><tr>
-              <th>名称</th><th>ID</th><th>协议</th><th>Endpoint</th><th>API Key</th><th className="numeric">操作</th>
+              <th>名称</th><th>ID</th><th>协议</th><th>Endpoint / CLI</th><th>凭据状态</th><th className="numeric">操作</th>
             </tr></thead>
             <tbody>
               {!providers.data?.length && <tr><td colSpan={6}><Empty>
                 {providers.loading ? '正在加载供应商…' : providers.error ? '供应商暂不可用' : '请先添加供应商，再配置模型和抓取源'}
               </Empty></td></tr>}
-              {providers.data?.map((provider) => (
+              {providers.data?.map((provider) => {
+                const isCodex = provider.protocol === 'codex_cli';
+                const statusLabel = isCodex
+                  ? (provider.api_key_configured
+                    ? `CLI 已登录${provider.api_key_masked ? ` · ${provider.api_key_masked}` : ''}`
+                    : `CLI 未就绪${provider.api_key_masked ? ` · ${provider.api_key_masked}` : ''}`)
+                  : (provider.api_key_configured ? `已配置 ${provider.api_key_masked ?? ''}` : '未配置');
+                return (
                 <tr key={provider.id}>
                   <td className="strong">{provider.name}</td>
                   <td className="mono">{provider.id}</td>
                   <td className="mono muted">{provider.protocol}</td>
                   <td className="mono">{provider.endpoint}</td>
                   <td><span className={`llm-badge ${provider.api_key_configured ? 'green' : 'amber'}`}>
-                    {provider.api_key_configured ? `已配置 ${provider.api_key_masked ?? ''}` : '未配置'}
+                    {statusLabel}
                   </span></td>
                   <td className="numeric">
                     <div className="row-buttons justify-end">
@@ -341,7 +372,8 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

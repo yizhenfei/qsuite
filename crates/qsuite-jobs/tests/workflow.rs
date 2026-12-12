@@ -299,9 +299,20 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 4, "seed_kimi_provider"),
                 ("jobs", 5, "rename_gate_metric_columns"),
                 ("jobs", 6, "clean_llm_display_names"),
+                ("jobs", 7, "seed_codex_provider"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
+        let codex = reopened.get_provider("codex").unwrap();
+        assert_eq!(codex.protocol, "codex_cli");
+        assert_eq!(codex.endpoint, "codex");
+        assert!(
+            reopened
+                .list_models()
+                .unwrap()
+                .iter()
+                .all(|m| m.provider_id != "codex")
+        );
         let kimi_provider = reopened
             .list_providers()
             .unwrap()
@@ -1192,4 +1203,61 @@ fn v4_to_v5_preserves_round_metrics_and_indexes() {
         )
         .unwrap();
     assert_eq!(indexes, 3);
+}
+
+#[tokio::test]
+async fn codex_jobs_serialize_without_blocking_openai_jobs() {
+    let (dir, mut config) = fixture(
+        r#"if cmd["protocol"]=="codex_cli":
+    assert cmd["api_key"]=="" and cmd["endpoint"]=="codex"
+else:
+    assert cmd["protocol"]=="openai_compat" and cmd["api_key"]=="cli-test-secret"
+start_run(cmd["job_id"])
+if cmd["protocol"]=="codex_cli":
+    codex_task=(task,run_id)
+Path(cmd["protocol"]).touch()
+if Path("codex_cli").exists() and Path("openai_compat").exists() and not Path("release").exists():
+    while not Path("release").exists():
+        time.sleep(0.01)
+    task,run_id=codex_task
+    round(1,1,1000000)"#,
+    );
+    config.max_concurrent_jobs = 3;
+    let manager = JobManager::new(config).unwrap();
+    let mut model = manager.store().get_model(1).unwrap().input;
+    model.provider_id = "codex".into();
+    model.pricing_source_id = None;
+    let model = manager.store().create_model(&model).unwrap();
+    let enqueue = || {
+        manager
+            .submit_mining_job(SubmitMiningJobRequest {
+                model_id: model.id,
+                config_toml: Some("[llm]".into()),
+                ..mining_request(3600, Some(1))
+            })
+            .unwrap()
+    };
+    let first = enqueue();
+    let second = enqueue();
+    let other = submit(&manager, 3600, None);
+    let (stop, task) = scheduler(&manager);
+    for id in [first.id, other.id] {
+        let job = wait_for(&manager, id, |j| j.current_run_id == Some(id)).await;
+        assert_eq!(job.status, JobStatus::Running);
+    }
+    assert_eq!(
+        manager.store().get_job(second.id).unwrap().status,
+        JobStatus::Queued
+    );
+    File::create(dir.path().join("release")).unwrap();
+    assert_eq!(
+        terminal(&manager, first.id).await.status,
+        JobStatus::Completed
+    );
+    wait_for(&manager, second.id, |j| j.current_run_id == Some(second.id)).await;
+    for id in [second.id, other.id] {
+        manager.cancel_job(id).unwrap();
+        terminal(&manager, id).await;
+    }
+    stop_scheduler(stop, task).await;
 }

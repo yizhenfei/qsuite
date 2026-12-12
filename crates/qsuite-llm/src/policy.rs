@@ -45,7 +45,16 @@ macro_rules! section {
     };
 }
 
+fn default_protocol() -> String {
+    "openai_compat".into()
+}
+fn is_default_protocol(v: &str) -> bool {
+    v == "openai_compat"
+}
+
 section! { LlmConfig, "llm",
+    #[serde(default = "default_protocol", skip_serializing_if = "is_default_protocol")]
+    protocol: String = default_protocol() => |v| matches!(v.as_str(), "openai_compat" | "codex_cli"),
     endpoint: String = String::new() => |v| !v.trim().is_empty(),
     model: String = String::new() => |v| !v.trim().is_empty(),
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,7 +201,8 @@ impl MineConfig {
 
     pub fn validate(&self) -> Result<(), LlmError> {
         self.llm.validate()?;
-        if self.llm.api_key_env.trim().is_empty()
+        if self.llm.protocol == "openai_compat"
+            && self.llm.api_key_env.trim().is_empty()
             && self
                 .llm
                 .api_key

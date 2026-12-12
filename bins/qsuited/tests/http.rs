@@ -704,7 +704,8 @@ async fn archived_gzip_logs_preserve_http_byte_offsets() {
 
 #[tokio::test]
 async fn pricing_parser_settings_and_hot_loaded_provider_keys() {
-    let (dir, _manager, router) = fixture(None);
+    let (dir, manager, router) = fixture(None);
+    manager.store().delete_provider("codex").unwrap();
     let settings = "/api/settings/pricing-parser";
     assert_eq!(get(&router, settings).await, json!({"model_id":null}));
     for body in [json!({"model_id":1}), json!({"model_id":null})] {
@@ -722,15 +723,56 @@ async fn pricing_parser_settings_and_hot_loaded_provider_keys() {
         assert_eq!(get(&router, settings).await, body);
     }
     let url = "/api/llm/providers";
-    assert_eq!(get(&router, url).await[0]["api_key_configured"], false);
+    fn find(providers: &Value, id: &str) -> Value {
+        providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap()
+            .clone()
+    }
+    assert_eq!(
+        find(&get(&router, url).await, "deepseek")["api_key_configured"],
+        false
+    );
+    let binary = dir.path().join("mock-codex");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+[ "$*" = "login status" ] || exit 1
+echo 'Logged in with ChatGPT' >&2
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cli = json!({"id":"codex","protocol":"codex_cli","name":"CLI","endpoint":binary});
+    api(
+        &router,
+        Method::POST,
+        url,
+        Some(cli.clone()),
+        StatusCode::CREATED,
+    )
+    .await;
+    let status = find(&get(&router, url).await, "codex");
+    assert_eq!(status["api_key_configured"], true);
+    assert_eq!(status["api_key_masked"], "Logged in with ChatGPT");
+    cli["endpoint"] = json!(dir.path().join("missing"));
+    let cli_path = "/api/llm/providers/codex";
+    api(&router, Method::PUT, cli_path, Some(cli), StatusCode::OK).await;
+    let status = find(&get(&router, url).await, "codex");
+    assert_eq!(status["api_key_configured"], false);
+    assert_eq!(status["api_key_masked"], "未安装 CLI");
+    api(&router, Method::DELETE, cli_path, None, StatusCode::OK).await;
     fs::write(
         dir.path().join("qsuited.toml"),
         "[llm.api_keys]\ndeepseek='sk-private-1234'",
     )
     .unwrap();
     let providers = get(&router, url).await;
-    assert_eq!(providers[0]["api_key_configured"], true);
-    assert_eq!(providers[0]["api_key_masked"], "****1234");
+    assert_eq!(find(&providers, "deepseek")["api_key_configured"], true);
+    assert_eq!(find(&providers, "deepseek")["api_key_masked"], "****1234");
     assert!(!providers.to_string().contains("private"));
     let mut provider = json!({"id":"other","name":"Other","endpoint":"https://other.test/v1","protocol":"openai_compat"});
     api(
