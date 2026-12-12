@@ -24,7 +24,6 @@ interface MiningFormState {
   autoFlip: boolean;
   allowReplace: boolean;
   maxRounds: string;
-  maxAccepted: string;
   maxTokens: string;
   minListDays: string;
   truncation: string;
@@ -52,7 +51,6 @@ const DEFAULTS: MiningFormState = {
   autoFlip: true,
   allowReplace: false,
   maxRounds: '10',
-  maxAccepted: '20',
   maxTokens: '500000',
   minListDays: '60',
   truncation: '0.08',
@@ -62,7 +60,7 @@ const DEFAULTS: MiningFormState = {
 
 const ADVANCED_KEYS: (keyof MiningFormState)[] = [
   'minIr', 'minFitness', 'minRankIc', 'maxTurnover', 'maxCorr', 'posYear',
-  'autoFlip', 'allowReplace', 'maxRounds', 'maxAccepted', 'maxTokens',
+  'autoFlip', 'allowReplace', 'maxRounds', 'maxTokens',
   'minListDays', 'truncation', 'decay', 'icHorizon',
 ];
 
@@ -124,7 +122,6 @@ function buildTomlFromForm(form: MiningFormState) {
 
   const budget: string[] = [];
   if (differs(form.maxRounds, DEFAULTS.maxRounds)) budget.push(`max_rounds = ${num(form.maxRounds)}`);
-  if (differs(form.maxAccepted, DEFAULTS.maxAccepted)) budget.push(`max_accepted = ${num(form.maxAccepted)}`);
   if (differs(form.maxTokens, DEFAULTS.maxTokens)) budget.push(`max_total_tokens = ${num(form.maxTokens)}`);
   if (budget.length) lines.push('', '[budget]', ...budget);
 
@@ -164,7 +161,6 @@ function validateForm(form: MiningFormState): string | undefined {
     ?? floatRange(form.maxCorr, 0, 1, '去重相关上限')
     ?? floatRange(form.posYear, 0, 1, '正收益年占比')
     ?? intPositive(form.maxRounds, '最大轮次')
-    ?? intPositive(form.maxAccepted, '最大通过数')
     ?? intPositive(form.maxTokens, 'Token 上限')
     ?? (Number.isInteger(num(form.minListDays)) && num(form.minListDays) >= 0 ? undefined : '最小上市天数须为非负整数')
     ?? floatRange(form.truncation, 0, 0.5, '单票权重上限')
@@ -290,7 +286,7 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
         <div className="dialog-body form-stack">
           <div className="field-grid two">
             <label>任务名称（可选）
-              <input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="全市场量价挖掘" />
+              <input value={title} onChange={(event) => setTitle(event.target.value)} />
             </label>
             <label>选择模型 *
               <select className="mono" required value={model} disabled={!models.data?.length}
@@ -446,14 +442,10 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
 
                     <div className="advanced-group">
                       <div className="muted">单波预算</div>
-                      <div className="field-grid three">
+                      <div className="field-grid two">
                         <label>最大轮次
                           <input className="mono" type="number" min={1} step={1} value={form.maxRounds}
                             onChange={(event) => patchForm('maxRounds', event.target.value)} />
-                        </label>
-                        <label>最大通过数
-                          <input className="mono" type="number" min={1} step={1} value={form.maxAccepted}
-                            onChange={(event) => patchForm('maxAccepted', event.target.value)} />
                         </label>
                         <label>Token 上限
                           <input className="mono" type="number" min={1000} step={1} value={form.maxTokens}
