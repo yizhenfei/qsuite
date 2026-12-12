@@ -239,18 +239,36 @@ impl LlmProvider for OpenAiCompatClient {
         let body = self.payload(messages).to_string();
 
         let mut attempt = 0;
+        let max_attempts = self.cfg.max_retries + 1;
         loop {
+            let delay_ms = 500 << attempt.min(4);
             match self.send(&authorization, &body) {
                 Ok(body) => match parse_completion(&body) {
                     Ok(completion) => return Ok(completion),
-                    Err(_) if attempt < self.cfg.max_retries => {
-                        thread::sleep(Duration::from_millis(500 << attempt.min(4)));
+                    Err(error) if attempt < self.cfg.max_retries => {
+                        eprintln!(
+                            "[qsuite-llm] {} model={} attempt {}/{} failed: {error}; retrying in {delay_ms}ms",
+                            chrono::Utc::now().to_rfc3339(),
+                            self.cfg.model,
+                            attempt + 1,
+                            max_attempts,
+                        );
+                        thread::sleep(Duration::from_millis(delay_ms));
                         attempt += 1;
                     }
                     Err(error) => return Err(error),
                 },
                 Err(error) if attempt < self.cfg.max_retries && error.is_transient() => {
-                    thread::sleep(Duration::from_millis(500 << attempt.min(4)));
+                    let detail = error.into_llm_error();
+                    eprintln!(
+                        "[qsuite-llm] {} model={} attempt {}/{} failed (timeout={}s): {detail}; retrying in {delay_ms}ms",
+                        chrono::Utc::now().to_rfc3339(),
+                        self.cfg.model,
+                        attempt + 1,
+                        max_attempts,
+                        self.cfg.timeout_secs,
+                    );
+                    thread::sleep(Duration::from_millis(delay_ms));
                     attempt += 1;
                 }
                 Err(error) => return Err(error.into_llm_error()),

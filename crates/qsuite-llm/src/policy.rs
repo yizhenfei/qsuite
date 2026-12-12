@@ -55,7 +55,7 @@ section! { LlmConfig, "llm",
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String> = None => |v| v.as_deref().is_none_or(|s| !s.trim().is_empty()),
     max_tokens: Option<u32> = None => |v| v.is_none_or(|n| n > 0),
-    timeout_secs: u64 = 120 => |v| *v > 0,
+    timeout_secs: u64 = 300 => |v| *v > 0,
     max_retries: usize = 3,
     batch_size: usize = 6 => |v| *v > 0,
     #[serde(default, skip_serializing_if = "Option::is_none")]
