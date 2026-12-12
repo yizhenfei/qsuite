@@ -1,3 +1,4 @@
+use crate::shared::SharedColumn;
 use crate::typecheck::{Instruction, Program};
 use crate::{
     BoolVal, BuiltinField, CheckedFactor, ColumnBuffer, ExprType, FactorError, FactorSpec,
@@ -46,6 +47,8 @@ pub struct ExprEvalTiming {
     pub execute: Duration,
     pub slice_output: Duration,
     pub executed_nodes: usize,
+    pub shared_hits: usize,
+    pub shared_builds: usize,
     pub op_timings: Vec<OpTiming>,
 }
 
@@ -428,12 +431,17 @@ pub(crate) fn program_fields(p: &Program) -> crate::FieldSet {
         })
         .collect()
 }
-fn reachable_uses(p: &Program) -> Vec<usize> {
+pub(crate) fn reachable_uses(p: &Program) -> Vec<usize> {
+    node_uses(p, p.output, |_| false)
+}
+
+fn node_uses(p: &Program, root: usize, cached: impl Fn(usize) -> bool) -> Vec<usize> {
     let mut uses = vec![0usize; p.nodes.len()];
-    uses[p.output] = 1;
+    uses[root] = 1;
     // Only dependencies reachable from output need storage or execution.
     for (i, node) in p.nodes.iter().enumerate().rev() {
         if uses[i] > 0
+            && !cached(i)
             && let Instruction::Call(_, args) = &node.instruction
         {
             for &j in args {
@@ -450,6 +458,17 @@ fn evaluate_on_panel_from_with_timing(
     universe: &UniverseMask,
     start_idx: usize,
     datasets: &LoadedColumns,
+) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
+    evaluate_planned(checked, panel, universe, start_idx, datasets, None)
+}
+
+pub(crate) fn evaluate_planned(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+    start_idx: usize,
+    datasets: &LoadedColumns,
+    plan: Option<(&Program, &[Option<SharedColumn>])>,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
     let started = Instant::now();
     let rows = panel.dates.len();
@@ -479,75 +498,29 @@ fn evaluate_on_panel_from_with_timing(
         subindustry_group: &panel.subindustry_group,
     };
     let stage = Instant::now();
-    let p = Program::compile(&checked.spec, &checked.spec.effective_params)?;
-    let mut uses = reachable_uses(&p);
-    let compile = stage.elapsed();
+    let compiled;
+    let (p, shared) = if let Some(plan) = plan {
+        plan
+    } else {
+        compiled = Program::compile(&checked.spec, &checked.spec.effective_params)?;
+        (&compiled, &[][..])
+    };
+    let mut timing = ExprEvalTiming {
+        compile: stage.elapsed(),
+        ..Default::default()
+    };
     let stage = Instant::now();
-    let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
-    let mut pool = Pool::default();
-    let mut executed_nodes = 0;
-    let mut op_timings: Vec<OpTiming> = Vec::new();
-    for (id, node) in p.nodes.iter().enumerate() {
-        if uses[id] == 0 {
-            continue;
-        }
-        executed_nodes += 1;
-        let (len, width) = match node.ty.shape {
-            Shape::Scalar => (1, 1),
-            Shape::Series => (rows, 1),
-            Shape::Panel => (rows * cols, cols),
-        };
-        let data = match &node.instruction {
-            Instruction::Constant(value) => Data::Numeric(Values::Owned(vec![value.number()])),
-            Instruction::Field(f) => Data::field(*f, datasets)?,
-            Instruction::Call(op, ids) => {
-                let call = Instant::now();
-                let inputs: Vec<_> = ids
-                    .iter()
-                    .map(|&j| Input {
-                        data: slots[j].as_ref().unwrap(),
-                        ty: p.nodes[j].ty,
-                        cols,
-                    })
-                    .collect();
-                let out = execute_call(
-                    *op,
-                    &inputs,
-                    node.ty.value_type,
-                    (len, width),
-                    &cross,
-                    &mut pool,
-                );
-                for &j in ids {
-                    uses[j] -= 1;
-                    if uses[j] == 0 {
-                        pool.recycle(slots[j].take().unwrap());
-                    }
-                }
-                let total = call.elapsed();
-                if let Some(timing) = op_timings.iter_mut().find(|timing| timing.op == *op) {
-                    timing.calls += 1;
-                    timing.total += total;
-                } else {
-                    op_timings.push(OpTiming {
-                        op: *op,
-                        calls: 1,
-                        total,
-                    });
-                }
-                out
-            }
-        };
-        if !data.matches(len, width) {
-            return Err(FactorError::DataError(
-                "incorrect market field length".into(),
-            ));
-        }
-        slots[id] = Some(data);
-    }
-    let execute = stage.elapsed();
+    let execution = Execution {
+        program: p,
+        datasets,
+        cross,
+        rows,
+        cols,
+        shared,
+    };
+    let data = execution.run(p.output, true, &mut timing)?;
+    timing.execute = stage.elapsed();
     let stage = Instant::now();
-    let data = slots[p.output].take().unwrap();
     let start = start_idx;
     let mut values = match data {
         Data::Numeric(Values::Owned(mut v)) => {
@@ -577,19 +550,124 @@ fn evaluate_on_panel_from_with_timing(
         securities: panel.securities.iter().map(|s| s.security_id).collect(),
         values,
     };
-    let slice_output = stage.elapsed();
-    op_timings.sort_unstable_by_key(|timing| (std::cmp::Reverse(timing.total), timing.op.code()));
-    Ok((
-        output,
-        ExprEvalTiming {
-            total: started.elapsed(),
-            compile,
-            execute,
-            slice_output,
-            executed_nodes,
-            op_timings,
-        },
-    ))
+    timing.slice_output = stage.elapsed();
+    timing
+        .op_timings
+        .sort_unstable_by_key(|timing| (std::cmp::Reverse(timing.total), timing.op.code()));
+    timing.total = started.elapsed();
+    Ok((output, timing))
+}
+
+struct Execution<'a> {
+    program: &'a Program,
+    datasets: &'a LoadedColumns,
+    cross: CrossSection<'a>,
+    rows: usize,
+    cols: usize,
+    shared: &'a [Option<SharedColumn>],
+}
+
+impl<'a> Execution<'a> {
+    fn run(
+        &self,
+        root: usize,
+        reuse_root: bool,
+        timing: &mut ExprEvalTiming,
+    ) -> Result<Data<'a>, FactorError> {
+        let (p, rows, cols) = (self.program, self.rows, self.cols);
+        // OnceLock init follows strict AST depth order (parent -> child), with reuse_root=false preventing self-reentry.
+        let cached = |id: usize| {
+            if id == root && !reuse_root {
+                None
+            } else {
+                self.shared.get(id).and_then(Option::as_ref)
+            }
+        };
+        let mut uses = node_uses(p, root, |id| cached(id).is_some());
+        let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
+        let mut pool = Pool::default();
+        for (id, node) in p.nodes.iter().enumerate() {
+            if uses[id] == 0 {
+                continue;
+            }
+            if let Some(slot) = cached(id) {
+                let mut built = false;
+                let result = slot.get_or_init(|| {
+                    built = true;
+                    let Data::Numeric(Values::Owned(mut data)) = self.run(id, false, timing)?
+                    else {
+                        unreachable!()
+                    };
+                    data.shrink_to_fit();
+                    Ok(ColumnBuffer::contiguous(data, cols))
+                });
+                let column = result.as_ref().map_err(Clone::clone)?;
+                if built {
+                    timing.shared_builds += 1;
+                } else {
+                    timing.shared_hits += 1;
+                }
+                slots[id] = Some(Data::Numeric(Values::Borrowed(column)));
+                continue;
+            }
+            timing.executed_nodes += 1;
+            let (len, width) = match node.ty.shape {
+                Shape::Scalar => (1, 1),
+                Shape::Series => (rows, 1),
+                Shape::Panel => (rows * cols, cols),
+            };
+            let data = match &node.instruction {
+                Instruction::Constant(value) => Data::Numeric(Values::Owned(vec![value.number()])),
+                Instruction::Field(f) => Data::field(*f, self.datasets)?,
+                Instruction::Call(op, ids) => {
+                    let call = Instant::now();
+                    let inputs: Vec<_> = ids
+                        .iter()
+                        .map(|&j| Input {
+                            data: slots[j].as_ref().unwrap(),
+                            ty: p.nodes[j].ty,
+                            cols,
+                        })
+                        .collect();
+                    let out = execute_call(
+                        *op,
+                        &inputs,
+                        node.ty.value_type,
+                        (len, width),
+                        &self.cross,
+                        &mut pool,
+                    );
+                    for &j in ids {
+                        uses[j] -= 1;
+                        if uses[j] == 0 {
+                            pool.recycle(slots[j].take().unwrap());
+                        }
+                    }
+                    let total = call.elapsed();
+                    if let Some(timing) =
+                        timing.op_timings.iter_mut().find(|timing| timing.op == *op)
+                    {
+                        timing.calls += 1;
+                        timing.total += total;
+                    } else {
+                        timing.op_timings.push(OpTiming {
+                            op: *op,
+                            calls: 1,
+                            total,
+                        });
+                    }
+                    out
+                }
+            };
+            if !data.matches(len, width) {
+                return Err(FactorError::DataError(
+                    "incorrect market field length".into(),
+                ));
+            }
+            slots[id] = Some(data);
+        }
+        Ok(slots[root].take().unwrap())
+    }
 }
 #[cfg(test)]
 mod tests {

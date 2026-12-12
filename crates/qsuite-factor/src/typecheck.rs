@@ -2,7 +2,7 @@ use crate::{BuiltinField, Expr, ExprKind, FactorError, FactorSpec, Op, ParamValu
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Shape {
     Scalar,
     Series,
@@ -19,7 +19,7 @@ impl Shape {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueType {
     Bool,
     AdjPrice,
@@ -49,7 +49,7 @@ impl ValueType {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExprType {
     pub shape: Shape,
     pub value_type: ValueType,
@@ -139,6 +139,7 @@ impl ParamValue {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
 pub(crate) enum Instruction {
     Constant(ParamValue),
     Field(BuiltinField),

@@ -1,6 +1,10 @@
 mod batch;
 pub use batch::{BatchPoolStats, ComputePool, default_compute_threads, evaluate_batch};
 mod config;
+mod eval_batch;
+mod forward;
+pub use eval_batch::EvalBatch;
+use forward::ForwardReturns;
 mod dedup;
 mod display_serde {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -175,7 +179,7 @@ impl EvalContext<'_> {
     ) -> Result<FactorEvalReport, EvalError> {
         self.check_config(config)?;
         let sample = self.build_sample_from_values(signal_values, warmup_days)?;
-        let (sim, _) = sim::simulate_with_timing(&sample, config, self.mode());
+        let (sim, _) = sim::simulate_with_timing(&sample, config, self.mode(), None);
         Ok(build_report(
             self,
             &sample,
@@ -227,14 +231,34 @@ impl EvalContext<'_> {
         spec: &FactorSpec,
         config: &EvalConfig,
     ) -> Result<(FactorEvalReport, Vec<f64>, FactorEvalRunTiming), EvalError> {
+        self.evaluate_with_signal_inner(spec, config, None)
+    }
+
+    fn evaluate_with_signal_inner(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+        batch: Option<&EvalBatch>,
+    ) -> Result<(FactorEvalReport, Vec<f64>, FactorEvalRunTiming), EvalError> {
         let started = Instant::now();
         self.check_config(config)?;
         let stage = Instant::now();
         let (effective, checked) = prepare_factor(spec, config)?;
         let check_factor_us = dur_us(stage.elapsed());
-        let (values, expr_eval) = self.evaluate_factor_signal(&checked)?;
-        let (report, mut timing) =
-            self.evaluate_prepared_signal(&effective, checked, &values, config)?;
+        let (values, expr_eval) = if let Some(plan) = batch.and_then(|b| b.expressions.as_ref()) {
+            self.check_warmup(checked.warmup_days)?;
+            let (output, timing) = plan.evaluate(&checked)?;
+            (output.values, timing.into())
+        } else {
+            self.evaluate_factor_signal(&checked)?
+        };
+        let (report, mut timing) = self.evaluate_prepared_signal(
+            &effective,
+            checked,
+            &values,
+            config,
+            batch.and_then(|batch| batch.forward.as_ref()),
+        )?;
         timing.check_factor_us = check_factor_us;
         timing.expr_eval = expr_eval;
         timing.total_us = dur_us(started.elapsed());
@@ -257,13 +281,23 @@ impl EvalContext<'_> {
         values: &[f64],
         config: &EvalConfig,
     ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
+        self.evaluate_signal_inner(spec, values, config, None)
+    }
+
+    fn evaluate_signal_inner(
+        &self,
+        spec: &FactorSpec,
+        values: &[f64],
+        config: &EvalConfig,
+        forward: Option<&ForwardReturns>,
+    ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
         let started = Instant::now();
         self.check_config(config)?;
         let stage = Instant::now();
         let (effective, checked) = prepare_factor(spec, config)?;
         let check_factor_us = dur_us(stage.elapsed());
         let (report, mut timing) =
-            self.evaluate_prepared_signal(&effective, checked, values, config)?;
+            self.evaluate_prepared_signal(&effective, checked, values, config, forward)?;
         timing.check_factor_us = check_factor_us;
         timing.total_us = dur_us(started.elapsed());
         Ok((report, timing))
@@ -275,12 +309,13 @@ impl EvalContext<'_> {
         checked: CheckedFactor,
         values: &[f64],
         config: &EvalConfig,
+        forward: Option<&ForwardReturns>,
     ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
         let stage = Instant::now();
         let sample = self.build_sample_from_factor_signal(values, checked.warmup_days)?;
         let build_observations_us = dur_us(stage.elapsed());
         let (report, simulate, compute_metrics_us) =
-            self.evaluate_sample_for_spec(effective, checked, config, &sample);
+            self.evaluate_sample_for_spec(effective, checked, config, &sample, forward);
         Ok((
             report,
             FactorEvalRunTiming {
@@ -304,7 +339,7 @@ impl EvalContext<'_> {
         let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
         let build_observations_us = dur_us(stage.elapsed());
         let (report, simulate, compute_metrics_us) =
-            self.evaluate_sample_for_spec(effective, checked, config, &sample);
+            self.evaluate_sample_for_spec(effective, checked, config, &sample, None);
         Ok((
             report,
             FactorEvalRunTiming {
@@ -324,8 +359,9 @@ impl EvalContext<'_> {
         checked: CheckedFactor,
         config: &EvalConfig,
         sample: &universe::Sample<'_>,
+        forward: Option<&ForwardReturns>,
     ) -> (FactorEvalReport, SimTimingSummary, u64) {
-        let (sim, simulate) = sim::simulate_with_timing(sample, config, self.mode());
+        let (sim, simulate) = sim::simulate_with_timing(sample, config, self.mode(), forward);
         let stage = Instant::now();
         let report = build_report(
             self,

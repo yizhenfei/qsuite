@@ -212,6 +212,49 @@ impl Quintiles {
         }
     }
 
+    fn prepare_order(
+        &mut self,
+        members: &[usize],
+        alpha: &[f64],
+        sorter: &mut qsuite_factor::RankSorter,
+    ) -> Option<&[usize]> {
+        self.order.clear();
+        debug_assert!(members.is_sorted());
+        if members.len() < 10
+            || alpha.len() > usize::from(u16::MAX)
+            || members.iter().any(|&i| alpha[i].is_nan())
+        {
+            return None;
+        }
+        // Reverse ascending members before stable total_cmp sort so partition()'s reverse yields ascending index ties.
+        self.order.extend(members.iter().rev().copied());
+        sorter.sort(alpha, &mut self.order);
+        Some(&self.order)
+    }
+
+    fn partition(&mut self, members: &[usize], alpha: &[f64]) {
+        if self.order.is_empty() {
+            self.order.extend_from_slice(members);
+            partition_quintiles(&mut self.order, alpha);
+            return;
+        }
+        self.order.reverse();
+        let n = self.order.len();
+        // total_cmp splits +0.0 and -0.0. Re-sort a zero block crossing a cut to match partial_cmp tie-breaking.
+        for cut in (1..5).map(|q| q * n / 5) {
+            if alpha[self.order[cut - 1]] == 0.0 && alpha[self.order[cut]] == 0.0 {
+                let lo = self.order.partition_point(|&i| alpha[i] > 0.0);
+                let hi = self.order.partition_point(|&i| alpha[i] >= 0.0);
+                if alpha[self.order[lo]].is_sign_negative()
+                    != alpha[self.order[hi - 1]].is_sign_negative()
+                {
+                    self.order[lo..hi].sort_unstable();
+                }
+                break;
+            }
+        }
+    }
+
     fn update(
         &mut self,
         series: &mut [Vec<f64>; 5],
@@ -224,8 +267,7 @@ impl Quintiles {
         let n = obs.members.len();
         let mut weights = [0.0; 5];
         if n >= 5 {
-            self.order.clone_from(&obs.members);
-            partition_quintiles(&mut self.order, alpha);
+            self.partition(&obs.members, alpha);
             self.bucket.fill(u8::MAX);
             for (q, weight) in weights.iter_mut().enumerate() {
                 let bucket = &self.order[q * n / 5..(q + 1) * n / 5];
@@ -235,6 +277,7 @@ impl Quintiles {
                 }
             }
         }
+        self.order.clear();
         let mut pnl = [0.0; 5];
         let mut unused = ConstraintStats::default();
         for (i, positions) in self.positions.iter_mut().enumerate() {
@@ -266,17 +309,21 @@ impl Quintiles {
 }
 #[cfg(test)]
 fn simulate(sample: &Sample<'_>, c: &EvalConfig, mode: NeutralizeMode) -> Simulation {
-    simulate_with_timing(sample, c, mode).0
+    simulate_with_timing(sample, c, mode, None).0
 }
 
 pub(crate) fn simulate_with_timing(
     sample: &Sample<'_>,
     c: &EvalConfig,
     mode: NeutralizeMode,
+    forward: Option<&crate::ForwardReturns>,
 ) -> (Simulation, SimTimingSummary) {
+    debug_assert!(forward.is_none_or(|f| f.horizon == c.ic_horizon));
     let started = Instant::now();
     let mut weights_and_neutralize = Duration::ZERO;
     let mut ic = Duration::ZERO;
+    let mut forward_rows_built = 0;
+    let mut forward_rows_reused = 0;
     let mut ic_workspace = crate::metrics::IcWorkspace::default();
     let mut portfolio_exec = Duration::ZERO;
     let mut quantiles = Duration::ZERO;
@@ -335,15 +382,39 @@ pub(crate) fn simulate_with_timing(
         };
         if t % c.ic_horizon == 0 && t + c.ic_horizon < sample.prices.len() {
             let stage = Instant::now();
-            let row = ic_workspace.period(sample, t, c.ic_horizon, obs, &alpha);
+            let cached = forward.map(|shared| {
+                let (order, built) = shared.row(sample, t, &mut returns, ic_workspace.sorter());
+                if built {
+                    forward_rows_built += 1;
+                } else {
+                    forward_rows_reused += 1;
+                }
+                (returns.as_slice(), order)
+            });
+            let signal = quintiles
+                .as_mut()
+                .and_then(|q| q.prepare_order(&obs.members, &alpha, ic_workspace.sorter()));
+            let order = crate::metrics::IcOrder {
+                signal,
+                returns: cached,
+            };
+            let row = ic_workspace.period(sample, t, c.ic_horizon, obs, &alpha, order);
             ic += stage.elapsed();
             if let Some(row) = row {
                 result.ic.push(row);
             }
         }
         let stage = Instant::now();
-        for (i, value) in returns.iter_mut().enumerate() {
-            *value = period_return(sample.price(t, i), sample.price(t + 1, i)).unwrap_or(0.0);
+        if forward.is_some() && c.ic_horizon == 1 {
+            for v in &mut returns {
+                if v.is_nan() {
+                    *v = 0.0;
+                }
+            }
+        } else {
+            for (i, value) in returns.iter_mut().enumerate() {
+                *value = period_return(sample.price(t, i), sample.price(t + 1, i)).unwrap_or(0.0);
+            }
         }
         let pool_mean =
             obs.members.iter().map(|&i| returns[i]).sum::<f64>() / obs.members.len().max(1) as f64;
@@ -418,6 +489,8 @@ pub(crate) fn simulate_with_timing(
             portfolio_exec_us: dur_us(portfolio_exec),
             quantiles_us: dur_us(quantiles),
             observation_days: sample.observations.len(),
+            forward_rows_built,
+            forward_rows_reused,
         },
     )
 }

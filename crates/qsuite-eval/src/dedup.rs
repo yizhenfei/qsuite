@@ -2,7 +2,7 @@
 
 use crate::{
     EvalConfig, EvalContext, EvalError, NeutralizeMode,
-    metrics::{RankCorrelation, ranks},
+    metrics::{RankCorrelation, RankWorkspace},
     prepare_factor,
     sim::GroupMeans,
 };
@@ -264,17 +264,23 @@ pub fn sample_day_indices(total_days: usize, sample_days: usize) -> Vec<usize> {
     }
 }
 
-fn quantize_row(cols: &[u32], values: &[f64], output: &mut [i8]) {
+fn quantize_row(
+    cols: &[u32],
+    values: &[f64],
+    output: &mut [i8],
+    workspace: &mut RankWorkspace,
+    ranks: &mut Vec<f64>,
+) {
     if values.len() < 2 {
         return;
     }
-    let ranks = ranks(values);
+    workspace.rank_into(values, ranks);
     let variance = ranks.iter().map(|rank| (rank - 0.5).powi(2)).sum::<f64>() / ranks.len() as f64;
     if variance == 0.0 {
         return;
     }
     let scale = 127.0 / (3.0 * variance).sqrt();
-    for (&index, rank) in cols.iter().zip(ranks) {
+    for (&index, &rank) in cols.iter().zip(ranks.iter()) {
         output[index as usize] = ((rank - 0.5) * scale).round().clamp(-127.0, 127.0) as i8;
     }
 }
@@ -522,9 +528,11 @@ impl EvalContext<'_> {
         let indices = sample_day_indices(panel.day_count(), fp_config.sample_days);
         let width = panel.security_count;
         let mut data = vec![0; indices.len() * width];
+        let mut workspace = RankWorkspace::default();
+        let mut ranks = Vec::new();
         for (output, &index) in data.chunks_exact_mut(width.max(1)).zip(&indices) {
             let (cols, values) = panel.row(index);
-            quantize_row(cols, values, output);
+            quantize_row(cols, values, output, &mut workspace, &mut ranks);
         }
         FactorFingerprint {
             fp_config_hash: self.fingerprint_config_hash(config, fp_config),

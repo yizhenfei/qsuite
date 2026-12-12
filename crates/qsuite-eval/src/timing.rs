@@ -17,6 +17,10 @@ pub struct ExprEvalTimingSummary {
     pub execute_us: u64,
     pub slice_output_us: u64,
     pub executed_nodes: usize,
+    #[serde(default)]
+    pub shared_hits: usize,
+    #[serde(default)]
+    pub shared_builds: usize,
     pub op_timings: Vec<OpTimingSummary>,
 }
 
@@ -36,6 +40,10 @@ pub struct SimTimingSummary {
     pub portfolio_exec_us: u64,
     pub quantiles_us: u64,
     pub observation_days: usize,
+    #[serde(default)]
+    pub forward_rows_built: usize,
+    #[serde(default)]
+    pub forward_rows_reused: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -73,6 +81,8 @@ impl From<ExprEvalTiming> for ExprEvalTimingSummary {
             execute_us: dur_us(timing.execute),
             slice_output_us: dur_us(timing.slice_output),
             executed_nodes: timing.executed_nodes,
+            shared_hits: timing.shared_hits,
+            shared_builds: timing.shared_builds,
             op_timings: timing
                 .op_timings
                 .into_iter()

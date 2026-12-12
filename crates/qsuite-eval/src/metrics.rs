@@ -85,50 +85,104 @@ fn std(x: &[f64], avg: f64) -> Option<f64> {
     (x.len() > 1)
         .then(|| (x.iter().map(|v| (v - avg).powi(2)).sum::<f64>() / (x.len() - 1) as f64).sqrt())
 }
-pub(crate) fn ranks(x: &[f64]) -> Vec<f64> {
+fn ranks(x: &[f64]) -> Vec<f64> {
     let mut result = Vec::new();
-    rank_into(x, &mut Vec::new(), &mut result);
+    RankWorkspace::default().rank_into(x, &mut result);
     result
 }
 
-fn rank_into(x: &[f64], order: &mut Vec<usize>, result: &mut Vec<f64>) {
-    order.clear();
-    order.extend(0..x.len());
-    let by_value = |&a: &usize, &b: &usize| x[a].total_cmp(&x[b]);
-    if x.iter().any(|v| v.is_nan()) {
-        order.sort_by(by_value);
-    } else {
-        order.sort_unstable_by(by_value);
+#[derive(Default)]
+pub(crate) struct RankWorkspace {
+    sorter: qsuite_factor::RankSorter,
+    order: Vec<usize>,
+}
+
+impl RankWorkspace {
+    pub(crate) fn rank_into(&mut self, x: &[f64], result: &mut Vec<f64>) {
+        self.order.clear();
+        self.order.extend(0..x.len());
+        self.sorter.sort(x, &mut self.order);
+        self.fill_ranks(x, result);
     }
-    result.resize(x.len(), 0.0);
-    let mut start = 0;
-    while start < x.len() {
-        let mut end = start + 1;
-        while end < x.len() && x[order[end]] == x[order[start]] {
-            end += 1;
-        }
-        let rank = (start + end - 1) as f64 / (2.0 * (x.len() - 1) as f64);
-        for &i in &order[start..end] {
-            result[i] = rank;
-        }
-        start = end;
+
+    fn rank_subset(
+        &mut self,
+        values: &[f64],
+        sorted: impl Iterator<Item = usize>,
+        positions: &[u16],
+        result: &mut Vec<f64>,
+    ) {
+        self.order.clear();
+        self.order.extend(sorted.filter_map(|col| {
+            let index = positions[col];
+            (index != u16::MAX).then_some(usize::from(index))
+        }));
+        self.fill_ranks(values, result);
     }
+
+    fn fill_ranks(&self, x: &[f64], result: &mut Vec<f64>) {
+        let order = &self.order;
+        debug_assert_eq!(order.len(), x.len());
+        result.resize(x.len(), 0.0);
+        let mut start = 0;
+        while start < x.len() {
+            let mut end = start + 1;
+            while end < x.len() && x[order[end]] == x[order[start]] {
+                end += 1;
+            }
+            let rank = (start + end - 1) as f64 / (2.0 * (x.len() - 1) as f64);
+            for &i in &order[start..end] {
+                result[i] = rank;
+            }
+            start = end;
+        }
+    }
+}
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IcOrder<'a> {
+    pub signal: Option<&'a [usize]>,
+    pub returns: Option<(&'a [f64], &'a [u16])>,
 }
 
 #[derive(Default)]
 pub(crate) struct RankCorrelation {
-    order: Vec<usize>,
+    workspace: RankWorkspace,
     x_ranks: Vec<f64>,
     y_ranks: Vec<f64>,
 }
 
 impl RankCorrelation {
     pub(crate) fn correlation_and_x_median(&mut self, x: &[f64], y: &[f64]) -> (f64, f64) {
+        self.compute(x, y, IcOrder::default(), &[])
+    }
+
+    fn compute(
+        &mut self,
+        x: &[f64],
+        y: &[f64],
+        preordered: IcOrder<'_>,
+        positions: &[u16],
+    ) -> (f64, f64) {
         let n = x.len();
         debug_assert!(n >= 2 && n == y.len());
-        rank_into(x, &mut self.order, &mut self.x_ranks);
-        let median = (x[self.order[(n - 1) / 2]] + x[self.order[n / 2]]) / 2.0;
-        rank_into(y, &mut self.order, &mut self.y_ranks);
+        if let Some(order) = preordered.signal {
+            self.workspace
+                .rank_subset(x, order.iter().copied(), positions, &mut self.x_ranks);
+        } else {
+            self.workspace.rank_into(x, &mut self.x_ranks);
+        }
+        let order = &self.workspace.order;
+        let median = (x[order[(n - 1) / 2]] + x[order[n / 2]]) / 2.0;
+        if let Some((_, order)) = preordered.returns {
+            self.workspace.rank_subset(
+                y,
+                order.iter().copied().map(usize::from),
+                positions,
+                &mut self.y_ranks,
+            );
+        } else {
+            self.workspace.rank_into(y, &mut self.y_ranks);
+        }
         (pearson(&self.x_ranks, &self.y_ranks), median)
     }
 }
@@ -167,9 +221,14 @@ pub(crate) struct IcWorkspace {
     y: Vec<f64>,
     deviations: Vec<f64>,
     ranks: RankCorrelation,
+    positions: Vec<u16>,
 }
 
 impl IcWorkspace {
+    pub(crate) fn sorter(&mut self) -> &mut qsuite_factor::RankSorter {
+        &mut self.ranks.workspace.sorter
+    }
+
     pub(crate) fn period(
         &mut self,
         sample: &Sample<'_>,
@@ -177,29 +236,50 @@ impl IcWorkspace {
         h: usize,
         obs: &Observation<'_>,
         alpha: &[f64],
+        orders: IcOrder<'_>,
     ) -> Option<IcPeriodRow> {
         let Self {
             x,
             y,
             deviations,
             ranks,
+            positions,
         } = self;
         x.clear();
         y.clear();
+        let indexed = orders.signal.is_some() || orders.returns.is_some();
+        if indexed {
+            debug_assert!(u16::try_from(alpha.len()).is_ok());
+            positions.clear();
+            positions.resize(alpha.len(), u16::MAX);
+        }
         for &i in &obs.members {
             let f = sample.limits[t][i];
             if f.up() || f.suspended() || f.delisted() {
                 continue;
             }
-            if let Some(v) = period_return(sample.price(t, i), sample.price(t + h, i)) {
-                x.push(alpha[i]);
-                y.push(v);
+            let v = if let Some((returns, _)) = orders.returns {
+                let v = returns[i];
+                if !v.is_finite() {
+                    continue;
+                }
+                v
+            } else {
+                let Some(v) = period_return(sample.price(t, i), sample.price(t + h, i)) else {
+                    continue;
+                };
+                v
+            };
+            if indexed {
+                positions[i] = x.len() as u16;
             }
+            x.push(alpha[i]);
+            y.push(v);
         }
         if x.len() < 10 {
             return None;
         }
-        let (rank_ic, mid) = ranks.correlation_and_x_median(x, y);
+        let (rank_ic, mid) = ranks.compute(x, y, orders, positions);
         deviations.clear();
         deviations.extend(x.iter().map(|v| (v - mid).abs()));
         let bound = 3.0 * 1.4826 * median(deviations);

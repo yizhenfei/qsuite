@@ -99,6 +99,7 @@ impl Shared {
 
 pub struct ComputePool {
     shared: Arc<Shared>,
+    pub(crate) reserved_bytes: Arc<AtomicUsize>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -107,6 +108,7 @@ impl ComputePool {
         assert!(threads > 0);
         let mut pool = Self {
             shared: Arc::default(),
+            reserved_bytes: Arc::default(),
             workers: Vec::with_capacity(threads),
         };
         for _ in 0..threads {

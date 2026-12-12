@@ -1,9 +1,9 @@
 use crate::*;
 use qsuite_data_engine::{DataEngine, DataView};
 use qsuite_eval::{
-    BatchPoolStats, ComputePool, DedupPanelCache, EvalConfig, EvalContext, FactorEvalReport,
-    FactorEvalRunTiming, FactorFingerprint, FingerprintConfig, NeutralizedPanel, PrepareStats,
-    coarse_screen, default_compute_threads, exact_rank_corr,
+    BatchPoolStats, ComputePool, DedupPanelCache, EvalBatch, EvalConfig, EvalContext,
+    FactorEvalReport, FactorEvalRunTiming, FactorFingerprint, FingerprintConfig, NeutralizedPanel,
+    PrepareStats, coarse_screen, default_compute_threads, exact_rank_corr,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
@@ -77,6 +77,16 @@ pub struct EvalBreakdownPerf {
     pub probe_variants: usize,
     pub sign_flips: usize,
     pub expr_eval_cpu_ms: u64,
+    #[serde(default)]
+    pub shared_expr_hits: usize,
+    #[serde(default)]
+    pub shared_expr_builds: usize,
+    #[serde(default)]
+    pub batch_cache_peak_reserved_bytes: usize,
+    #[serde(default)]
+    pub forward_rows_built: usize,
+    #[serde(default)]
+    pub forward_rows_reused: usize,
     pub sample_build_cpu_ms: u64,
     pub simulate_cpu_ms: u64,
     #[serde(default)]
@@ -230,6 +240,7 @@ struct EvalPerfAcc {
     probe_variants: usize,
     probe_wall_ms: u64,
     probe_busy_sum_ms: u64,
+    peak_reserved_bytes: usize,
 }
 
 impl EvalPerfAcc {
@@ -262,6 +273,7 @@ impl EvalPerfAcc {
         );
         perf.probe_wall_ms = self.probe_wall_ms;
         perf.probe_busy_sum_ms = self.probe_busy_sum_ms;
+        perf.batch_cache_peak_reserved_bytes = self.peak_reserved_bytes;
         perf
     }
 }
@@ -309,7 +321,11 @@ impl EvalBreakdownPerf {
             let (mut expr_us, mut sim_us) = (0, 0);
             for run in std::iter::once(candidate.initial).chain(candidate.flipped) {
                 expr_us += run.expr_eval.total_us;
+                result.shared_expr_hits += run.expr_eval.shared_hits;
+                result.shared_expr_builds += run.expr_eval.shared_builds;
                 sim_us += run.simulate.total_us;
+                result.forward_rows_built += run.simulate.forward_rows_built;
+                result.forward_rows_reused += run.simulate.forward_rows_reused;
                 weights += run.simulate.weights_and_neutralize_us;
                 ic += run.simulate.ic_us;
                 portfolio += run.simulate.portfolio_exec_us;
@@ -1189,11 +1205,13 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     fn evaluate_candidate(
-        pending: &mut PendingCandidate, ctx: &EvalContext, eval: &EvalConfig, fp: &FingerprintConfig,
+        pending: &mut PendingCandidate, batch: &EvalBatch, fp: &FingerprintConfig,
         quality_gate: &QualityGateConfig, universe_avg: f64, timing: &mut CandidateTiming,
     ) -> Result<QualityEvaluation, LlmError> {
+        let ctx = batch.context();
+        let eval = batch.config();
         let (mut report, mut signal, initial) =
-            ctx.evaluate_with_signal_and_timing(&pending.spec, eval)?;
+            batch.evaluate_with_signal_and_timing(&pending.spec)?;
         timing.initial = initial;
         pending.raw_rank_ic_mean = report.rank_ic.mean;
         if should_flip_sign(&report, quality_gate) {
@@ -1205,7 +1223,7 @@ impl<'a> MineOrchestrator<'a> {
             for value in &mut signal {
                 *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
             }
-            let (flipped, run) = ctx.evaluate_signal_for_spec_with_timing(&pending.spec, &signal, eval)?;
+            let (flipped, run) = batch.evaluate_signal_for_spec_with_timing(&pending.spec, &signal)?;
             report = flipped;
             timing.flipped = Some(run);
         }
@@ -1536,7 +1554,7 @@ impl MineOrchestrator<'_> {
                 expected: EvalContext(&ctx).fingerprint_dimensions(&session.fp),
             });
             let (results, stats) =
-                session.evaluate_pending(ctx, jobs, quality, self.stop_flag.clone());
+                session.evaluate_pending(ctx, jobs, quality, self.stop_flag.clone(), true);
             let mut timings = Vec::with_capacity(results.len());
             for ((index, window), pending, mut timing) in results {
                 timing.probe_window = Some(window);
@@ -1589,7 +1607,7 @@ impl MiningSession<'_> {
                 jobs.push((pos, *index + offset, pending));
             }
         }
-        let (results, stats) = self.evaluate_pending(view, jobs, quality_gate, stop);
+        let (results, stats) = self.evaluate_pending(view, jobs, quality_gate, stop, false);
         let timings = results
             .into_iter()
             .map(|(pos, pending, timing)| {
@@ -1602,14 +1620,24 @@ impl MiningSession<'_> {
     }
 
     fn evaluate_pending<K: Send + 'static>(
-        &self,
+        &mut self,
         view: Arc<DataView>,
         jobs: Vec<(K, usize, Box<PendingCandidate>)>,
         quality_gate: &QualityGateConfig,
         stop: Arc<AtomicBool>,
+        probe: bool,
     ) -> EvaluatedBatch<K> {
         let universe_avg = EvalContext(&view).avg_universe_size();
-        let (eval, fp, quality_gate) = (self.eval.clone(), self.fp.clone(), quality_gate.clone());
+        let mut batch = EvalBatch::new(self.pool, view, self.eval.clone(), jobs.len());
+        if probe && jobs.len() >= 2 {
+            batch = batch.with_shared_expressions(jobs.iter().map(|(_, _, p)| &p.checked));
+        }
+        self.perf.eval.peak_reserved_bytes = self
+            .perf
+            .eval
+            .peak_reserved_bytes
+            .max(batch.reserved_bytes());
+        let (fp, quality_gate) = (self.fp.clone(), quality_gate.clone());
         self.pool
             .evaluate(jobs, move |(pos, candidate_index, mut pending)| {
                 let start = Instant::now();
@@ -1620,8 +1648,7 @@ impl MiningSession<'_> {
                 if !stop.load(Ordering::Relaxed) {
                     pending.evaluation = Some(MineOrchestrator::evaluate_candidate(
                         &mut pending,
-                        &EvalContext(&view),
-                        &eval,
+                        &batch,
                         &fp,
                         &quality_gate,
                         universe_avg,

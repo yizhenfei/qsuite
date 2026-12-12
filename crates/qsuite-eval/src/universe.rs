@@ -232,7 +232,7 @@ impl<'a> EvalContext<'a> {
         Ok((output.values, timing.into()))
     }
 
-    fn check_warmup(&self, warmup_days: usize) -> Result<(), EvalError> {
+    pub(crate) fn check_warmup(&self, warmup_days: usize) -> Result<(), EvalError> {
         if warmup_days > self.max_warmup_days {
             return Err(EvalError::InvalidConfig(format!(
                 "factor warmup of {warmup_days} days exceeds context maximum of {} days",

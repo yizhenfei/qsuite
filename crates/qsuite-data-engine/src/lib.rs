@@ -150,6 +150,12 @@ pub struct DataView {
     pub min_list_days: i32,
 }
 
+impl qsuite_factor::FactorInputs for DataView {
+    fn factor_inputs(&self) -> (&MarketPanel, &UniverseMask) {
+        (&self.panel, &self.mask)
+    }
+}
+
 impl DataView {
     pub fn last_prepare_stats(&self) -> &PrepareStats {
         &self.prepare_stats

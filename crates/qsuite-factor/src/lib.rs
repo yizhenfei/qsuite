@@ -8,6 +8,10 @@ mod error;
 mod ops;
 mod panel;
 mod parser;
+mod rank;
+pub use rank::RankSorter;
+mod shared;
+pub use shared::{FactorInputs, SharedExpressions};
 mod spec;
 #[cfg(test)]
 mod tests;

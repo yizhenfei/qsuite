@@ -1230,3 +1230,46 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
     let r2 = rounds2[1].data_engine.as_ref().unwrap();
     assert_eq!((r2.grid_rebuilds, r2.sim_rebuilds), (0, 0));
 }
+
+#[test]
+fn probe_batch_reuses_immutable_columns_and_return_order() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("probe-shared.db"));
+    let raw = format!("{CONFIG}\n[window_probe]\nenabled=true\ngrid=[1,2,3]\n")
+        .replace("max_rounds = 2", "max_rounds = 1")
+        .replace("min_rank_ic_mean = 0.1", "min_rank_ic_mean = 0.0")
+        .replace("min_fitness = -100.0", "min_fitness = 100000.0");
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        MineConfig::parse_toml(&raw).unwrap(),
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let provider = MockProvider::new([json!({"candidates":[candidate(
+        "[params]\nwin=1\n[steps]\noutput='ts_mean(cs_rank(volume),win)'",&[]
+    )]})]);
+    let mut rounds = Vec::new();
+    miner
+        .run(
+            &provider,
+            None,
+            Some(&mut |r| rounds.push(r.timing.clone())),
+        )
+        .unwrap();
+    let e = rounds[0].eval_breakdown.as_ref().unwrap();
+    assert_eq!((e.evaluated_candidates, e.probe_variants), (1, 2));
+    assert_eq!((e.shared_expr_builds, e.shared_expr_hits), (1, 1));
+    assert!(e.batch_cache_peak_reserved_bytes > 0);
+    assert!(e.forward_rows_built > 0);
+    assert_eq!(e.forward_rows_built, e.forward_rows_reused);
+    assert_eq!(
+        e.top_ops.iter().find(|o| o.op == "CsRank").unwrap().calls,
+        2
+    );
+    assert_eq!(
+        e.top_ops.iter().find(|o| o.op == "TsMean").unwrap().calls,
+        3
+    );
+}

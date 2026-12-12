@@ -222,6 +222,9 @@ fn quintiles_match_sorted_buckets_and_restricted_positions_bitwise() {
     let date = "2024-04-08".parse().unwrap();
     let groups = vec![0; width];
     let mut state = Quintiles::new(width);
+    let mut shared = Quintiles::new(width);
+    let mut sorter = qsuite_factor::RankSorter::default();
+    let mut shared_series = std::array::from_fn(|_| Vec::new());
     let mut series = std::array::from_fn(|_| Vec::new());
     let mut expected = vec![vec![0.0; width]; 5];
     let book = 1_000_003.0;
@@ -250,6 +253,11 @@ fn quintiles_match_sorted_buckets_and_restricted_positions_bitwise() {
             groups: &groups,
         };
         state.update(&mut series, &obs, &signal, &limits, &excess, book);
+        shared.prepare_order(&obs.members, &signal, &mut sorter);
+        shared.update(&mut shared_series, &obs, &signal, &limits, &excess, book);
+        for q in 0..5 {
+            assert_eq!(shared_series[q][t].to_bits(), series[q][t].to_bits());
+        }
         let mut order = obs.members.clone();
         order.sort_by(|&a, &b| signal[b].partial_cmp(&signal[a]).unwrap().then(a.cmp(&b)));
         for (q, positions) in expected.iter_mut().enumerate() {
@@ -317,4 +325,98 @@ fn group_means_preserve_member_order_caps_and_empty_groups() {
     assert_eq!(means.get(65534), None);
     assert_eq!(means.get(MISSING_GROUP), None);
     assert_eq!(means.get(7), Some(-1.0));
+}
+
+#[test]
+fn shared_returns_match_recomputed_ic_and_portfolio_for_each_effective_sample() {
+    use crate::forward::ForwardReturns;
+    const N: usize = 721;
+    let groups: Vec<_> = (0..N).map(|i| (i % 13) as u16).collect();
+    let signals: Vec<Vec<_>> = (0..3)
+        .map(|t| {
+            (0..N)
+                .map(|i| {
+                    if i % 7 == t {
+                        -0.0
+                    } else {
+                        ((i * 17 + t * 7) % 31) as f64 - 15.
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let prices: Vec<_> = (0..4)
+        .map(|day| {
+            (0..N)
+                .map(|i| match (i + day) % 53 {
+                    0 => f64::NAN,
+                    1 => 0.,
+                    2 => -2.,
+                    3 => f64::INFINITY,
+                    _ => 100.0 + ((i % 19) * day) as f64,
+                })
+                .collect()
+        })
+        .collect();
+    let history: Vec<_> = (0..N)
+        .map(|i| (i % 5 == 0).then_some((i % 10, 1 + i % 3)))
+        .collect();
+    let mut data = sample(&signals, prices, &groups);
+    data.initial_price_history = &history;
+    for (t, row) in data.limits.to_mut().iter_mut().enumerate() {
+        for (i, r) in row.iter_mut().enumerate() {
+            let code = (i + t) % 39;
+            *r = Restrictions::from_flags(code == 1, code == 2, code == 3, code == 4);
+        }
+    }
+    for horizon in [1, 2, 3] {
+        let returns = ForwardReturns::new(4, N, horizon, &history).unwrap();
+        let mut cfg = config(&data);
+        cfg.ic_horizon = horizon;
+        for (load, period) in [(20, 2), (0, 3), (4, 17), (2, 1), (0, 1000), (20, 7)] {
+            data.load_row = load;
+            for (t, obs) in data.observations.iter_mut().enumerate() {
+                obs.members = (0..N).filter(|i| (i + t) % period != 0).collect();
+            }
+            for mode in [NeutralizeMode::Sector, NeutralizeMode::None] {
+                let expected = simulate(&data, &cfg, mode);
+                let actual = simulate_with_timing(&data, &cfg, mode, Some(&returns)).0;
+                assert_eq!(actual.ic.len(), expected.ic.len());
+                for (a, e) in actual.ic.iter().zip(&expected.ic) {
+                    assert_eq!(a.sample_count, e.sample_count);
+                    assert_eq!(a.rank_ic.to_bits(), e.rank_ic.to_bits());
+                    assert_eq!(a.ic.to_bits(), e.ic.to_bits());
+                }
+                for (a, e) in actual.daily.iter().zip(&expected.daily) {
+                    assert_eq!(a.excess_pnl.to_bits(), e.excess_pnl.to_bits());
+                    assert_eq!(a.raw_pnl.to_bits(), e.raw_pnl.to_bits());
+                }
+                for (a, e) in actual
+                    .quantiles
+                    .iter()
+                    .flatten()
+                    .zip(expected.quantiles.iter().flatten())
+                {
+                    assert_eq!(a.to_bits(), e.to_bits());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_returns_reject_oversize_or_empty_tables() {
+    use crate::forward::ForwardReturns;
+    for (days, cols, horizon) in [
+        (1, 25, 1),
+        (20, 0, 1),
+        (7, 400, 7),
+        (2, 65536, 1),
+        (usize::MAX, 256, 1),
+        (10000, 6000, 1),
+        (5, 200, 0),
+    ] {
+        assert!(ForwardReturns::new(days, cols, horizon, &[]).is_none());
+    }
+    assert!(ForwardReturns::new(1212, 5568, 1, &[]).is_some());
 }

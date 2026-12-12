@@ -45,7 +45,7 @@ impl fmt::Display for FloatBits {
 }
 
 /// Typed scalar parameter value from `[params]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ParamValue {
     Int(i64),
     Float(FloatBits),

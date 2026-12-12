@@ -78,6 +78,7 @@ fn median(values: &mut [f64]) -> f64 {
 
 #[derive(Default)]
 pub(crate) struct CrossScratch {
+    sorter: crate::RankSorter,
     valid: Vec<usize>,
     values: Vec<f64>,
     totals: Vec<(f64, usize)>,
@@ -98,7 +99,7 @@ impl CrossScratch {
         }
         match op {
             Op::CsRank => {
-                valid.sort_unstable_by(|&i, &j| input[i].total_cmp(&input[j]));
+                self.sorter.sort(input, valid);
                 let mut start = 0;
                 while start < n {
                     let mut end = start + 1;
