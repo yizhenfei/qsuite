@@ -261,8 +261,8 @@ fn concurrent_readers_and_stores_share_one_database() {
                             config_toml: Some("[llm]".into()),
                             config_path: None,
                             extra_prompt: None,
+                            model_id: 1,
                             cost_policy: CostPolicy {
-                                pricing_model: "deepseek-flash".into(),
                                 max_cost_per_factor: Decimal::ONE,
                                 window_secs: 3600,
                                 max_total_cost: None,

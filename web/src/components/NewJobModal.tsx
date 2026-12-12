@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { Job } from '../api/types';
+import { ModelOptions } from './LlmOptions';
+import type { Job, LlmModel } from '../api/types';
 import { Dialog, ErrorText, currencySymbol, decimalInput, errorMessage, useQuery } from './ui';
 
 type ConfigMode = 'ui' | 'toml';
@@ -10,6 +11,7 @@ interface MiningFormState {
   extraPrompt: string;
   batchSize: string;
   temperature: string;
+  reasoningEffort: string;
   universe: string;
   neutralize: string;
   execPrice: string;
@@ -31,12 +33,11 @@ interface MiningFormState {
   icHorizon: string;
 }
 
-const DEFAULT_ENDPOINT = 'https://api.deepseek.com/v1';
-
 const DEFAULTS: MiningFormState = {
   extraPrompt: '',
   batchSize: '6',
   temperature: '0.7',
+  reasoningEffort: '',
   universe: 'all-stock',
   neutralize: 'sector',
   execPrice: 'open',
@@ -87,11 +88,15 @@ function differs(current: string, baseline: string) {
   return Number.isFinite(a) && Number.isFinite(b) ? a !== b : current.trim() !== baseline.trim();
 }
 
-function buildTomlFromForm(form: MiningFormState) {
+function buildTomlFromForm(form: MiningFormState, model?: LlmModel) {
   const lines = ['[llm]'];
-  lines.push(`endpoint = ${escapeTomlString(DEFAULT_ENDPOINT)}`);
   lines.push(`batch_size = ${num(form.batchSize)}`);
-  if (differs(form.temperature, DEFAULTS.temperature)) lines.push(`temperature = ${num(form.temperature)}`);
+  if (model?.supports_temperature && form.temperature.trim() && differs(form.temperature, DEFAULTS.temperature)) {
+    lines.push(`temperature = ${num(form.temperature)}`);
+  }
+  if (form.reasoningEffort && model?.reasoning_efforts.includes(form.reasoningEffort)) {
+    lines.push(`reasoning_effort = ${escapeTomlString(form.reasoningEffort)}`);
+  }
   const prompt = form.extraPrompt.trim();
   if (prompt) lines.push(`extra_prompt = ${escapeTomlString(prompt)}`);
 
@@ -133,7 +138,7 @@ function estimateWaveTokens(maxRounds: number): number {
   return Math.ceil(estimated / 10000) * 10000;
 }
 
-function validateForm(form: MiningFormState): string | undefined {
+function validateForm(form: MiningFormState, model: LlmModel): string | undefined {
   const intPositive = (raw: string, label: string) => {
     const value = num(raw);
     return Number.isInteger(value) && value > 0 ? undefined : `${label}须为正整数`;
@@ -153,7 +158,7 @@ function validateForm(form: MiningFormState): string | undefined {
   if (form.endDate.trim() && form.endDate < form.startDate) return '结束日期不能早于开始日期';
   return (
     intRange(form.batchSize, 1, 64, '每轮生成因子数')
-    ?? floatRange(form.temperature, 0, 2, '采样温度')
+    ?? (model.supports_temperature && form.temperature.trim() ? floatRange(form.temperature, 0, 2, '采样温度') : undefined)
     ?? finiteNum(form.minIr, '最低 IR')
     ?? finiteNum(form.minFitness, '最低 Fitness')
     ?? floatRange(form.minRankIc, 0, 1, '最低 RankIC')
@@ -170,22 +175,25 @@ function validateForm(form: MiningFormState): string | undefined {
 }
 
 export default function NewJobModal({ onClose, onCreated }: { onClose: () => void; onCreated: (job: Job) => void }) {
+  const providers = useQuery(api.providers);
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
-  const [chosenModel, setChosenModel] = useState<string>();
+  const [chosenModel, setChosenModel] = useState<number>();
   const [maxCost, setMaxCost] = useState('5.00');
   const [minutes, setMinutes] = useState('60');
   const [total, setTotal] = useState('');
   const [mode, setMode] = useState<ConfigMode>('ui');
   const [form, setForm] = useState<MiningFormState>(DEFAULTS);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [toml, setToml] = useState(() => buildTomlFromForm(DEFAULTS));
-  const [tomlDirty, setTomlDirty] = useState(false);
+  const [manualToml, setManualToml] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
-  const model = chosenModel ?? models.data?.find((item) => item.model === 'deepseek-flash')?.model ?? models.data?.[0]?.model ?? '';
-  const currency = models.data?.find((item) => item.model === model)?.currency;
+  const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
+  const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
+  const currency = selectedModel?.schedule.currency;
+  const generatedToml = buildTomlFromForm(form, selectedModel);
+  const toml = manualToml ?? generatedToml;
   const units = currency ? ` (${currencySymbol(currency).trim()})` : '';
   const modifiedAdvancedCount = ADVANCED_KEYS.filter((key) => {
     const current = form[key];
@@ -207,9 +215,6 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
 
   function switchMode(next: ConfigMode) {
     if (next === mode) return;
-    if (next === 'toml' && !tomlDirty) {
-      setToml(buildTomlFromForm(form));
-    }
     setMode(next);
     setError(undefined);
   }
@@ -223,8 +228,7 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
 
   function resetAll() {
     setForm(DEFAULTS);
-    setToml(buildTomlFromForm(DEFAULTS));
-    setTomlDirty(false);
+    setManualToml(undefined);
     setError(undefined);
   }
 
@@ -232,7 +236,7 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
     event.preventDefault();
     setError(undefined);
     const windowSecs = Number(minutes) * 60;
-    if (!model) return setError('请选择计价模型');
+    if (!selectedModel) return setError('请选择计价模型');
     if (!decimalInput(maxCost, true) || (total.trim() && !decimalInput(total, true))) {
       return setError('费用上限须为大于零的十进制金额');
     }
@@ -242,9 +246,9 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
 
     let configToml: string;
     if (mode === 'ui') {
-      const validationError = validateForm(form);
+      const validationError = validateForm(form, selectedModel);
       if (validationError) return setError(validationError);
-      configToml = buildTomlFromForm(form);
+      configToml = generatedToml;
     } else {
       if (!toml.trim()) return setError('请输入 TOML 配置');
       configToml = toml;
@@ -253,10 +257,10 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
     setBusy(true);
     try {
       const job = await api.submitJob({
-        title: title.trim() || undefined,
+        title: title.trim() || selectedModel.display_name,
+        model_id: selectedModel.id,
         config_toml: configToml,
         cost_policy: {
-          pricing_model: model,
           max_cost_per_factor: maxCost.trim(),
           window_secs: windowSecs,
           max_total_cost: total.trim() || undefined,
@@ -290,13 +294,20 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
               <input value={title} onChange={(event) => setTitle(event.target.value)} />
             </label>
             <label>选择模型 *
-              <select className="mono" required value={model} disabled={!models.data?.length}
-                onChange={(event) => setChosenModel(event.target.value)}>
+              <select className="mono" required value={selectedModel?.id ?? ''} disabled={!models.data?.length}
+                onChange={(event) => {
+                  setChosenModel(Number(event.target.value));
+                  patchForm('reasoningEffort', '');
+                }}>
                 {!models.data?.length && <option value="">{models.loading ? '正在加载模型…' : '暂无可选模型'}</option>}
-                {models.data?.map((item) => <option key={item.model} value={item.model}>{item.model}</option>)}
+                <ModelOptions models={models.data} providers={providers.data} />
               </select>
             </label>
           </div>
+          {provider?.api_key_configured === false && (
+            <p className="amber">{provider.name} 尚未配置 API Key，请在 qsuited.toml 的 [llm.api_keys] 中配置。</p>
+          )}
+          <ErrorText message={providers.error} retry={providers.retry} />
           <ErrorText message={models.error && `模型报价 · ${models.error}`} retry={models.retry} />
           <div className="field-grid three">
             <label>单因子上限{units}
@@ -341,10 +352,16 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
                     <input className="mono" type="number" min={1} max={64} step={1} value={form.batchSize}
                       onChange={(event) => patchForm('batchSize', event.target.value)} />
                   </label>
-                  <label>采样温度
+                  {selectedModel?.supports_temperature && <label>采样温度
                     <input className="mono" type="number" min={0} max={2} step={0.1} value={form.temperature}
                       onChange={(event) => patchForm('temperature', event.target.value)} />
-                  </label>
+                  </label>}
+                  {!!selectedModel?.reasoning_efforts.length && <label>Reasoning Effort
+                    <select value={form.reasoningEffort} onChange={(event) => patchForm('reasoningEffort', event.target.value)}>
+                      <option value="">默认（不指定）</option>
+                      {selectedModel.reasoning_efforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+                    </select>
+                  </label>}
                 </div>
               </section>
 
@@ -488,17 +505,14 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
           ) : (
             <div className="config-input">
               <div className="config-heading">
-                <label htmlFor="mining-toml">完整 TOML 配置（模型以上方选择为准，无需写 model）</label>
-                <button type="button" className="text-button blue" onClick={() => {
-                  setToml(buildTomlFromForm(form));
-                  setTomlDirty(false);
-                }}>从当前表单重新生成</button>
+                <label htmlFor="mining-toml">完整 TOML 配置（模型以上方选择为准，无需写 endpoint 和 model）</label>
+                <button type="button" className="text-button blue" onClick={() => setManualToml(undefined)}>从当前表单重新生成</button>
               </div>
-              {tomlDirty && (
+              {manualToml !== undefined && (
                 <p className="toml-notice amber">已手动编辑 TOML；提交时将按下方配置原样下发。</p>
               )}
               <textarea id="mining-toml" className="mono" required rows={14} spellCheck={false}
-                value={toml} onChange={(event) => { setToml(event.target.value); setTomlDirty(true); }} />
+                value={toml} onChange={(event) => setManualToml(event.target.value)} />
             </div>
           )}
 
@@ -506,7 +520,7 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
         </div>
         <footer className="dialog-footer">
           <button type="button" className="button muted" onClick={onClose} disabled={busy}>取消</button>
-          <button type="submit" className="button primary" disabled={busy || !model}>{busy ? '提交中…' : '提交入队'}</button>
+          <button type="submit" className="button primary" disabled={busy || !selectedModel}>{busy ? '提交中…' : '提交入队'}</button>
         </footer>
       </form>
     </Dialog>

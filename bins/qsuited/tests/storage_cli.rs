@@ -292,6 +292,15 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
             .exists([])
             .unwrap()
     );
+    assert_eq!(
+        value::<i64>(
+            &db,
+            "SELECT count(*) FROM jobs j JOIN llm_models m ON m.id=j.model_id
+             JOIN pricing_sources s ON s.id=m.pricing_source_id
+             WHERE m.api_model=j.pricing_model AND m.provider_id=s.provider_id AND s.provider_id='deepseek'"
+        ),
+        2
+    );
     for (table, expected) in [
         ("factors", 3),
         ("factor_parents", 1),
@@ -307,7 +316,8 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
         ("jobs", 2),
         ("mining_round_metrics", 1),
         ("pricing_sources", 1),
-        ("model_pricing", 1),
+        ("llm_models", 1),
+        ("llm_providers", 1),
         ("maintenance_events", 1),
         ("settings", 2),
     ] {
@@ -524,7 +534,7 @@ fn migrates_market_and_research_without_scheduler_state() {
         "jobs",
         "mining_round_metrics",
         "pricing_sources",
-        "model_pricing",
+        "llm_models",
         "maintenance_events",
         "settings",
     ] {

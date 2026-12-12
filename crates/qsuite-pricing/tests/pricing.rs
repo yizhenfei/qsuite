@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{
     ModelPriceSchedule, PriceRates, TimeWindow, Weekday, calculate_cost,
-    default_deepseek_schedules, diff_schedules, parse_pricing_with_llm, scrape::strip_html,
-    select_rates,
+    default_deepseek_schedules, diff_schedules, parse_pricing_with_known_models,
+    scrape::strip_html, select_rates,
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -130,6 +130,7 @@ impl LlmProvider for MockProvider {
         assert!(system.contains("exact decimal strings"));
         assert!(user.contains("https://pricing.example.test/"));
         assert!(user.contains("Flash | 0.02"));
+        assert!(user.contains("deepseek-flash (DeepSeek Flash)"));
         Ok(CompletionResponse {
             content: self.0.clone(),
             reasoning_content: None,
@@ -156,7 +157,12 @@ fn html_preserves_table_rows_and_mock_llm_validates_fenced_json() {
     let schedules = default_deepseek_schedules();
     let provider = MockProvider(format!("```json\n{}\n```", json!({"schedules": schedules})));
     let parse = |provider: &MockProvider| {
-        parse_pricing_with_llm(provider, &text, "https://pricing.example.test/")
+        parse_pricing_with_known_models(
+            provider,
+            &text,
+            "https://pricing.example.test/",
+            &["deepseek-flash (DeepSeek Flash)".into()],
+        )
     };
     assert_eq!(parse(&provider).unwrap(), schedules);
 

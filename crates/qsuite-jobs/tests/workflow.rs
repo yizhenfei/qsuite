@@ -6,7 +6,7 @@ use qsuite_jobs::{
     PricingSourceInput, Store, SubmitMiningJobRequest, maintain_job_logs,
 };
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
-use qsuite_pricing::{ModelPriceSchedule, ParserLlmConfig, default_deepseek_schedules};
+use qsuite_pricing::{ModelPriceSchedule, default_deepseek_schedules};
 use qsuite_storage::{StorageSettings, config, sqlite};
 use rusqlite::{Connection, params};
 use rust_decimal::Decimal;
@@ -53,14 +53,14 @@ fn fixture(script: &str) -> (TempDir, JobsConfig) {
     let path = dir.path().join("qsuited.toml");
     fs::write(
         &path,
-        "[paths]\nhome_dir = 'home'\nmarket_dir = 'shared'\nmarket_read_only = true",
+        format!("[paths]\nhome_dir = 'home'\nmarket_dir = 'shared'\nmarket_read_only = true\n[llm.api_keys]\ndeepseek='{CLI_KEY}'\nother='other-secret-4567'"),
     )
     .unwrap();
     let layout = config::resolve(Some(path)).unwrap();
     let config = JobsConfig {
         qfactor_bin: binary,
         cancel_grace_secs: 1,
-        default_llm_api_key: Some(CLI_KEY.into()),
+
         ..JobsConfig::new(layout)
     };
     (dir, config)
@@ -72,8 +72,8 @@ fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMining
         config_toml: Some(CONFIG.into()),
         config_path: None,
         extra_prompt: None,
+        model_id: 1,
         cost_policy: CostPolicy {
-            pricing_model: "deepseek-flash".into(),
             max_cost_per_factor: Decimal::ONE,
             window_secs,
             max_total_cost: max_total_cost.map(Decimal::from),
@@ -149,7 +149,7 @@ fn file_submissions_keep_an_independent_config_snapshot() {
     fs::remove_file(source).unwrap();
 
     let snapshot = fs::read_to_string(&job.config_toml_path).unwrap();
-    assert!(snapshot.contains("model = \"deepseek-flash\""));
+    assert!(!snapshot.contains("model ="));
     assert!(snapshot.contains("extra_prompt = \"优先探索成交量结构因子\""));
     let public = manager.public_mining_config(&job).unwrap();
     assert!(public.contains("api_key = \"***\""));
@@ -171,7 +171,7 @@ fn submission_reuses_job_id_with_an_orphan_snapshot() {
     assert_eq!(job.id, 1);
     assert_eq!(job.config_toml_path, snapshot_path);
     let snapshot = fs::read_to_string(snapshot_path).unwrap();
-    assert!(snapshot.contains("model = \"deepseek-flash\""));
+    assert!(!snapshot.contains("model ="));
     assert!(!snapshot.contains("orphaned snapshot"));
     assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
 }
@@ -270,6 +270,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 5, "factor_lgbm_specs"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
+                ("jobs", 3, "llm_providers_and_models"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -582,24 +583,28 @@ fn storage_alert_migration_preserves_pricing_and_deduplicates_pending_alerts() {
 }
 
 #[tokio::test]
-async fn pricing_parser_settings_live_in_memory() {
-    let (_dir, mut config) = fixture("exit 1");
-    config.pricing_parser_llm = Some(ParserLlmConfig {
-        endpoint: "https://example.test/v1".into(),
-        model: "test-parser".into(),
-        api_key: "parser-test-secret".into(),
-    });
+async fn pricing_parser_setting_persists_without_credentials() {
+    let (_dir, config) = fixture("exit 1");
     let manager = JobManager::new(config.clone()).unwrap();
-    assert_eq!(manager.pricing_parser_llm().unwrap().model, "test-parser");
-    let db = Connection::open(manager.layout().db_path()).unwrap();
-    let settings: u64 = db
-        .query_row("SELECT count(*) FROM settings", [], |row| row.get(0))
+    manager
+        .store()
+        .set_pricing_parser_model_id(Some(1))
         .unwrap();
-    assert_eq!(settings, 0);
-
-    config.pricing_parser_llm = None;
+    drop(manager);
     let restarted = JobManager::new(config).unwrap();
-    assert!(restarted.pricing_parser_llm().is_none());
+    assert_eq!(
+        restarted.store().get_pricing_parser_model_id().unwrap(),
+        Some(1)
+    );
+    assert!(restarted.store().delete_model(1).is_err());
+    fs::write(
+        restarted.layout().config_path.as_ref().unwrap(),
+        "[llm.api_keys]",
+    )
+    .unwrap();
+    let error = restarted.sync_pricing_source(1).await.unwrap_err();
+    assert!(error.to_string().contains("missing pricing parser API key"));
+    restarted.store().set_pricing_parser_model_id(None).unwrap();
     let source = &restarted.store().list_sources().unwrap()[0];
     assert!(matches!(
         restarted.sync_pricing_source(source.id).await,
@@ -639,7 +644,7 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 --api-key) printf 'key: %s\n' "$2" >&2; shift ;;
-                --mine-config) grep -q 'model = "deepseek-flash"' "$2"; grep 'api_key' "$2" >&2; shift ;;
+                --mine-config) echo other-secret-4567; grep 'api_key' "$2" >&2; shift ;;
                 --model) [ "$2" = deepseek-flash ]; shift ;;
                 --config|--db|--data-root|--state-dir|--resume) exit 1 ;;
             esac
@@ -688,6 +693,7 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
     assert!(log.contains("\"--api-key\", \"***\""));
     assert!(log.contains("key: ***"));
     assert!(log.contains("api_key = \"***\""));
+    assert!(!log.contains("other-secret-4567"));
     assert!(!log.contains(CLI_KEY));
     assert!(!log.contains("inline-test-secret"));
     stop_scheduler(stop, worker).await;
@@ -915,26 +921,17 @@ fn pricing_checks_verify_supersede_approve_and_reject() {
         store.approve_event(first.id),
         Err(JobsError::Conflict(_))
     ));
-    assert_eq!(
-        store.get_model(&original[0].model).unwrap().schedule,
-        original[0]
-    );
+    assert_eq!(store.get_model(1).unwrap().schedule, original[0]);
     let approved = store.approve_event(second.id).unwrap();
     assert_eq!(approved.status, "approved");
     assert_eq!(store.pending_count().unwrap(), 0);
-    for schedule in &changed {
-        assert_eq!(
-            store.get_model(&schedule.model).unwrap().schedule,
-            *schedule
-        );
+    for (id, schedule) in (1..).zip(&changed) {
+        assert_eq!(store.get_model(id).unwrap().schedule, *schedule);
     }
 
     let pending = sync(&original);
     assert_eq!(store.reject_event(pending.id).unwrap().status, "rejected");
-    assert_eq!(
-        store.get_model(&changed[0].model).unwrap().schedule,
-        changed[0]
-    );
+    assert_eq!(store.get_model(1).unwrap().schedule, changed[0]);
 }
 
 #[test]
@@ -944,6 +941,7 @@ fn approval_rolls_back_when_a_later_model_conflicts_and_seeding_is_one_time() {
     let store = manager.store();
     let source = store
         .create_source(&PricingSourceInput {
+            provider_id: "deepseek".into(),
             name: "new".into(),
             url: "https://new.example.test/prices".into(),
             auto_sync_enabled: false,
@@ -966,22 +964,29 @@ fn approval_rolls_back_when_a_later_model_conflicts_and_seeding_is_one_time() {
         store.approve_event(pending.id),
         Err(JobsError::Conflict(_))
     ));
-    assert!(matches!(
-        store.get_model("new-model"),
-        Err(JobsError::NotFound(_))
-    ));
+    assert!(
+        !store
+            .list_models()
+            .unwrap()
+            .iter()
+            .any(|model| model.api_model == "new-model")
+    );
     assert_eq!(store.pending_count().unwrap(), 1);
     manager.cancel_job(job.id).unwrap();
     for source in store.list_sources().unwrap() {
         store.delete_source(source.id).unwrap();
     }
     for model in store.list_models().unwrap() {
-        store.delete_model(&model.schedule.model).unwrap();
+        if model.id == job.model_id {
+            assert!(store.delete_model(model.id).is_err());
+        } else {
+            store.delete_model(model.id).unwrap();
+        }
     }
     drop(manager);
     let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
     assert!(reopened.list_sources().unwrap().is_empty());
-    assert!(reopened.list_models().unwrap().is_empty());
+    assert_eq!(reopened.list_models().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1012,16 +1017,9 @@ async fn each_round_uses_current_pricing_and_the_local_cn_calendar() {
     let id = submit(&manager, 3600, Some(14)).id;
     let (stop, worker) = scheduler(&manager);
     wait_for(&manager, id, |job| job.total_rounds == 1).await;
-    let mut schedule = manager
-        .store()
-        .get_model("deepseek-flash")
-        .unwrap()
-        .schedule;
-    schedule.override_rules[0].rates.output_per_1m = Decimal::TEN;
-    manager
-        .store()
-        .update_model("deepseek-flash", &schedule)
-        .unwrap();
+    let mut input = manager.store().get_model(1).unwrap().input;
+    input.schedule.override_rules[0].rates.output_per_1m = Decimal::TEN;
+    manager.store().update_model(1, &input).unwrap();
     fs::write(dir.path().join("proceed"), "").unwrap();
     let job = terminal(&manager, id).await;
     assert_eq!(job.stop_reason.as_deref(), Some("total_cost_exceeded"));
@@ -1036,4 +1034,89 @@ async fn each_round_uses_current_pricing_and_the_local_cn_calendar() {
         ("off_peak", Decimal::new(4, 0))
     );
     stop_scheduler(stop, worker).await;
+}
+
+#[tokio::test]
+async fn provider_scoped_sync_and_wave_use_model_capabilities_and_rotated_key() {
+    let (dir, config) = fixture(
+        r#"
+        case " $* " in *" --no-temperature "*) ;; *) exit 2 ;; esac
+        case " $* " in *" --no-json-object "*) ;; *) exit 3 ;; esac
+        case " $* " in *" --endpoint https://other.test/v1 "*) ;; *) exit 4 ;; esac
+        case " $* " in *" --api-key rotated-key "*) ;; *) exit 5 ;; esac
+        start_run 50
+        round 1 1 1000000
+        wait_for_term
+    "#,
+    );
+    let manager = JobManager::new(config).unwrap();
+    let store = manager.store();
+    let mut provider = store.get_provider("deepseek").unwrap().input;
+    provider.id = "_bad".into();
+    assert!(matches!(
+        store.create_provider(&provider),
+        Err(JobsError::Invalid(_))
+    ));
+    provider.id = "other".into();
+    provider.endpoint = "https://other.test/v1".into();
+    store.create_provider(&provider).unwrap();
+    let original = store.get_model(1).unwrap();
+    let mut input = original.input.clone();
+    input.provider_id = "other".into();
+    assert!(matches!(
+        store.create_model(&input),
+        Err(JobsError::Invalid(_))
+    ));
+    let mut source = store.get_source(1).unwrap().input;
+    source.provider_id = "other".into();
+    let source = store.create_source(&source).unwrap();
+    input.pricing_source_id = Some(source.id);
+    input.display_name = "Other Flash".into();
+    input.supports_temperature = false;
+    input.supports_json_object = false;
+    input.reasoning_efforts = vec!["high".into(), " high ".into()];
+    let model = store.create_model(&input).unwrap();
+    assert_eq!(model.reasoning_efforts, ["high"]);
+    assert!(matches!(
+        store.create_model(&input),
+        Err(JobsError::Conflict(_))
+    ));
+    let mut schedules = default_deepseek_schedules();
+    schedules[0].currency = "USD".into();
+    let event = manager
+        .sync_pricing_source_with_fetcher(
+            source.id,
+            |_, _| Ok("stub pricing page".into()),
+            &MockProvider(&schedules),
+        )
+        .unwrap();
+    store.approve_event(event.id).unwrap();
+    assert_eq!(store.get_model(1).unwrap().schedule, original.schedule);
+    assert_eq!(store.get_model(model.id).unwrap().schedule, schedules[0]);
+    assert_eq!(store.list_models().unwrap().len(), 4);
+    let mut request = mining_request(3600, Some(1));
+    request.model_id = model.id;
+    request.config_toml = Some("[llm]\nreasoning_effort='low'".into());
+    assert!(matches!(
+        manager.submit_mining_job(request),
+        Err(JobsError::Invalid(_))
+    ));
+    let job = manager
+        .submit_mining_job(SubmitMiningJobRequest {
+            model_id: model.id,
+            config_toml: Some("[llm]\nreasoning_effort='high'".into()),
+            ..mining_request(3600, Some(1))
+        })
+        .unwrap();
+    assert_eq!(job.pricing_model, "Other Flash");
+    fs::write(
+        dir.path().join("qsuited.toml"),
+        "[llm.api_keys]\nother='rotated-key'",
+    )
+    .unwrap();
+    let (stop, worker) = scheduler(&manager);
+    let job = terminal(&manager, job.id).await;
+    stop_scheduler(stop, worker).await;
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(job.currency, "USD");
 }

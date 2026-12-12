@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -153,7 +154,6 @@ pub struct ConfigFile {
     pub binaries: BinariesConfig,
     pub llm: MiningLlmConfig,
     pub scheduler: SchedulerConfig,
-    pub pricing_parser_llm: Option<PricingParserConfig>,
 }
 
 #[derive(Clone, Eq, PartialEq, Deserialize)]
@@ -212,7 +212,7 @@ pub struct BinariesConfig {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MiningLlmConfig {
-    pub api_key: Option<String>,
+    pub api_keys: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -224,12 +224,18 @@ pub struct SchedulerConfig {
     pub seed_defaults: Option<bool>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PricingParserConfig {
-    pub endpoint: String,
-    pub model: String,
-    pub api_key: String,
+pub fn load_llm_api_keys(path: &Path) -> Result<BTreeMap<String, String>> {
+    let file =
+        open_config(path).map_err(|err| StorageError::io("open configuration", path, err))?;
+    Ok(read_config(file, path)?
+        .llm
+        .api_keys
+        .into_iter()
+        .filter_map(|(id, key)| {
+            let (id, key) = (id.trim(), key.trim());
+            (!id.is_empty() && !key.is_empty()).then(|| (id.to_owned(), key.to_owned()))
+        })
+        .collect())
 }
 
 pub struct ConfigLocation {
@@ -415,6 +421,33 @@ pub fn resolve_with_settings_lightgbm_and_factor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llm_keys_reload_and_reject_legacy_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qsuited.toml");
+        std::fs::write(
+            &path,
+            "[llm.api_keys]\n' deepseek ' = ' first '\nbedrock = '  '\n' ' = 'ignored'",
+        )
+        .unwrap();
+        assert_eq!(
+            load_llm_api_keys(&path).unwrap(),
+            BTreeMap::from([("deepseek".into(), "first".into())])
+        );
+        std::fs::write(&path, "[llm.api_keys]\nbedrock = 'second'").unwrap();
+        assert_eq!(
+            load_llm_api_keys(&path).unwrap(),
+            BTreeMap::from([("bedrock".into(), "second".into())])
+        );
+        for raw in [
+            "[llm]\napi_key = 'old'",
+            "[pricing_parser_llm]\nendpoint = 'url'\nmodel = 'm'\napi_key = 'old'",
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(load_llm_api_keys(&path).is_err());
+        }
+    }
 
     #[test]
     fn factor_eval_concurrency_resolves_and_rejects_zero() {

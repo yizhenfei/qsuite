@@ -242,8 +242,8 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 
 .pricing-cards { display: grid; grid-template-columns: calc((100% - 24px) / 3) minmax(0, 1fr); gap: 12px; }
 .parser-card { display: grid; align-content: start; gap: 10px; min-width: 0; padding: 14px; }
-.parser-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
-.parser-details dd { overflow-wrap: anywhere; }
+.llm-badge { display: inline-block; padding: 1px 6px; border-radius: 4px; background: var(--raised); font-size: 11px; font-weight: 500; white-space: nowrap; }
+.model-capabilities { display: flex; flex-wrap: wrap; gap: 4px; margin-block: 3px; }
 .panel-heading { justify-content: space-between; }
 .panel-heading.bordered { border-bottom: 1px solid var(--border); padding: 10px 16px; }
 .panel-heading h2, .source-name h3 { font-weight: 500; }
@@ -303,7 +303,6 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .field-grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .field-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .field-grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.field-grid.model-fields { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); }
 .form-stack label, .config-heading label { color: var(--muted); }
 input:not([type='checkbox']), select, textarea {
   width: 100%;
@@ -558,8 +557,6 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
   .source-meta { flex-direction: column; }
   .field-grid { gap: 8px; }
   .field-grid.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .dialog-wide .model-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .dialog-wide .model-fields > label:first-child { grid-column: 1 / -1; }
   .factor-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 360px) {

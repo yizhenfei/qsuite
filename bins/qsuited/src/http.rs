@@ -17,7 +17,7 @@ use qsuite_jobs::{
     CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, ServiceStatus,
     SubmitMiningJobRequest, maintenance::maintenance_timestamps,
 };
-use qsuite_pricing::ModelPriceSchedule;
+use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -46,16 +46,21 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/jobs/{id}/conversations", get(conversations))
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/logs", get(logs))
-        .route("/settings/pricing-parser", get(get_parser))
+        .route("/settings/pricing-parser", get(get_parser).put(set_parser))
+        .route("/llm/providers", get(list_providers).post(create_provider))
+        .route(
+            "/llm/providers/{id}",
+            axum::routing::put(update_provider).delete(delete_provider),
+        )
         .route("/pricing/sources", get(list_sources).post(create_source))
         .route(
             "/pricing/sources/{id}",
             get(get_source).put(update_source).delete(delete_source),
         )
         .route("/pricing/sources/{id}/sync", post(sync_source))
-        .route("/pricing/models", get(list_models).post(create_model))
+        .route("/llm/models", get(list_models).post(create_model))
         .route(
-            "/pricing/models/{model}",
+            "/llm/models/{id}",
             get(get_model).put(update_model).delete(delete_model),
         )
         .route("/maintenance/events", get(list_events))
@@ -513,6 +518,7 @@ struct LogQuery {
 #[serde(untagged)]
 enum SubmitBody {
     Nested {
+        model_id: i64,
         title: Option<String>,
         config_toml: Option<String>,
         config_path: Option<PathBuf>,
@@ -619,12 +625,14 @@ async fn submit_job(
 ) -> Result<impl IntoResponse, ApiError> {
     let req = match body {
         SubmitBody::Nested {
+            model_id,
             title,
             config_toml,
             config_path,
             extra_prompt,
             cost_policy,
         } => SubmitMiningJobRequest {
+            model_id,
             title,
             config_toml,
             config_path,
@@ -743,16 +751,60 @@ async fn logs(
     ))
 }
 
-async fn get_parser(State(manager): State<JobManager>) -> Json<Value> {
-    let masked = manager
-        .pricing_parser_llm()
-        .map(|settings| settings.masked());
-    Json(json!({
-        "configured": masked.is_some(),
-        "endpoint": masked.as_ref().map(|settings| &settings.endpoint),
-        "model": masked.as_ref().map(|settings| &settings.model),
-        "api_key_masked": masked.as_ref().map(|settings| &settings.api_key),
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ParserSetting {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    model_id: Option<i64>,
+}
+
+async fn get_parser(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(ParserSetting {
+        model_id: blocking(move || manager.store().get_pricing_parser_model_id()).await?,
     }))
+}
+
+async fn set_parser(
+    State(manager): State<JobManager>,
+    ApiJson(input): ApiJson<ParserSetting>,
+) -> Result<impl IntoResponse, ApiError> {
+    blocking(move || manager.store().set_pricing_parser_model_id(input.model_id)).await?;
+    Ok(Json(input))
+}
+
+async fn list_providers(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.list_providers_with_key_status()).await?,
+    ))
+}
+
+async fn create_provider(
+    State(manager): State<JobManager>,
+    ApiJson(input): ApiJson<LlmProviderInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok((
+        StatusCode::CREATED,
+        Json(blocking(move || manager.store().create_provider(&input)).await?),
+    ))
+}
+
+async fn update_provider(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(input): ApiJson<LlmProviderInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(
+        blocking(move || manager.store().update_provider(&id, &input)).await?,
+    ))
+}
+
+async fn delete_provider(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let deleted = id.clone();
+    blocking(move || manager.store().delete_provider(&id)).await?;
+    Ok(Json(json!({"id":deleted,"deleted":true})))
 }
 
 async fn list_sources(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
@@ -811,40 +863,37 @@ async fn list_models(State(manager): State<JobManager>) -> Result<impl IntoRespo
 
 async fn get_model(
     State(manager): State<JobManager>,
-    ApiPath(model): ApiPath<String>,
+    ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(
-        blocking(move || manager.store().get_model(&model)).await?,
-    ))
+    Ok(Json(blocking(move || manager.store().get_model(id)).await?))
 }
 
 async fn create_model(
     State(manager): State<JobManager>,
-    ApiJson(schedule): ApiJson<ModelPriceSchedule>,
+    ApiJson(input): ApiJson<LlmModelInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok((
         StatusCode::CREATED,
-        Json(blocking(move || manager.store().create_model(&schedule)).await?),
+        Json(blocking(move || manager.store().create_model(&input)).await?),
     ))
 }
 
 async fn update_model(
     State(manager): State<JobManager>,
-    ApiPath(model): ApiPath<String>,
-    ApiJson(schedule): ApiJson<ModelPriceSchedule>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(input): ApiJson<LlmModelInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(
-        blocking(move || manager.store().update_model(&model, &schedule)).await?,
+        blocking(move || manager.store().update_model(id, &input)).await?,
     ))
 }
 
 async fn delete_model(
     State(manager): State<JobManager>,
-    ApiPath(model): ApiPath<String>,
+    ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let deleted = model.clone();
-    blocking(move || manager.store().delete_model(&model)).await?;
-    Ok(Json(json!({"model": deleted, "deleted": true})))
+    blocking(move || manager.store().delete_model(id)).await?;
+    Ok(Json(json!({"id": id, "deleted": true})))
 }
 
 async fn list_events(

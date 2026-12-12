@@ -1,6 +1,5 @@
 use clap::Parser;
 use qsuite_jobs::JobsConfig;
-use qsuite_pricing::ParserLlmConfig;
 use qsuite_storage::{StorageError, config, config::AuthConfig};
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -40,12 +39,6 @@ impl Config {
         let layout = config::resolve_layout(location, file.paths)?;
         let mut jobs = JobsConfig::new(layout);
         jobs.storage = file.storage;
-        jobs.pricing_parser_llm = file.pricing_parser_llm.map(|parser| ParserLlmConfig {
-            endpoint: parser.endpoint,
-            model: parser.model,
-            api_key: parser.api_key,
-        });
-        jobs.default_llm_api_key = file.llm.api_key;
         jobs.qfactor_bin = file.binaries.qfactor.unwrap_or(jobs.qfactor_bin);
         jobs.max_concurrent_jobs = args
             .max_concurrent
@@ -102,7 +95,7 @@ mod tests {
             default.jobs.layout.config_source,
             Some(qsuite_storage::PathSource::Cli)
         );
-        assert!(default.jobs.pricing_parser_llm.is_none());
+        assert!(default.jobs.llm_api_keys.is_empty());
 
         let overridden = Config::load(Args::parse_from([
             "qsuited",
@@ -141,45 +134,5 @@ mod tests {
             let error = toml::from_str::<config::ConfigFile>(raw).err().unwrap();
             assert!(error.message().contains("unknown field"), "{raw}: {error}");
         }
-    }
-
-    #[test]
-    fn mining_key_does_not_configure_the_pricing_parser() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("qsuited.toml");
-        let load = || {
-            Config::load(Args::parse_from([
-                "qsuited",
-                "--config",
-                path.to_str().unwrap(),
-            ]))
-            .unwrap()
-        };
-
-        let mining = "[paths]\nhome_dir = 'home'\n[llm]\napi_key = 'mining-key'\n";
-        std::fs::write(&path, mining).unwrap();
-        let config = load();
-        assert_eq!(
-            config.jobs.default_llm_api_key.as_deref(),
-            Some("mining-key")
-        );
-        assert!(config.jobs.pricing_parser_llm.is_none());
-
-        std::fs::write(
-            &path,
-            format!(
-                "{mining}[pricing_parser_llm]\nendpoint = 'https://parser.example.test/v1'\nmodel = 'parser'\napi_key = 'parser-key'\n"
-            ),
-        )
-        .unwrap();
-        let config = load();
-        let parser = config.jobs.pricing_parser_llm.unwrap();
-        assert_eq!(parser.endpoint, "https://parser.example.test/v1");
-        assert_eq!(parser.model, "parser");
-        assert_eq!(parser.api_key, "parser-key");
-        assert_eq!(
-            config.jobs.default_llm_api_key.as_deref(),
-            Some("mining-key")
-        );
     }
 }

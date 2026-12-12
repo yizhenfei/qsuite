@@ -82,7 +82,7 @@ impl Sources {
         for (namespace, migrations) in [
             ("factor", FACTOR_MIGRATIONS),
             ("backtest", BACKTEST_MIGRATIONS),
-            ("jobs", JOBS_MIGRATIONS),
+            ("jobs", &JOBS_MIGRATIONS[..2]),
         ] {
             sqlite::migrate(conn, namespace, migrations)?;
         }
@@ -165,6 +165,7 @@ impl Sources {
         for (_, schema) in sources {
             conn.execute_batch(&format!("DETACH DATABASE {schema}"))?;
         }
+        sqlite::migrate(conn, "jobs", JOBS_MIGRATIONS)?;
         Ok(summary)
     }
 }

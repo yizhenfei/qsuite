@@ -36,6 +36,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "storage_alerts",
         sql: include_str!("storage_alerts.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 3,
+        name: "llm_providers_and_models",
+        sql: include_str!("llm_providers_and_models.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
@@ -126,7 +132,6 @@ fn default_window_secs() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CostPolicy {
-    pub pricing_model: String,
     #[serde(with = "rust_decimal::serde::str")]
     pub max_cost_per_factor: Decimal,
     #[serde(default = "default_window_secs")]
@@ -137,6 +142,7 @@ pub struct CostPolicy {
 
 #[derive(Deserialize)]
 pub struct SubmitMiningJobRequest {
+    pub model_id: i64,
     pub title: Option<String>,
     pub config_toml: Option<String>,
     pub config_path: Option<PathBuf>,
@@ -148,6 +154,8 @@ pub struct SubmitMiningJobRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Job {
+    pub model_id: i64,
+    pub pricing_model: String,
     pub id: i64,
     pub kind: String,
     pub status: JobStatus,
@@ -241,6 +249,7 @@ fn default_interval() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PricingSourceInput {
+    pub provider_id: String,
     pub name: String,
     pub url: String,
     #[serde(default)]
@@ -250,10 +259,62 @@ pub struct PricingSourceInput {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ModelPricing {
-    pub source_id: Option<i64>,
-    pub updated_at: String,
+pub struct LlmProviderRecord {
     #[serde(flatten)]
+    pub input: LlmProviderInput,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmProviderInput {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub endpoint: String,
+}
+
+impl Deref for LlmProviderRecord {
+    type Target = LlmProviderInput;
+    fn deref(&self) -> &Self::Target {
+        &self.input
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmModelRecord {
+    pub id: i64,
+    #[serde(flatten)]
+    pub input: LlmModelInput,
+    pub updated_at: String,
+}
+
+impl Deref for LlmModelRecord {
+    type Target = LlmModelInput;
+    fn deref(&self) -> &Self::Target {
+        &self.input
+    }
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LlmModelInput {
+    pub provider_id: String,
+    pub api_model: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default = "enabled")]
+    pub supports_temperature: bool,
+    #[serde(default = "enabled")]
+    pub supports_json_object: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<String>,
+    pub pricing_source_id: Option<i64>,
     pub schedule: ModelPriceSchedule,
 }
 
@@ -339,8 +400,9 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         title: row.get("title")?,
         stop_reason: row.get("stop_reason")?,
         config_toml_path: PathBuf::from(row.get::<_, String>("config_toml_path")?),
+        model_id: row.get::<_, Option<i64>>("model_id")?.unwrap_or_default(),
+        pricing_model: row.get("pricing_model")?,
         cost_policy: CostPolicy {
-            pricing_model: row.get("pricing_model")?,
             max_cost_per_factor: decimal_field(row, "max_cost_per_factor")?,
             max_total_cost: row
                 .get::<_, Option<String>>("max_total_cost")?
@@ -404,6 +466,7 @@ fn source_row(row: &Row<'_>) -> rusqlite::Result<PricingSource> {
     Ok(PricingSource {
         id: row.get("id")?,
         input: PricingSourceInput {
+            provider_id: row.get("provider_id")?,
             name: row.get("name")?,
             url: row.get("url")?,
             auto_sync_enabled: row.get("auto_sync_enabled")?,
@@ -417,10 +480,32 @@ fn source_row(row: &Row<'_>) -> rusqlite::Result<PricingSource> {
     })
 }
 
-fn model_row(row: &Row<'_>) -> rusqlite::Result<ModelPricing> {
-    Ok(ModelPricing {
-        schedule: json_field(row, "tiers_json")?,
-        source_id: row.get("source_id")?,
+fn provider_row(row: &Row<'_>) -> rusqlite::Result<LlmProviderRecord> {
+    Ok(LlmProviderRecord {
+        input: LlmProviderInput {
+            id: row.get("id")?,
+            name: row.get("name")?,
+            protocol: row.get("protocol")?,
+            endpoint: row.get("endpoint")?,
+        },
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn model_row(row: &Row<'_>) -> rusqlite::Result<LlmModelRecord> {
+    Ok(LlmModelRecord {
+        id: row.get("id")?,
+        input: LlmModelInput {
+            provider_id: row.get("provider_id")?,
+            api_model: row.get("api_model")?,
+            display_name: row.get("display_name")?,
+            supports_temperature: row.get("supports_temperature")?,
+            supports_json_object: row.get("supports_json_object")?,
+            reasoning_efforts: json_field(row, "reasoning_efforts_json")?,
+            pricing_source_id: row.get("pricing_source_id")?,
+            schedule: json_field(row, "tiers_json")?,
+        },
         updated_at: row.get("updated_at")?,
     })
 }
@@ -471,14 +556,30 @@ fn find_source(db: &Connection, id: i64) -> Result<PricingSource> {
     .ok_or(JobsError::NotFound("pricing source"))
 }
 
-fn find_model(db: &Connection, model: &str) -> Result<ModelPricing> {
+fn find_provider(db: &Connection, id: &str) -> Result<LlmProviderRecord> {
     db.query_row(
-        "SELECT * FROM model_pricing WHERE model = ?1",
-        [model],
-        model_row,
+        "SELECT * FROM llm_providers WHERE id=?1",
+        [id],
+        provider_row,
     )
     .optional()?
-    .ok_or(JobsError::NotFound("pricing model"))
+    .ok_or(JobsError::NotFound("LLM provider"))
+}
+
+fn find_model(db: &Connection, id: i64) -> Result<LlmModelRecord> {
+    db.query_row("SELECT * FROM llm_models WHERE id=?1", [id], model_row)
+        .optional()?
+        .ok_or(JobsError::NotFound("LLM model"))
+}
+
+fn parser_id(db: &Connection) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT value_json FROM settings WHERE key='pricing_parser_model_id'",
+            [],
+            |row| json_field(row, "value_json"),
+        )
+        .optional()?)
 }
 
 fn find_event(db: &Connection, id: i64) -> Result<MaintenanceEvent> {
@@ -536,17 +637,19 @@ fn open_connections(
 }
 
 fn seed_pricing(tx: &Transaction<'_>) -> Result<()> {
-    let id = insert_source(
-        tx,
-        &PricingSourceInput {
-            name: "DeepSeek Official".into(),
-            url: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing".into(),
-            auto_sync_enabled: true,
-            sync_interval_secs: default_interval(),
-        },
+    tx.execute("INSERT INTO pricing_sources(name,url,auto_sync_enabled,sync_interval_secs,created_at,updated_at)
+        VALUES ('DeepSeek Official','https://api-docs.deepseek.com/zh-cn/quick_start/pricing',1,?1,?2,?2)",
+            params![default_interval(), now()],
     )?;
+    let id = tx.last_insert_rowid();
     for schedule in default_deepseek_schedules() {
-        write_model(tx, &schedule, Some(id))?;
+        tx.execute("INSERT INTO model_pricing(model,source_id,currency,timezone_offset_minutes,tiers_json,updated_at)
+            VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                schedule.model, id, schedule.currency, schedule.timezone_offset_minutes,
+                serde_json::to_string(&schedule)?, now(),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -676,22 +779,24 @@ impl Store {
         let layout = layout.clone();
         let title = req.title.clone();
         let policy = req.cost_policy.clone();
+        let model_id = req.model_id;
         let snapshot = snapshot.to_owned();
         self.write_command(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let model = find_model(&tx, &policy.pricing_model)?;
+            let model = find_model(&tx, model_id)?;
             tx.execute(
                 "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                                  max_total_cost, created_at, updated_at, model_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
                 params![
-                    title.as_deref().unwrap_or(&policy.pricing_model),
-                    policy.pricing_model,
+                    title.as_deref().unwrap_or(&model.display_name),
+                    model.display_name,
                     model.schedule.currency,
                     policy.max_cost_per_factor.to_string(),
                     policy.window_secs,
                     policy.max_total_cost.map(|cost| cost.to_string()),
                     now(),
+                    model_id,
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -875,7 +980,7 @@ impl Store {
         self.write_command(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut job = find_job(&tx, round.job_id)?;
-            let model = find_model(&tx, &job.cost_policy.pricing_model)?;
+            let model = find_model(&tx, job.model_id)?;
             price(&model.schedule, &mut round)?;
             let inserted = tx.execute(
                 "INSERT INTO mining_round_metrics(job_id, wave_no, run_id, round_no, recorded_at,
@@ -1079,23 +1184,31 @@ impl Store {
         let input = input.clone();
         self.write(move |tx| {
             let previous = find_source(tx, id)?;
+            find_provider(tx, &input.provider_id)?;
+            if previous.input.provider_id != input.provider_id && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM llm_models WHERE pricing_source_id=?1)",
+                    [id], |row| row.get::<_,bool>(0),
+                )? {
+                return Err(JobsError::Invalid("detach models before changing the source provider".into()));
+            }
             tx.execute(
                 "UPDATE pricing_sources SET name = ?2, url = ?3, auto_sync_enabled = ?4,
-                sync_interval_secs = ?5, updated_at = ?6,
-                last_checked_at = CASE WHEN url = ?3 THEN last_checked_at END,
-                last_verified_at = CASE WHEN url = ?3 THEN last_verified_at END,
-                last_error = CASE WHEN url = ?3 THEN last_error END WHERE id = ?1",
+                sync_interval_secs = ?5, updated_at = ?6,provider_id=?7,
+                last_checked_at = CASE WHEN url = ?3 AND provider_id=?7 THEN last_checked_at END,
+                last_verified_at = CASE WHEN url = ?3 AND provider_id=?7 THEN last_verified_at END,
+                last_error = CASE WHEN url = ?3 AND provider_id=?7 THEN last_error END WHERE id = ?1",
                 params![
                     id,
                     input.name,
                     input.url,
                     input.auto_sync_enabled,
                     input.sync_interval_secs,
-                    now()
+                    now(),
+                    input.provider_id
                 ],
             )?;
-            if previous.input.url != input.url {
-                supersede_pending(tx, id, "pricing source URL changed")?;
+            if previous.input.url != input.url || previous.input.provider_id != input.provider_id {
+                supersede_pending(tx, id, "pricing source URL or provider changed")?;
             }
             let source = find_source(tx, id)?;
             Ok(source)
@@ -1113,59 +1226,130 @@ impl Store {
         })
     }
 
-    pub fn get_model(&self, model: &str) -> Result<ModelPricing> {
-        find_model(&self.read(), model)
+    pub fn get_provider(&self, id: &str) -> Result<LlmProviderRecord> {
+        find_provider(&self.read(), id)
     }
 
-    pub fn list_models(&self) -> Result<Vec<ModelPricing>> {
+    pub fn list_providers(&self) -> Result<Vec<LlmProviderRecord>> {
         many(
             &self.read(),
-            "SELECT * FROM model_pricing ORDER BY model",
+            "SELECT * FROM llm_providers ORDER BY id",
+            [],
+            provider_row,
+        )
+    }
+
+    pub fn create_provider(&self, input: &LlmProviderInput) -> Result<LlmProviderRecord> {
+        validate_provider(input)?;
+        let input = input.clone();
+        self.write(move |tx| {
+            if tx.execute(
+                "INSERT INTO llm_providers VALUES (?1,?2,?3,?4,?5,?5) ON CONFLICT(id) DO NOTHING",
+                params![input.id, input.name, input.protocol, input.endpoint, now()],
+            )? == 0
+            {
+                return Err(JobsError::Conflict("LLM provider already exists".into()));
+            }
+            find_provider(tx, &input.id)
+        })
+    }
+
+    pub fn update_provider(&self, id: &str, input: &LlmProviderInput) -> Result<LlmProviderRecord> {
+        validate_provider(input)?;
+        if id != input.id {
+            return Err(JobsError::Invalid("provider id must match URL".into()));
+        }
+        let input = input.clone();
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE llm_providers SET name=?2, protocol=?3, endpoint=?4, updated_at=?5
+                 WHERE id=?1",
+                params![input.id, input.name, input.protocol, input.endpoint, now()],
+            )?;
+            find_provider(tx, &input.id)
+        })
+    }
+
+    pub fn delete_provider(&self, id: &str) -> Result<()> {
+        let id = id.to_owned();
+        self.write(move |tx| {
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM llm_models WHERE provider_id=?1
+                    UNION ALL SELECT 1 FROM pricing_sources WHERE provider_id=?1)",
+                [&id],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(JobsError::Invalid(
+                    "remove associated models and pricing sources before deleting the provider"
+                        .into(),
+                ));
+            }
+            require_row(
+                tx.execute("DELETE FROM llm_providers WHERE id=?1", [id])?,
+                "LLM provider",
+            )
+        })
+    }
+
+    pub fn get_model(&self, id: i64) -> Result<LlmModelRecord> {
+        find_model(&self.read(), id)
+    }
+
+    pub fn list_models(&self) -> Result<Vec<LlmModelRecord>> {
+        many(
+            &self.read(),
+            "SELECT * FROM llm_models ORDER BY provider_id,api_model",
             [],
             model_row,
         )
     }
 
-    pub fn create_model(&self, schedule: &ModelPriceSchedule) -> Result<ModelPricing> {
-        schedule.validate()?;
-        let schedule = schedule.clone();
-        self.write(move |tx| {
-            if model_exists(tx, &schedule.model)? {
-                return Err(JobsError::Conflict("pricing model already exists".into()));
-            }
-            write_model(tx, &schedule, None)?;
-            find_model(tx, &schedule.model)
-        })
+    pub(crate) fn model_hints(&self, provider_id: &str) -> Result<Vec<String>> {
+        many(
+            &self.read(),
+            "SELECT api_model, display_name FROM llm_models WHERE provider_id=?1 ORDER BY api_model",
+            [provider_id],
+            |row| {
+                Ok(format!(
+                    "{} ({})",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?
+                ))
+            },
+        )
     }
 
-    pub fn update_model(&self, model: &str, schedule: &ModelPriceSchedule) -> Result<ModelPricing> {
-        if model != schedule.model {
-            return Err(JobsError::Invalid(
-                "URL and body model names must match".into(),
-            ));
-        }
-        schedule.validate()?;
-        let model = model.to_owned();
-        let schedule = schedule.clone();
-        self.write(move |tx| {
-            let previous = find_model(tx, &model)?;
-            if previous.schedule.currency != schedule.currency {
-                ensure_model_idle(tx, &model)?;
-            }
-            write_model(tx, &schedule, previous.source_id)?;
-            let updated = find_model(tx, &model)?;
-            Ok(updated)
-        })
+    pub fn create_model(&self, input: &LlmModelInput) -> Result<LlmModelRecord> {
+        let input = input.clone();
+        self.write(move |tx| write_model(tx, None, input))
     }
 
-    pub fn delete_model(&self, model: &str) -> Result<()> {
-        let model = model.to_owned();
+    pub fn update_model(&self, id: i64, input: &LlmModelInput) -> Result<LlmModelRecord> {
+        let input = input.clone();
+        self.write(move |tx| write_model(tx, Some(id), input))
+    }
+
+    pub fn delete_model(&self, id: i64) -> Result<()> {
+        self.write(move |tx| remove_model(tx, id))
+    }
+
+    pub fn get_pricing_parser_model_id(&self) -> Result<Option<i64>> {
+        parser_id(&self.read())
+    }
+
+    pub fn set_pricing_parser_model_id(&self, id: Option<i64>) -> Result<()> {
         self.write(move |tx| {
-            ensure_model_idle(tx, &model)?;
-            require_row(
-                tx.execute("DELETE FROM model_pricing WHERE model = ?1", [model])?,
-                "pricing model",
-            )?;
+            if let Some(id) = id {
+                find_model(tx, id)?;
+                tx.execute(
+                    "INSERT INTO settings(key,value_json,updated_at)
+                    VALUES ('pricing_parser_model_id',?1,?2)
+                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                    params![id.to_string(), now()],
+                )?;
+            } else {
+                tx.execute("DELETE FROM settings WHERE key='pricing_parser_model_id'",[])?;
+            }
             Ok(())
         })
     }
@@ -1173,12 +1357,13 @@ impl Store {
     pub(crate) fn sync_error(&self, source: &PricingSource, error: &str) -> Result<()> {
         let id = source.id;
         let url = source.input.url.clone();
+        let provider_id = source.input.provider_id.clone();
         let error = error.to_owned();
         self.write(move |tx| {
             tx.execute(
                 "UPDATE pricing_sources SET last_error = ?2, last_checked_at = ?3,
-                updated_at = ?3 WHERE id = ?1 AND url = ?4",
-                params![id, error, now(), url],
+                updated_at = ?3 WHERE id = ?1 AND url = ?4 AND provider_id=?5",
+                params![id, error, now(), url, provider_id],
             )?;
             Ok(())
         })
@@ -1192,9 +1377,9 @@ impl Store {
         let source = source.clone();
         self.write(move |tx| {
             let current = find_source(tx, source.id)?;
-            if current.input.url != source.input.url {
+            if current.input.url != source.input.url || current.input.provider_id != source.input.provider_id {
                 return Err(JobsError::Conflict(
-                    "pricing source URL changed during sync".into(),
+                    "pricing source URL or provider changed during sync".into(),
                 ));
             }
             let before = source_schedules(tx, source.id)?;
@@ -1397,38 +1582,139 @@ fn validate_source(input: &PricingSourceInput) -> Result<()> {
 }
 
 fn insert_source(db: &Connection, input: &PricingSourceInput) -> Result<i64> {
-    db.execute("INSERT INTO pricing_sources(name, url, auto_sync_enabled, sync_interval_secs, created_at, updated_at)
-        VALUES (?1,?2,?3,?4,?5,?5)",
-        params![input.name, input.url, input.auto_sync_enabled, input.sync_interval_secs, now()])?;
+    find_provider(db, &input.provider_id)?;
+    db.execute(
+        "INSERT INTO pricing_sources(name, url, auto_sync_enabled, sync_interval_secs,
+            created_at, updated_at, provider_id)
+        VALUES (?1,?2,?3,?4,?5,?5,?6)",
+        params![
+            input.name,
+            input.url,
+            input.auto_sync_enabled,
+            input.sync_interval_secs,
+            now(),
+            input.provider_id
+        ],
+    )?;
     Ok(db.last_insert_rowid())
+}
+
+fn validate_provider(input: &LlmProviderInput) -> Result<()> {
+    if input.id.is_empty()
+        || !input.id.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'-' | b'_'))
+        })
+    {
+        return Err(JobsError::Invalid("invalid provider id".into()));
+    }
+    if input.name.trim().is_empty() || input.protocol != "openai_compat" {
+        return Err(JobsError::Invalid(
+            "provider name and openai_compat protocol required".into(),
+        ));
+    }
+    validate_url(&input.endpoint)
 }
 
 fn write_model(
     db: &Connection,
-    schedule: &ModelPriceSchedule,
-    source_id: Option<i64>,
-) -> Result<()> {
-    db.execute("INSERT INTO model_pricing(model, source_id, currency, timezone_offset_minutes, tiers_json, updated_at)
-        VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(model) DO UPDATE SET
-        source_id = excluded.source_id, currency = excluded.currency, timezone_offset_minutes = excluded.timezone_offset_minutes,
-        tiers_json = excluded.tiers_json, updated_at = excluded.updated_at",
-        params![schedule.model, source_id, schedule.currency, schedule.timezone_offset_minutes,
-            serde_json::to_string(schedule)?, now()])?;
-    Ok(())
+    id: Option<i64>,
+    mut input: LlmModelInput,
+) -> Result<LlmModelRecord> {
+    find_provider(db, &input.provider_id)?;
+    if let Some(source) = input.pricing_source_id
+        && find_source(db, source)?.input.provider_id != input.provider_id
+    {
+        return Err(JobsError::Invalid(
+            "pricing source belongs to another provider".into(),
+        ));
+    }
+    input.api_model = input.api_model.trim().to_owned();
+    if input.api_model.is_empty() {
+        return Err(JobsError::Invalid("api_model is required".into()));
+    }
+    if input.display_name.trim().is_empty() {
+        input.display_name.clone_from(&input.api_model);
+    }
+    let mut efforts = Vec::new();
+    for effort in input.reasoning_efforts {
+        let effort = effort.trim().to_owned();
+        if effort.is_empty() {
+            return Err(JobsError::Invalid("empty reasoning effort".into()));
+        }
+        if !efforts.contains(&effort) {
+            efforts.push(effort);
+        }
+    }
+    let schedule = &mut input.schedule;
+    schedule.model.clone_from(&input.api_model);
+    schedule.validate()?;
+    if let Some(id) = id {
+        let old = find_model(db, id)?;
+        if old.schedule.currency != schedule.currency
+            || old.provider_id != input.provider_id
+            || old.api_model != input.api_model
+        {
+            ensure_model_idle(db, id)?;
+        }
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM llm_models
+                       WHERE provider_id=?1 AND api_model=?2 AND id IS NOT ?3)",
+        params![input.provider_id, input.api_model, id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(JobsError::Conflict(
+            "model already exists for this provider".into(),
+        ));
+    }
+    let id = db.query_row(
+        "INSERT INTO llm_models(id,provider_id,api_model,display_name,supports_temperature,supports_json_object,
+        reasoning_efforts_json,currency,timezone_offset_minutes,tiers_json,pricing_source_id,updated_at)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+        ON CONFLICT(id) DO UPDATE SET
+        provider_id=excluded.provider_id, api_model=excluded.api_model, display_name=excluded.display_name,
+        supports_temperature=excluded.supports_temperature,supports_json_object=excluded.supports_json_object,
+        reasoning_efforts_json=excluded.reasoning_efforts_json, currency=excluded.currency,
+        timezone_offset_minutes=excluded.timezone_offset_minutes,
+        tiers_json=excluded.tiers_json,pricing_source_id=excluded.pricing_source_id,updated_at=excluded.updated_at
+        RETURNING id",
+        params![
+            id, input.provider_id, input.api_model, input.display_name, input.supports_temperature,
+            input.supports_json_object, serde_json::to_string(&efforts)?, schedule.currency,
+            schedule.timezone_offset_minutes, serde_json::to_string(schedule)?, input.pricing_source_id, now(),
+        ],
+        |row| row.get(0),
+    )?;
+    find_model(db, id)
 }
 
-fn model_exists(db: &Connection, model: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM model_pricing WHERE model = ?1)",
+fn remove_model(db: &Connection, id: i64) -> Result<()> {
+    if parser_id(db)? == Some(id)
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE model_id=?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(JobsError::Conflict(
+            "model is referenced by jobs or the pricing parser".into(),
+        ));
+    }
+    require_row(
+        db.execute("DELETE FROM llm_models WHERE id=?1", [id])?,
+        "LLM model",
+    )
+}
+
+fn ensure_model_idle(db: &Connection, model: i64) -> Result<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE model_id = ?1 AND status IN ('queued','running'))",
         [model],
         |row| row.get(0),
-    )?)
-}
-
-fn ensure_model_idle(db: &Connection, model: &str) -> Result<()> {
-    if db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE pricing_model = ?1 AND status IN ('queued','running'))",
-        [model], |row| row.get(0))? {
-        return Err(JobsError::Conflict(format!("pricing model {model} is in use by a queued or running job")));
+    )? {
+        return Err(JobsError::Conflict(format!(
+            "pricing model {model} is in use by a queued or running job"
+        )));
     }
     Ok(())
 }
@@ -1436,7 +1722,7 @@ fn ensure_model_idle(db: &Connection, model: &str) -> Result<()> {
 fn source_schedules(db: &Connection, id: i64) -> Result<Vec<ModelPriceSchedule>> {
     many(
         db,
-        "SELECT tiers_json FROM model_pricing WHERE source_id = ?1 ORDER BY model",
+        "SELECT tiers_json FROM llm_models WHERE pricing_source_id = ?1 ORDER BY api_model",
         [id],
         |row| json_field(row, "tiers_json"),
     )
@@ -1458,18 +1744,24 @@ fn apply_event(tx: &Transaction<'_>, event: &MaintenanceEvent) -> Result<()> {
             "active pricing changed since this check; sync again".into(),
         ));
     }
+    let provider_id = find_source(tx, source_id)?.input.provider_id;
+    let lookup = |model: &str| {
+        tx.query_row(
+            "SELECT * FROM llm_models WHERE provider_id=?1 AND api_model=?2",
+            params![provider_id, model],
+            model_row,
+        )
+        .optional()
+    };
     for before in &current {
         if !event
             .payload
             .after
             .iter()
             .any(|after| after.model == before.model)
+            && let Some(record) = lookup(&before.model)?
         {
-            ensure_model_idle(tx, &before.model)?;
-            tx.execute(
-                "DELETE FROM model_pricing WHERE model = ?1",
-                [&before.model],
-            )?;
+            remove_model(tx, record.id)?;
         }
     }
     for after in &event.payload.after {
@@ -1481,17 +1773,23 @@ fn apply_event(tx: &Transaction<'_>, event: &MaintenanceEvent) -> Result<()> {
         {
             continue;
         }
-        let currency: Option<String> = tx
-            .query_row(
-                "SELECT currency FROM model_pricing WHERE model = ?1",
-                [&after.model],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if currency.is_some_and(|currency| currency != after.currency) {
-            ensure_model_idle(tx, &after.model)?;
-        }
-        write_model(tx, after, Some(source_id))?;
+        let existing = lookup(&after.model)?;
+        let id = existing.as_ref().map(|record| record.id);
+        let mut input = existing
+            .map(|record| record.input)
+            .unwrap_or_else(|| LlmModelInput {
+                provider_id: provider_id.clone(),
+                api_model: after.model.clone(),
+                display_name: after.model.clone(),
+                supports_temperature: true,
+                supports_json_object: true,
+                reasoning_efforts: vec![],
+                pricing_source_id: None,
+                schedule: after.clone(),
+            });
+        input.schedule = after.clone();
+        input.pricing_source_id = Some(source_id);
+        write_model(tx, id, input)?;
     }
     Ok(())
 }

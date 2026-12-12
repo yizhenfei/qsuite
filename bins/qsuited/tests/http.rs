@@ -10,7 +10,7 @@ use qsuite_factor_store::{
 };
 use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
 use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
-use qsuite_pricing::{ParserLlmConfig, default_deepseek_schedules};
+use qsuite_pricing::default_deepseek_schedules;
 use qsuite_storage::{StorageSettings, config};
 use qsuited::http::build_router;
 use rusqlite::{Connection, params};
@@ -23,10 +23,7 @@ use tokio::{
 };
 use tower::ServiceExt as _;
 
-fn fixture(
-    script: Option<&str>,
-    pricing_parser_llm: Option<ParserLlmConfig>,
-) -> (TempDir, JobManager, Router) {
+fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("qfactor");
     if let Some(script) = script {
@@ -42,7 +39,6 @@ fn fixture(
     let layout = config::resolve(Some(configuration)).unwrap();
     let manager = JobManager::new(JobsConfig {
         qfactor_bin: binary,
-        pricing_parser_llm,
         cancel_grace_secs: 1,
         ..JobsConfig::new(layout)
     })
@@ -101,7 +97,7 @@ async fn get(router: &Router, uri: &str) -> Value {
 
 #[tokio::test]
 async fn factors_http_lists_an_empty_library_and_validates_limits() {
-    let (_dir, _manager, router) = fixture(None, None);
+    let (_dir, _manager, router) = fixture(None);
     assert_eq!(
         get(&router, "/api/factors?universe=&q=%20").await,
         json!({
@@ -194,7 +190,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
 
 #[tokio::test]
 async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
-    let (_dir, manager, router) = fixture(None, None);
+    let (_dir, manager, router) = fixture(None);
     let (parent, child) = factor_library(&manager);
     for (query, expected) in [
         ("status=evaluated", vec![parent]),
@@ -258,7 +254,7 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
 
 #[tokio::test]
 async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
-    let (_dir, manager, router) = fixture(None, None);
+    let (_dir, manager, router) = fixture(None);
     let (parent, child) = factor_library(&manager);
     let child_url = format!("/api/factors/{child}");
     for (body, status, code) in [
@@ -320,8 +316,7 @@ async fn submit(router: &Router) -> i64 {
         Some(json!({
             "title": "HTTP mining task",
             "config_toml": "[llm]\nmodel='old-model'\napi_key='never-show-this-key'\n",
-            "cost_policy": {
-                "pricing_model": "deepseek-flash", "max_cost_per_factor": "2", "window_secs": 60
+            "model_id":1,"cost_policy": { "max_cost_per_factor": "2", "window_secs": 60
             },
         })),
         StatusCode::CREATED,
@@ -334,17 +329,14 @@ async fn submit(router: &Router) -> i64 {
 
 #[tokio::test]
 async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
-    let (_dir, manager, router) = fixture(
-        Some(
-            r#"
+    let (_dir, manager, router) = fixture(Some(
+        r#"
         trap 'echo stopped-via-term >&2; exit 0' TERM
         printf '%s\n' '{"event":"run_started","run_id":100,"model":"deepseek-flash"}' >&2
         printf '%s\n' '{"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":3,"accepted":1,"gate1_failed":2,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}}' >&2
         while :; do /bin/sleep 0.02; done
     "#,
-        ),
-        None,
-    );
+    ));
     assert_eq!(get(&router, "/api/health").await, json!({"status":"ok"}));
     let first = submit(&router).await;
     let second = submit(&router).await;
@@ -354,7 +346,7 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
 
     let detail = get(&router, &format!("/api/jobs/{first}")).await;
     let raw = detail["config_toml"].as_str().unwrap();
-    assert!(raw.contains("deepseek-flash"));
+    assert!(!raw.contains("old-model"));
     assert!(raw.contains("***"));
     assert!(!raw.contains("never-show-this-key"));
     assert_eq!(detail["window"]["window_cost"], "0");
@@ -459,7 +451,7 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
 
 #[tokio::test]
 async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
-    let (_dir, manager, router) = fixture(None, None);
+    let (_dir, manager, router) = fixture(None);
     let job_id = submit(&router).await;
     let url = format!("/api/jobs/{job_id}/conversations");
     assert_eq!(
@@ -544,7 +536,7 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
 
 #[tokio::test]
 async fn jobs_http_returns_not_found_for_unknown_conversation_job() {
-    let (_dir, _, router) = fixture(None, None);
+    let (_dir, _, router) = fixture(None);
     let error = api(
         &router,
         Method::GET,
@@ -570,7 +562,7 @@ impl LlmProvider for MockProvider {
 
 #[tokio::test]
 async fn status_reports_storage_even_when_a_disk_probe_fails() {
-    let (_dir, manager, router) = fixture(None, None);
+    let (_dir, manager, router) = fixture(None);
     let layout = manager.layout();
     let status = get(&router, "/api/status").await;
     let storage = &status["storage"];
@@ -616,7 +608,7 @@ async fn status_reports_storage_even_when_a_disk_probe_fails() {
 
 #[tokio::test]
 async fn status_reports_manual_backups_and_pending_storage_alerts() {
-    let (dir, manager, router) = fixture(None, None);
+    let (dir, manager, router) = fixture(None);
     let now = "2026-12-06T19:15:00Z".parse::<DateTime<Utc>>().unwrap();
     let destination = dir.path().join("manual.db");
     backup_now(
@@ -655,7 +647,7 @@ async fn status_reports_manual_backups_and_pending_storage_alerts() {
 
 #[tokio::test]
 async fn archived_gzip_logs_preserve_http_byte_offsets() {
-    let (_dir, manager, router) = fixture(None, None);
+    let (_dir, manager, router) = fixture(None);
     let job_id = submit(&router).await;
     let cancelled = manager.cancel_job(job_id).unwrap();
     let finished_at = cancelled
@@ -693,54 +685,71 @@ async fn archived_gzip_logs_preserve_http_byte_offsets() {
 }
 
 #[tokio::test]
-async fn pricing_parser_settings_are_read_only_and_masked() {
-    let (_dir, _manager, router) = fixture(None, None);
-    let settings_url = "/api/settings/pricing-parser";
-    let unconfigured = json!({
-        "configured": false,
-        "endpoint": null,
-        "model": null,
-        "api_key_masked": null,
-    });
-    assert_eq!(get(&router, settings_url).await, unconfigured);
-    let attempted_config = ParserLlmConfig {
-        endpoint: "https://llm.example.test/v1".into(),
-        model: "parser".into(),
-        api_key: "sk-offline-key-1234".into(),
-    };
-    let error = api(
+async fn pricing_parser_settings_and_hot_loaded_provider_keys() {
+    let (dir, _manager, router) = fixture(None);
+    let settings = "/api/settings/pricing-parser";
+    assert_eq!(get(&router, settings).await, json!({"model_id":null}));
+    for body in [json!({"model_id":1}), json!({"model_id":null})] {
+        assert_eq!(
+            api(
+                &router,
+                Method::PUT,
+                settings,
+                Some(body.clone()),
+                StatusCode::OK
+            )
+            .await,
+            body
+        );
+        assert_eq!(get(&router, settings).await, body);
+    }
+    let url = "/api/llm/providers";
+    assert_eq!(get(&router, url).await[0]["api_key_configured"], false);
+    fs::write(
+        dir.path().join("qsuited.toml"),
+        "[llm.api_keys]\ndeepseek='sk-private-1234'",
+    )
+    .unwrap();
+    let providers = get(&router, url).await;
+    assert_eq!(providers[0]["api_key_configured"], true);
+    assert_eq!(providers[0]["api_key_masked"], "****1234");
+    assert!(!providers.to_string().contains("private"));
+    let mut provider = json!({"id":"other","name":"Other","endpoint":"https://other.test/v1","protocol":"openai_compat"});
+    api(
         &router,
-        Method::PUT,
-        settings_url,
-        Some(json!(attempted_config)),
-        StatusCode::METHOD_NOT_ALLOWED,
+        Method::POST,
+        url,
+        Some(provider.clone()),
+        StatusCode::CREATED,
     )
     .await;
-    assert_eq!(error["error"]["code"], "method_not_allowed");
-    assert_eq!(get(&router, settings_url).await, unconfigured);
-
-    let (_dir, _manager, router) = fixture(None, Some(attempted_config));
+    provider["name"] = json!("Renamed");
+    let path = format!("{url}/other");
     assert_eq!(
-        get(&router, settings_url).await,
-        json!({
-            "configured": true,
-            "endpoint": "https://llm.example.test/v1",
-            "model": "parser",
-            "api_key_masked": "sk-***1234",
-        })
+        api(&router, Method::PUT, &path, Some(provider), StatusCode::OK).await["name"],
+        "Renamed"
     );
+    api(&router, Method::DELETE, &path, None, StatusCode::OK).await;
+    api(
+        &router,
+        Method::DELETE,
+        "/api/llm/providers/deepseek",
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn pricing_crud_and_maintenance_endpoints() {
-    let (_dir, manager, router) = fixture(None, None);
+    let (_dir, manager, router) = fixture(None);
     let source_url = "/api/pricing/sources";
     let sources = get(&router, source_url).await;
     let default_id = sources[0]["id"].as_i64().unwrap();
     let sync_url = format!("{source_url}/{default_id}/sync");
     api(&router, Method::POST, &sync_url, None, StatusCode::CONFLICT).await;
 
-    let mut source = json!({"name":"Test source", "url":"https://pricing.example.test/page"});
+    let mut source = json!({"provider_id":"deepseek","name":"Test source", "url":"https://pricing.example.test/page"});
     let created = api(
         &router,
         Method::POST,
@@ -772,11 +781,11 @@ async fn pricing_crud_and_maintenance_endpoints() {
     )
     .await;
 
-    let models_url = "/api/pricing/models";
+    let models_url = "/api/llm/models";
     assert_eq!(get(&router, models_url).await.as_array().unwrap().len(), 2);
     let mut model = json!({
-        "model":"manual",
-        "default_tier":{"input_cache_hit_per_1m":"0.02","input_cache_miss_per_1m":"1","output_per_1m":"4"}
+        "provider_id":"deepseek","api_model":"manual","schedule":{"model":"ignored",
+        "default_tier":{"input_cache_hit_per_1m":"0.02","input_cache_miss_per_1m":"1","output_per_1m":"4"}}
     });
     let created = api(
         &router,
@@ -786,10 +795,10 @@ async fn pricing_crud_and_maintenance_endpoints() {
         StatusCode::CREATED,
     )
     .await;
-    assert_eq!(created["currency"], "CNY");
-    assert_eq!(created["source_id"], Value::Null);
-    let model_url = format!("{models_url}/manual");
-    model["default_tier"]["output_per_1m"] = json!("5");
+    assert_eq!(created["schedule"]["currency"], "CNY");
+    assert_eq!(created["pricing_source_id"], Value::Null);
+    let model_url = format!("{models_url}/{}", created["id"]);
+    model["schedule"]["default_tier"]["output_per_1m"] = json!("5");
     let edited = api(
         &router,
         Method::PUT,
@@ -799,7 +808,7 @@ async fn pricing_crud_and_maintenance_endpoints() {
     )
     .await;
     assert_eq!(get(&router, &model_url).await, edited);
-    assert_eq!(edited["default_tier"]["output_per_1m"], "5");
+    assert_eq!(edited["schedule"]["default_tier"]["output_per_1m"], "5");
     api(&router, Method::DELETE, &model_url, None, StatusCode::OK).await;
     api(
         &router,
@@ -842,9 +851,9 @@ async fn pricing_crud_and_maintenance_endpoints() {
     )
     .await;
     assert_eq!(approved["status"], "approved");
-    let flash_url = format!("{models_url}/deepseek-flash");
+    let flash_url = format!("{models_url}/1");
     assert_eq!(
-        get(&router, &flash_url).await["default_tier"]["output_per_1m"],
+        get(&router, &flash_url).await["schedule"]["default_tier"]["output_per_1m"],
         "6.00"
     );
     schedules[0]["default_tier"]["output_per_1m"] = json!("7");
@@ -859,7 +868,7 @@ async fn pricing_crud_and_maintenance_endpoints() {
     .await;
     assert_eq!(rejected["status"], "rejected");
     assert_eq!(
-        get(&router, &flash_url).await["default_tier"]["output_per_1m"],
+        get(&router, &flash_url).await["schedule"]["default_tier"]["output_per_1m"],
         "6.00"
     );
     assert_eq!(
@@ -870,7 +879,7 @@ async fn pricing_crud_and_maintenance_endpoints() {
 
 #[tokio::test]
 async fn static_spa_fallback_setup_hint_and_json_api_errors() {
-    let (dir, _manager, router) = fixture(None, None);
+    let (dir, _manager, router) = fixture(None);
     let (status, mime, text) = request(&router, Method::GET, "/maintenance", None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(mime.starts_with("text/html"));

@@ -49,7 +49,11 @@ section! { LlmConfig, "llm",
     #[serde(default, skip_serializing_if = "Option::is_none")]
     api_key: Option<String> = None,
     api_key_env: String = "QSUITE_DEEPSEEK_APIKEY".into(),
-    temperature: f64 = 0.7 => |v| (0.0..=2.0).contains(v),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64> = Some(0.7) => |v| v.is_none_or(|t| (0.0..=2.0).contains(&t)),
+    supports_json_object: bool = true,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String> = None => |v| v.as_deref().is_none_or(|s| !s.trim().is_empty()),
     max_tokens: Option<u32> = None => |v| v.is_none_or(|n| n > 0),
     timeout_secs: u64 = 120 => |v| *v > 0,
     max_retries: usize = 3,

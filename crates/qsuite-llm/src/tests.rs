@@ -314,6 +314,34 @@ fn legacy_provider_can_complete_a_message_history() {
 }
 
 #[test]
+fn completion_payload_respects_model_capabilities() {
+    let payload = |cfg| {
+        OpenAiCompatClient::with_api_key(cfg, "test".into())
+            .unwrap()
+            .payload(&[ChatMessage::user("hello")])
+    };
+    let mut cfg = LlmConfig::default();
+    let default = payload(cfg.clone());
+    assert_eq!(default["temperature"], 0.7);
+    assert_eq!(default["response_format"], json!({"type": "json_object"}));
+    assert!(default.get("reasoning_effort").is_none());
+    cfg.temperature = None;
+    let no_temp = payload(cfg.clone());
+    assert!(no_temp.get("temperature").is_none());
+    assert!(no_temp.get("response_format").is_some());
+    cfg.supports_json_object = false;
+    for effort in ["medium", " medium "] {
+        cfg.reasoning_effort = Some(effort.into());
+        let body = payload(cfg.clone());
+        assert!(body.get("response_format").is_none());
+        assert_eq!(body["reasoning_effort"], "medium");
+    }
+    assert!(
+        MineConfig::parse_toml(&CONFIG.replace("[llm]", "[llm]\nreasoning_effort = ' '")).is_err()
+    );
+}
+
+#[test]
 fn client_rejects_missing_or_invalid_key_without_exposing_secret() {
     let secret = "test-only-secret";
     let cfg = LlmConfig {

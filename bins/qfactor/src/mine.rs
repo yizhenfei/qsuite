@@ -42,6 +42,14 @@ pub(super) struct MineArgs {
     api_key: Option<String>,
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
+    #[arg(long, value_name = "URL")]
+    endpoint: Option<String>,
+    #[arg(long)]
+    no_temperature: bool,
+    #[arg(long)]
+    no_json_object: bool,
+    #[arg(long, value_name = "LEVEL")]
+    reasoning_effort: Option<String>,
     #[arg(long)]
     progress_json: bool,
 }
@@ -102,6 +110,18 @@ pub(super) fn run(
     let mut config = MineConfig::deserialize_toml(&raw)?;
     if let Some(model) = args.model {
         config.llm.model = model;
+    }
+    if let Some(endpoint) = args.endpoint {
+        config.llm.endpoint = endpoint;
+    }
+    if args.no_temperature {
+        config.llm.temperature = None;
+    }
+    if args.no_json_object {
+        config.llm.supports_json_object = false;
+    }
+    if let Some(effort) = args.reasoning_effort {
+        config.llm.reasoning_effort = Some(effort);
     }
     if args.api_key.is_some() {
         config.llm.api_key = Some(

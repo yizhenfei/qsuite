@@ -1,7 +1,8 @@
 import { useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { ModelPricing, ModelSchedule, PriceRates, TierRule } from '../api/types';
+import { ProviderOptions } from './LlmOptions';
+import type { LlmModel, LlmModelInput, LlmProvider, PricingSource, ModelSchedule, PriceRates, TierRule } from '../api/types';
 import { Dialog, ErrorText, Icon, decimalInput, errorMessage, rateFields, weekdayOrder, weekdays } from './ui';
 
 type RuleDraft = TierRule & { key: number };
@@ -33,17 +34,26 @@ function Rates({ rates, currency, onChange }: { rates: PriceRates; currency: str
   );
 }
 
-export default function ModelEditorModal({ initial, onClose, onSaved }: {
-  initial?: ModelPricing;
+export default function ModelEditorModal({ providers, sources, initial, onClose, onSaved }: {
+  providers: LlmProvider[];
+  sources: PricingSource[];
+  initial?: LlmModel;
   onClose: () => void;
-  onSaved: (model: ModelPricing) => void;
+  onSaved: (model: LlmModel) => void;
 }) {
-  const [model, setModel] = useState(initial?.model ?? '');
-  const [currency, setCurrency] = useState(initial?.currency ?? 'CNY');
-  const [timezone, setTimezone] = useState(String(initial?.timezone_offset_minutes ?? 480));
-  const [defaultName, setDefaultName] = useState(initial?.default_tier_name ?? 'off_peak');
-  const [defaultRates, setDefaultRates] = useState(initial?.default_tier ?? emptyRates);
-  const [rules, setRules] = useState<RuleDraft[]>(() => (initial?.override_rules ?? []).map((rule, key) => ({ ...rule, key })));
+  const [providerId, setProviderId] = useState(initial?.provider_id ?? '');
+  const [sourceId, setSourceId] = useState(initial?.pricing_source_id ?? null);
+  const [model, setModel] = useState(initial?.api_model ?? '');
+  const [displayName, setDisplayName] = useState(initial?.display_name ?? '');
+  const [temperature, setTemperature] = useState(initial?.supports_temperature ?? true);
+  const [jsonObject, setJsonObject] = useState(initial?.supports_json_object ?? true);
+  const [efforts, setEfforts] = useState(initial?.reasoning_efforts.join(', ') ?? '');
+  const providerSources = sources.filter((source) => source.provider_id === providerId);
+  const [currency, setCurrency] = useState(initial?.schedule.currency ?? 'CNY');
+  const [timezone, setTimezone] = useState(String(initial?.schedule.timezone_offset_minutes ?? 480));
+  const [defaultName, setDefaultName] = useState(initial?.schedule.default_tier_name ?? 'off_peak');
+  const [defaultRates, setDefaultRates] = useState(initial?.schedule.default_tier ?? emptyRates);
+  const [rules, setRules] = useState<RuleDraft[]>(() => (initial?.schedule.override_rules ?? []).map((rule, key) => ({ ...rule, key })));
   const ruleKey = useRef(rules.length);
   const currencyID = useId();
   const [busy, setBusy] = useState(false);
@@ -73,7 +83,7 @@ export default function ModelEditorModal({ initial, onClose, onSaved }: {
     event.preventDefault();
     setError(undefined);
     const offset = Number(timezone);
-    if ((!initial && !model.trim()) || !currency.trim() || !defaultName.trim()) return setError('请填写模型、币种和默认时段名称');
+    if (!model.trim() || !currency.trim() || !defaultName.trim()) return setError('请填写模型、币种和默认时段名称');
     if (!/^-?\d+$/.test(timezone) || Math.abs(offset) > 1439) return setError('时区偏移须为 −1439 到 1439 的整数分钟');
     if ([defaultRates, ...rules.map((rule) => rule.rates)].some((rates) => rateKeys.some((key) => !decimalInput(rates[key])))) {
       return setError('每项费率须为非负的十进制金额');
@@ -87,8 +97,8 @@ export default function ModelEditorModal({ initial, onClose, onSaved }: {
       }
     }
     const schedule: ModelSchedule = {
-      model: initial?.model ?? model.trim(),
-      currency: currency === initial?.currency ? currency : currency.trim(),
+      model: model.trim(),
+      currency: currency.trim(),
       timezone_offset_minutes: offset,
       default_tier_name: defaultName.trim(),
       default_tier: cleanRates(defaultRates),
@@ -96,9 +106,19 @@ export default function ModelEditorModal({ initial, onClose, onSaved }: {
         name: name.trim(), weekdays, exclude_cn_holidays, windows, rates: cleanRates(rates),
       })),
     };
+    const input: LlmModelInput = {
+      provider_id: providerId,
+      api_model: model.trim(),
+      display_name: displayName.trim() || model.trim(),
+      supports_temperature: temperature,
+      supports_json_object: jsonObject,
+      reasoning_efforts: [...new Set(efforts.split(/[,，]/).map((value) => value.trim()).filter(Boolean))],
+      pricing_source_id: sourceId,
+      schedule,
+    };
     setBusy(true);
     try {
-      onSaved(initial ? await api.updateModel(initial.model, schedule) : await api.createModel(schedule));
+      onSaved(initial ? await api.updateModel(initial.id, input) : await api.createModel(input));
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -110,8 +130,35 @@ export default function ModelEditorModal({ initial, onClose, onSaved }: {
     <Dialog wide title={initial ? '编辑模型报价' : '手动新增模型'} onClose={onClose} busy={busy}>
       <form className="dialog-form" onSubmit={save}>
         <div className="dialog-body form-stack">
-          <div className="field-grid model-fields">
-            <label>模型<input className="mono" required readOnly={!!initial} value={model} onChange={(event) => setModel(event.target.value)} /></label>
+          <div className="field-grid two">
+            <label>供应商
+              <select required value={providerId} onChange={(event) => {
+                setProviderId(event.target.value);
+                setSourceId(null);
+              }}>
+                <ProviderOptions providers={providers} />
+              </select>
+            </label>
+            <label>定价抓取源
+              <select value={sourceId ?? ''} onChange={(event) => setSourceId(event.target.value ? Number(event.target.value) : null)}>
+                <option value="">手动定价</option>
+                {sourceId !== null && !providerSources.some(({ id }) => id === sourceId) && <option value={sourceId}>#{sourceId}</option>}
+                {providerSources.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </label>
+            <label>API 模型名<input className="mono" required value={model} onChange={(event) => setModel(event.target.value)} /></label>
+            <label>显示名称（可选）<input value={displayName} placeholder={model} onChange={(event) => setDisplayName(event.target.value)} /></label>
+          </div>
+          <div className="weekday-list">
+            <label className="check-label"><input type="checkbox" checked={temperature}
+              onChange={(event) => setTemperature(event.target.checked)} />支持采样温度</label>
+            <label className="check-label"><input type="checkbox" checked={jsonObject}
+              onChange={(event) => setJsonObject(event.target.checked)} />支持 JSON 对象</label>
+          </div>
+          <label>Reasoning Effort（可选，用逗号分隔）
+            <input className="mono" placeholder="low, medium, high" value={efforts} onChange={(event) => setEfforts(event.target.value)} />
+          </label>
+          <div className="field-grid two">
             <label>币种<input className="mono" required list={currencyID} value={currency} onChange={(event) => setCurrency(event.target.value)} /></label>
             <datalist id={currencyID}><option value="CNY" /><option value="USD" /></datalist>
             <label>UTC 偏移（分钟）<input className="mono" required type="number" min={-1439} max={1439} step={1}

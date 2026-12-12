@@ -146,6 +146,32 @@ impl OpenAiCompatClient {
         })
     }
 
+    pub(super) fn payload(&self, messages: &[ChatMessage]) -> Value {
+        let mut payload = json!({
+            "model": self.cfg.model,
+            "messages": messages,
+        });
+        if let Some(temp) = self.cfg.temperature {
+            payload["temperature"] = json!(temp);
+        }
+        if self.cfg.supports_json_object {
+            payload["response_format"] = json!({"type": "json_object"});
+        }
+        if let Some(effort) = self
+            .cfg
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            payload["reasoning_effort"] = json!(effort);
+        }
+        if let Some(max_tokens) = self.cfg.max_tokens {
+            payload["max_tokens"] = json!(max_tokens);
+        }
+        payload
+    }
+
     fn send(&self, authorization: &HeaderValue, body: &str) -> Result<Vec<u8>, ureq::Error> {
         let mut response = self
             .agent
@@ -185,16 +211,7 @@ impl LlmProvider for OpenAiCompatClient {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", self.api_key))
             .map_err(|_| LlmError::Config("API key is invalid for an HTTP header".into()))?;
         authorization.set_sensitive(true);
-        let mut payload = json!({
-            "model": self.cfg.model,
-            "messages": messages,
-            "temperature": self.cfg.temperature,
-            "response_format": {"type": "json_object"},
-        });
-        if let Some(max_tokens) = self.cfg.max_tokens {
-            payload["max_tokens"] = json!(max_tokens);
-        }
-        let body = payload.to_string();
+        let body = self.payload(messages).to_string();
 
         let mut attempt = 0;
         loop {

@@ -16,13 +16,9 @@ qfactor = "/usr/local/bin/qfactor"
 # [lightgbm]
 # library_path = "/usr/local/lib/lib_lightgbm.so"
 
-[llm]
-# api_key = "sk-..."
-
-# [pricing_parser_llm]
-# endpoint = "https://api.deepseek.com/v1"
-# model = "deepseek-flash"
-# api_key = "sk-..."
+[llm.api_keys]
+# deepseek = "sk-deepseek-..."
+# bedrock = "ABSK..."
 
 [scheduler]
 max_concurrent_jobs = 1

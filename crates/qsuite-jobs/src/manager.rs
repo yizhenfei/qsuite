@@ -8,8 +8,8 @@ use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
 use qsuite_llm::{LlmConfig, LlmProvider, OpenAiCompatClient};
 use qsuite_pricing::{
-    ModelPriceSchedule, ParserLlmConfig, PricingError, checked_calculate_cost, fetch_url_text,
-    parse_pricing_with_llm, select_rates,
+    ModelPriceSchedule, PricingError, checked_calculate_cost, fetch_url_text,
+    parse_pricing_with_known_models, select_rates,
 };
 use qsuite_storage::{StorageLayout, StorageSettings};
 use qsuite_store::DataStore;
@@ -32,7 +32,7 @@ use tokio::{
 };
 
 const FETCH_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_KEY_ENV: &str = "QSUITE_DEEPSEEK_APIKEY";
+
 const CHILD_LOG_DRAIN_IDLE: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
@@ -115,7 +115,30 @@ struct WaveExit {
     interrupted: bool,
 }
 
+#[derive(Serialize)]
+pub struct ProviderKeyStatus {
+    #[serde(flatten)]
+    pub provider: crate::LlmProviderRecord,
+    pub api_key_configured: bool,
+    pub api_key_masked: Option<String>,
+}
+
+fn validate_effort(llm: &toml::Table, model: &crate::LlmModelRecord) -> Result<()> {
+    if let Some(value) = llm.get("reasoning_effort")
+        && !value
+            .as_str()
+            .is_some_and(|effort| model.reasoning_efforts.iter().any(|known| known == effort))
+    {
+        return Err(JobsError::Invalid(format!(
+            "unsupported reasoning_effort for {}",
+            model.api_model
+        )));
+    }
+    Ok(())
+}
+
 struct WaveCommand {
+    api_model: String,
     args: Vec<OsString>,
     log_args: Vec<OsString>,
     secrets: Vec<String>,
@@ -206,8 +229,39 @@ impl JobManager {
         &self.inner.cfg.storage
     }
 
-    pub fn pricing_parser_llm(&self) -> Option<&ParserLlmConfig> {
-        self.inner.cfg.pricing_parser_llm.as_ref()
+    fn api_keys(&self) -> Result<BTreeMap<String, String>> {
+        let cfg = &self.inner.cfg;
+        if let Some(path) = &cfg.layout.config_path
+            && (cfg.llm_api_keys.is_empty() || path.try_exists()?)
+        {
+            return Ok(qsuite_storage::config::load_llm_api_keys(path)?);
+        }
+        Ok(cfg.llm_api_keys.clone())
+    }
+
+    pub fn list_providers_with_key_status(&self) -> Result<Vec<ProviderKeyStatus>> {
+        let keys = self.api_keys()?;
+        Ok(self
+            .store()
+            .list_providers()?
+            .into_iter()
+            .map(|provider| {
+                let key = keys.get(&provider.id).filter(|key| !key.trim().is_empty());
+                let api_key_masked = key.map(|key| {
+                    let len = key.chars().count();
+                    if len <= 8 {
+                        return "****".into();
+                    }
+                    let suffix: String = key.chars().skip(len - 4).collect();
+                    format!("****{suffix}")
+                });
+                ProviderKeyStatus {
+                    provider,
+                    api_key_configured: key.is_some(),
+                    api_key_masked,
+                }
+            })
+            .collect())
     }
 
     pub fn status(&self) -> Result<ServiceStatus> {
@@ -225,7 +279,7 @@ impl JobManager {
 
     pub fn submit_mining_job(&self, req: SubmitMiningJobRequest) -> Result<Job> {
         let policy = &req.cost_policy;
-        if policy.pricing_model.trim().is_empty()
+        if req.model_id <= 0
             || policy.max_cost_per_factor <= Decimal::ZERO
             || policy.window_secs == 0
             || policy.window_secs > i64::MAX as u64
@@ -250,10 +304,10 @@ impl JobManager {
             .get_mut("llm")
             .and_then(toml::Value::as_table_mut)
             .expect("validated llm table");
-        llm.insert(
-            "model".into(),
-            toml::Value::String(policy.pricing_model.clone()),
-        );
+        let model = self.store().get_model(req.model_id)?;
+        validate_effort(llm, &model)?;
+        llm.remove("endpoint");
+        llm.remove("model");
         if let Some(extra_prompt) = req
             .extra_prompt
             .as_deref()
@@ -281,10 +335,6 @@ impl JobManager {
     pub fn public_mining_config(&self, job: &Job) -> Option<String> {
         let mut config = read_mining_config(&job.config_toml_path).ok()?;
         let llm = config.get_mut("llm")?.as_table_mut()?;
-        llm.insert(
-            "model".into(),
-            toml::Value::String(job.cost_policy.pricing_model.clone()),
-        );
         if llm.contains_key("api_key") {
             llm.insert("api_key".into(), toml::Value::String("***".into()));
         }
@@ -442,20 +492,30 @@ impl JobManager {
 
     fn wave_command(&self, job: &Job) -> Result<WaveCommand> {
         let config = read_mining_config(&job.config_toml_path)?;
-        let llm = &config["llm"];
+        let llm = config["llm"].as_table().expect("validated llm table");
+        let model = self.store().get_model(job.model_id)?;
+        validate_effort(llm, &model)?;
+        let provider = self.store().get_provider(&model.provider_id)?;
+        let keys = self.api_keys()?;
         let toml_key = llm.get("api_key").and_then(toml::Value::as_str);
-        let env_key = std::env::var(
-            llm.get("api_key_env")
-                .and_then(toml::Value::as_str)
-                .unwrap_or(DEFAULT_KEY_ENV),
-        )
-        .ok();
-        let cli_key = self
-            .inner
-            .cfg
-            .default_llm_api_key
-            .as_deref()
-            .filter(|key| !key.trim().is_empty());
+        let env_key = llm
+            .get("api_key_env")
+            .and_then(toml::Value::as_str)
+            .and_then(|name| std::env::var(name).ok());
+        let cli_key = [
+            keys.get(&provider.id).map(String::as_str),
+            toml_key,
+            env_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|key| !key.trim().is_empty())
+        .ok_or_else(|| {
+            JobsError::Invalid(format!(
+                "missing API key for provider {} in [llm.api_keys] or task configuration",
+                provider.id
+            ))
+        })?;
         let config_path = self.layout().config_path.as_ref().ok_or_else(|| {
             JobsError::Invalid("a QSuite configuration file is required to launch qfactor".into())
         })?;
@@ -466,27 +526,35 @@ impl JobManager {
             "--mine-config".into(),
             job.config_toml_path.clone().into_os_string(),
             "--model".into(),
-            job.cost_policy.pricing_model.clone().into(),
+            model.api_model.clone().into(),
+            "--endpoint".into(),
+            provider.endpoint.clone().into(),
             "--json".into(),
             "--progress-json".into(),
         ];
         if let Some(run_id) = job.current_run_id {
             args.extend(["--resume".into(), run_id.to_string().into()]);
         }
-        let mut log_args = args.clone();
-        if let Some(key) = cli_key {
-            args.extend(["--api-key".into(), key.into()]);
-            log_args.extend(["--api-key".into(), "***".into()]);
+        if !model.supports_temperature {
+            args.push("--no-temperature".into());
         }
-        let mut secrets: Vec<_> = [cli_key, toml_key, env_key.as_deref()]
-            .into_iter()
-            .flatten()
+        if !model.supports_json_object {
+            args.push("--no-json-object".into());
+        }
+        let mut log_args = args.clone();
+        args.extend(["--api-key".into(), cli_key.into()]);
+        log_args.extend(["--api-key".into(), "***".into()]);
+        let mut secrets: Vec<_> = keys
+            .values()
+            .map(String::as_str)
+            .chain([toml_key, env_key.as_deref()].into_iter().flatten())
             .filter(|key| !key.trim().is_empty())
             .map(str::to_owned)
             .collect();
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         secrets.dedup();
         Ok(WaveCommand {
+            api_model: model.input.api_model,
             args,
             log_args,
             secrets,
@@ -546,7 +614,7 @@ impl JobManager {
                         if failure.is_none() {
                             let at = exited.map(|(_, at)| at).unwrap_or_else(Instant::now);
                             let active_ms = elapsed_active_ms(job, start, at);
-                            match self.on_progress(job, text.trim(), active_ms).await {
+                            match self.on_progress(job,&wave.api_model, text.trim(), active_ms).await {
                                 Ok(requested) => stop = requested,
                                 Err(error) => failure = Some(error),
                             }
@@ -641,7 +709,13 @@ impl JobManager {
         }
     }
 
-    async fn on_progress(&self, job: &Job, text: &str, active_ms: u64) -> Result<bool> {
+    async fn on_progress(
+        &self,
+        job: &Job,
+        api_model: &str,
+        text: &str,
+        active_ms: u64,
+    ) -> Result<bool> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return Ok(false);
         };
@@ -655,7 +729,7 @@ impl JobManager {
             .map_err(|_| JobsError::Invalid("invalid qfactor progress event".into()))?
         {
             Progress::RunStarted { run_id, model } => {
-                if model.is_some_and(|model| model != job.cost_policy.pricing_model) {
+                if model.is_some_and(|model| model != api_model) {
                     return Err(JobsError::Invalid(
                         "qfactor reported an unexpected model".into(),
                     ));
@@ -730,21 +804,38 @@ impl JobManager {
     pub async fn sync_pricing_source(&self, id: i64) -> Result<MaintenanceEvent> {
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
-            let cfg = manager.pricing_parser_llm().ok_or_else(|| {
-                JobsError::Conflict("pricing parser LLM is not configured".into())
-            })?;
-            let provider = OpenAiCompatClient::with_api_key(
-                LlmConfig {
-                    model: cfg.model.clone(),
-                    endpoint: cfg.endpoint.clone(),
-                    timeout_secs: FETCH_TIMEOUT_SECS,
-                    max_retries: 0,
-                    ..LlmConfig::default()
-                },
-                cfg.api_key.clone(),
-            )
-            .map_err(|error| JobsError::External(error.to_string()))?;
-            manager.sync_pricing_source_with_fetcher(id, fetch_url_text, &provider)
+            let model_id = manager
+                .store()
+                .get_pricing_parser_model_id()?
+                .ok_or_else(|| {
+                    JobsError::Conflict("pricing parser model is not configured".into())
+                })?;
+            let model = manager.store().get_model(model_id)?;
+            let provider = manager.store().get_provider(&model.provider_id)?;
+            let keys = manager.api_keys()?;
+            let key = keys
+                .get(&provider.id)
+                .filter(|key| !key.trim().is_empty())
+                .ok_or_else(|| {
+                    JobsError::Conflict(format!(
+                        "missing pricing parser API key for {} in [llm.api_keys]",
+                        provider.id
+                    ))
+                })?;
+            let mut cfg = LlmConfig {
+                model: model.api_model.clone(),
+                endpoint: provider.endpoint.clone(),
+                supports_json_object: model.supports_json_object,
+                timeout_secs: FETCH_TIMEOUT_SECS,
+                max_retries: 0,
+                ..LlmConfig::default()
+            };
+            if !model.supports_temperature {
+                cfg.temperature = None;
+            }
+            let client = OpenAiCompatClient::with_api_key(cfg, key.clone())
+                .map_err(|_| JobsError::Invalid("invalid pricing parser configuration".into()))?;
+            manager.sync_with_keys(id, fetch_url_text, &client, keys)
         })
         .await
         .map_err(|error| JobsError::External(error.to_string()))?
@@ -756,15 +847,40 @@ impl JobManager {
         fetch: impl FnOnce(&str, u64) -> std::result::Result<String, PricingError>,
         provider: &dyn LlmProvider,
     ) -> Result<MaintenanceEvent> {
+        self.sync_with_keys(id, fetch, provider, self.api_keys()?)
+    }
+
+    fn sync_with_keys(
+        &self,
+        id: i64,
+        fetch: impl FnOnce(&str, u64) -> std::result::Result<String, PricingError>,
+        provider: &dyn LlmProvider,
+        keys: BTreeMap<String, String>,
+    ) -> Result<MaintenanceEvent> {
         let _sync = self.inner.sync_lock.lock().expect("pricing sync mutex");
         let source = self.store().get_source(id)?;
-        let schedules = fetch(&source.input.url, FETCH_TIMEOUT_SECS)
-            .and_then(|page| parse_pricing_with_llm(provider, &page, &source.input.url));
+        let hints = self.store().model_hints(&source.input.provider_id)?;
+        let schedules = fetch(&source.input.url, FETCH_TIMEOUT_SECS).and_then(|page| {
+            parse_pricing_with_known_models(provider, &page, &source.input.url, &hints)
+        });
         match schedules {
             Ok(schedules) => self.store().record_check(&source, schedules),
             Err(error) => {
-                self.store().sync_error(&source, &error.to_string())?;
-                Err(error.into())
+                let mut message = error.to_string();
+                let mut secrets = keys
+                    .into_values()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>();
+                secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+                for key in secrets {
+                    message = message.replace(&key, "***");
+                }
+                self.store().sync_error(&source, &message)?;
+                if message == error.to_string() {
+                    Err(error.into())
+                } else {
+                    Err(JobsError::External(message))
+                }
             }
         }
     }
@@ -778,7 +894,7 @@ impl JobManager {
                 _ = shutdown_requested(&mut shutdown) => return,
                 _ = ticks.tick() => {}
             }
-            if self.pricing_parser_llm().is_none() {
+            if matches!(self.store().get_pricing_parser_model_id(), Ok(None)) {
                 continue;
             }
             match self

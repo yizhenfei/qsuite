@@ -1722,6 +1722,9 @@ fn mine_cli_key_model_progress_and_sigterm_work_with_a_local_provider() {
         reader.read_exact(&mut body).unwrap();
         let request: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(request["model"], "override-model");
+        assert!(request.get("temperature").is_none());
+        assert!(request.get("response_format").is_none());
+        assert_eq!(request["reasoning_effort"], "medium");
 
         arrived.send(()).unwrap();
         respond.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1733,9 +1736,7 @@ fn mine_cli_key_model_progress_and_sigterm_work_with_a_local_provider() {
     });
 
     let mut command = mine_command(&tmp.0);
-    let config = format!(
-        "[llm]\nendpoint={endpoint:?}\nmodel=''\napi_key='mock-toml-key'\napi_key_env='QFACTOR_MOCK_KEY'\ntimeout_secs=5\nmax_retries=0\n\n[eval]\nstart_date='2024-01-01'\n"
-    );
+    let config = "[llm]\ntemperature=0.5\nmodel=''\napi_key='mock-toml-key'\napi_key_env='QFACTOR_MOCK_KEY'\ntimeout_secs=5\nmax_retries=0\n\n[eval]\nstart_date='2024-01-01'\n";
     fs::write(tmp.0.join("mine.toml"), config).unwrap();
     let mut child = command
         .env("QFACTOR_MOCK_KEY", "mock-env-key")
@@ -1745,6 +1746,12 @@ fn mine_cli_key_model_progress_and_sigterm_work_with_a_local_provider() {
             "mock-cli-key",
             "--model",
             "override-model",
+            "--endpoint",
+            &endpoint,
+            "--no-temperature",
+            "--no-json-object",
+            "--reasoning-effort",
+            "medium",
             "--progress-json",
             "--json",
         ])

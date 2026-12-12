@@ -227,20 +227,23 @@ export interface ServiceStatus {
 }
 
 export interface CostPolicy {
-  pricing_model: string;
   max_cost_per_factor: Decimal;
   window_secs: number;
   max_total_cost: Decimal | null;
 }
 
-export type SubmitJob = {
-  title?: string;
-  extra_prompt?: string;
-  cost_policy: Omit<CostPolicy, 'max_total_cost'> & { max_total_cost?: Decimal };
-} & ({ config_toml: string } | { config_path: string });
+export interface SubmitJobInput {
+  title: string;
+  model_id: number;
+  config_toml: string;
+  extra_prompt?: string | null;
+  cost_policy: Omit<CostPolicy, 'max_total_cost'> & { max_total_cost?: Decimal | null };
+}
 
 export interface Job extends CostPolicy {
   id: number;
+  model_id: number;
+  pricing_model: string;
   kind: string;
   status: JobStatus;
   title: string;
@@ -342,14 +345,26 @@ export interface JobConversations {
   runs: RunConversation[];
 }
 
-export interface ParserConfig {
-  configured: boolean;
-  endpoint: string | null;
-  model: string | null;
+export interface LlmProviderInput {
+  id: string;
+  name: string;
+  protocol: string;
+  endpoint: string;
+}
+
+export interface LlmProvider extends LlmProviderInput {
+  created_at: string;
+  updated_at: string;
+  api_key_configured: boolean;
   api_key_masked: string | null;
 }
 
+export interface PricingParserSetting {
+  model_id: number | null;
+}
+
 export interface SourceInput {
+  provider_id: string;
   name: string;
   url: string;
   auto_sync_enabled: boolean;
@@ -395,8 +410,19 @@ export interface ModelSchedule {
   override_rules: TierRule[];
 }
 
-export interface ModelPricing extends ModelSchedule {
-  source_id: number | null;
+export interface LlmModelInput {
+  provider_id: string;
+  api_model: string;
+  display_name: string;
+  supports_temperature: boolean;
+  supports_json_object: boolean;
+  reasoning_efforts: string[];
+  pricing_source_id: number | null;
+  schedule: ModelSchedule;
+}
+
+export interface LlmModel extends LlmModelInput {
+  id: number;
   updated_at: string;
 }
 

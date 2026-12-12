@@ -1,7 +1,8 @@
 import { Fragment, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { ModelPricing, PriceRates, PricingSource, SourceInput } from '../api/types';
+import { ModelOptions, ProviderOptions } from './LlmOptions';
+import type { LlmProvider, LlmProviderInput, LlmModel, PriceRates, PricingSource, SourceInput } from '../api/types';
 import ModelEditorModal from './ModelEditorModal';
 import {
   Dialog, Empty, ErrorText, dateLabel, describeRule, durationLabel, errorMessage,
@@ -14,6 +15,7 @@ const rateKeys = Object.keys(rateFields) as (keyof PriceRates)[];
 
 function sourceInput(source: PricingSource): SourceInput {
   return {
+    provider_id: source.provider_id,
     name: source.name,
     url: source.url,
     auto_sync_enabled: source.auto_sync_enabled,
@@ -21,35 +23,101 @@ function sourceInput(source: PricingSource): SourceInput {
   };
 }
 
-function ParserCard() {
-  const { data, error, retry, loading } = useQuery(api.parser);
+function ProviderEditor({ initial, onClose, onSaved }: {
+  initial?: LlmProvider;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [id, setId] = useState(initial?.id ?? '');
+  const [name, setName] = useState(initial?.name ?? '');
+  const [endpoint, setEndpoint] = useState(initial?.endpoint ?? '');
+  const protocol = initial?.protocol ?? 'openai_compat';
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const input: LlmProviderInput = { id: id.trim(), name: name.trim(), endpoint: endpoint.trim(), protocol };
+    if (!input.id || !input.name) return setError('请填写供应商 ID 和名称');
+    setBusy(true);
+    setError(undefined);
+    try {
+      if (initial) await api.updateProvider(initial.id, input);
+      else await api.createProvider(input);
+      onSaved();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog title={initial ? '编辑供应商' : '添加供应商'} onClose={onClose} busy={busy}>
+      <form className="dialog-form" onSubmit={save}>
+        <div className="dialog-body form-stack">
+          <label>供应商 ID<input className="mono" required readOnly={!!initial} value={id} onChange={(event) => setId(event.target.value)} /></label>
+          <label>名称<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
+          <label>协议<input className="mono" readOnly value={protocol} /></label>
+          <label>Endpoint<input className="mono" type="url" required value={endpoint} onChange={(event) => setEndpoint(event.target.value)} /></label>
+          <ErrorText message={error} />
+        </div>
+        <footer className="dialog-footer">
+          <button type="button" className="button muted" onClick={onClose} disabled={busy}>取消</button>
+          <button type="submit" className="button primary" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+        </footer>
+      </form>
+    </Dialog>
+  );
+}
+
+function ParserCard({ providers, models, notify, refresh }: {
+  providers?: LlmProvider[];
+  models?: LlmModel[];
+  notify: Notify;
+  refresh: number;
+}) {
+  const parser = useQuery(api.parser, { refresh });
+  const [busy, setBusy] = useState(false);
+
+  async function change(value: string) {
+    setBusy(true);
+    try {
+      const setting = await api.updateParser({ model_id: value ? Number(value) : null });
+      parser.update(() => setting);
+      notify(setting.model_id === null ? '已清除解析模型' : '已保存解析模型');
+    } catch (cause) {
+      notify(errorMessage(cause), 'red');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <section className="surface parser-card" aria-label="全局解析用 LLM">
       <div className="panel-heading">
         <h2>全局解析用 LLM</h2>
-        {data && <span className={data.configured ? 'green' : 'muted'}>{data.configured ? '已配置' : '未配置'}</span>}
+        {busy && <span className="muted">保存中…</span>}
       </div>
-      <ErrorText message={error} retry={retry} />
-      {loading && <Empty>正在加载解析配置…</Empty>}
-      {data?.configured && (
-        <dl className="parser-details">
-          <dt className="muted">Endpoint</dt><dd className="mono">{data.endpoint}</dd>
-          <dt className="muted">Model</dt><dd className="mono">{data.model}</dd>
-          <dt className="muted">API Key</dt><dd className="mono">{data.api_key_masked}</dd>
-        </dl>
-      )}
-      <p className="muted">请在 <code>qsuited.toml</code> 中修改 <code>[pricing_parser_llm]</code> 并重启 <code>qsuited</code>。</p>
+      <ErrorText message={parser.error} retry={parser.retry} />
+      <select aria-label="解析模型" disabled={busy || !parser.data || !models}
+        value={parser.data?.model_id ?? ''} onChange={(event) => void change(event.target.value)}>
+        <option value="">{parser.loading || !models ? '正在加载…' : '未配置'}</option>
+        <ModelOptions models={models} providers={providers} />
+      </select>
+      <p className="muted">用于解析各供应商的报价网页，选择后自动保存。</p>
     </section>
   );
 }
 
-function SourceEditor({ initial, onClose, onSaved }: {
+function SourceEditor({ providers, initial, onClose, onSaved }: {
+  providers: LlmProvider[];
   initial?: PricingSource;
   onClose: () => void;
   onSaved: (source: PricingSource) => void;
 }) {
   const [input, setInput] = useState<SourceInput>(() => initial ? sourceInput(initial) : {
-    name: '', url: '', auto_sync_enabled: false, sync_interval_secs: dailyInterval,
+    provider_id: '', name: '', url: '', auto_sync_enabled: false, sync_interval_secs: dailyInterval,
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -58,6 +126,7 @@ function SourceEditor({ initial, onClose, onSaved }: {
     event.preventDefault();
     setError(undefined);
     const body: SourceInput = {
+      provider_id: input.provider_id,
       name: input.name.trim(),
       url: input.url.trim(),
       auto_sync_enabled: input.auto_sync_enabled,
@@ -78,6 +147,11 @@ function SourceEditor({ initial, onClose, onSaved }: {
     <Dialog title={initial ? '编辑抓取源' : '添加抓取源'} onClose={onClose} busy={busy}>
       <form className="dialog-form" onSubmit={save}>
         <div className="dialog-body form-stack">
+          <label>供应商
+            <select required value={input.provider_id} onChange={(event) => setInput({ ...input, provider_id: event.target.value })}>
+              <ProviderOptions providers={providers} />
+            </select>
+          </label>
           <label>名称<input required value={input.name} onChange={(event) => setInput({ ...input, name: event.target.value })} /></label>
           <label>网页 URL<input className="mono" type="url" required value={input.url} onChange={(event) => setInput({ ...input, url: event.target.value })} /></label>
           <label className="check-label">
@@ -95,21 +169,23 @@ function SourceEditor({ initial, onClose, onSaved }: {
   );
 }
 
-type DeleteTarget = { kind: 'source'; item: PricingSource } | { kind: 'model'; item: ModelPricing };
+type DeleteTarget = { kind: 'provider'; item: LlmProvider } | { kind: 'source'; item: PricingSource } | { kind: 'model'; item: LlmModel };
 
-function DeleteDialog({ target, onClose, onDeleted }: { target: DeleteTarget; onClose: () => void; onDeleted: () => void }) {
+function DeleteDialog({ providerName, target, onClose, onDeleted }: { providerName?: string; target: DeleteTarget; onClose: () => void; onDeleted: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const isSource = target.kind === 'source';
-  const label = isSource ? '抓取源' : '模型报价';
-  const name = isSource ? target.item.name : target.item.model;
+  const label = target.kind === 'source' ? '抓取源' : target.kind === 'provider' ? '供应商' : '模型';
+  const name = target.kind === 'model'
+    ? `${providerName ?? target.item.provider_id} · ${target.item.display_name} (#${target.item.id})`
+    : target.item.name;
 
   async function remove() {
     setBusy(true);
     setError(undefined);
     try {
       if (target.kind === 'source') await api.deleteSource(target.item.id);
-      else await api.deleteModel(target.item.model);
+      else if (target.kind === 'provider') await api.deleteProvider(target.item.id);
+      else await api.deleteModel(target.item.id);
       onDeleted();
     } catch (cause) {
       setError(errorMessage(cause));
@@ -132,12 +208,14 @@ function DeleteDialog({ target, onClose, onDeleted }: { target: DeleteTarget; on
   );
 }
 
-function ScheduleRows({ schedule, separateZones, onEdit, onDelete }: {
-  schedule: ModelPricing;
+function ScheduleRows({ model, providerName, separateZones, onEdit, onDelete }: {
+  model: LlmModel;
+  providerName: string;
   separateZones: boolean;
   onEdit: () => void;
   onDelete: () => void;
 }) {
+  const { schedule } = model;
   const tiers = [
     ...schedule.override_rules.map((rule) => ({ name: rule.name, window: describeRule(rule), rates: rule.rates })),
     { name: schedule.default_tier_name, window: schedule.override_rules.length ? '其余时间' : '全天', rates: schedule.default_tier },
@@ -147,7 +225,16 @@ function ScheduleRows({ schedule, separateZones, onEdit, onDelete }: {
       {tiers.map(({ name, window, rates }, index) => (
         <tr key={index}>
           <td className="strong">
-            {index === 0 && <>{schedule.model}{separateZones && <div className="muted">{timeZoneLabel(schedule.timezone_offset_minutes)}</div>}</>}
+            {index === 0 && <>
+              <div>{providerName} · {model.display_name}</div>
+              {model.display_name !== model.api_model && <div className="muted">{model.api_model}</div>}
+              <div className="model-capabilities">
+                {model.supports_temperature && <span className="llm-badge">temp</span>}
+                {model.supports_json_object && <span className="llm-badge">json_object</span>}
+                {model.reasoning_efforts.map((effort) => <span key={effort} className="llm-badge blue" title="Reasoning Effort">{effort}</span>)}
+              </div>
+              <div className="muted">{schedule.currency}{separateZones && ` · ${timeZoneLabel(schedule.timezone_offset_minutes)}`}</div>
+            </>}
           </td>
           <td className={name === 'off_peak' ? 'green' : 'muted'}>{tierLabel(name)}</td>
           <td className="muted">{window}</td>
@@ -157,8 +244,8 @@ function ScheduleRows({ schedule, separateZones, onEdit, onDelete }: {
           ))}
           <td className="numeric">
             {index === 0 && <div className="row-buttons justify-end">
-              <button type="button" className="text-button muted" aria-label={`编辑模型 ${schedule.model}`} onClick={onEdit}>编辑</button>
-              <button type="button" className="text-button red" aria-label={`删除模型 ${schedule.model}`} onClick={onDelete}>删除</button>
+              <button type="button" className="text-button muted" aria-label={`编辑模型 ${providerName} · ${model.display_name}`} onClick={onEdit}>编辑</button>
+              <button type="button" className="text-button red" aria-label={`删除模型 ${providerName} · ${model.display_name}`} onClick={onDelete}>删除</button>
             </div>}
           </td>
         </tr>
@@ -170,18 +257,21 @@ function ScheduleRows({ schedule, separateZones, onEdit, onDelete }: {
 export default function PricingView({ notify, refreshStatus }: { notify: Notify; refreshStatus: () => void }) {
   const [sourceRevision, setSourceRevision] = useState(0);
   const [modelRevision, setModelRevision] = useState(0);
+  const providers = useQuery(api.providers);
+  const providerNames = new Map(providers.data?.map(({ id, name }) => [id, name]));
+  const [providerEditor, setProviderEditor] = useState<LlmProvider | 'new'>();
   const [sourceEditor, setSourceEditor] = useState<PricingSource | 'new'>();
-  const [modelEditor, setModelEditor] = useState<ModelPricing | 'new'>();
+  const [modelEditor, setModelEditor] = useState<LlmModel | 'new'>();
   const [deleteTarget, setDeleteTarget] = useState<DeleteTarget>();
   const [busySources, setBusySources] = useState<Record<number, 'toggle' | 'sync' | undefined>>({});
   const [sourceError, setSourceError] = useState<string>();
   const sources = useQuery(api.sources, { refresh: sourceRevision });
   const models = useQuery(api.models, { refresh: modelRevision });
-  const zones = new Set(models.data?.map((schedule) => schedule.timezone_offset_minutes));
-  const currencies = new Set(models.data?.map((schedule) => schedule.currency));
+  const zones = new Set(models.data?.map(({ schedule }) => schedule.timezone_offset_minutes));
+  const currencies = new Set(models.data?.map(({ schedule }) => schedule.currency));
   const priceUnit = models.data?.length ? [
-    currencies.size === 1 ? `${models.data[0].currency} / 1M Tokens` : '每百万 Tokens',
-    zones.size === 1 ? timeZoneLabel(models.data[0].timezone_offset_minutes) : undefined,
+    currencies.size === 1 ? `${models.data[0].schedule.currency} / 1M Tokens` : '每百万 Tokens',
+    zones.size === 1 ? timeZoneLabel(models.data[0].schedule.timezone_offset_minutes) : undefined,
   ].filter(Boolean).join(' · ') : '每百万 Tokens';
 
   function changeSource(updated: PricingSource) {
@@ -215,12 +305,53 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
 
   return (
     <section className="view" aria-label="模型报价">
+      <section className="surface pricing-table-card" aria-label="供应商">
+        <div className="panel-heading bordered">
+          <div className="pricing-heading">
+            <h2>供应商 (Providers)</h2>
+            <span className="muted">在 <code>qsuited.toml</code> 的 <code>[llm.api_keys]</code> 中按供应商 ID 配置密钥。</span>
+          </div>
+          <button type="button" className="text-button muted" onClick={() => setProviderEditor('new')}>+ 添加供应商</button>
+        </div>
+        <ErrorText message={providers.error} retry={providers.retry} />
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead><tr>
+              <th>名称</th><th>ID</th><th>协议</th><th>Endpoint</th><th>API Key</th><th className="numeric">操作</th>
+            </tr></thead>
+            <tbody>
+              {!providers.data?.length && <tr><td colSpan={6}><Empty>
+                {providers.loading ? '正在加载供应商…' : providers.error ? '供应商暂不可用' : '请先添加供应商，再配置模型和抓取源'}
+              </Empty></td></tr>}
+              {providers.data?.map((provider) => (
+                <tr key={provider.id}>
+                  <td className="strong">{provider.name}</td>
+                  <td className="mono">{provider.id}</td>
+                  <td className="mono muted">{provider.protocol}</td>
+                  <td className="mono">{provider.endpoint}</td>
+                  <td><span className={`llm-badge ${provider.api_key_configured ? 'green' : 'amber'}`}>
+                    {provider.api_key_configured ? `已配置 ${provider.api_key_masked ?? ''}` : '未配置'}
+                  </span></td>
+                  <td className="numeric">
+                    <div className="row-buttons justify-end">
+                      <button type="button" className="text-button muted" aria-label={`编辑供应商 ${provider.name}`}
+                        onClick={() => setProviderEditor(provider)}>编辑</button>
+                      <button type="button" className="text-button red" aria-label={`删除供应商 ${provider.name}`}
+                        onClick={() => setDeleteTarget({ kind: 'provider', item: provider })}>删除</button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
       <div className="pricing-cards">
-        <ParserCard />
-        <section className="surface sources-card" aria-label="报价网页抓取源">
+        <ParserCard providers={providers.data} models={models.data} notify={notify} refresh={modelRevision} />
+        <section className="surface sources-card" aria-label="定价抓取源">
           <div className="panel-heading bordered">
-            <h2>报价网页抓取源</h2>
-            <button type="button" className="text-button muted" onClick={() => setSourceEditor('new')}>+ 添加源</button>
+            <h2>定价抓取源</h2>
+            <button type="button" className="text-button muted" disabled={!providers.data?.length} onClick={() => setSourceEditor('new')}>+ 添加源</button>
           </div>
           <ErrorText message={sources.error} retry={sources.retry} />
           <ErrorText message={sourceError} />
@@ -234,6 +365,7 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
                 <li className="source-row" key={source.id}>
                   <div className="source-info">
                     <div className="source-name">
+                      <span className="llm-badge">{providerNames.get(source.provider_id) ?? source.provider_id}</span>
                       <h3>{source.name}</h3>
                       <label className={`check-label ${source.auto_sync_enabled ? 'green' : 'muted'}`}>
                         <input type="checkbox" role="switch" checked={source.auto_sync_enabled} disabled={!!busy}
@@ -262,10 +394,10 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
           </ul>
         </section>
       </div>
-      <section className="surface pricing-table-card" aria-label="生效分时段价目表">
+      <section className="surface pricing-table-card" aria-label="模型列表与分时定价">
         <div className="panel-heading bordered">
-          <div className="pricing-heading"><h2>生效分时段价目表</h2><span className="mono muted">{priceUnit}</span></div>
-          <button type="button" className="text-button muted" onClick={() => setModelEditor('new')}>+ 手动新增模型</button>
+          <div className="pricing-heading"><h2>模型列表与分时定价</h2><span className="mono muted">{priceUnit}</span></div>
+          <button type="button" className="text-button muted" disabled={!providers.data?.length} onClick={() => setModelEditor('new')}>+ 手动新增模型</button>
         </div>
         <ErrorText message={models.error} retry={models.retry} />
         <div className="table-scroll">
@@ -279,15 +411,21 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
               {!models.data?.length && <tr><td colSpan={7}><Empty>
                 {models.loading ? '正在加载报价…' : models.error ? '价目表暂不可用' : '暂无模型报价'}
               </Empty></td></tr>}
-              {models.data?.map((schedule) => (
-                <ScheduleRows key={schedule.model} schedule={schedule} separateZones={zones.size > 1}
-                  onEdit={() => setModelEditor(schedule)} onDelete={() => setDeleteTarget({ kind: 'model', item: schedule })} />
+              {models.data?.map((model) => (
+                <ScheduleRows key={model.id} model={model} providerName={providerNames.get(model.provider_id) ?? model.provider_id} separateZones={zones.size > 1}
+                  onEdit={() => setModelEditor(model)} onDelete={() => setDeleteTarget({ kind: 'model', item: model })} />
               ))}
             </tbody>
           </table>
         </div>
       </section>
-      {sourceEditor && <SourceEditor initial={sourceEditor === 'new' ? undefined : sourceEditor}
+      {providerEditor && <ProviderEditor initial={providerEditor === 'new' ? undefined : providerEditor}
+        onClose={() => setProviderEditor(undefined)} onSaved={() => {
+          setProviderEditor(undefined);
+          providers.retry();
+          notify('已保存供应商');
+        }} />}
+      {sourceEditor && <SourceEditor providers={providers.data ?? []} initial={sourceEditor === 'new' ? undefined : sourceEditor}
         onClose={() => setSourceEditor(undefined)} onSaved={(source) => {
           changeSource(source);
           setSourceEditor(undefined);
@@ -295,27 +433,32 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
           refreshStatus();
           notify('已保存抓取源');
         }} />}
-      {modelEditor && <ModelEditorModal initial={modelEditor === 'new' ? undefined : modelEditor}
+      {modelEditor && <ModelEditorModal providers={providers.data ?? []} sources={sources.data ?? []}
+        initial={modelEditor === 'new' ? undefined : modelEditor}
         onClose={() => setModelEditor(undefined)} onSaved={() => {
           setModelEditor(undefined);
           setModelRevision((value) => value + 1);
           notify('已保存模型报价');
         }} />}
-      {deleteTarget && <DeleteDialog target={deleteTarget} onClose={() => setDeleteTarget(undefined)} onDeleted={() => {
-        if (deleteTarget.kind === 'source') {
-          const id = deleteTarget.item.id;
-          sources.update((current) => current.filter((source) => source.id !== id));
-          setSourceRevision((value) => value + 1);
-          refreshStatus();
-          notify('已删除抓取源', 'muted');
-        } else {
-          const model = deleteTarget.item.model;
-          models.update((current) => current.filter((item) => item.model !== model));
-          setModelRevision((value) => value + 1);
-          notify('已删除模型报价', 'muted');
-        }
-        setDeleteTarget(undefined);
-      }} />}
+      {deleteTarget && <DeleteDialog target={deleteTarget}
+        providerName={deleteTarget.kind === 'model' ? providerNames.get(deleteTarget.item.provider_id) : undefined}
+        onClose={() => setDeleteTarget(undefined)} onDeleted={() => {
+          if (deleteTarget.kind === 'source') {
+            const id = deleteTarget.item.id;
+            sources.update((current) => current.filter((source) => source.id !== id));
+            setSourceRevision((value) => value + 1);
+            refreshStatus();
+            notify('已删除抓取源', 'muted');
+          } else if (deleteTarget.kind === 'provider') {
+            providers.retry();
+            notify('已删除供应商', 'muted');
+          } else {
+            models.update((current) => current.filter((item) => item.id !== deleteTarget.item.id));
+            setModelRevision((value) => value + 1);
+            notify('已删除模型报价', 'muted');
+          }
+          setDeleteTarget(undefined);
+        }} />}
     </section>
   );
 }

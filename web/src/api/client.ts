@@ -1,7 +1,7 @@
 import type {
   AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations, JobDetail, JobStatus,
-  LogChunk, MaintenanceEvent, ModelPricing,
-  ModelSchedule, ParserConfig, PricingSource, RoundMetrics, ServiceStatus, SourceInput, SubmitJob,
+  LogChunk, MaintenanceEvent, LlmModel, LlmModelInput, LlmProvider, LlmProviderInput,
+  PricingParserSetting, PricingSource, RoundMetrics, ServiceStatus, SourceInput, SubmitJobInput,
   UpdateFactor,
 } from './types';
 
@@ -63,7 +63,7 @@ function write<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: object
   return request<T>(path, { method, body: body && JSON.stringify(body) });
 }
 
-const modelPath = (model: string) => `/pricing/models/${encodeURIComponent(model)}`;
+const providerPath = (id: string) => `/llm/providers/${encodeURIComponent(id)}`;
 
 export const api = {
   authMe: (signal?: AbortSignal) => request<AuthState>('/auth/me', { signal, cache: 'no-store' }),
@@ -78,7 +78,7 @@ export const api = {
     request<FactorPage>(`/factors${queryString({ ...params })}`, { signal }),
   factor: (id: number, signal: AbortSignal) => request<FactorFullDetail>(`/factors/${id}`, { signal }),
   updateFactor: (id: number, input: UpdateFactor) => write<FactorFullDetail>(`/factors/${id}`, 'PUT', input),
-  submitJob: (input: SubmitJob) => write<Job>('/jobs', 'POST', input),
+  submitJob: (input: SubmitJobInput) => write<Job>('/jobs', 'POST', input),
   cancelJob: (id: number) => write<Job>(`/jobs/${id}/cancel`, 'POST'),
   metrics: (id: number, limit: number, offset: number, signal: AbortSignal) =>
     request<RoundMetrics[]>(`/jobs/${id}/metrics${queryString({ limit, offset })}`, { signal }),
@@ -90,15 +90,20 @@ export const api = {
     request<MaintenanceEvent[]>(`/maintenance/events${queryString({ status, limit, offset })}`, { signal }),
   resolveEvent: (id: number, action: 'approve' | 'reject') =>
     write<MaintenanceEvent>(`/maintenance/events/${id}/${action}`, 'POST'),
-  parser: (signal: AbortSignal) => request<ParserConfig>('/settings/pricing-parser', { signal }),
+  providers: (signal: AbortSignal) => request<LlmProvider[]>('/llm/providers', { signal }),
+  createProvider: (input: LlmProviderInput) => write<LlmProvider>('/llm/providers', 'POST', input),
+  updateProvider: (id: string, input: LlmProviderInput) => write<LlmProvider>(providerPath(id), 'PUT', input),
+  deleteProvider: (id: string) => write<{ id: string; deleted: boolean }>(providerPath(id), 'DELETE'),
+  models: (signal: AbortSignal) => request<LlmModel[]>('/llm/models', { signal }),
+  createModel: (input: LlmModelInput) => write<LlmModel>('/llm/models', 'POST', input),
+  updateModel: (id: number, input: LlmModelInput) => write<LlmModel>(`/llm/models/${id}`, 'PUT', input),
+  deleteModel: (id: number) => write<{ id: number; deleted: boolean }>(`/llm/models/${id}`, 'DELETE'),
+  parser: (signal: AbortSignal) => request<PricingParserSetting>('/settings/pricing-parser', { signal }),
+  updateParser: (input: PricingParserSetting) => write<PricingParserSetting>('/settings/pricing-parser', 'PUT', input),
   sources: (signal: AbortSignal) => request<PricingSource[]>('/pricing/sources', { signal }),
   createSource: (input: SourceInput) => write<PricingSource>('/pricing/sources', 'POST', input),
   updateSource: (id: number, input: SourceInput) =>
     write<PricingSource>(`/pricing/sources/${id}`, 'PUT', input),
   deleteSource: (id: number) => write<{ id: number; deleted: true }>(`/pricing/sources/${id}`, 'DELETE'),
   syncSource: (id: number) => write<MaintenanceEvent>(`/pricing/sources/${id}/sync`, 'POST'),
-  models: (signal: AbortSignal) => request<ModelPricing[]>('/pricing/models', { signal }),
-  createModel: (input: ModelSchedule) => write<ModelPricing>('/pricing/models', 'POST', input),
-  updateModel: (model: string, input: ModelSchedule) => write<ModelPricing>(modelPath(model), 'PUT', input),
-  deleteModel: (model: string) => write<{ model: string; deleted: true }>(modelPath(model), 'DELETE'),
 };
