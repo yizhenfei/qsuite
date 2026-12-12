@@ -97,7 +97,7 @@ fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMining
         extra_prompt: None,
         model_id: 1,
         cost_policy: CostPolicy {
-            max_cost_per_factor: Decimal::ONE,
+            max_cost_per_factor: Some(Decimal::ONE),
             window_secs,
             max_total_cost: max_total_cost.map(Decimal::from),
             max_total_output_tokens: None,
@@ -875,6 +875,46 @@ else:
     assert!(!log.contains(CLI_KEY));
     assert!(!log.contains("inline-test-secret"));
     stop_scheduler(stop, worker).await;
+}
+
+const ZERO_ACCEPTED_ROUNDS: &str = r#"start_run(52)
+round(1,0,10)
+time.sleep(1.2)
+round(2,0,10)
+round(3,0,300000)"#;
+
+async fn assert_continues_without_marginal_limit(manager: &JobManager, id: i64) {
+    let saved = manager.store().get_job(id).unwrap();
+    assert_eq!(saved.cost_policy.max_cost_per_factor, None);
+    let (stop, worker) = scheduler(manager);
+    let job = terminal(manager, id).await;
+    assert!(job.active_secs >= saved.cost_policy.window_secs);
+    assert_eq!(job.window.window_accepted, 0);
+    assert_eq!(job.total_rounds, 3);
+    assert_eq!(job.stop_reason.as_deref(), Some("total_cost_exceeded"));
+    stop_scheduler(stop, worker).await;
+}
+
+#[tokio::test]
+async fn submit_without_marginal_limit_continues_past_warmup() {
+    let (_dir, config) = fixture(ZERO_ACCEPTED_ROUNDS);
+    let manager = JobManager::new(config).unwrap();
+    let mut request = mining_request(1, Some(1));
+    request.cost_policy.max_cost_per_factor = None;
+    let job = manager.submit_mining_job(request).unwrap();
+    assert_continues_without_marginal_limit(&manager, job.id).await;
+}
+
+#[tokio::test]
+async fn clearing_queued_job_marginal_limit_disables_breaker() {
+    let (_dir, config) = fixture(ZERO_ACCEPTED_ROUNDS);
+    let manager = JobManager::new(config).unwrap();
+    let job = submit(&manager, 1, Some(1));
+    assert_eq!(job.cost_policy.max_cost_per_factor, Some(Decimal::ONE));
+    let mut policy = job.cost_policy;
+    policy.max_cost_per_factor = None;
+    manager.update_job_cost_policy(job.id, policy).unwrap();
+    assert_continues_without_marginal_limit(&manager, job.id).await;
 }
 
 #[tokio::test]

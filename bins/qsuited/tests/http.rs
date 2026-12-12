@@ -1065,6 +1065,21 @@ async fn jobs_http_updates_cost_policy_only_for_active_jobs() {
     assert_eq!(cleared["max_cost_per_factor"], "10");
     assert!(cleared["max_total_cost"].is_null());
 
+    for policy in [
+        json!({"max_cost_per_factor": null, "window_secs": 3600}),
+        json!({"window_secs": 3600}),
+    ] {
+        let unlimited = api(
+            &router,
+            Method::PUT,
+            &policy_url,
+            Some(policy),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(unlimited.get("max_cost_per_factor"), Some(&json!(null)));
+    }
+
     api(
         &router,
         Method::PUT,

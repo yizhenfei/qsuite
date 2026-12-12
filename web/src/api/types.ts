@@ -232,13 +232,13 @@ export interface ServiceStatus {
 }
 
 export interface CostPolicy {
-  max_cost_per_factor: Decimal;
+  max_cost_per_factor: Decimal | null;
   window_secs: number;
   max_total_cost: Decimal | null;
   max_total_output_tokens?: number | null;
 }
 
-export type UpdateCostPolicyInput = Omit<CostPolicy, 'max_total_cost'> & { max_total_cost?: Decimal | null };
+export type UpdateCostPolicyInput = Pick<CostPolicy, 'window_secs'> & Partial<Omit<CostPolicy, 'window_secs'>>;
 
 export interface SubmitJobInput {
   title: string;

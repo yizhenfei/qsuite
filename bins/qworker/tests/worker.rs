@@ -180,7 +180,7 @@ async fn scheduler_recovers_both_runs_after_sigkill_then_respawns_after_idle() {
                 config_path: None,
                 extra_prompt: None,
                 cost_policy: CostPolicy {
-                    max_cost_per_factor: Decimal::ONE,
+                    max_cost_per_factor: Some(Decimal::ONE),
                     window_secs: 3600,
                     max_total_cost: limit,
                     max_total_output_tokens: None,

@@ -446,7 +446,9 @@ impl JobManager {
             ));
         }
         if req.model_id <= 0
-            || policy.max_cost_per_factor <= Decimal::ZERO
+            || policy
+                .max_cost_per_factor
+                .is_some_and(|max| max <= Decimal::ZERO)
             || policy.window_secs == 0
             || policy.window_secs > i64::MAX as u64
             || policy
@@ -525,7 +527,9 @@ impl JobManager {
                 "max_total_output_tokens must be positive".into(),
             ));
         }
-        if policy.max_cost_per_factor <= Decimal::ZERO
+        if policy
+            .max_cost_per_factor
+            .is_some_and(|max| max <= Decimal::ZERO)
             || policy.window_secs == 0
             || policy.window_secs > i64::MAX as u64
             || policy

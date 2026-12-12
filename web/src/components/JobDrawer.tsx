@@ -339,7 +339,7 @@ function JobConfigTab({
   const editable = (job.status === 'queued' || job.status === 'running') && job.stop_reason === null;
 
   const initialMaxCost = useMemo(
-    () => modelCurrencyToCnyInput(job.max_cost_per_factor, job.currency, usdToCny),
+    () => job.max_cost_per_factor === null ? '' : modelCurrencyToCnyInput(job.max_cost_per_factor, job.currency, usdToCny),
     [job.max_cost_per_factor, job.currency, usdToCny],
   );
   const initialMinutes = useMemo(
@@ -373,8 +373,8 @@ function JobConfigTab({
   const totalChanged = total.trim() !== initialTotal;
   const dirty = maxCostChanged || minutesChanged || totalChanged || maxTotalOutputTokens.trim() !== initialTokenLimit;
 
-  const maxCostUsdHint = usdModel && decimalInput(maxCost, true)
-    ? `≈ $${maxCostChanged ? cnyToUsd(maxCost.trim(), usdToCny, 2) : Number(job.max_cost_per_factor).toFixed(2)}`
+  const maxCostUsdHint = usdModel && maxCost.trim() && decimalInput(maxCost, true)
+    ? `≈ $${maxCostChanged || job.max_cost_per_factor === null ? cnyToUsd(maxCost.trim(), usdToCny, 2) : Number(job.max_cost_per_factor).toFixed(2)}`
     : undefined;
   const totalUsdHint = usdModel && total.trim() && decimalInput(total, true)
     ? `≈ $${totalChanged || !job.max_total_cost ? cnyToUsd(total.trim(), usdToCny, 2) : Number(job.max_total_cost).toFixed(2)}`
@@ -396,7 +396,7 @@ function JobConfigTab({
     const trimmedMinutes = minutes.trim();
     const trimmedTotal = total.trim();
     const windowSecs = Number(trimmedMinutes) * 60;
-    if (!decimalInput(trimmedMaxCost, true) || (trimmedTotal && !decimalInput(trimmedTotal, true))) {
+    if ((trimmedMaxCost && !decimalInput(trimmedMaxCost, true)) || (trimmedTotal && !decimalInput(trimmedTotal, true))) {
       return setError('费用上限须为大于零的十进制金额');
     }
     if (!/^\d+$/.test(trimmedMinutes) || !Number.isSafeInteger(windowSecs) || windowSecs <= 0) {
@@ -407,9 +407,11 @@ function JobConfigTab({
       return setError('总输出 Token 上限须为正整数');
     }
 
-    const nextMaxCost = maxCostChanged
-      ? (usdModel ? cnyToUsd(trimmedMaxCost, usdToCny, 4) : trimmedMaxCost)
-      : job.max_cost_per_factor;
+    const nextMaxCost = !trimmedMaxCost
+      ? null
+      : maxCostChanged
+        ? (usdModel ? cnyToUsd(trimmedMaxCost, usdToCny, 4) : trimmedMaxCost)
+        : job.max_cost_per_factor;
     const nextWindowSecs = minutesChanged ? windowSecs : job.window_secs;
     const nextMaxTotal = !trimmedTotal
       ? null
@@ -453,10 +455,10 @@ function JobConfigTab({
       <div className="field-grid two">
         <label>
           <span className="label-row">
-            <span>单因子上限 (¥)</span>
+            <span>单因子上限 (¥)（可选）</span>
             {maxCostUsdHint && <span className="mono muted" title={`按 1 USD = ¥${usdToCny} 折算`}>{maxCostUsdHint}</span>}
           </span>
-          <input className="mono" required inputMode="decimal" disabled={!editable || saving}
+          <input className="mono" placeholder="不限" inputMode="decimal" disabled={!editable || saving}
             value={maxCost} onChange={(event) => setMaxCost(event.target.value)} />
         </label>
         <label>时间窗口（分钟）

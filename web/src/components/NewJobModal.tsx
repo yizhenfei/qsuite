@@ -75,7 +75,7 @@ export default function NewJobModal({
     setError(undefined);
     const windowSecs = Number(minutes) * 60;
     if (!selectedModel) return setError('请选择计价模型');
-    if (!decimalInput(maxCost, true) || (total.trim() && !decimalInput(total, true))) {
+    if ((maxCost.trim() && !decimalInput(maxCost, true)) || (total.trim() && !decimalInput(total, true))) {
       return setError('费用上限须为大于零的十进制金额');
     }
     if (!/^\d+$/.test(minutes) || !Number.isSafeInteger(windowSecs) || windowSecs <= 0) {
@@ -98,7 +98,9 @@ export default function NewJobModal({
 
     setBusy(true);
     try {
-      const maxCostInModelCurrency = usdModel ? cnyToUsd(maxCost.trim(), usdToCny, 4) : maxCost.trim();
+      const maxCostInModelCurrency = maxCost.trim()
+        ? (usdModel ? cnyToUsd(maxCost.trim(), usdToCny, 4) : maxCost.trim())
+        : undefined;
       const maxTotalInModelCurrency = total.trim()
         ? (usdModel ? cnyToUsd(total.trim(), usdToCny, 4) : total.trim())
         : undefined;
@@ -156,10 +158,10 @@ export default function NewJobModal({
           <div className="field-grid two">
             <label>
               <span className="label-row">
-                <span>单因子上限 (¥)</span>
+                <span>单因子上限 (¥)（可选）</span>
                 {maxCostUsdHint && <span className="mono muted" title={`按 1 USD = ¥${usdToCny} 折算为美元提交`}>{maxCostUsdHint}</span>}
               </span>
-              <input className="mono" required inputMode="decimal" value={maxCost} onChange={(event) => setMaxCost(event.target.value)} />
+              <input className="mono" placeholder="不限" inputMode="decimal" value={maxCost} onChange={(event) => setMaxCost(event.target.value)} />
             </label>
             <label>时间窗口（分钟）
               <input className="mono" type="number" min={1} step={1} required value={minutes} onChange={(event) => setMinutes(event.target.value)} />

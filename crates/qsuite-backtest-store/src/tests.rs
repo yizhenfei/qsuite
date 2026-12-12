@@ -264,7 +264,7 @@ fn concurrent_readers_and_stores_share_one_database() {
                             extra_prompt: None,
                             model_id: 1,
                             cost_policy: CostPolicy {
-                                max_cost_per_factor: Decimal::ONE,
+                                max_cost_per_factor: Some(Decimal::ONE),
                                 window_secs: 3600,
                                 max_total_cost: None,
                                 max_total_output_tokens: None,

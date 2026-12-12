@@ -354,13 +354,11 @@ export function decimalInput(value: string, positive = false) {
 export function MarginalCost({ job, usdToCny }: { job: Job; usdToCny?: string }) {
   const { cost_per_factor, window_cost, window_accepted } = job.window;
   if (job.status === 'queued') return <span className="muted">—</span>;
+  const limit = job.max_cost_per_factor;
   if (cost_per_factor === null) {
-    return decimalParts(window_cost).units > 0n ? <strong className="red">∞</strong> : <span className="muted">热身中</span>;
+    return decimalParts(window_cost).units > 0n ? <strong className={limit ? 'red' : 'muted'}>∞</strong> : <span className="muted">热身中</span>;
   }
   const accepted = BigInt(window_accepted);
-  const limit = job.max_cost_per_factor;
-  const exceeded = scaledCompare(window_cost, limit, 1n, accepted);
-  const nearLimit = scaledCompare(window_cost, limit, 5n, 4n * accepted);
   const rate = usdToCny ?? DEFAULT_USD_TO_CNY;
   const convert = Boolean(usdToCny && isUsd(job.currency));
   const display = convert
@@ -370,6 +368,9 @@ export function MarginalCost({ job, usdToCny }: { job: Job; usdToCny?: string })
   const hint = convert
     ? `近 ${durationLabel(job.window_secs)} · 原价 ${orig}（1 USD = ¥${rate}）`
     : `近 ${durationLabel(job.window_secs)} · ${money(cost_per_factor, job.currency)}`;
+  if (limit === null) return <span title={hint}>{display}</span>;
+  const exceeded = scaledCompare(window_cost, limit, 1n, accepted);
+  const nearLimit = scaledCompare(window_cost, limit, 5n, 4n * accepted);
   return <span className={exceeded ? 'red strong' : nearLimit ? 'amber' : 'green'} title={hint}>{display}</span>;
 }
 

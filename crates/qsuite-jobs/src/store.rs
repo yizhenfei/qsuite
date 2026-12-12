@@ -169,8 +169,8 @@ fn default_window_secs() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CostPolicy {
-    #[serde(with = "rust_decimal::serde::str")]
-    pub max_cost_per_factor: Decimal,
+    #[serde(default, with = "rust_decimal::serde::str_option")]
+    pub max_cost_per_factor: Option<Decimal>,
     #[serde(default = "default_window_secs")]
     pub window_secs: u64,
     #[serde(default, with = "rust_decimal::serde::str_option")]
@@ -445,7 +445,14 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         pricing_model: row.get("pricing_model")?,
         reasoning_effort: row.get("reasoning_effort")?,
         cost_policy: CostPolicy {
-            max_cost_per_factor: decimal_field(row, "max_cost_per_factor")?,
+            max_cost_per_factor: row
+                .get::<_, Option<String>>("max_cost_per_factor")?
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(Decimal::from_str_exact)
+                .transpose()
+                .map_err(decode_error)?,
             max_total_output_tokens: row.get("max_total_output_tokens")?,
             max_total_cost: row
                 .get::<_, Option<String>>("max_total_cost")?
@@ -962,7 +969,7 @@ impl Store {
                     title.as_deref().unwrap_or(&model.display_name),
                     model.display_name,
                     model.schedule.currency,
-                    policy.max_cost_per_factor.to_string(),
+                    policy.max_cost_per_factor.map_or_else(String::new, |v| v.to_string()),
                     policy.window_secs,
                     policy.max_total_cost.map(|cost| cost.to_string()),
                     policy.max_total_output_tokens,
@@ -1269,7 +1276,9 @@ impl Store {
                 max_total_cost = ?4, max_total_output_tokens = ?5, updated_at = ?6 WHERE id = ?1",
                 params![
                     id,
-                    policy.max_cost_per_factor.to_string(),
+                    policy
+                        .max_cost_per_factor
+                        .map_or_else(String::new, |v| v.to_string()),
                     i64::try_from(policy.window_secs).expect("validated window_secs"),
                     policy.max_total_cost.map(|value| value.to_string()),
                     policy.max_total_output_tokens,
@@ -1343,10 +1352,10 @@ impl Store {
                     .is_some_and(|max| job.total_output_tokens >= max)
                 {
                     job.stop_reason = Some("total_output_tokens_exceeded".into());
-                } else if job.active_ms / 1000 >= policy.window_secs
+                } else if let Some(max_cost_per_factor) = policy.max_cost_per_factor
+                    && job.active_ms / 1000 >= policy.window_secs
                     && (job.window.window_accepted == 0
-                        || policy
-                            .max_cost_per_factor
+                        || max_cost_per_factor
                             .checked_mul(Decimal::from(job.window.window_accepted))
                             .is_some_and(|max_window_cost| job.window.window_cost > max_window_cost))
                 {
