@@ -21,8 +21,8 @@ const columnSpecs = {
   generated: { label: '总生成', numeric: true, visible: true },
   accepted: { label: '有效因子', numeric: true, visible: true },
   pass_rate: { label: '通过率', title: '有效因子数 ÷ 总生成因子数', numeric: true, visible: true },
-  rejected_syntax: { label: '语法拦截', title: 'G0 语法解析与复杂度拦截', numeric: true, visible: false },
-  hash_dup: { label: '哈希重复', title: '表达式 Hash 重复拦截', numeric: true, visible: false },
+  rejected_syntax: { label: '语法错误', title: 'G0 语法解析与复杂度拦截', numeric: true, visible: false },
+  hash_dup: { label: '哈希去重', title: '表达式 Hash 重复拦截', numeric: true, visible: false },
   gate1_failed: { label: '质量拦截', title: 'Gate1 评测质量门控拦截', numeric: true, visible: true },
   gate2_dup: { label: '相关去重', title: 'Gate2 截面相关性去重拦截', numeric: true, visible: true },
   cost: { label: '累计花费', title: '任务累计花费 / 总费用上限', numeric: true, visible: true },
@@ -156,7 +156,7 @@ function renderCell(job: Job, key: Column['key']): ReactNode {
     case 'generated': return <span className="mono">{job.total_generated}</span>;
     case 'accepted': return (
       <span className={`mono ${job.total_accepted ? 'green' : 'muted'}`}
-        title={`总生成 ${job.total_generated} · 有效 ${job.total_accepted} · 语法拦截 ${job.total_rejected_syntax} · 哈希重复 ${job.total_hash_dup} · 质量拦截 ${job.total_gate1_failed} · 相关去重 ${job.total_gate2_dup}`}>
+        title={`总生成 ${job.total_generated} · 有效 ${job.total_accepted} · 语法错误 ${job.total_rejected_syntax} · 哈希去重 ${job.total_hash_dup} · 质量拦截 ${job.total_gate1_failed} · 相关去重 ${job.total_gate2_dup}`}>
         +{job.total_accepted}
       </span>
     );
