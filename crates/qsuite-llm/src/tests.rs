@@ -284,6 +284,7 @@ fn usage(prompt_tokens: u64, completion_tokens: u64) -> TokenUsage {
         cached_tokens: 0,
         prompt_cache_miss_tokens: None,
         completion_tokens,
+        reported_cost: None,
     }
 }
 
@@ -1010,6 +1011,63 @@ fn explicit_cache_misses_survive_aggregation_with_legacy_usage() {
     assert_eq!(total.input_cache_miss_tokens(), 31);
     assert_eq!(total.cached_tokens, 69);
     assert_eq!(total.completion_tokens, 4);
+}
+
+#[test]
+fn openrouter_reported_cost_parses_decimals_and_aggregates_safely() {
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    assert!(client::is_openrouter_endpoint(
+        "https://openrouter.ai/api/v1/chat/completions"
+    ));
+    assert!(!client::is_openrouter_endpoint(
+        "https://api.deepseek.com/v1/chat/completions"
+    ));
+
+    let first = client::parse_completion(
+        br#"{
+        "choices":[{"message":{"content":"ok"}}],
+        "usage":{"prompt_tokens":100,"completion_tokens":20,"cost":0.00125}
+    }"#,
+    )
+    .unwrap();
+    let second = client::parse_completion(
+        br#"{
+        "choices":[{"message":{"content":"ok"}}],
+        "usage":{"prompt_tokens":50,"completion_tokens":10,"cost":5e-5}
+    }"#,
+    )
+    .unwrap();
+    let negative = client::parse_completion(
+        br#"{
+        "choices":[{"message":{"content":"ok"}}],
+        "usage":{"prompt_tokens":10,"completion_tokens":5,"cost":-0.01}
+    }"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        first.usage.reported_cost,
+        Some(Decimal::from_str("0.00125").unwrap())
+    );
+    assert_eq!(
+        second.usage.reported_cost,
+        Some(Decimal::from_str("0.00005").unwrap())
+    );
+    assert_eq!(negative.usage.reported_cost, None);
+
+    let mut total = TokenUsage::default();
+    total.add_assign(first.usage);
+    total.add_assign(second.usage);
+    assert_eq!(
+        total.reported_cost,
+        Some(Decimal::from_str("0.00130").unwrap())
+    );
+
+    // Partial reporting drops back to None so callers fall back to local schedule consistently.
+    total.add_assign(usage(10, 5));
+    assert_eq!(total.reported_cost, None);
 }
 
 struct MiningFixture {

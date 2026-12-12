@@ -199,6 +199,7 @@ pub(super) fn run(
                     "input_cache_hit_tokens": round.usage.cached_tokens,
                     "input_cache_miss_tokens": round.usage.input_cache_miss_tokens(),
                     "output_tokens": round.usage.completion_tokens,
+                    "reported_cost": round.usage.reported_cost,
                     "timing": round.timing,
                 })
             );

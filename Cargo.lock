@@ -1757,6 +1757,7 @@ dependencies = [
  "qsuite-factor",
  "qsuite-factor-store",
  "qsuite-store",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2",

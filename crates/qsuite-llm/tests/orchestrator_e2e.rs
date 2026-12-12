@@ -164,6 +164,7 @@ impl LlmProvider for MockProvider {
                 cached_tokens: 4,
                 prompt_cache_miss_tokens: None,
                 completion_tokens: 3,
+                reported_cost: None,
             },
         })
     }

@@ -107,6 +107,8 @@ struct RoundProgress {
     input_cache_miss_tokens: u64,
     output_tokens: u64,
     #[serde(default)]
+    reported_cost: Option<Decimal>,
+    #[serde(default)]
     timing: serde_json::Value,
 }
 
@@ -761,6 +763,7 @@ impl JobManager {
                     active_ms,
                     timing: round.timing,
                 };
+                let reported_cost = round.reported_cost;
                 let stop = self
                     .blocking(move |manager| {
                         let time = round.timestamp;
@@ -768,7 +771,7 @@ impl JobManager {
                         manager
                             .store()
                             .record_round(metrics, move |schedule, metrics| {
-                                price_round(schedule, metrics, time, holiday)
+                                price_round(schedule, metrics, time, holiday, reported_cost)
                             })
                     })
                     .await?;
@@ -933,7 +936,13 @@ fn price_round(
     round: &mut RoundMetrics,
     time: DateTime<Utc>,
     holiday: bool,
+    reported_cost: Option<Decimal>,
 ) -> Result<()> {
+    if let Some(cost) = reported_cost.filter(|cost| !cost.is_sign_negative()) {
+        round.round_cost = cost;
+        round.pricing_tier = "provider_reported".into();
+        return Ok(());
+    }
     let (tier, rates) = select_rates(schedule, time, holiday);
     round.round_cost = checked_calculate_cost(
         rates,
@@ -1010,5 +1019,75 @@ fn executable_available(bin: &Path) -> bool {
     } else {
         std::env::var_os("PATH")
             .is_some_and(|path| std::env::split_paths(&path).any(|dir| executable(&dir.join(bin))))
+    }
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+    use qsuite_pricing::PriceRates;
+    use std::str::FromStr;
+
+    fn sample_schedule() -> ModelPriceSchedule {
+        ModelPriceSchedule {
+            model: "openai/gpt-6.3-astra".into(),
+            currency: "USD".into(),
+            timezone_offset_minutes: 0,
+            default_tier_name: "standard".into(),
+            default_tier: PriceRates {
+                input_cache_hit_per_1m: Decimal::from_str("0.40").unwrap(),
+                input_cache_miss_per_1m: Decimal::from_str("8.00").unwrap(),
+                output_per_1m: Decimal::from_str("40.00").unwrap(),
+            },
+            override_rules: Vec::new(),
+        }
+    }
+
+    fn sample_round() -> RoundMetrics {
+        RoundMetrics {
+            id: 0,
+            job_id: 1,
+            wave_no: 1,
+            run_id: 1,
+            round_no: 1,
+            recorded_at: "2026-12-12T00:00:00Z".into(),
+            generated: 5,
+            accepted: 1,
+            gate1_failed: 0,
+            gate2_dup: 0,
+            hash_dup: 0,
+            rejected_syntax: 0,
+            input_cache_hit_tokens: 1_000_000,
+            input_cache_miss_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            pricing_tier: String::new(),
+            round_cost: Decimal::ZERO,
+            currency: "USD".into(),
+            active_ms: 1000,
+            timing: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn price_round_prefers_provider_reported_cost_and_falls_back_to_schedule() {
+        let schedule = sample_schedule();
+        let now = Utc::now();
+
+        let mut reported = sample_round();
+        price_round(
+            &schedule,
+            &mut reported,
+            now,
+            false,
+            Some(Decimal::from_str("12.3456").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(reported.round_cost, Decimal::from_str("12.3456").unwrap());
+        assert_eq!(reported.pricing_tier, "provider_reported");
+
+        let mut fallback = sample_round();
+        price_round(&schedule, &mut fallback, now, false, None).unwrap();
+        assert_eq!(fallback.round_cost, Decimal::from_str("48.40").unwrap());
+        assert_eq!(fallback.pricing_tier, "standard");
     }
 }

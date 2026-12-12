@@ -311,6 +311,7 @@ impl<'a> MineOrchestrator<'a> {
             cached_tokens: 0,
             prompt_cache_miss_tokens: None,
             completion_tokens: run.completion_tokens,
+            reported_cost: None,
         };
         let mut run_timing = RoundTiming::default();
         let result: Result<&str, LlmError> = (|| {

@@ -328,8 +328,11 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 Environment=CARGO_HOME=/data/cargo
+Environment=RUSTUP_HOME=/data/rustup
 Environment=QSUITE_BIN_DIR=/data/app/bin
 Environment=QSUITE_WEB_DIR=/data/app/web/dist
+Environment=GIT_HTTP_LOW_SPEED_LIMIT=1000
+Environment=GIT_HTTP_LOW_SPEED_TIME=15
 Environment=PATH=/data/app/bin:/data/cargo/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/data/src/qsuite/scripts/pull-deploy.sh
 EOF

@@ -1,5 +1,6 @@
-use std::{io::ErrorKind, thread, time::Duration};
+use std::{io::ErrorKind, str::FromStr, thread, time::Duration};
 
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ureq::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
@@ -14,6 +15,8 @@ pub struct TokenUsage {
     pub completion_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_miss_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost: Option<Decimal>,
 }
 
 impl TokenUsage {
@@ -27,6 +30,8 @@ impl TokenUsage {
     }
 
     pub fn add_assign(&mut self, other: TokenUsage) {
+        let self_had_usage = self.total() > 0;
+        let other_had_usage = other.total() > 0;
         let miss = self
             .input_cache_miss_tokens()
             .saturating_add(other.input_cache_miss_tokens());
@@ -45,6 +50,12 @@ impl TokenUsage {
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(other.completion_tokens);
+        self.reported_cost = match (self.reported_cost, other.reported_cost) {
+            (Some(a), Some(b)) => a.checked_add(b),
+            (Some(a), None) if !other_had_usage => Some(a),
+            (None, Some(b)) if !self_had_usage => Some(b),
+            _ => None,
+        };
     }
 }
 
@@ -169,6 +180,9 @@ impl OpenAiCompatClient {
         if let Some(max_tokens) = self.cfg.max_tokens {
             payload["max_tokens"] = json!(max_tokens);
         }
+        if is_openrouter_endpoint(&self.cfg.endpoint) {
+            payload["usage"] = json!({"include": true});
+        }
         payload
     }
 
@@ -259,6 +273,30 @@ fn request_error(error: &ureq::Error) -> LlmError {
     LlmError::Http(message)
 }
 
+pub(crate) fn is_openrouter_endpoint(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("openrouter.ai")
+        || host.to_ascii_lowercase().ends_with(".openrouter.ai")
+}
+
+fn parse_non_negative_decimal(value: &Value) -> Option<Decimal> {
+    let raw = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_owned(),
+        _ => return None,
+    };
+    let cost = Decimal::from_str(&raw)
+        .or_else(|_| Decimal::from_scientific(&raw))
+        .ok()?;
+    (!cost.is_sign_negative()).then_some(cost)
+}
+
 pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmError> {
     #[derive(Deserialize)]
     struct Response {
@@ -275,6 +313,7 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
         #[serde(default)]
         pub prompt_cache_miss_tokens: Option<u64>,
         prompt_tokens_details: Option<PromptTokensDetails>,
+        cost: Option<Value>,
     }
 
     #[derive(Deserialize)]
@@ -299,6 +338,7 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
         })
         .map(str::to_owned);
     let usage = response.usage.unwrap_or_default();
+    let reported_cost = usage.cost.as_ref().and_then(parse_non_negative_decimal);
     Ok(CompletionResponse {
         content: content.into(),
         reasoning_content,
@@ -310,6 +350,7 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
                 .prompt_cache_hit_tokens
                 .or_else(|| usage.prompt_tokens_details.and_then(|d| d.cached_tokens))
                 .unwrap_or(0),
+            reported_cost,
         },
     })
 }
