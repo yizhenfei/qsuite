@@ -206,6 +206,7 @@ impl OpenAiCompatClient {
         if self.cfg.supports_json_object {
             payload["response_format"] = json!({"type": "json_object"});
         }
+        let is_openrouter = is_openrouter_endpoint(&self.cfg.endpoint);
         if let Some(effort) = self
             .cfg
             .reasoning_effort
@@ -213,12 +214,16 @@ impl OpenAiCompatClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            payload["reasoning_effort"] = json!(effort);
+            if is_openrouter && effort.eq_ignore_ascii_case("none") {
+                payload["reasoning"] = json!({"enabled": false});
+            } else {
+                payload["reasoning_effort"] = json!(effort);
+            }
         }
         if let Some(max_tokens) = self.cfg.max_tokens {
             payload["max_tokens"] = json!(max_tokens);
         }
-        if is_openrouter_endpoint(&self.cfg.endpoint) {
+        if is_openrouter {
             payload["usage"] = json!({"include": true});
         }
         payload
@@ -280,9 +285,9 @@ impl LlmProvider for OpenAiCompatClient {
         loop {
             let delay_ms = 500 << attempt.min(4);
             match self.send(&authorization, &body) {
-                Ok(body) => match parse_completion(&body) {
+                Ok(body) => match parse_completion_with_retryability(&body) {
                     Ok(completion) => return Ok(completion),
-                    Err(error) if attempt < self.cfg.max_retries => {
+                    Err((error, true)) if attempt < self.cfg.max_retries => {
                         self.retry(format!(
                             "[qsuite-llm] {} model={} attempt {}/{} failed: {error}; retrying in {delay_ms}ms",
                             chrono::Utc::now().to_rfc3339(),
@@ -292,7 +297,7 @@ impl LlmProvider for OpenAiCompatClient {
                         ),delay_ms)?;
                         attempt += 1;
                     }
-                    Err(error) => return Err(error),
+                    Err((error, _)) => return Err(error),
                 },
                 Err(error) if attempt < self.cfg.max_retries && error.is_transient() => {
                     let detail = error.into_llm_error();
@@ -411,10 +416,19 @@ fn parse_non_negative_decimal(value: &Value) -> Option<Decimal> {
     (!cost.is_sign_negative()).then_some(cost)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmError> {
+    parse_completion_with_retryability(body).map_err(|(error, _)| error)
+}
+
+pub(crate) fn parse_completion_with_retryability(
+    body: &[u8],
+) -> Result<CompletionResponse, (LlmError, bool)> {
     #[derive(Deserialize)]
     struct Response {
-        choices: Vec<Value>,
+        choices: Option<Vec<Value>>,
+        provider: Option<String>,
+        error: Option<Value>,
         usage: Option<Usage>,
     }
 
@@ -429,6 +443,7 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
         cache_read_input_tokens: Option<u64>,
         cached_tokens: Option<u64>,
         prompt_tokens_details: Option<PromptTokensDetails>,
+        completion_tokens_details: Option<CompletionTokensDetails>,
         cost: Option<Value>,
     }
 
@@ -437,13 +452,71 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
         cached_tokens: Option<u64>,
     }
 
-    let response: Response = serde_json::from_slice(body)
-        .map_err(|_| LlmError::Parse("invalid completion response JSON".into()))?;
-    let choice = response.choices.first();
+    #[derive(Deserialize)]
+    struct CompletionTokensDetails {
+        reasoning_tokens: Option<u64>,
+    }
+
+    let response: Response = serde_json::from_slice(body).map_err(|_| {
+        (
+            LlmError::Parse("invalid completion response JSON".into()),
+            true,
+        )
+    })?;
+    let Some(choices) = response.choices else {
+        if response.error.is_some() {
+            let detail = extract_error_detail(body).unwrap_or_else(|| "unknown error".into());
+            return Err((
+                LlmError::Http(format!(
+                    "completion endpoint returned error payload: {detail}"
+                )),
+                true,
+            ));
+        }
+        return Err((
+            LlmError::Parse("invalid completion response JSON".into()),
+            true,
+        ));
+    };
+    let choice = choices.first();
+    let finish_reason = choice
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(Value::as_str);
+    let usage = response.usage.unwrap_or_default();
     let content = choice
         .and_then(|choice| choice.pointer("/message/content"))
         .and_then(Value::as_str)
-        .ok_or_else(|| LlmError::Parse("missing completion message content".into()))?;
+        .filter(|text| !(finish_reason == Some("length") && text.trim().is_empty()));
+    let Some(content) = content else {
+        let mut meta = Vec::new();
+        if let Some(reason) = finish_reason {
+            meta.push(format!("finish_reason={reason}"));
+        }
+        if let Some(provider) = response
+            .provider
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            meta.push(format!("provider={provider}"));
+        }
+        if usage.completion_tokens > 0 {
+            meta.push(format!("completion_tokens={}", usage.completion_tokens));
+        }
+        if let Some(reasoning_tokens) = usage
+            .completion_tokens_details
+            .as_ref()
+            .and_then(|d| d.reasoning_tokens)
+        {
+            meta.push(format!("reasoning_tokens={reasoning_tokens}"));
+        }
+        let message = if meta.is_empty() {
+            "missing completion message content".into()
+        } else {
+            format!("missing completion message content ({})", meta.join(", "))
+        };
+        let retryable = finish_reason != Some("length");
+        return Err((LlmError::Parse(message), retryable));
+    };
     let reasoning_content = ["/message/reasoning_content", "/message/reasoning"]
         .into_iter()
         .find_map(|path| {
@@ -453,7 +526,6 @@ pub(crate) fn parse_completion(body: &[u8]) -> Result<CompletionResponse, LlmErr
                 .filter(|reasoning| !reasoning.trim().is_empty())
         })
         .map(str::to_owned);
-    let usage = response.usage.unwrap_or_default();
     let reported_cost = usage.cost.as_ref().and_then(parse_non_negative_decimal);
     Ok(CompletionResponse {
         content: content.into(),
