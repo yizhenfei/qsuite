@@ -183,6 +183,7 @@ async fn scheduler_recovers_both_runs_after_sigkill_then_respawns_after_idle() {
                     max_cost_per_factor: Decimal::ONE,
                     window_secs: 3600,
                     max_total_cost: limit,
+                    max_total_output_tokens: None,
                 },
             })
             .unwrap()

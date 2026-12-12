@@ -401,6 +401,11 @@ impl JobManager {
 
     pub fn submit_mining_job(&self, req: SubmitMiningJobRequest) -> Result<Job> {
         let policy = &req.cost_policy;
+        if policy.max_total_output_tokens == Some(0) {
+            return Err(JobsError::Invalid(
+                "max_total_output_tokens must be positive".into(),
+            ));
+        }
         if req.model_id <= 0
             || policy.max_cost_per_factor <= Decimal::ZERO
             || policy.window_secs == 0
@@ -466,6 +471,11 @@ impl JobManager {
     }
 
     pub fn update_job_cost_policy(&self, id: i64, policy: CostPolicy) -> Result<Job> {
+        if policy.max_total_output_tokens == Some(0) {
+            return Err(JobsError::Invalid(
+                "max_total_output_tokens must be positive".into(),
+            ));
+        }
         if policy.max_cost_per_factor <= Decimal::ZERO
             || policy.window_secs == 0
             || policy.window_secs > i64::MAX as u64

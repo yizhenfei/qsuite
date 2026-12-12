@@ -171,10 +171,13 @@ export function isJobRetrying(job: Job) {
 
 export function JobState({ job }: { job: Job }) {
   const retrying = isJobRetrying(job);
+  const label = job.status === 'completed' && job.stop_reason === 'total_output_tokens_exceeded'
+    ? 'Token熔断'
+    : jobStatusLabels[job.status];
   return (
     <span className={`job-state ${retrying ? 'amber' : jobStatusTone[job.status]}`} title={job.error_message ?? job.stop_reason ?? undefined}>
       {job.status === 'running' && <span className="dot live" aria-hidden="true" />}
-      {retrying ? `重试等待 (${job.consecutive_failures})` : jobStatusLabels[job.status]}
+      {retrying ? `重试等待 (${job.consecutive_failures})` : label}
     </span>
   );
 }

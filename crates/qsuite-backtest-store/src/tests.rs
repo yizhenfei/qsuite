@@ -267,6 +267,7 @@ fn concurrent_readers_and_stores_share_one_database() {
                                 max_cost_per_factor: Decimal::ONE,
                                 window_secs: 3600,
                                 max_total_cost: None,
+                                max_total_output_tokens: None,
                             },
                         })
                         .unwrap();

@@ -61,6 +61,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "clean_llm_display_names",
         sql: include_str!("clean_llm_display_names.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 7,
+        name: "max_total_output_tokens",
+        sql: include_str!("max_total_output_tokens.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
@@ -157,6 +163,8 @@ pub struct CostPolicy {
     pub window_secs: u64,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub max_total_cost: Option<Decimal>,
+    #[serde(default)]
+    pub max_total_output_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -193,6 +201,7 @@ pub struct Job {
     pub total_too_correlated: u64,
     #[serde(with = "rust_decimal::serde::str")]
     pub total_cost: Decimal,
+    pub total_output_tokens: u64,
     pub active_secs: u64,
     pub waves_completed: u64,
     pub consecutive_failures: u64,
@@ -423,6 +432,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         pricing_model: row.get("pricing_model")?,
         cost_policy: CostPolicy {
             max_cost_per_factor: decimal_field(row, "max_cost_per_factor")?,
+            max_total_output_tokens: row.get("max_total_output_tokens")?,
             max_total_cost: row
                 .get::<_, Option<String>>("max_total_cost")?
                 .as_deref()
@@ -440,6 +450,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         total_quality_failed: 0,
         total_too_correlated: 0,
         total_cost: decimal_field(row, "total_cost")?,
+        total_output_tokens: row.get("total_output_tokens")?,
         active_secs: row.get("active_secs")?,
         active_ms,
         waves_completed: row.get("waves_completed")?,
@@ -890,8 +901,8 @@ impl Store {
             let model = find_model(&tx, model_id)?;
             tx.execute(
                 "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, created_at, updated_at, model_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                                  max_total_cost, max_total_output_tokens, created_at, updated_at, model_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
                 params![
                     title.as_deref().unwrap_or(&model.display_name),
                     model.display_name,
@@ -899,6 +910,7 @@ impl Store {
                     policy.max_cost_per_factor.to_string(),
                     policy.window_secs,
                     policy.max_total_cost.map(|cost| cost.to_string()),
+                    policy.max_total_output_tokens,
                     now(),
                     model_id,
                 ],
@@ -1183,12 +1195,13 @@ impl Store {
             }
             tx.execute(
                 "UPDATE jobs SET max_cost_per_factor = ?2, window_secs = ?3,
-                max_total_cost = ?4, updated_at = ?5 WHERE id = ?1",
+                max_total_cost = ?4, max_total_output_tokens = ?5, updated_at = ?6 WHERE id = ?1",
                 params![
                     id,
                     policy.max_cost_per_factor.to_string(),
                     i64::try_from(policy.window_secs).expect("validated window_secs"),
                     policy.max_total_cost.map(|value| value.to_string()),
+                    policy.max_total_output_tokens,
                     now()
                 ],
             )?;
@@ -1244,6 +1257,7 @@ impl Store {
                 return Ok(job.stop_reason);
             }
             job.total_cost = checked_add(job.total_cost, round.round_cost)?;
+            job.total_output_tokens = job.total_output_tokens.saturating_add(round.output_tokens);
             job.active_ms = round.active_ms;
             job.window = window_snapshot(&tx, &job)?;
             let policy = &job.cost_policy;
@@ -1253,6 +1267,11 @@ impl Store {
                     .is_some_and(|max| job.total_cost >= max)
                 {
                     job.stop_reason = Some("total_cost_exceeded".into());
+                } else if policy
+                    .max_total_output_tokens
+                    .is_some_and(|max| job.total_output_tokens >= max)
+                {
+                    job.stop_reason = Some("total_output_tokens_exceeded".into());
                 } else if job.active_ms / 1000 >= policy.window_secs
                     && (job.window.window_accepted == 0
                         || policy
@@ -1266,14 +1285,15 @@ impl Store {
             tx.execute(
                 "UPDATE jobs SET current_run_id = ?2, total_rounds = total_rounds + 1,
                  total_generated = total_generated + ?3, total_accepted = total_accepted + ?4,
-                 total_cost = ?5, active_ms = ?6, stop_reason = ?7,
-                 error_message = NULL, updated_at = ?8 WHERE id = ?1",
+                 total_cost = ?5, total_output_tokens = ?6, active_ms = ?7, stop_reason = ?8,
+                 error_message = NULL, updated_at = ?9 WHERE id = ?1",
                 params![
                     job.id,
                     round.run_id,
                     round.generated,
                     round.accepted,
                     job.total_cost.to_string(),
+                    job.total_output_tokens,
                     job.active_ms,
                     job.stop_reason,
                     now()

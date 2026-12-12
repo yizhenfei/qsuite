@@ -25,6 +25,7 @@ export default function NewJobModal({
   const [maxCost, setMaxCost] = useState('5.00');
   const [minutes, setMinutes] = useState('60');
   const [total, setTotal] = useState('');
+  const [maxTotalOutputTokens, setMaxTotalOutputTokens] = useState('');
   const [mode, setMode] = useState<ConfigMode>('ui');
   const [form, setForm] = useState<MiningFormState>(DEFAULTS);
   const [manualToml, setManualToml] = useState<string>();
@@ -80,6 +81,10 @@ export default function NewJobModal({
     if (!/^\d+$/.test(minutes) || !Number.isSafeInteger(windowSecs) || windowSecs <= 0) {
       return setError('时间窗口须为正整数分钟');
     }
+    const tokenLimit = maxTotalOutputTokens.trim();
+    if (tokenLimit && (!Number.isSafeInteger(Number(tokenLimit)) || Number(tokenLimit) <= 0)) {
+      return setError('总输出 Token 上限须为正整数');
+    }
 
     let configToml: string;
     if (mode === 'ui') {
@@ -105,6 +110,7 @@ export default function NewJobModal({
           max_cost_per_factor: maxCostInModelCurrency,
           window_secs: windowSecs,
           max_total_cost: maxTotalInModelCurrency,
+          max_total_output_tokens: tokenLimit ? Number(tokenLimit) : undefined,
         },
       });
       onCreated(job);
@@ -143,7 +149,7 @@ export default function NewJobModal({
           )}
           <ErrorText message={providers.error} retry={providers.retry} />
           <ErrorText message={models.error && `模型报价 · ${models.error}`} retry={models.retry} />
-          <div className="field-grid three">
+          <div className="field-grid two">
             <label>
               <span className="label-row">
                 <span>单因子上限 (¥)</span>
@@ -160,6 +166,10 @@ export default function NewJobModal({
                 {totalUsdHint && <span className="mono muted" title={`按 1 USD = ¥${usdToCny} 折算为美元提交`}>{totalUsdHint}</span>}
               </span>
               <input className="mono" inputMode="decimal" value={total} onChange={(event) => setTotal(event.target.value)} placeholder="不限" />
+            </label>
+            <label>总输出 Token 上限（可选）
+              <input className="mono" type="number" min={1} step={1} placeholder="不限"
+                value={maxTotalOutputTokens} onChange={(event) => setMaxTotalOutputTokens(event.target.value)} />
             </label>
           </div>
 

@@ -351,6 +351,8 @@ function JobConfigTab({
     [job.max_total_cost, job.currency, usdToCny],
   );
 
+  const initialTokenLimit = job.max_total_output_tokens != null ? String(job.max_total_output_tokens) : '';
+  const [maxTotalOutputTokens, setMaxTotalOutputTokens] = useState(initialTokenLimit);
   const [maxCost, setMaxCost] = useState(initialMaxCost);
   const [minutes, setMinutes] = useState(initialMinutes);
   const [total, setTotal] = useState(initialTotal);
@@ -362,13 +364,14 @@ function JobConfigTab({
     setMaxCost(initialMaxCost);
     setMinutes(initialMinutes);
     setTotal(initialTotal);
-  }, [initialMaxCost, initialMinutes, initialTotal]);
+    setMaxTotalOutputTokens(initialTokenLimit);
+  }, [initialMaxCost, initialMinutes, initialTotal, initialTokenLimit]);
 
   const parsedForm = useMemo(() => parseTomlToForm(configToml), [configToml]);
   const maxCostChanged = maxCost.trim() !== initialMaxCost;
   const minutesChanged = minutes.trim() !== initialMinutes;
   const totalChanged = total.trim() !== initialTotal;
-  const dirty = maxCostChanged || minutesChanged || totalChanged;
+  const dirty = maxCostChanged || minutesChanged || totalChanged || maxTotalOutputTokens.trim() !== initialTokenLimit;
 
   const maxCostUsdHint = usdModel && decimalInput(maxCost, true)
     ? `≈ $${maxCostChanged ? cnyToUsd(maxCost.trim(), usdToCny, 2) : Number(job.max_cost_per_factor).toFixed(2)}`
@@ -381,6 +384,7 @@ function JobConfigTab({
     setMaxCost(initialMaxCost);
     setMinutes(initialMinutes);
     setTotal(initialTotal);
+    setMaxTotalOutputTokens(initialTokenLimit);
     setError(undefined);
   }
 
@@ -397,6 +401,10 @@ function JobConfigTab({
     }
     if (!/^\d+$/.test(trimmedMinutes) || !Number.isSafeInteger(windowSecs) || windowSecs <= 0) {
       return setError('时间窗口须为正整数分钟');
+    }
+    const tokenLimit = maxTotalOutputTokens.trim();
+    if (tokenLimit && (!Number.isSafeInteger(Number(tokenLimit)) || Number(tokenLimit) <= 0)) {
+      return setError('总输出 Token 上限须为正整数');
     }
 
     const nextMaxCost = maxCostChanged
@@ -415,6 +423,7 @@ function JobConfigTab({
         max_cost_per_factor: nextMaxCost,
         window_secs: nextWindowSecs,
         max_total_cost: nextMaxTotal,
+        max_total_output_tokens: tokenLimit ? Number(tokenLimit) : null,
       });
       onSaved(updated);
     } catch (cause) {
@@ -441,7 +450,7 @@ function JobConfigTab({
         </label>
       </div>
 
-      <div className="field-grid three">
+      <div className="field-grid two">
         <label>
           <span className="label-row">
             <span>单因子上限 (¥)</span>
@@ -462,12 +471,22 @@ function JobConfigTab({
           <input className="mono" inputMode="decimal" placeholder="不限" disabled={!editable || saving}
             value={total} onChange={(event) => setTotal(event.target.value)} />
         </label>
+        <label>
+          <span className="label-row">
+            <span>总输出 Token 上限（可选）</span>
+            {job.total_output_tokens > 0 && (
+              <span className="mono muted">已用 {compactTokens.format(job.total_output_tokens).toLowerCase()}</span>
+            )}
+          </span>
+          <input className="mono" type="number" min={1} step={1} placeholder="不限" disabled={!editable || saving}
+            value={maxTotalOutputTokens} onChange={(event) => setMaxTotalOutputTokens(event.target.value)} />
+        </label>
       </div>
 
       <div className="config-heading">
         <span className="muted" style={{ fontSize: 12 }}>
           {editable
-            ? '可在线调整上方 3 项成本熔断与预算参数（下一轮结算立即生效）；下方挖掘配置已锁定。'
+            ? '可在线调整上方 4 项成本熔断与预算参数（下一轮结算立即生效）；下方挖掘配置已锁定。'
             : '当前任务已结束或正在停止，所有配置均为锁定只读状态。'}
         </span>
         {editable && (
