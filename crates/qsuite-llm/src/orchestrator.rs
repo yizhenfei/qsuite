@@ -733,6 +733,13 @@ impl<'a> MineOrchestrator<'a> {
     fn accepted(&self) -> Result<Vec<FactorRecord>, LlmError> {
         Ok(self.factor_store.list_accepted_expressions()?)
     }
+    fn crowded_list(&self) -> Result<Vec<SanitizedCrowdedEntry>, LlmError> {
+        Ok(self.factor_store.list_crowded_accepted_factors(self.config.llm.crowded_library_limit)?
+            .into_iter().map(|entry| SanitizedCrowdedEntry {
+                expr_preview: entry.expr_toml, blocked_count: entry.blocked_count,
+            }).collect())
+    }
+
     fn avoid_list(&self) -> Result<Vec<SanitizedAvoidEntry>, LlmError> {
         Ok(self.factor_store.list_frequent_rejected_factors(self.config.llm.rejected_avoid_limit)?
             .into_iter().map(|entry| SanitizedAvoidEntry {
@@ -742,13 +749,24 @@ impl<'a> MineOrchestrator<'a> {
 
     fn opening_prompt(&self, accepted: &[FactorRecord]) -> Result<String, LlmError> {
         let llm = &self.config.llm;
-        let coverage = LibraryCoverageStats::build(accepted, llm.exclude_market_specific_fields);
-        Ok(build_opening_user_prompt(llm.batch_size, llm.extra_prompt.as_deref(), &coverage, &self.avoid_list()?))
+        let coverage = LibraryCoverageStats::build_for_universe(accepted, llm.exclude_market_specific_fields, &self.config.eval.universe);
+        Ok(build_opening_user_prompt(
+            llm.batch_size,
+            llm.extra_prompt.as_deref(),
+            &coverage,
+            &self.crowded_list()?,
+            &self.avoid_list()?,
+        ))
     }
 
     pub fn build_dry_run_prompt(&self) -> Result<(String, String), LlmError> {
         Ok((
-            build_system_prompt(&self.config.llm, &self.config.complexity_gate),
+            build_system_prompt(
+                &self.config.llm,
+                &self.config.complexity_gate,
+                &self.config.window_probe,
+                &self.config.eval.universe,
+            ),
             self.opening_prompt(&self.accepted()?)?,
         ))
     }
@@ -859,7 +877,12 @@ impl<'a> MineOrchestrator<'a> {
                 None => self.opening_prompt(&session.accepted)?,
             };
             let batch_size = llm.batch_size;
-            let system = build_system_prompt(llm, &self.config.complexity_gate);
+            let system = build_system_prompt(
+                llm,
+                &self.config.complexity_gate,
+                &self.config.window_probe,
+                &self.config.eval.universe,
+            );
             let record_prompt = |round_no, seq, role, content: &str| {
                 let _guard = write_guard(lock);
                 store.record_mining_message(CreateMiningMessageInput {

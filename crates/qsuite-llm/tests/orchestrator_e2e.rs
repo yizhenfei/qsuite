@@ -443,7 +443,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     assert_eq!(
         feedback[5],
         json!({"candidate_index": 5, "outcome": {
-            "kind": "too_correlated", "details": {"conflict_expr_preview": signal, "correlation": "high"},
+            "kind": "too_correlated", "details": {"conflict_expr_preview": signal, "correlation": "very_high"},
         }})
     );
     assert_eq!(

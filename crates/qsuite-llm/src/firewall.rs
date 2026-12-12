@@ -6,10 +6,18 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{QualityFailure, QualityVerdict};
 
+pub fn is_etf_universe(universe: &str) -> bool {
+    universe.trim().eq_ignore_ascii_case("all-etf")
+}
+
 pub(crate) fn allowed_fields(
     exclude_market_specific_fields: bool,
+    include_etf_fields: bool,
 ) -> impl Iterator<Item = BuiltinField> {
     BuiltinField::ALL.iter().copied().filter(move |field| {
+        if !include_etf_fields && *field == BuiltinField::EtfShare {
+            return false;
+        }
         !exclude_market_specific_fields
             || !matches!(
                 field,
@@ -30,9 +38,17 @@ pub struct LibraryCoverageStats {
 
 impl LibraryCoverageStats {
     pub fn build(records: &[FactorRecord], exclude_market_specific_fields: bool) -> Self {
+        Self::build_for_universe(records, exclude_market_specific_fields, "all-stock")
+    }
+
+    pub fn build_for_universe(
+        records: &[FactorRecord],
+        exclude_market_specific_fields: bool,
+        universe: &str,
+    ) -> Self {
         let mut stats = Self {
             accepted_count: 0,
-            field_usage: allowed_fields(exclude_market_specific_fields)
+            field_usage: allowed_fields(exclude_market_specific_fields, is_etf_universe(universe))
                 .map(|field| (field.as_str().to_owned(), 0))
                 .collect(),
             operator_usage: Op::ALL
@@ -81,6 +97,17 @@ impl LibraryCoverageStats {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SanitizedCrowdedEntry {
+    #[serde(
+        serialize_with = "serialize_preview",
+        deserialize_with = "deserialize_preview"
+    )]
+    pub expr_preview: String,
+    pub blocked_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +185,7 @@ impl SanitizedOutcome {
         conflict_expr_preview.truncate(preview(&conflict_expr_preview).len());
         Self::TooCorrelated {
             conflict_expr_preview,
-            correlation: bucket(abs_corr, 0.7, 0.85),
+            correlation: correlation_bucket(abs_corr),
         }
     }
 }
@@ -178,6 +205,16 @@ fn deserialize_preview<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Str
     Ok(expr)
 }
 
+fn correlation_bucket(abs_corr: f64) -> &'static str {
+    if !abs_corr.is_finite() || abs_corr < 0.72 {
+        "moderate"
+    } else if abs_corr < 0.85 {
+        "high"
+    } else {
+        "very_high"
+    }
+}
+
 fn bucket(value: f64, medium: f64, high: f64) -> &'static str {
     if !value.is_finite() || value < medium {
         "low"
@@ -194,10 +231,12 @@ fn deserialize_bucket<'de, D: Deserializer<'de>>(
     match String::deserialize(deserializer)?.as_str() {
         "low" => Ok("low"),
         "medium" => Ok("medium"),
+        "moderate" => Ok("moderate"),
+        "very_high" => Ok("very_high"),
         "high" => Ok("high"),
         value => Err(serde::de::Error::unknown_variant(
             value,
-            &["low", "medium", "high"],
+            &["low", "moderate", "medium", "high", "very_high"],
         )),
     }
 }

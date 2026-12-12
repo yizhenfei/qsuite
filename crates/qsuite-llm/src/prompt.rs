@@ -4,11 +4,22 @@ use qsuite_factor::{Op, dsl_typing_rules};
 
 use crate::{
     ComplexityGateConfig, LibraryCoverageStats, LlmConfig, RoundFeedbackItem, SanitizedAvoidEntry,
-    firewall::allowed_fields,
+    SanitizedCrowdedEntry, WindowProbeConfig, firewall::allowed_fields, is_etf_universe,
 };
 
-pub fn build_system_prompt(cfg: &LlmConfig, complexity_gate: &ComplexityGateConfig) -> String {
-    let fields = allowed_fields(cfg.exclude_market_specific_fields)
+pub fn build_system_prompt(
+    cfg: &LlmConfig,
+    complexity_gate: &ComplexityGateConfig,
+    window_probe: &WindowProbeConfig,
+    universe: &str,
+) -> String {
+    let etf = is_etf_universe(universe);
+    let sparse_note = if etf {
+        ""
+    } else {
+        "\n\nSparse fields note: margin/short fields (margin_*, short_*) and event fields (evt_*) are NaN for non-eligible or non-event stocks (~40%-55% market coverage). Use fill_nan(x, 0) (or fill_nan on a derived ratio/change) when building market-wide signals from sparse fields so non-event stocks receive a neutral value instead of failing coverage."
+    };
+    let fields = allowed_fields(cfg.exclude_market_specific_fields, etf)
         .map(|field| {
             let ty = field.expr_type();
             format!(
@@ -27,6 +38,29 @@ pub fn build_system_prompt(cfg: &LlmConfig, complexity_gate: &ComplexityGateConf
         .collect::<Vec<_>>()
         .join("\n");
     let rules = dsl_typing_rules().join("\n");
+    let auto_mechanics = if window_probe.enabled && !window_probe.grid.is_empty() {
+        let windows = window_probe
+            .grid
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "Automatic evaluation mechanics:\n\
+- The evaluator automatically tests both positive and negated factor signs.\n\
+- When a factor has a single integer lookback parameter defined in [params] (not hardcoded in [steps]), the evaluator automatically probes multiple horizons ([{windows}]) if needed.\n\
+- Always define a single-window lookback in [params] rather than hardcoding it in [steps], and do NOT waste slots submitting sign-flipped copies or pure horizon-only tweaks of a single-window formula within the same batch or in later rounds. Multi-window formulas (2+ distinct window parameters) are not auto-probed and may still be tuned explicitly."
+        )
+    } else {
+        "Automatic evaluation mechanics:\n\
+- The evaluator automatically tests both positive and negated factor signs; do NOT waste slots submitting sign-flipped copies of the same formula."
+            .to_owned()
+    };
+    let refine_examples = if window_probe.enabled && !window_probe.grid.is_empty() {
+        "smoothing, neutralization, multi-window spread/ratio, or adjusting horizons only for multi-window formulas"
+    } else {
+        "smoothing, longer horizon, neutralization"
+    };
     format!(
         r#"Propose cross-sectional daily equity ranking factors for blind testing. Use only the allowed fields and DSL operations. Return a numeric value per equity for each session, with higher values indicating higher rank.
 
@@ -51,6 +85,8 @@ momentum = 'ts_ret(close, lookback)'
 output = 'cs_rank(momentum)'
 ```
 
+{auto_mechanics}{sparse_note}
+
 Return only a JSON object in this exact shape, without extra keys or Markdown:
 {{"candidates": [{{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}}]}}
 Give each candidate a descriptive name matching ^[a-z][a-z0-9_]*$, a brief hypothesis, and the complete TOML string.
@@ -62,10 +98,10 @@ Each round feedback item has a zero-based candidate_index (and candidate name, w
 - exact_duplicate gives previous_status (the status of the stored factor with the same expression).
 - too_complex gives reasons (the complexity limits exceeded).
 - syntax_or_type_error gives error (the syntax or type diagnostic). If the idea is worth keeping, you may fix it and resubmit it in the next round. You may also move on to a new idea.
-Coverage, stability, and correlation are reported as low, medium, or high.
+Coverage and stability are reported as low, medium, or high; too_correlated correlation is reported as moderate, high, or very_high.
 
 How to use round feedback:
-- Refine selectively: if a quality_failed candidate failed only 1-2 fixable checks (e.g., HighTurnover or WeakStability) with decent coverage, you may structurally improve it (e.g., smoothing, longer horizon, neutralization) instead of repeating it. Abandon directions that fail multiple core signal checks (e.g., WeakRankIc + WeakIr + WeakFitness).
+- Refine selectively: if a quality_failed candidate failed only 1-2 fixable checks (e.g., HighTurnover or WeakStability) with decent coverage, you may structurally improve it (e.g., {refine_examples}) instead of repeating it. Abandon directions that fail multiple core signal checks (e.g., WeakRankIc + WeakIr + WeakFitness).
 - Move away from crowded space: treat too_correlated (inspect conflict_expr_preview) and exact_duplicate as saturated regions; pivot to underused fields, operators, or distinct economic mechanisms.
 - Do not tweak accepted factors: avoid trivial parameter tweaks of accepted factors; expand into orthogonal directions instead.
 - Fix syntax_or_type_error or too_complex only if the underlying idea is genuinely promising; otherwise move on."#,
@@ -77,10 +113,11 @@ pub fn build_opening_user_prompt(
     batch_size: usize,
     extra_prompt: Option<&str>,
     coverage: &LibraryCoverageStats,
+    crowded_list: &[SanitizedCrowdedEntry],
     avoid_list: &[SanitizedAvoidEntry],
 ) -> String {
     let mut prompt = format!(
-        "Propose {batch_size} diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other."
+        "Propose {batch_size} diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial single-field cross-sectional ranks/neutralizations or textbook two-field bare ratios, which have already been exhaustively tested; build multi-step signals combining economic interactions, time-series dynamics, or conditional regimes."
     );
     if let Some(guidance) = extra_prompt.map(str::trim).filter(|text| !text.is_empty()) {
         write!(prompt, "\n\nTask guidance:\n{guidance}").expect("write to String");
@@ -91,8 +128,12 @@ pub fn build_opening_user_prompt(
         "\n\nLibrary coverage stats (accepted_count and number of accepted factors using each allowed field / operator):\n{coverage_json}"
     )
     .expect("write to String");
+    if !crowded_list.is_empty() {
+        let crowded_json = compact_list(crowded_list);
+        write!(prompt,"\n\nMost crowded accepted factors (frequently blocking new candidates via correlation; steer clear of these signal mechanisms):\n{crowded_json}").expect("write to String");
+    }
     if !avoid_list.is_empty() {
-        let avoid_json = serde_json::to_string_pretty(avoid_list).expect("serializable avoid list");
+        let avoid_json = compact_list(avoid_list);
         write!(
             prompt,
             "\n\nPreviously rejected or frequently duplicated expressions (do NOT repeat these or trivial parameter tweaks):\n{avoid_json}"
@@ -102,20 +143,24 @@ pub fn build_opening_user_prompt(
     prompt
 }
 
+fn compact_list(items: &[impl serde::Serialize]) -> String {
+    if items.is_empty() {
+        "[]".to_owned()
+    } else {
+        let lines: Vec<_> = items
+            .iter()
+            .map(|item| serde_json::to_string(item).expect("serializable prompt item"))
+            .collect();
+        format!("[\n{}\n]", lines.join(",\n"))
+    }
+}
+
 pub fn build_followup_user_prompt(
     round_no: usize,
     batch_size: usize,
     results: &[RoundFeedbackItem],
 ) -> String {
-    let results_json = if results.is_empty() {
-        "[]".to_owned()
-    } else {
-        let lines: Vec<_> = results
-            .iter()
-            .map(|item| serde_json::to_string(item).expect("serializable round result"))
-            .collect();
-        format!("[\n{}\n]", lines.join(",\n"))
-    };
+    let results_json = compact_list(results);
     format!(
         "Round {round_no} evaluation results:\n{results_json}\n\nUse the Round {round_no} results above to guide your next batch: refine only the few promising near-misses or fixable errors, drop saturated or weak directions, and propose {batch_size} diverse, novel candidate factors orthogonal to the library and to each other."
     )

@@ -1656,3 +1656,112 @@ fn fresh_database_accepts_canonical_mining_outcomes() {
         ).unwrap();
     }
 }
+
+fn mining_factor(store: &FactorStore, expr: &str, state: FactorStatus) -> FactorRecord {
+    let factor = store
+        .create_factor(CreateFactorInput {
+            name: None,
+            expr_toml: &format!("[steps]\noutput = '{expr}'"),
+            description: None,
+            parents: &[],
+            source: FactorSource::Llm,
+            source_model: None,
+        })
+        .unwrap();
+    let target = factor.id.to_string();
+    if state == FactorStatus::Accepted {
+        store
+            .save_factor_eval(&target, &report(&factor, "000300.SH"))
+            .unwrap();
+    }
+    status(store, &target, state).unwrap()
+}
+
+fn mining_attempt(
+    store: &FactorStore,
+    run_id: i64,
+    candidate_index: usize,
+    factor: &FactorRecord,
+    outcome: MiningOutcome,
+    diagnostic_json: &str,
+) {
+    store
+        .record_mining_attempt(CreateMiningAttemptInput {
+            run_id,
+            round_no: 1,
+            candidate_index,
+            factor_id: Some(factor.id),
+            expr_hash: Some(&factor.expr_hash),
+            hypothesis: None,
+            raw_expr_toml: &factor.expr_toml,
+            repair_count: 0,
+            outcome,
+            diagnostic_json,
+        })
+        .unwrap();
+}
+
+#[test]
+fn rejected_factors_rotate_across_dataset_families() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let run = mining_run(store);
+    let factors = [
+        "cs_rank(evt_forecast_pchg) + cs_rank(margin_buy)",
+        "margin_balance",
+        "fin_roe",
+        "mf_net_amount",
+        "etf_share",
+        "open",
+        "high",
+        "low",
+    ]
+    .map(|expr| mining_factor(store, expr, FactorStatus::Rejected));
+    for (i, index) in [5, 5, 6, 6, 7, 2].into_iter().enumerate() {
+        mining_attempt(store, run, i, &factors[index], MiningOutcome::HashDup, "{}");
+    }
+    let ids = store
+        .list_frequent_rejected_factors(7)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.factor_id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [6, 2, 4, 3, 1, 0, 5].map(|i| factors[i].id));
+}
+
+#[test]
+fn crowded_factors_count_only_correlated_conflicts_with_accepted_factors() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    assert!(store.list_crowded_accepted_factors(1).unwrap().is_empty());
+    let run = mining_run(store);
+    let [a, b, c] =
+        ["open", "high", "low"].map(|expr| mining_factor(store, expr, FactorStatus::Accepted));
+    let rejected = mining_factor(store, "close", FactorStatus::Rejected);
+    for (i, target) in [&a, &a, &b, &c, &rejected, &b].into_iter().enumerate() {
+        let outcome = if i == 5 {
+            MiningOutcome::QualityFailed
+        } else {
+            MiningOutcome::TooCorrelated
+        };
+        mining_attempt(
+            store,
+            run,
+            i,
+            &rejected,
+            outcome,
+            &format!(r#"{{"detail":{{"conflict_id":{}}}}}"#, target.id),
+        );
+    }
+    let expected = [(a, 2), (c, 1), (b, 1)].map(|(factor, blocked_count)| CrowdedFactorEntry {
+        factor_id: factor.id,
+        expr_toml: factor.expr_toml,
+        blocked_count,
+    });
+    assert_eq!(store.list_crowded_accepted_factors(10).unwrap(), expected);
+    assert_eq!(
+        store.list_crowded_accepted_factors(1).unwrap(),
+        expected[..1]
+    );
+    assert!(store.list_crowded_accepted_factors(0).unwrap().is_empty());
+}

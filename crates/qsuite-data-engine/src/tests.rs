@@ -2500,3 +2500,34 @@ fn retained_view_remains_immutable_when_session_changes_fields() {
     engine.prepare(&request(&f, [RawClose])).unwrap();
     assert!(weak.upgrade().is_none());
 }
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn partial_restatement_preserves_disclosed_assets() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let id = fixture.ids[0];
+    let original = FinancialReport {
+        total_assets: Some(1000.into()),
+        ..financial_report(id, "1990-03-31", dates[1], 10, 0)
+    };
+    let revised = FinancialReport {
+        ann_date: dates[2],
+        update_flag: 1,
+        revenue: Some(15.into()),
+        total_assets: None,
+        ..original.clone()
+    };
+    fixture
+        .store
+        .publish_financial_report(&[original, revised])
+        .unwrap();
+    let panel = load(&fixture.store, dates[0], dates[2], 0, None).unwrap();
+    let assets = tushare_values(&fixture.store, &panel, "fin_total_assets", id);
+    assert!(assets[0].is_nan());
+    assert_eq!(assets[1..], [1000.0, 1000.0]);
+    assert_eq!(
+        tushare_values(&fixture.store, &panel, "fin_revenue_sq", id)[1..],
+        [10.0, 15.0]
+    );
+}

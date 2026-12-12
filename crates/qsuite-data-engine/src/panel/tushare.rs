@@ -359,8 +359,45 @@ fn populate_batch(
     Ok(())
 }
 
-type VisibleReports<'a> = BTreeMap<TradeDate, &'a FinancialReport>;
+type VisibleReports = BTreeMap<TradeDate, FinancialReport>;
 type FinancialMetric = fn(&FinancialReport) -> Option<Decimal>;
+
+fn merge_financial_report(prev: &FinancialReport, next: &FinancialReport) -> FinancialReport {
+    FinancialReport {
+        security_id: next.security_id,
+        end_date: next.end_date,
+        ann_date: next.ann_date,
+        update_flag: next.update_flag,
+        comp_type: if next.comp_type != 0 {
+            next.comp_type
+        } else {
+            prev.comp_type
+        },
+        total_revenue: next.total_revenue.or(prev.total_revenue),
+        revenue: next.revenue.or(prev.revenue),
+        oper_cost: next.oper_cost.or(prev.oper_cost),
+        operate_profit: next.operate_profit.or(prev.operate_profit),
+        n_income: next.n_income.or(prev.n_income),
+        n_income_attr_p: next.n_income_attr_p.or(prev.n_income_attr_p),
+        profit_dedt: next.profit_dedt.or(prev.profit_dedt),
+        rd_exp: next.rd_exp.or(prev.rd_exp),
+        total_assets: next.total_assets.or(prev.total_assets),
+        total_liab: next.total_liab.or(prev.total_liab),
+        equity_attr_p: next.equity_attr_p.or(prev.equity_attr_p),
+        total_cur_assets: next.total_cur_assets.or(prev.total_cur_assets),
+        total_cur_liab: next.total_cur_liab.or(prev.total_cur_liab),
+        money_cap: next.money_cap.or(prev.money_cap),
+        inventories: next.inventories.or(prev.inventories),
+        accounts_receiv: next.accounts_receiv.or(prev.accounts_receiv),
+        n_cashflow_act: next.n_cashflow_act.or(prev.n_cashflow_act),
+        n_cashflow_inv_act: next.n_cashflow_inv_act.or(prev.n_cashflow_inv_act),
+        capex: next.capex.or(prev.capex),
+        roe: next.roe.or(prev.roe),
+        roe_dt: next.roe_dt.or(prev.roe_dt),
+        roa: next.roa.or(prev.roa),
+        grossprofit_margin: next.grossprofit_margin.or(prev.grossprofit_margin),
+    }
+}
 
 fn populate_financial(
     panel: &MarketPanel,
@@ -392,7 +429,11 @@ fn populate_financial(
                     .is_some_and(|report| report.ann_date <= date)
                 {
                     let report = incoming.next().unwrap();
-                    visible.insert(report.end_date, report);
+                    let merged = match visible.get(&report.end_date) {
+                        Some(prev) => merge_financial_report(prev, report),
+                        None => report.clone(),
+                    };
+                    visible.insert(report.end_date, merged);
                 }
                 let (_, latest) = visible.last_key_value().unwrap();
                 for ((field, _), value) in fields.iter().zip(&mut projected) {
@@ -409,11 +450,7 @@ fn populate_financial(
     }
 }
 
-fn financial_value(
-    field: BuiltinField,
-    latest: &FinancialReport,
-    visible: &VisibleReports<'_>,
-) -> f64 {
+fn financial_value(field: BuiltinField, latest: &FinancialReport, visible: &VisibleReports) -> f64 {
     use BuiltinField::*;
     let revenue = |r: &FinancialReport| r.revenue.or(r.total_revenue);
     let net_profit = |r: &FinancialReport| r.n_income_attr_p;
@@ -452,19 +489,15 @@ fn quarter(date: TradeDate) -> Option<usize> {
         .position(|&(month, day)| (date.month(), date.day()) == (month, day))
 }
 
-fn report_at<'a>(
-    visible: &VisibleReports<'a>,
-    year: i32,
-    quarter: usize,
-) -> Option<&'a FinancialReport> {
+fn report_at(visible: &VisibleReports, year: i32, quarter: usize) -> Option<&FinancialReport> {
     let (month, day) = QUARTER_ENDS[quarter];
     let end = TradeDate::from_ymd(year, month, day).ok()?;
-    visible.get(&end).copied()
+    visible.get(&end)
 }
 
 fn single_quarter(
     latest: &FinancialReport,
-    visible: &VisibleReports<'_>,
+    visible: &VisibleReports,
     metric: FinancialMetric,
 ) -> Option<Decimal> {
     let current = metric(latest)?;
@@ -478,7 +511,7 @@ fn single_quarter(
 
 fn trailing_year(
     latest: &FinancialReport,
-    visible: &VisibleReports<'_>,
+    visible: &VisibleReports,
     metric: FinancialMetric,
 ) -> Option<Decimal> {
     let current = metric(latest)?;
@@ -494,7 +527,7 @@ fn trailing_year(
 
 fn yoy(
     latest: &FinancialReport,
-    visible: &VisibleReports<'_>,
+    visible: &VisibleReports,
     metric: FinancialMetric,
 ) -> Option<Decimal> {
     let prior = report_at(

@@ -182,13 +182,12 @@ fn prepare(
             if !has_statements(current) && alternate.is_some_and(has_statements) {
                 continue;
             }
-            let mut tables = current.each_ref().map(Option::as_ref);
-            tables[INDICATOR] = tables[INDICATOR].or_else(|| alternate?[INDICATOR].as_ref());
-            let mut effective_date = tables
+            let mut effective_date = current
                 .iter()
                 .flatten()
-                .filter_map(|filing| filing.ann_date)
-                .max();
+                .filter_map(|f| f.ann_date)
+                .max()
+                .or_else(|| alternate?[INDICATOR].as_ref()?.ann_date);
             if effective_date.is_none() {
                 effective_date = deadline(period);
                 audit.record(AuditEvent::SpecialRuleApplied {
@@ -202,6 +201,14 @@ fn prepare(
             let Some(ann_date) = effective_date.filter(|&date| date <= cutoff) else {
                 continue;
             };
+            let mut tables = current.each_ref().map(Option::as_ref);
+            for (slot_idx, slot) in tables.iter_mut().enumerate() {
+                if slot.is_none() {
+                    *slot = alternate
+                        .and_then(|alt| alt[slot_idx].as_ref())
+                        .filter(|f| f.ann_date.is_none_or(|alt_ann| alt_ann <= ann_date));
+                }
+            }
             let mut warnings = Warnings::default();
             let report = convert(id, period, ann_date, flag, tables, &mut warnings);
             warnings.record(audit, "financial_report", format!("{id}/{period}/{flag}"))?;
