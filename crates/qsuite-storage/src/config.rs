@@ -220,6 +220,7 @@ pub struct MiningLlmConfig {
 pub struct SchedulerConfig {
     pub max_concurrent_jobs: Option<usize>,
     pub cancel_grace_secs: Option<u64>,
+    pub shutdown_grace_secs: Option<u64>,
     pub retry_backoff_secs: Option<Vec<u64>>,
     pub seed_defaults: Option<bool>,
 }

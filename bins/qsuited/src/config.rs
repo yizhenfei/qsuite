@@ -49,6 +49,10 @@ impl Config {
             .scheduler
             .cancel_grace_secs
             .unwrap_or(jobs.cancel_grace_secs);
+        jobs.shutdown_grace_secs = file
+            .scheduler
+            .shutdown_grace_secs
+            .unwrap_or(jobs.shutdown_grace_secs);
         jobs.retry_backoff_secs = file
             .scheduler
             .retry_backoff_secs

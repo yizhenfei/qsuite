@@ -93,6 +93,7 @@ pub struct MineOrchestrator<'a> {
     config: MineConfig,
     raw_config_toml: String,
     stop_flag: Arc<AtomicBool>,
+    drain_flag: Arc<AtomicBool>,
     max_eval_concurrency: usize,
 }
 
@@ -238,7 +239,12 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         let max_eval_concurrency = std::thread::available_parallelism()
             .map(usize::from).unwrap_or(4).min(4);
-        Self { engine, factor_store, config, raw_config_toml, stop_flag, max_eval_concurrency }
+        Self { engine, factor_store, config, raw_config_toml, stop_flag, drain_flag: Arc::new(AtomicBool::new(false)), max_eval_concurrency }
+    }
+
+    pub fn with_drain_flag(mut self, drain_flag: Arc<AtomicBool>) -> Self {
+        self.drain_flag = drain_flag;
+        self
     }
 
     pub fn with_max_eval_concurrency(mut self, n: usize) -> Self {
@@ -385,7 +391,11 @@ impl<'a> MineOrchestrator<'a> {
             }
             loop {
                 let reason = match () {
-                    _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
+                    _ if self.stop_flag.load(Ordering::Relaxed)
+                        || self.drain_flag.load(Ordering::Relaxed) =>
+                    {
+                        "stop_requested"
+                    }
                     _ if run.rounds_completed >= self.config.budget.max_rounds => "max_rounds",
                     _ if self.config.budget.max_total_tokens.is_some_and(|limit| usage.total() >= limit) => "max_total_tokens",
                     _ => "",

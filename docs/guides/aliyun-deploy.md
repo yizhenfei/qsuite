@@ -248,6 +248,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/data/app/bin/qsuited --config /data/qsuite/qsuited.toml
+KillMode=mixed
+TimeoutStopSec=330
 Restart=always
 RestartSec=5
 Environment=RUST_LOG=info

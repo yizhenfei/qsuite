@@ -178,7 +178,7 @@ impl JobManager {
         if cfg
             .retry_backoff_secs
             .iter()
-            .chain([&cfg.cancel_grace_secs])
+            .chain([&cfg.cancel_grace_secs, &cfg.shutdown_grace_secs])
             .any(|&seconds| seconds > u32::MAX.into())
         {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
@@ -650,7 +650,12 @@ impl JobManager {
                         deadline = Some(at + CHILD_LOG_DRAIN_IDLE);
                     }
                     _ = shutdown_requested(&mut shutdown), if !signalled && exited.is_none() => {
-                        deadline = Some(self.signal_child(&mut child).await);
+                        let note = format!(
+                            "[qsuited] daemon shutting down; waiting up to {}s for current round to finish\n",
+                            self.inner.cfg.shutdown_grace_secs
+                        );
+                        write_child_log(log, wave, &note).await?;
+                        deadline = Some(self.drain_child(&mut child).await);
                         signalled = true;
                     }
                     result = cancellation.changed(), if !signalled && exited.is_none() => {
@@ -689,16 +694,26 @@ impl JobManager {
         progress
     }
 
-    async fn signal_child(&self, child: &mut Child) -> Instant {
+    async fn signal_child_with(&self, child: &mut Child, signal: &str, grace_secs: u64) -> Instant {
         if let Some(pid) = child.id() {
             let _ = Command::new("/bin/kill")
-                .args(["-TERM", &pid.to_string()])
+                .args([signal, &pid.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
                 .await;
         }
-        Instant::now() + Duration::from_secs(self.inner.cfg.cancel_grace_secs)
+        Instant::now() + Duration::from_secs(grace_secs)
+    }
+
+    async fn signal_child(&self, child: &mut Child) -> Instant {
+        self.signal_child_with(child, "-TERM", self.inner.cfg.cancel_grace_secs)
+            .await
+    }
+
+    async fn drain_child(&self, child: &mut Child) -> Instant {
+        self.signal_child_with(child, "-USR1", self.inner.cfg.shutdown_grace_secs)
+            .await
     }
 
     async fn terminate_child(&self, child: &mut Child) {

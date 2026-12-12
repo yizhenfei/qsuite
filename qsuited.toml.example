@@ -23,6 +23,7 @@ qfactor = "/usr/local/bin/qfactor"
 [scheduler]
 max_concurrent_jobs = 1
 cancel_grace_secs = 15
+shutdown_grace_secs = 300
 retry_backoff_secs = [30, 60, 120, 300, 600]
 seed_defaults = true
 

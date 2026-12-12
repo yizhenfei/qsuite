@@ -97,6 +97,28 @@ fn bind_stop_signals(flag: &Arc<AtomicBool>) -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(unix)]
+struct DrainGuard(signal_hook::SigId);
+
+#[cfg(unix)]
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        signal_hook::low_level::unregister(self.0);
+    }
+}
+
+#[cfg(unix)]
+fn bind_drain_signal(flag: &Arc<AtomicBool>) -> Result<DrainGuard, Failure> {
+    signal_hook::flag::register(signal_hook::consts::SIGUSR1, Arc::clone(flag))
+        .map(DrainGuard)
+        .map_err(|error| Failure(3, error.to_string()))
+}
+
+#[cfg(not(unix))]
+fn bind_drain_signal(_flag: &Arc<AtomicBool>) -> Result<(), Failure> {
+    Ok(())
+}
+
 pub(super) fn run(
     args: MineArgs,
     data_store: DataEngine,
@@ -137,8 +159,10 @@ pub(super) fn run(
 
     let llm_cfg = config.llm.clone();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let drain_flag = Arc::new(AtomicBool::new(false));
     let mut orchestrator =
-        MineOrchestrator::new(data_store, factor_store, config, raw, stop_flag.clone());
+        MineOrchestrator::new(data_store, factor_store, config, raw, stop_flag.clone())
+            .with_drain_flag(drain_flag.clone());
     if let Some(n) = args
         .eval_concurrency
         .map(NonZeroUsize::get)
@@ -163,6 +187,7 @@ pub(super) fn run(
     let model = llm_cfg.model.clone();
     let client = OpenAiCompatClient::from_config(llm_cfg)?;
     bind_stop_signals(&stop_flag)?;
+    let _drain_sig = bind_drain_signal(&drain_flag)?;
     let err = RefCell::new(&mut *err);
     let run_id = Cell::new(0);
     let mut on_start = |id: i64| {
