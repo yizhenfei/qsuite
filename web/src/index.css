@@ -376,7 +376,7 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .time-window button { margin-bottom: 7px; }
 .windows-editor { gap: 6px; }
 
-.drawer { height: 100dvh; max-height: 100dvh; width: min(576px, 100vw); max-width: 100vw; inset: 0 0 0 auto; margin: 0; border-width: 0 0 0 1px; border-radius: 0; background: var(--base); }
+.drawer { height: 100dvh; max-height: 100dvh; width: min(860px, 100vw); max-width: 100vw; inset: 0 0 0 auto; margin: 0; border-width: 0 0 0 1px; border-radius: 0; background: var(--base); }
 .drawer .dialog-panel { height: 100%; }
 .drawer .dialog-header, .drawer-toolbar { background: var(--surface); }
 .drawer .dialog-header h2 { flex: 1; }
@@ -499,7 +499,6 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .factor-kind { display: inline-block; border-radius: 20px; padding: 1px 7px; background: rgb(255 255 255 / 6%); font-size: 11px; font-weight: 600; }
 .factor-kind.blue { background: rgb(76 148 255 / 14%); }
 
-.drawer:has(.factor-drawer) { width: min(760px, 100vw); }
 .drawer:has(.factor-drawer) .dialog-header { padding-block: 10px; align-items: flex-start; }
 .factor-title { flex-wrap: wrap; }
 .factor-title .truncate { max-width: 100%; }
