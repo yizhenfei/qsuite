@@ -896,6 +896,47 @@ async fn static_spa_fallback_setup_hint_and_json_api_errors() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(text, "console.log('offline');");
 
+    for path in ["/", "/index.html", "/pricing/edit"] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache"),
+            "expected Cache-Control: no-cache for {path}"
+        );
+    }
+    let asset = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        asset
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
     for (method, uri, status, code) in [
         (
             Method::GET,

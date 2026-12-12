@@ -2,7 +2,7 @@ use crate::auth::{AuthService, LoginError};
 use axum::{
     Json, Router,
     extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
-    http::{Method, StatusCode, header, request::Parts},
+    http::{HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -98,6 +98,22 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
     Router::new()
         .nest("/api", api)
         .fallback_service(ServeDir::new(web_dir).fallback(fallback))
+        .layer(middleware::from_fn(no_cache_html))
+}
+
+async fn no_cache_html(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|content_type| content_type.starts_with("text/html"))
+    {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    response
 }
 
 async fn method_not_allowed() -> ApiError {
