@@ -6,7 +6,7 @@ import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
   Costs, DEFAULT_USD_TO_CNY, Empty, ErrorText, Icon, JobState, Pagination, averageMoney,
-  durationLabel, errorMessage, isUsd, moneyInCny, unitCostTone, useQuery,
+  dateLabel, durationLabel, errorMessage, isUsd, moneyInCny, unitCostTone, useQuery,
 } from './ui';
 import type { Notify } from './ui';
 
@@ -344,7 +344,11 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
                     onClick={(event) => { event.stopPropagation(); setSelected(job); }}>
                     <span className="mono muted">#{job.id}</span><span>{job.title}</span>
                   </button>
-                  <div className="mono muted">{job.pricing_model}</div>
+                  <div className="mono muted">
+                    {job.title.trim() !== job.pricing_model.trim() && <>{job.pricing_model} · </>}
+                    <time dateTime={job.created_at} title={job.created_at}>{dateLabel(job.created_at)}</time>
+                    {job.active_secs > 0 && <> · {durationLabel(job.active_secs)}</>}
+                  </div>
                 </td>
                 {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric' : undefined}>{renderCell(job, key, usdToCny)}</td>)}
                 <td className="row-action numeric" onClick={(event) => event.stopPropagation()}>
