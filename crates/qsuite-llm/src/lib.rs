@@ -5,6 +5,7 @@ pub mod gate;
 pub mod orchestrator;
 pub mod parser;
 pub mod policy;
+pub mod probe;
 pub mod prompt;
 pub use client::{ChatMessage, CompletionResponse, LlmProvider, OpenAiCompatClient, TokenUsage};
 pub use error::LlmError;
@@ -17,6 +18,7 @@ pub use parser::{
     GeneratedCandidate, normalize_expr_toml, parse_candidates_response, strip_code_fence,
 };
 pub use policy::*;
+pub use probe::*;
 pub use prompt::{build_followup_user_prompt, build_opening_user_prompt, build_system_prompt};
 
 #[cfg(test)]

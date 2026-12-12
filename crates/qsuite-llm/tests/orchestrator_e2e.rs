@@ -857,3 +857,104 @@ fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
         rounds[0].total_ms + rounds[1].total_ms
     );
 }
+
+#[test]
+fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let original = "[params]\nwin = 1\n[steps]\noutput = '-ts_ret(close, win)'";
+    for enabled in [true, false] {
+        let store = FactorStore::new(tmp.0.join(format!("probe-{enabled}.db")));
+        let raw = format!("{CONFIG}\n[window_probe]\nenabled = {enabled}\ngrid = [3, 1, 2, 2]\n")
+            .replace("auto_flip_sign = false", "auto_flip_sign = true")
+            .replace("min_fitness = -100.0", "min_fitness = 100.0");
+        let mut miner = MineOrchestrator::new(
+            qsuite_data_engine::DataEngine::new(data.clone()),
+            &store,
+            MineConfig::parse_toml(&raw).unwrap(),
+            raw,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let provider = MockProvider::new([
+            json!({"candidates":[candidate(original,&[])]}),
+            json!({"candidates":[]}),
+        ]);
+        let summary = miner.run(&provider, None, None).unwrap();
+        let attempts = store.list_mining_attempts(summary.run_id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        let attempt = &attempts[0];
+        assert_eq!(attempt.raw_expr_toml, original);
+        let diagnostic: Value = serde_json::from_str(&attempt.diagnostic_json).unwrap();
+        let feedback = feedback_from(&provider.prompts.borrow()[1][3].content, 1);
+        assert_eq!(feedback[0], diagnostic["feedback"]);
+        let record = store
+            .get_factor(&attempt.factor_id.unwrap().to_string())
+            .unwrap();
+        let expected = negate_factor_toml(
+            &original.replace("win = 1", if enabled { "win = 2" } else { "win = 1" }),
+        )
+        .unwrap();
+        assert_eq!(record.expr_toml, expected, "{diagnostic}");
+        assert_eq!(
+            record.expr_hash,
+            check_factor(&FactorSpec::parse_toml(&expected).unwrap())
+                .unwrap()
+                .expr_hash
+        );
+        if enabled {
+            assert_eq!(attempt.outcome, MiningOutcome::Accepted);
+            assert_eq!(record.status, FactorStatus::Accepted);
+            assert_eq!(
+                diagnostic["window_probe"],
+                json!({"param":"win","from":1,"to":2,"tested":[2,3],"passed":[2,3]})
+            );
+            assert_eq!(
+                feedback,
+                [json!({"candidate_index":0,"outcome":{"kind":"accepted"}})]
+            );
+        } else {
+            assert_eq!(attempt.outcome, MiningOutcome::QualityFailed);
+            assert!(diagnostic.get("window_probe").is_none());
+            assert_eq!(feedback[0]["outcome"]["kind"], "quality_failed");
+        }
+    }
+}
+
+#[test]
+fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("probes.db"));
+    let original = "[params]\nwin = 1\n[steps]\noutput = 'ts_ret(close, win)'";
+    store
+        .create_factor(CreateFactorInput {
+            expr_toml: &original.replace("win = 1", "win = 2"),
+            name: None,
+            description: None,
+            parents: &[],
+            source: FactorSource::Manual,
+        })
+        .unwrap();
+    let raw = format!("{CONFIG}\n[window_probe]\ngrid = [2,3,250]\n")
+        .replace("max_rounds = 2", "max_rounds = 1")
+        .replace("min_fitness = -100.0", "min_fitness = 100.0");
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        MineConfig::parse_toml(&raw).unwrap(),
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let provider = MockProvider::new([
+        json!({"candidates":[candidate(original,&[]),candidate(original,&[])]}),
+    ]);
+    let summary = miner.run(&provider, None, None).unwrap();
+    let attempts = store.list_mining_attempts(summary.run_id).unwrap();
+    assert_eq!(attempts[0].outcome, MiningOutcome::Accepted);
+    assert_eq!(attempts[1].outcome, MiningOutcome::QualityFailed);
+    let diagnostic: Value = serde_json::from_str(&attempts[0].diagnostic_json).unwrap();
+    let audit = &diagnostic["window_probe"];
+    assert_eq!(audit["to"], 3);
+    assert_eq!(audit["passed"], json!([3]));
+    assert!(!audit["tested"].as_array().unwrap().contains(&json!(2)));
+}

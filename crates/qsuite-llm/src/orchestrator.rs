@@ -392,6 +392,9 @@ struct PendingCandidate {
     checked: CheckedFactor,
     expr_toml: String,
     flipped_hash: Option<String>,
+    unflipped_toml: Option<String>,
+    raw_rank_ic_mean: Option<f64>,
+    probe_audit: Option<WindowProbeAudit>,
     evaluation: Option<Result<QualityEvaluation, LlmError>>,
     conflicts: Vec<(i64, f64)>,
 }
@@ -738,10 +741,13 @@ impl<'a> MineOrchestrator<'a> {
                     }).err();
                 }
                 if context_error.is_none() {
-                    let pending: Vec<_> = staged.iter_mut().filter_map(|(_, _, stage)| match stage {
+                    let mut pending: Vec<_> = staged.iter_mut().filter_map(|(_, _, stage)| match stage {
                         Ok(Precheck::Ready(pending)) => Some(pending.as_mut()),
                         _ => None,
                     }).collect();
+                    if self.config.window_probe.enabled {
+                        timed(&mut round.timing.eval_ms, || self.probe_windows(&mut session, &mut pending))?;
+                    }
                     timed(&mut round.timing.dedup_ms, || session.prepare_dedup_gate(&mut self.engine, store, &self.config.dedup_gate, pending))?;
                 }
                 for (index, candidate, stage) in staged {
@@ -795,20 +801,24 @@ impl<'a> MineOrchestrator<'a> {
 
     fn auditor<'c>(
         &self, candidate: &'c GeneratedCandidate, position: (i64, usize, usize),
-        snapshot: &'c ConversationSnapshot<'c>,
+        snapshot: &'c ConversationSnapshot<'c>, probe_audit: Option<WindowProbeAudit>,
     ) -> impl Fn(MiningOutcome, Option<i64>, Option<&str>, Value, SanitizedOutcome)
         -> Result<AttemptOutcome, LlmError> + use<'a, 'c> {
         let store = self.factor_store;
         move |outcome, factor_id, expr_hash: Option<&str>, detail, feedback| {
             let feedback = RoundFeedbackItem { candidate_index: position.2, outcome: feedback };
+            let mut diagnostic = json!({
+                "detail": detail, "feedback": feedback, "conversation": snapshot,
+                "candidate_name": candidate.name,
+            });
+            if let Some(probe) = &probe_audit {
+                diagnostic["window_probe"] = json!(probe);
+            }
             store.record_mining_attempt(CreateMiningAttemptInput {
                 run_id: position.0, round_no: position.1, candidate_index: position.2,
                 factor_id, expr_hash, hypothesis: Some(&candidate.hypothesis),
                 raw_expr_toml: &candidate.expr_toml, repair_count: 0, outcome,
-                diagnostic_json: &json!({
-                    "detail": detail, "feedback": feedback, "conversation": snapshot,
-                    "candidate_name": candidate.name,
-                }).to_string(),
+                diagnostic_json: &diagnostic.to_string(),
             })?;
             Ok((outcome, feedback))
         }
@@ -846,7 +856,8 @@ impl<'a> MineOrchestrator<'a> {
             }));
         }
         Ok(Precheck::Ready(Box::new(PendingCandidate {
-            spec, checked, expr_toml, flipped_hash: None, evaluation: None, conflicts:vec![],
+            spec, checked, expr_toml, flipped_hash: None, evaluation: None, conflicts: vec![],
+            unflipped_toml: None, raw_rank_ic_mean: None, probe_audit: None,
         })))
     }
 
@@ -857,8 +868,10 @@ impl<'a> MineOrchestrator<'a> {
         let (mut report, mut signal, initial) =
             ctx.evaluate_with_signal_and_timing(&pending.spec, eval)?;
         timing.initial = initial;
+        pending.raw_rank_ic_mean = report.rank_ic.mean;
         if should_flip_sign(&report, quality_gate) {
-            pending.expr_toml = negate_factor_toml(&pending.expr_toml)?;
+            let flipped_toml = negate_factor_toml(&pending.expr_toml)?;
+            pending.unflipped_toml = Some(std::mem::replace(&mut pending.expr_toml, flipped_toml));
             pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
             let hash = check_factor(&pending.spec)?.expr_hash;
             pending.flipped_hash = Some(hash);
@@ -888,7 +901,12 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Result<AttemptOutcome, LlmError> {
         use MiningOutcome::*;
         let store = self.factor_store;
-        let audit = self.auditor(candidate, position, snapshot);
+        let mut stage = stage;
+        let probe_audit = match &mut stage {
+            Precheck::Ready(pending) => pending.probe_audit.take(),
+            Precheck::Rejected(_) => None,
+        };
+        let audit = self.auditor(candidate, position, snapshot, probe_audit);
         let audit_rejection = |rejected: RejectedCandidate| {
             audit(rejected.outcome, rejected.factor_id, rejected.expr_hash.as_deref(), rejected.detail, rejected.feedback)
         };
@@ -962,6 +980,9 @@ impl<'a> MineOrchestrator<'a> {
                 session.fingerprints.retain(|(other, _)| other != old);
                 session.panels.remove(old);
             }
+            if let Some((warmup, _)) = &mut session.context {
+                *warmup = (*warmup).max(checked.warmup_days);
+            }
             session.round_ids.insert(id);
             session.accepted.push(accepted);
             session.fingerprints.push((id, fp));
@@ -981,6 +1002,187 @@ impl<'a> MineOrchestrator<'a> {
         let status = if session.round_ids.contains(&id) { FactorStatus::Accepted } else { FactorStatus::Rejected };
         session.hashes.insert(created.expr_hash.clone(), (id, status));
         audit(outcome, Some(id), Some(&created.expr_hash), detail, feedback)
+    }
+}
+
+struct ProbeGroup {
+    index: usize,
+    param: PrimaryWindowParam,
+    variants: Vec<(i64, Box<PendingCandidate>)>,
+}
+
+impl PendingCandidate {
+    fn probe_sample(&self, window: i64) -> Option<ProbeSample> {
+        let (report, verdict, _) = self.evaluation.as_ref()?.as_ref().ok()?;
+        Some(ProbeSample {
+            window,
+            raw_rank_ic_mean: self.raw_rank_ic_mean.unwrap_or(0.0),
+            passed: verdict.passed,
+            fitness: report.portfolio.fitness.unwrap_or(f64::NEG_INFINITY),
+            two_sided_turnover: report.portfolio.two_sided_turnover.unwrap_or(f64::INFINITY),
+        })
+    }
+}
+
+impl MineOrchestrator<'_> {
+    fn probe_windows(
+        &mut self,
+        session: &mut MiningSession,
+        pending: &mut [&mut PendingCandidate],
+    ) -> Result<(), LlmError> {
+        let cfg = &self.config.window_probe;
+        let quality = &self.config.quality_gate;
+        let mut groups: Vec<_> = pending
+            .iter()
+            .enumerate()
+            .filter_map(|(index, p)| {
+                let (report, verdict, _) = p.evaluation.as_ref()?.as_ref().ok()?;
+                if !should_trigger_window_probe(verdict, report, quality, cfg) {
+                    return None;
+                }
+                let param = find_primary_window_param(&p.spec)?;
+                Some(ProbeGroup {
+                    param,
+                    index,
+                    variants: Vec::new(),
+                })
+            })
+            .collect();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let grid = cfg.normalized_grid();
+        let mut seen: HashSet<_> = pending
+            .iter()
+            .flat_map(|p| {
+                std::iter::once(p.checked.expr_hash.clone()).chain(p.flipped_hash.clone())
+            })
+            .collect();
+        seen.extend(session.hashes.keys().cloned());
+        for group in &mut groups {
+            let original = &pending[group.index];
+            let raw = original
+                .unflipped_toml
+                .as_deref()
+                .unwrap_or(&original.expr_toml);
+            for &w in &grid {
+                if w == group.param.default_value {
+                    continue;
+                }
+                let Ok(toml) = replace_int_param_toml(raw, &group.param.name, w) else {
+                    continue;
+                };
+                let Precheck::Ready(variant) = self.precheck(&toml)? else {
+                    continue;
+                };
+                if seen.insert(variant.checked.expr_hash.clone()) {
+                    group.variants.push((w, variant));
+                }
+            }
+        }
+        self.evaluate_probe_batch(session, &mut groups)?;
+        let flipped: Vec<_> = groups
+            .iter()
+            .flat_map(|g| {
+                g.variants
+                    .iter()
+                    .filter_map(|(_, p)| p.flipped_hash.as_deref())
+            })
+            .collect();
+        let existing_flips = self.factor_store.lookup_factor_hashes(&flipped)?;
+        for group in groups {
+            let original = &mut *pending[group.index];
+            let from = group.param.default_value;
+            let mut samples: Vec<_> = group
+                .variants
+                .iter()
+                .filter(|(_, p)| {
+                    p.flipped_hash.as_ref().is_none_or(|hash| {
+                        !existing_flips.contains_key(hash) && seen.insert(hash.clone())
+                    })
+                })
+                .filter_map(|(w, p)| p.probe_sample(*w))
+                .collect();
+            samples.push(original.probe_sample(from).expect("eligible default"));
+            let Some(to) = select_best_probe_window(
+                &samples,
+                from,
+                &self.config.quality_gate,
+                &self.config.window_probe,
+            ) else {
+                continue;
+            };
+            let (_, winner) = group
+                .variants
+                .into_iter()
+                .find(|(w, _)| *w == to)
+                .expect("selected probe");
+            *original = *winner;
+            original.probe_audit = Some(WindowProbeAudit {
+                param: group.param.name,
+                from,
+                to,
+                tested: samples
+                    .iter()
+                    .filter(|s| s.window != from)
+                    .map(|s| s.window)
+                    .collect(),
+                passed: samples
+                    .iter()
+                    .filter(|s| s.passed)
+                    .map(|s| s.window)
+                    .collect(),
+            });
+        }
+        Ok(())
+    }
+
+    fn evaluate_probe_batch(
+        &mut self,
+        session: &mut MiningSession,
+        groups: &mut [ProbeGroup],
+    ) -> Result<(), LlmError> {
+        let quality = &self.config.quality_gate;
+        let mut jobs: Vec<_> = groups
+            .iter_mut()
+            .flat_map(|g| g.variants.iter_mut().map(|(_, v)| v.as_mut()))
+            .collect();
+        let hashes: Vec<_> = jobs.iter().map(|p| p.checked.expr_hash.as_str()).collect();
+        let existing = self.factor_store.lookup_factor_hashes(&hashes)?;
+        jobs.retain(|p| !existing.contains_key(&p.checked.expr_hash));
+        while let Some(warmup) = jobs.iter().map(|p| p.checked.warmup_days).max() {
+            let eval = &session.eval;
+            let fp = &session.fp;
+            let ctx = match prepare_batch(
+                &mut self.engine,
+                warmup,
+                eval,
+                jobs.iter().map(|p| &p.spec),
+                &mut session.perf.engine,
+                PreparePhase::Eval,
+            ) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    log::warn!("Skipping probe warmup {warmup}: {error}");
+                    jobs.retain(|p| p.checked.warmup_days < warmup);
+                    continue;
+                }
+            };
+            let universe_avg = ctx.avg_universe_size();
+            evaluate_batch(jobs, self.max_eval_concurrency, |p| {
+                p.evaluation = Some(Self::evaluate_candidate(
+                    p,
+                    &ctx,
+                    eval,
+                    fp,
+                    quality,
+                    universe_avg,
+                    &mut CandidateTiming::default(),
+                ));
+            });
+            break;
+        }
+        Ok(())
     }
 }
 

@@ -13,6 +13,8 @@ pub struct MineConfig {
     pub complexity_gate: ComplexityGateConfig,
     #[serde(default, alias = "gate1_quality")]
     pub quality_gate: QualityGateConfig,
+    #[serde(default)]
+    pub window_probe: WindowProbeConfig,
     #[serde(default, alias = "gate2_dedup")]
     pub dedup_gate: DedupGateConfig,
     #[serde(default)]
@@ -21,7 +23,7 @@ pub struct MineConfig {
 
 macro_rules! section {
     ($name:ident, $section:literal, $($(#[$attr:meta])* $field:ident: $ty:ty = $value:expr $(=> |$input:ident| $valid:expr)?,)+) => {
-        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
         #[serde(default, deny_unknown_fields)]
         pub struct $name { $( $(#[$attr])* pub $field: $ty,)* }
         impl $name {
@@ -101,6 +103,21 @@ section! { QualityGateConfig, "quality_gate",
     max_two_sided_turnover: Option<f64> = Some(1.20) => |v| v.is_none_or(nonnegative),
     min_positive_year_ratio: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
     max_single_year_pnl_share: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
+}
+
+section! { WindowProbeConfig, "window_probe",
+    enabled: bool = true,
+    grid: Vec<i64> = vec![5, 20, 60, 120, 250] => |grid| grid.iter().all(|w| (1..=252).contains(w)),
+    require_neighbor_support: bool = true,
+}
+
+impl WindowProbeConfig {
+    pub fn normalized_grid(&self) -> Vec<i64> {
+        let mut grid = self.grid.clone();
+        grid.sort_unstable();
+        grid.dedup();
+        grid
+    }
 }
 
 section! { DedupGateConfig, "dedup_gate",
@@ -186,6 +203,10 @@ impl MineConfig {
         self.eval.to_eval_config()?;
         self.complexity_gate.validate()?;
         self.quality_gate.validate()?;
+        self.window_probe.validate()?;
+        if self.window_probe.enabled && self.window_probe.grid.is_empty() {
+            return Err(LlmError::Config("window_probe.grid".into()));
+        }
         self.dedup_gate.validate()?;
         if self.dedup_gate.coarse_margin > self.dedup_gate.max_abs_rank_corr {
             return Err(LlmError::Config("dedup_gate.coarse_margin".into()));
@@ -199,6 +220,9 @@ impl MineConfig {
             if self.llm.rejected_avoid_limit == LlmConfig::default().rejected_avoid_limit {
                 llm.remove("rejected_avoid_limit");
             }
+        }
+        if self.window_probe == WindowProbeConfig::default() {
+            json.as_object_mut().unwrap().remove("window_probe");
         }
         json.sort_all_objects();
         format!("{:x}", Sha256::digest(json.to_string()))

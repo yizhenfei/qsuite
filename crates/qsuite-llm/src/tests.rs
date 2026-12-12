@@ -1396,3 +1396,164 @@ fn parse_completion_reads_top_level_cached_tokens_fallback() {
     assert_eq!(completion.usage.input_cache_miss_tokens(), 400);
     assert_eq!(completion.usage.completion_tokens, 250);
 }
+
+#[test]
+fn window_probe_config_validation_and_legacy_hash() {
+    use sha2::{Digest, Sha256};
+    let parse = |opts: &str| MineConfig::parse_toml(&format!("{CONFIG}\n[window_probe]\n{opts}"));
+    let cfg = MineConfig::parse_toml(CONFIG).unwrap();
+    let mut legacy = serde_json::to_value(&cfg).unwrap();
+    legacy.as_object_mut().unwrap().remove("window_probe");
+    let llm = legacy["llm"].as_object_mut().unwrap();
+    llm.remove("api_key");
+    llm.remove("rejected_avoid_limit");
+    legacy.sort_all_objects();
+    assert_eq!(
+        cfg.config_hash(),
+        format!("{:x}", Sha256::digest(legacy.to_string()))
+    );
+    assert_eq!(
+        parse("enabled=true\ngrid=[5,20,60,120,250]\nrequire_neighbor_support=true")
+            .unwrap()
+            .config_hash(),
+        cfg.config_hash()
+    );
+    assert_ne!(
+        parse("enabled=false\ngrid=[]").unwrap().config_hash(),
+        cfg.config_hash()
+    );
+    for opts in [
+        "grid=[]",
+        "grid=[0]",
+        "grid=[253]",
+        "enabled=false\ngrid=[-1]",
+        "enabled=false\ngrid=[253]",
+    ] {
+        assert!(parse(opts).is_err(), "{opts}");
+    }
+    assert_eq!(
+        parse("grid=[252,5,1,5]")
+            .unwrap()
+            .window_probe
+            .normalized_grid(),
+        [1, 5, 252]
+    );
+}
+
+#[test]
+fn window_probe_identifies_only_exclusive_window_uses() {
+    let find = |params: &str, steps: &str| {
+        find_primary_window_param(
+            &FactorSpec::parse_toml(&format!("[params]\n{params}\n[steps]\n{steps}")).unwrap(),
+        )
+    };
+    let win = Some(PrimaryWindowParam {
+        name: "win".into(),
+        default_value: 5,
+    });
+    assert_eq!(
+        find("win=5", "output='ts_mean(ts_ret(close,win),win)'"),
+        win
+    );
+    assert_eq!(
+        find(
+            "short_win=5\nlong_win=20",
+            "output='ts_mean(close,short_win) / ts_mean(close,long_win)'"
+        ),
+        None
+    );
+    assert_eq!(find("", "output='ts_ret(close,5)'"), None);
+    assert_eq!(
+        find("win=5", "ret='ts_ret(close,win)'\noutput='ret * win'"),
+        None
+    );
+    assert_eq!(find("win=5\nm=2", "output='ts_sma(close,win,m)'"), win);
+    assert_eq!(find("win=5", "output='ts_sma(close,win,win)'"), None);
+}
+
+#[test]
+fn window_probe_rewrites_only_integer_span_before_negation() {
+    let raw = "[params]\nwin  = 5 # days\nweight = 0.5\n[steps]\nz = 'ts_ret(close,win)'\na = 'z * weight'\noutput = 'a'\n";
+    let updated = replace_int_param_toml(raw, "win", 20).unwrap();
+    assert_eq!(updated, raw.replace("5 #", "20 #"));
+    let negated = negate_factor_toml(&updated).unwrap();
+    let spec = FactorSpec::parse_toml(&negated).unwrap();
+    assert_eq!(
+        spec.steps
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a", "output"]
+    );
+    assert_eq!(find_primary_window_param(&spec).unwrap().default_value, 20);
+    assert!(replace_int_param_toml(raw, "weight", 1).is_err());
+    assert!(replace_int_param_toml(raw, "missing", 1).is_err());
+}
+
+#[test]
+fn window_probe_trigger_excludes_data_failures_and_weak_signals() {
+    let cfg = QualityGateConfig::default();
+    let probe = WindowProbeConfig::default();
+    let mut report = boundary_report();
+    let mut verdict = evaluate_quality_gate(&report, report.portfolio.avg_pool_count, &cfg);
+    assert!(!should_trigger_window_probe(
+        &verdict, &report, &cfg, &probe
+    ));
+    verdict.passed = false;
+    report.rank_ic.mean = Some(-0.0075);
+    verdict.failures = vec![QualityFailure::WeakRankIc];
+    assert!(should_trigger_window_probe(&verdict, &report, &cfg, &probe));
+    for reason in [
+        QualityFailure::LowCoverage,
+        QualityFailure::InsufficientPeriods,
+        QualityFailure::HighExecutionFriction,
+    ] {
+        verdict.failures.push(reason);
+        assert!(!should_trigger_window_probe(
+            &verdict, &report, &cfg, &probe
+        ));
+        verdict.failures.pop();
+    }
+    report.rank_ic.mean = Some(0.0074);
+    assert!(!should_trigger_window_probe(
+        &verdict, &report, &cfg, &probe
+    ));
+}
+
+#[test]
+fn window_probe_requires_local_raw_sign_support_and_breaks_ties() {
+    let sample = |window, raw_rank_ic_mean, passed, fitness, two_sided_turnover| ProbeSample {
+        window,
+        raw_rank_ic_mean,
+        passed,
+        fitness,
+        two_sided_turnover,
+    };
+    let select = |samples: &[ProbeSample], require_neighbor_support| {
+        select_best_probe_window(
+            samples,
+            5,
+            &QualityGateConfig::default(),
+            &WindowProbeConfig {
+                require_neighbor_support,
+                ..Default::default()
+            },
+        )
+    };
+    let mut samples = [
+        sample(60, -0.03, true, 1.0, 0.3),
+        sample(5, 0.02, false, 3.0, 0.1),
+        sample(120, -0.001, false, 2.0, 0.2),
+        sample(20, 0.04, false, 0.0, 0.0),
+    ];
+    assert_eq!(select(&samples, true), None);
+    assert_eq!(select(&samples, false), Some(60));
+    samples[2].raw_rank_ic_mean = -0.02;
+    assert_eq!(select(&samples, true), Some(60));
+    samples[2].passed = true;
+    assert_eq!(select(&samples, true), Some(120));
+    samples[0].fitness = 2.0;
+    assert_eq!(select(&samples, true), Some(120));
+    samples[0].two_sided_turnover = 0.2;
+    assert_eq!(select(&samples, true), Some(60));
+}

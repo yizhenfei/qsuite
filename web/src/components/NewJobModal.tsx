@@ -25,6 +25,7 @@ interface MiningFormState {
   maxCorr: string;
   posYear: string;
   autoFlip: boolean;
+  windowProbe: boolean;
   allowReplace: boolean;
   maxRounds: string;
   maxTokens: string;
@@ -52,6 +53,7 @@ const DEFAULTS: MiningFormState = {
   maxCorr: '0.60',
   posYear: '0.60',
   autoFlip: true,
+  windowProbe: true,
   allowReplace: false,
   maxRounds: '15',
   maxTokens: '',
@@ -63,7 +65,7 @@ const DEFAULTS: MiningFormState = {
 
 const ADVANCED_KEYS: (keyof MiningFormState)[] = [
   'minIr', 'minFitness', 'minRankIc', 'maxTurnover', 'maxCorr', 'posYear',
-  'autoFlip', 'allowReplace', 'maxRounds', 'maxTokens',
+  'autoFlip', 'windowProbe', 'allowReplace', 'maxRounds', 'maxTokens',
   'minListDays', 'truncation', 'decay', 'icHorizon',
 ];
 
@@ -124,6 +126,8 @@ function buildTomlFromForm(form: MiningFormState, model?: LlmModel) {
   if (differs(form.posYear, DEFAULTS.posYear)) qualityGate.push(`min_positive_year_ratio = ${num(form.posYear)}`);
   if (form.autoFlip !== DEFAULTS.autoFlip) qualityGate.push(`auto_flip_sign = ${form.autoFlip}`);
   if (qualityGate.length) lines.push('', '[quality_gate]', ...qualityGate);
+
+  if (form.windowProbe !== DEFAULTS.windowProbe) lines.push('', '[window_probe]', 'enabled = false');
 
   const dedupGate: string[] = [];
   if (differs(form.maxCorr, DEFAULTS.maxCorr)) dedupGate.push(`max_abs_rank_corr = ${num(form.maxCorr)}`);
@@ -458,6 +462,11 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
                           <input type="checkbox" checked={form.autoFlip}
                             onChange={(event) => patchForm('autoFlip', event.target.checked)} />
                           自动翻转负号
+                        </label>
+                        <label className="check-label">
+                          <input type="checkbox" checked={form.windowProbe}
+                            onChange={(event) => patchForm('windowProbe', event.target.checked)} />
+                          启用窗口尺度探测 (5/20/60/120/250)
                         </label>
                         <label className="check-label check-align">
                           <input type="checkbox" checked={form.allowReplace}
