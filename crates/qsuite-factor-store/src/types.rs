@@ -5,7 +5,7 @@ use qsuite_combine::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-pub const CURRENT_DB_VERSION: i32 = 6;
+pub const CURRENT_DB_VERSION: i32 = 7;
 
 macro_rules! controlled_enum {
     ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {
@@ -83,6 +83,7 @@ pub struct CreateFactorInput<'a> {
     pub description: Option<&'a str>,
     pub parents: &'a [String],
     pub source: FactorSource,
+    pub source_model: Option<&'a str>,
 }
 pub struct UpdateStatusInput<'a> {
     pub target: &'a str,
@@ -114,6 +115,7 @@ pub struct FactorRecord {
     pub status: FactorStatus,
     pub status_note: Option<String>,
     pub source: FactorSource,
+    pub source_model: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub parent_ids: Vec<i64>,

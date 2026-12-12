@@ -238,6 +238,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
             description: None,
             parents: &[],
             source: FactorSource::Manual,
+            source_model: None,
         })
         .unwrap();
     let signal = expr("to_raw_number(volume)");
@@ -462,6 +463,10 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
         .unwrap();
     assert!(derived.parent_ids.is_empty());
     assert_eq!(derived.source, FactorSource::Llm);
+    assert_eq!(
+        derived.source_model.as_deref(),
+        Some(config.llm.model.as_str())
+    );
     assert_eq!(
         store.get_mining_run(resumed.run_id).unwrap().status,
         MiningRunStatus::Completed
@@ -1032,6 +1037,7 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
             description: None,
             parents: &[],
             source: FactorSource::Manual,
+            source_model: None,
         })
         .unwrap();
     let raw = format!("{CONFIG}\n[window_probe]\ngrid = [2,3,250]\n")

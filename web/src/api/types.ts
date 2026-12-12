@@ -48,6 +48,7 @@ export interface FactorRecord {
   status: FactorStatus;
   status_note: string | null;
   source: FactorSource;
+  source_model: string | null;
   created_at: string;
   updated_at: string;
   parent_ids: number[];

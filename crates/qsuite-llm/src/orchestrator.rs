@@ -1234,6 +1234,7 @@ impl<'a> MineOrchestrator<'a> {
         let guard = write_guard(self.write_lock);
         let created = match store.create_factor(CreateFactorInput {
             expr_toml: &expr_toml, name: None, description, parents: &[], source: FactorSource::Llm,
+            source_model: Some(&self.config.llm.model),
         }) {
             Ok(record) => record,
             Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => {

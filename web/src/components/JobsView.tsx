@@ -27,7 +27,7 @@ const columnSpecs = {
   generated: { label: '总生成', numeric: true, visible: true },
   accepted: { label: '有效因子', numeric: true, visible: true },
   pass_rate: { label: '通过率', title: '有效因子数 ÷ 总生成因子数', numeric: true, visible: true },
-  throughput: { label: '吞吐', title: '每小时产出的有效因子数（有效因子 ÷ 活跃小时数）', numeric: true, visible: true },
+  throughput: { label: '有效吞吐', title: '每小时产出的有效因子数（有效因子 ÷ 活跃小时数）', numeric: true, visible: true },
   rejected_syntax: { label: '语法错误', title: '语法解析与复杂度拦截', numeric: true, visible: false },
   hash_dup: { label: '哈希去重', title: '表达式 Hash 重复拦截', numeric: true, visible: false },
   quality_failed: { label: '质量拦截', title: '评测质量门控拦截', numeric: true, visible: true },

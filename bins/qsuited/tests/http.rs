@@ -129,6 +129,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
             expr_toml: "[steps]\noutput = 'open / close'\n",
             parents: &[],
             source: FactorSource::Llm,
+            source_model: None,
         })
         .unwrap();
     let child = store
@@ -138,6 +139,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
             expr_toml: "[steps]\noutput = 'high / close'\n",
             parents: &[parent.id.to_string()],
             source: FactorSource::Manual,
+            source_model: None,
         })
         .unwrap();
     let detail = json!({
