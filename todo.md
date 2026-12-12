@@ -83,3 +83,5 @@
   - **目标**：在服务层引入常驻行情数据缓存，逐步减少重复冷启动加载开销。
 - [ ] **模拟盘与实盘策略托管**
   - **目标**：复用 `qsuite-plugin-loader` 接入实时行情与策略生命周期托管。
+- [ ] **移除 `MineConfig` 中旧版 `[gate0_complexity]` / `[gate1_quality]` / `[gate2_dedup]` TOML 段落兼容别名**
+  - **目标**：待阿里云及本机所有使用旧段落名的历史/在途挖掘任务结束不再续跑后，删除 `crates/qsuite-llm/src/policy.rs` 中的 3 处 `#[serde(alias = ...)]` 及对应兼容单测，彻底清理历史兼容包袱。
