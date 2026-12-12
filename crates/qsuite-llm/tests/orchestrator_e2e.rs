@@ -681,3 +681,48 @@ fn resume_replays_all_completed_rounds_beyond_legacy_window() {
     let feedback = feedback_from(&after[0][5].content, 2);
     assert_eq!(feedback[0]["outcome"]["kind"], "syntax_or_type_error");
 }
+
+#[test]
+fn gate2_syncs_factors_accepted_externally_mid_run() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let config = MineConfig::parse_toml(CONFIG).unwrap();
+    let miner = MineOrchestrator::new(
+        &data,
+        &store,
+        config.clone(),
+        CONFIG.into(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let round1 = json!({"candidates": [candidate(&expr("to_raw_number(amount)"), &[])]});
+    let round2 = json!({"candidates": [candidate(&expr("to_raw_number(volume) * 2.0"), &[])]});
+    let provider = MockProvider::new([round1, round2]);
+    let mut peer_config = config;
+    peer_config.budget.max_rounds = 1;
+    let run = miner
+        .run(
+            &provider,
+            None,
+            Some(&mut |round| {
+                if round.round_no == 1 {
+                    let peer = MineOrchestrator::new(
+                        &data,
+                        &store,
+                        peer_config.clone(),
+                        CONFIG.into(),
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                    let peer_provider = MockProvider::new([json!({
+                        "candidates": [candidate(&expr("to_raw_number(volume)"), &[])]
+                    })]);
+                    let peer_run = peer.run(&peer_provider, None, None).unwrap();
+                    assert_eq!(peer_run.total_accepted, 1);
+                }
+            }),
+        )
+        .unwrap();
+    let attempts = store.list_mining_attempts(run.run_id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[1].outcome, MiningOutcome::Gate2Dup);
+}

@@ -7,7 +7,7 @@ use qsuite_factor::{CheckedFactor, FactorSpec, check_factor};
 use qsuite_factor_store::*;
 use qsuite_store::DataStore;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -572,11 +572,12 @@ impl<'a> MineOrchestrator<'a> {
         }
         if let Some(error) = context_error.take() { return Err(error); }
         let (report, verdict, panel_and_fp) = evaluation.expect("evaluated candidate")?;
-        let ctx = &session.context.as_ref().expect("loaded context").1;
         let gate2 = &self.config.gate2_dedup;
         let mut conflict = None;
         let dedup_start = Instant::now();
         if let Some((panel, fp)) = &panel_and_fp {
+            session.sync_accepted(self.data_store, store, (fp.security_count, fp.sample_days))?;
+            let ctx = &session.context.as_ref().expect("loaded context").1;
             let cached: Vec<_> = session.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
             for hit in coarse_screen(fp, &cached, gate2.max_abs_rank_corr, &session.fp)? {
                 let old = session.accepted.iter().find(|r| r.id == hit.id).expect("cached accepted factor");
@@ -592,6 +593,7 @@ impl<'a> MineOrchestrator<'a> {
         }
         timing.dedup_ms += elapsed_ms(dedup_start);
         let replace = if let Some((_, _, spec)) = conflict.as_ref().filter(|_| gate2.allow_replace) {
+            let ctx = &session.context.as_ref().expect("loaded context").1;
             let old = timed(&mut timing.eval_ms, || ctx.evaluate(spec, &session.eval))?.portfolio;
             should_replace_existing(&report, old.fitness, old.two_sided_turnover, gate2)
         } else { false };
@@ -696,6 +698,75 @@ impl MiningSession {
         }
         self.context = Some((max_warmup, ctx));
         self.panels.clear();
+        Ok(())
+    }
+
+    fn sync_accepted(
+        &mut self,
+        data: &DataStore,
+        store: &FactorStore,
+        expected: (usize, usize),
+    ) -> Result<(), LlmError> {
+        let query = ListFactorsQuery {
+            status: Some(FactorStatus::Accepted),
+            limit: usize::MAX,
+            ..Default::default()
+        };
+        let current: Vec<FactorRecord> = store
+            .list_factors(&query)?
+            .into_iter()
+            .map(|item| item.factor)
+            .collect();
+        let known: HashSet<i64> = self.accepted.iter().map(|record| record.id).collect();
+        let active: HashSet<i64> = current.iter().map(|record| record.id).collect();
+        if known == active {
+            return Ok(());
+        }
+        self.accepted.retain(|record| active.contains(&record.id));
+        self.fingerprints.retain(|(id, _)| active.contains(id));
+        self.panels.retain(|id, _| active.contains(id));
+
+        let mut added = Vec::new();
+        let mut max_new_warmup = 0;
+        for record in current {
+            if known.contains(&record.id) {
+                continue;
+            }
+            let spec = FactorSpec::parse_toml(&record.expr_toml)?;
+            max_new_warmup = max_new_warmup.max(check_factor(&spec)?.warmup_days);
+            added.push((record, spec));
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+
+        let loaded_warmup = self.context.as_ref().map_or(0, |(loaded, _)| *loaded);
+        if max_new_warmup > loaded_warmup {
+            self.accepted.extend(added.into_iter().map(|(record, _)| record));
+            return self.prepare(data, store, max_new_warmup);
+        }
+
+        let ctx = &self.context.as_ref().expect("loaded context").1;
+        let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
+        let mut cached: BTreeMap<_, _> = store
+            .list_accepted_fingerprints(&hash)?
+            .into_iter()
+            .collect();
+        for (record, spec) in added {
+            let fp = match cached
+                .remove(&record.id)
+                .filter(|fp| (fp.security_count, fp.sample_days) == expected)
+            {
+                Some(fp) => fp,
+                None => {
+                    let fp = ctx.extract_fingerprint(&spec, &self.eval, &self.fp)?;
+                    store.upsert_fingerprint(record.id, &fp)?;
+                    fp
+                }
+            };
+            self.fingerprints.push((record.id, fp));
+            self.accepted.push(record);
+        }
         Ok(())
     }
 }
