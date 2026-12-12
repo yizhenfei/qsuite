@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import { ModelOptions } from './LlmOptions';
+import { ModelOptions, cleanProviderName } from './LlmOptions';
 import type { Job, LlmModel } from '../api/types';
 import { Dialog, ErrorText, currencySymbol, decimalInput, errorMessage, useQuery } from './ui';
 
@@ -302,8 +302,12 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
             <label>任务名称（可选）
               <input value={title} onChange={(event) => setTitle(event.target.value)} />
             </label>
-            <label>选择模型 *
-              <select className="mono" required value={selectedModel?.id ?? ''} disabled={!models.data?.length}
+            <label>
+              <span className="label-row">
+                <span>选择模型 *</span>
+                {provider && <span className="muted">{cleanProviderName(provider.name)}</span>}
+              </span>
+              <select required value={selectedModel?.id ?? ''} disabled={!models.data?.length}
                 onChange={(event) => {
                   setChosenModel(Number(event.target.value));
                   patchForm('reasoningEffort', '');

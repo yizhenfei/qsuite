@@ -310,6 +310,7 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .field-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .field-grid.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .form-stack label, .config-heading label { color: var(--muted); }
+.label-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 input:not([type='checkbox']), select, textarea {
   width: 100%;
   min-width: 0;
