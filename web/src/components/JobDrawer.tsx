@@ -8,14 +8,14 @@ import { cleanProviderName } from './LlmOptions';
 import {
   Costs, DEFAULT_USD_TO_CNY, Dialog, Empty, ErrorText, JobState, Pagination, cnyToUsd,
   dateLabel, decimalInput, durationLabel, errorMessage, isJobRetrying, isUsd,
-  modelCurrencyToCnyInput, money, tierLabel, useQuery,
+  modelCurrencyToCnyInput, money, moneyInCny, tierLabel, useQuery,
 } from './ui';
 import type { Notify } from './ui';
 
 const pageSize = 50;
 const compactTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 
-function RoundDetails({ id }: { id: number }) {
+function RoundDetails({ id, usdToCny }: { id: number; usdToCny: string }) {
   const [page, setPage] = useState(0);
   const readMetrics = useCallback(
     (signal: AbortSignal) => api.metrics(id, pageSize + 1, page * pageSize, signal),
@@ -57,7 +57,14 @@ function RoundDetails({ id }: { id: number }) {
                     title={`语法与复杂度 ${round.rejected_syntax} · Hash重复 ${round.hash_dup} · 质量拦截 ${round.quality_failed} · 相关去重 ${round.too_correlated}`}>
                     +{round.accepted}/{round.generated}
                   </td>
-                  <td className="numeric">{money(round.round_cost, round.currency, 4)}</td>
+                  <td className="numeric"
+                    title={isUsd(round.currency)
+                      ? `原价 ${money(round.round_cost, round.currency, 4)} · 按 1 USD = ¥${usdToCny} 折算`
+                      : undefined}>
+                    {isUsd(round.currency)
+                      ? moneyInCny(round.round_cost, round.currency, usdToCny, 1, 4)
+                      : money(round.round_cost, round.currency, 4)}
+                  </td>
                 </tr>
               );
             })}
@@ -549,7 +556,7 @@ export default function JobDrawer({ initialJob, usdToCny = DEFAULT_USD_TO_CNY, n
         <ErrorText message={detail.error && `任务详情 · ${detail.error}`} retry={detail.retry} />
         <ErrorText message={job.error_message ?? undefined}
           retry={isJobRetrying(job) && !retrying ? () => void retryNow() : undefined} />
-        {tab === 'rounds' && <RoundDetails id={id} />}
+        {tab === 'rounds' && <RoundDetails id={id} usdToCny={usdToCny} />}
         {tab === 'conversations' && <ConversationView id={id} running={running} />}
         <LogStream id={id} active={tab === 'logs'} />
         {tab === 'config' && (
