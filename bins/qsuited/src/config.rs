@@ -1,8 +1,16 @@
 use clap::Parser;
 use qsuite_jobs::JobsConfig;
 use qsuite_pricing::ParserLlmConfig;
-use qsuite_storage::{StorageError, config};
+use qsuite_storage::{StorageError, config, config::AuthConfig};
 use std::{net::SocketAddr, path::PathBuf};
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    #[command(flatten)]
+    Storage(crate::storage_cli::Command),
+    #[command(subcommand)]
+    Auth(crate::auth_cli::Command),
+}
 
 #[derive(Parser)]
 #[command(version, about = "Run the QSuite job scheduler and web API")]
@@ -10,7 +18,7 @@ pub struct Args {
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
-    pub storage: Option<crate::storage_cli::Command>,
+    pub command: Option<Command>,
     #[arg(long)]
     bind: Option<SocketAddr>,
     #[arg(long)]
@@ -20,6 +28,7 @@ pub struct Args {
 }
 
 pub struct Config {
+    pub auth: Option<AuthConfig>,
     pub bind: SocketAddr,
     pub web_dir: PathBuf,
     pub jobs: JobsConfig,
@@ -54,6 +63,7 @@ impl Config {
         jobs.seed_defaults = file.scheduler.seed_defaults.unwrap_or(jobs.seed_defaults);
 
         Ok(Self {
+            auth: file.auth,
             bind: args
                 .bind
                 .or(file.server.bind)
@@ -115,6 +125,7 @@ mod tests {
     fn daemon_config_rejects_unknown_fields_in_every_section() {
         for raw in [
             "unknown = true",
+            "[auth]\nunknown = true",
             "[server]\nunknown = true",
             "[paths]\nstate_dir = 'state'",
             "[paths]\ndata_root = 'data'",

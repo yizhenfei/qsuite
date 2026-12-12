@@ -30,12 +30,14 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 - [回测引擎与命令行工具 qbacktest 设计](docs/design/backtest.md)
 - [策略回调函数与 SDK API 设计](docs/design/strategy-sdk.md)
 - [常驻后台服务 `qsuited` 与 Web 控制台设计](docs/design/qsuited.md)
+- [`qsuited` 内置单用户登录与远程访问鉴权设计](docs/design/qsuited-auth.md)
 - [常驻服务数据库与文件存储正式架构设计](docs/design/storage-architecture.md)
 - [本地行情数据与聚宽交叉对账设计](docs/design/jq-reconcile.md)
 
 ## 使用指南
 
 - [LightGBM 因子组合使用手册](docs/guides/factor-combine.md)
+- [阿里云 ECS 部署与 Mac 协同开发指南](docs/guides/aliyun-deploy.md)
 
 ## 本地运行与隔离开发
 

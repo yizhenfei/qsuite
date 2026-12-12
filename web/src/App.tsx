@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
-import { api } from './api/client';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import LoginView from './components/LoginView';
+import type { AuthState } from './api/types';
+import { api, setUnauthorizedHandler } from './api/client';
 import FactorsView from './components/FactorsView';
 import JobsView from './components/JobsView';
 import MaintenanceView from './components/MaintenanceView';
 import PricingView from './components/PricingView';
-import { BrandMark, ErrorText, useQuery } from './components/ui';
+import { BrandMark, ErrorText, errorMessage, useQuery } from './components/ui';
 import type { Notify } from './components/ui';
 
 const views = {
@@ -27,7 +29,39 @@ export default function App() {
   const navRef = useRef<HTMLElement>(null);
   const [revision, setRevision] = useState(0);
   const [toast, setToast] = useState<{ message: string; tone: NonNullable<Parameters<Notify>[1]> }>();
-  const status = useQuery(api.status, { refresh: revision, interval: view === 'jobs' ? 3000 : 15000 });
+  const [auth, setAuth] = useState<AuthState>();
+  const [expired, setExpired] = useState(false);
+  const [checking, setChecking] = useState(true);
+  const [checkError, setCheckError] = useState('');
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  useEffect(() => {
+    if (!checking) return;
+    const controller = new AbortController();
+    api.authMe(controller.signal).then((state) => {
+      if (!controller.signal.aborted) setAuth(state);
+    }).catch((error) => {
+      if (!controller.signal.aborted) setCheckError(errorMessage(error));
+    }).finally(() => {
+      if (!controller.signal.aborted) setChecking(false);
+    });
+    return () => controller.abort();
+  }, [checking]);
+
+  const enabled = !!auth && (!auth.auth_enabled || auth.authenticated);
+
+  function signedOut(sessionExpired: boolean) {
+    setExpired(sessionExpired);
+    setOpenGroup(null);
+    setToast(undefined);
+    setAuth({ auth_enabled: true, authenticated: false, username: null });
+  }
+
+  useLayoutEffect(() => {
+    if (enabled) return setUnauthorizedHandler(() => signedOut(true));
+  }, [enabled]);
+
+  const status = useQuery(api.status, { enabled, refresh: revision, interval: view === 'jobs' ? 3000 : 15000 });
   const pending = status.data?.pending_maintenance_events ?? 0;
   const activeGroup = navGroups.find((group) => group.items.includes(view));
   const pendingBadge = pending > 0 && (
@@ -66,6 +100,29 @@ export default function App() {
       document.removeEventListener('keydown', closeOnEscape);
     };
   }, [openGroup]);
+
+  async function logout() {
+    setLoggingOut(true);
+    try {
+      await api.logout();
+      signedOut(false);
+    } catch (error) {
+      notify(errorMessage(error), 'red');
+    } finally {
+      setLoggingOut(false);
+    }
+  }
+
+  if (!auth) {
+    return <main className="auth-screen">
+      {checking ? <span className="muted" role="status">加载中…</span>
+        : <ErrorText message={checkError} retry={() => setChecking(true)} />}
+    </main>;
+  }
+  if (!enabled) {
+    return <LoginView expired={expired} onLogin={(username) =>
+      setAuth({ auth_enabled: true, authenticated: true, username })} />;
+  }
 
   return (
     <>
@@ -117,6 +174,12 @@ export default function App() {
           <span className="muted" aria-hidden="true">/</span>
           <span>{views[view]}</span>
         </div>
+        {auth.auth_enabled && (
+          <div className="topbar-account">
+            <span title={auth.username ?? undefined}>{auth.username}</span>
+            <button type="button" className="text-button muted" disabled={loggingOut} onClick={logout}>退出</button>
+          </div>
+        )}
       </header>
       <main className="console">
         <ErrorText message={status.error && `服务状态 · ${status.error}`} retry={status.retry} />

@@ -32,6 +32,10 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
+argon2 = { version = "0.5", features = ["std"] }
+base64 = "0.23"
+hmac = "0.12"
+rpassword = "7"
 # calamine 0.26 uses the ZipFile API from zip 2.4.
 zip = { version = "~2.4.2", default-features = false }
 calamine = { version = "0.26", features = ["dates"] }

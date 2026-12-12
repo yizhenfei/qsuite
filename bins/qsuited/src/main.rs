@@ -1,3 +1,4 @@
+mod auth_cli;
 mod config;
 mod storage_cli;
 
@@ -6,7 +7,8 @@ use clap::Parser;
 use config::{Args, Config};
 use qsuite_jobs::{JobManager, maintenance::StorageMaintenanceWorker};
 use qsuite_storage::fs::InstanceLock;
-use qsuited::http::build_router;
+use qsuited::{auth::AuthService, http::build_router_with_auth};
+use std::net::SocketAddr;
 use std::{
     error::Error,
     fs::{self, File, OpenOptions},
@@ -31,8 +33,11 @@ fn main() -> ExitCode {
             return ExitCode::from(error.exit_code() as u8);
         }
     };
-    if let Some(command) = args.storage.take() {
-        return exit(storage_cli::run(command));
+    if let Some(command) = args.command.take() {
+        return exit(match command {
+            config::Command::Storage(command) => storage_cli::run(command),
+            config::Command::Auth(command) => auth_cli::run(command),
+        });
     }
     exit((|| {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -52,9 +57,16 @@ fn exit(result: Result<(), Box<dyn Error>>) -> ExitCode {
 
 async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let started_at = Utc::now();
-    let (manager, _instance_lock, maintenance, bind, web_dir) =
+    let (manager, _instance_lock, maintenance, bind, web_dir, auth) =
         tokio::task::spawn_blocking(move || {
             let config = Config::load(args)?;
+            if config.auth.is_none() && !config.bind.ip().is_loopback() {
+                tracing::warn!(bind = %config.bind, "listening on a non-loopback address without authentication");
+            }
+            let auth = match config.auth {
+                Some(auth) => AuthService::from_config(auth, &config.jobs.layout.home_dir)?,
+                None => AuthService::disabled(),
+            };
             let instance_lock = InstanceLock::acquire(
                 &config.jobs.layout,
                 started_at,
@@ -71,6 +83,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 maintenance,
                 config.bind,
                 config.web_dir,
+                auth,
             ))
         })
         .await??;
@@ -108,11 +121,15 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let mut maintenance = tokio::spawn(maintenance.run(receiver));
 
     tracing::info!(%address, "qsuited listening on {address}");
-    let server = axum::serve(listener, build_router(manager.clone(), web_dir))
-        .with_graceful_shutdown(async move {
-            let _ = server_shutdown.wait_for(|stopping| *stopping).await;
-        })
-        .into_future();
+    let server = axum::serve(
+        listener,
+        build_router_with_auth(manager.clone(), web_dir, auth)
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        let _ = server_shutdown.wait_for(|stopping| *stopping).await;
+    })
+    .into_future();
     tokio::pin!(server);
 
     let mut server_result = None;

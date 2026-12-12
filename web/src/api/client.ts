@@ -1,9 +1,25 @@
 import type {
-  EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations, JobDetail, JobStatus,
+  AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations, JobDetail, JobStatus,
   LogChunk, MaintenanceEvent, ModelPricing,
   ModelSchedule, ParserConfig, PricingSource, RoundMetrics, ServiceStatus, SourceInput, SubmitJob,
   UpdateFactor,
 } from './types';
+
+export class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string, readonly retryAfterSecs?: number) {
+    super(message);
+    this.name = 'ApiRequestError';
+  }
+}
+
+let unauthorized: (() => void) | undefined;
+
+export function setUnauthorizedHandler(handler: () => void) {
+  unauthorized = handler;
+  return () => {
+    if (unauthorized === handler) unauthorized = undefined;
+  };
+}
 
 type Query = Record<string, string | number | undefined>;
 
@@ -16,6 +32,7 @@ function queryString(params: Query) {
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const onUnauthorized = unauthorized;
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
@@ -31,7 +48,12 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   }
   const payload = await response.json().catch(() => undefined);
   if (!response.ok) {
-    throw new Error(payload?.error?.message ?? `请求失败（HTTP ${response.status}）`);
+    if (response.status === 401 && !path.startsWith('/auth/') && onUnauthorized === unauthorized && !options.signal?.aborted) {
+      onUnauthorized?.();
+    }
+    const error = payload?.error;
+    throw new ApiRequestError(error?.message ?? `请求失败（HTTP ${response.status}）`,
+      response.status, error?.code, error?.retry_after_secs);
   }
   if (payload === undefined) throw new Error('QSuite 服务返回了无效响应');
   return payload as T;
@@ -44,6 +66,10 @@ function write<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: object
 const modelPath = (model: string) => `/pricing/models/${encodeURIComponent(model)}`;
 
 export const api = {
+  authMe: (signal?: AbortSignal) => request<AuthState>('/auth/me', { signal, cache: 'no-store' }),
+  login: (username: string, password: string) =>
+    write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
+  logout: () => write<{ authenticated: false }>('/auth/logout', 'POST'),
   status: (signal?: AbortSignal) => request<ServiceStatus>('/status', { signal }),
   jobs: (status: JobStatus | undefined, limit: number, offset: number, signal: AbortSignal) =>
     request<Job[]>(`/jobs${queryString({ status, limit, offset })}`, { signal }),

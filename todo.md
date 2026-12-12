@@ -75,12 +75,8 @@
 
 ## 四、常驻后台服务 `qsuited` 与 Web 控制台演进
 
-- [ ] **Web 控制台与 HTTP API 鉴权（面向局域网 / 远程部署）**
-  - **背景**：`qsuited` 一期面向本机使用，默认监听 `127.0.0.1` 且不启用鉴权；未来部署至 Linux 服务器并开放局域网或远程访问时，需要保护任务提交、取消与日志读取接口。
-  - **目标**：
-    - 服务端支持静态 Bearer Token / API Key 配置（`qsuited.toml` 与环境变量 `QSUITED_API_TOKEN`），除 `/api/health` 外所有 `/api/*` 请求校验 `Authorization: Bearer <token>`；
-    - 当监听非回环地址（如 `0.0.0.0`）且未配置 Token 时给出强警告或拒绝启动；
-    - Web 前端增加 Token 登录/配置弹窗与 401 自动引导重登机制。
+- [x] **Web 控制台与 HTTP API 鉴权（面向局域网 / 远程部署）**
+  - **现状**：已落地内置单用户登录方案（见 `docs/design/qsuited-auth.md`）：在 `qsuited.toml` 中通过可选 `[auth]` 段配置 `username` 与 Argon2id `password_hash`（配套 `qsuited auth hash-password` 生成命令）；采用 30 天长效 `HttpOnly; SameSite=Lax` 签名 Cookie（持久化密钥重启不掉线、改密码自动失效、半期滑动续期）、IP 维度登录防爆破限速（`429` + `Retry-After`）、非回环无鉴权启动告警、基础跨站 `Origin` 校验，以及 Web 登录页、401 自动退回登录与顶栏退出入口。本机未配置 `[auth]` 时保持免登兼容。
 - [ ] **盘后定时任务调度器（Cron / 交易日历触发）**
   - **目标**：内置基于交易日历的定时触发器，支持收盘后自动排队执行 `data_sync`、健康校验与失败告警。
 - [ ] **行情面板常驻内存与因子/回测直连加速**

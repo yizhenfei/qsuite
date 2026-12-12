@@ -44,3 +44,13 @@ job_log_retain_days = 90
 market_snapshots_keep = 5
 disk_warn_free_bytes = 10737418240
 disk_warn_free_percent = 15
+
+# [auth]
+# username = "admin"
+# password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+# session_secret = ""
+# session_ttl_days = 30
+# cookie_secure = "auto"
+# max_failed_attempts = 5
+# lockout_secs = 900
+# trust_proxy_headers = false

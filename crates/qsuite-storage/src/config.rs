@@ -88,9 +88,62 @@ pub struct FactorConfig {
     pub max_eval_concurrency: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CookieSecureMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    pub username: String,
+    pub password_hash: String,
+    pub session_secret: Option<String>,
+    pub session_ttl_days: u64,
+    pub cookie_secure: CookieSecureMode,
+    pub max_failed_attempts: u32,
+    pub lockout_secs: u64,
+    pub trust_proxy_headers: bool,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            password_hash: String::new(),
+            session_secret: None,
+            session_ttl_days: 30,
+            cookie_secure: CookieSecureMode::Auto,
+            max_failed_attempts: 5,
+            lockout_secs: 900,
+            trust_proxy_headers: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthConfig")
+            .field("username", &self.username)
+            .field("password_hash", &"[REDACTED]")
+            .field("session_secret", &"[REDACTED]")
+            .field("session_ttl_days", &self.session_ttl_days)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("max_failed_attempts", &self.max_failed_attempts)
+            .field("lockout_secs", &self.lockout_secs)
+            .field("trust_proxy_headers", &self.trust_proxy_headers)
+            .finish()
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConfigFile {
+    pub auth: Option<AuthConfig>,
     pub paths: PathsConfig,
     pub storage: StorageSettings,
     pub lightgbm: LightgbmConfig,

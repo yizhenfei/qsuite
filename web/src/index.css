@@ -45,6 +45,27 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 @keyframes pulse { 50% { opacity: .35; } }
 @media (prefers-reduced-motion: reduce) { .live { animation: none; } }
 
+.auth-screen { display: grid; place-items: center; min-height: 100dvh; padding: 16px; background: var(--base); }
+.login-card { width: 100%; max-width: 340px; min-width: 0; padding: 28px 24px; display: grid; gap: 18px; font-size: 14px; }
+.login-card .brand { justify-content: center; margin-bottom: 8px; }
+.login-card label { color: var(--muted); font-size: 13px; }
+.login-card input:not([type='checkbox']) { display: block; margin-top: 6px; padding: 0 12px; font-size: 16px; height: 44px; }
+.login-password { position: relative; }
+.login-password input:not([type='checkbox']) { padding-right: 58px; }
+.login-password button { position: absolute; inset: 0 0 0 auto; width: 54px; font-size: 13px; }
+.login-card .primary { min-height: 44px; margin-top: 4px; }
+.login-banner { padding: 10px 12px; background: var(--raised); border-radius: 4px; font-size: 13px; }
+.topbar-account { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.topbar-account span { max-width: 15ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar-account button { min-height: 44px; }
+@media (max-width: 639px) {
+  .topbar-account { margin-left: auto; }
+}
+@media (max-width: 460px) {
+  .topbar:has(.topbar-account) .brand :is(.brand-name, .brand-divider) { display: none; }
+  .topbar-account { gap: 4px; }
+}
+
 .topbar {
   height: 48px;
   position: sticky;

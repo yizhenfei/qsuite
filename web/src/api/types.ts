@@ -1,3 +1,9 @@
+export type AuthState = {
+  auth_enabled: boolean;
+  authenticated: boolean;
+  username: string | null;
+};
+
 export type Decimal = string;
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';

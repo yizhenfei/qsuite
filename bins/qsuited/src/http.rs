@@ -1,7 +1,9 @@
+use crate::auth::{AuthService, LoginError};
 use axum::{
     Json, Router,
     extract::{FromRequest, FromRequestParts, Path, Query, Request, State},
-    http::{StatusCode, request::Parts},
+    http::{Method, StatusCode, header, request::Parts},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -30,8 +32,11 @@ use tower_http::services::{ServeDir, ServeFile};
 const SETUP: &str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>QSuite</title><h1>QSuite daemon is running</h1><p>Build the web console into <code>web/dist</code>, or set <code>--web-dir</code> to a compiled console. The API is available at <a href=\"/api/health\">/api/health</a>.</p></html>";
 
 pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
+    build_router_with_auth(manager, web_dir, AuthService::disabled())
+}
+
+pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthService) -> Router {
     let api = Router::new()
-        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route("/status", get(status))
         .route("/factors", get(list_factors))
         .route("/factors/{target}", get(get_factor).put(update_factor))
@@ -56,15 +61,16 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
         .route("/maintenance/events", get(list_events))
         .route("/maintenance/events/{id}/approve", post(approve_event))
         .route("/maintenance/events/{id}/reject", post(reject_event))
-        .method_not_allowed_fallback(|| async {
-            ApiError(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method_not_allowed",
-                "method not allowed".into(),
-            )
-        })
+        .method_not_allowed_fallback(method_not_allowed)
         .fallback(|| async { ApiError::from(JobsError::NotFound("API route")) })
-        .with_state(manager);
+        .with_state::<AuthService>(manager)
+        .layer(middleware::from_fn_with_state(auth.clone(), protect))
+        .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+        .route("/auth/me", get(auth_me))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .method_not_allowed_fallback(method_not_allowed)
+        .with_state(auth);
 
     let index = web_dir.join("index.html");
     let fallback = get(move |request: Request| {
@@ -87,6 +93,144 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
     Router::new()
         .nest("/api", api)
         .fallback_service(ServeDir::new(web_dir).fallback(fallback))
+}
+
+async fn method_not_allowed() -> ApiError {
+    ApiError(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "method not allowed".into(),
+    )
+}
+
+fn forbidden() -> ApiError {
+    ApiError(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "cross-origin request rejected".into(),
+    )
+}
+
+async fn protect(
+    State(service): State<AuthService>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(auth) = service.enabled() {
+        if auth.remaining(request.headers()).is_none() {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "authentication required".into(),
+            ));
+        }
+        if matches!(
+            *request.method(),
+            Method::POST | Method::PUT | Method::DELETE
+        ) && !auth.same_origin(request.headers())
+        {
+            return Err(forbidden());
+        }
+    }
+    Ok(next.run(request).await)
+}
+
+fn auth_response(value: Value, cookie: Option<String>) -> Response {
+    let mut response = Json(value).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    if let Some(cookie) = cookie {
+        response.headers_mut().insert(
+            header::SET_COOKIE,
+            cookie.parse().expect("ASCII session cookie"),
+        );
+    }
+    response
+}
+
+async fn auth_me(State(service): State<AuthService>, parts: Parts) -> Response {
+    let session = service.enabled().and_then(|auth| {
+        auth.remaining(&parts.headers)
+            .map(|remaining| (auth, remaining))
+    });
+    auth_response(
+        json!({
+            "auth_enabled":service.is_enabled(),
+            "authenticated":session.is_some(),
+            "username":session.map(|(auth,_)|auth.username())
+        }),
+        session.and_then(|(auth, remaining)| auth.renew(&parts, remaining)),
+    )
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    username: String,
+    password: String,
+}
+
+async fn login(
+    State(service): State<AuthService>,
+    parts: Parts,
+    body: Result<ApiJson<Credentials>, ApiError>,
+) -> Result<Response, ApiError> {
+    let Some(auth) = service.enabled() else {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "auth_disabled",
+            "authentication disabled".into(),
+        ));
+    };
+    if !auth.same_origin(&parts.headers) {
+        return Err(forbidden());
+    }
+
+    let ip = auth.client_ip(&parts);
+    let ApiJson(credentials) = body?;
+    match auth
+        .login(ip, credentials.username, credentials.password)
+        .await
+    {
+        Ok(()) => Ok(auth_response(
+            json!({"authenticated":true,"username":auth.username()}),
+            Some(auth.cookie(&parts, false)),
+        )),
+        Err(LoginError::Invalid) => Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "用户名或密码错误".into(),
+        )),
+        Err(LoginError::Locked(seconds)) => {
+            let error = json!({
+                "code": "rate_limited",
+                "message": "登录失败次数过多",
+                "retry_after_secs": seconds
+            });
+            Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, seconds.to_string())],
+                Json(json!({"error": error})),
+            )
+                .into_response())
+        }
+        Err(LoginError::Worker(error)) => {
+            Err(ApiError::internal(error, "password verification failed"))
+        }
+    }
+}
+
+async fn logout(State(service): State<AuthService>, parts: Parts) -> Result<Response, ApiError> {
+    let cookie = if let Some(auth) = service.enabled() {
+        if !auth.same_origin(&parts.headers) {
+            return Err(forbidden());
+        }
+        Some(auth.cookie(&parts, true))
+    } else {
+        None
+    };
+    Ok(auth_response(json!({"authenticated":false}), cookie))
 }
 
 struct ApiError(StatusCode, &'static str, String);
