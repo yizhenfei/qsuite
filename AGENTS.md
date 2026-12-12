@@ -15,7 +15,7 @@
   - 适合快速完成的小需求，直接在 `main` 分支上开发。
   - 耗时较长或改动较大的需求，创建独立分支（起一个清晰反映主题的分支名），并配合独立的 Workspace（如 `git worktree`）进行开发。
 - 在独立 `git worktree` 中如需基于真实行情或数据库进行开发调试，通过 `scripts/init-dev-home.sh` 初始化本地隔离沙盒（`./.dev-home/` 与 `./qsuited.toml`；新行情接入加 `--writable-market` 或 `--empty-market`），禁止直接读写本机生产配置（如 `~/.config/qsuite/prod.toml`）与生产库。
-- 当用户在独立 `git worktree` 会话中要求合并回 `main` 分支时，主动执行合并回 `main`（含冲突处理与全量校验），并在删除该分支及对应 `git worktree` 前向用户确认一次；确认后立即完成分支与 `worktree` 的清理。
+- 当用户在独立 `git worktree` 会话中要求合并回 `main` 分支时，主动执行合并回 `main`（含冲突处理与全量校验），合并校验通过后立即自动清理该分支及对应 `git worktree`，无需再次向用户确认。
 
 ## 协作与开发分工
 
