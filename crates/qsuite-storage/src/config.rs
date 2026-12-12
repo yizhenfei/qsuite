@@ -232,6 +232,7 @@ pub struct SchedulerConfig {
     pub shutdown_grace_secs: Option<u64>,
     pub retry_backoff_secs: Option<Vec<u64>>,
     pub seed_defaults: Option<bool>,
+    pub usd_to_cny: Option<String>,
 }
 
 pub fn load_llm_api_keys(path: &Path) -> Result<BTreeMap<String, String>> {

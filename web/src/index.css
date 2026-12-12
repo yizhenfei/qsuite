@@ -198,6 +198,12 @@ button:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
 .job-title { display: inline-flex; gap: 8px; align-items: baseline; text-align: left; font-size: 14px; font-weight: 500; }
 .job-title .mono { font-size: 12px; font-weight: 400; }
 .job-state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-weight: 500; }
+.unit-cost-cell { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.25; }
+.unit-cost-value { font-size: 14px; font-weight: 600; color: var(--text); }
+.unit-cost-value.green { color: var(--green); }
+.unit-cost-value.amber { color: var(--amber); }
+.unit-cost-value.red { color: var(--red); }
+.unit-cost-orig { font-size: 11px; margin-top: 2px; }
 .empty-state { color: var(--muted); text-align: center; padding: 38px 12px; }
 .error-text {
   display: flex;

@@ -1,23 +1,29 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
-import type { Job, ServiceStatus } from '../api/types';
+import type { Job, JobSortField, JobSortOrder, ServiceStatus } from '../api/types';
 import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
-  Costs, Empty, ErrorText, Icon, JobState, Pagination, averageMoney, durationLabel,
-  errorMessage, jobStatusLabels, useQuery,
+  Costs, DEFAULT_USD_TO_CNY, Empty, ErrorText, Icon, JobState, Pagination, averageMoney,
+  durationLabel, errorMessage, isUsd, moneyInCny, unitCostTone, useQuery,
 } from './ui';
 import type { Notify } from './ui';
 
 const pageSize = 50;
-const filters = ['all', 'running', 'queued', 'completed', 'cancelled', 'failed'] as const;
+const filters = ['running', 'queued', 'ended'] as const;
 type Filter = typeof filters[number];
+const filterLabels: Record<Filter, string> = {
+  running: '进行中',
+  queued: '排队中',
+  ended: '已结束',
+};
 
 const columnSpecs = {
   status: { label: '状态', numeric: false, visible: true },
+  average: { label: '单因子成本', title: '任务累计花费 ÷ 有效因子总数（美元按当前汇率折算人民币，点击排序）', numeric: true, visible: true, sort: 'unit_cost' as JobSortField },
   rounds: { label: '轮次', numeric: true, visible: true },
-  marginal: { label: '边际成本', title: '滑动窗口内单个有效因子的边际成本 / 上限', numeric: true, visible: true },
+  marginal: { label: '边际成本', title: '滑动窗口内单个有效因子的边际成本 / 上限（美元折算人民币）', numeric: true, visible: true },
   generated: { label: '总生成', numeric: true, visible: true },
   accepted: { label: '有效因子', numeric: true, visible: true },
   pass_rate: { label: '通过率', title: '有效因子数 ÷ 总生成因子数', numeric: true, visible: true },
@@ -26,16 +32,15 @@ const columnSpecs = {
   hash_dup: { label: '哈希去重', title: '表达式 Hash 重复拦截', numeric: true, visible: false },
   quality_failed: { label: '质量拦截', title: '评测质量门控拦截', numeric: true, visible: true },
   too_correlated: { label: '相关去重', title: '截面相关性去重拦截', numeric: true, visible: true },
-  cost: { label: '累计花费', title: '任务累计花费 / 总费用上限', numeric: true, visible: true },
-  average: { label: '单因子成本', title: '任务累计花费 ÷ 有效因子总数', numeric: true, visible: true },
+  cost: { label: '累计花费', title: '任务累计花费 / 总费用上限（美元折算人民币）', numeric: true, visible: true },
   model: { label: '模型', numeric: false, visible: false },
   duration: { label: '活跃时长', numeric: true, visible: false },
-} satisfies Record<string, { label: string; title?: string; numeric: boolean; visible: boolean }>;
+} satisfies Record<string, { label: string; title?: string; numeric: boolean; visible: boolean; sort?: JobSortField }>;
 type Column = { key: keyof typeof columnSpecs; visible: boolean };
 const defaults = (Object.keys(columnSpecs) as Column['key'][]).map((key) => ({
   key, visible: columnSpecs[key].visible,
 }));
-const storageKey = 'qsuite.jobs.columns.v4';
+const storageKey = 'qsuite.jobs.columns.v5';
 
 function savedColumns(): Column[] {
   try {
@@ -53,7 +58,9 @@ function savedColumns(): Column[] {
         return [...result, ...defaults.filter((column) => !result.some(({ key }) => key === column.key))];
       }
     }
-    const legacyRaw = localStorage.getItem('qsuite.jobs.columns.v3') ?? localStorage.getItem('qsuite.jobs.columns.v2');
+    const legacyRaw = localStorage.getItem('qsuite.jobs.columns.v4')
+      ?? localStorage.getItem('qsuite.jobs.columns.v3')
+      ?? localStorage.getItem('qsuite.jobs.columns.v2');
     const legacy: unknown = JSON.parse(legacyRaw ?? 'null');
     if (Array.isArray(legacy)) {
       const vis = new Map<string, boolean>();
@@ -150,11 +157,11 @@ function Columns({ columns, onChange }: { columns: Column[]; onChange: (columns:
   );
 }
 
-function renderCell(job: Job, key: Column['key']): ReactNode {
+function renderCell(job: Job, key: Column['key'], usdToCny: string): ReactNode {
   switch (key) {
     case 'status': return <JobState job={job} />;
     case 'rounds': return <span className="mono">{job.total_rounds}</span>;
-    case 'marginal': return <span title={`近 ${durationLabel(job.window_secs)} 边际成本 / 上限`}><Costs job={job} marginal /></span>;
+    case 'marginal': return <span title={`近 ${durationLabel(job.window_secs)} 边际成本 / 上限`}><Costs job={job} marginal usdToCny={usdToCny} /></span>;
     case 'generated': return <span className="mono">{job.total_generated}</span>;
     case 'accepted': return (
       <span className={`mono ${job.total_accepted ? 'green' : 'muted'}`}
@@ -186,8 +193,20 @@ function renderCell(job: Job, key: Column['key']): ReactNode {
     case 'too_correlated': return <span className="mono muted">{job.total_too_correlated}</span>;
     case 'hash_dup': return <span className="mono muted">{job.total_hash_dup}</span>;
     case 'rejected_syntax': return <span className="mono muted">{job.total_rejected_syntax}</span>;
-    case 'cost': return <Costs job={job} />;
-    case 'average': return <span className="mono muted">{job.total_accepted ? averageMoney(job.total_cost, job.total_accepted, job.currency) : '—'}</span>;
+    case 'cost': return <Costs job={job} usdToCny={usdToCny} />;
+    case 'average': {
+      if (!job.total_accepted) return <span className="mono muted">—</span>;
+      const tone = unitCostTone(job.total_cost, job.total_accepted, job.max_cost_per_factor);
+      const usd = isUsd(job.currency);
+      const cny = moneyInCny(job.total_cost, job.currency, usdToCny, job.total_accepted);
+      const orig = averageMoney(job.total_cost, job.total_accepted, job.currency);
+      return (
+        <div className="unit-cost-cell" title={usd ? `原价 ${orig} · 按 1 USD = ¥${usdToCny} 折算` : `单因子成本 ${cny}`}>
+          <span className={`unit-cost-value mono ${tone}`}>{cny}</span>
+          {usd && <span className="unit-cost-orig mono muted">{orig}</span>}
+        </div>
+      );
+    }
     case 'model': return <span className="mono muted">{job.pricing_model}</span>;
     case 'duration': return <span className="mono muted">{job.status === 'queued' ? '—' : durationLabel(job.active_secs)}</span>;
   }
@@ -200,7 +219,9 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
   notify: Notify;
   refreshStatus: () => void;
 }) {
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilter] = useState<Filter>('running');
+  const [sort, setSort] = useState<JobSortField>('id');
+  const [order, setOrder] = useState<JobSortOrder>('desc');
   const [page, setPage] = useState(0);
   const [revision, setRevision] = useState(0);
   const [columns, setColumns] = useState(savedColumns);
@@ -208,8 +229,9 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
   const [creating, setCreating] = useState(false);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
   const [actionError, setActionError] = useState<string>();
+  const usdToCny = status?.usd_to_cny ?? DEFAULT_USD_TO_CNY;
   const readJobs = useCallback((signal: AbortSignal) =>
-    api.jobs(filter === 'all' ? undefined : filter, pageSize + 1, page * pageSize, signal), [filter, page]);
+    api.jobs(filter, pageSize + 1, page * pageSize, signal, sort, order), [filter, page, sort, order]);
   const jobs = useQuery(readJobs, { refresh: revision, interval: 3000 });
   const items = jobs.data?.slice(0, pageSize) ?? [];
   const visible = columns.filter((column) => column.visible);
@@ -223,6 +245,19 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
   function selectFilter(next: Filter) {
     setFilter(next);
     setPage(0);
+  }
+
+  function toggleUnitCostSort() {
+    setPage(0);
+    if (sort !== 'unit_cost') {
+      setSort('unit_cost');
+      setOrder('asc');
+    } else if (order === 'asc') {
+      setOrder('desc');
+    } else {
+      setSort('id');
+      setOrder('desc');
+    }
   }
 
   function refresh() {
@@ -246,8 +281,8 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
 
   function count(item: Filter) {
     if (!counts) return null;
-    if (item !== 'all') return counts[item];
-    return Object.values(counts).reduce((sum, number) => sum + number, 0);
+    if (item === 'ended') return counts.completed + counts.cancelled + counts.failed;
+    return counts[item];
   }
 
   return (
@@ -257,7 +292,7 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
           {filters.map((item) => (
             <button type="button" className={`filter ${filter === item ? 'selected' : ''}`}
               key={item} aria-pressed={filter === item} onClick={() => selectFilter(item)}>
-              {item === 'all' ? '全部' : jobStatusLabels[item]}
+              {filterLabels[item]}
               {counts && <span className="mono">{count(item)}</span>}
             </button>
           ))}
@@ -277,10 +312,22 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
           <thead><tr>
             <th scope="col">任务</th>
             {visible.map(({ key }) => {
-              const spec: { label: string; title?: string; numeric: boolean; visible: boolean } = columnSpecs[key];
+              const spec: { label: string; title?: string; numeric: boolean; visible: boolean; sort?: JobSortField } = columnSpecs[key];
+              const sortable = spec.sort === 'unit_cost';
+              const active = sortable && sort === 'unit_cost';
+              const ariaSort = sortable ? (active ? (order === 'asc' ? 'ascending' : 'descending') : 'none') : undefined;
               return (
-                <th key={key} scope="col" title={spec.title} className={spec.numeric ? 'numeric' : undefined}>
-                  {spec.label}
+                <th key={key} scope="col" title={spec.title} aria-sort={ariaSort}
+                  className={spec.numeric ? 'numeric' : undefined}>
+                  {sortable ? (
+                    <button type="button" className={`sort-header ${active ? 'active' : ''}`}
+                      onClick={toggleUnitCostSort}>
+                      <span>{spec.label}</span>
+                      <span className="sort-indicator mono" aria-hidden="true">
+                        {active ? (order === 'asc' ? '↑' : '↓') : '↕'}
+                      </span>
+                    </button>
+                  ) : spec.label}
                 </th>
               );
             })}
@@ -299,7 +346,7 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
                   </button>
                   <div className="mono muted">{job.pricing_model}</div>
                 </td>
-                {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric' : undefined}>{renderCell(job, key)}</td>)}
+                {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric' : undefined}>{renderCell(job, key, usdToCny)}</td>)}
                 <td className="row-action numeric" onClick={(event) => event.stopPropagation()}>
                   {job.status === 'queued' || job.status === 'running' ? (
                     <button className="text-button red" type="button" onClick={() => void stop(job.id)}
@@ -319,7 +366,7 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
       {selected && <JobDrawer key={selected.id} initialJob={selected} onClose={() => setSelected(undefined)} />}
       {creating && <NewJobModal onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
-        selectFilter('all');
+        selectFilter(job.status === 'queued' ? 'queued' : 'running');
         refresh();
         notify(`已提交任务 #${job.id}`);
       }} />}

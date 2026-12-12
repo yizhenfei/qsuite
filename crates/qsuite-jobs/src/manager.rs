@@ -73,6 +73,8 @@ pub struct ServiceStatus {
     pub running_jobs: u64,
     pub pending_maintenance_events: u64,
     pub qworker_available: bool,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub usd_to_cny: Decimal,
 }
 
 #[derive(Deserialize)]
@@ -167,7 +169,10 @@ impl JobManager {
                 "job_log_max_bytes must be positive".into(),
             ));
         }
-        if cfg.max_concurrent_jobs == 0 || cfg.retry_backoff_secs.is_empty() {
+        if cfg.max_concurrent_jobs == 0
+            || cfg.retry_backoff_secs.is_empty()
+            || cfg.usd_to_cny <= Decimal::ZERO
+        {
             return Err(JobsError::Invalid(
                 "scheduler needs a positive concurrency limit and at least one retry delay".into(),
             ));
@@ -264,6 +269,10 @@ impl JobManager {
             .collect())
     }
 
+    pub fn usd_to_cny(&self) -> Decimal {
+        self.inner.cfg.usd_to_cny
+    }
+
     pub fn status(&self) -> Result<ServiceStatus> {
         let job_counts = self.store().job_counts()?;
         Ok(ServiceStatus {
@@ -274,6 +283,7 @@ impl JobManager {
             max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
             pending_maintenance_events: self.store().pending_count()?,
             qworker_available: executable_available(&self.inner.cfg.qworker_bin),
+            usd_to_cny: self.inner.cfg.usd_to_cny,
         })
     }
 

@@ -258,6 +258,29 @@ export function money(value: string, currency: string, minimum = 2) {
   return currencySymbol(currency) + decimalText(value, minimum);
 }
 
+export const DEFAULT_USD_TO_CNY = '6.68';
+
+export function isUsd(currency: string) {
+  return currency.trim().toUpperCase() === 'USD';
+}
+
+export function moneyInCny(value: string, currency: string, usdToCny = DEFAULT_USD_TO_CNY, count = 1) {
+  const base = decimalParts(value);
+  const rate = isUsd(currency) ? decimalParts(usdToCny) : { units: 1n, precision: 0 };
+  const units = base.units * rate.units;
+  const divisor = BigInt(count) * 10n ** BigInt(base.precision + rate.precision);
+  const cents = (units * 200n + divisor) / (2n * divisor);
+  return `¥${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`;
+}
+
+export function unitCostTone(totalCost: string, accepted: number, maxCostPerFactor: string) {
+  const count = BigInt(accepted);
+  if (scaledCompare(totalCost, maxCostPerFactor, 1n, count)) return 'red';
+  if (scaledCompare(totalCost, maxCostPerFactor, 20n, 17n * count)) return 'amber';
+  if (!scaledCompare(totalCost, maxCostPerFactor, 5n, 2n * count)) return 'green';
+  return '';
+}
+
 export function averageMoney(value: string, count: number, currency: string) {
   const { units, precision } = decimalParts(value);
   const divisor = BigInt(count) * 10n ** BigInt(precision);
@@ -271,7 +294,7 @@ export function decimalInput(value: string, positive = false) {
   return !positive || decimalParts(trimmed).units > 0n;
 }
 
-export function MarginalCost({ job }: { job: Job }) {
+export function MarginalCost({ job, usdToCny }: { job: Job; usdToCny?: string }) {
   const { cost_per_factor, window_cost, window_accepted } = job.window;
   if (job.status === 'queued') return <span className="muted">—</span>;
   if (cost_per_factor === null) {
@@ -281,17 +304,33 @@ export function MarginalCost({ job }: { job: Job }) {
   const limit = job.max_cost_per_factor;
   const exceeded = scaledCompare(window_cost, limit, 1n, accepted);
   const nearLimit = scaledCompare(window_cost, limit, 5n, 4n * accepted);
-  const display = accepted > 0n ? averageMoney(window_cost, window_accepted, job.currency) : money(cost_per_factor, job.currency);
-  return <span className={exceeded ? 'red strong' : nearLimit ? 'amber' : 'green'}
-    title={`近 ${durationLabel(job.window_secs)} · ${money(cost_per_factor, job.currency)}`}>{display}</span>;
+  const rate = usdToCny ?? DEFAULT_USD_TO_CNY;
+  const convert = Boolean(usdToCny && isUsd(job.currency));
+  const display = convert
+    ? (accepted > 0n ? moneyInCny(window_cost, job.currency, rate, window_accepted) : moneyInCny(cost_per_factor, job.currency, rate))
+    : (accepted > 0n ? averageMoney(window_cost, window_accepted, job.currency) : money(cost_per_factor, job.currency));
+  const orig = accepted > 0n ? averageMoney(window_cost, window_accepted, job.currency) : money(cost_per_factor, job.currency);
+  const hint = convert
+    ? `近 ${durationLabel(job.window_secs)} · 原价 ${orig}（1 USD = ¥${rate}）`
+    : `近 ${durationLabel(job.window_secs)} · ${money(cost_per_factor, job.currency)}`;
+  return <span className={exceeded ? 'red strong' : nearLimit ? 'amber' : 'green'} title={hint}>{display}</span>;
 }
 
-export function Costs({ job, marginal = false }: { job: Job; marginal?: boolean }) {
+export function Costs({ job, marginal = false, usdToCny }: { job: Job; marginal?: boolean; usdToCny?: string }) {
   const limit = marginal ? job.max_cost_per_factor : job.max_total_cost;
+  const rate = usdToCny ?? DEFAULT_USD_TO_CNY;
+  const convert = Boolean(usdToCny && isUsd(job.currency));
+  const totalDisplay = convert ? moneyInCny(job.total_cost, job.currency, rate) : averageMoney(job.total_cost, 1, job.currency);
+  const limitDisplay = limit === null ? '—' : (convert ? moneyInCny(limit, job.currency, rate) : averageMoney(limit, 1, job.currency));
+  const hint = marginal
+    ? undefined
+    : convert
+      ? `原价 ${money(job.total_cost, job.currency)}（1 USD = ¥${rate}）`
+      : money(job.total_cost, job.currency);
   return (
-    <span className="mono nowrap" title={marginal ? undefined : money(job.total_cost, job.currency)}>
-      {marginal ? <MarginalCost job={job} /> : averageMoney(job.total_cost, 1, job.currency)}
-      <span className="muted"> / {limit === null ? '—' : averageMoney(limit, 1, job.currency)}</span>
+    <span className="mono nowrap" title={hint}>
+      {marginal ? <MarginalCost job={job} usdToCny={usdToCny} /> : totalDisplay}
+      <span className="muted"> / {limitDisplay}</span>
     </span>
   );
 }

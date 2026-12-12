@@ -1,8 +1,8 @@
 import type {
-  AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations, JobDetail, JobStatus,
-  LogChunk, MaintenanceEvent, LlmModel, LlmModelInput, LlmProvider, LlmProviderInput,
-  PricingParserSetting, PricingSource, RoundMetrics, ServiceStatus, SourceInput, SubmitJobInput,
-  UpdateFactor,
+  AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
+  JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
+  LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
+  ServiceStatus, SourceInput, SubmitJobInput, UpdateFactor,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -71,8 +71,15 @@ export const api = {
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
   logout: () => write<{ authenticated: false }>('/auth/logout', 'POST'),
   status: (signal?: AbortSignal) => request<ServiceStatus>('/status', { signal }),
-  jobs: (status: JobStatus | undefined, limit: number, offset: number, signal: AbortSignal) =>
-    request<Job[]>(`/jobs${queryString({ status, limit, offset })}`, { signal }),
+  jobs: (
+    status: JobStatusFilter | undefined,
+    limit: number,
+    offset: number,
+    signal: AbortSignal,
+    sort?: JobSortField,
+    order?: JobSortOrder,
+  ) =>
+    request<Job[]>(`/jobs${queryString({ status, sort, order, limit, offset })}`, { signal }),
   job: (id: number, signal: AbortSignal) => request<JobDetail>(`/jobs/${id}`, { signal }),
   factors: (params: FactorQuery, signal: AbortSignal) =>
     request<FactorPage>(`/factors${queryString({ ...params })}`, { signal }),

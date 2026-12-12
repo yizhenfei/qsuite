@@ -714,6 +714,44 @@ fn writer_stopped() -> JobsError {
     io::Error::other("jobs database writer stopped").into()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatusFilter {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobSortField {
+    #[default]
+    Id,
+    UnitCost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobSortOrder {
+    Asc,
+    Desc,
+}
+
+fn job_unit_cost_cny(job: &Job, usd_to_cny: Decimal) -> Option<Decimal> {
+    if job.total_accepted == 0 {
+        return None;
+    }
+    let multiplier = if job.currency.eq_ignore_ascii_case("USD") {
+        usd_to_cny
+    } else {
+        Decimal::ONE
+    };
+    Some((job.total_cost * multiplier) / Decimal::from(job.total_accepted))
+}
+
 impl Store {
     pub fn open(
         layout: &StorageLayout,
@@ -908,14 +946,110 @@ impl Store {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<Job>> {
+        let filter = status.map(|status| match status {
+            JobStatus::Queued => JobStatusFilter::Queued,
+            JobStatus::Running => JobStatusFilter::Running,
+            JobStatus::Completed => JobStatusFilter::Completed,
+            JobStatus::Failed => JobStatusFilter::Failed,
+            JobStatus::Cancelled => JobStatusFilter::Cancelled,
+        });
+        self.list_jobs_filtered(
+            filter,
+            JobSortField::Id,
+            None,
+            crate::config::DEFAULT_USD_TO_CNY,
+            limit,
+            offset,
+        )
+    }
+
+    pub fn list_jobs_filtered(
+        &self,
+        status: Option<JobStatusFilter>,
+        sort: JobSortField,
+        order: Option<JobSortOrder>,
+        usd_to_cny: Decimal,
+        limit: u32,
+        offset: u64,
+    ) -> Result<Vec<Job>> {
         let reader = self.read();
         let db = reader.unchecked_transaction()?;
-        let mut jobs = many(
-            &db,
-            "SELECT * FROM jobs WHERE (?1 IS NULL OR status = ?1) ORDER BY id DESC LIMIT ?2 OFFSET ?3",
-            params![status.map(JobStatus::as_str), limit.min(1000), offset],
-            job_row,
-        )?;
+        let limit = limit.min(1000);
+        let where_clause = match status {
+            None => "1 = 1",
+            Some(JobStatusFilter::Ended) => "status IN ('completed', 'failed', 'cancelled')",
+            Some(_) => "status = ?1",
+        };
+        let single_status = match status {
+            Some(JobStatusFilter::Queued) => Some(JobStatus::Queued.as_str()),
+            Some(JobStatusFilter::Running) => Some(JobStatus::Running.as_str()),
+            Some(JobStatusFilter::Completed) => Some(JobStatus::Completed.as_str()),
+            Some(JobStatusFilter::Failed) => Some(JobStatus::Failed.as_str()),
+            Some(JobStatusFilter::Cancelled) => Some(JobStatus::Cancelled.as_str()),
+            None | Some(JobStatusFilter::Ended) => None,
+        };
+        let mut jobs = match sort {
+            JobSortField::Id => {
+                let dir = match order.unwrap_or(JobSortOrder::Desc) {
+                    JobSortOrder::Asc => "ASC",
+                    JobSortOrder::Desc => "DESC",
+                };
+                if let Some(code) = single_status {
+                    many(
+                        &db,
+                        &format!(
+                            "SELECT * FROM jobs WHERE {where_clause} ORDER BY id {dir} LIMIT ?2 OFFSET ?3"
+                        ),
+                        params![code, limit, offset],
+                        job_row,
+                    )?
+                } else {
+                    many(
+                        &db,
+                        &format!(
+                            "SELECT * FROM jobs WHERE {where_clause} ORDER BY id {dir} LIMIT ?1 OFFSET ?2"
+                        ),
+                        params![limit, offset],
+                        job_row,
+                    )?
+                }
+            }
+            JobSortField::UnitCost => {
+                let mut all = if let Some(code) = single_status {
+                    many(
+                        &db,
+                        &format!("SELECT * FROM jobs WHERE {where_clause} ORDER BY id DESC"),
+                        params![code],
+                        job_row,
+                    )?
+                } else {
+                    many(
+                        &db,
+                        &format!("SELECT * FROM jobs WHERE {where_clause} ORDER BY id DESC"),
+                        [],
+                        job_row,
+                    )?
+                };
+                let dir = order.unwrap_or(JobSortOrder::Asc);
+                all.sort_by(|a, b| {
+                    let ca = job_unit_cost_cny(a, usd_to_cny);
+                    let cb = job_unit_cost_cny(b, usd_to_cny);
+                    match (ca, cb) {
+                        (Some(x), Some(y)) => match dir {
+                            JobSortOrder::Asc => x.cmp(&y),
+                            JobSortOrder::Desc => y.cmp(&x),
+                        },
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                    .then_with(|| b.id.cmp(&a.id))
+                });
+                let start = usize::try_from(offset).unwrap_or(usize::MAX).min(all.len());
+                let end = start.saturating_add(limit as usize).min(all.len());
+                all.drain(start..end).collect()
+            }
+        };
         for job in &mut jobs {
             job.window = window_snapshot(&db, job)?;
             fill_gate_totals(&db, job)?;

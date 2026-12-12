@@ -6,6 +6,9 @@ export type AuthState = {
 
 export type Decimal = string;
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type JobStatusFilter = JobStatus | 'ended';
+export type JobSortField = 'id' | 'unit_cost';
+export type JobSortOrder = 'asc' | 'desc';
 export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';
 
 export type FactorKind = 'expr' | 'lgbm';
@@ -223,6 +226,7 @@ export interface ServiceStatus {
   running_jobs: number;
   pending_maintenance_events: number;
   qworker_available: boolean;
+  usd_to_cny: Decimal;
   storage: StorageStatus;
 }
 

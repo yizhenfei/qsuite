@@ -58,6 +58,14 @@ impl Config {
             .retry_backoff_secs
             .unwrap_or(jobs.retry_backoff_secs);
         jobs.seed_defaults = file.scheduler.seed_defaults.unwrap_or(jobs.seed_defaults);
+        if let Some(raw) = file.scheduler.usd_to_cny.as_deref() {
+            jobs.usd_to_cny = JobsConfig::parse_usd_to_cny(raw).map_err(|message| {
+                StorageError::InvalidConfig {
+                    path: jobs.layout.config_path.clone().unwrap_or_default(),
+                    location: format!(": {message}"),
+                }
+            })?;
+        }
 
         Ok(Self {
             auth: file.auth,

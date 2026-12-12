@@ -14,8 +14,8 @@ use qsuite_factor_store::{
     UpdateFactorInput,
 };
 use qsuite_jobs::{
-    CostPolicy, JobManager, JobStatus, JobsError, PricingSourceInput, ServiceStatus,
-    SubmitMiningJobRequest, maintenance::maintenance_timestamps,
+    CostPolicy, JobManager, JobSortField, JobSortOrder, JobStatusFilter, JobsError,
+    PricingSourceInput, ServiceStatus, SubmitMiningJobRequest, maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
@@ -494,7 +494,9 @@ fn log_limit() -> u64 {
 
 #[derive(Deserialize)]
 struct JobsQuery {
-    status: Option<JobStatus>,
+    status: Option<JobStatusFilter>,
+    sort: Option<JobSortField>,
+    order: Option<JobSortOrder>,
     #[serde(default = "default_limit")]
     limit: u32,
     #[serde(default)]
@@ -625,11 +627,17 @@ async fn list_jobs(
     State(manager): State<JobManager>,
     ApiQuery(query): ApiQuery<JobsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let usd_to_cny = manager.usd_to_cny();
     Ok(Json(
         blocking(move || {
-            manager
-                .store()
-                .list_jobs(query.status, query.limit, query.offset)
+            manager.store().list_jobs_filtered(
+                query.status,
+                query.sort.unwrap_or(JobSortField::Id),
+                query.order,
+                usd_to_cny,
+                query.limit,
+                query.offset,
+            )
         })
         .await?,
     ))
