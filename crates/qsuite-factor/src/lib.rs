@@ -24,8 +24,8 @@ pub use engine::{
 pub use error::FactorError;
 
 pub use panel::{
-    BoolVal, DEFAULT_BENCHMARK_INDEX, LoadedColumns, MISSING_GROUP, MarketPanel, PanelView,
-    UniverseMask,
+    BoolVal, ColumnBuffer, DEFAULT_BENCHMARK_INDEX, LoadedColumns, MISSING_GROUP, MarketPanel,
+    PanelView, RowTableView, UniverseMask,
 };
 pub use parser::{SYNTAX_OPERATORS, SyntaxOperatorSpec, parse_expr};
 pub use spec::{AstComplexity, FactorSpec, StepDef, measure_complexity};

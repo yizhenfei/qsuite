@@ -83,10 +83,19 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
     Ok(value)
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct FactorConfig {
-    pub max_eval_concurrency: Option<usize>,
+pub struct WorkerConfig {
+    pub compute_threads: Option<usize>,
+    pub idle_timeout_secs: u64,
+}
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            compute_threads: None,
+            idle_timeout_secs: 300,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
@@ -148,7 +157,7 @@ pub struct ConfigFile {
     pub paths: PathsConfig,
     pub storage: StorageSettings,
     pub lightgbm: LightgbmConfig,
-    pub factor: FactorConfig,
+    pub worker: WorkerConfig,
     pub tushare: Option<TushareConfig>,
     pub server: ServerConfig,
     pub binaries: BinariesConfig,
@@ -206,7 +215,7 @@ pub struct ServerConfig {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BinariesConfig {
-    pub qfactor: Option<PathBuf>,
+    pub qworker: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]
@@ -335,10 +344,10 @@ fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
             location: location.unwrap_or_default(),
         }
     })?;
-    if config.factor.max_eval_concurrency == Some(0) {
+    if config.worker.compute_threads == Some(0) {
         return Err(StorageError::InvalidConfig {
             path: path.to_path_buf(),
-            location: " ([factor].max_eval_concurrency must be at least 1)".into(),
+            location: " ([worker].compute_threads must be at least 1)".into(),
         });
     }
     Ok(config)
@@ -404,19 +413,25 @@ pub fn resolve_with_settings(
     resolve_with_settings_and_lightgbm(cli_config).map(|(layout, settings, _)| (layout, settings))
 }
 
+pub fn resolve_with_settings_and_worker(
+    cli_config: Option<PathBuf>,
+) -> Result<(StorageLayout, StorageSettings, WorkerConfig)> {
+    resolve_with_settings_lightgbm_and_worker(cli_config)
+        .map(|(layout, settings, _, worker)| (layout, settings, worker))
+}
 pub fn resolve_with_settings_and_lightgbm(
     cli_config: Option<PathBuf>,
 ) -> Result<(StorageLayout, StorageSettings, LightgbmConfig)> {
-    resolve_with_settings_lightgbm_and_factor(cli_config)
+    resolve_with_settings_lightgbm_and_worker(cli_config)
         .map(|(layout, settings, lightgbm, _)| (layout, settings, lightgbm))
 }
 
-pub fn resolve_with_settings_lightgbm_and_factor(
+pub fn resolve_with_settings_lightgbm_and_worker(
     cli_config: Option<PathBuf>,
-) -> Result<(StorageLayout, StorageSettings, LightgbmConfig, FactorConfig)> {
+) -> Result<(StorageLayout, StorageSettings, LightgbmConfig, WorkerConfig)> {
     let (config, location) = load(cli_config)?;
     let layout = resolve_layout(location, config.paths)?;
-    Ok((layout, config.storage, config.lightgbm, config.factor))
+    Ok((layout, config.storage, config.lightgbm, config.worker))
 }
 
 #[cfg(test)]
@@ -451,28 +466,29 @@ mod tests {
     }
 
     #[test]
-    fn factor_eval_concurrency_resolves_and_rejects_zero() {
+    fn worker_eval_concurrency_resolves_and_rejects_zero() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qsuited.toml");
-        for (setting, expected) in [("", None), ("max_eval_concurrency = 6", Some(6))] {
+        for (setting, expected) in [("", None), ("compute_threads = 6", Some(6))] {
             std::fs::write(
                 &path,
-                format!("[paths]\nhome_dir = 'home'\n[factor]\n{setting}"),
+                format!("[paths]\nhome_dir = 'home'\n[worker]\n{setting}"),
             )
             .unwrap();
-            let (_, _, _, factor) =
-                resolve_with_settings_lightgbm_and_factor(Some(path.clone())).unwrap();
-            assert_eq!(factor.max_eval_concurrency, expected);
+            let (_, _, _, worker) =
+                resolve_with_settings_lightgbm_and_worker(Some(path.clone())).unwrap();
+            assert_eq!(worker.compute_threads, expected);
+            assert_eq!(worker.idle_timeout_secs, 300);
         }
         std::fs::write(
             &path,
-            "[paths]\nhome_dir = 'home'\n[factor]\nmax_eval_concurrency = 0",
+            "[paths]\nhome_dir = 'home'\n[worker]\ncompute_threads = 0",
         )
         .unwrap();
         assert!(matches!(
             resolve(Some(path)),
             Err(StorageError::InvalidConfig { location, .. })
-                if location.contains("[factor].max_eval_concurrency must be at least 1")
+                if location.contains("[worker].compute_threads must be at least 1")
         ));
     }
 

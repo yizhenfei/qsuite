@@ -39,7 +39,7 @@ impl Config {
         let layout = config::resolve_layout(location, file.paths)?;
         let mut jobs = JobsConfig::new(layout);
         jobs.storage = file.storage;
-        jobs.qfactor_bin = file.binaries.qfactor.unwrap_or(jobs.qfactor_bin);
+        jobs.qworker_bin = file.binaries.qworker.unwrap_or(jobs.qworker_bin);
         jobs.max_concurrent_jobs = args
             .max_concurrent
             .map(|jobs| jobs as usize)
@@ -100,6 +100,10 @@ mod tests {
             Some(qsuite_storage::PathSource::Cli)
         );
         assert!(default.jobs.llm_api_keys.is_empty());
+        assert_eq!(
+            default.jobs.qworker_bin,
+            PathBuf::from("/usr/local/bin/qworker")
+        );
 
         let overridden = Config::load(Args::parse_from([
             "qsuited",
@@ -128,6 +132,7 @@ mod tests {
             "[paths]\ndata_root = 'data'",
             "[paths]\ndb_path = 'db'",
             "[binaries]\nunknown = true",
+            "[worker]\nunknown = true",
             "[llm]\nendpoint = 'https://mining.example.test/v1'",
             "[llm]\nmodel = 'mining'",
             "[scheduler]\nunknown = true",

@@ -1,7 +1,6 @@
 mod capabilities;
 mod combine;
 mod dedup;
-mod mine;
 mod report;
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use qsuite_core::{SecurityId, TradeDate};
@@ -59,7 +58,6 @@ enum Command {
     Eval(EvalArgs),
     Combine(combine::CombineArgs),
     Dedup(dedup::DedupArgs),
-    Mine(mine::MineArgs),
     List {
         #[arg(long, value_name = "expr|lgbm")]
         kind: Option<FactorKind>,
@@ -246,7 +244,7 @@ pub fn run_with_io<R: Read, W: Write, E: Write>(
             return 1;
         }
     };
-    match execute(cli, stdin, stdin_is_tty, stdout, stderr) {
+    match execute(cli, stdin, stdin_is_tty, stdout) {
         Ok(()) => 0,
         Err(Failure(code, message)) => {
             let _ = writeln!(stderr, "{message}");
@@ -255,15 +253,9 @@ pub fn run_with_io<R: Read, W: Write, E: Write>(
     }
 }
 
-fn execute(
-    cli: Cli,
-    stdin: &mut dyn Read,
-    tty: bool,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> Result<(), Failure> {
-    let (layout, settings, lightgbm, factor_config) =
-        config::resolve_with_settings_lightgbm_and_factor(cli.config)
+fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Result<(), Failure> {
+    let (layout, settings, lightgbm, worker) =
+        config::resolve_with_settings_lightgbm_and_worker(cli.config)
             .map_err(|e| Failure(1, e.to_string()))?;
     let factors = FactorStore::with_config(layout.db_path(), &SqliteConfig::from(&settings));
     let market = DataStore::new(layout.market_dir());
@@ -305,7 +297,7 @@ fn execute(
             })?;
             report::record(out, &factor)?;
         }
-        Command::Dedup(args) => dedup::run(args, &factors, &mut engine, stdin, tty, out)?,
+        Command::Dedup(args) => dedup::run(args, worker, &factors, &mut engine, stdin, tty, out)?,
         Command::Combine(args) => combine::execute(
             args,
             &factors,
@@ -314,7 +306,6 @@ fn execute(
             lightgbm.library_path.as_deref(),
             out,
         )?,
-        Command::Mine(args) => mine::run(args, engine, &factors, factor_config, out, err)?,
         Command::Eval(a) => {
             let started = Instant::now();
             let config = a.eval.config(a.params.clone());

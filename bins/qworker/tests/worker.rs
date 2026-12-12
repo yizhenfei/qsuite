@@ -1,0 +1,295 @@
+mod common;
+use common::*;
+use qsuite_factor_store::{FactorStore, MiningRunStatus};
+use serde_json::json;
+use std::time::Duration;
+use tokio::{
+    process::Command,
+    time::{Instant, sleep, timeout},
+};
+
+async fn launch(server: &Server) -> Worker {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qworker"));
+    command.arg("--config").arg(&server.path);
+    Worker::launch(command).await
+}
+
+#[tokio::test]
+async fn concurrent_waves_reuse_blocks_and_cancel_only_the_waiting_request() {
+    let server = Server::new(0).await;
+    let mut worker = launch(&server).await;
+    let pid = worker.child.id();
+    let mut invalid = server.wave(9);
+    invalid["api_key"] = json!("");
+    worker.send(invalid).await;
+    assert_eq!(worker.event().await["exit_code"], 1);
+    let store = FactorStore::new(server.dir.path().join("home/db/qsuite.db"));
+    assert!(!store.path().exists());
+    worker.send(server.wave(1)).await;
+    let first = worker.event().await;
+    assert_eq!(first["progress"]["model"], "override-model");
+    let run = first["progress"]["run_id"].as_i64().unwrap();
+    let (socket, body) = server.request().await;
+    assert_eq!(body["model"], "override-model");
+    assert_eq!(body["reasoning_effort"], "medium");
+    assert!(body.get("temperature").is_none() && body.get("response_format").is_none());
+    respond(socket, &["to_raw_number(volume)", "-to_raw_number(volume)"]).await;
+    let event = worker.event().await;
+    let progress = &event["progress"];
+    assert_eq!(progress["event"], "round_completed", "{event}");
+    assert_eq!(progress["input_cache_hit_tokens"], 30);
+    assert_eq!(progress["input_cache_miss_tokens"], 25);
+    assert_eq!(progress["output_tokens"], 10);
+    assert_eq!(progress["timing"]["eval_breakdown"]["workers"], 2);
+    assert_eq!(progress["accepted"], 1);
+    assert_eq!(progress["quality_failed"], 1);
+    assert_eq!(progress["too_correlated"], 0);
+    let (_slow, _) = server.request().await;
+    worker.send(server.wave(2)).await;
+    assert_eq!(worker.event().await["task_id"], 2);
+    let (socket, body) = server.request().await;
+    let prompts = body["messages"].to_string();
+    for forbidden in [
+        "mock-toml-key",
+        "000300.SH",
+        "2024-01-05",
+        "沪深300",
+        "涨跌停",
+        "limit_up",
+        "is_st",
+    ] {
+        assert!(!prompts.contains(forbidden));
+    }
+    let opening = body["messages"][1]["content"].as_str().unwrap();
+    let coverage = opening
+        .split_once("Library coverage stats")
+        .unwrap()
+        .1
+        .split_once(":\n")
+        .unwrap()
+        .1;
+    let coverage: serde_json::Value = serde_json::Deserializer::from_str(coverage)
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(coverage["accepted_count"], 1);
+    assert_eq!(coverage["field_usage"]["volume"], 1);
+    respond(
+        socket,
+        &[
+            "ts_mean(to_raw_number(volume), 2)",
+            "abs(to_raw_number(volume))",
+        ],
+    )
+    .await;
+    let event = worker.event().await;
+    assert_eq!(event["task_id"], 2);
+    let timing = &event["progress"]["timing"];
+    assert!(
+        timing["data_engine"]["fields_reused"].as_u64().unwrap() > 0,
+        "{event}"
+    );
+    let eval = &timing["eval_breakdown"];
+    assert_eq!(eval["workers"], 2);
+    assert!(eval["worker_busy_sum_ms"].is_u64() && eval["tail_idle_ms"].is_u64());
+    let (sibling, _) = server.request().await;
+    let start = Instant::now();
+    worker.send(json!({"cmd":"cancel_task","task_id":1})).await;
+    let cancelled = worker.event().await;
+    assert!(start.elapsed() <= Duration::from_millis(500));
+    assert_eq!(cancelled["task_id"], 1);
+    assert_eq!(cancelled["exit_code"], 0);
+    assert_eq!(cancelled["interrupted"], true);
+    assert_eq!(cancelled["stop_reason"], "stop_requested");
+    let record = store.get_mining_run(run).unwrap();
+    assert_eq!(record.status, MiningRunStatus::Stopped);
+    assert!(!record.config_toml.contains("mock-toml-key"));
+    respond(sibling, &[]).await;
+    assert_eq!(worker.event().await["progress"]["round_no"], 2);
+    let done = worker.event().await;
+    assert_eq!(done["task_id"], 2);
+    assert_eq!(done["exit_code"], 0);
+    assert_eq!(done["interrupted"], false);
+    assert_eq!(worker.child.id(), pid);
+    drop(worker.child.stdin.take());
+    worker.exit().await;
+}
+
+#[tokio::test]
+async fn drain_commits_the_current_round_and_idle_worker_exits() {
+    let server = Server::new(1).await;
+    let mut worker = launch(&server).await;
+    worker.send(server.wave(1)).await;
+    let run = worker.event().await["progress"]["run_id"].as_i64().unwrap();
+    let (socket, _) = server.request().await;
+    worker.send(json!({"cmd":"drain","grace_secs":5})).await;
+    sleep(Duration::from_millis(50)).await;
+    respond(socket, &["to_raw_number(volume)"]).await;
+    assert_eq!(worker.event().await["progress"]["round_no"], 1);
+    let finished = worker.event().await;
+    assert_eq!(finished["stop_reason"], "drain_requested");
+    assert_eq!(finished["exit_code"], 0);
+    assert_eq!(finished["interrupted"], true);
+    worker.exit().await;
+    let store = FactorStore::new(server.dir.path().join("home/db/qsuite.db"));
+    let run = store.get_mining_run(run).unwrap();
+    assert_eq!(run.status, MiningRunStatus::Stopped);
+    assert_eq!(run.rounds_completed, 1);
+    let mut idle = launch(&server).await;
+    let start = Instant::now();
+    let _keep_open = idle.child.stdin.take();
+    idle.exit().await;
+    assert!(start.elapsed() >= Duration::from_millis(850));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scheduler_recovers_both_runs_after_sigkill_then_respawns_after_idle() {
+    use qsuite_jobs::{CostPolicy, JobManager, JobStatus, JobsConfig, SubmitMiningJobRequest};
+    use rust_decimal::Decimal;
+    let server = Server::new(1).await;
+    let mut cfg =
+        JobsConfig::new(qsuite_storage::config::resolve(Some(server.path.clone())).unwrap());
+    cfg.qworker_bin = env!("CARGO_BIN_EXE_qworker").into();
+    cfg.retry_backoff_secs = vec![0];
+    cfg.max_concurrent_jobs = 2;
+    let manager = JobManager::new(cfg).unwrap();
+    let mut provider = manager.store().get_provider("deepseek").unwrap().input;
+    provider.endpoint = server.endpoint.clone();
+    manager
+        .store()
+        .update_provider("deepseek", &provider)
+        .unwrap();
+    let submit = |limit| {
+        manager
+            .submit_mining_job(SubmitMiningJobRequest {
+                title: None,
+                model_id: 1,
+                config_toml: Some(
+                    CONFIG
+                        .replace("max_rounds = 2", "max_rounds = 1")
+                        .replace("reasoning_effort = \"medium\"", ""),
+                ),
+                config_path: None,
+                extra_prompt: None,
+                cost_policy: CostPolicy {
+                    max_cost_per_factor: Decimal::ONE,
+                    window_secs: 3600,
+                    max_total_cost: limit,
+                },
+            })
+            .unwrap()
+            .id
+    };
+    let ids = [submit(Some(Decimal::ONE)), submit(Some(Decimal::ONE))];
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(rx).await }
+    });
+    let wait = |id, completed: bool, old: Option<u32>| {
+        let manager = manager.clone();
+        async move {
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let job = manager.store().get_job(id).unwrap();
+                    assert_ne!(job.status, JobStatus::Failed, "{:?}", job.error_message);
+                    if (completed && job.status == JobStatus::Completed)
+                        || (!completed
+                            && job.current_run_id.is_some()
+                            && job.current_pid.is_some()
+                            && job.current_pid != old)
+                    {
+                        return job;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let _requests = [server.request().await, server.request().await];
+    let first = wait(ids[0], false, None).await;
+    let second = wait(ids[1], false, None).await;
+    let pid = first.current_pid.unwrap();
+    assert_eq!(second.current_pid, Some(pid));
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let requests = [server.request().await, server.request().await];
+    let new_pid = wait(ids[0], false, Some(pid)).await.current_pid.unwrap();
+    for job in [&first, &second] {
+        let resumed = wait(job.id, false, Some(pid)).await;
+        assert_eq!(resumed.current_pid, Some(new_pid));
+        assert_eq!(resumed.current_run_id, job.current_run_id);
+        assert_eq!(resumed.consecutive_failures, 1);
+    }
+    for (socket, _) in requests {
+        respond(socket, &["to_raw_number(volume)"]).await;
+    }
+    for id in ids {
+        let complete = wait(id, true, None).await;
+        assert_eq!(complete.current_pid, None);
+        assert_eq!(complete.total_rounds, 1);
+        assert_eq!(complete.stop_reason.as_deref(), Some("total_cost_exceeded"));
+    }
+    sleep(Duration::from_millis(1400)).await;
+    let cancelled = submit(None);
+    let (_blocked, _) = server.request().await;
+    let running = wait(cancelled, false, None).await;
+    let id = submit(None);
+    let (socket, _) = server.request().await;
+    let fresh = wait(id, false, None).await;
+    assert_ne!(fresh.current_pid, Some(new_pid));
+    assert_eq!(fresh.consecutive_failures, 0);
+    assert_eq!(fresh.current_pid, running.current_pid);
+    manager.cancel_job(cancelled).unwrap();
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let stopped = manager.store().get_job(cancelled).unwrap();
+            if stopped.status == JobStatus::Cancelled {
+                assert_eq!(stopped.current_pid, None);
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        manager.store().get_job(id).unwrap().current_pid,
+        fresh.current_pid
+    );
+    tx.send_replace(true);
+    sleep(Duration::from_millis(50)).await;
+    respond(socket, &[]).await;
+    timeout(Duration::from_secs(5), scheduler)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let job = manager.store().get_job(id).unwrap();
+    assert_eq!(job.current_pid, None);
+    assert_eq!(job.total_rounds, 1);
+    assert_eq!(job.status, JobStatus::Running);
+    assert_eq!(job.current_run_id, fresh.current_run_id);
+    assert_eq!(job.waves_completed, 0);
+    let store = FactorStore::new(manager.layout().db_path());
+    assert_eq!(
+        store
+            .get_mining_run(job.current_run_id.unwrap())
+            .unwrap()
+            .status,
+        MiningRunStatus::Stopped
+    );
+    let log = manager.read_logs(id, 0, 64000).await.unwrap().content;
+    assert!(log.contains("daemon shutting down"));
+    assert!(!log.contains("mock-cli-key"));
+}

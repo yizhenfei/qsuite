@@ -1,9 +1,48 @@
 use crate::DataEngineError;
+use crate::PartitionBase;
 use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradeStatus};
-use qsuite_factor::{BoolVal, BuiltinField, FieldSet, LoadedColumns, MISSING_GROUP, MarketPanel};
+use qsuite_factor::{BoolVal, BuiltinField, FieldSet, MISSING_GROUP, MarketPanel};
+#[cfg(test)]
+use qsuite_factor::{ColumnBuffer, LoadedColumns};
 use qsuite_store::DataStore;
+use std::collections::HashMap;
+#[cfg(test)]
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(crate) struct Buffers {
+    pub numeric: HashMap<BuiltinField, Vec<f64>>,
+    pub boolean: HashMap<BuiltinField, Vec<BoolVal>>,
+}
+#[cfg(test)]
+impl Buffers {
+    pub fn contiguous(self, cols: usize) -> LoadedColumns {
+        LoadedColumns {
+            numeric: self
+                .numeric
+                .into_iter()
+                .map(|(f, v)| {
+                    (
+                        f,
+                        ColumnBuffer::contiguous(v, if crate::series(f) { 1 } else { cols }),
+                    )
+                })
+                .collect(),
+            boolean: self
+                .boolean
+                .into_iter()
+                .map(|(f, v)| (f, ColumnBuffer::contiguous(v, cols)))
+                .collect(),
+        }
+    }
+}
+type Window = (TradeDate, Option<TradeDate>, u16, u16, u16);
+pub(crate) struct Metadata {
+    actions: HashMap<SecurityId, Vec<qsuite_core::CorporateAction>>,
+    assignments: HashMap<SecurityId, Vec<Window>>,
+    shares: HashMap<SecurityId, Vec<qsuite_core::ShareCapital>>,
+}
 
 pub(crate) mod tushare;
 
@@ -20,6 +59,7 @@ pub struct PanelLoadTiming {
     pub daily_bar_rows: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct PanelFilter<'a> {
     pub security_type: Option<SecurityType>,
@@ -56,38 +96,9 @@ pub fn load_filtered_with_timing(
     }
     let load = start.saturating_sub(warmup_days);
     let dates = calendar.dates()[load..end].to_vec();
-    let securities = store.read_security_info()?;
-    let (mut panel, timing) = build(
-        store,
-        dates,
-        start - load,
-        latest_trade_date,
-        securities,
-        filter,
-    )?;
-    let fields = BuiltinField::ALL
-        .iter()
-        .copied()
-        .filter(|f| f.dataset().is_none())
-        .collect();
-    panel.loaded = load_columns(
-        store,
-        &panel,
-        benchmark_id.unwrap_or(qsuite_factor::DEFAULT_BENCHMARK_INDEX.parse()?),
-        &fields,
-        &mut Default::default(),
-    )?;
-    Ok((panel, timing))
-}
-pub(super) fn build(
-    store: &DataStore,
-    dates: Vec<TradeDate>,
-    eval_start_idx: usize,
-    latest_trade_date: TradeDate,
-    mut securities: Vec<qsuite_core::SecurityInfo>,
-    filter: &PanelFilter<'_>,
-) -> Result<(MarketPanel, PanelLoadTiming), DataEngineError> {
+    let mut securities = store.read_security_info()?;
     let started = Instant::now();
+    let metadata = Metadata::read(store)?;
     securities.retain(|s| {
         matches!(s.security_type, SecurityType::Stock | SecurityType::Etf)
             && filter.security_type.is_none_or(|ty| s.security_type == ty)
@@ -96,31 +107,40 @@ pub(super) fn build(
                 .is_none_or(|ids| ids.contains(&s.security_id))
     });
     securities.sort_by_key(|s| s.security_id);
-    let rows = dates.len();
-    let cells = rows
-        .checked_mul(securities.len())
-        .ok_or_else(|| DataEngineError::DataError("panel size overflow".into()))?;
-    let mut panel = MarketPanel {
-        loaded: Default::default(),
-        dates,
-        securities,
-        eval_start_idx,
-        latest_trade_date,
-        adj_factor: vec![1.0; cells],
-        trade_status: vec![None; cells],
-        risk_status: vec![None; cells],
-        sector_group: vec![MISSING_GROUP; cells],
-        industry_group: vec![MISSING_GROUP; cells],
-        subindustry_group: vec![MISSING_GROUP; cells],
-    };
-
     let mut timing = PanelLoadTiming {
-        init_and_meta: started.elapsed(),
-        rows,
-        cols: panel.securities.len(),
+        rows: dates.len(),
+        cols: securities.len(),
         ..Default::default()
     };
-    math::populate(&mut panel, store, &mut timing)?;
+    let base = math::load_base(store, &metadata, &dates, &securities, &mut timing)?;
+    let n = securities.len();
+    let mut panel = MarketPanel {
+        dates,
+        securities,
+        eval_start_idx: start - load,
+        latest_trade_date,
+        loaded: Default::default(),
+        adj_factor: ColumnBuffer::contiguous(base.adj_factor.to_vec(), n),
+        trade_status: ColumnBuffer::contiguous(base.trade_status.to_vec(), n),
+        risk_status: ColumnBuffer::contiguous(base.risk_status.to_vec(), n),
+        sector_group: ColumnBuffer::contiguous(base.sector_group.to_vec(), n),
+        industry_group: ColumnBuffer::contiguous(base.industry_group.to_vec(), n),
+        subindustry_group: ColumnBuffer::contiguous(base.subindustry_group.to_vec(), n),
+    };
+    let fields = BuiltinField::ALL
+        .iter()
+        .copied()
+        .filter(|f| f.dataset().is_none())
+        .collect();
+    panel.loaded = load_columns(
+        store,
+        &metadata,
+        &panel,
+        benchmark_id.unwrap_or(qsuite_factor::DEFAULT_BENCHMARK_INDEX.parse()?),
+        &fields,
+        &mut Default::default(),
+    )?
+    .contiguous(n);
     timing.total = started.elapsed();
     Ok((panel, timing))
 }
@@ -155,60 +175,31 @@ mod math {
     fn price(v: Decimal) -> Result<f64, DataEngineError> {
         Ok(scaled_price(to_scaled_i64(v, PRICE_SCALE)?))
     }
-    pub(super) fn populate(
-        p: &mut MarketPanel,
-        store: &DataStore,
-        timing: &mut PanelLoadTiming,
-    ) -> Result<(), DataEngineError> {
-        let stage = Instant::now();
-        let security_ids: HashSet<_> = p.securities.iter().map(|s| s.security_id).collect();
-        let mut actions: HashMap<SecurityId, Vec<CorporateAction>> = HashMap::new();
-        for a in store.read_corporate_action()? {
-            if security_ids.contains(&a.security_id) {
+    impl Metadata {
+        pub(crate) fn read(store: &DataStore) -> Result<Self, DataEngineError> {
+            let mut actions: HashMap<SecurityId, Vec<CorporateAction>> = HashMap::new();
+            for a in store.read_corporate_action()? {
                 actions.entry(a.security_id).or_default().push(a);
             }
-        }
-        timing.read_corporate_action = stage.elapsed();
-
-        let stage = Instant::now();
-        let cols = p.securities.len();
-        let mut count = 0;
-        visit(
-            store,
-            &p.dates,
-            &p.securities,
-            &["trade_status", "risk_status"],
-            |batch, rows| {
-                count += batch.num_rows();
-                let trade = column::<StringArray>(batch, "trade_status")?;
-                let risk = column::<StringArray>(batch, "risk_status")?;
-                for &(i, k) in rows {
-                    p.trade_status[k] = Some(trade.value(i).parse::<TradeStatus>()?);
-                    p.risk_status[k] = Some(risk.value(i).parse::<RiskStatus>()?);
-                }
-                Ok(())
-            },
-        )?;
-        timing.daily_bar_rows = count;
-        timing.read_daily_bar = stage.elapsed();
-        let stage = Instant::now();
-        let records = match store.read_security_industry() {
-            Ok(records) => records,
-            Err(StoreError::InvariantViolation(message))
-                if message == "security_industry missing from manifest" =>
-            {
-                Vec::new()
+            for history in actions.values_mut() {
+                history.sort_by_key(|a| a.ex_date);
             }
-            Err(error) => return Err(error.into()),
-        };
-        let mut assignments = HashMap::<SecurityId, Vec<_>>::new();
-        let mut sectors = HashMap::new();
-        let mut industries = HashMap::new();
-        let mut subindustries = HashMap::new();
-        for record in records {
-            let sector = intern_group(&mut sectors, record.sector)?;
-            let industry = intern_group(&mut industries, record.industry)?;
-            if security_ids.contains(&record.security_id) {
+            let records = match store.read_security_industry() {
+                Ok(records) => records,
+                Err(StoreError::InvariantViolation(message))
+                    if message == "security_industry missing from manifest" =>
+                {
+                    Vec::new()
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let mut assignments = HashMap::<SecurityId, Vec<_>>::new();
+            let mut sectors = HashMap::new();
+            let mut industries = HashMap::new();
+            let mut subindustries = HashMap::new();
+            for record in records {
+                let sector = intern_group(&mut sectors, record.sector)?;
+                let industry = intern_group(&mut industries, record.industry)?;
                 let subindustry = intern_group(&mut subindustries, record.subindustry)?;
                 assignments.entry(record.security_id).or_default().push((
                     record.in_date,
@@ -218,24 +209,88 @@ mod math {
                     subindustry,
                 ));
             }
+            let records = match store.read_share_capital() {
+                Ok(records) => records,
+                Err(StoreError::InvariantViolation(msg))
+                    if msg == "share_capital missing from manifest" =>
+                {
+                    vec![]
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let mut shares = HashMap::new();
+            for r in records {
+                shares.entry(r.security_id).or_insert_with(Vec::new).push(r);
+            }
+
+            Ok(Self {
+                actions,
+                assignments,
+                shares,
+            })
         }
-        for (i, s) in p.securities.iter().enumerate() {
-            let windows = assignments.get(&s.security_id);
-            let mut history = actions.remove(&s.security_id).unwrap_or_default();
-            history.sort_by_key(|a| a.ex_date);
-            let mut history = history.into_iter().peekable();
+    }
+
+    pub(crate) fn load_base(
+        store: &DataStore,
+        metadata: &Metadata,
+        dates: &[TradeDate],
+        securities: &[qsuite_core::SecurityInfo],
+        timing: &mut PanelLoadTiming,
+    ) -> Result<PartitionBase, DataEngineError> {
+        let stage = Instant::now();
+        let cols = securities.len();
+        let cells = dates
+            .len()
+            .checked_mul(cols)
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or_else(|| DataEngineError::DataError("partition size overflow".into()))?;
+        let mut adj_factor = vec![1.0; cells];
+        let mut trade_status = vec![None; cells];
+        let mut risk_status = vec![None; cells];
+        let mut sector_group = vec![MISSING_GROUP; cells];
+        let mut industry_group = vec![MISSING_GROUP; cells];
+        let mut subindustry_group = vec![MISSING_GROUP; cells];
+        let mut count = 0;
+        visit(
+            store,
+            dates,
+            securities,
+            &["trade_status", "risk_status"],
+            |batch, rows| {
+                count += batch.num_rows();
+                let trade = column::<StringArray>(batch, "trade_status")?;
+                let risk = column::<StringArray>(batch, "risk_status")?;
+                for &(i, k) in rows {
+                    trade_status[k] = Some(trade.value(i).parse::<TradeStatus>()?);
+                    risk_status[k] = Some(risk.value(i).parse::<RiskStatus>()?);
+                }
+                Ok(())
+            },
+        )?;
+        timing.daily_bar_rows += count;
+        timing.read_daily_bar += stage.elapsed();
+        let stage = Instant::now();
+        for (i, s) in securities.iter().enumerate() {
+            let windows = metadata.assignments.get(&s.security_id);
+            let mut history = metadata
+                .actions
+                .get(&s.security_id)
+                .into_iter()
+                .flatten()
+                .peekable();
             let mut factor = 1.0;
 
-            for (t, &date) in p.dates.iter().enumerate() {
+            for (t, &date) in dates.iter().enumerate() {
                 let k = t * cols + i;
                 if let Some(windows) = windows
                     && let Some(&(_, _, sector, industry, subindustry)) = windows
                         .iter()
                         .find(|(from, to, _, _, _)| *from <= date && to.is_none_or(|d| date < d))
                 {
-                    p.sector_group[k] = sector;
-                    p.industry_group[k] = industry;
-                    p.subindustry_group[k] = subindustry;
+                    sector_group[k] = sector;
+                    industry_group[k] = industry;
+                    subindustry_group[k] = subindustry;
                 }
 
                 while history.peek().is_some_and(|a| a.ex_date <= date) {
@@ -244,11 +299,18 @@ mod math {
                             as f64
                             / 10_000_000_000.0;
                 }
-                p.adj_factor[k] = factor;
+                adj_factor[k] = factor;
             }
         }
-        timing.populate_matrix = stage.elapsed();
-        Ok(())
+        timing.populate_matrix += stage.elapsed();
+        Ok(PartitionBase {
+            adj_factor: adj_factor.into(),
+            trade_status: trade_status.into(),
+            risk_status: risk_status.into(),
+            sector_group: sector_group.into(),
+            industry_group: industry_group.into(),
+            subindustry_group: subindustry_group.into(),
+        })
     }
     use BuiltinField::*;
     use arrow_array::{
@@ -390,11 +452,12 @@ mod math {
 
     pub(crate) fn load_columns(
         store: &DataStore,
+        metadata: &Metadata,
         p: &MarketPanel,
         benchmark: SecurityId,
         fields: &FieldSet,
         timing: &mut crate::PanelLoadTimingSummary,
-    ) -> Result<LoadedColumns, DataEngineError> {
+    ) -> Result<Buffers, DataEngineError> {
         let started = Instant::now();
         let mut out = tushare::load_tushare_columns(store, p, fields.iter().copied())?;
         let n = p.securities.len();
@@ -443,7 +506,7 @@ mod math {
                     }
                 }
             }
-            timing.read_index_bar_us = crate::dur_us(stage.elapsed());
+            timing.read_index_bar_us += crate::dur_us(stage.elapsed());
         }
         if let Some(days) = out.numeric.get_mut(&ListDays) {
             for (i, s) in p.securities.iter().enumerate() {
@@ -456,19 +519,7 @@ mod math {
             }
         }
         if fields.contains(&Cap) || fields.contains(&CircCap) {
-            let records = match store.read_share_capital() {
-                Ok(records) => records,
-                Err(StoreError::InvariantViolation(msg))
-                    if msg == "share_capital missing from manifest" =>
-                {
-                    vec![]
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let mut shares = HashMap::new();
-            for r in records {
-                shares.entry(r.security_id).or_insert_with(Vec::new).push(r);
-            }
+            let shares = &metadata.shares;
             for (i, s) in p.securities.iter().enumerate() {
                 let Some(history) = shares.get(&s.security_id) else {
                     continue;
@@ -502,7 +553,7 @@ mod math {
         for (&field, values) in &mut out.numeric {
             if matches!(field, Cap | CircCap | FreeCap) {
                 if let Some(close) = p.loaded.numeric.get(&RawClose) {
-                    for (v, &price) in values.iter_mut().zip(close) {
+                    for (v, &price) in values.iter_mut().zip(close.iter()) {
                         let shares = *v;
                         *v = price * shares;
                     }
@@ -549,4 +600,4 @@ mod math {
         Ok(out)
     }
 }
-pub(crate) use math::{Bars, load_columns, visit};
+pub(crate) use math::{Bars, load_base, load_columns, visit};

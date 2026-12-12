@@ -1,3 +1,7 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{io::ErrorKind, str::FromStr, thread, time::Duration};
 
 use rust_decimal::Decimal;
@@ -127,6 +131,8 @@ pub struct OpenAiCompatClient {
     cfg: LlmConfig,
     api_key: String,
     agent: ureq::Agent,
+    cancelled: Arc<AtomicBool>,
+    log: Option<Box<dyn Fn(String) + Send + Sync>>,
 }
 
 impl OpenAiCompatClient {
@@ -155,7 +161,38 @@ impl OpenAiCompatClient {
             cfg,
             api_key,
             agent,
+            cancelled: Arc::default(),
+            log: None,
         })
+    }
+
+    pub fn cancel_handle(&self) -> impl FnOnce() + Send + use<> {
+        let agent = self.agent.clone();
+        let cancelled = self.cancelled.clone();
+        move || {
+            cancelled.store(true, Ordering::Release);
+            agent.shutdown();
+        }
+    }
+
+    pub fn with_log(mut self, log: impl Fn(String) + Send + Sync + 'static) -> Self {
+        self.log = Some(Box::new(log));
+        self
+    }
+
+    fn retry(&self, line: String, delay_ms: u64) -> Result<(), LlmError> {
+        if let Some(log) = &self.log {
+            log(line)
+        } else {
+            eprintln!("{line}")
+        }
+        for _ in 0..delay_ms / 25 {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(LlmError::Http("cancelled".into()));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        Ok(())
     }
 
     pub(super) fn payload(&self, messages: &[ChatMessage]) -> Value {
@@ -246,29 +283,27 @@ impl LlmProvider for OpenAiCompatClient {
                 Ok(body) => match parse_completion(&body) {
                     Ok(completion) => return Ok(completion),
                     Err(error) if attempt < self.cfg.max_retries => {
-                        eprintln!(
+                        self.retry(format!(
                             "[qsuite-llm] {} model={} attempt {}/{} failed: {error}; retrying in {delay_ms}ms",
                             chrono::Utc::now().to_rfc3339(),
                             self.cfg.model,
                             attempt + 1,
                             max_attempts,
-                        );
-                        thread::sleep(Duration::from_millis(delay_ms));
+                        ),delay_ms)?;
                         attempt += 1;
                     }
                     Err(error) => return Err(error),
                 },
                 Err(error) if attempt < self.cfg.max_retries && error.is_transient() => {
                     let detail = error.into_llm_error();
-                    eprintln!(
+                    self.retry(format!(
                         "[qsuite-llm] {} model={} attempt {}/{} failed (timeout={}s): {detail}; retrying in {delay_ms}ms",
                         chrono::Utc::now().to_rfc3339(),
                         self.cfg.model,
                         attempt + 1,
                         max_attempts,
                         self.cfg.timeout_secs,
-                    );
-                    thread::sleep(Duration::from_millis(delay_ms));
+                    ),delay_ms)?;
                     attempt += 1;
                 }
                 Err(error) => return Err(error.into_llm_error()),

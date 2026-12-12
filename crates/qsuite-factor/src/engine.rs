@@ -1,13 +1,29 @@
-use crate::LoadedColumns;
 use crate::typecheck::{Instruction, Program};
 use crate::{
-    BoolVal, BuiltinField, CheckedFactor, ExprType, FactorError, FactorSpec, MarketPanel, Op,
-    Shape, UniverseMask, ValueType, check_factor, ops, ts_ops,
+    BoolVal, BuiltinField, CheckedFactor, ColumnBuffer, ExprType, FactorError, FactorSpec,
+    LoadedColumns, MarketPanel, Op, Shape, UniverseMask, ValueType, check_factor, ops, ts_ops,
 };
 use qsuite_core::{SecurityId, TradeDate};
-
-use std::borrow::Cow;
 use std::time::{Duration, Instant};
+
+enum Values<'a, T> {
+    Borrowed(&'a ColumnBuffer<T>),
+    Owned(Vec<T>),
+}
+impl<T> Values<'_, T> {
+    fn matches(&self, len: usize, width: usize) -> bool {
+        match self {
+            Self::Borrowed(v) => v.len() == len && v.cols() == width,
+            Self::Owned(v) => v.len() == len,
+        }
+    }
+    fn row(&self, t: usize, width: usize) -> &[T] {
+        match self {
+            Self::Borrowed(v) => v.row(t),
+            Self::Owned(v) => &v[t * width..(t + 1) * width],
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct FactorOutput {
@@ -34,8 +50,8 @@ pub struct ExprEvalTiming {
 }
 
 enum Data<'a> {
-    Numeric(Cow<'a, [f64]>),
-    Boolean(Cow<'a, [BoolVal]>),
+    Numeric(Values<'a, f64>),
+    Boolean(Values<'a, BoolVal>),
 }
 impl<'a> Data<'a> {
     fn field(f: BuiltinField, datasets: &'a LoadedColumns) -> Result<Self, FactorError> {
@@ -46,22 +62,22 @@ impl<'a> Data<'a> {
             ))
         };
         if let Some(values) = datasets.boolean.get(&f) {
-            return Ok(Self::Boolean(Cow::Borrowed(values)));
+            return Ok(Self::Boolean(Values::Borrowed(values)));
         }
-        Ok(Self::Numeric(Cow::Borrowed(
+        Ok(Self::Numeric(Values::Borrowed(
             datasets.numeric.get(&f).ok_or_else(missing)?,
         )))
     }
-    fn numbers(&self) -> &[f64] {
+    fn numbers(&self) -> &Values<'_, f64> {
         match self {
             Self::Numeric(v) => v,
             _ => unreachable!(),
         }
     }
-    fn len(&self) -> usize {
+    fn matches(&self, len: usize, width: usize) -> bool {
         match self {
-            Self::Numeric(v) => v.len(),
-            Self::Boolean(v) => v.len(),
+            Self::Numeric(v) => v.matches(len, width),
+            Self::Boolean(v) => v.matches(len, width),
         }
     }
 }
@@ -71,21 +87,21 @@ struct Input<'a> {
     cols: usize,
 }
 impl Input<'_> {
-    fn index(&self, t: usize, i: usize) -> usize {
+    fn read<T: Copy>(&self, v: &Values<'_, T>, t: usize, i: usize) -> T {
         match self.ty.shape {
-            Shape::Scalar => 0,
-            Shape::Series => t,
-            Shape::Panel => t * self.cols + i,
+            Shape::Scalar => v.row(0, 1)[0],
+            Shape::Series => v.row(t, 1)[0],
+            Shape::Panel => v.row(t, self.cols)[i],
         }
     }
     fn number(&self, t: usize, i: usize) -> f64 {
-        self.data.numbers()[self.index(t, i)]
+        self.read(self.data.numbers(), t, i)
     }
     fn boolean(&self, t: usize, i: usize) -> BoolVal {
-        match self.data {
-            Data::Boolean(v) => v[self.index(t, i)],
-            _ => unreachable!(),
-        }
+        let Data::Boolean(v) = self.data else {
+            unreachable!()
+        };
+        self.read(v, t, i)
     }
 }
 #[derive(Default)]
@@ -96,11 +112,11 @@ struct Pool {
 impl Pool {
     fn recycle(&mut self, data: Data<'_>) {
         match data {
-            Data::Numeric(Cow::Owned(mut v)) => {
+            Data::Numeric(Values::Owned(mut v)) => {
                 v.clear();
                 self.numeric.push(v);
             }
-            Data::Boolean(Cow::Owned(mut v)) => {
+            Data::Boolean(Values::Owned(mut v)) => {
                 v.clear();
                 self.boolean.push(v);
             }
@@ -110,10 +126,10 @@ impl Pool {
 }
 struct CrossSection<'a> {
     mask: &'a UniverseMask,
-    adj_factor: &'a [f64],
-    sector_group: &'a [u16],
-    industry_group: &'a [u16],
-    subindustry_group: &'a [u16],
+    adj_factor: &'a ColumnBuffer<f64>,
+    sector_group: &'a ColumnBuffer<u16>,
+    industry_group: &'a ColumnBuffer<u16>,
+    subindustry_group: &'a ColumnBuffer<u16>,
 }
 
 fn execute_call(
@@ -135,21 +151,27 @@ fn execute_call(
                 _ => ops::compare(op, args[0].number(t, i), args[1].number(t, i)),
             }
         }));
-        return Data::Boolean(Cow::Owned(out));
+        return Data::Boolean(Values::Owned(out));
     }
     let mut out = pool.numeric.pop().unwrap_or_default();
     if op == ToRawNumber {
         let arg0_vt = args[0].ty.value_type;
         let input = args[0].data.numbers();
-        if args[0].ty.shape == Shape::Panel
-            && matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume)
-        {
-            let adj_factor = cross.adj_factor;
-            out.extend((0..len).map(|k| ops::rescale_adjusted(input[k], adj_factor[k], arg0_vt)));
-        } else {
-            out.extend_from_slice(input);
+        for t in 0..len.checked_div(width).unwrap_or(0) {
+            let row = input.row(t, width);
+            if args[0].ty.shape == Shape::Panel
+                && matches!(arg0_vt, ValueType::AdjPrice | ValueType::AdjVolume)
+            {
+                out.extend(
+                    row.iter()
+                        .zip(cross.adj_factor.row(t))
+                        .map(|(&v, &factor)| ops::rescale_adjusted(v, factor, arg0_vt)),
+                );
+            } else {
+                out.extend_from_slice(row);
+            }
         }
-        return Data::Numeric(Cow::Owned(out));
+        return Data::Numeric(Values::Owned(out));
     }
     if matches!(
         op,
@@ -173,20 +195,17 @@ fn execute_call(
                 _ => None,
             };
             for (t, row) in out.chunks_exact_mut(width).enumerate() {
-                let range = t * width..(t + 1) * width;
-                let mut input_row = &input[range.clone()];
+                let mut input_row = input.row(t, width);
                 if let Some(buf) = &mut row_buf {
-                    for ((value, &input), &factor) in buf
-                        .iter_mut()
-                        .zip(input_row)
-                        .zip(&cross.adj_factor[range.clone()])
+                    for ((value, &input), &factor) in
+                        buf.iter_mut().zip(input_row).zip(cross.adj_factor.row(t))
                     {
                         *value = ops::rescale_adjusted(input, factor, arg0_vt);
                     }
                     input_row = buf;
                 }
                 if let Some(groups) = groups {
-                    ops::cross_grouped_demean(input_row, cross.mask.row(t), &groups[range], row);
+                    ops::cross_grouped_demean(input_row, cross.mask.row(t), groups.row(t), row);
                 } else {
                     ops::cross(op, input_row, cross.mask.row(t), row);
                 }
@@ -196,7 +215,13 @@ fn execute_call(
         let n = args[1].number(0, 0) as usize;
         let m = args[2].number(0, 0) as usize;
         out.resize(len, f64::NAN);
-        ts_ops::sma_panel(args[0].data.numbers(), width, n, m, &mut out);
+        ts_ops::sma_panel(
+            |t| args[0].data.numbers().row(t, width),
+            width,
+            n,
+            m,
+            &mut out,
+        );
     } else if op == TsRegBetaIf {
         let window = args[3].number(0, 0) as usize;
         out.extend((0..len).map(|k| {
@@ -237,7 +262,7 @@ fn execute_call(
             )
         }));
     }
-    Data::Numeric(Cow::Owned(out))
+    Data::Numeric(Values::Owned(out))
 }
 
 pub fn evaluate_on_panel(
@@ -347,9 +372,13 @@ fn evaluate_on_panel_from_with_timing(
         || universe.cols() != cols
         || panel.eval_start_idx > rows
         || start_idx > rows
+        || panel.adj_factor.cols() != cols
         || panel.adj_factor.len() != rows * cols
+        || panel.sector_group.cols() != cols
         || panel.sector_group.len() != rows * cols
+        || panel.industry_group.cols() != cols
         || panel.industry_group.len() != rows * cols
+        || panel.subindustry_group.cols() != cols
         || panel.subindustry_group.len() != rows * cols
     {
         return Err(FactorError::DataError(
@@ -386,7 +415,7 @@ fn evaluate_on_panel_from_with_timing(
             Instruction::Constant(value) => {
                 let mut v = pool.numeric.pop().unwrap_or_default();
                 v.push(value.number());
-                Data::Numeric(Cow::Owned(v))
+                Data::Numeric(Values::Owned(v))
             }
             Instruction::Field(f) => Data::field(*f, datasets)?,
             Instruction::Call(op, ids) => {
@@ -427,7 +456,7 @@ fn evaluate_on_panel_from_with_timing(
                 out
             }
         };
-        if data.len() != len {
+        if !data.matches(len, width) {
             return Err(FactorError::DataError(
                 "incorrect market field length".into(),
             ));
@@ -439,16 +468,25 @@ fn evaluate_on_panel_from_with_timing(
     let data = slots[p.output].take().unwrap();
     let start = start_idx;
     let mut values = match data {
-        Data::Numeric(Cow::Owned(mut v)) => {
+        Data::Numeric(Values::Owned(mut v)) => {
             v.drain(..start * cols);
             v
         }
-        Data::Numeric(Cow::Borrowed(v)) => v[start * cols..].to_vec(),
+        Data::Numeric(Values::Borrowed(v)) => {
+            let mut result = Vec::with_capacity((rows - start) * cols);
+            for t in start..rows {
+                result.extend_from_slice(v.row(t));
+            }
+            result
+        }
         _ => unreachable!(),
     };
     let output_vt = p.nodes[p.output].ty.value_type;
     if matches!(output_vt, ValueType::AdjPrice | ValueType::AdjVolume) {
-        for (value, &factor) in values.iter_mut().zip(&panel.adj_factor[start * cols..]) {
+        for (value, &factor) in values
+            .iter_mut()
+            .zip((start..rows).flat_map(|t| panel.adj_factor.row(t)))
+        {
             *value = ops::rescale_adjusted(*value, factor, output_vt);
         }
     }
@@ -476,7 +514,7 @@ mod tests {
     use super::*;
     #[test]
     fn released_numeric_and_boolean_buffers_are_reused() {
-        let data = Data::Numeric(Cow::Borrowed(&[1., 2.]));
+        let data = Data::Numeric(Values::Owned(vec![1., 2.]));
         let input = Input {
             ty: ExprType {
                 shape: Shape::Panel,
@@ -488,19 +526,19 @@ mod tests {
         let universe = UniverseMask::new(1, 2, vec![true, true]).unwrap();
         let cross = CrossSection {
             mask: &universe,
-            adj_factor: &[],
-            sector_group: &[],
-            industry_group: &[],
-            subindustry_group: &[],
+            adj_factor: &ColumnBuffer::contiguous(vec![], 2),
+            sector_group: &ColumnBuffer::contiguous(vec![], 2),
+            industry_group: &ColumnBuffer::contiguous(vec![], 2),
+            subindustry_group: &ColumnBuffer::contiguous(vec![], 2),
         };
         let mut pool = Pool::default();
         let args = [input];
         let first = execute_call(Op::Neg, &args, ValueType::Number, (2, 2), &cross, &mut pool);
-        let address = first.numbers().as_ptr();
+        let address = first.numbers().row(0, 2).as_ptr();
         pool.recycle(first);
         let next = execute_call(Op::Abs, &args, ValueType::Number, (2, 2), &cross, &mut pool);
-        assert_eq!(address, next.numbers().as_ptr());
-        let data = Data::Boolean(Cow::Borrowed(&[BoolVal::Missing, BoolVal::False]));
+        assert_eq!(address, next.numbers().row(0, 2).as_ptr());
+        let data = Data::Boolean(Values::Owned(vec![BoolVal::Missing, BoolVal::False]));
         let args = [Input {
             ty: ExprType {
                 shape: Shape::Panel,
@@ -510,17 +548,17 @@ mod tests {
             cols: 2,
         }];
         let first = execute_call(Op::Not, &args, ValueType::Bool, (2, 2), &cross, &mut pool);
-        let Data::Boolean(v) = &first else {
+        let Data::Boolean(Values::Owned(v)) = &first else {
             unreachable!()
         };
         let address = v.as_ptr();
         pool.recycle(first);
-        let Data::Boolean(next) =
+        let Data::Boolean(Values::Owned(next)) =
             execute_call(Op::Not, &args, ValueType::Bool, (2, 2), &cross, &mut pool)
         else {
             unreachable!()
         };
         assert_eq!(address, next.as_ptr());
-        assert_eq!(next.as_ref(), [BoolVal::Missing, BoolVal::True]);
+        assert_eq!(next.as_slice(), [BoolVal::Missing, BoolVal::True]);
     }
 }

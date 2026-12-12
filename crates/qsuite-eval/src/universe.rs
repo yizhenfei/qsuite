@@ -140,21 +140,26 @@ impl<'a> EvalContext<'a> {
         let latest = *dates.last().unwrap();
         let end = c.end.unwrap_or(latest);
         let stop = dates.partition_point(|&date| date <= end);
+        use qsuite_factor::ColumnBuffer;
         let panel = MarketPanel {
             loaded: qsuite_factor::LoadedColumns {
-                numeric: [(qsuite_factor::BuiltinField::AdjClose, adj_close)].into(),
+                numeric: [(
+                    qsuite_factor::BuiltinField::AdjClose,
+                    ColumnBuffer::contiguous(adj_close, n),
+                )]
+                .into(),
                 ..Default::default()
             },
             eval_start_idx,
             dates: dates.clone(),
             securities,
             latest_trade_date: latest,
-            adj_factor: vec![1.0; cells],
-            sector_group: vec![MISSING_GROUP; cells],
-            industry_group: vec![MISSING_GROUP; cells],
-            subindustry_group: vec![MISSING_GROUP; cells],
-            risk_status,
-            trade_status: vec![Some(TradeStatus::Trading); cells],
+            adj_factor: ColumnBuffer::contiguous(vec![1.0; cells], n),
+            sector_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; cells], n),
+            industry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; cells], n),
+            subindustry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; cells], n),
+            risk_status: ColumnBuffer::contiguous(risk_status, n),
+            trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); cells], n),
         };
         let mode = c.mode().unwrap();
         let groups = match mode {

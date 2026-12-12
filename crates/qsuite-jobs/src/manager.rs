@@ -17,15 +17,11 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     path::Path,
-    process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::{Child, Command},
     sync::{Notify, watch},
     task::JoinSet,
     time::{Instant, sleep, sleep_until},
@@ -33,7 +29,8 @@ use tokio::{
 
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
-const CHILD_LOG_DRAIN_IDLE: Duration = Duration::from_millis(250);
+mod supervisor;
+use supervisor::{Event, WorkerSupervisor};
 
 #[derive(Clone)]
 pub struct JobManager {
@@ -43,6 +40,7 @@ pub struct JobManager {
 struct Inner {
     cfg: JobsConfig,
     store: Store,
+    scheduler: tokio::sync::Mutex<()>,
     wake: Notify,
     cancellation: watch::Sender<()>,
     sync_lock: Mutex<()>,
@@ -74,7 +72,7 @@ pub struct ServiceStatus {
     pub max_concurrent_jobs: usize,
     pub running_jobs: u64,
     pub pending_maintenance_events: u64,
-    pub qfactor_available: bool,
+    pub qworker_available: bool,
 }
 
 #[derive(Deserialize)]
@@ -113,7 +111,7 @@ struct RoundProgress {
 }
 
 struct WaveExit {
-    status: ExitStatus,
+    code: i32,
     interrupted: bool,
 }
 
@@ -141,8 +139,7 @@ fn validate_effort(llm: &toml::Table, model: &crate::LlmModelRecord) -> Result<(
 
 struct WaveCommand {
     api_model: String,
-    args: Vec<OsString>,
-    log_args: Vec<OsString>,
+    command: serde_json::Value,
     secrets: Vec<String>,
 }
 
@@ -189,6 +186,7 @@ impl JobManager {
             inner: Arc::new(Inner {
                 cfg,
                 store,
+                scheduler: tokio::sync::Mutex::new(()),
                 wake: Notify::new(),
                 cancellation: watch::channel(()).0,
                 sync_lock: Mutex::new(()),
@@ -275,7 +273,7 @@ impl JobManager {
             job_counts,
             max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
             pending_maintenance_events: self.store().pending_count()?,
-            qfactor_available: executable_available(&self.inner.cfg.qfactor_bin),
+            qworker_available: executable_available(&self.inner.cfg.qworker_bin),
         })
     }
 
@@ -379,6 +377,13 @@ impl JobManager {
     }
 
     pub async fn run_scheduler(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+        let _guard = self
+            .inner
+            .scheduler
+            .try_lock()
+            .map_err(|_| JobsError::Conflict("scheduler already running".into()))?;
+        let (supervisor, worker) =
+            WorkerSupervisor::launch(self.inner.cfg.clone(), shutdown.clone());
         let mut tasks = JoinSet::new();
         let result = loop {
             if shutting_down(&shutdown) {
@@ -389,7 +394,9 @@ impl JobManager {
                     Ok(Some(job)) => {
                         let manager = self.clone();
                         let shutdown = shutdown.clone();
-                        tasks.spawn(async move { manager.run_job(job, shutdown).await });
+                        let supervisor = supervisor.clone();
+                        tasks
+                            .spawn(async move { manager.run_job(job, shutdown, supervisor).await });
                     }
                     Ok(None) => break,
                     Err(error) => {
@@ -408,12 +415,19 @@ impl JobManager {
         while let Some(result) = tasks.join_next().await {
             report_task(result);
         }
+        drop(supervisor);
+        let _ = worker.await;
         result
     }
 
-    async fn run_job(&self, claimed: Job, shutdown: watch::Receiver<bool>) {
+    async fn run_job(
+        &self,
+        claimed: Job,
+        shutdown: watch::Receiver<bool>,
+        supervisor: WorkerSupervisor,
+    ) {
         let id = claimed.id;
-        if let Err(error) = self.run_job_inner(claimed, shutdown).await {
+        if let Err(error) = self.run_job_inner(claimed, shutdown, supervisor).await {
             eprintln!("qsuited job {id}: {error}");
             if let Err(store_error) = self.stop_job(id, Some(error.to_string())).await {
                 eprintln!("qsuited could not update job {id}: {store_error}");
@@ -421,7 +435,12 @@ impl JobManager {
         }
     }
 
-    async fn run_job_inner(&self, claimed: Job, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    async fn run_job_inner(
+        &self,
+        claimed: Job,
+        mut shutdown: watch::Receiver<bool>,
+        supervisor: WorkerSupervisor,
+    ) -> Result<()> {
         let mut cancellation = self.inner.cancellation.subscribe();
         let id = claimed.id;
         let log = RollingLog::new(claimed.log_path, self.inner.cfg.storage.job_log_max_bytes);
@@ -438,30 +457,34 @@ impl JobManager {
                 self.blocking(move |manager| manager.wave_command(&job))
                     .await?
             };
-            let line = wave.scrub(format!(
-                "[qsuited] {:?} {:?}\n",
-                self.inner.cfg.qfactor_bin, wave.log_args
-            ));
-            log.write(line).await?;
+            write_child_log(
+                &log,
+                &wave,
+                &format!(
+                    "[qsuited] qworker model={} resume_run_id={} api_key=***",
+                    wave.api_model, wave.command["resume_run_id"]
+                ),
+            )
+            .await?;
             let exit = self
-                .run_wave(&job, &wave, &log, shutdown.clone(), cancellation.clone())
+                .run_wave(&job, &wave, &log, &supervisor, cancellation.clone())
                 .await?;
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
                 return self.stop_job(id, None).await;
             }
-            if exit.status.success() && !exit.interrupted {
+            if exit.code == 0 && !exit.interrupted {
                 self.blocking(move |manager| manager.store().complete_wave(id))
                     .await?;
             }
             if shutting_down(&shutdown) {
                 return Ok(());
             }
-            if exit.status.success() {
+            if exit.code == 0 {
                 continue;
             }
-            let message = format!("qfactor exited with {}", exit.status);
-            if matches!(exit.status.code(), Some(1 | 2)) {
+            let message = format!("qworker task exit status: {}", exit.code);
+            if matches!(exit.code, 1 | 2) {
                 return self.stop_job(id, Some(message)).await;
             }
             let failures = {
@@ -518,34 +541,17 @@ impl JobManager {
                 provider.id
             ))
         })?;
-        let config_path = self.layout().config_path.as_ref().ok_or_else(|| {
-            JobsError::Invalid("a QSuite configuration file is required to launch qfactor".into())
-        })?;
-        let mut args = vec![
-            "--config".into(),
-            config_path.clone().into_os_string(),
-            "mine".into(),
-            "--mine-config".into(),
-            job.config_toml_path.clone().into_os_string(),
-            "--model".into(),
-            model.api_model.clone().into(),
-            "--endpoint".into(),
-            provider.endpoint.clone().into(),
-            "--json".into(),
-            "--progress-json".into(),
-        ];
-        if let Some(run_id) = job.current_run_id {
-            args.extend(["--resume".into(), run_id.to_string().into()]);
+        if self.layout().config_path.is_none() {
+            return Err(JobsError::Invalid(
+                "a QSuite configuration file is required to launch qworker".into(),
+            ));
         }
-        if !model.supports_temperature {
-            args.push("--no-temperature".into());
-        }
-        if !model.supports_json_object {
-            args.push("--no-json-object".into());
-        }
-        let mut log_args = args.clone();
-        args.extend(["--api-key".into(), cli_key.into()]);
-        log_args.extend(["--api-key".into(), "***".into()]);
+        let command = serde_json::json!({
+            "cmd":"start_mining_wave","job_id":job.id,"mine_config":job.config_toml_path,
+            "model":model.api_model,"endpoint":provider.endpoint,"api_key":cli_key,
+            "resume_run_id":job.current_run_id,"supports_temperature":model.supports_temperature,
+            "supports_json_object":model.supports_json_object,
+        });
         let mut secrets: Vec<_> = keys
             .values()
             .map(String::as_str)
@@ -553,12 +559,20 @@ impl JobManager {
             .filter(|key| !key.trim().is_empty())
             .map(str::to_owned)
             .collect();
+        let escaped: Vec<_> = secrets
+            .iter()
+            .filter_map(|key| {
+                let encoded = serde_json::to_string(key).ok()?;
+                let escaped = &encoded[1..encoded.len() - 1];
+                (escaped != key).then(|| escaped.to_owned())
+            })
+            .collect();
+        secrets.extend(escaped);
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         secrets.dedup();
         Ok(WaveCommand {
             api_model: model.input.api_model,
-            args,
-            log_args,
+            command,
             secrets,
         })
     }
@@ -568,187 +582,80 @@ impl JobManager {
         job: &Job,
         wave: &WaveCommand,
         log: &RollingLog,
-        mut shutdown: watch::Receiver<bool>,
+        supervisor: &WorkerSupervisor,
         mut cancellation: watch::Receiver<()>,
     ) -> Result<WaveExit> {
-        let mut child = Command::new(&self.inner.cfg.qfactor_bin)
-            .args(&wave.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
         let start = Instant::now();
         let id = job.id;
-        let pid = child.id();
-        self.blocking(move |manager| manager.store().set_pid(id, pid))
-            .await?;
-        let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut bytes = Vec::new();
-        let mut stdout_bytes = Vec::new();
-        let mut stderr_open = true;
-        let mut stdout_open = true;
-        let mut exited: Option<(ExitStatus, Instant)> = None;
-        let mut deadline = None;
-        let mut failure = None;
-        let mut signalled = false;
-        let progress: Result<WaveExit> = async {
-            if self.execution_state(id).await?.stop_reason.is_some() {
-                deadline = Some(self.signal_child(&mut child).await);
-                signalled = true;
+        let (task_id, mut events) = supervisor.start(wave.command.clone());
+        let result: Result<WaveExit> = async {
+            let mut cancelled = self.execution_state(id).await?.stop_reason.is_some();
+            if cancelled {
+                supervisor.cancel(task_id);
             }
+            let mut failure = None;
             loop {
-                if let Some((status, _)) = exited && !stderr_open && !stdout_open {
-                    return failure.take().map_or(Ok(WaveExit { status, interrupted: signalled }), Err);
-                }
-                tokio::select! {
-                    result = stderr.read_until(b'\n', &mut bytes), if stderr_open => {
-                        if result? == 0 {
-                            stderr_open = false;
-                            if bytes.is_empty() {
-                                continue;
+                let event = tokio::select! {
+                    change = cancellation.changed(), if !cancelled => {
+                        if change.is_err() || self.execution_state(id).await?.stop_reason.is_some() {
+                            supervisor.cancel(task_id);
+                            cancelled = true;
+                        }
+                        continue;
+                    }
+                    event = events.recv() => event,
+                };
+                match event {
+                    Some(Event::Started(pid)) => {
+                        self.blocking(move |manager| manager.store().set_pid(id, Some(pid))).await?;
+                    }
+                    Some(Event::Log(line)) => write_child_log(log, wave, &line).await?,
+                    Some(Event::Progress(progress)) => {
+                        write_child_log(log, wave, &progress.to_string()).await?;
+                        if failure.is_some() {
+                            continue;
+                        }
+                        let ms = elapsed_active_ms(job, start, Instant::now());
+                        let stop = match self.on_progress(job, &wave.api_model, progress, ms).await {
+                            Ok(stop) => stop,
+                            Err(err) => {
+                                failure = Some(err);
+                                true
                             }
-                        }
-                        let text = String::from_utf8_lossy(&bytes);
-                        write_child_log(log, wave, &text).await?;
-                        let mut stop = false;
-                        if failure.is_none() {
-                            let at = exited.map(|(_, at)| at).unwrap_or_else(Instant::now);
-                            let active_ms = elapsed_active_ms(job, start, at);
-                            match self.on_progress(job,&wave.api_model, text.trim(), active_ms).await {
-                                Ok(requested) => stop = requested,
-                                Err(error) => failure = Some(error),
-                            }
-                        }
-                        bytes.clear();
-                        if exited.is_some() {
-                            deadline = Some(Instant::now() + CHILD_LOG_DRAIN_IDLE);
-                        }
-                        if (stop || failure.is_some()) && !signalled && exited.is_none() {
-                            deadline = Some(self.signal_child(&mut child).await);
-                            signalled = true;
+                        };
+                        if stop && !cancelled {
+                            supervisor.cancel(task_id);
+                            cancelled = true;
                         }
                     }
-                    result = stdout.read_until(b'\n', &mut stdout_bytes), if stdout_open => {
-                        if result? == 0 {
-                            stdout_open = false;
-                            if stdout_bytes.is_empty() {
-                                continue;
-                            }
-                        }
-                        write_child_log(log, wave, &String::from_utf8_lossy(&stdout_bytes)).await?;
-                        stdout_bytes.clear();
-                        if exited.is_some() {
-                            deadline = Some(Instant::now() + CHILD_LOG_DRAIN_IDLE);
-                        }
-                    }
-                    result = child.wait(), if exited.is_none() => {
-                        let status = result?;
-                        let at = Instant::now();
-                        exited = Some((status, at));
-                        deadline = Some(at + CHILD_LOG_DRAIN_IDLE);
-                    }
-                    _ = shutdown_requested(&mut shutdown), if !signalled && exited.is_none() => {
-                        let note = format!(
-                            "[qsuited] daemon shutting down; waiting up to {}s for current round to finish\n",
-                            self.inner.cfg.shutdown_grace_secs
-                        );
-                        write_child_log(log, wave, &note).await?;
-                        deadline = Some(self.drain_child(&mut child).await);
-                        signalled = true;
-                    }
-                    result = cancellation.changed(), if !signalled && exited.is_none() => {
-                        if result.is_err() || self.execution_state(id).await?.stop_reason.is_some() {
-                            deadline = Some(self.signal_child(&mut child).await);
-                            signalled = true;
-                        }
-                    }
-                    _ = wait_deadline(deadline), if deadline.is_some() => {
-                        if exited.is_some() {
-                            for pending in [&bytes, &stdout_bytes] {
-                                if !pending.is_empty() {
-                                    write_child_log(log, wave, &String::from_utf8_lossy(pending)).await?;
-                                }
-                            }
-                            stderr_open = false;
-                            stdout_open = false;
-                        } else {
-                            child.kill().await?;
-                        }
-                        deadline = None;
-                    }
+                    Some(Event::Finished(exit)) => return failure.map_or(Ok(exit), Err),
+                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true }), Err),
                 }
             }
         }.await;
-        if progress.is_err() && exited.is_none() {
-            self.terminate_child(&mut child).await;
+        if result.is_err() {
+            supervisor.cancel(task_id);
         }
-        let active_ms = elapsed_active_ms(
-            job,
-            start,
-            exited.map(|(_, at)| at).unwrap_or_else(Instant::now),
-        );
+        let active_ms = elapsed_active_ms(job, start, Instant::now());
         self.blocking(move |manager| manager.store().finish_child(id, active_ms))
             .await?;
-        progress
-    }
-
-    async fn signal_child_with(&self, child: &mut Child, signal: &str, grace_secs: u64) -> Instant {
-        if let Some(pid) = child.id() {
-            let _ = Command::new("/bin/kill")
-                .args([signal, &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-        Instant::now() + Duration::from_secs(grace_secs)
-    }
-
-    async fn signal_child(&self, child: &mut Child) -> Instant {
-        self.signal_child_with(child, "-TERM", self.inner.cfg.cancel_grace_secs)
-            .await
-    }
-
-    async fn drain_child(&self, child: &mut Child) -> Instant {
-        self.signal_child_with(child, "-USR1", self.inner.cfg.shutdown_grace_secs)
-            .await
-    }
-
-    async fn terminate_child(&self, child: &mut Child) {
-        let deadline = self.signal_child(child).await;
-        if !matches!(
-            tokio::time::timeout_at(deadline, child.wait()).await,
-            Ok(Ok(_))
-        ) {
-            let _ = child.kill().await;
-        }
+        result
     }
 
     async fn on_progress(
         &self,
         job: &Job,
         api_model: &str,
-        text: &str,
+        value: serde_json::Value,
         active_ms: u64,
     ) -> Result<bool> {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-            return Ok(false);
-        };
-        if !matches!(
-            value.get("event").and_then(serde_json::Value::as_str),
-            Some("run_started" | "round_completed")
-        ) {
-            return Ok(false);
-        }
         match serde_json::from_value(value)
-            .map_err(|_| JobsError::Invalid("invalid qfactor progress event".into()))?
+            .map_err(|_| JobsError::Invalid("invalid qworker progress event".into()))?
         {
             Progress::RunStarted { run_id, model } => {
                 if model.is_some_and(|model| model != api_model) {
                     return Err(JobsError::Invalid(
-                        "qfactor reported an unexpected model".into(),
+                        "qworker reported an unexpected model".into(),
                     ));
                 }
                 let id = job.id;
@@ -889,6 +796,15 @@ impl JobManager {
                     .into_values()
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>();
+                let escaped: Vec<_> = secrets
+                    .iter()
+                    .filter_map(|key| {
+                        let encoded = serde_json::to_string(key).ok()?;
+                        let escaped = &encoded[1..encoded.len() - 1];
+                        (escaped != key).then(|| escaped.to_owned())
+                    })
+                    .collect();
+                secrets.extend(escaped);
                 secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
                 for key in secrets {
                     message = message.replace(&key, "***");

@@ -863,18 +863,23 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
     let original = "[params]\nwin = 1\n[steps]\noutput = '-ts_ret(close, win)'";
+    let shared = Arc::new(qsuite_data_engine::SharedDataEngine::new(data));
+    let pool = qsuite_eval::ComputePool::new(2);
+    let write_lock = std::sync::Mutex::new(());
     for enabled in [true, false] {
         let store = FactorStore::new(tmp.0.join(format!("probe-{enabled}.db")));
         let raw = format!("{CONFIG}\n[window_probe]\nenabled = {enabled}\ngrid = [3, 1, 2, 2]\n")
             .replace("auto_flip_sign = false", "auto_flip_sign = true")
             .replace("min_fitness = -100.0", "min_fitness = 100.0");
         let mut miner = MineOrchestrator::new(
-            qsuite_data_engine::DataEngine::new(data.clone()),
+            shared.new_session(),
             &store,
             MineConfig::parse_toml(&raw).unwrap(),
             raw,
             Arc::new(AtomicBool::new(false)),
-        );
+        )
+        .with_compute_pool(&pool)
+        .with_store_write_lock(&write_lock);
         let provider = MockProvider::new([
             json!({"candidates":[candidate(original,&[])]}),
             json!({"candidates":[]}),

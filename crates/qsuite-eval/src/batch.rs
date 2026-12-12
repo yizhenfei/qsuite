@@ -1,6 +1,13 @@
-use std::sync::{
-    Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::VecDeque,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 pub fn evaluate_batch<T: Send, U: Send>(
@@ -40,6 +47,148 @@ pub fn evaluate_batch<T: Send, U: Send>(
     results.into_iter().map(|(_, result)| result).collect()
 }
 
+pub fn default_compute_threads() -> usize {
+    thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2)
+        .saturating_sub(1)
+        .max(1)
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct BatchPoolStats {
+    pub active_workers: usize,
+    pub wall_ms: u64,
+    pub worker_busy_sum_ms: u64,
+    pub tail_idle_ms: u64,
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+#[derive(Default)]
+struct Queue {
+    batches: VecDeque<VecDeque<Work>>,
+    closing: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+}
+
+impl Shared {
+    fn next(&self) -> Option<Work> {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            if let Some(mut batch) = queue.batches.pop_front() {
+                let item = batch.pop_front();
+                if !batch.is_empty() {
+                    queue.batches.push_back(batch);
+                }
+                return item;
+            }
+            if queue.closing {
+                return None;
+            }
+            queue = self.ready.wait(queue).unwrap();
+        }
+    }
+}
+
+pub struct ComputePool {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ComputePool {
+    pub fn new(threads: usize) -> Self {
+        assert!(threads > 0);
+        let mut pool = Self {
+            shared: Arc::default(),
+            workers: Vec::with_capacity(threads),
+        };
+        for _ in 0..threads {
+            let shared = pool.shared.clone();
+            pool.workers.push(thread::spawn(move || {
+                while let Some(item) = shared.next() {
+                    let _ = catch_unwind(AssertUnwindSafe(item));
+                }
+            }));
+        }
+        pool
+    }
+    pub fn num_threads(&self) -> usize {
+        self.workers.len()
+    }
+
+    pub fn evaluate<T: Send + 'static, U: Send + 'static>(
+        &self,
+        jobs: Vec<T>,
+        evaluate: impl Fn(T) -> U + Send + Sync + 'static,
+    ) -> (Vec<U>, BatchPoolStats) {
+        let count = jobs.len();
+        if count == 0 {
+            return (vec![], BatchPoolStats::default());
+        }
+        let evaluate = Arc::new(evaluate);
+        let (tx, rx) = mpsc::channel();
+        let batch = jobs
+            .into_iter()
+            .enumerate()
+            .map(|(index, job)| {
+                let tx = tx.clone();
+                let evaluate = evaluate.clone();
+                Box::new(move || {
+                    let start = Instant::now();
+                    let result = catch_unwind(AssertUnwindSafe(move || evaluate(job)));
+                    let _ = tx.send((index, result, start.elapsed()));
+                }) as Work
+            })
+            .collect();
+        drop(tx);
+        drop(evaluate);
+        let start = Instant::now();
+        self.shared.queue.lock().unwrap().batches.push_back(batch);
+        self.shared.ready.notify_all();
+        let mut busy = Duration::ZERO;
+        let mut results = Vec::with_capacity(count);
+        for (index, result, elapsed) in rx {
+            busy += elapsed;
+            results.push((index, result));
+        }
+        assert_eq!(results.len(), count);
+        let wall_ms = start.elapsed().as_millis() as u64;
+        let worker_busy_sum_ms = busy.as_millis() as u64;
+        let active_workers = self.num_threads().min(count);
+        let tail_idle_ms = wall_ms
+            .saturating_mul(active_workers as u64)
+            .saturating_sub(worker_busy_sum_ms);
+        results.sort_unstable_by_key(|r| r.0);
+        let values = results
+            .into_iter()
+            .map(|(_, result)| result.unwrap_or_else(|p| resume_unwind(p)))
+            .collect();
+        (
+            values,
+            BatchPoolStats {
+                active_workers,
+                wall_ms,
+                worker_busy_sum_ms,
+                tail_idle_ms,
+            },
+        )
+    }
+}
+
+impl Drop for ComputePool {
+    fn drop(&mut self) {
+        self.shared.queue.lock().unwrap().closing = true;
+        self.shared.ready.notify_all();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
 #[cfg(test)]
 mod batch_tests {
     use super::*;
@@ -60,5 +209,76 @@ mod batch_tests {
             );
             assert!((1..=max_concurrency).contains(&threads.into_inner().unwrap().len()));
         }
+    }
+
+    #[test]
+    fn shared_pool_is_bounded_and_survives_a_panicking_batch() {
+        let pool = ComputePool::new(2);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (threads, stats) = pool.evaluate(vec![1, 2, 3], move |n| {
+            if n < 3 {
+                barrier.wait();
+            }
+            thread::current().id()
+        });
+        let ids: HashSet<_> = threads.into_iter().collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(stats.active_workers, 2);
+        assert_eq!(
+            stats.tail_idle_ms,
+            stats
+                .wall_ms
+                .saturating_mul(2)
+                .saturating_sub(stats.worker_busy_sum_ms)
+        );
+        thread::scope(|scope| {
+            let failed = scope.spawn(|| pool.evaluate(vec![0, 1], |i| assert_ne!(i, 0)));
+            let (values, _) = pool.evaluate((0..32).collect(), |i| (i, thread::current().id()));
+            assert!(failed.join().is_err());
+            for (i, (value, id)) in values.into_iter().enumerate() {
+                assert_eq!(value, i);
+                assert!(ids.contains(&id));
+            }
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (after, _) = pool.evaluate(vec![1, 2], move |_| {
+            barrier.wait();
+            thread::current().id()
+        });
+        assert_eq!(after.into_iter().collect::<HashSet<_>>(), ids);
+    }
+
+    #[test]
+    fn waiting_batches_take_turns_at_item_boundaries() {
+        let pool = ComputePool::new(1);
+        let (started, wait) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let pool = &pool;
+            let first = tx.clone();
+            scope.spawn(move || {
+                pool.evaluate(vec![1, 2, 3, 4], move |item| {
+                    if item == 1 {
+                        started.send(()).unwrap();
+                        gate.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                    first.send(item).unwrap();
+                })
+            });
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            scope.spawn(move || pool.evaluate(vec![5, 6], move |item| tx.send(item).unwrap()));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pool.shared.queue.lock().unwrap().batches.len() != 2 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            release.send(()).unwrap();
+        });
+        assert_eq!(rx.into_iter().collect::<Vec<_>>(), [1, 2, 5, 3, 6, 4]);
     }
 }

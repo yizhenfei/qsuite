@@ -1,17 +1,24 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use crate::{BoolVal, Op};
 
-pub(crate) fn sma_panel(input: &[f64], width: usize, n: usize, m: usize, out: &mut [f64]) {
-    if width == 0 || input.is_empty() {
+pub(crate) fn sma_panel<'a>(
+    input: impl Fn(usize) -> &'a [f64],
+    width: usize,
+    n: usize,
+    m: usize,
+    out: &mut [f64],
+) {
+    if width == 0 || out.is_empty() {
         return;
     }
-    let rows = input.len() / width;
+    let rows = out.len() / width;
     let alpha = m as f64 / n as f64;
     let mut state = vec![f64::NAN; width];
     for t in 0..rows {
         let base = t * width;
+        let row = input(t);
         for i in 0..width {
-            let v = input[base + i];
+            let v = row[i];
             if !v.is_finite() {
                 out[base + i] = f64::NAN;
             } else if m == n || !state[i].is_finite() {
@@ -206,7 +213,7 @@ mod tests {
             100.,
         ];
         let mut out = [0.; 10];
-        sma_panel(&x, 2, 2, 1, &mut out);
+        sma_panel(|t| &x[t * 2..], 2, 2, 1, &mut out);
         let expected = [
             f64::NAN,
             100.,
@@ -232,11 +239,11 @@ mod tests {
     fn sma_preserves_constants_and_full_weight_samples_exactly() {
         let constant = [0.1; 4];
         let mut out = [0.; 4];
-        sma_panel(&constant, 1, 3, 1, &mut out);
+        sma_panel(|t| &constant[t..], 1, 3, 1, &mut out);
         assert_eq!(out, constant);
 
         let x = [1e20, 1., -1e20, 2.];
-        sma_panel(&x, 1, 5, 5, &mut out);
+        sma_panel(|t| &x[t..], 1, 5, 5, &mut out);
         assert_eq!(out, x);
     }
 

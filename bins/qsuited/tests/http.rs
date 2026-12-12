@@ -25,9 +25,9 @@ use tower::ServiceExt as _;
 
 fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("qfactor");
+    let binary = dir.path().join("qworker");
     if let Some(script) = script {
-        fs::write(&binary, format!("#!/bin/sh\nset -eu\n{script}\n")).unwrap();
+        fs::write(&binary, format!("#!/usr/bin/env python3\n{script}\n")).unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let configuration = dir.path().join("qsuited.toml");
@@ -38,7 +38,7 @@ fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
     .unwrap();
     let layout = config::resolve(Some(configuration)).unwrap();
     let manager = JobManager::new(JobsConfig {
-        qfactor_bin: binary,
+        qworker_bin: binary,
         cancel_grace_secs: 1,
         ..JobsConfig::new(layout)
     })
@@ -331,10 +331,20 @@ async fn submit(router: &Router) -> i64 {
 async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
     let (_dir, manager, router) = fixture(Some(
         r#"
-        trap 'echo stopped-via-term >&2; exit 0' TERM
-        printf '%s\n' '{"event":"run_started","run_id":100,"model":"deepseek-flash"}' >&2
-        printf '%s\n' '{"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":4,"accepted":1,"quality_failed":2,"too_correlated":1,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}}' >&2
-        while :; do /bin/sleep 0.02; done
+import json, os, sys
+print(json.dumps(dict(event="worker_ready",pid=os.getpid(),compute_threads=1)),flush=True)
+for line in sys.stdin:
+    cmd=json.loads(line)
+    if cmd["cmd"]=="drain":
+        break
+    def emit(event,**data):
+        print(json.dumps(dict(event=event,task_id=cmd["task_id"],**data)),flush=True)
+    if cmd["cmd"]=="cancel_task":
+        emit("task_log",line="stopped-via-cancel")
+        emit("task_finished",exit_code=0,interrupted=True,error=None,stop_reason="stop_requested")
+    else:
+        emit("task_progress",progress={"event":"run_started","run_id":100,"model":"deepseek-flash"})
+        emit("task_progress",progress={"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":4,"accepted":1,"quality_failed":2,"too_correlated":1,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}})
     "#,
     ));
     assert_eq!(get(&router, "/api/health").await, json!({"status":"ok"}));
@@ -401,7 +411,8 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
     let status = get(&router, "/api/status").await;
     assert_eq!(status["running_jobs"], 1);
     assert_eq!(status["job_counts"]["cancelled"], 1);
-    assert_eq!(status["qfactor_available"], true);
+    assert_eq!(status["qworker_available"], true);
+    assert_eq!(status["max_concurrent_jobs"], 5);
     let log_url = format!("/api/jobs/{first}/logs");
     let head = get(&router, &format!("{log_url}?offset=0&limit=20")).await;
     assert_eq!(head["next_offset"], 20);
@@ -435,7 +446,7 @@ async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
         log["content"]
             .as_str()
             .unwrap()
-            .contains("stopped-via-term")
+            .contains("stopped-via-cancel")
     );
     let error = api(
         &router,

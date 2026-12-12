@@ -19,7 +19,7 @@ struct Capabilities {
     data_store: DataStoreReport,
     factor_dsl: FactorDsl,
     eval_options: EvalOptions,
-    commands: [&'static str; 9],
+    commands: [&'static str; 8],
 }
 
 #[derive(Serialize)]
@@ -380,7 +380,6 @@ pub(super) fn write(
             "status",
             "capabilities",
             "dedup",
-            "mine",
         ],
     };
     if json {

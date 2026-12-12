@@ -125,12 +125,12 @@ struct AuditPair {
     rhs: Match,
 }
 
-const WORKERS: usize = 4;
 struct Candidate {
     panel: NeutralizedPanel,
     fp: FactorFingerprint,
 }
 struct Session {
+    workers: usize,
     warmup: usize,
     fingerprints: BTreeMap<i64, FactorFingerprint>,
     eval_config: EvalConfig,
@@ -141,6 +141,7 @@ struct Session {
 
 pub(super) fn run(
     args: DedupArgs,
+    worker: qsuite_storage::config::WorkerConfig,
     store: &FactorStore,
     data: &mut DataEngine,
     stdin: &mut dyn Read,
@@ -215,6 +216,9 @@ pub(super) fn run(
             .collect()
     };
     let mut session = Session {
+        workers: worker
+            .compute_threads
+            .unwrap_or_else(qsuite_eval::default_compute_threads),
         warmup,
         eval_config,
         fp_config,
@@ -317,7 +321,7 @@ impl Session {
             return Ok((0, None));
         }
         let ctx = self.prepare(data, missing.iter().map(|(_, spec)| *spec).chain(candidate))?;
-        let computed = evaluate_batch(missing, WORKERS, |(id, spec)| {
+        let computed = evaluate_batch(missing, self.workers, |(id, spec)| {
             ctx.extract_fingerprint(spec, &self.eval_config, &self.fp_config)
                 .map(|fp| (*id, fp))
         })
@@ -363,7 +367,7 @@ impl Session {
         let mut matches = Vec::<Match>::with_capacity(coarse.len());
         if !coarse.is_empty() {
             let ctx = self.prepare(data, coarse.iter().map(|hit| &self.specs[&hit.id]))?;
-            matches = evaluate_batch(coarse.iter().collect(), WORKERS, |hit| {
+            matches = evaluate_batch(coarse.iter().collect(), self.workers, |hit| {
                 let other =
                     ctx.extract_neutralized_panel(&self.specs[&hit.id], &self.eval_config)?;
                 exact_rank_corr(hit.id, &panel, &other).map(Match::from)
@@ -407,8 +411,8 @@ impl Session {
         for &lhs in edges.values().flatten() {
             *remaining.entry(lhs).or_insert(0usize) += 1;
         }
-        for chunk in ids.into_iter().collect::<Vec<_>>().chunks(WORKERS) {
-            let batch = evaluate_batch(chunk.to_vec(), WORKERS, |id| {
+        for chunk in ids.into_iter().collect::<Vec<_>>().chunks(self.workers) {
+            let batch = evaluate_batch(chunk.to_vec(), self.workers, |id| {
                 ctx.extract_neutralized_panel(&self.specs[&id], &self.eval_config)
                     .map(|p| (id, p))
             });

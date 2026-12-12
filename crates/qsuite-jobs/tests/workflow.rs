@@ -29,26 +29,49 @@ const CONFIG: &str = "[llm]\nmodel = 'other-model'\napi_key = 'inline-test-secre
 const CLI_KEY: &str = "cli-test-secret";
 const JOB_TIMEOUT: Duration = Duration::from_secs(15);
 
-const SCRIPT: &str = r#"#!/bin/sh
-set -eu
-cd "${0%/*}"
-start_run() {
-    run_id=$1
-    printf '{"event":"run_started","run_id":%s,"model":"deepseek-flash","timestamp":"2026-12-12T07:00:00Z"}\n' "$run_id" >&2
-}
-round() {
-    printf '{"event":"round_completed","run_id":%s,"round_no":%s,"timestamp":"2026-12-12T07:00:00Z","generated":2,"accepted":%s,"quality_failed":1,"input_cache_hit_tokens":0,"input_cache_miss_tokens":0,"output_tokens":%s,"timing":{"total_ms":10}}\n' "$run_id" "$1" "$2" "$3" >&2
-}
-wait_for_term() {
-    while :; do /bin/sleep 0.02; done
-}
-trap 'printf "graceful TERM\n" >&2; exit 0' TERM
+const SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+os.chdir(Path(__file__).parent)
+def emit(event, **data):
+    print(json.dumps(dict(event=event, task_id=task, **data)), flush=True)
+def log(line):
+    emit("task_log", line=line)
+def start_run(run):
+    global run_id
+    run_id=run
+    emit("task_progress",progress=dict(event="run_started",run_id=run,model="deepseek-flash"))
+def round(n,accepted,tokens,date="2026-12-12T07:00:00Z"):
+    emit("task_progress",progress=dict(event="round_completed",run_id=run_id,round_no=n,
+        timestamp=date,generated=2,accepted=accepted,quality_failed=1,input_cache_hit_tokens=0,
+        input_cache_miss_tokens=0,output_tokens=tokens,timing={"total_ms":10}))
+def finish(code=0,interrupted=False):
+    emit("task_finished",exit_code=code,interrupted=interrupted,stop_reason=None,error=None)
+print(json.dumps(dict(event="worker_ready", pid=os.getpid(), compute_threads=1)),flush=True)
+for line in sys.stdin:
+    cmd=json.loads(line)
+    if cmd["cmd"]=="drain":
+        break
+    task=cmd["task_id"]
+    if cmd["cmd"]=="cancel_task":
+        if not ignore:
+            log("graceful cancel")
+            log("stdout-final")
+            finish(interrupted=True)
+        continue
+    assert cmd["cmd"]=="start_mining_wave"
+    ignore=False
+    resume=cmd["resume_run_id"]
 "#;
 
 fn fixture(script: &str) -> (TempDir, JobsConfig) {
     let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("qfactor");
-    fs::write(&binary, format!("{SCRIPT}\n{script}\n")).unwrap();
+    let binary = dir.path().join("qworker");
+    fs::write(
+        &binary,
+        format!("{SCRIPT}\n    {}\n", script.trim().replace('\n', "\n    ")),
+    )
+    .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("qsuited.toml");
     fs::write(
@@ -58,7 +81,7 @@ fn fixture(script: &str) -> (TempDir, JobsConfig) {
     .unwrap();
     let layout = config::resolve(Some(path)).unwrap();
     let config = JobsConfig {
-        qfactor_bin: binary,
+        qworker_bin: binary,
         cancel_grace_secs: 1,
 
         ..JobsConfig::new(layout)
@@ -131,7 +154,7 @@ async fn terminal(manager: &JobManager, id: i64) -> Job {
 
 #[test]
 fn file_submissions_keep_an_independent_config_snapshot() {
-    let (dir, config) = fixture("exit 1");
+    let (dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config).unwrap();
     let source = dir.path().join("source.toml");
     fs::write(&source, CONFIG).unwrap();
@@ -158,7 +181,7 @@ fn file_submissions_keep_an_independent_config_snapshot() {
 
 #[test]
 fn submission_reuses_job_id_with_an_orphan_snapshot() {
-    let (_dir, config) = fixture("exit 1");
+    let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config).unwrap();
     let job_dir = manager.layout().job_dir(1);
     let snapshot_path = manager.layout().job_config_path(1);
@@ -178,7 +201,7 @@ fn submission_reuses_job_id_with_an_orphan_snapshot() {
 
 #[test]
 fn failed_submission_commit_removes_its_job_directory() {
-    let (_dir, config) = fixture("exit 1");
+    let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config).unwrap();
     let db = Connection::open(manager.layout().db_path()).unwrap();
     db.execute_batch(
@@ -238,7 +261,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
 
     for (jobs_first, backtest_first) in [(true, false), (true, true), (false, false), (false, true)]
     {
-        let (_dir, config) = fixture("exit 1");
+        let (_dir, config) = fixture("finish(1)");
         let db_path = config.layout.db_path();
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
         let backtests = backtest_first.then(|| BacktestStore::open(&db_path).unwrap());
@@ -318,13 +341,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
 #[tokio::test]
 async fn active_job_rolls_stdout_and_stderr_into_one_offset_stream() {
     let (_dir, mut config) = fixture(
-        r#"
-        trap 'printf "graceful TERM\n" >&2; printf "stdout-final"; exit 0' TERM
-        printf '%s\n' 'stdout-unique-marker' '多字节输出' 'stdout-line-that-is-longer-than-the-roll-limit'
-        printf '%s\n' 'stderr-unique-marker' >&2
-        start_run 101
-        wait_for_term
-    "#,
+        r#"log("stdout-unique-marker")
+log("多字节输出")
+log("stdout-line-that-is-longer-than-the-roll-limit")
+log("stderr-unique-marker")
+start_run(101)"#,
     );
     config.storage.job_log_max_bytes = 31;
     let manager = JobManager::new(config).unwrap();
@@ -372,7 +393,7 @@ async fn active_job_rolls_stdout_and_stderr_into_one_offset_stream() {
         .read_logs(job.id, live.next_offset, 4096)
         .await
         .unwrap();
-    assert!(tail.content.contains("graceful TERM"));
+    assert!(tail.content.contains("graceful cancel"));
     assert!(tail.content.contains("stdout-final\n"));
     assert!(tail.eof);
     for entry in fs::read_dir(job.log_path.parent().unwrap()).unwrap() {
@@ -389,7 +410,7 @@ async fn active_job_rolls_stdout_and_stderr_into_one_offset_stream() {
 
 #[tokio::test]
 async fn terminal_log_maintenance_retains_before_compression_and_serializes_callers() {
-    let (_dir, config) = fixture("exit 1");
+    let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config.clone()).unwrap();
     let old = submit(&manager, 3600, None);
     let broken = submit(&manager, 3600, None);
@@ -515,7 +536,7 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
 
 #[test]
 fn storage_alert_migration_preserves_pricing_and_deduplicates_pending_alerts() {
-    let (_dir, config) = fixture("exit 1");
+    let (_dir, config) = fixture("finish(1)");
     config.layout.ensure_dirs().unwrap();
     let mut db = Connection::open(config.layout.db_path()).unwrap();
     sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..1]).unwrap();
@@ -604,7 +625,7 @@ fn storage_alert_migration_preserves_pricing_and_deduplicates_pending_alerts() {
 
 #[tokio::test]
 async fn pricing_parser_setting_persists_without_credentials() {
-    let (_dir, config) = fixture("exit 1");
+    let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config.clone()).unwrap();
     manager
         .store()
@@ -633,8 +654,8 @@ async fn pricing_parser_setting_persists_without_credentials() {
 }
 
 #[tokio::test]
-async fn mining_job_requires_a_configuration_file_to_launch_qfactor() {
-    let (dir, mut config) = fixture("touch child-ran");
+async fn mining_job_requires_a_configuration_file_to_launch_qworker() {
+    let (dir, mut config) = fixture("Path('child-ran').touch()");
     config.layout.config_path = None;
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 3600, None);
@@ -645,7 +666,7 @@ async fn mining_job_requires_a_configuration_file_to_launch_qfactor() {
     assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(
         job.error_message.as_deref(),
-        Some("a QSuite configuration file is required to launch qfactor")
+        Some("a QSuite configuration file is required to launch qworker")
     );
     assert!(!dir.path().join("child-ran").exists());
 }
@@ -653,34 +674,23 @@ async fn mining_job_requires_a_configuration_file_to_launch_qfactor() {
 #[tokio::test]
 async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
     let (_dir, config) = fixture(
-        r#"
-        [ "$1" = --config ]
-        [ "$2" = "${0%/*}/qsuited.toml" ]
-        grep -q "market_dir = 'shared'" "$2"
-        grep -q 'market_read_only = true' "$2"
-        [ -f "${2%/*}/home/db/qsuite.db" ]
-        [ "$3" = mine ]
-        shift 3
-        while [ "$#" -gt 0 ]; do
-            case "$1" in
-                --api-key) printf 'key: %s\n' "$2" >&2; shift ;;
-                --mine-config) echo other-secret-4567; grep 'api_key' "$2" >&2; shift ;;
-                --model) [ "$2" = deepseek-flash ]; shift ;;
-                --config|--db|--data-root|--state-dir|--resume) exit 1 ;;
-            esac
-            shift
-        done
-        if [ ! -f wave ]; then
-            : > wave
-            start_run 41
-            round 1 1 100000
-            round 2 1 100000
-            exit 0
-        fi
-        start_run 42
-        round 1 1 100000
-        wait_for_term
-    "#,
+        r#"assert sys.argv[1:]==["--config",str(Path(sys.argv[0]).parent/"qsuited.toml")]
+settings=Path(sys.argv[2]).read_text()
+assert "market_dir = 'shared'" in settings and "market_read_only = true" in settings
+assert Path("home/db/qsuite.db").is_file()
+assert cmd["model"]=="deepseek-flash" and resume is None
+log("key: "+cmd["api_key"])
+log("other-secret-4567")
+log(Path(cmd["mine_config"]).read_text())
+if not Path("wave").exists():
+    Path("wave").touch()
+    start_run(41)
+    round(1,1,100000)
+    round(2,1,100000)
+    finish()
+else:
+    start_run(42)
+    round(1,1,100000)"#,
     );
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 3600, Some(1));
@@ -709,8 +719,8 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
     assert_eq!(head.next_offset, 20);
     assert!(tail.eof);
     let log = head.content + &tail.content;
-    assert!(log.contains("graceful TERM"), "{log}");
-    assert!(log.contains("\"--api-key\", \"***\""));
+    assert!(log.contains("graceful cancel"), "{log}");
+    assert!(log.contains("api_key=***"));
     assert!(log.contains("key: ***"));
     assert!(log.contains("api_key = \"***\""));
     assert!(!log.contains("other-secret-4567"));
@@ -722,13 +732,10 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
 #[tokio::test]
 async fn marginal_window_excludes_early_factors_and_stops_after_warmup() {
     let (_dir, config) = fixture(
-        r#"
-        start_run 51
-        round 1 1 0
-        /bin/sleep 1.2
-        round 2 0 10
-        wait_for_term
-    "#,
+        r#"start_run(51)
+round(1,1,0)
+time.sleep(1.2)
+round(2,0,10)"#,
     );
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
@@ -745,7 +752,7 @@ async fn marginal_window_excludes_early_factors_and_stops_after_warmup() {
 
 #[tokio::test]
 async fn deterministic_exit_fails_without_retry() {
-    let (_dir, config) = fixture("exit 1");
+    let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
     let job = terminal(&manager, submit(&manager, 3600, None).id).await;
@@ -758,25 +765,16 @@ async fn deterministic_exit_fails_without_retry() {
 #[tokio::test]
 async fn transient_error_resumes_and_backoff_does_not_consume_active_time() {
     let (_dir, mut config) = fixture(
-        r#"
-        if [ ! -f retry ]; then
-            : > retry
-            start_run 61
-            round 1 1 100000
-            exit 3
-        fi
-        while [ "$#" -gt 0 ]; do
-            if [ "$1" = --resume ]; then
-                [ "$2" = 61 ]
-                start_run 61
-                round 1 1 100000
-                round 2 1 200000
-                wait_for_term
-            fi
-            shift
-        done
-        exit 1
-    "#,
+        r#"if not Path("retry").exists():
+    Path("retry").touch()
+    start_run(61)
+    round(1,1,100000)
+    finish(3)
+else:
+    assert resume==61
+    start_run(61)
+    round(1,1,100000)
+    round(2,1,200000)"#,
     );
     config.retry_backoff_secs = vec![2];
     let manager = JobManager::new(config).unwrap();
@@ -801,13 +799,13 @@ async fn transient_error_resumes_and_backoff_does_not_consume_active_time() {
     );
     let log = manager.read_logs(job.id, 0, 64_000).await.unwrap().content;
     assert!(log.contains("retrying in 2s"));
-    assert!(log.contains("\"--resume\", \"61\""));
+    assert!(log.contains("resume_run_id=61"));
     stop_scheduler(stop, worker).await;
 }
 
 #[tokio::test]
 async fn cancellation_interrupts_a_long_backoff() {
-    let (_dir, mut config) = fixture("exit 3");
+    let (_dir, mut config) = fixture("finish(3)");
     config.retry_backoff_secs = vec![600];
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
@@ -824,19 +822,10 @@ async fn cancellation_interrupts_a_long_backoff() {
 #[tokio::test]
 async fn restart_requeues_and_resumes_running_job() {
     let (_dir, config) = fixture(
-        r#"
-        while [ "$#" -gt 0 ]; do
-            if [ "$1" = --resume ]; then
-                [ "$2" = 99 ]
-                start_run 99
-                round 1 1 400000
-                wait_for_term
-            fi
-            shift
-        done
-        start_run 99
-        wait_for_term
-    "#,
+        r#"start_run(99)
+if resume is not None:
+    assert resume==99
+    round(1,1,400000)"#,
     );
     let manager = JobManager::new(config.clone()).unwrap();
     let (stop, worker) = scheduler(&manager);
@@ -860,13 +849,13 @@ async fn restart_requeues_and_resumes_running_job() {
     assert_eq!(job.status, JobStatus::Completed);
     let log = restarted.read_logs(id, 0, 64_000).await.unwrap().content;
     assert!(log.contains("Daemon restart: requeued"));
-    assert!(log.contains("\"--resume\", \"99\""));
+    assert!(log.contains("resume_run_id=99"));
     stop_scheduler(stop, worker).await;
 }
 
 #[tokio::test]
-async fn cancellation_falls_back_to_kill_when_term_is_ignored() {
-    let (_dir, mut config) = fixture("trap '' TERM\nstart_run 80\nwait_for_term");
+async fn cancellation_falls_back_to_kill_when_cancel_is_ignored() {
+    let (_dir, mut config) = fixture("ignore=True\nstart_run(80)");
     config.cancel_grace_secs = 0;
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
@@ -898,7 +887,7 @@ impl LlmProvider for MockProvider<'_> {
 
 #[test]
 fn pricing_checks_verify_supersede_approve_and_reject() {
-    let (_dir, config) = fixture("exit 1");
+    let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();
     let sources = store.list_sources().unwrap();
@@ -956,7 +945,7 @@ fn pricing_checks_verify_supersede_approve_and_reject() {
 
 #[test]
 fn approval_rolls_back_when_a_later_model_conflicts_and_seeding_is_one_time() {
-    let (_dir, config) = fixture("exit 1");
+    let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config.clone()).unwrap();
     let store = manager.store();
     let source = store
@@ -1015,13 +1004,11 @@ async fn each_round_uses_current_pricing_and_the_local_cn_calendar() {
     use qsuite_store::DataStore;
 
     let (dir, config) = fixture(
-        r#"
-        start_run 100
-        printf '%s\n' '{"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":1,"accepted":1,"input_cache_hit_tokens":0,"input_cache_miss_tokens":0,"output_tokens":1000000}' >&2
-        while [ ! -f proceed ]; do /bin/sleep 0.02; done
-        printf '%s\n' '{"event":"round_completed","run_id":100,"round_no":2,"timestamp":"2026-12-08T06:00:00Z","generated":1,"accepted":1,"input_cache_hit_tokens":0,"input_cache_miss_tokens":0,"output_tokens":1000000}' >&2
-        wait_for_term
-    "#,
+        r#"start_run(100)
+round(1,1,1000000,"2026-12-07T06:00:00Z")
+while not Path("proceed").exists():
+    time.sleep(0.02)
+round(2,1,1000000,"2026-12-08T06:00:00Z")"#,
     );
     let data = DataStore::new(config.layout.market_dir());
     let manager = JobManager::new(config).unwrap();
@@ -1059,15 +1046,10 @@ async fn each_round_uses_current_pricing_and_the_local_cn_calendar() {
 #[tokio::test]
 async fn provider_scoped_sync_and_wave_use_model_capabilities_and_rotated_key() {
     let (dir, config) = fixture(
-        r#"
-        case " $* " in *" --no-temperature "*) ;; *) exit 2 ;; esac
-        case " $* " in *" --no-json-object "*) ;; *) exit 3 ;; esac
-        case " $* " in *" --endpoint https://other.test/v1 "*) ;; *) exit 4 ;; esac
-        case " $* " in *" --api-key rotated-key "*) ;; *) exit 5 ;; esac
-        start_run 50
-        round 1 1 1000000
-        wait_for_term
-    "#,
+        r#"assert not cmd["supports_temperature"] and not cmd["supports_json_object"]
+assert cmd["endpoint"]=="https://other.test/v1" and cmd["api_key"]=="rotated-key"
+start_run(50)
+round(1,1,1000000)"#,
     );
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();

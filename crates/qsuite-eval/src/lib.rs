@@ -1,5 +1,5 @@
 mod batch;
-pub use batch::evaluate_batch;
+pub use batch::{BatchPoolStats, ComputePool, default_compute_threads, evaluate_batch};
 mod config;
 mod dedup;
 mod display_serde {

@@ -1,0 +1,360 @@
+use clap::Parser;
+use qsuite_data_engine::SharedDataEngine;
+use qsuite_eval::{ComputePool, default_compute_threads};
+use qsuite_factor_store::FactorStore;
+use qsuite_llm::{LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary};
+use qsuite_storage::{config, sqlite::SqliteConfig};
+use qsuite_store::DataStore;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    io::{self, BufRead, BufWriter, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Parser)]
+struct Args {
+    #[arg(long)]
+    config: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum Command {
+    StartMiningWave(Wave),
+    CancelTask { task_id: u64 },
+    Drain { grace_secs: u64 },
+}
+
+#[derive(Deserialize)]
+struct Wave {
+    task_id: u64,
+    job_id: i64,
+    mine_config: String,
+    model: String,
+    endpoint: String,
+    #[serde(default)]
+    api_key: String,
+    resume_run_id: Option<i64>,
+    supports_temperature: bool,
+    supports_json_object: bool,
+}
+
+struct Worker {
+    engine: Arc<SharedDataEngine>,
+    pool: Arc<ComputePool>,
+    db: PathBuf,
+    sqlite: SqliteConfig,
+    write_lock: Arc<Mutex<()>>,
+    out: Mutex<BufWriter<io::Stdout>>,
+}
+
+#[derive(Default)]
+struct Control {
+    stop: Arc<AtomicBool>,
+    drain: Arc<AtomicBool>,
+    abort: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Control {
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(abort) = self.abort.lock().unwrap().take() {
+            abort();
+        }
+    }
+}
+
+impl Worker {
+    fn emit(&self, value: Value) {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        if writeln!(out, "{value}").and_then(|_| out.flush()).is_err() {
+            std::process::exit(0)
+        }
+    }
+
+    fn run(self: &Arc<Self>, wave: &Wave, control: &Control) -> Result<String, LlmError> {
+        let task_id = wave.task_id;
+        let raw =
+            if wave.mine_config.contains('\n') || wave.mine_config.trim_start().starts_with('[') {
+                wave.mine_config.clone()
+            } else {
+                std::fs::read_to_string(&wave.mine_config)?
+            };
+        let mut config = MineConfig::deserialize_toml(&raw)?;
+        config.llm.model.clone_from(&wave.model);
+        config.llm.endpoint.clone_from(&wave.endpoint);
+        if !wave.supports_temperature {
+            config.llm.temperature = None;
+        }
+        if !wave.supports_json_object {
+            config.llm.supports_json_object = false;
+        }
+        config.llm.api_key = Some(wave.api_key.clone());
+        config.validate()?;
+        let worker = self.clone();
+        let key = wave.api_key.clone();
+        if key.trim().is_empty() {
+            return Err(LlmError::Config("API key is empty".into()));
+        }
+        let log = move |line: String| {
+            worker
+                .emit(json!({"event":"task_log","task_id":task_id,"line":line.replace(&key,"***")}))
+        };
+        let client = OpenAiCompatClient::from_config(config.llm.clone())?.with_log(log.clone());
+        *control.abort.lock().unwrap() = Some(Box::new(client.cancel_handle()));
+        let store = FactorStore::with_config(&self.db, &self.sqlite);
+        let mut miner = MineOrchestrator::new(
+            self.engine.new_session(),
+            &store,
+            config,
+            raw,
+            control.stop.clone(),
+        )
+        .with_compute_pool(&self.pool)
+        .with_store_write_lock(&self.write_lock)
+        .with_drain_flag(control.drain.clone())
+        .with_log(&log);
+        let progress = |progress: Value| {
+            self.emit(json!({"event":"task_progress","task_id":task_id,"progress":progress}))
+        };
+        let run_id = Cell::new(0);
+        let mut started = |id: i64| {
+            #[cfg(test)]
+            if wave.job_id == 0 {
+                self.pool
+                    .evaluate(vec![()], |()| panic!("injected factor panic"));
+            }
+            run_id.set(id);
+            progress(
+                json!({"event":"run_started","run_id":id,"model":wave.model,"timestamp":chrono::Utc::now().to_rfc3339()}),
+            );
+        };
+        let mut completed = |round: &RoundSummary| {
+            progress(json!({
+                "event": "round_completed",
+                "run_id": run_id.get(),
+                "round_no": round.round_no,
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "generated": round.generated,
+                "accepted": round.accepted,
+                "quality_failed": round.quality_failed,
+                "too_correlated": round.too_correlated,
+                "hash_dup": round.hash_dup,
+                "rejected_syntax": round.rejected_syntax,
+                "input_cache_hit_tokens": round.usage.cached_tokens,
+                "input_cache_miss_tokens": round.usage.input_cache_miss_tokens(),
+                "output_tokens": round.usage.completion_tokens,
+                "reported_cost": round.usage.reported_cost,
+                "timing": round.timing,
+            }));
+        };
+        let summary = miner.run_with_hooks(
+            &client,
+            wave.resume_run_id,
+            Some(&mut started),
+            Some(&mut completed),
+        )?;
+        Ok(summary.stop_reason)
+    }
+
+    fn execute(self: &Arc<Self>, wave: Wave, control: &Control) {
+        let task_id = wave.task_id;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.emit(json!({"event":"task_log","task_id":task_id,"line":format!("Starting mining job {}",wave.job_id)}));
+            self.run(&wave, control)
+        }));
+        let (exit_code, stop_reason, error) = match outcome {
+            Ok(Ok(reason)) => (0, Some(reason), None),
+            Ok(Err(err)) => {
+                let code = match err {
+                    LlmError::Config(_) => 1,
+                    LlmError::Eval(_) | LlmError::Factor(_) => 2,
+                    _ => 3,
+                };
+                (code, None, Some(err.to_string()))
+            }
+            Err(payload) => {
+                let detail = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("unknown panic");
+                (3, None, Some(format!("task panicked: {detail}")))
+            }
+        };
+        let error = error.map(|text| {
+            if wave.api_key.is_empty() {
+                text
+            } else {
+                text.replace(&wave.api_key, "***")
+            }
+        });
+        let interrupted = matches!(
+            stop_reason.as_deref(),
+            Some("stop_requested" | "drain_requested")
+        );
+        self.emit(json!({
+            "event":"task_finished", "task_id":task_id, "exit_code":exit_code,
+            "interrupted":interrupted, "stop_reason":stop_reason, "error":error
+        }));
+    }
+}
+
+enum Input {
+    Command(Command),
+    Done(u64),
+    Eof,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    serve(Args::parse().config)
+}
+fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let (file, location) = config::load(Some(path))?;
+    let layout = config::resolve_layout(location, file.paths)?;
+    let settings = file.storage;
+    let config = file.worker;
+    let eof_grace = file.scheduler.shutdown_grace_secs.unwrap_or(300);
+    let threads = config
+        .compute_threads
+        .unwrap_or_else(default_compute_threads);
+    let worker = Arc::new(Worker {
+        engine: Arc::new(SharedDataEngine::new(DataStore::new(layout.market_dir()))),
+        pool: Arc::new(ComputePool::new(threads)),
+        db: layout.db_path(),
+        sqlite: SqliteConfig::from(&settings),
+        write_lock: Arc::default(),
+        out: Mutex::new(BufWriter::new(io::stdout())),
+    });
+    let (tx, rx) = mpsc::channel();
+    let input = tx.clone();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            match serde_json::from_str(&line) {
+                Ok(command) => {
+                    if input.send(Input::Command(command)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => eprintln!("invalid qworker command"),
+            }
+        }
+        let _ = input.send(Input::Eof);
+    });
+    worker.emit(json!({
+        "event":"worker_ready", "pid":std::process::id(), "compute_threads":threads
+    }));
+    let mut active = HashMap::<u64, Arc<Control>>::new();
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let next = if let Some(end) = deadline {
+            if active.is_empty() || Instant::now() >= end {
+                break;
+            }
+            rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+                .ok()
+        } else if active.is_empty() && config.idle_timeout_secs > 0 {
+            rx.recv_timeout(Duration::from_secs(config.idle_timeout_secs))
+                .ok()
+        } else {
+            rx.recv().ok()
+        };
+        match next {
+            None => break,
+            Some(Input::Done(id)) => {
+                active.remove(&id);
+            }
+            Some(Input::Command(Command::CancelTask { task_id })) => {
+                if let Some(control) = active.get(&task_id) {
+                    control.cancel();
+                }
+            }
+            Some(Input::Command(Command::StartMiningWave(wave))) => {
+                let id = wave.task_id;
+                if active.contains_key(&id) {
+                    continue;
+                }
+                if deadline.is_some() {
+                    worker.emit(json!({"event":"task_finished","task_id":id,"exit_code":0,"interrupted":true,"stop_reason":"drain_requested","error":null}));
+                    continue;
+                }
+                let control = Arc::new(Control::default());
+                active.insert(id, control.clone());
+                let worker = worker.clone();
+                let tx = tx.clone();
+                thread::spawn(move || {
+                    worker.execute(wave, &control);
+                    let _ = tx.send(Input::Done(id));
+                });
+            }
+            Some(event @ (Input::Eof | Input::Command(Command::Drain { .. }))) => {
+                let secs = match event {
+                    Input::Command(Command::Drain { grace_secs }) => grace_secs,
+                    _ => eof_grace,
+                };
+                deadline.get_or_insert_with(|| {
+                    Instant::now() + Duration::from_secs(secs.min(u32::MAX.into()))
+                });
+                for task in active.values() {
+                    task.drain.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
+#[tokio::test]
+async fn worker_panic_isolation() {
+    use common::{Server, Worker, respond};
+    const CHILD: &str = "QWORKER_TEST_CHILD_CONFIG";
+    if let Some(path) = std::env::var_os(CHILD) {
+        serve(path.into()).unwrap();
+        return;
+    }
+    let server = Server::new(0).await;
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "worker_panic_isolation",
+            "--nocapture",
+            "--format",
+            "terse",
+        ])
+        .env(CHILD, &server.path);
+    let mut child = Worker::launch(command).await;
+    let mut wave = server.wave(1);
+    wave["mine_config"] = json!(common::CONFIG.replace("max_rounds = 2", "max_rounds = 1"));
+    child.send(wave).await;
+    assert_eq!(child.event().await["task_id"], 1);
+    let (request, _) = server.request().await;
+    child.send(server.wave(0)).await;
+    let failed = child.event().await;
+    assert_eq!(failed["task_id"], 0);
+    assert_eq!(failed["exit_code"], 3);
+    assert_eq!(failed["error"], "task panicked: injected factor panic");
+    respond(request, &["to_raw_number(volume)"]).await;
+    assert_eq!(child.event().await["progress"]["round_no"], 1);
+    let event = child.event().await;
+    assert_eq!(event["task_id"], 1);
+    assert_eq!(event["exit_code"], 0);
+    child.exit().await;
+    assert!(server.dir.path().join("home/db/qsuite.db").exists());
+}
