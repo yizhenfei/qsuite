@@ -87,6 +87,7 @@ export const api = {
   updateFactor: (id: number, input: UpdateFactor) => write<FactorFullDetail>(`/factors/${id}`, 'PUT', input),
   submitJob: (input: SubmitJobInput) => write<Job>('/jobs', 'POST', input),
   cancelJob: (id: number) => write<Job>(`/jobs/${id}/cancel`, 'POST'),
+  retryJob: (id: number) => write<Job>(`/jobs/${id}/retry`, 'POST'),
   metrics: (id: number, limit: number, offset: number, signal: AbortSignal) =>
     request<RoundMetrics[]>(`/jobs/${id}/metrics${queryString({ limit, offset })}`, { signal }),
   conversations: (id: number, signal: AbortSignal) =>

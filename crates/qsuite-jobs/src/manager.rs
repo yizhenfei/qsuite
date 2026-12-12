@@ -44,6 +44,8 @@ struct Inner {
     scheduler: tokio::sync::Mutex<()>,
     wake: Notify,
     cancellation: watch::Sender<()>,
+    retry_seq: std::sync::atomic::AtomicU64,
+    retry_signal: watch::Sender<(i64, u64)>,
     sync_lock: Mutex<()>,
     market_data: DataStore,
     calendar: Mutex<CalendarCache>,
@@ -229,6 +231,8 @@ impl JobManager {
                 scheduler: tokio::sync::Mutex::new(()),
                 wake: Notify::new(),
                 cancellation: watch::channel(()).0,
+                retry_seq: std::sync::atomic::AtomicU64::new(0),
+                retry_signal: watch::channel((0, 0)).0,
                 sync_lock: Mutex::new(()),
                 market_data,
                 calendar: Mutex::new(CalendarCache::default()),
@@ -450,6 +454,17 @@ impl JobManager {
         Ok(job)
     }
 
+    pub fn retry_job(&self, id: i64) -> Result<Job> {
+        let job = self.store().request_retry(id)?;
+        let seq = self
+            .inner
+            .retry_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.inner.retry_signal.send_replace((id, seq));
+        Ok(job)
+    }
+
     pub fn public_mining_config(&self, job: &Job) -> Option<String> {
         let mut config = read_mining_config(&job.config_toml_path).ok()?;
         let llm = config.get_mut("llm")?.as_table_mut()?;
@@ -605,6 +620,7 @@ impl JobManager {
             if matches!(exit.code, 1 | 2) {
                 return self.stop_job(id, Some(message)).await;
             }
+            let mut retry_rx = self.inner.retry_signal.subscribe();
             let failures = {
                 let message = message.clone();
                 self.blocking(move |manager| manager.store().record_failure(id, &message))
@@ -616,6 +632,10 @@ impl JobManager {
                 .await?;
             tokio::select! {
                 _ = sleep(Duration::from_secs(delay)) => {}
+                _ = wait_retry(id, &mut retry_rx) => {
+                    log.write("[qsuited] Manual retry requested; resuming immediately\n".into())
+                        .await?;
+                }
                 _ = shutdown_requested(&mut shutdown) => {}
                 _ = self.wait_cancelled(id, &mut cancellation) => {}
             }
@@ -632,7 +652,20 @@ impl JobManager {
             }
         }
     }
+}
 
+async fn wait_retry(id: i64, rx: &mut watch::Receiver<(i64, u64)>) {
+    loop {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if rx.borrow().0 == id {
+            return;
+        }
+    }
+}
+
+impl JobManager {
     fn wave_command(&self, job: &Job) -> Result<WaveCommand> {
         let config = read_mining_config(&job.config_toml_path)?;
         let llm = config["llm"].as_table().expect("validated llm table");

@@ -165,11 +165,16 @@ const jobStatusTone: Record<JobStatus, string> = {
   running: 'green', queued: 'muted', completed: 'amber', cancelled: 'muted', failed: 'red',
 };
 
+export function isJobRetrying(job: Job) {
+  return job.status === 'running' && job.consecutive_failures > 0 && job.current_pid === null && job.stop_reason === null;
+}
+
 export function JobState({ job }: { job: Job }) {
+  const retrying = isJobRetrying(job);
   return (
-    <span className={`job-state ${jobStatusTone[job.status]}`} title={job.error_message ?? job.stop_reason ?? undefined}>
+    <span className={`job-state ${retrying ? 'amber' : jobStatusTone[job.status]}`} title={job.error_message ?? job.stop_reason ?? undefined}>
       {job.status === 'running' && <span className="dot live" aria-hidden="true" />}
-      {jobStatusLabels[job.status]}
+      {retrying ? `重试等待 (${job.consecutive_failures})` : jobStatusLabels[job.status]}
     </span>
   );
 }

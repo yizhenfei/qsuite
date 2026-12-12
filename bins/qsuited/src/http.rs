@@ -46,6 +46,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/jobs/{id}/metrics", get(metrics))
         .route("/jobs/{id}/conversations", get(conversations))
         .route("/jobs/{id}/cancel", post(cancel))
+        .route("/jobs/{id}/retry", post(retry_job))
         .route("/jobs/{id}/logs", get(logs))
         .route("/settings/pricing-parser", get(get_parser).put(set_parser))
         .route(
@@ -768,6 +769,13 @@ async fn cancel(
     ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(blocking(move || manager.cancel_job(id)).await?))
+}
+
+async fn retry_job(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(blocking(move || manager.retry_job(id)).await?))
 }
 
 async fn logs(

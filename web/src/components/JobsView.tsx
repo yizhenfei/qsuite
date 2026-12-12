@@ -6,7 +6,7 @@ import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
   Costs, DEFAULT_USD_TO_CNY, Empty, ErrorText, Icon, JobState, Pagination, averageMoney,
-  dateLabel, durationLabel, errorMessage, isUsd, moneyInCny, unitCostTone, useQuery,
+  dateLabel, durationLabel, errorMessage, isJobRetrying, isUsd, moneyInCny, unitCostTone, useQuery,
 } from './ui';
 import type { Notify } from './ui';
 
@@ -230,6 +230,7 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
   const [selected, setSelected] = useState<Job>();
   const [creating, setCreating] = useState(false);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
+  const [retrying, setRetrying] = useState<ReadonlySet<number>>(new Set());
   const [actionError, setActionError] = useState<string>();
   const usdToCny = status?.usd_to_cny ?? DEFAULT_USD_TO_CNY;
 
@@ -279,6 +280,20 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
       setActionError(`任务 #${id} · ${errorMessage(error)}`);
     } finally {
       setStopping((active) => new Set([...active].filter((item) => item !== id)));
+      refresh();
+    }
+  }
+
+  async function retryNow(id: number) {
+    setRetrying((active) => new Set(active).add(id));
+    setActionError(undefined);
+    try {
+      await api.retryJob(id);
+      notify(`已触发任务 #${id} 立即重试`, 'green');
+    } catch (error) {
+      setActionError(`任务 #${id} · ${errorMessage(error)}`);
+    } finally {
+      setRetrying((active) => new Set([...active].filter((item) => item !== id)));
       refresh();
     }
   }
@@ -357,10 +372,21 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
                 {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric' : undefined}>{renderCell(job, key, usdToCny)}</td>)}
                 <td className="row-action numeric" onClick={(event) => event.stopPropagation()}>
                   {job.status === 'queued' || job.status === 'running' ? (
-                    <button className="text-button red" type="button" onClick={() => void stop(job.id)}
-                      disabled={stopping.has(job.id) || job.stop_reason !== null}>
-                      {stopping.has(job.id) || job.stop_reason !== null ? '停止中…' : '停止'}
-                    </button>
+                    <span className="inline-actions">
+                      {isJobRetrying(job) && (
+                        <>
+                          <button className="text-button amber" type="button" onClick={() => void retryNow(job.id)}
+                            disabled={retrying.has(job.id)}>
+                            {retrying.has(job.id) ? '重试中…' : '立即重试'}
+                          </button>
+                          <span className="muted"> · </span>
+                        </>
+                      )}
+                      <button className="text-button red" type="button" onClick={() => void stop(job.id)}
+                        disabled={stopping.has(job.id) || job.stop_reason !== null}>
+                        {stopping.has(job.id) || job.stop_reason !== null ? '停止中…' : '停止'}
+                      </button>
+                    </span>
                   ) : (
                     <button className="text-button muted" type="button" onClick={() => setSelected(job)}>详情</button>
                   )}
@@ -371,7 +397,7 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
         </table>
       </div>
       <Pagination page={page} hasNext={(jobs.data?.length ?? 0) > pageSize} onChange={setPage} />
-      {selected && <JobDrawer key={selected.id} initialJob={selected} onClose={() => setSelected(undefined)} />}
+      {selected && <JobDrawer key={selected.id} initialJob={selected} notify={notify} onChanged={refresh} onClose={() => setSelected(undefined)} />}
       {creating && <NewJobModal usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
         const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;

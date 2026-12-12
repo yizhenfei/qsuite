@@ -822,6 +822,45 @@ async fn cancellation_interrupts_a_long_backoff() {
 }
 
 #[tokio::test]
+async fn manual_retry_interrupts_a_long_backoff_and_resets_failures() {
+    let (_dir, mut config) = fixture(
+        r#"if not Path("retry").exists():
+    Path("retry").touch()
+    start_run(62)
+    finish(3)
+else:
+    assert resume==62
+    start_run(62)
+    round(1,1,300000)"#,
+    );
+    config.retry_backoff_secs = vec![600];
+    let manager = JobManager::new(config).unwrap();
+    let (stop, worker) = scheduler(&manager);
+    let id = submit(&manager, 3600, Some(1)).id;
+    assert!(matches!(
+        manager.retry_job(id),
+        Err(qsuite_jobs::JobsError::Conflict(_))
+    ));
+    wait_for(&manager, id, |job| {
+        job.consecutive_failures == 1 && job.current_pid.is_none()
+    })
+    .await;
+    let reset = manager.retry_job(id).unwrap();
+    assert_eq!(reset.consecutive_failures, 0);
+    assert!(reset.error_message.is_none());
+    let job = terminal(&manager, id).await;
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(job.consecutive_failures, 0);
+    assert!(matches!(
+        manager.retry_job(id),
+        Err(qsuite_jobs::JobsError::Conflict(_))
+    ));
+    let log = manager.read_logs(id, 0, 64_000).await.unwrap().content;
+    assert!(log.contains("Manual retry requested; resuming immediately"));
+    stop_scheduler(stop, worker).await;
+}
+
+#[tokio::test]
 async fn restart_requeues_and_resumes_running_job() {
     let (_dir, config) = fixture(
         r#"start_run(99)

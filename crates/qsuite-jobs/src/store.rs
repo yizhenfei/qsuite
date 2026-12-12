@@ -1152,6 +1152,25 @@ impl Store {
         })
     }
 
+    pub(crate) fn request_retry(&self, id: i64) -> Result<Job> {
+        self.write(move |tx| {
+            let job = find_job(tx, id)?;
+            if job.status != JobStatus::Running
+                || job.stop_reason.is_some()
+                || job.consecutive_failures == 0
+                || job.current_pid.is_some()
+            {
+                return Err(JobsError::Conflict("job is not waiting to retry".into()));
+            }
+            tx.execute(
+                "UPDATE jobs SET consecutive_failures = 0, error_message = NULL,
+                updated_at = ?2 WHERE id = ?1",
+                params![id, now()],
+            )?;
+            find_job(tx, id)
+        })
+    }
+
     pub(crate) fn set_pid(&self, id: i64, pid: Option<u32>) -> Result<()> {
         self.write(move |tx| {
             tx.execute(

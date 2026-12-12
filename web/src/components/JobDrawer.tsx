@@ -3,8 +3,9 @@ import { api } from '../api/client';
 import type { Job, MiningMessage } from '../api/types';
 import {
   Costs, Dialog, Empty, ErrorText, JobState, Pagination, dateLabel, durationLabel,
-  errorMessage, money, tierLabel, useQuery,
+  errorMessage, isJobRetrying, money, tierLabel, useQuery,
 } from './ui';
+import type { Notify } from './ui';
 
 const pageSize = 50;
 const compactTokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
@@ -305,13 +306,35 @@ function ConversationView({ id, running }: { id: number; running: boolean }) {
   );
 }
 
-export default function JobDrawer({ initialJob, onClose }: { initialJob: Job; onClose: () => void }) {
+export default function JobDrawer({ initialJob, notify, onChanged, onClose }: {
+  initialJob: Job;
+  notify?: Notify;
+  onChanged?: () => void;
+  onClose: () => void;
+}) {
   const id = initialJob.id;
   const [tab, setTab] = useState<'rounds' | 'conversations' | 'logs'>('rounds');
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState<string>();
   const readJob = useCallback((signal: AbortSignal) => api.job(id, signal), [id]);
   const detail = useQuery(readJob, { interval: 3000 });
   const job = detail.data ?? initialJob;
   const running = job.status === 'queued' || job.status === 'running';
+
+  async function retryNow() {
+    setRetrying(true);
+    setRetryError(undefined);
+    try {
+      await api.retryJob(id);
+      notify?.(`已触发任务 #${id} 立即重试`, 'green');
+      detail.retry();
+      onChanged?.();
+    } catch (error) {
+      setRetryError(`立即重试失败 · ${errorMessage(error)}`);
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   return (
     <Dialog drawer onClose={onClose} title={
@@ -331,8 +354,10 @@ export default function JobDrawer({ initialJob, onClose }: { initialJob: Job; on
         </span>
       </div>
       <div className="drawer-body">
+        <ErrorText message={retryError} />
         <ErrorText message={detail.error && `任务详情 · ${detail.error}`} retry={detail.retry} />
-        <ErrorText message={job.error_message ?? undefined} />
+        <ErrorText message={job.error_message ?? undefined}
+          retry={isJobRetrying(job) && !retrying ? () => void retryNow() : undefined} />
         {tab === 'rounds' && <RoundDetails id={id} />}
         {tab === 'conversations' && <ConversationView id={id} running={running} />}
         <LogStream id={id} active={tab === 'logs'} />
