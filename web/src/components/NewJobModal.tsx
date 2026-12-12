@@ -3,7 +3,7 @@ import type { FormEvent } from 'react';
 import { api } from '../api/client';
 import { ModelOptions, cleanProviderName } from './LlmOptions';
 import type { Job, LlmModel } from '../api/types';
-import { Dialog, ErrorText, currencySymbol, decimalInput, errorMessage, useQuery } from './ui';
+import { DEFAULT_USD_TO_CNY, Dialog, ErrorText, cnyToUsd, decimalInput, errorMessage, isUsd, useQuery } from './ui';
 
 type ConfigMode = 'ui' | 'toml';
 
@@ -183,7 +183,15 @@ function validateForm(form: MiningFormState, model: LlmModel): string | undefine
   );
 }
 
-export default function NewJobModal({ onClose, onCreated }: { onClose: () => void; onCreated: (job: Job) => void }) {
+export default function NewJobModal({
+  usdToCny = DEFAULT_USD_TO_CNY,
+  onClose,
+  onCreated,
+}: {
+  usdToCny?: string;
+  onClose: () => void;
+  onCreated: (job: Job) => void;
+}) {
   const providers = useQuery(api.providers);
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
@@ -201,9 +209,11 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
   const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
+  const usdModel = currency ? isUsd(currency) : false;
   const generatedToml = buildTomlFromForm(form, selectedModel);
   const toml = manualToml ?? generatedToml;
-  const units = currency ? ` (${currencySymbol(currency).trim()})` : '';
+  const maxCostUsdHint = usdModel && decimalInput(maxCost, true) ? `≈ $${cnyToUsd(maxCost, usdToCny, 2)}` : undefined;
+  const totalUsdHint = usdModel && total.trim() && decimalInput(total, true) ? `≈ $${cnyToUsd(total, usdToCny, 2)}` : undefined;
   const modifiedAdvancedCount = ADVANCED_KEYS.filter((key) => {
     const current = form[key];
     const baseline = DEFAULTS[key];
@@ -265,14 +275,18 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
 
     setBusy(true);
     try {
+      const maxCostInModelCurrency = usdModel ? cnyToUsd(maxCost.trim(), usdToCny, 4) : maxCost.trim();
+      const maxTotalInModelCurrency = total.trim()
+        ? (usdModel ? cnyToUsd(total.trim(), usdToCny, 4) : total.trim())
+        : undefined;
       const job = await api.submitJob({
         title: title.trim() || selectedModel.display_name,
         model_id: selectedModel.id,
         config_toml: configToml,
         cost_policy: {
-          max_cost_per_factor: maxCost.trim(),
+          max_cost_per_factor: maxCostInModelCurrency,
           window_secs: windowSecs,
-          max_total_cost: total.trim() || undefined,
+          max_total_cost: maxTotalInModelCurrency,
         },
       });
       onCreated(job);
@@ -323,13 +337,21 @@ export default function NewJobModal({ onClose, onCreated }: { onClose: () => voi
           <ErrorText message={providers.error} retry={providers.retry} />
           <ErrorText message={models.error && `模型报价 · ${models.error}`} retry={models.retry} />
           <div className="field-grid three">
-            <label>单因子上限{units}
+            <label>
+              <span className="label-row">
+                <span>单因子上限 (¥)</span>
+                {maxCostUsdHint && <span className="mono muted" title={`按 1 USD = ¥${usdToCny} 折算为美元提交`}>{maxCostUsdHint}</span>}
+              </span>
               <input className="mono" required inputMode="decimal" value={maxCost} onChange={(event) => setMaxCost(event.target.value)} />
             </label>
             <label>时间窗口（分钟）
               <input className="mono" type="number" min={1} step={1} required value={minutes} onChange={(event) => setMinutes(event.target.value)} />
             </label>
-            <label>总费用上限{units}（可选）
+            <label>
+              <span className="label-row">
+                <span>总费用上限 (¥)（可选）</span>
+                {totalUsdHint && <span className="mono muted" title={`按 1 USD = ¥${usdToCny} 折算为美元提交`}>{totalUsdHint}</span>}
+              </span>
               <input className="mono" inputMode="decimal" value={total} onChange={(event) => setTotal(event.target.value)} placeholder="不限" />
             </label>
           </div>
