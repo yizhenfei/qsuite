@@ -30,7 +30,7 @@ pub use metrics::{
     IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
 use qsuite_core::TradeDate;
-use qsuite_factor::{CheckedFactor, FactorSpec, ParamValue, check_factor};
+use qsuite_factor::{CheckedFactor, FactorSpec, LoadedColumns, ParamValue, check_factor};
 use qsuite_store::DataStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -123,7 +123,7 @@ pub fn evaluate_factor_report_with_timing(
     let (effective, checked) = prepare_factor(spec, config)?;
     let check_factor_us = dur_us(started.elapsed());
     let (ctx, load) = EvalContext::load_with_timing(store, config, checked.warmup_days)?;
-    let (report, run) = ctx.evaluate_checked_with_timing(&effective, checked, config)?;
+    let (report, run) = ctx.evaluate_checked_with_timing(&effective, checked, config, None)?;
     Ok((
         report,
         EvalTiming {
@@ -200,10 +200,49 @@ impl EvalContext {
         let (effective, checked) = prepare_factor(spec, config)?;
         let check_factor_us = dur_us(stage.elapsed());
         let (report, mut timing) =
-            self.evaluate_checked_with_timing(&effective, checked, config)?;
+            self.evaluate_checked_with_timing(&effective, checked, config, None)?;
         timing.check_factor_us = check_factor_us;
         timing.total_us = dur_us(started.elapsed());
         Ok((report, timing))
+    }
+
+    pub fn evaluate_with_loaded(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+        loaded: &LoadedColumns,
+    ) -> Result<FactorEvalReport, EvalError> {
+        self.check_config(config)?;
+        let (effective, checked) = prepare_factor(spec, config)?;
+        self.evaluate_checked_with_timing(&effective, checked, config, Some(loaded))
+            .map(|(report, _)| report)
+    }
+
+    pub fn evaluate_with_loaded_and_signal(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+        loaded: &LoadedColumns,
+    ) -> Result<(FactorEvalReport, Vec<f64>), EvalError> {
+        self.check_config(config)?;
+        let (effective, checked) = prepare_factor(spec, config)?;
+        let (values, _) = self.evaluate_factor_signal(&checked, Some(loaded))?;
+        let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
+        let (report, _, _) = self.evaluate_sample_for_spec(&effective, checked, config, &sample);
+        Ok((report, values))
+    }
+
+    pub fn evaluate_signal_for_spec(
+        &self,
+        spec: &FactorSpec,
+        values: &[f64],
+        config: &EvalConfig,
+    ) -> Result<FactorEvalReport, EvalError> {
+        self.check_config(config)?;
+        let (effective, checked) = prepare_factor(spec, config)?;
+        let sample = self.build_sample_from_factor_signal(values, checked.warmup_days)?;
+        let (report, _, _) = self.evaluate_sample_for_spec(&effective, checked, config, &sample);
+        Ok(report)
     }
 
     fn evaluate_checked_with_timing(
@@ -211,21 +250,16 @@ impl EvalContext {
         effective: &FactorSpec,
         checked: CheckedFactor,
         config: &EvalConfig,
+        loaded: Option<&LoadedColumns>,
     ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
         let started = Instant::now();
-        let (sample, expr_eval, build_observations_us) = self.build_sample_for_factor(&checked)?;
-        let (sim, simulate) = sim::simulate_with_timing(&sample, config, self.mode);
+        let (values, expr_eval) = self.evaluate_factor_signal(&checked, loaded)?;
         let stage = Instant::now();
-        let report = build_report(
-            self,
-            &sample,
-            sim,
-            checked.expr_hash,
-            checked.warmup_days,
-            report_params(effective, config),
-            config,
-        );
-        let compute_metrics_us = dur_us(stage.elapsed());
+        let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
+        let build_observations_us = dur_us(stage.elapsed());
+        drop(values);
+        let (report, simulate, compute_metrics_us) =
+            self.evaluate_sample_for_spec(effective, checked, config, &sample);
         Ok((
             report,
             FactorEvalRunTiming {
@@ -237,6 +271,27 @@ impl EvalContext {
                 compute_metrics_us,
             },
         ))
+    }
+
+    fn evaluate_sample_for_spec(
+        &self,
+        effective: &FactorSpec,
+        checked: CheckedFactor,
+        config: &EvalConfig,
+        sample: &universe::Sample<'_>,
+    ) -> (FactorEvalReport, SimTimingSummary, u64) {
+        let (sim, simulate) = sim::simulate_with_timing(sample, config, self.mode);
+        let stage = Instant::now();
+        let report = build_report(
+            self,
+            sample,
+            sim,
+            checked.expr_hash,
+            checked.warmup_days,
+            report_params(effective, config),
+            config,
+        );
+        (report, simulate, dur_us(stage.elapsed()))
     }
 }
 

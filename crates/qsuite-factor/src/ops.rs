@@ -1,5 +1,5 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
-use crate::{BoolVal, Op, ValueType};
+use crate::{BoolVal, MISSING_GROUP, Op, ValueType};
 use std::collections::HashMap;
 
 pub(crate) fn rescale_adjusted(value: f64, factor: f64, value_type: ValueType) -> f64 {
@@ -130,24 +130,13 @@ pub(crate) fn cross(op: Op, input: &[f64], mask: &[bool], out: &mut [f64]) {
     }
 }
 
-pub(crate) fn cross_grouped_demean(
-    input: &[f64],
-    mask: &[bool],
-    groups: &[Option<u32>],
-    out: &mut [f64],
-) {
+pub(crate) fn cross_grouped_demean(input: &[f64], mask: &[bool], groups: &[u16], out: &mut [f64]) {
     out.fill(f64::NAN);
     let valid = (0..out.len()).filter_map(|i| {
-        if mask[i]
-            && input[i].is_finite()
-            && let Some(g) = groups[i]
-        {
-            Some((i, g))
-        } else {
-            None
-        }
+        let group = groups[i];
+        (mask[i] && input[i].is_finite() && group != MISSING_GROUP).then_some((i, group))
     });
-    let mut totals = HashMap::<u32, (f64, usize)>::new();
+    let mut totals = HashMap::<u16, (f64, usize)>::new();
     for (i, g) in valid.clone() {
         let (sum, count) = totals.entry(g).or_default();
         *sum += input[i];

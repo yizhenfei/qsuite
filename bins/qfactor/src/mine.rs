@@ -5,12 +5,14 @@ use crate::{
 use clap::Args;
 use qsuite_factor_store::FactorStore;
 use qsuite_llm::{LlmError, MineConfig, MineOrchestrator, OpenAiCompatClient, RoundSummary};
+use qsuite_storage::config::FactorConfig;
 use qsuite_store::DataStore;
 use serde_json::json;
 use std::{
     cell::{Cell, RefCell},
     fs,
     io::Write,
+    num::NonZeroUsize,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -30,6 +32,8 @@ pub(super) struct MineArgs {
     dry_run: bool,
     #[arg(long)]
     max_rounds: Option<usize>,
+    #[arg(long, value_name = "N")]
+    eval_concurrency: Option<NonZeroUsize>,
     #[arg(long, value_name = "RUN_ID")]
     resume: Option<i64>,
     #[arg(long)]
@@ -89,6 +93,7 @@ pub(super) fn run(
     args: MineArgs,
     data_store: &DataStore,
     factor_store: &FactorStore,
+    factor_config: FactorConfig,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
@@ -112,8 +117,15 @@ pub(super) fn run(
 
     let llm_cfg = config.llm.clone();
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let orchestrator =
+    let mut orchestrator =
         MineOrchestrator::new(data_store, factor_store, config, raw, stop_flag.clone());
+    if let Some(n) = args
+        .eval_concurrency
+        .map(NonZeroUsize::get)
+        .or(factor_config.max_eval_concurrency)
+    {
+        orchestrator = orchestrator.with_max_eval_concurrency(n);
+    }
     if args.dry_run {
         let (system, user) = orchestrator.build_dry_run_prompt()?;
         if args.json {

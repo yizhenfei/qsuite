@@ -442,9 +442,10 @@ fn market_panel_and_point_in_time_returns() {
     let p = MarketPanel::load(store, dates[1], dates[5], 20, None).unwrap();
     assert_eq!(p.eval_start_idx, 1);
     assert_eq!(p.securities.len(), 3);
-    assert_eq!(p.sector_group, vec![None; dates.len() * 3]);
-    assert_eq!(p.industry_group, vec![None; dates.len() * 3]);
-    assert_eq!(p.subindustry_group, vec![None; dates.len() * 3]);
+    assert_eq!(std::mem::size_of_val(&p.sector_group[0]), 2);
+    assert_eq!(p.sector_group, vec![MISSING_GROUP; dates.len() * 3]);
+    assert_eq!(p.industry_group, vec![MISSING_GROUP; dates.len() * 3]);
+    assert_eq!(p.subindustry_group, vec![MISSING_GROUP; dates.len() * 3]);
     assert!(p.cap.iter().chain(&p.circ_cap).all(|value| value.is_nan()));
     assert!(p.bench_close[5].is_nan());
     let col = |id| {
@@ -1115,6 +1116,33 @@ fn tushare_values(panel: &MarketPanel, expr: &str, security: SecurityId) -> Vec<
 }
 
 #[test]
+fn pruned_dataset_reports_unloaded_numeric_and_boolean_fields() {
+    let fixture = market_fixture();
+    let panel =
+        MarketPanel::load(&fixture.store, fixture.dates[0], fixture.dates[5], 0, None).unwrap();
+    let mask = UniverseMask::all_trading(&panel);
+    let loaded = load_tushare_columns(&panel, [BuiltinField::MarginBalance]).unwrap();
+    for (field, expression) in [
+        (BuiltinField::FreeCap, "free_cap"),
+        (
+            BuiltinField::EvtForecastIsLoss,
+            "where(evt_forecast_is_loss, 1.0, 0.0)",
+        ),
+    ] {
+        let spec = formula(expression);
+        assert_eq!(required_tushare_fields(&spec).unwrap(), [field]);
+        let checked = check_factor(&spec).unwrap();
+        assert!(matches!(
+            evaluate_on_panel_with_loaded(&checked, &panel, &mask, &loaded),
+            Err(FactorError::DataError(message))
+                if message == format!("field '{}' is not loaded in pruned dataset", field.code())
+        ));
+    }
+    let unused = FactorSpec::parse_toml("[steps]\nunused = 'free_cap'\noutput = 'close'").unwrap();
+    assert!(required_tushare_fields(&unused).unwrap().is_empty());
+}
+
+#[test]
 fn tushare_fields_are_nan_when_optional_tables_are_absent() {
     let fixture = market_fixture();
     let panel =
@@ -1405,10 +1433,91 @@ fn tushare_daily_fields_load_on_demand_and_use_existing_volume_adjustment() {
     );
     assert_eq!(tushare_values(&panel, "mf_net_vol", id)[1], -5.0);
 
+    let fields = [
+        BuiltinField::FreeCap,
+        BuiltinField::TurnoverRate,
+        BuiltinField::MarginBalance,
+        BuiltinField::ShortVolume,
+        BuiltinField::MfMainNetAmount,
+        BuiltinField::MfMainNetVol,
+        BuiltinField::MfNetVol,
+    ];
+    let loaded = load_tushare_columns(&panel, fields).unwrap();
+    let col = panel
+        .securities
+        .iter()
+        .position(|s| s.security_id == id)
+        .unwrap();
+    let other_col = panel
+        .securities
+        .iter()
+        .position(|s| s.security_id == other)
+        .unwrap();
+    let cell = panel.securities.len() + col;
+    for (field, expected) in
+        fields
+            .into_iter()
+            .zip([12_000.0_f64, 0.005807, 900.0, 12.0, 400.0, 6.0, -2.5])
+    {
+        assert_eq!(
+            loaded.numeric[&field][cell].to_bits(),
+            expected.to_bits(),
+            "{field:?}"
+        );
+    }
+    let suspended_cell = 2 * panel.securities.len() + other_col;
+    assert!(loaded.numeric[&BuiltinField::FreeCap][suspended_cell].is_nan());
+
+    let path = fixture.store.root().join(daily_path);
+    let mut reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        std::fs::File::open(&path).unwrap(),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let batch = reader.next().unwrap().unwrap();
+    drop(reader);
+    let schema = batch.schema();
+    let projected = batch
+        .project(&[
+            schema.index_of("security_id").unwrap(),
+            schema.index_of("trade_date").unwrap(),
+        ])
+        .unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        projected.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(&projected).unwrap();
+    writer.close().unwrap();
+    let mut rewritten_manifest = fixture.store.read_manifest().unwrap();
+    let part = &mut rewritten_manifest
+        .tables
+        .daily_basic
+        .as_mut()
+        .unwrap()
+        .partitions[0];
+    (part.byte_size, part.sha256) = qsuite_store::hash_and_size_file(&path).unwrap();
+    std::fs::write(
+        fixture.store.manifest_path(),
+        serde_json::to_vec(&rewritten_manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_tushare_columns(&panel, [BuiltinField::FreeCap]),
+        Err(FactorError::Store(message))
+            if message.contains(&format!("missing column 'free_share' in table 'daily_basic' ({daily_path})"))
+    ));
+
     std::fs::remove_file(fixture.store.root().join(daily_path)).unwrap();
+    let checked = check_factor(&formula("free_cap")).unwrap();
+    let mask = UniverseMask::all_trading(&panel);
+    let output = evaluate_on_panel_with_loaded(&checked, &panel, &mask, &loaded).unwrap();
+    assert_eq!(output.values[cell].to_bits(), 12_000.0_f64.to_bits());
     assert_eq!(tushare_values(&panel, "close", id)[1], 12.0);
     assert_eq!(tushare_values(&panel, "margin_balance", id)[1], 900.0);
-    let mask = UniverseMask::all_trading(&panel);
     let unused = FactorSpec::parse_toml("[steps]\nunused = 'free_cap'\noutput = 'close'").unwrap();
     assert!(evaluate_on_panel(&check_factor(&unused).unwrap(), &panel, &mask).is_ok());
     assert!(
@@ -1698,6 +1807,20 @@ fn etf_share_matches_exact_dates_and_uses_volume_adjustment() {
         .publish_fund_share(&[(2022, shares.into())].into())
         .unwrap();
     let panel = MarketPanel::load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
+    let loaded = load_tushare_columns(&panel, [BuiltinField::EtfShare]).unwrap();
+    let col = panel
+        .securities
+        .iter()
+        .position(|s| s.security_id == etf)
+        .unwrap();
+    let shares = &loaded.numeric[&BuiltinField::EtfShare];
+    assert!(shares[col].is_nan());
+    for (day, expected) in [(1, 125.0_f64), (2, 125.0)] {
+        assert_eq!(
+            shares[day * panel.securities.len() + col].to_bits(),
+            expected.to_bits()
+        );
+    }
     let values = tushare_values(&panel, "etf_share", etf);
     assert!(values[0].is_nan());
     assert_eq!(values[1..3], [125.0, 250.0]);

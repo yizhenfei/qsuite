@@ -5,6 +5,7 @@ use crate::{
     universe::{Observation, Restrictions, Sample},
 };
 use qsuite_core::TradeDate;
+use qsuite_factor::MISSING_GROUP;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -62,8 +63,8 @@ pub(crate) fn execution_quote(
     };
     (if trading { price } else { last }, buy, sell)
 }
-pub(crate) type Groups = BTreeMap<Option<usize>, Vec<usize>>;
-pub(crate) fn groups(obs: &Observation) -> Groups {
+pub(crate) type Groups = BTreeMap<u16, Vec<usize>>;
+pub(crate) fn groups(obs: &Observation<'_>) -> Groups {
     let mut groups = Groups::new();
     for &i in &obs.members {
         groups.entry(obs.groups[i]).or_default().push(i);
@@ -94,7 +95,7 @@ fn normalize(w: &mut [f64]) {
         }
     }
 }
-fn truncate(w: &mut [f64], obs: &Observation, groups: &Groups, mode: NeutralizeMode, tau: f64) {
+fn truncate(w: &mut [f64], obs: &Observation<'_>, groups: &Groups, mode: NeutralizeMode, tau: f64) {
     if tau <= 0.0 {
         return;
     }
@@ -145,16 +146,16 @@ fn truncate(w: &mut [f64], obs: &Observation, groups: &Groups, mode: NeutralizeM
 fn execute(target: f64, prev: f64, limit: Restrictions, stats: &mut ConstraintStats) -> f64 {
     let delta = target - prev;
     stats.intended_buy_amt += delta.max(0.0);
-    if limit.delisted {
+    if limit.delisted() {
         0.0
-    } else if limit.suspended {
+    } else if limit.suspended() {
         stats.suspended_blocked_count += usize::from(delta.abs() > 1e-9);
         prev
-    } else if limit.up && delta > 1e-9 {
+    } else if limit.up() && delta > 1e-9 {
         stats.limit_up_blocked_count += 1;
         stats.blocked_buy_amt += delta;
         prev
-    } else if limit.down && delta < -1e-9 {
+    } else if limit.down() && delta < -1e-9 {
         stats.limit_down_blocked_count += 1;
         prev
     } else {
@@ -164,7 +165,7 @@ fn execute(target: f64, prev: f64, limit: Restrictions, stats: &mut ConstraintSt
 fn quantile_day(
     prev: &mut [Vec<f64>; 5],
     series: &mut [Vec<f64>; 5],
-    obs: &Observation,
+    obs: &Observation<'_>,
     alpha: &[f64],
     limits: &[Restrictions],
     excess: &[f64],
@@ -222,7 +223,7 @@ pub(crate) fn simulate_with_timing(
     let mut history = VecDeque::new();
     let mut cum = 0.0;
     let uncapped = vec![false; n];
-    let mut last_group = vec![None; n];
+    let mut last_group = vec![MISSING_GROUP; n];
     for (o, obs) in sample.observations.iter().enumerate() {
         let stage = Instant::now();
         let groups = groups(obs);
@@ -280,7 +281,11 @@ pub(crate) fn simulate_with_timing(
             .collect();
         let excess: Vec<_> = (0..n)
             .map(|i| {
-                let group = obs.groups[i].or(last_group[i]);
+                let group = if obs.groups[i] == MISSING_GROUP {
+                    last_group[i]
+                } else {
+                    obs.groups[i]
+                };
                 returns[i] - means.get(&group).unwrap_or(&pool_mean)
             })
             .collect();
@@ -307,7 +312,7 @@ pub(crate) fn simulate_with_timing(
             prev[i] = actual;
             raw += actual * returns[i];
             pnl += actual * excess[i];
-            if obs.groups[i].is_some() {
+            if obs.groups[i] != MISSING_GROUP {
                 last_group[i] = obs.groups[i];
             }
         }

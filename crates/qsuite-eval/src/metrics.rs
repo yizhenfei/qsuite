@@ -127,7 +127,7 @@ pub(crate) fn ic_period(
     sample: &Sample<'_>,
     t: usize,
     h: usize,
-    obs: &Observation,
+    obs: &Observation<'_>,
     alpha: &[f64],
 ) -> Option<IcPeriodRow> {
     let (mut x, y): (Vec<_>, Vec<_>) = obs
@@ -135,7 +135,7 @@ pub(crate) fn ic_period(
         .iter()
         .filter_map(|&i| {
             let f = sample.limits[t][i];
-            if f.up || f.suspended || f.delisted {
+            if f.up() || f.suspended() || f.delisted() {
                 return None;
             }
             period_return(sample.price(t, i), sample.price(t + h, i)).map(|v| (alpha[i], v))

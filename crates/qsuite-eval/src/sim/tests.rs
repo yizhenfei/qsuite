@@ -1,6 +1,6 @@
 use super::*;
 use crate::{ExecPriceMode, metrics};
-fn sample(signals: &[Vec<f64>], prices: Vec<Vec<f64>>) -> Sample<'static> {
+fn sample<'a>(signals: &[Vec<f64>], prices: Vec<Vec<f64>>, groups: &'a [u16]) -> Sample<'a> {
     let dates: Vec<TradeDate> = [
         "2023-12-28",
         "2023-12-29",
@@ -20,7 +20,7 @@ fn sample(signals: &[Vec<f64>], prices: Vec<Vec<f64>>) -> Sample<'static> {
                 date: dates[t],
                 members: (0..n).collect(),
                 signal: s.clone(),
-                groups: vec![None; n],
+                groups,
             })
             .collect(),
         first: 0,
@@ -43,7 +43,11 @@ fn near(a: f64, b: f64) {
 #[test]
 fn one_holding_day_and_nonoverlapping_ic() {
     let signal: Vec<_> = (0..10).map(f64::from).collect();
-    let two_dates = sample(std::slice::from_ref(&signal), vec![vec![10.; 10]; 2]);
+    let two_dates = sample(
+        std::slice::from_ref(&signal),
+        vec![vec![10.; 10]; 2],
+        &[MISSING_GROUP; 10],
+    );
     let c = config(&two_dates);
     let s = simulate(&two_dates, &c, NeutralizeMode::Market);
     assert_eq!(s.daily.len(), 1);
@@ -56,24 +60,25 @@ fn one_holding_day_and_nonoverlapping_ic() {
     let mut three = sample(
         &[signal.clone(), signal.clone(), signal],
         vec![vec![10.; 10]; 4],
+        &[MISSING_GROUP; 10],
     );
     let mut c = config(&three);
     c.ic_horizon = 2;
     let s = simulate(&three, &c, NeutralizeMode::Market);
     assert_eq!(s.ic.len(), 1);
     assert_eq!(s.ic[0].ic, 0.0);
-    three.limits.to_mut()[0][0].up = true;
+    three.limits.to_mut()[0][0] = Restrictions::from_flags(false, false, true, false);
     let s = simulate(&three, &c, NeutralizeMode::Market);
     assert!(s.ic.is_empty());
 }
 
 #[test]
 fn sector_beta_cancels_with_unequal_positive_legs() {
-    let mut s = sample(
+    let s = sample(
         &[vec![-3., 3., -1., 1.]],
         vec![vec![100.; 4], vec![110., 110., 100., 100.]],
+        &[0, 0, 1, 1],
     );
-    s.observations[0].groups = vec![Some(0), Some(0), Some(1), Some(1)];
     let sim = simulate(&s, &config(&s), NeutralizeMode::Sector);
     near(sim.daily[0].raw_pnl, 7.5);
     assert!(sim.daily[0].excess_pnl.abs() < 1e-12);
@@ -110,20 +115,14 @@ fn suspended_prices_telescope_and_limits_depend_on_execution_mode() {
 #[test]
 fn freezes_block_only_the_constrained_direction() {
     let mut stats = ConstraintStats::default();
-    let mut flag = Restrictions {
-        up: true,
-        ..Default::default()
-    };
+    let flag = Restrictions::from_flags(false, false, true, false);
     assert_eq!(execute(20., 10., flag, &mut stats), 10.);
     assert_eq!(execute(0., 10., flag, &mut stats), 0.);
-    flag = Restrictions {
-        down: true,
-        ..Default::default()
-    };
+    let flag = Restrictions::from_flags(false, false, false, true);
     assert_eq!(execute(0., 10., flag, &mut stats), 10.);
-    flag.suspended = true;
+    let flag = Restrictions::from_flags(false, true, false, true);
     assert_eq!(execute(20., 10., flag, &mut stats), 10.);
-    flag.delisted = true;
+    let flag = Restrictions::from_flags(true, true, false, true);
     assert_eq!(execute(20., 10., flag, &mut stats), 0.);
     assert_eq!(
         (
@@ -139,6 +138,7 @@ fn iterative_cap_redistributes_and_decay_reduces_turnover() {
     let s = sample(
         &[vec![1., 0., 0.], vec![0., 1., 0.], vec![1., 0., 0.]],
         vec![vec![1.; 3]; 4],
+        &[MISSING_GROUP; 3],
     );
     let obs = &s.observations[0];
     let mut weights = [0.8, 0.15, 0.05];
@@ -168,7 +168,7 @@ fn predictive_panel_matches_ic_pnl_and_year_boundaries() {
         .enumerate()
         .map(|(i, p)| p * (1. + (9 - i) as f64 * 0.02))
         .collect();
-    let s = sample(&[x, y], vec![vec![100.; 10], p1, p2]);
+    let s = sample(&[x, y], vec![vec![100.; 10], p1, p2], &[MISSING_GROUP; 10]);
     let c = config(&s);
     let sim = simulate(&s, &c, NeutralizeMode::None);
     assert_eq!(sim.ic.len(), 2);

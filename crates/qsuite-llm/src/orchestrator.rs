@@ -3,13 +3,15 @@ use qsuite_eval::{
     EvalConfig, EvalContext, FactorEvalReport, FactorFingerprint, FingerprintConfig,
     NeutralizedPanel, coarse_screen, exact_rank_corr,
 };
-use qsuite_factor::{CheckedFactor, FactorSpec, check_factor};
+use qsuite_factor::{
+    CheckedFactor, FactorSpec, LoadedColumns, check_factor, required_tushare_fields,
+};
 use qsuite_factor_store::*;
 use qsuite_store::DataStore;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -46,6 +48,56 @@ fn timed<T>(ms: &mut u64, work: impl FnOnce() -> T) -> T {
     result
 }
 
+fn evaluate_batch<T: Send, U: Send>(
+    jobs: Vec<T>,
+    max_concurrency: usize,
+    evaluate: impl Fn(T) -> U + Sync,
+) -> Vec<U> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let workers = max_concurrency.min(jobs.len()).max(1);
+    let next = AtomicUsize::new(0);
+    let jobs: Vec<_> = jobs.into_iter().map(|job| Mutex::new(Some(job))).collect();
+    let mut results = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut results = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(index) else {
+                            break;
+                        };
+                        let job = job.lock().expect("job slot").take().expect("unclaimed job");
+                        results.push((index, evaluate(job)));
+                    }
+                    results
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("evaluation worker"))
+            .collect::<Vec<_>>()
+    });
+    results.sort_unstable_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+fn load_batch_columns<'a>(
+    ctx: &EvalContext,
+    config: &EvalConfig,
+    specs: impl IntoIterator<Item = &'a FactorSpec>,
+) -> Result<LoadedColumns, LlmError> {
+    let mut fields = HashSet::new();
+    for spec in specs {
+        let effective = spec.with_param_overrides(&config.param_overrides)?;
+        fields.extend(required_tushare_fields(&effective)?);
+    }
+    Ok(ctx.load_tushare_columns(fields)?)
+}
+
 #[derive(Debug, Default)]
 pub struct RoundSummary {
     pub round_no: usize,
@@ -77,9 +129,11 @@ pub struct MineOrchestrator<'a> {
     config: MineConfig,
     raw_config_toml: String,
     stop_flag: Arc<AtomicBool>,
+    max_eval_concurrency: usize,
 }
 
 struct MiningSession {
+    max_eval_concurrency: usize,
     eval: EvalConfig,
     fp: FingerprintConfig,
     context: Option<(usize, EvalContext)>,
@@ -215,7 +269,14 @@ impl<'a> MineOrchestrator<'a> {
         data_store: &'a DataStore, factor_store: &'a FactorStore, config: MineConfig,
         raw_config_toml: String, stop_flag: Arc<AtomicBool>,
     ) -> Self {
-        Self { data_store, factor_store, config, raw_config_toml, stop_flag }
+        let max_eval_concurrency = std::thread::available_parallelism()
+            .map(usize::from).unwrap_or(4).min(4);
+        Self { data_store, factor_store, config, raw_config_toml, stop_flag, max_eval_concurrency }
+    }
+
+    pub fn with_max_eval_concurrency(mut self, n: usize) -> Self {
+        self.max_eval_concurrency = n.max(1);
+        self
     }
 
     fn audit_config_toml(&self) -> String {
@@ -290,6 +351,7 @@ impl<'a> MineOrchestrator<'a> {
             save_run(store, &run, usage)?;
             let gate2 = &self.config.gate2_dedup;
             let mut session = MiningSession {
+                max_eval_concurrency: self.max_eval_concurrency,
                 eval: self.config.eval.to_eval_config()?,
                 fp: FingerprintConfig {
                     sample_days: gate2.sample_days, coarse_margin: gate2.coarse_margin,
@@ -410,12 +472,16 @@ impl<'a> MineOrchestrator<'a> {
                 if warmup.is_some() && context_error.is_none() {
                     let ctx = &session.context.as_ref().expect("loaded context").1;
                     let (eval, fp, gate1) = (&session.eval, &session.fp, &self.config.gate1_quality);
-                    timed(&mut round.timing.eval_ms, || std::thread::scope(|scope| {
+                    context_error = timed(&mut round.timing.eval_ms, || {
+                        let loaded = load_batch_columns(ctx, eval, survivors.iter().map(|pending| &pending.spec))?;
                         let universe_avg = ctx.avg_universe_size();
-                        for pending in survivors {
-                            scope.spawn(move || pending.evaluation = Some(Self::evaluate_candidate(pending, ctx, eval, fp, gate1, universe_avg)));
-                        }
-                    }));
+                        evaluate_batch(survivors, self.max_eval_concurrency, |pending| {
+                            pending.evaluation = Some(Self::evaluate_candidate(
+                                pending, ctx, eval, fp, gate1, (universe_avg, &loaded),
+                            ));
+                        });
+                        Ok::<(), LlmError>(())
+                    }).err();
                 }
                 for (index, candidate, stage) in staged {
                     if self.stop_flag.load(Ordering::Relaxed) { break; }
@@ -527,19 +593,24 @@ impl<'a> MineOrchestrator<'a> {
 
     fn evaluate_candidate(
         pending: &mut PendingCandidate, ctx: &EvalContext, eval: &EvalConfig, fp: &FingerprintConfig,
-        gate1: &Gate1Config, universe_avg: f64,
+        gate1: &Gate1Config, (universe_avg, loaded): (f64, &LoadedColumns),
     ) -> Result<QualityEvaluation, LlmError> {
-        let mut report = ctx.evaluate(&pending.spec, eval)?;
+        let (mut report, mut signal) =
+            ctx.evaluate_with_loaded_and_signal(&pending.spec, eval, loaded)?;
         if should_flip_sign(&report, gate1) {
             pending.expr_toml = negate_factor_toml(&pending.expr_toml)?;
             pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
             let hash = check_factor(&pending.spec)?.expr_hash;
             pending.flipped_hash = Some(hash);
-            report = ctx.evaluate(&pending.spec, eval)?;
+            for value in &mut signal {
+                *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
+            }
+            report = ctx.evaluate_signal_for_spec(&pending.spec, &signal, eval)?;
         }
         let verdict = evaluate_gate1(&report, universe_avg, gate1);
         let panel_and_fp = if verdict.passed {
-            let panel = ctx.extract_neutralized_panel(&pending.spec, eval)?;
+            let panel =
+                ctx.extract_neutralized_panel_from_signal(&signal, report.config.warmup_days, eval)?;
             let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
             Some((panel, fingerprint))
         } else { None };
@@ -648,50 +719,30 @@ impl MiningSession {
         let ctx = EvalContext::load(data, &self.eval, max_warmup)?;
         let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
         let mut cached: std::collections::BTreeMap<_, _> = store.list_accepted_fingerprints(&hash)?.into_iter().collect();
-        self.fingerprints.clear();
-        let mut iter = specs.into_iter();
-        if let Some((first_id, first_spec)) = iter.next() {
-            let first_fp = ctx.extract_fingerprint(&first_spec, &self.eval, &self.fp)?;
-            let expected = (first_fp.security_count, first_fp.sample_days);
-            if cached.get(&first_id).is_none_or(|old| (old.security_count, old.sample_days) != expected) {
-                store.upsert_fingerprint(first_id, &first_fp)?;
+        let expected = ctx.fingerprint_dimensions(&self.fp);
+        let mut results = Vec::with_capacity(specs.len());
+        let mut misses = Vec::new();
+        for (idx, (id, spec)) in specs.iter().enumerate() {
+            let fp = cached.remove(id).filter(|fp| (fp.security_count, fp.sample_days) == expected);
+            if fp.is_none() {
+                misses.push((idx, *id, spec));
             }
-            let rest: Vec<_> = iter.collect();
-            let mut results: Vec<Option<(i64, FactorFingerprint)>> = Vec::with_capacity(rest.len());
-            let mut misses: Vec<(usize, i64, &FactorSpec)> = Vec::new();
-            for (idx, (id, spec)) in rest.iter().enumerate() {
-                if let Some(fp) = cached.remove(id).filter(|fp| (fp.security_count, fp.sample_days) == expected) {
-                    results.push(Some((*id, fp)));
-                } else {
-                    results.push(None);
-                    misses.push((idx, *id, spec));
-                }
-            }
-            if !misses.is_empty() {
-                let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(4).min(misses.len());
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let computed: Vec<std::sync::Mutex<Option<Result<FactorFingerprint, LlmError>>>> =
-                    (0..misses.len()).map(|_| std::sync::Mutex::new(None)).collect();
-                let (eval, fp_cfg) = (&self.eval, &self.fp);
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        scope.spawn(|| loop {
-                            let job = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((_, _, spec)) = misses.get(job) else { break; };
-                            let res = ctx.extract_fingerprint(spec, eval, fp_cfg).map_err(LlmError::from);
-                            *computed[job].lock().expect("fingerprint slot") = Some(res);
-                        });
-                    }
-                });
-                for ((idx, id, _), slot) in misses.into_iter().zip(computed) {
-                    let fp = slot.into_inner().expect("fingerprint slot").expect("computed fingerprint")?;
-                    store.upsert_fingerprint(id, &fp)?;
-                    results[idx] = Some((id, fp));
-                }
-            }
-            self.fingerprints.push((first_id, first_fp));
-            self.fingerprints.extend(results.into_iter().map(|item| item.expect("filled fingerprint")));
+            results.push(fp.map(|fp| (*id, fp)));
         }
+        if !misses.is_empty() {
+            let loaded = load_batch_columns(&ctx, &self.eval, misses.iter().map(|(_, _, spec)| *spec))?;
+            let (eval, fp_cfg) = (&self.eval, &self.fp);
+            let computed = evaluate_batch(misses, self.max_eval_concurrency, |(idx, id, spec)| {
+                (idx, id, ctx.extract_fingerprint_with_loaded(spec, eval, fp_cfg, &loaded))
+            });
+            drop(loaded);
+            for (idx, id, fp) in computed {
+                let fp = fp?;
+                store.upsert_fingerprint(id, &fp)?;
+                results[idx] = Some((id, fp));
+            }
+        }
+        self.fingerprints = results.into_iter().map(|item| item.expect("filled fingerprint")).collect();
         self.context = Some((max_warmup, ctx));
         self.panels.clear();
         Ok(())
@@ -805,4 +856,26 @@ fn accept_factor(
         }
     }
     set_status(store, id, FactorStatus::Accepted, None)
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn worker_pool_bounds_threads_and_returns_results_in_job_order() {
+        let jobs: Vec<_> = (0..24).collect();
+        for max_concurrency in [1, 2] {
+            let threads = Mutex::new(HashSet::new());
+            let results = evaluate_batch(jobs.clone(), max_concurrency, |job| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+                job * job
+            });
+            assert_eq!(
+                results,
+                jobs.iter().map(|job| job * job).collect::<Vec<_>>()
+            );
+            assert!((1..=max_concurrency).contains(&threads.into_inner().unwrap().len()));
+        }
+    }
 }

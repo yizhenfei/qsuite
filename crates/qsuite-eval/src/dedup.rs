@@ -7,7 +7,7 @@ use crate::{
     sim::{demean, groups},
 };
 use qsuite_core::TradeDate;
-use qsuite_factor::FactorSpec;
+use qsuite_factor::{FactorSpec, LoadedColumns};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -212,6 +212,15 @@ impl EvalContext {
         total as f64 / days.max(1) as f64
     }
 
+    pub fn fingerprint_dimensions(&self, fp_config: &FingerprintConfig) -> (usize, usize) {
+        (
+            self.security_count(),
+            self.sample_observation_range()
+                .len()
+                .min(fp_config.sample_days),
+        )
+    }
+
     pub fn fingerprint_config_hash(
         &self,
         config: &EvalConfig,
@@ -242,9 +251,47 @@ impl EvalContext {
         spec: &FactorSpec,
         config: &EvalConfig,
     ) -> Result<NeutralizedPanel, EvalError> {
+        self.extract_neutralized_panel_inner(spec, config, None)
+    }
+
+    pub fn extract_neutralized_panel_with_loaded(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+        loaded: &LoadedColumns,
+    ) -> Result<NeutralizedPanel, EvalError> {
+        self.extract_neutralized_panel_inner(spec, config, Some(loaded))
+    }
+
+    fn extract_neutralized_panel_inner(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+        loaded: Option<&LoadedColumns>,
+    ) -> Result<NeutralizedPanel, EvalError> {
         self.check_config(config)?;
         let (_, checked) = prepare_factor(spec, config)?;
-        let (sample, _, _) = self.build_sample_for_factor(&checked)?;
+        let (values, _) = self.evaluate_factor_signal(&checked, loaded)?;
+        let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
+        drop(values);
+        Ok(self.neutralized_panel_from_sample(sample))
+    }
+
+    pub fn extract_neutralized_panel_from_signal(
+        &self,
+        values: &[f64],
+        warmup_days: usize,
+        config: &EvalConfig,
+    ) -> Result<NeutralizedPanel, EvalError> {
+        self.check_config(config)?;
+        let sample = self.build_sample_from_factor_signal(values, warmup_days)?;
+        Ok(self.neutralized_panel_from_sample(sample))
+    }
+
+    fn neutralized_panel_from_sample(
+        &self,
+        sample: crate::universe::Sample<'_>,
+    ) -> NeutralizedPanel {
         let security_count = self.security_count();
         let uncapped = vec![false; security_count];
         let days = sample.observations.len() - sample.first;
@@ -271,12 +318,12 @@ impl EvalContext {
                     .collect(),
             );
         }
-        Ok(NeutralizedPanel {
+        NeutralizedPanel {
             dates,
             security_count,
             rows,
             coverage_ratio: (coverage / days.max(1) as f64).clamp(0.0, 1.0),
-        })
+        }
     }
 
     pub fn extract_fingerprint(
@@ -286,6 +333,17 @@ impl EvalContext {
         fp_config: &FingerprintConfig,
     ) -> Result<FactorFingerprint, EvalError> {
         let panel = self.extract_neutralized_panel(spec, config)?;
+        Ok(self.fingerprint_from_panel(&panel, config, fp_config))
+    }
+
+    pub fn extract_fingerprint_with_loaded(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+        fp_config: &FingerprintConfig,
+        loaded: &LoadedColumns,
+    ) -> Result<FactorFingerprint, EvalError> {
+        let panel = self.extract_neutralized_panel_with_loaded(spec, config, loaded)?;
         Ok(self.fingerprint_from_panel(&panel, config, fp_config))
     }
 
@@ -344,6 +402,41 @@ mod tests {
             (actual - expected).abs() < tolerance,
             "{actual} differs from {expected} by at least {tolerance}"
         );
+    }
+
+    #[test]
+    fn neutralized_panel_from_signal_matches_factor_bit_for_bit() {
+        let mut config = config();
+        config.neutralize = Some(NeutralizeMode::Sector);
+        let ctx = EvalContext::fingerprint_fixture(&config);
+        let spec = FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap();
+        let (report, signal) = ctx
+            .evaluate_with_loaded_and_signal(&spec, &config, &LoadedColumns::default())
+            .unwrap();
+        let actual = ctx
+            .extract_neutralized_panel_from_signal(&signal, report.config.warmup_days, &config)
+            .unwrap();
+        let expected = ctx.extract_neutralized_panel(&spec, &config).unwrap();
+
+        let row_bits = |panel: &NeutralizedPanel| {
+            panel
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&(id, value)| (id, value.to_bits()))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(actual.dates, expected.dates);
+        assert_eq!(actual.security_count, expected.security_count);
+        assert_eq!(
+            actual.coverage_ratio.to_bits(),
+            expected.coverage_ratio.to_bits()
+        );
+        assert!(actual.rows.iter().any(|row| !row.is_empty()));
+        assert_eq!(row_bits(&actual), row_bits(&expected));
     }
 
     #[test]
