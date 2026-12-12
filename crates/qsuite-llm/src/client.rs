@@ -225,6 +225,9 @@ impl OpenAiCompatClient {
         }
         if is_openrouter {
             payload["usage"] = json!({"include": true});
+            if is_openrouter_anthropic_model(&self.cfg.model) {
+                payload["cache_control"] = json!({"type": "ephemeral"});
+            }
         }
         payload
     }
@@ -402,6 +405,11 @@ pub(crate) fn is_openrouter_endpoint(endpoint: &str) -> bool {
     let host = authority.split(':').next().unwrap_or("");
     host.eq_ignore_ascii_case("openrouter.ai")
         || host.to_ascii_lowercase().ends_with(".openrouter.ai")
+}
+
+fn is_openrouter_anthropic_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("anthropic/") || lower.starts_with("claude-")
 }
 
 fn parse_non_negative_decimal(value: &Value) -> Option<Decimal> {
