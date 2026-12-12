@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RoundTiming {
     pub total_ms: u64,
@@ -385,10 +387,11 @@ impl<'a> MineOrchestrator<'a> {
             };
             let mut messages = vec![ChatMessage::system(system), ChatMessage::user(opening)];
             for round_no in 1..=run.rounds_completed {
-                let round = rounds.remove(&round_no).unwrap_or_default();
+                let Some(round) = rounds.remove(&round_no) else { continue; };
                 messages.push(ChatMessage::assistant(round.assistant_content()));
                 messages.push(ChatMessage::user(build_followup_user_prompt(round_no, batch_size, &round.feedback)));
             }
+            let mut consecutive_parse_errors = 0usize;
             loop {
                 let reason = match () {
                     _ if self.stop_flag.load(Ordering::Relaxed)
@@ -415,7 +418,30 @@ impl<'a> MineOrchestrator<'a> {
                     completion_tokens: Some(response.usage.completion_tokens), llm_ms: Some(round.timing.llm_ms),
                 })?;
                 next_seq += 1;
-                let candidates = parsed?;
+                let candidates = match parsed {
+                    Ok(candidates) => {
+                        consecutive_parse_errors = 0;
+                        candidates
+                    }
+                    Err(error) => {
+                        consecutive_parse_errors += 1;
+                        eprintln!(
+                            "[qfactor] round {} parse error ({}/{}): {error}",
+                            round.round_no, consecutive_parse_errors, MAX_CONSECUTIVE_PARSE_ERRORS
+                        );
+                        round.usage = response.usage;
+                        round.timing.total_ms = elapsed_ms(round_start);
+                        run_timing.add_assign(round.timing);
+                        if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+                            if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
+                            return Err(error);
+                        }
+                        run.rounds_completed = round.round_no;
+                        save_run(store, &run, usage)?;
+                        if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
+                        continue;
+                    }
+                };
                 (round.generated, round.usage) = (candidates.len(), response.usage);
                 let mut recorded = rounds.remove(&round.round_no).unwrap_or_default();
                 let offset = recorded.feedback.last().map_or(0, |item| item.candidate_index + 1);

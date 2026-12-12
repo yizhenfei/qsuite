@@ -495,11 +495,11 @@ fn feedback_from(prompt: &str, round: usize) -> Vec<Value> {
 }
 
 #[test]
-fn malformed_completion_is_persisted_before_error_and_resume_appends() {
+fn malformed_completion_logs_and_continues_until_consecutive_limit() {
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
     let store = FactorStore::new(tmp.0.join("factors.db"));
-    let config = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let config = CONFIG.to_owned();
     let mut miner = MineOrchestrator::new(
         qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
@@ -508,21 +508,27 @@ fn malformed_completion_is_persisted_before_error_and_resume_appends() {
         Arc::new(AtomicBool::new(false)),
     );
     let raw_reply = "  malformed response\n";
+    let empty = json!({"candidates": []});
     let provider = MockProvider {
-        responses: RefCell::new(VecDeque::from([raw_reply.into()])),
+        responses: RefCell::new(VecDeque::from([raw_reply.into(), empty.to_string()])),
         prompts: RefCell::default(),
     };
-    let mut run_id = 0;
-    let error = miner
-        .run_with_hooks(&provider, None, Some(&mut |id| run_id = id), None)
-        .unwrap_err();
-    assert!(matches!(error, LlmError::Parse(_)));
-    let run = store.get_mining_run(run_id).unwrap();
-    assert_eq!(run.status, MiningRunStatus::Failed);
-    assert_eq!(run.rounds_completed, 0);
-    assert!(store.list_mining_attempts(run_id).unwrap().is_empty());
-    let recorded = store.list_mining_messages(run_id).unwrap();
-    assert_eq!(recorded.len(), 3);
+    let mut reported_rounds = Vec::new();
+    let summary = miner
+        .run_with_hooks(
+            &provider,
+            None,
+            None,
+            Some(&mut |round| reported_rounds.push((round.round_no, round.generated))),
+        )
+        .unwrap();
+    assert_eq!(summary.status, MiningRunStatus::Completed);
+    assert_eq!(summary.rounds_completed, 2);
+    assert_eq!(summary.total_generated, 0);
+    assert_eq!(reported_rounds, [(1, 0), (2, 0)]);
+    assert_eq!(provider.prompts.borrow()[0], provider.prompts.borrow()[1]);
+    let recorded = store.list_mining_messages(summary.run_id).unwrap();
+    assert_eq!(recorded.len(), 5);
     let failed = &recorded[2];
     assert_eq!(
         (failed.seq, failed.round_no, failed.role),
@@ -533,34 +539,43 @@ fn malformed_completion_is_persisted_before_error_and_resume_appends() {
         failed.reasoning_content.as_deref(),
         Some(" mock reasoning\n")
     );
-    assert_eq!(
-        failed.parse_error.as_deref(),
-        Some(error.to_string().as_str())
-    );
+    assert!(failed.parse_error.is_some());
     assert_eq!(failed.prompt_tokens, Some(12));
     assert_eq!(failed.cached_tokens, Some(4));
     assert_eq!(failed.completion_tokens, Some(3));
     assert!(failed.llm_ms.is_some());
 
-    let empty = json!({"candidates": []});
-    let retry = MockProvider::new([empty.clone()]);
-    let resumed = miner.run(&retry, Some(run_id), None).unwrap();
-    assert_eq!(resumed.rounds_completed, 1);
-    assert_eq!(resumed.total_generated, 0);
-    let messages = store.list_mining_messages(run_id).unwrap();
-    assert_eq!(messages.len(), 5);
-    assert_eq!(messages[..3], recorded);
-    assert_eq!(
-        (messages[3].seq, messages[3].round_no, messages[3].role),
-        (4, 1, MiningMessageRole::Assistant)
+    // Three consecutive parse errors still fail the run and allow resume cleanly.
+    let config3 = CONFIG.replace("max_rounds = 2", "max_rounds = 4");
+    let mut miner3 = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        MineConfig::parse_toml(&config3).unwrap(),
+        config3,
+        Arc::new(AtomicBool::new(false)),
     );
-    assert_eq!(messages[3].content, empty.to_string());
-    assert_eq!(messages[3].parse_error, None);
-    assert_eq!(
-        (messages[4].seq, messages[4].round_no, messages[4].role),
-        (5, 1, MiningMessageRole::User)
-    );
-    assert_eq!(retry.prompts.borrow()[0], provider.prompts.borrow()[0]);
+    let bad_provider = MockProvider {
+        responses: RefCell::new(VecDeque::from([
+            raw_reply.into(),
+            raw_reply.into(),
+            raw_reply.into(),
+        ])),
+        prompts: RefCell::default(),
+    };
+    let mut run_id = 0;
+    let error = miner3
+        .run_with_hooks(&bad_provider, None, Some(&mut |id| run_id = id), None)
+        .unwrap_err();
+    assert!(matches!(error, LlmError::Parse(_)));
+    let run = store.get_mining_run(run_id).unwrap();
+    assert_eq!(run.status, MiningRunStatus::Failed);
+    assert_eq!(run.rounds_completed, 2);
+
+    let retry = MockProvider::new([empty.clone(), empty]);
+    let resumed = miner3.run(&retry, Some(run_id), None).unwrap();
+    assert_eq!(resumed.status, MiningRunStatus::Completed);
+    assert_eq!(resumed.rounds_completed, 4);
+    assert_eq!(retry.prompts.borrow()[0], bad_provider.prompts.borrow()[0]);
 }
 
 #[test]
