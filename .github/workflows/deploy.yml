@@ -3,6 +3,12 @@ name: Deploy Production
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'todo.md'
+      - '**/*.md'
   workflow_dispatch:
 
 concurrency:
