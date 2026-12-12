@@ -1358,13 +1358,41 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
 fn legacy_gate_aliases_serialize_and_hash_as_canonical_sections() {
     let legacy = MineConfig::parse_toml(&format!(
         "{CONFIG}[gate0_complexity]\nmax_ast_nodes = 33\n[gate1_quality]\nmin_ir = 2.5\n[gate2_dedup]\nsample_days = 45"
-    )).unwrap();
+    ))
+    .unwrap();
     let canonical = MineConfig::parse_toml(&format!(
         "{CONFIG}[complexity_gate]\nmax_ast_nodes = 33\n[quality_gate]\nmin_ir = 2.5\n[dedup_gate]\nsample_days = 45"
-    )).unwrap();
+    ))
+    .unwrap();
     let json = serde_json::to_value(&legacy).unwrap();
     assert_eq!(json["complexity_gate"]["max_ast_nodes"], 33);
     assert_eq!(json["quality_gate"]["min_ir"], 2.5);
     assert_eq!(json["dedup_gate"]["sample_days"], 45);
     assert_eq!(legacy.config_hash(), canonical.config_hash());
+}
+
+#[test]
+fn parse_completion_reads_top_level_cached_tokens_fallback() {
+    let body = br#"{
+        "choices": [{
+            "message": {
+                "content": "{\"candidates\":[]}",
+                "reasoning_content": "thinking step"
+            }
+        }],
+        "usage": {
+            "prompt_tokens": 1000,
+            "cached_tokens": 600,
+            "completion_tokens": 250
+        }
+    }"#;
+    let completion = crate::client::parse_completion(body).unwrap();
+    assert_eq!(
+        completion.reasoning_content.as_deref(),
+        Some("thinking step")
+    );
+    assert_eq!(completion.usage.prompt_tokens, 1000);
+    assert_eq!(completion.usage.cached_tokens, 600);
+    assert_eq!(completion.usage.input_cache_miss_tokens(), 400);
+    assert_eq!(completion.usage.completion_tokens, 250);
 }

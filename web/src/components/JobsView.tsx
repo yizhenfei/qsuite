@@ -21,6 +21,7 @@ const columnSpecs = {
   generated: { label: '总生成', numeric: true, visible: true },
   accepted: { label: '有效因子', numeric: true, visible: true },
   pass_rate: { label: '通过率', title: '有效因子数 ÷ 总生成因子数', numeric: true, visible: true },
+  throughput: { label: '吞吐', title: '每小时产出的有效因子数（有效因子 ÷ 活跃小时数）', numeric: true, visible: true },
   rejected_syntax: { label: '语法错误', title: '语法解析与复杂度拦截', numeric: true, visible: false },
   hash_dup: { label: '哈希去重', title: '表达式 Hash 重复拦截', numeric: true, visible: false },
   quality_failed: { label: '质量拦截', title: '评测质量门控拦截', numeric: true, visible: true },
@@ -34,7 +35,7 @@ type Column = { key: keyof typeof columnSpecs; visible: boolean };
 const defaults = (Object.keys(columnSpecs) as Column['key'][]).map((key) => ({
   key, visible: columnSpecs[key].visible,
 }));
-const storageKey = 'qsuite.jobs.columns.v3';
+const storageKey = 'qsuite.jobs.columns.v4';
 
 function savedColumns(): Column[] {
   try {
@@ -52,7 +53,8 @@ function savedColumns(): Column[] {
         return [...result, ...defaults.filter((column) => !result.some(({ key }) => key === column.key))];
       }
     }
-    const legacy: unknown = JSON.parse(localStorage.getItem('qsuite.jobs.columns.v2') ?? 'null');
+    const legacyRaw = localStorage.getItem('qsuite.jobs.columns.v3') ?? localStorage.getItem('qsuite.jobs.columns.v2');
+    const legacy: unknown = JSON.parse(legacyRaw ?? 'null');
     if (Array.isArray(legacy)) {
       const vis = new Map<string, boolean>();
       for (const item of legacy) {
@@ -167,6 +169,16 @@ function renderCell(job: Job, key: Column['key']): ReactNode {
         <span className={`mono ${job.total_accepted ? '' : 'muted'}`}
           title={`${job.total_accepted} / ${job.total_generated}`}>
           {rate.toFixed(1)}%
+        </span>
+      );
+    }
+    case 'throughput': {
+      if (job.active_secs <= 0) return <span className="mono muted">—</span>;
+      const perHour = (job.total_accepted * 3600) / job.active_secs;
+      return (
+        <span className={`mono ${job.total_accepted ? '' : 'muted'}`}
+          title={`有效因子 ${job.total_accepted} 个 · 活跃时长 ${durationLabel(job.active_secs)}`}>
+          {perHour.toFixed(1)}/h
         </span>
       );
     }

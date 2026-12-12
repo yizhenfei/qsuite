@@ -28,11 +28,16 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout repository
+      - name: Clone repository (SHA-256 compatible)
         if: steps.check.outputs.configured == 'true'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            clone --branch main --single-branch \
+            "https://github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Push main and trigger remote build/restart
         if: steps.check.outputs.configured == 'true'

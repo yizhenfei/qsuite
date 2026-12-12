@@ -7,6 +7,7 @@ pub use calc::{calculate_cost, checked_calculate_cost, select_rates};
 pub use diff::{PricingDiffItem, diff_schedules};
 pub use model::{
     ModelPriceSchedule, PriceRates, TierRule, TimeWindow, Weekday, default_deepseek_schedules,
+    default_kimi_schedules,
 };
 pub use scrape::{
     ParserLlmConfig, fetch_url_text, parse_pricing_with_known_models, parse_pricing_with_llm,

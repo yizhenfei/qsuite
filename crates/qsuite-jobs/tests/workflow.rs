@@ -272,10 +272,28 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
-                ("jobs", 4, "rename_gate_metric_columns"),
+                ("jobs", 4, "seed_kimi_provider"),
+                ("jobs", 5, "rename_gate_metric_columns"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
+        let kimi_provider = reopened
+            .list_providers()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "kimi")
+            .expect("kimi official provider seeded");
+        assert_eq!(kimi_provider.endpoint, "https://api.moonshot.cn/v1");
+        let kimi_model = reopened
+            .list_models()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.provider_id == "kimi" && m.api_model == "kimi-k3.1-pro")
+            .expect("kimi-k3.1-pro seeded");
+        assert!(!kimi_model.supports_temperature);
+        assert!(kimi_model.supports_json_object);
+        assert_eq!(kimi_model.reasoning_efforts, vec!["low", "high", "max"]);
+        assert_eq!(kimi_model.schedule.currency, "CNY");
         assert_eq!(reopened.get_job(job.id).unwrap().status, JobStatus::Queued);
         assert_eq!(factors.get_mining_run(run.id).unwrap(), run);
         assert!(
@@ -1095,7 +1113,7 @@ async fn provider_scoped_sync_and_wave_use_model_capabilities_and_rotated_key() 
     store.approve_event(event.id).unwrap();
     assert_eq!(store.get_model(1).unwrap().schedule, original.schedule);
     assert_eq!(store.get_model(model.id).unwrap().schedule, schedules[0]);
-    assert_eq!(store.list_models().unwrap().len(), 4);
+    assert_eq!(store.list_models().unwrap().len(), 6);
     let mut request = mining_request(3600, Some(1));
     request.model_id = model.id;
     request.config_toml = Some("[llm]\nreasoning_effort='low'".into());
@@ -1124,9 +1142,9 @@ async fn provider_scoped_sync_and_wave_use_model_capabilities_and_rotated_key() 
 }
 
 #[test]
-fn v3_to_v4_preserves_round_metrics_and_indexes() {
+fn v4_to_v5_preserves_round_metrics_and_indexes() {
     let mut db = Connection::open_in_memory().unwrap();
-    sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..3]).unwrap();
+    sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..4]).unwrap();
     db.execute_batch(
         "INSERT INTO jobs (id,title,pricing_model,currency,max_cost_per_factor,window_secs,created_at,updated_at)
          VALUES (1,'test','model','CNY','10',60,'start','end');
