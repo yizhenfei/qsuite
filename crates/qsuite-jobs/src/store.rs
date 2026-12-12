@@ -55,6 +55,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "rename_gate_metric_columns",
         sql: include_str!("rename_gate_metric_columns.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 6,
+        name: "clean_llm_display_names",
+        sql: include_str!("clean_llm_display_names.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;

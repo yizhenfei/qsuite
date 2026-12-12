@@ -297,6 +297,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 3, "llm_providers_and_models"),
                 ("jobs", 4, "seed_kimi_provider"),
                 ("jobs", 5, "rename_gate_metric_columns"),
+                ("jobs", 6, "clean_llm_display_names"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
