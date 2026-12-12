@@ -355,6 +355,8 @@ fn collect_gc(
                     crate::DAILY_BASIC_DIR,
                     crate::MARGIN_TRADING_DIR,
                     crate::MONEY_FLOW_DIR,
+                    crate::PLEDGE_STAT_DIR,
+                    crate::FUND_SHARE_DIR,
                 ] {
                     let partition_dir = store.root().join(rel);
                     if optional_metadata(&partition_dir)?.is_some_and(|meta| meta.is_dir()) {

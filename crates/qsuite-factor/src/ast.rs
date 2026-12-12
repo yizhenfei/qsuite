@@ -57,6 +57,14 @@ pub(crate) enum Dataset {
     MarginTrading,
     MoneyFlow,
     FinancialReport,
+    Forecast,
+    Express,
+    ShareFloat,
+    HolderTrade,
+    Repurchase,
+    PledgeStat,
+    HolderNumber,
+    FundShare,
 }
 
 macro_rules! define_builtins {
@@ -157,6 +165,28 @@ define_builtins!(
     (FinRoeDt, "fin_roe_dt", FinancialReport),
     (FinRoa, "fin_roa", FinancialReport),
     (FinGrossMargin, "fin_gross_margin", FinancialReport),
+    (EvtForecastPchg, "evt_forecast_pchg", Forecast),
+    (EvtForecastNetProfit, "evt_forecast_net_profit", Forecast),
+    (EvtForecastIsLoss, "evt_forecast_is_loss", Forecast),
+    (EvtExpressRevenue, "evt_express_revenue", Express),
+    (EvtExpressNetProfit, "evt_express_net_profit", Express),
+    (EvtExpressRoe, "evt_express_roe", Express),
+    (EvtFloatRatio30d, "evt_float_ratio_30d", ShareFloat),
+    (EvtFloatRatio90d, "evt_float_ratio_90d", ShareFloat),
+    (
+        EvtHolderNetRatio60d,
+        "evt_holder_net_ratio_60d",
+        HolderTrade
+    ),
+    (
+        EvtRepurchaseAmount90d,
+        "evt_repurchase_amount_90d",
+        Repurchase
+    ),
+    (EvtPledgeRatio, "evt_pledge_ratio", PledgeStat),
+    (EvtHolderNum, "evt_holder_num", HolderNumber),
+    (EvtHolderNumChg, "evt_holder_num_chg", HolderNumber),
+    (EtfShare, "etf_share", FundShare),
 );
 
 macro_rules! define_ops {
@@ -322,7 +352,7 @@ mod metadata_tests {
     fn builtins_have_unique_parseable_metadata() {
         assert_eq!(
             BuiltinField::ALL.len(),
-            BuiltinField::FinGrossMargin.code() as usize + 1
+            BuiltinField::EtfShare.code() as usize + 1
         );
         for (code, &field) in BuiltinField::ALL.iter().enumerate() {
             assert_eq!(field.code() as usize, code);

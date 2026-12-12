@@ -282,6 +282,10 @@ fn market_fixture() -> MarketFixture {
 }
 
 fn market_fixture_with_first_stock_closes(first_stock_closes: [i32; 6]) -> MarketFixture {
+    market_fixture_for_year(1990, first_stock_closes)
+}
+
+fn market_fixture_for_year(year: i32, first_stock_closes: [i32; 6]) -> MarketFixture {
     static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "fixture-{}-{}-{}",
@@ -296,7 +300,7 @@ fn market_fixture_with_first_stock_closes(first_stock_closes: [i32; 6]) -> Marke
     let dir = FixtureDir(path);
     let store = DataStore::new(&dir.0);
     let dates: Vec<_> = [19, 20, 21, 24, 25, 26]
-        .map(|d| TradeDate::from_ymd(1990, 12, d).unwrap())
+        .map(|d| TradeDate::from_ymd(year, 12, d).unwrap())
         .into();
     let ids: [SecurityId; 4] = [
         "600000.SH",
@@ -313,8 +317,12 @@ fn market_fixture_with_first_stock_closes(first_stock_closes: [i32; 6]) -> Marke
         SecurityInfo::etf(ids[2], "E", dates[1], None, cycle).unwrap(),
         SecurityInfo::index(ids[3], "I", dates[0], None).unwrap(),
     ];
+    let mut calendar_dates = dates.clone();
+    if dates[0] > CALENDAR_START_DATE {
+        calendar_dates.insert(0, CALENDAR_START_DATE);
+    }
     store
-        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .publish_trading_calendar(&TradingCalendar::new(calendar_dates).unwrap())
         .unwrap();
     secs.sort_by_key(|s| s.security_id);
     store.publish_security_info(&secs).unwrap();
@@ -410,7 +418,7 @@ fn market_fixture_with_first_stock_closes(first_stock_closes: [i32; 6]) -> Marke
     let member = IndexConstituent::new(ids[3], ids[0], dates[0], None).unwrap();
     store.publish_index_tables(&idx, &[member]).unwrap();
     store
-        .publish_market_tables(&actions, &[(1990, bars)].into(), true)
+        .publish_market_tables(&actions, &[(year, bars)].into(), true)
         .unwrap();
     MarketFixture {
         _dir: dir,
@@ -1040,6 +1048,12 @@ fn tushare_field_ratios_typecheck_as_numbers() {
         "fin_equity / cap",
         "fin_ocf_ttm / fin_net_profit_ttm",
         "short_volume / volume",
+        "where(!evt_forecast_is_loss, evt_forecast_pchg, 0.0)",
+        "evt_float_ratio_30d",
+        "evt_holder_net_ratio_60d",
+        "evt_pledge_ratio",
+        "evt_holder_num_chg",
+        "etf_share / volume",
     ] {
         assert_eq!(
             check_factor(&formula(expr)).unwrap().output_type,
@@ -1048,6 +1062,35 @@ fn tushare_field_ratios_typecheck_as_numbers() {
                 value_type: ValueType::Number,
             },
             "{expr}"
+        );
+    }
+}
+
+#[test]
+fn phase2_field_metadata_has_the_expected_panel_types() {
+    for (name, value_type) in [
+        ("evt_forecast_pchg", ValueType::Number),
+        ("evt_forecast_net_profit", ValueType::Amount),
+        ("evt_forecast_is_loss", ValueType::Bool),
+        ("evt_express_revenue", ValueType::Amount),
+        ("evt_express_net_profit", ValueType::Amount),
+        ("evt_express_roe", ValueType::Number),
+        ("evt_float_ratio_30d", ValueType::Number),
+        ("evt_float_ratio_90d", ValueType::Number),
+        ("evt_holder_net_ratio_60d", ValueType::Number),
+        ("evt_repurchase_amount_90d", ValueType::Amount),
+        ("evt_pledge_ratio", ValueType::Number),
+        ("evt_holder_num", ValueType::Number),
+        ("evt_holder_num_chg", ValueType::Number),
+        ("etf_share", ValueType::AdjVolume),
+    ] {
+        assert_eq!(
+            BuiltinField::from_ident(name).unwrap().expr_type(),
+            ExprType {
+                shape: Shape::Panel,
+                value_type
+            },
+            "{name}",
         );
     }
 }
@@ -1081,7 +1124,11 @@ fn tushare_fields_are_nan_when_optional_tables_are_absent() {
         .iter()
         .filter(|field| field.dataset().is_some())
     {
-        let checked = check_factor(&formula(field.as_str())).unwrap();
+        let checked = if *field == BuiltinField::EvtForecastIsLoss {
+            check_factor(&formula("where(!evt_forecast_is_loss, 1.0, 0.0)")).unwrap()
+        } else {
+            check_factor(&formula(field.as_str())).unwrap()
+        };
         let output = evaluate_on_panel(&checked, &panel, &mask).unwrap();
         assert_eq!(
             output.values.len(),
@@ -1366,5 +1413,306 @@ fn tushare_daily_fields_load_on_demand_and_use_existing_volume_adjustment() {
     assert!(evaluate_on_panel(&check_factor(&unused).unwrap(), &panel, &mask).is_ok());
     assert!(
         evaluate_on_panel(&check_factor(&formula("free_cap")).unwrap(), &panel, &mask).is_err()
+    );
+}
+
+fn offset_date(date: TradeDate, days: i32) -> TradeDate {
+    TradeDate::from_days_since_epoch(date.days_since_epoch() + days).unwrap()
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn forecasts_and_express_use_visible_announcements_and_expire_after_180_days() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let id = fixture.ids[0];
+    let ann_date = offset_date(dates[1], -180);
+    let forecast = Forecast {
+        security_id: id,
+        end_date: "1990-06-30".parse().unwrap(),
+        ann_date,
+        first_ann_date: None,
+        forecast_type: "预增".into(),
+        p_change_min: Some(Decimal::new(1, 1)),
+        p_change_max: Some(Decimal::new(3, 1)),
+        net_profit_min: Some(1_000.into()),
+        net_profit_max: None,
+        last_parent_net: None,
+        update_flag: 0,
+    };
+    let express = Express {
+        security_id: id,
+        end_date: forecast.end_date,
+        ann_date,
+        revenue: Some(50_000.into()),
+        operate_profit: None,
+        total_profit: None,
+        n_income: Some(4_000.into()),
+        total_assets: None,
+        equity_attr_p: None,
+        diluted_eps: None,
+        bps: None,
+        diluted_roe: Some(Decimal::new(8, 2)),
+        update_flag: 0,
+    };
+    let manifest = fixture.store.publish_express(&[express]).unwrap();
+    fixture
+        .store
+        .publish_forecast(&[
+            forecast.clone(),
+            Forecast {
+                ann_date: dates[4],
+                forecast_type: "首亏".into(),
+                ..forecast.clone()
+            },
+            Forecast {
+                end_date: "1990-09-30".parse().unwrap(),
+                ann_date,
+                p_change_min: Some(Decimal::new(2, 1)),
+                p_change_max: Some(Decimal::new(4, 1)),
+                ..forecast
+            },
+        ])
+        .unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
+    for (field, expected) in [
+        ("evt_forecast_pchg", 0.3),
+        ("evt_forecast_net_profit", 1_000.0),
+        ("evt_express_revenue", 50_000.0),
+        ("evt_express_net_profit", 4_000.0),
+        ("evt_express_roe", 0.08),
+    ] {
+        let values = tushare_values(&panel, field, id);
+        assert_eq!(values[..2], [expected; 2], "{field}");
+        assert!(values[2..4].iter().all(|value| value.is_nan()), "{field}");
+    }
+    std::fs::remove_file(
+        fixture
+            .store
+            .root()
+            .join(manifest.tables.express.unwrap().path),
+    )
+    .unwrap();
+    let expr = "where(!evt_forecast_is_loss, 1.0, 0.0)";
+    let loss = tushare_values(&panel, expr, id);
+    assert_eq!(loss[..2], [1.0, 1.0]);
+    assert!(loss[2..4].iter().all(|value| value.is_nan()));
+    assert_eq!(loss[4..], [0.0, 0.0]);
+    let filtered = tushare_values(
+        &panel,
+        "where(!evt_forecast_is_loss, evt_forecast_pchg, 0.0)",
+        id,
+    );
+    assert_eq!(filtered[..2], [0.3, 0.3]);
+    assert!(filtered[2..4].iter().all(|value| value.is_nan()));
+    assert_eq!(filtered[4..], [0.0, 0.0]);
+    assert!(
+        tushare_values(&panel, expr, fixture.ids[2])
+            .iter()
+            .all(|value| value.is_nan())
+    );
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn share_float_requires_visible_announcements_and_future_unlock_dates() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let id = fixture.ids[0];
+    let rows = [
+        (dates[4], 2),
+        (offset_date(dates[2], 30), 3),
+        (offset_date(dates[2], 90), 4),
+    ]
+    .map(|(float_date, ratio)| ShareFloat {
+        security_id: id,
+        float_date,
+        ann_date: dates[2],
+        float_share: 100,
+        float_ratio: Some(Decimal::new(ratio, 1)),
+    });
+    fixture.store.publish_share_float(&rows).unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
+    assert_eq!(
+        tushare_values(&panel, "evt_float_ratio_30d", id),
+        [0.0, 0.0, 0.5, 0.5, 0.3, 0.3]
+    );
+    assert_eq!(
+        tushare_values(&panel, "evt_float_ratio_90d", id),
+        [0.0, 0.0, 0.9, 0.9, 0.7, 0.7]
+    );
+    let delisted = tushare_values(&panel, "evt_float_ratio_30d", fixture.ids[1]);
+    assert_eq!(delisted[..5], [0.0; 5]);
+    assert!(delisted[5].is_nan());
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn holder_numbers_use_the_two_latest_visible_distinct_periods() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let id = fixture.ids[0];
+    let rows = [
+        ("1990-03-31", 3, 50),
+        ("1990-06-30", 2, 100),
+        ("1990-09-30", 1, 200),
+        ("1990-09-30", 5, 100),
+        ("1990-11-30", 4, 300),
+    ]
+    .map(|(end_date, announcement, holder_num)| HolderNumber {
+        security_id: id,
+        end_date: end_date.parse().unwrap(),
+        ann_date: dates[announcement],
+        holder_num,
+    });
+    fixture.store.publish_holder_number(&rows).unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
+    let counts = tushare_values(&panel, "evt_holder_num", id);
+    assert!(counts[0].is_nan());
+    assert_eq!(counts[1..], [200.0, 200.0, 200.0, 300.0, 300.0]);
+    let change = tushare_values(&panel, "evt_holder_num_chg", id);
+    assert!(change[..2].iter().all(|value| value.is_nan()));
+    assert_eq!(change[2..], [1.0, 1.0, 0.5, 2.0]);
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn holder_trades_repurchases_and_pledges_use_their_own_pit_windows() {
+    let fixture = market_fixture();
+    let dates = &fixture.dates;
+    let id = fixture.ids[0];
+    let trades = [(offset_date(dates[1], -60), "IN", 3), (dates[0], "DE", 1)].map(
+        |(ann_date, direction, ratio)| HolderTrade {
+            security_id: id,
+            ann_date,
+            in_de: direction.into(),
+            holder_type: "G".into(),
+            change_vol: 1,
+            change_ratio: Some(Decimal::new(ratio, 1)),
+            avg_price: None,
+        },
+    );
+    fixture.store.publish_holder_trade(&trades).unwrap();
+    let repurchases = [
+        (offset_date(dates[1], -90), Some(25.into())),
+        (dates[0], None),
+        (dates[2], Some(75.into())),
+    ]
+    .map(|(ann_date, amount)| Repurchase {
+        security_id: id,
+        ann_date,
+        end_date: None,
+        proc: "实施".into(),
+        vol: None,
+        amount,
+        high_limit: None,
+        low_limit: None,
+    });
+    fixture.store.publish_repurchase(&repurchases).unwrap();
+    let pledge = PledgeStat {
+        security_id: id,
+        end_date: "1989-12-29".parse().unwrap(),
+        pledge_count: 1,
+        unrest_pledge: 50,
+        rest_pledge: 0,
+        total_share: 100,
+        pledge_ratio: Decimal::new(5, 1),
+    };
+    fixture
+        .store
+        .publish_pledge_stat(
+            &[
+                (1989, vec![pledge.clone()]),
+                (
+                    1990,
+                    vec![PledgeStat {
+                        end_date: dates[2],
+                        pledge_ratio: Decimal::new(2, 1),
+                        ..pledge
+                    }],
+                ),
+            ]
+            .into(),
+        )
+        .unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
+    for (field, expected) in [
+        (
+            "evt_holder_net_ratio_60d",
+            [0.2, -0.1, -0.1, -0.1, -0.1, -0.1],
+        ),
+        (
+            "evt_repurchase_amount_90d",
+            [25.0, 0.0, 75.0, 75.0, 75.0, 75.0],
+        ),
+        ("evt_pledge_ratio", [0.5, 0.5, 0.2, 0.2, 0.2, 0.2]),
+    ] {
+        assert_eq!(tushare_values(&panel, field, id), expected, "{field}");
+    }
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn etf_share_matches_exact_dates_and_uses_volume_adjustment() {
+    let fixture = market_fixture_for_year(2022, [18, 20, 12, 10, 9, 10]);
+    let dates = &fixture.dates;
+    let [stock, _, etf, _] = fixture.ids;
+    let mut actions = fixture.store.read_corporate_action().unwrap();
+    actions.push(CorporateAction {
+        security_id: etf,
+        ex_date: dates[2],
+        action_kind: ActionKind::EtfSplit,
+        cash_dividend_per_unit: Decimal::ZERO,
+        share_multiplier: 2.into(),
+        rights_ratio: Decimal::ZERO,
+        rights_price: Decimal::ZERO,
+        cum_adj_factor: 2.into(),
+    });
+    actions.sort_by_key(|row| (row.security_id, row.ex_date));
+    let mut bars = fixture.store.read_daily_bar_year(2022).unwrap();
+    for row in bars
+        .iter_mut()
+        .filter(|row| row.security_id == etf && row.trade_date >= dates[2])
+    {
+        row.pre_close = 5.into();
+        row.open = 5.into();
+        row.high = 5.into();
+        row.low = 5.into();
+        row.close = 5.into();
+        row.amount = 625.into();
+    }
+    fixture
+        .store
+        .publish_market_tables(&actions, &[(2022, bars)].into(), true)
+        .unwrap();
+    let shares =
+        [(dates[0], 100), (dates[1], 125), (dates[2], 250)].map(|(trade_date, fund_share)| {
+            FundShare {
+                security_id: etf,
+                trade_date,
+                fund_share,
+            }
+        });
+    fixture
+        .store
+        .publish_fund_share(&[(2022, shares.into())].into())
+        .unwrap();
+    let panel = MarketPanel::load(&fixture.store, dates[0], dates[5], 0, None).unwrap();
+    let values = tushare_values(&panel, "etf_share", etf);
+    assert!(values[0].is_nan());
+    assert_eq!(values[1..3], [125.0, 250.0]);
+    assert!(values[3..].iter().all(|value| value.is_nan()));
+    assert_eq!(
+        tushare_values(&panel, "ts_delay(etf_share, 1)", etf)[2],
+        250.0
+    );
+    assert_eq!(
+        tushare_values(&panel, "etf_share / volume", etf)[1..3],
+        [1.0, 2.0]
+    );
+    assert!(
+        tushare_values(&panel, "etf_share", stock)
+            .iter()
+            .all(|value| value.is_nan())
     );
 }

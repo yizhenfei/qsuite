@@ -1,5 +1,6 @@
 use qsuite_core::{
-    DailyBasic, Decimal, PRICE_SCALE, RATIO_SCALE, SecurityId, TradeDate, TradingCalendar,
+    DailyBasic, Decimal, PRICE_SCALE, RATIO_SCALE, SecurityId, SecurityType, TradeDate,
+    TradingCalendar,
 };
 use qsuite_store::{DataStore, Manifest};
 
@@ -32,10 +33,10 @@ pub fn build(
 ) -> Result<Manifest, IngestError> {
     DailyBuild {
         endpoint: ENDPOINT,
-        include_etfs: false,
+        security_types: &[SecurityType::Stock],
         entry: |manifest| &mut manifest.tables.daily_basic,
         stage: DataStore::stage_daily_basic,
-        convert,
+        convert: |id, date, row, warnings| Some(convert(id, date, row, warnings)),
     }
     .build(store, cutoff, audit)
 }

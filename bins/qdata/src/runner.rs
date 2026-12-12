@@ -1574,9 +1574,7 @@ fn verify_command(
             };
             return full_verify(store, audit, options, out, progress);
         }
-        if let Some(dataset) =
-            only.filter(|dataset| crate::tushare_runner::table_name(*dataset).is_some())
-        {
+        if let Some(dataset) = only.filter(|dataset| crate::tushare_runner::is_tushare(*dataset)) {
             return crate::tushare_runner::verify(store, &[dataset], options, out);
         }
         if only == Some(Dataset::EtfNav) {

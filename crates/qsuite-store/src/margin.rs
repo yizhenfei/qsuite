@@ -1,10 +1,10 @@
 use std::path::Path;
 
-use qsuite_core::{Decimal, MarginTrading, SecurityId, TradeDate};
+use qsuite_core::{Decimal, MarginTrading, SecurityId, SecurityType, TradeDate};
 
 use crate::{
     StoreError,
-    dataset_codec::{DailyDataset, dataset_codec, non_negative, validate_rows},
+    dataset_codec::{PartitionedDataset, dataset_codec, non_negative, validate_rows},
 };
 
 pub const MARGIN_TRADING_TABLE_STEM: &str = "margin_trading";
@@ -23,32 +23,37 @@ dataset_codec!(MarginTrading, read_margin_trading_parquet, write_margin_trading_
 });
 
 pub fn validate_margin_trading_table(rows: &[MarginTrading]) -> Result<(), StoreError> {
-    validate_rows(MARGIN_TRADING_TABLE_STEM, rows, DailyDataset::key, |row| {
-        non_negative(
-            [
-                ("margin_balance", Some(row.margin_balance)),
-                ("margin_buy", Some(row.margin_buy)),
-                ("margin_repay", row.margin_repay),
-                ("short_balance", row.short_balance),
-            ],
-            Decimal::ZERO,
-        )?;
-        non_negative(
-            [
-                ("short_volume", Some(row.short_volume)),
-                ("short_sell_volume", Some(row.short_sell_volume)),
-                ("short_repay_volume", row.short_repay_volume),
-            ],
-            0,
-        )
-    })
+    validate_rows(
+        MARGIN_TRADING_TABLE_STEM,
+        rows,
+        PartitionedDataset::key,
+        |row| {
+            non_negative(
+                [
+                    ("margin_balance", Some(row.margin_balance)),
+                    ("margin_buy", Some(row.margin_buy)),
+                    ("margin_repay", row.margin_repay),
+                    ("short_balance", row.short_balance),
+                ],
+                Decimal::ZERO,
+            )?;
+            non_negative(
+                [
+                    ("short_volume", Some(row.short_volume)),
+                    ("short_sell_volume", Some(row.short_sell_volume)),
+                    ("short_repay_volume", row.short_repay_volume),
+                ],
+                0,
+            )
+        },
+    )
 }
 
-impl DailyDataset for MarginTrading {
+impl PartitionedDataset for MarginTrading {
     const NAME: &'static str = MARGIN_TRADING_TABLE_STEM;
     const DIR: &'static str = MARGIN_TRADING_DIR;
-    const START_DATE: (i32, u8, u8) = (2010, 3, 31);
-    const ALLOW_ETF: bool = true;
+    const START_DATE: Option<(i32, u8, u8)> = Some((2010, 3, 31));
+    const SECURITY_TYPES: &'static [SecurityType] = &[SecurityType::Stock, SecurityType::Etf];
 
     fn key(&self) -> (SecurityId, TradeDate) {
         (self.security_id, self.trade_date)

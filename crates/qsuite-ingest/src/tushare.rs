@@ -113,6 +113,60 @@ pub struct FetchProgress {
     pub total_rows: usize,
 }
 
+pub(crate) struct FetchSlice {
+    pub key: String,
+    pub api: &'static str,
+    pub fields: &'static str,
+    pub params: Map<String, Value>,
+    pub date: TradeDate,
+    pub frozen: bool,
+}
+
+pub(crate) fn fetch_slices(
+    client: &mut TushareClient,
+    cache: &RawCache,
+    options: FetchOptions,
+    slices: Vec<FetchSlice>,
+    mut progress: impl FnMut(FetchProgress),
+) -> Result<(), IngestError> {
+    let mut total_rows = 0;
+    let total = slices.len();
+    for (idx, slice) in slices.into_iter().enumerate() {
+        let cached = if slice.frozen && !options.force {
+            completed(cache, &slice.key)?
+        } else {
+            None
+        };
+        let done = match cached {
+            Some(done) => done,
+            None => client.fetch_key(
+                cache,
+                &slice.key,
+                slice.api,
+                slice.fields,
+                slice.params,
+                true,
+            )?,
+        };
+        total_rows += done.total_rows;
+        progress(FetchProgress {
+            done: idx + 1,
+            total,
+            date: slice.date,
+            interval_ms: client.interval_ms(),
+            total_rows,
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn date_range_params(start: TradeDate, end: TradeDate) -> Map<String, Value> {
+    Map::from_iter([
+        ("start_date".into(), json!(compact_date(start))),
+        ("end_date".into(), json!(compact_date(end))),
+    ])
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DailyEndpoint {
     pub name: &'static str,
@@ -412,6 +466,14 @@ impl TushareClient {
                             return Err(api_error("Tushare", "permission denied (code 40203)"));
                         }
                         _ if response.msg.as_deref().is_some_and(is_rate_limit) => "API rate limit",
+                        50000..=59999
+                            if !response
+                                .msg
+                                .as_deref()
+                                .is_some_and(|msg| msg.contains("offset")) =>
+                        {
+                            "transient API server error"
+                        }
                         code => {
                             self.successes = 0;
                             return Err(api_error("Tushare", format!("API error (code {code})")));

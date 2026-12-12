@@ -36,7 +36,11 @@ impl Row<'_> {
     }
 
     pub(crate) fn security_id(&self) -> Option<SecurityId> {
-        self.value("ts_code")?.as_str()?.parse().ok()
+        self.text("ts_code")?.parse().ok()
+    }
+
+    pub(crate) fn text(&self, field: &str) -> Option<&str> {
+        self.value(field)?.as_str()
     }
 
     pub(crate) fn date(&self, field: &str) -> Option<TradeDate> {
@@ -71,11 +75,79 @@ impl Row<'_> {
     }
 }
 
+pub(crate) fn read_stock_rows(
+    cache: &RawCache,
+    key: &str,
+    allowed: &HashSet<SecurityId>,
+    mut consume: impl FnMut(SecurityId, Row<'_>) -> Result<(), IngestError>,
+) -> Result<(), IngestError> {
+    read_pages(cache, key, |page| {
+        for values in &page.items {
+            let row = Row {
+                fields: &page.fields,
+                values,
+            };
+            if let Some(id) = row.security_id().filter(|id| allowed.contains(id)) {
+                consume(id, row)?;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub(crate) fn announcement_date(
+    row: Row<'_>,
+    cutoff: TradeDate,
+    fallback: Option<TradeDate>,
+    audit: &mut AuditLog,
+    entity: &str,
+    key: &str,
+) -> Result<Option<TradeDate>, IngestError> {
+    let mut date = row.date("ann_date");
+    if row.is_missing("ann_date")
+        && let Some(fallback) = fallback
+    {
+        audit_rule(
+            audit,
+            entity,
+            key,
+            "ann_date_fallback",
+            format!("using {fallback}"),
+        )?;
+        date = Some(fallback);
+    }
+    if let Some(date) = date.filter(|&date| date <= cutoff) {
+        return Ok(Some(date));
+    }
+    let detail = date.map_or_else(
+        || "missing or invalid ann_date".into(),
+        |date| format!("ann_date {date} exceeds cutoff {cutoff}"),
+    );
+    audit_rule(audit, entity, key, "ann_date_skipped", detail)?;
+    Ok(None)
+}
+
+pub(crate) fn audit_rule(
+    audit: &mut AuditLog,
+    entity: &str,
+    key: &str,
+    rule: &str,
+    detail: impl Into<String>,
+) -> Result<(), IngestError> {
+    audit.record(AuditEvent::SpecialRuleApplied {
+        entity: entity.into(),
+        key: key.into(),
+        rule: rule.into(),
+        detail: detail.into(),
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct Warnings(Vec<(&'static str, &'static str)>);
 
 impl Warnings {
-    fn convert<T>(
+    pub(crate) fn convert<T>(
         &mut self,
         row: Row<'_>,
         field: &'static str,
@@ -178,10 +250,10 @@ type Stage<T> = fn(
 
 pub(crate) struct DailyBuild<T> {
     pub(crate) endpoint: DailyEndpoint,
-    pub(crate) include_etfs: bool,
+    pub(crate) security_types: &'static [SecurityType],
     pub(crate) entry: fn(&mut Manifest) -> &mut Option<PartitionedTableManifest>,
     pub(crate) stage: Stage<T>,
-    pub(crate) convert: fn(SecurityId, TradeDate, Row<'_>, &mut Warnings) -> T,
+    pub(crate) convert: fn(SecurityId, TradeDate, Row<'_>, &mut Warnings) -> Option<T>,
 }
 
 impl<T> DailyBuild<T> {
@@ -196,7 +268,11 @@ impl<T> DailyBuild<T> {
         let mut manifest = store.read_manifest()?;
         let calendar = store.read_trading_calendar()?;
         let refs = store.read_security_info()?;
-        let allowed = securities(&refs, self.include_etfs);
+        let allowed: HashSet<_> = refs
+            .iter()
+            .filter(|row| self.security_types.contains(&row.security_type))
+            .map(|row| row.security_id)
+            .collect();
         let mut dates = self
             .endpoint
             .dates(&calendar, cutoff.min(manifest.latest_trade_date()?))
@@ -224,7 +300,9 @@ impl<T> DailyBuild<T> {
                         let mut warnings = Warnings::default();
                         let converted = (self.convert)(id, date, row, &mut warnings);
                         warnings.record(audit, self.endpoint.name, format!("{id}/{date}"))?;
-                        rows.insert((id, date), converted);
+                        if let Some(converted) = converted {
+                            rows.insert((id, date), converted);
+                        }
                     }
                     Ok(())
                 })?;

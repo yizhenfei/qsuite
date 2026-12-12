@@ -4,7 +4,7 @@ use qsuite_core::{DailyBasic, Decimal, SecurityId, TradeDate};
 
 use crate::{
     StoreError,
-    dataset_codec::{DailyDataset, dataset_codec, non_negative, validate_rows},
+    dataset_codec::{PartitionedDataset, dataset_codec, non_negative, validate_rows},
 };
 
 pub const DAILY_BASIC_TABLE_STEM: &str = "daily_basic";
@@ -26,24 +26,29 @@ dataset_codec!(DailyBasic, read_daily_basic_parquet, write_daily_basic_parquet, 
 });
 
 pub fn validate_daily_basic_table(rows: &[DailyBasic]) -> Result<(), StoreError> {
-    validate_rows(DAILY_BASIC_TABLE_STEM, rows, DailyDataset::key, |row| {
-        non_negative(
-            [
-                ("turnover_rate", row.turnover_rate),
-                ("turnover_rate_f", row.turnover_rate_f),
-                ("dv_ratio", row.dv_ratio),
-                ("dv_ttm", row.dv_ttm),
-            ],
-            Decimal::ZERO,
-        )?;
-        non_negative([("free_share", row.free_share)], 0)
-    })
+    validate_rows(
+        DAILY_BASIC_TABLE_STEM,
+        rows,
+        PartitionedDataset::key,
+        |row| {
+            non_negative(
+                [
+                    ("turnover_rate", row.turnover_rate),
+                    ("turnover_rate_f", row.turnover_rate_f),
+                    ("dv_ratio", row.dv_ratio),
+                    ("dv_ttm", row.dv_ttm),
+                ],
+                Decimal::ZERO,
+            )?;
+            non_negative([("free_share", row.free_share)], 0)
+        },
+    )
 }
 
-impl DailyDataset for DailyBasic {
+impl PartitionedDataset for DailyBasic {
     const NAME: &'static str = DAILY_BASIC_TABLE_STEM;
     const DIR: &'static str = DAILY_BASIC_DIR;
-    const START_DATE: (i32, u8, u8) = (2005, 1, 4);
+    const START_DATE: Option<(i32, u8, u8)> = Some((2005, 1, 4));
 
     fn key(&self) -> (SecurityId, TradeDate) {
         (self.security_id, self.trade_date)

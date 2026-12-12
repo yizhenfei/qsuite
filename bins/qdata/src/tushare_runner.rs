@@ -8,7 +8,8 @@ use qsuite_ingest::tushare::{
     DEFAULT_MIN_INTERVAL_MS, DEFAULT_PAGE_LIMIT, FetchOptions, FetchProgress, TushareClient,
 };
 use qsuite_ingest::{
-    AuditLog, RawCache, SINA_CALENDAR_REL, daily_basic, financial, margin, money_flow,
+    AuditLog, RawCache, SINA_CALENDAR_REL, daily_basic, events, financial, forecast, fund_share,
+    index_weight, margin, money_flow,
 };
 use qsuite_storage::config::TushareConfig;
 use qsuite_store::{DataStore, Manifest, StoreError, VerifyOptions};
@@ -16,11 +17,15 @@ use qsuite_store::{DataStore, Manifest, StoreError, VerifyOptions};
 use crate::runner::{RunResult, with_audit};
 use crate::{Command, Dataset, resolve_cutoff_date};
 
-const DATASETS: [Dataset; 4] = [
+const DATASETS: [Dataset; 8] = [
     Dataset::DailyBasic,
     Dataset::Margin,
     Dataset::MoneyFlow,
     Dataset::Financial,
+    Dataset::Forecast,
+    Dataset::IndexWeight,
+    Dataset::Events,
+    Dataset::FundShare,
 ];
 const TOKEN_REQUIRED: &str = "set TUSHARE_TOKEN to fetch Tushare data";
 
@@ -76,7 +81,7 @@ pub(crate) fn extension(
         } => (Operation::Sync, *only, cutoff, *force, *allow_coverage_lag),
         _ => return Ok(None),
     };
-    if only.is_some_and(|dataset| table_name(dataset).is_none()) {
+    if only.is_some_and(|dataset| !is_tushare(dataset)) {
         return Ok(None);
     }
     let token = config.resolve_token();
@@ -127,31 +132,14 @@ impl Extension {
         let cutoff = self.options.cutoff;
         let cache = RawCache::new(store.raw_dir());
         if let Some(dataset) = self.only.filter(|_| !self.configured) {
-            let raw = cache.root().join("tushare").join(match dataset {
-                Dataset::DailyBasic => "daily_basic",
-                Dataset::Margin => "margin_detail",
-                Dataset::MoneyFlow => "moneyflow",
-                Dataset::Financial => "income_vip",
-                _ => unreachable!(),
-            });
-            let has_cache = if dataset == Dataset::Financial {
-                [
-                    "income_vip",
-                    "balancesheet_vip",
-                    "cashflow_vip",
-                    "fina_indicator_vip",
-                ]
-                .into_iter()
-                .try_fold(false, |found, api| {
-                    if found {
-                        Ok(true)
-                    } else {
-                        has_completed_raw(&raw.with_file_name(api))
-                    }
-                })?
-            } else {
-                has_completed_raw(&raw)?
-            };
+            let raw = cache.root().join("tushare");
+            let mut has_cache = false;
+            for api in raw_endpoints(dataset) {
+                if has_completed_raw(&raw.join(api))? {
+                    has_cache = true;
+                    break;
+                }
+            }
             if !has_cache {
                 return Err(
                     format!("no completed {} cache. {TOKEN_REQUIRED}", dataset.as_str()).into(),
@@ -164,7 +152,7 @@ impl Extension {
             &cutoff.to_string(),
             |audit| {
                 let calendar =
-                    if self.client.is_some() && datasets.iter().any(|&d| d != Dataset::Financial) {
+                    if self.client.is_some() && datasets.iter().copied().any(needs_calendar) {
                         Some(fetch_calendar(store, &cache, cutoff, audit)?)
                     } else {
                         None
@@ -172,7 +160,12 @@ impl Extension {
                 for &dataset in datasets {
                     if let Some(client) = &mut self.client {
                         let progress = |p: FetchProgress| {
-                            let step = if dataset == Dataset::Financial { 5 } else { 50 };
+                            let step = if matches!(dataset, Dataset::Financial | Dataset::Forecast)
+                            {
+                                5
+                            } else {
+                                50
+                            };
                             if live_stderr
                                 && (p.done == 1 || p.done == p.total || p.done.is_multiple_of(step))
                             {
@@ -187,37 +180,60 @@ impl Extension {
                                 );
                             }
                         };
-                        if dataset == Dataset::Financial {
-                            financial::fetch(client, &cache, self.options, progress)?;
-                        } else {
-                            let calendar =
-                                calendar.as_ref().expect("daily fetch requires calendar");
-                            match dataset {
-                                Dataset::DailyBasic => daily_basic::fetch(
-                                    client,
-                                    &cache,
-                                    calendar,
-                                    self.options,
-                                    audit,
-                                    progress,
-                                )?,
-                                Dataset::Margin => margin::fetch(
-                                    client,
-                                    &cache,
-                                    calendar,
-                                    self.options,
-                                    audit,
-                                    progress,
-                                )?,
-                                Dataset::MoneyFlow => money_flow::fetch(
-                                    client,
-                                    &cache,
-                                    calendar,
-                                    self.options,
-                                    audit,
-                                    progress,
-                                )?,
-                                _ => unreachable!(),
+                        match dataset {
+                            Dataset::Financial => {
+                                financial::fetch(client, &cache, self.options, progress)?
+                            }
+                            Dataset::Forecast => {
+                                forecast::fetch(client, &cache, self.options, progress)?
+                            }
+                            Dataset::IndexWeight => {
+                                index_weight::fetch(client, &cache, self.options, progress)?
+                            }
+                            _ => {
+                                let calendar = calendar.as_ref().expect("fetch requires calendar");
+                                match dataset {
+                                    Dataset::DailyBasic => daily_basic::fetch(
+                                        client,
+                                        &cache,
+                                        calendar,
+                                        self.options,
+                                        audit,
+                                        progress,
+                                    )?,
+                                    Dataset::Margin => margin::fetch(
+                                        client,
+                                        &cache,
+                                        calendar,
+                                        self.options,
+                                        audit,
+                                        progress,
+                                    )?,
+                                    Dataset::MoneyFlow => money_flow::fetch(
+                                        client,
+                                        &cache,
+                                        calendar,
+                                        self.options,
+                                        audit,
+                                        progress,
+                                    )?,
+                                    Dataset::Events => events::fetch(
+                                        client,
+                                        &cache,
+                                        calendar,
+                                        self.options,
+                                        progress,
+                                    )?,
+                                    Dataset::FundShare => fund_share::fetch(
+                                        client,
+                                        &cache,
+                                        calendar,
+                                        self.options,
+                                        audit,
+                                        progress,
+                                    )?,
+                                    _ => unreachable!(),
+                                }
                             }
                         }
                     }
@@ -227,10 +243,16 @@ impl Extension {
                             Dataset::Margin => margin::build(store, cutoff, audit)?,
                             Dataset::MoneyFlow => money_flow::build(store, cutoff, audit)?,
                             Dataset::Financial => financial::build(store, cutoff, audit)?,
+                            Dataset::Forecast => forecast::build(store, cutoff, audit)?,
+                            Dataset::IndexWeight => index_weight::build(store, cutoff, audit)?,
+                            Dataset::Events => events::build(store, cutoff, audit)?,
+                            Dataset::FundShare => fund_share::build(store, cutoff, audit)?,
                             _ => unreachable!(),
                         };
-                        let rows =
-                            row_count(&manifest, dataset).expect("build publishes the dataset");
+                        let rows: u64 = table_counts(&manifest, dataset)?
+                            .into_iter()
+                            .map(|(_, rows)| rows)
+                            .sum();
                         writeln!(out, "[build] {} done (rows={rows})", dataset.as_str())?;
                     }
                 }
@@ -287,31 +309,80 @@ fn fetch_calendar(
     Ok(qsuite_ingest::prepare_calendar(store, cutoff, Some(audit))?)
 }
 
-pub(crate) fn table_name(dataset: Dataset) -> Option<&'static str> {
-    Some(match dataset {
-        Dataset::DailyBasic => "daily_basic",
-        Dataset::Margin => "margin_trading",
-        Dataset::MoneyFlow => "money_flow",
-        Dataset::Financial => "financial_report",
-        _ => return None,
-    })
+pub(crate) fn is_tushare(dataset: Dataset) -> bool {
+    DATASETS.contains(&dataset)
 }
 
-fn row_count(manifest: &Manifest, dataset: Dataset) -> Option<u64> {
+fn needs_calendar(dataset: Dataset) -> bool {
+    matches!(
+        dataset,
+        Dataset::DailyBasic
+            | Dataset::Margin
+            | Dataset::MoneyFlow
+            | Dataset::Events
+            | Dataset::FundShare
+    )
+}
+
+fn raw_endpoints(dataset: Dataset) -> &'static [&'static str] {
+    match dataset {
+        Dataset::DailyBasic => &["daily_basic"],
+        Dataset::Margin => &["margin_detail"],
+        Dataset::MoneyFlow => &["moneyflow"],
+        Dataset::Financial => &[
+            "income_vip",
+            "balancesheet_vip",
+            "cashflow_vip",
+            "fina_indicator_vip",
+        ],
+        Dataset::Forecast => &["forecast_vip", "express_vip"],
+        Dataset::IndexWeight => &["index_weight"],
+        Dataset::Events => &[
+            "share_float",
+            "stk_holdertrade",
+            "repurchase",
+            "pledge_stat",
+            "stk_holdernumber",
+        ],
+        Dataset::FundShare => &["fund_share"],
+        _ => unreachable!(),
+    }
+}
+
+fn table_counts(
+    manifest: &Manifest,
+    dataset: Dataset,
+) -> Result<Vec<(&'static str, u64)>, StoreError> {
     let tables = &manifest.tables;
-    let table = match dataset {
-        Dataset::DailyBasic => tables.daily_basic.as_ref(),
-        Dataset::Margin => tables.margin_trading.as_ref(),
-        Dataset::MoneyFlow => tables.money_flow.as_ref(),
-        Dataset::Financial => {
-            return tables
-                .financial_report
-                .as_ref()
-                .map(|entry| entry.row_count);
-        }
-        _ => return None,
-    }?;
-    Some(table.row_count)
+    macro_rules! counts {
+        ($($table:ident),+ $(,)?) => {
+            [$((stringify!($table), tables.$table.as_ref().map(|entry| entry.row_count))),+]
+                .into_iter()
+                .map(|(name, count)| {
+                    count.map(|count| (name, count)).ok_or_else(|| {
+                        StoreError::InvariantViolation(format!("{name} missing from manifest"))
+                    })
+                })
+                .collect()
+        };
+    }
+    match dataset {
+        Dataset::DailyBasic => counts!(daily_basic),
+        Dataset::Margin => counts!(margin_trading),
+        Dataset::MoneyFlow => counts!(money_flow),
+        Dataset::Financial => counts!(financial_report),
+        Dataset::Forecast => counts!(forecast, express),
+        Dataset::IndexWeight => counts!(index_weight),
+        Dataset::Events => counts!(
+            share_float,
+            holder_trade,
+            repurchase,
+            pledge_stat,
+            holder_number
+        ),
+        Dataset::FundShare => counts!(fund_share),
+        _ => unreachable!(),
+    }
 }
 
 pub(crate) fn verify(
@@ -321,17 +392,10 @@ pub(crate) fn verify(
     out: &mut impl Write,
 ) -> RunResult {
     let manifest = store.read_manifest()?;
-    let names: Vec<_> = datasets
-        .iter()
-        .map(|&dataset| {
-            let name = table_name(dataset).expect("Tushare dataset");
-            row_count(&manifest, dataset)
-                .map(|rows| (name, rows))
-                .ok_or_else(|| {
-                    StoreError::InvariantViolation(format!("{name} missing from manifest"))
-                })
-        })
-        .collect::<Result<_, _>>()?;
+    let mut names = Vec::new();
+    for &dataset in datasets {
+        names.extend(table_counts(&manifest, dataset)?);
+    }
     let report = store.verify_all_report_with_options(options)?;
     let issues: Vec<_> = report
         .issues

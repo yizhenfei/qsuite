@@ -44,3 +44,12 @@ pub use daily_basic::DailyBasic;
 pub use financial::FinancialReport;
 pub use margin::MarginTrading;
 pub use money_flow::MoneyFlow;
+
+pub mod events;
+pub mod forecast;
+pub mod fund_share;
+pub mod index_weight;
+pub use events::{HolderNumber, HolderTrade, PledgeStat, Repurchase, ShareFloat};
+pub use forecast::{Express, Forecast};
+pub use fund_share::FundShare;
+pub use index_weight::{IndexWeight, PHASE2_WEIGHT_INDICES};

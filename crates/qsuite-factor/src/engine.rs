@@ -60,7 +60,10 @@ impl<'a> Data<'a> {
             CircCap => &p.circ_cap,
             IsSt => return Self::Boolean(Cow::Borrowed(&p.is_st)),
             HasPriceLimit => return Self::Boolean(Cow::Borrowed(&p.has_price_limit)),
-            field => &datasets[&field],
+            EvtForecastIsLoss => {
+                return Self::Boolean(Cow::Borrowed(datasets.forecast_is_loss.as_deref().unwrap()));
+            }
+            field => &datasets.numeric[&field],
         }))
     }
     fn numbers(&self) -> &[f64] {
