@@ -1,7 +1,7 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
 use crate::{ComplexityGateConfig, DedupGateConfig, LlmError, QualityGateConfig};
-use qsuite_eval::FactorEvalReport;
+use qsuite_eval::{FactorEvalReport, IcSummary};
 use qsuite_factor::{AstComplexity, FactorSpec, measure_complexity};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,43 @@ pub struct QualityVerdict {
     pub failures: Vec<QualityFailure>,
 }
 
+fn at_least(value: Option<f64>, min: f64) -> bool {
+    value.is_some_and(|x| x.is_finite() && x >= min)
+}
+
+fn signal_checks(
+    ic: &IcSummary,
+    avg_pool_count: f64,
+    universe_avg_size: f64,
+    cfg: &QualityGateConfig,
+) -> (f64, [bool; 5]) {
+    let coverage = avg_pool_count / universe_avg_size;
+    let valid =
+        valid_nonnegative(coverage) && universe_avg_size.is_finite() && universe_avg_size > 0.0;
+    (
+        if valid { coverage } else { 0.0 },
+        [
+            valid && coverage >= cfg.min_coverage_ratio,
+            ic.periods >= cfg.min_ic_periods,
+            at_least(ic.mean, cfg.min_rank_ic_mean),
+            at_least(ic.annualized_ir, cfg.min_rank_ic_ann_ir),
+            at_least(ic.t_stat, cfg.min_rank_ic_t_stat),
+        ],
+    )
+}
+
+pub(crate) fn passes_signal_gate(
+    ic: &IcSummary,
+    avg_pool_count: f64,
+    universe_avg_size: f64,
+    cfg: &QualityGateConfig,
+) -> bool {
+    signal_checks(ic, avg_pool_count, universe_avg_size, cfg)
+        .1
+        .into_iter()
+        .all(|passed| passed)
+}
+
 pub fn evaluate_quality_gate(
     report: &FactorEvalReport,
     universe_avg_size: f64,
@@ -64,10 +101,8 @@ pub fn evaluate_quality_gate(
 ) -> QualityVerdict {
     let p = &report.portfolio;
     let ic = &report.rank_ic;
-    let coverage = p.avg_pool_count / universe_avg_size;
-    let coverage_valid =
-        valid_nonnegative(coverage) && universe_avg_size.is_finite() && universe_avg_size > 0.0;
-    let coverage_ratio = if coverage_valid { coverage } else { 0.0 };
+    let (coverage_ratio, [coverage, periods, mean, ir, t_stat]) =
+        signal_checks(ic, p.avg_pool_count, universe_avg_size, cfg);
     let (mut positive, mut total, mut largest) = (0, 0.0, 0.0_f64);
     let years = &report.yearly_breakdown;
     let yearly_valid = !years.is_empty() && years.iter().all(|y| y.excess_pnl.is_finite());
@@ -83,7 +118,6 @@ pub fn evaluate_quality_gate(
     };
     let share_valid = yearly_valid && total.is_finite() && total > 0.0;
     let max_single_period_share = if share_valid { largest / total } else { 1.0 };
-    let at_least = |v: Option<f64>, min| v.is_some_and(|x| x.is_finite() && x >= min);
     let at_most = |v: Option<f64>, max| v.is_some_and(|x| x.is_finite() && x <= max);
     let monotonicity = report.quantiles.as_ref().and_then(|q| q.monotonicity_corr);
     let turnover_ok = cfg
@@ -99,12 +133,12 @@ pub fn evaluate_quality_gate(
     }
     let blocked = report.constraints.limit_up_blocked_ratio;
     check! {
-        LowCoverage: coverage_valid && coverage_ratio >= cfg.min_coverage_ratio,
-        InsufficientPeriods: ic.periods >= cfg.min_ic_periods,
+        LowCoverage: coverage,
+        InsufficientPeriods: periods,
         HighExecutionFriction: at_most(Some(blocked), cfg.max_limit_up_blocked_ratio),
-        WeakRankIc: at_least(ic.mean, cfg.min_rank_ic_mean),
-        LowRankIcIr: at_least(ic.annualized_ir, cfg.min_rank_ic_ann_ir),
-        LowRankIcTStat: at_least(ic.t_stat, cfg.min_rank_ic_t_stat),
+        WeakRankIc: mean,
+        LowRankIcIr: ir,
+        LowRankIcTStat: t_stat,
         PoorMonotonicity: at_least(monotonicity, cfg.min_monotonicity_corr),
         LowPortfolioIr: at_least(p.ir, cfg.min_ir),
         LowFitness: at_least(p.fitness, cfg.min_fitness),
@@ -123,7 +157,10 @@ pub fn evaluate_quality_gate(
 }
 
 pub fn should_flip_sign(report: &FactorEvalReport, cfg: &QualityGateConfig) -> bool {
-    let mean = report.rank_ic.mean;
+    should_flip_mean(report.rank_ic.mean, cfg)
+}
+
+pub(crate) fn should_flip_mean(mean: Option<f64>, cfg: &QualityGateConfig) -> bool {
     cfg.auto_flip_sign && mean.is_some_and(|m| m.is_finite() && m <= -cfg.min_rank_ic_mean)
 }
 

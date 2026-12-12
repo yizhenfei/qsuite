@@ -1,13 +1,14 @@
 use crate::{
     ComputePool, EvalConfig, EvalContext, EvalError, FactorEvalReport, FactorEvalRunTiming,
-    forward::ForwardReturns,
+    IcSummary, forward::ForwardReturns, timing::dur_us,
 };
 use qsuite_data_engine::DataView;
 use qsuite_factor::{CheckedFactor, FactorSpec, SharedExpressions};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Instant;
 
 const POOL_LIMIT: usize = 768 * 1024 * 1024;
 const EXPRESSION_LIMIT: usize = 192 * 1024 * 1024;
@@ -52,10 +53,111 @@ impl Drop for Reservation {
     }
 }
 
+struct ForwardGroup {
+    returns: Arc<ForwardReturns>,
+    _reservation: Reservation,
+    owners: Vec<Arc<DataView>>,
+}
+
+impl ForwardGroup {
+    fn matches(&self, view: &Arc<DataView>, horizon: usize) -> bool {
+        if self.returns.horizon != horizon {
+            return false;
+        }
+        let owner = &self.owners[0];
+        Arc::ptr_eq(owner, view)
+            || (owner.securities().len() == view.securities().len()
+                && owner.initial_price_history == view.initial_price_history
+                && owner.prices.len() == view.prices.len()
+                && owner.limits == view.limits
+                && owner.prices.iter().zip(&view.prices).all(|(a, b)| {
+                    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+                }))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ForwardRegistry(Arc<Mutex<Vec<ForwardGroup>>>);
+
+struct ForwardLease {
+    registry: ForwardRegistry,
+    returns: Arc<ForwardReturns>,
+    owner: Arc<DataView>,
+    shared: bool,
+}
+
+impl ForwardLease {
+    fn acquire(pool: &ComputePool, view: &Arc<DataView>, horizon: usize) -> Option<Self> {
+        let registry = &pool.active_returns;
+        let mut groups = registry.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Keep strong DataView refs only while batches are live and never clone them past the mutex, so JobDataSession::prepare's Arc::get_mut never spuriously fails.
+        let (returns, shared) =
+            if let Some(group) = groups.iter_mut().find(|g| g.matches(view, horizon)) {
+                group.owners.push(view.clone());
+                (group.returns.clone(), true)
+            } else {
+                let data = ForwardReturns::new(
+                    view.prices.len(),
+                    view.securities().len(),
+                    horizon,
+                    &view.initial_price_history,
+                )?;
+                let mut reservation = Reservation {
+                    used: pool.reserved_bytes.clone(),
+                    bytes: 0,
+                };
+                if reservation.reserve(data.bytes, data.bytes) == 0 {
+                    return None;
+                }
+                let returns = Arc::new(data);
+                groups.push(ForwardGroup {
+                    returns: returns.clone(),
+                    _reservation: reservation,
+                    owners: vec![view.clone()],
+                });
+                (returns, false)
+            };
+        Some(Self {
+            registry: registry.clone(),
+            returns,
+            owner: view.clone(),
+            shared,
+        })
+    }
+}
+
+impl Drop for ForwardLease {
+    fn drop(&mut self) {
+        let mut groups = self.registry.0.lock().unwrap_or_else(|e| e.into_inner());
+        let group = groups
+            .iter()
+            .position(|g| Arc::ptr_eq(&g.returns, &self.returns))
+            .expect("active returns group");
+        let owners = &mut groups[group].owners;
+        let index = owners
+            .iter()
+            .position(|owner| Arc::ptr_eq(&self.owner, owner))
+            .expect("active returns owner");
+        owners.swap_remove(index);
+        if owners.is_empty() {
+            // Release quota before unlocking so the next acquire cannot miss both the removed group and its bytes.
+            groups.swap_remove(group);
+        }
+    }
+}
+
+pub struct ScreenedEvaluation {
+    pub signal: Vec<f64>,
+    pub rank_ic: IcSummary,
+    pub report: Option<FactorEvalReport>,
+    pub timing: FactorEvalRunTiming,
+    pub screen_us: u64,
+}
+
 pub struct EvalBatch {
     view: Arc<DataView>,
     config: EvalConfig,
-    pub(crate) forward: Option<ForwardReturns>,
+    forward: Option<ForwardLease>,
     pub(crate) expressions: Option<SharedExpressions>,
     reservation: Reservation,
 }
@@ -67,18 +169,12 @@ impl EvalBatch {
         config: EvalConfig,
         batch_size: usize,
     ) -> Self {
-        let mut reservation = Reservation {
+        let reservation = Reservation {
             used: pool.reserved_bytes.clone(),
             bytes: 0,
         };
         let forward = if batch_size >= 2 {
-            ForwardReturns::new(
-                view.prices.len(),
-                view.securities().len(),
-                config.ic_horizon,
-                &view.initial_price_history,
-            )
-            .filter(|data| reservation.reserve(data.bytes, data.bytes) == data.bytes)
+            ForwardLease::acquire(pool, &view, config.ic_horizon)
         } else {
             None
         };
@@ -122,7 +218,15 @@ impl EvalBatch {
     }
 
     pub fn reserved_bytes(&self) -> usize {
-        self.reservation.bytes
+        self.reservation.bytes + self.forward.as_ref().map_or(0, |lease| lease.returns.bytes)
+    }
+
+    pub fn shared_forward_returns(&self) -> bool {
+        self.forward.as_ref().is_some_and(|lease| lease.shared)
+    }
+
+    pub(crate) fn forward(&self) -> Option<&ForwardReturns> {
+        self.forward.as_ref().map(|lease| lease.returns.as_ref())
     }
 
     pub fn context(&self) -> EvalContext<'_> {
@@ -131,6 +235,64 @@ impl EvalBatch {
 
     pub fn config(&self) -> &EvalConfig {
         &self.config
+    }
+
+    pub fn evaluate_screened(
+        &self,
+        spec: &FactorSpec,
+        signal: Option<Vec<f64>>,
+        proceed: impl FnOnce(&IcSummary, f64) -> bool,
+    ) -> Result<ScreenedEvaluation, EvalError> {
+        let started = Instant::now();
+        let ctx = self.context();
+        ctx.check_config(&self.config)?;
+        let mut timing = FactorEvalRunTiming::default();
+        let stage = Instant::now();
+        let (effective, checked) = crate::prepare_factor(spec, &self.config)?;
+        timing.check_factor_us = dur_us(stage.elapsed());
+        let values = if let Some(signal) = signal {
+            signal
+        } else {
+            let (signal, expr) = ctx.evaluate_batch_signal(&checked, Some(self))?;
+            timing.expr_eval = expr;
+            signal
+        };
+        let stage = Instant::now();
+        let sample = ctx.build_sample_from_factor_signal(&values, checked.warmup_days)?;
+        timing.build_observations_us = dur_us(stage.elapsed());
+        let forward = self.forward();
+        let (prepared, screen) = crate::sim::prepare_ic(&sample, &self.config, ctx.mode(), forward);
+        let rank_ic = prepared.summary(self.config.ic_horizon);
+        let screen_us = screen.total_us;
+        let report = if proceed(&rank_ic, prepared.avg_pool_count) {
+            let (report, mut sim, metrics) = ctx.evaluate_sample_for_spec(
+                &effective,
+                checked,
+                &self.config,
+                &sample,
+                forward,
+                Some(prepared),
+            );
+            sim.total_us += screen.total_us;
+            sim.ic_us += screen.ic_us;
+            sim.forward_rows_built += screen.forward_rows_built;
+            sim.forward_rows_reused += screen.forward_rows_reused;
+            timing.simulate = sim;
+            timing.compute_metrics_us = metrics;
+            Some(report)
+        } else {
+            timing.simulate = screen;
+            None
+        };
+        drop(sample);
+        timing.total_us = dur_us(started.elapsed());
+        Ok(ScreenedEvaluation {
+            signal: values,
+            rank_ic,
+            report,
+            timing,
+            screen_us,
+        })
     }
 
     pub fn evaluate_with_signal_and_timing(
@@ -147,7 +309,7 @@ impl EvalBatch {
         values: &[f64],
     ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
         self.context()
-            .evaluate_signal_inner(spec, values, &self.config, self.forward.as_ref())
+            .evaluate_signal_inner(spec, values, &self.config, self.forward())
     }
 }
 
@@ -298,6 +460,106 @@ mod tests {
             assert_eq!(format!("{r1:?}"), format!("{r2:?}"));
         }
         drop(cached);
+        assert_eq!(pool.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn active_batches_share_only_identical_forward_inputs() {
+        let pool = ComputePool::new(1);
+        let (mut a, cfg) = fixture();
+        let view = Arc::get_mut(&mut a).unwrap();
+        view.prices[0][0] = 0.;
+        view.prices[1][0] = f64::NAN;
+        let mut b = Arc::new((*a).clone());
+        let first = EvalBatch::new(&pool, a.clone(), cfg.clone(), 2);
+        let second = EvalBatch::new(&pool, b.clone(), cfg.clone(), 2);
+        assert!(first.forward().is_some() && !first.shared_forward_returns());
+        assert!(second.shared_forward_returns());
+        assert_eq!(
+            pool.reserved_bytes.load(Ordering::Relaxed),
+            first.reserved_bytes()
+        );
+        let spec = checked("cs_rank(close)").spec;
+        let (r, _, t) = first.evaluate_with_signal_and_timing(&spec).unwrap();
+        assert!(t.simulate.forward_rows_built > 0);
+        drop(first);
+        assert!(Arc::get_mut(&mut a).is_some());
+        let (s, _, u) = second.evaluate_with_signal_and_timing(&spec).unwrap();
+        assert_eq!(u.simulate.forward_rows_built, 0);
+        assert_eq!(
+            u.simulate.forward_rows_reused,
+            t.simulate.forward_rows_built
+        );
+        assert_eq!(format!("{r:?}"), format!("{s:?}"));
+        for change in 0..7 {
+            let mut v = (*b).clone();
+            let mut c = cfg.clone();
+            match change {
+                0 => c.ic_horizon = 2,
+                1 => v.prices[0][0] = -0.,
+                2 => v.prices[1][0] = f64::from_bits(f64::NAN.to_bits() + 1),
+                3 => {
+                    v.limits[0][2] =
+                        qsuite_data_engine::Restrictions::from_flags(false, false, false, true)
+                }
+                4 => v.initial_price_history[3] = Some((1, 1)),
+                5 => {
+                    v.panel.securities.pop();
+                }
+                _ => v.prices[2][4] = 1.0_f64.next_up(),
+            }
+            let different = EvalBatch::new(&pool, Arc::new(v), c, 2);
+            assert!(
+                different.forward().is_some() && !different.shared_forward_returns(),
+                "{change}"
+            );
+        }
+        let third = EvalBatch::new(&pool, b.clone(), cfg.clone(), 2);
+        drop(second);
+        assert!(EvalBatch::new(&pool, a.clone(), cfg.clone(), 2).shared_forward_returns());
+        assert!(EvalBatch::new(&pool, a.clone(), cfg, 1).forward().is_none());
+        drop(third);
+        assert!(Arc::get_mut(&mut b).is_some());
+        assert!(pool.active_returns.0.lock().unwrap().is_empty());
+        assert_eq!(pool.reserved_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn parallel_batches_reserve_a_single_forward_table_and_cleanup_on_unwind() {
+        let pool = ComputePool::new(1);
+        let (view, cfg) = fixture();
+        let barrier = std::sync::Barrier::new(15);
+        let shared = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..15 {
+                scope.spawn(|| {
+                    let mut local = Arc::new((*view).clone());
+                    barrier.wait();
+                    let batch = EvalBatch::new(&pool, local.clone(), cfg.clone(), 3);
+                    shared.fetch_add(
+                        usize::from(batch.shared_forward_returns()),
+                        Ordering::Relaxed,
+                    );
+                    barrier.wait();
+                    assert_eq!(
+                        pool.reserved_bytes.load(Ordering::Relaxed),
+                        batch.reserved_bytes()
+                    );
+                    drop(batch);
+                    assert!(Arc::get_mut(&mut local).is_some());
+                });
+            }
+        });
+        assert_eq!(shared.load(Ordering::Relaxed), 14);
+        assert_eq!(pool.reserved_bytes.load(Ordering::Relaxed), 0);
+        let mut local = Arc::new((*view).clone());
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _batch = EvalBatch::new(&pool, local.clone(), cfg, 4);
+            panic!("evaluation error");
+        }));
+        assert!(panic.is_err());
+        assert!(Arc::get_mut(&mut local).is_some());
+        assert!(pool.active_returns.0.lock().unwrap().is_empty());
         assert_eq!(pool.reserved_bytes.load(Ordering::Relaxed), 0);
     }
 

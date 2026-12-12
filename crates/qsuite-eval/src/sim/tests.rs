@@ -252,9 +252,11 @@ fn quintiles_match_sorted_buckets_and_restricted_positions_bitwise() {
             signal: &signal,
             groups: &groups,
         };
-        state.update(&mut series, &obs, &signal, &limits, &excess, book);
+        state.assign_buckets(&obs, &signal);
+        state.update(&mut series, &obs, &limits, &excess, book);
         shared.prepare_order(&obs.members, &signal, &mut sorter);
-        shared.update(&mut shared_series, &obs, &signal, &limits, &excess, book);
+        shared.assign_buckets(&obs, &signal);
+        shared.update(&mut shared_series, &obs, &limits, &excess, book);
         for q in 0..5 {
             assert_eq!(shared_series[q][t].to_bits(), series[q][t].to_bits());
         }
@@ -380,7 +382,7 @@ fn shared_returns_match_recomputed_ic_and_portfolio_for_each_effective_sample() 
             }
             for mode in [NeutralizeMode::Sector, NeutralizeMode::None] {
                 let expected = simulate(&data, &cfg, mode);
-                let actual = simulate_with_timing(&data, &cfg, mode, Some(&returns)).0;
+                let actual = simulate_with_timing(&data, &cfg, mode, Some(&returns), None).0;
                 assert_eq!(actual.ic.len(), expected.ic.len());
                 for (a, e) in actual.ic.iter().zip(&expected.ic) {
                     assert_eq!(a.sample_count, e.sample_count);
@@ -398,6 +400,163 @@ fn shared_returns_match_recomputed_ic_and_portfolio_for_each_effective_sample() 
                     .zip(expected.quantiles.iter().flatten())
                 {
                     assert_eq!(a.to_bits(), e.to_bits());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prepared_ic_preserves_full_simulation_and_coverage_bitwise() {
+    const N: usize = 281;
+    let days = 13;
+    let first = 3;
+    let groups: Vec<_> = (0..N).map(|i| (i % 5) as u16).collect();
+    let history: Vec<_> = (0..N)
+        .map(|i| (i % 11 == 0).then_some((3, 1 + i % 7)))
+        .collect();
+    let dates: Vec<TradeDate> = (1..=days + first + 1)
+        .map(|d| format!("2024-01-{d:02}").parse().unwrap())
+        .collect();
+    let mut signals: Vec<Vec<_>> = (0..days + first)
+        .map(|t| {
+            (0..N)
+                .map(|i| match (i * 3 + t) % 13 {
+                    0..=2 => -0.0,
+                    3..=5 => 0.0,
+                    6 => f64::MIN_POSITIVE,
+                    _ => ((i * 5 + t) % 7) as f64 - 3.,
+                })
+                .collect()
+        })
+        .collect();
+    let prices: Vec<Vec<_>> = (0..=days)
+        .map(|t| {
+            (0..N)
+                .map(|i| match (i + t) % 41 {
+                    0 => f64::NAN,
+                    1 => -1.,
+                    2 => 0.,
+                    _ => 100. + ((i * 17 + t * 23) % 31) as f64,
+                })
+                .collect()
+        })
+        .collect();
+    let limits: Vec<Vec<_>> = (0..days)
+        .map(|t| {
+            (0..N)
+                .map(|i| {
+                    let k = (i * 7 + t) % 29;
+                    Restrictions::from_flags(k == 0, k == 1, k == 2, k == 3)
+                })
+                .collect()
+        })
+        .collect();
+    for sign in [1., -1.] {
+        for value in signals.iter_mut().flatten() {
+            *value *= sign;
+        }
+        let observations = signals
+            .iter()
+            .enumerate()
+            .map(|(t, row)| Observation {
+                date: dates[t],
+                signal: row,
+                groups: &groups,
+                members: (0..N)
+                    .filter(|&i| match t {
+                        4 => i < 3,
+                        6 => i < 9,
+                        8 => false,
+                        _ => !(i + t).is_multiple_of(7),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let data = Sample {
+            observations,
+            first,
+            dates: (&dates[first..]).into(),
+            prices: prices.as_slice().into(),
+            limits: limits.as_slice().into(),
+            initial_price_history: &history,
+            load_row: 4,
+        };
+        let mut cfg = config(&data);
+        cfg.decay = 3;
+        cfg.truncation = 0.08;
+        for h in [1, 5] {
+            cfg.ic_horizon = h;
+            let returns = crate::ForwardReturns::new(days + 1, N, h, &history).unwrap();
+            for mode in [
+                NeutralizeMode::Sector,
+                NeutralizeMode::Industry,
+                NeutralizeMode::Market,
+                NeutralizeMode::None,
+            ] {
+                for quantiles in [true, false] {
+                    cfg.quantiles = quantiles;
+                    let expected = simulate(&data, &cfg, mode);
+                    let coverage =
+                        metrics::portfolio(&expected.daily, cfg.booksize, true).avg_pool_count;
+                    let summary =
+                        metrics::ic_summary(expected.ic.iter().map(|x| x.rank_ic).collect(), h);
+                    for (forward, discard) in [
+                        (None, false),
+                        (Some(&returns), false),
+                        (Some(&returns), true),
+                    ] {
+                        let (mut prepared, _) = prepare_ic(&data, &cfg, mode, forward);
+                        assert_eq!(prepared.avg_pool_count.to_bits(), coverage.to_bits());
+                        assert_eq!(format!("{:?}", prepared.summary(h)), format!("{summary:?}"));
+                        assert_eq!(prepared.buckets.is_some(), quantiles);
+                        if discard {
+                            prepared.buckets = None;
+                        }
+                        let actual =
+                            simulate_with_timing(&data, &cfg, mode, forward, Some(prepared)).0;
+                        assert_eq!(
+                            format!("{:?}", actual.constraints),
+                            format!("{:?}", expected.constraints)
+                        );
+                        assert_eq!(actual.ic.len(), expected.ic.len());
+                        for (a, b) in actual.ic.iter().zip(&expected.ic) {
+                            assert_eq!(a.obs_date, b.obs_date);
+                            assert_eq!(a.sample_count, b.sample_count);
+                            assert_eq!(a.ic.to_bits(), b.ic.to_bits());
+                            assert_eq!(a.rank_ic.to_bits(), b.rank_ic.to_bits());
+                        }
+                        let daily = |r: &DailyEvalRow| {
+                            (
+                                r.date,
+                                r.long_count,
+                                r.pool_count,
+                                [
+                                    r.excess_pnl,
+                                    r.cum_excess_pnl,
+                                    r.raw_pnl,
+                                    r.one_sided_turnover,
+                                    r.two_sided_turnover,
+                                ]
+                                .map(f64::to_bits),
+                            )
+                        };
+                        assert!(
+                            actual
+                                .daily
+                                .iter()
+                                .map(daily)
+                                .eq(expected.daily.iter().map(daily))
+                        );
+                        for (a, b) in actual.quantiles.iter().zip(&expected.quantiles) {
+                            assert!(
+                                a.iter()
+                                    .copied()
+                                    .map(f64::to_bits)
+                                    .eq(b.iter().copied().map(f64::to_bits))
+                            );
+                        }
+                    }
                 }
             }
         }

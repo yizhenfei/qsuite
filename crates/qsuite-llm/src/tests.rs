@@ -884,6 +884,38 @@ fn quality_gate_includes_the_threshold_for_every_metric() {
 }
 
 #[test]
+fn signal_screen_matches_only_the_full_gates_necessary_conditions() {
+    let cfg = QualityGateConfig::default();
+    let base = boundary_report();
+    for k in 0..11 {
+        let mut report = base.clone();
+        let mut universe = 100.;
+        match k {
+            0 => {}
+            1 => report.portfolio.avg_pool_count = report.portfolio.avg_pool_count.next_down(),
+            2 => report.rank_ic.periods -= 1,
+            3 => report.rank_ic.mean = Some(cfg.min_rank_ic_mean.next_down()),
+            4 => report.rank_ic.annualized_ir = Some(cfg.min_rank_ic_ann_ir.next_down()),
+            5 => report.rank_ic.t_stat = Some(cfg.min_rank_ic_t_stat.next_down()),
+            6 => universe = f64::NAN,
+            7 => universe = 0.,
+            8 => report.rank_ic.mean = None,
+            9 => report.rank_ic.annualized_ir = Some(f64::INFINITY),
+            _ => report.portfolio.fitness = None,
+        }
+        let screened = gate::passes_signal_gate(
+            &report.rank_ic,
+            report.portfolio.avg_pool_count,
+            universe,
+            &cfg,
+        );
+        let verdict = evaluate_quality_gate(&report, universe, &cfg);
+        assert_eq!(screened, k == 0 || k == 10, "{k}");
+        assert_eq!(verdict.passed, k == 0, "{k}");
+    }
+}
+
+#[test]
 fn quality_gate_reports_each_failed_threshold() {
     use QualityFailure::*;
     type Case = (QualityFailure, fn(&mut FactorEvalReport));

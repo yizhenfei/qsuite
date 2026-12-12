@@ -81,6 +81,18 @@ impl ForwardReturns {
                 order: order.into_iter().map(|i| i as u16).collect(),
             }
         });
+        self.copy_returns(day, sample, t, returns);
+        (&day.order, built)
+    }
+
+    pub(crate) fn copy_prepared_returns(&self, sample: &Sample<'_>, t: usize, returns: &mut [f64]) {
+        let day = self.days[t / self.horizon]
+            .get()
+            .expect("IC day already evaluated");
+        self.copy_returns(day, sample, t, returns);
+    }
+
+    fn copy_returns(&self, day: &Day, sample: &Sample<'_>, t: usize, returns: &mut [f64]) {
         returns.copy_from_slice(&day.returns);
         // Since horizon >= 1, masking t < first covers both price(t) and price(t + h).
         // day.order stays a superset.
@@ -92,6 +104,5 @@ impl ForwardReturns {
                 returns[col] = f64::NAN;
             }
         }
-        (&day.order, built)
     }
 }

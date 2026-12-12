@@ -34,6 +34,8 @@ pub(crate) fn sma_panel<'a>(
 }
 
 const TILE: usize = 16;
+const BLOCK_COLS: usize = 512;
+const SUFFIX_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) enum Rows<'a, T> {
     Panel(&'a crate::engine::Values<'a, T>),
@@ -45,6 +47,12 @@ impl<T: Copy> Rows<'_, T> {
         match self {
             Self::Panel(v) => v.row(t, width),
             Self::Shared(v) => &v[t..=t],
+        }
+    }
+    fn value(&self, t: usize, width: usize, col: usize) -> T {
+        match self {
+            Self::Shared(v) => v[t],
+            Self::Panel(v) => v.row(t, width)[col],
         }
     }
     fn scratch(&self, size: usize, init: T) -> Vec<T> {
@@ -115,6 +123,245 @@ pub(crate) fn rolling_panel(
         }
         return;
     }
+    if matches!(op, TsRank | TsRegBetaIf) {
+        return scan_panel(op, d, width, x, y, cond, out);
+    }
+    if op == TsMean && d == 1 {
+        for (t, dst) in out.chunks_exact_mut(width).enumerate() {
+            let row = x.row(t, width);
+            // Add +0.0 to canonicalize -0.0 to +0.0, matching the general TsMean path.
+            let one = |v: f64| if v.is_finite() { v + 0.0 } else { f64::NAN };
+            if let [v] = row {
+                dst.fill(one(*v));
+            } else {
+                for (v, &value) in dst.iter_mut().zip(row) {
+                    *v = one(value);
+                }
+            }
+        }
+        return;
+    }
+    let mut panel = RollingBlocks {
+        x: &x,
+        y: y.as_ref(),
+        width,
+        d,
+        out,
+    };
+    match op {
+        TsMax | TsMin => {
+            let max = op == TsMax;
+            let best = move |a: f64, b: f64| if max { a.max(b) } else { a.min(b) };
+            panel.apply(
+                1,
+                if max {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                },
+                move |s, p| {
+                    if p.valid {
+                        s.value = if p.back {
+                            best(p.x, s.value)
+                        } else {
+                            best(s.value, p.x)
+                        };
+                    }
+                },
+                move |a, b, _| best(a.value, b.value),
+            );
+        }
+        TsArgMax | TsArgMin => {
+            let max = op == TsArgMax;
+            let better = move |a: f64, b: f64| if max { a > b } else { a < b };
+            panel.apply(
+                1,
+                (0u32, 0.),
+                move |s, p| {
+                    if p.valid
+                        && (s.n == 0 || better(p.x, s.value.1) || (p.back && p.x == s.value.1))
+                    {
+                        s.value = (p.k as u32, p.x);
+                    }
+                },
+                move |a, b, w| {
+                    let idx = if a.n == 0 || (b.n != 0 && better(b.value.1, a.value.1)) {
+                        b.value.0
+                    } else {
+                        a.value.0
+                    };
+                    (idx as usize - w.start + 1) as f64
+                },
+            );
+        }
+        TsMean => panel.apply(
+            1,
+            (0., 0.),
+            |s, p| {
+                if p.valid {
+                    if s.n == 0 {
+                        s.value.0 = p.x;
+                    } else {
+                        s.value.1 += p.x - s.value.0;
+                    }
+                }
+            },
+            |a, b, _| {
+                let mean = |s: State<(f64, f64)>| s.value.0 + s.value.1 / f64::from(s.n);
+                if a.n == 0 {
+                    return mean(b);
+                }
+                if b.n == 0 {
+                    return mean(a);
+                }
+                let left = mean(a);
+                left + (mean(b) - left) * (f64::from(b.n) / f64::from(a.n + b.n))
+            },
+        ),
+        TsStd => panel.apply(
+            2,
+            (0., 0.),
+            |s, p| {
+                if p.valid {
+                    let (mean, m2) = &mut s.value;
+                    if s.n == 0 {
+                        *mean = p.x;
+                    } else {
+                        let delta = p.x - *mean;
+                        *mean += delta / f64::from(s.n + 1);
+                        *m2 += delta * (p.x - *mean);
+                    }
+                }
+            },
+            |a, b, _| {
+                let n = a.n + b.n;
+                let delta = b.value.0 - a.value.0;
+                let m2 = if a.n == 0 {
+                    b.value.1
+                } else if b.n == 0 {
+                    a.value.1
+                } else {
+                    a.value.1
+                        + b.value.1
+                        + delta * delta * (f64::from(a.n) * f64::from(b.n) / f64::from(n))
+                };
+                (m2.max(0.) / f64::from(n - 1)).sqrt()
+            },
+        ),
+        TsCorr => panel.apply(2, Moments::default(), Moments::update, Moments::correlation),
+        TsDecayLinear => panel.apply(
+            1,
+            Linear::default(),
+            |s, p| {
+                let v = &mut s.value;
+                if p.valid {
+                    v.sum += p.x;
+                }
+                if p.back {
+                    v.weighted += v.sum;
+                    v.weights += u64::from(s.n + u32::from(p.valid));
+                } else if p.valid {
+                    v.weighted += p.pos as f64 * p.x;
+                    v.weights += p.pos as u64;
+                }
+            },
+            |a, b, w| {
+                let num = a.value.weighted + b.value.weighted + w.left as f64 * b.value.sum;
+                let den = a.value.weights + b.value.weights + w.left as u64 * u64::from(b.n);
+                num / den as f64
+            },
+        ),
+        TsWma => {
+            let pow: Vec<_> = (0..=d).map(|m| 0.9_f64.powi(m as i32)).collect();
+            panel.apply(
+                1,
+                (0., 0.),
+                |s, p| {
+                    let (num, den) = &mut s.value;
+                    if p.back {
+                        if p.valid {
+                            let weight = pow[p.pos - 1];
+                            *num += weight * p.x;
+                            *den += weight;
+                        }
+                    } else {
+                        *num *= 0.9;
+                        *den *= 0.9;
+                        if p.valid {
+                            *num += p.x;
+                            *den += 1.;
+                        }
+                    }
+                },
+                |a, b, w| {
+                    let shift = pow[d - w.left];
+                    (b.value.0 + shift * a.value.0) / (b.value.1 + shift * a.value.1)
+                },
+            );
+        }
+        TsProduct => panel.apply(
+            1,
+            1.,
+            |s, p| {
+                if p.valid {
+                    s.value *= p.x;
+                }
+            },
+            |a, b, w| {
+                let prod = a.value * b.value;
+                if prod.is_finite() {
+                    return prod;
+                }
+                let retry = (w.start..w.start + d)
+                    .map(|t| x.value(t, width, w.col))
+                    .filter(|v| v.is_finite())
+                    .product::<f64>();
+                if retry.is_finite() { retry } else { f64::NAN }
+            },
+        ),
+        TsSumacMax | TsSumacMin => {
+            let best = move |a: f64, b: f64| if op == TsSumacMax { a.max(b) } else { a.min(b) };
+            panel.apply(
+                1,
+                (0., 0.),
+                move |s, p| {
+                    if p.valid {
+                        let (sum, extreme) = s.value;
+                        s.value = if s.n == 0 {
+                            (p.x, p.x)
+                        } else if p.back {
+                            (p.x + sum, best(p.x, p.x + extreme))
+                        } else {
+                            (sum + p.x, best(extreme, sum + p.x))
+                        };
+                    }
+                },
+                move |a, b, _| {
+                    if a.n == 0 {
+                        b.value.1
+                    } else if b.n == 0 {
+                        a.value.1
+                    } else {
+                        best(a.value.1, a.value.0 + b.value.1)
+                    }
+                },
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn scan_panel(
+    op: Op,
+    d: usize,
+    width: usize,
+    x: Rows<'_, f64>,
+    y: Option<Rows<'_, f64>>,
+    cond: Option<Rows<'_, BoolVal>>,
+    out: &mut [f64],
+) {
+    use Op::*;
+    let rows = out.len() / width;
     let size = rows * TILE.min(width);
     let mut tx = x.scratch(size, 0.);
     let mut ty = y.as_ref().map_or_else(Vec::new, |v| v.scratch(size, 0.));
@@ -150,215 +397,6 @@ pub(crate) fn rolling_panel(
         }
     };
     match op {
-        TsMax | TsMin => {
-            let max = op == TsMax;
-            let best = move |a: f64, b: f64| if max { a.max(b) } else { a.min(b) };
-            tiles(&mut blocks(
-                d,
-                1,
-                if max {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                },
-                move |s, p| {
-                    if p.valid {
-                        s.value = if p.back {
-                            best(p.x, s.value)
-                        } else {
-                            best(s.value, p.x)
-                        };
-                    }
-                },
-                move |a, b, _| best(a.value, b.value),
-            ));
-        }
-        TsArgMax | TsArgMin => {
-            let max = op == TsArgMax;
-            let better = move |a: f64, b: f64| if max { a > b } else { a < b };
-            tiles(&mut blocks(
-                d,
-                1,
-                (0u32, 0.),
-                move |s, p| {
-                    if p.valid
-                        && (s.n == 0 || better(p.x, s.value.1) || (p.back && p.x == s.value.1))
-                    {
-                        s.value = (p.k as u32, p.x);
-                    }
-                },
-                move |a, b, w| {
-                    let idx = if a.n == 0 || (b.n != 0 && better(b.value.1, a.value.1)) {
-                        b.value.0
-                    } else {
-                        a.value.0
-                    };
-                    (idx as usize - w.start + 1) as f64
-                },
-            ));
-        }
-        TsMean => tiles(&mut blocks(
-            d,
-            1,
-            (0., 0.),
-            |s, p| {
-                if p.valid {
-                    if s.n == 0 {
-                        s.value.0 = p.x;
-                    } else {
-                        s.value.1 += p.x - s.value.0;
-                    }
-                }
-            },
-            |a, b, _| {
-                let mean = |s: State<(f64, f64)>| s.value.0 + s.value.1 / f64::from(s.n);
-                if a.n == 0 {
-                    return mean(b);
-                }
-                if b.n == 0 {
-                    return mean(a);
-                }
-                let left = mean(a);
-                left + (mean(b) - left) * (f64::from(b.n) / f64::from(a.n + b.n))
-            },
-        )),
-        TsStd => tiles(&mut blocks(
-            d,
-            2,
-            (0., 0.),
-            |s, p| {
-                if p.valid {
-                    let (mean, m2) = &mut s.value;
-                    if s.n == 0 {
-                        *mean = p.x;
-                    } else {
-                        let delta = p.x - *mean;
-                        *mean += delta / f64::from(s.n + 1);
-                        *m2 += delta * (p.x - *mean);
-                    }
-                }
-            },
-            |a, b, _| {
-                let n = a.n + b.n;
-                let delta = b.value.0 - a.value.0;
-                let m2 = if a.n == 0 {
-                    b.value.1
-                } else if b.n == 0 {
-                    a.value.1
-                } else {
-                    a.value.1
-                        + b.value.1
-                        + delta * delta * (f64::from(a.n) * f64::from(b.n) / f64::from(n))
-                };
-                (m2.max(0.) / f64::from(n - 1)).sqrt()
-            },
-        )),
-        TsCorr => tiles(&mut blocks(
-            d,
-            2,
-            Moments::default(),
-            Moments::update,
-            Moments::correlation,
-        )),
-        TsDecayLinear => tiles(&mut blocks(
-            d,
-            1,
-            Linear::default(),
-            |s, p| {
-                let v = &mut s.value;
-                if p.valid {
-                    v.sum += p.x;
-                }
-                if p.back {
-                    v.weighted += v.sum;
-                    v.weights += u64::from(s.n + u32::from(p.valid));
-                } else if p.valid {
-                    v.weighted += p.pos as f64 * p.x;
-                    v.weights += p.pos as u64;
-                }
-            },
-            |a, b, w| {
-                let num = a.value.weighted + b.value.weighted + w.left as f64 * b.value.sum;
-                let den = a.value.weights + b.value.weights + w.left as u64 * u64::from(b.n);
-                num / den as f64
-            },
-        )),
-        TsWma => {
-            let pow: Vec<_> = (0..=d).map(|m| 0.9_f64.powi(m as i32)).collect();
-            tiles(&mut blocks(
-                d,
-                1,
-                (0., 0.),
-                |s, p| {
-                    let (num, den) = &mut s.value;
-                    if p.back {
-                        if p.valid {
-                            let weight = pow[p.pos - 1];
-                            *num += weight * p.x;
-                            *den += weight;
-                        }
-                    } else {
-                        *num *= 0.9;
-                        *den *= 0.9;
-                        if p.valid {
-                            *num += p.x;
-                            *den += 1.;
-                        }
-                    }
-                },
-                |a, b, w| {
-                    let shift = pow[d - w.left];
-                    (b.value.0 + shift * a.value.0) / (b.value.1 + shift * a.value.1)
-                },
-            ));
-        }
-        TsProduct => tiles(&mut blocks(
-            d,
-            1,
-            1.,
-            |s, p| {
-                if p.valid {
-                    s.value *= p.x;
-                }
-            },
-            |a, b, w| {
-                let prod = a.value * b.value;
-                if prod.is_finite() {
-                    return prod;
-                }
-                let retry = w.values.iter().filter(|v| v.is_finite()).product::<f64>();
-                if retry.is_finite() { retry } else { f64::NAN }
-            },
-        )),
-        TsSumacMax | TsSumacMin => {
-            let best = move |a: f64, b: f64| if op == TsSumacMax { a.max(b) } else { a.min(b) };
-            tiles(&mut blocks(
-                d,
-                1,
-                (0., 0.),
-                move |s, p| {
-                    if p.valid {
-                        let (sum, extreme) = s.value;
-                        s.value = if s.n == 0 {
-                            (p.x, p.x)
-                        } else if p.back {
-                            (p.x + sum, best(p.x, p.x + extreme))
-                        } else {
-                            (sum + p.x, best(extreme, sum + p.x))
-                        };
-                    }
-                },
-                move |a, b, _| {
-                    if a.n == 0 {
-                        b.value.1
-                    } else if b.n == 0 {
-                        a.value.1
-                    } else {
-                        best(a.value.1, a.value.0 + b.value.1)
-                    }
-                },
-            ));
-        }
         TsRank => {
             let mut valid = vec![0usize; rows + 1];
             tiles(&mut |lane, dst| lane.rank(d, &mut valid, dst));
@@ -385,26 +423,41 @@ struct Sample {
     x: f64,
     y: f64,
 }
-struct Window<'a> {
+struct Window {
     start: usize,
     left: usize,
-    values: &'a [f64],
+    col: usize,
 }
 
-fn blocks<T: Copy>(
+struct RollingBlocks<'a, 'b> {
+    x: &'a Rows<'b, f64>,
+    y: Option<&'a Rows<'b, f64>>,
+    width: usize,
     d: usize,
-    min: usize,
-    init: T,
-    update: impl Fn(&mut State<T>, Sample),
-    finish: impl Fn(State<T>, State<T>, Window<'_>) -> f64,
-) -> impl FnMut(Lane<'_>, &mut [f64]) {
-    let empty = State { n: 0, value: init };
-    let mut suffix = vec![empty; d];
-    let required = (3 * d).div_ceil(5).max(min) as u32;
-    move |lane, out| {
-        let add = |s: &mut State<T>, k: usize, pos, back| {
-            let x = lane.x[k];
-            let y = if lane.y.is_empty() { 0. } else { lane.y[k] };
+    out: &'a mut [f64],
+}
+
+impl RollingBlocks<'_, '_> {
+    fn apply<T: Copy>(
+        &mut self,
+        min: usize,
+        init: T,
+        update: impl Fn(&mut State<T>, Sample),
+        finish: impl Fn(State<T>, State<T>, Window) -> f64,
+    ) {
+        let (x, y, width, d) = (self.x, self.y, self.width, self.d);
+        let out = &mut self.out;
+        let rows = out.len() / width;
+        let depth = if rows == d { 0 } else { d - 1 };
+        let limit = SUFFIX_BYTES / size_of::<State<T>>() / depth.max(1);
+        let strip = limit.clamp(1, BLOCK_COLS.min(width));
+        let empty = State { n: 0, value: init };
+        let mut suffix = vec![empty; strip * depth];
+        let blank = vec![empty; strip];
+        let mut accum = vec![empty; strip];
+        let required = (3 * d).div_ceil(5).max(min) as u32;
+        out[..(d - 1) * width].fill(f64::NAN);
+        let add = |s: &mut State<T>, k, pos, back, x: f64, y: f64| {
             let valid = x.is_finite() && y.is_finite();
             update(
                 s,
@@ -420,42 +473,75 @@ fn blocks<T: Copy>(
             s.n += u32::from(valid);
             valid
         };
-        for (block, dst) in out.chunks_mut(d).enumerate() {
-            let base = block * d;
-            if base != 0 {
-                let mut acc = empty;
-                for (i, slot) in suffix.iter_mut().enumerate().rev() {
-                    add(&mut acc, base - d + i, d - i, true);
-                    *slot = acc;
+        // Strip-outer, block-inner keeps suffix state in L2 and preserves exact block boundaries and FP order.
+        for c in (0..width).step_by(strip) {
+            let end = (c + strip).min(width);
+            let w = end - c;
+            let accum = &mut accum[..w];
+            let inputs = |t| {
+                let x = x.row(t, width);
+                let y = y.map_or(&[0.][..], |v| v.row(t, width));
+                move |j: usize| {
+                    (
+                        x[if x.len() == 1 { 0 } else { c + j }],
+                        y[if y.len() == 1 { 0 } else { c + j }],
+                    )
                 }
-            }
-            let mut prefix = empty;
-            for (i, value) in dst.iter_mut().enumerate() {
-                let t = base + i;
-                let pos = i + 1;
-                let today = add(&mut prefix, t, pos, false);
-                *value = f64::NAN;
-                if !today || t + 1 < d {
-                    continue;
+            };
+            for base in (0..rows).step_by(d) {
+                if base > 0 {
+                    accum.fill(empty);
+                    for i in (1..d).rev() {
+                        let k = base - d + i;
+                        let read = inputs(k);
+                        let saved = &mut suffix[(i - 1) * strip..(i - 1) * strip + w];
+                        for (j, (a, slot)) in accum.iter_mut().zip(saved).enumerate() {
+                            let (x, y) = read(j);
+                            add(a, k, d - i, true, x, y);
+                            *slot = *a;
+                        }
+                    }
                 }
-                let left = if pos == d { empty } else { suffix[pos] };
-                if left.n + prefix.n >= required {
-                    let start = t + 1 - d;
-                    *value = finish(
-                        left,
-                        prefix,
-                        Window {
-                            start,
-                            left: d - pos,
-                            values: &lane.x[start..=t],
-                        },
-                    );
+                accum.fill(empty);
+                for i in 0..d.min(rows - base) {
+                    let t = base + i;
+                    let pos = i + 1;
+                    let read = inputs(t);
+                    if t + 1 < d {
+                        for (j, a) in accum.iter_mut().enumerate() {
+                            let (x, y) = read(j);
+                            add(a, t, pos, false, x, y);
+                        }
+                        continue;
+                    }
+                    let prior = if pos == d {
+                        &blank[..w]
+                    } else {
+                        &suffix[i * strip..i * strip + w]
+                    };
+                    let dst = &mut out[t * width + c..t * width + end];
+                    for (j, ((a, &left), v)) in accum.iter_mut().zip(prior).zip(dst).enumerate() {
+                        let (x, y) = read(j);
+                        let valid = add(a, t, pos, false, x, y);
+                        *v = if valid && left.n + a.n >= required {
+                            finish(
+                                left,
+                                *a,
+                                Window {
+                                    start: t + 1 - d,
+                                    left: d - pos,
+                                    col: c + j,
+                                },
+                            )
+                        } else {
+                            f64::NAN
+                        };
+                    }
                 }
             }
         }
     }
 }
-
 #[derive(Default, Clone, Copy)]
 struct Linear {
     sum: f64,
@@ -491,7 +577,7 @@ impl Moments {
         m.yy += dy * (p.y - m.my);
         m.xy += dx * (p.y - m.my);
     }
-    fn correlation(a: State<Self>, b: State<Self>, _: Window<'_>) -> f64 {
+    fn correlation(a: State<Self>, b: State<Self>, _: Window) -> f64 {
         let n = a.n + b.n;
         let mut m = if a.n == 0 { b.value } else { a.value };
         if a.n != 0 && b.n != 0 {
@@ -1046,6 +1132,107 @@ mod tests {
                             compare(op, d, k, v, expected);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_blocks_keep_bits_across_strips_and_broadcasts() {
+        let rows = 30;
+        let width = 2 * BLOCK_COLS + 3;
+        let field = |k| match k % 17 {
+            0 => f64::NAN,
+            1 => f64::INFINITY,
+            2 => -0.0,
+            3 => 0.0,
+            4 => 1e12,
+            5 => -1e-16,
+            6 => f64::MAX,
+            7 => f64::MIN_POSITIVE,
+            _ => (k % 7) as f64 - 3.,
+        };
+        let values = crate::engine::Values::Owned((0..rows * width).map(field).collect());
+        let series = (0..rows).map(|i| field(i + 8)).collect::<Vec<_>>();
+        for op in [
+            TsMean,
+            TsStd,
+            TsCorr,
+            TsMax,
+            TsMin,
+            TsArgMax,
+            TsArgMin,
+            TsDecayLinear,
+            TsWma,
+            TsProduct,
+            TsSumacMax,
+            TsSumacMin,
+        ] {
+            for d in [1, 5, 13, 29, 30] {
+                let mut panel = vec![42.; rows * width];
+                let second = || (op == TsCorr).then(|| Rows::Shared(series.clone()));
+                rolling_panel(
+                    op,
+                    d,
+                    width,
+                    Rows::Panel(&values),
+                    second(),
+                    None,
+                    &mut panel,
+                );
+                for col in [
+                    0,
+                    1,
+                    BLOCK_COLS - 1,
+                    BLOCK_COLS,
+                    BLOCK_COLS + 1,
+                    width - 2,
+                    width - 1,
+                ] {
+                    let mut single = vec![43.; rows];
+                    let xs = (0..rows).map(|t| field(t * width + col)).collect();
+                    rolling_panel(op, d, 1, Rows::Shared(xs), second(), None, &mut single);
+                    for (t, expected) in single.iter().enumerate() {
+                        let value = panel[t * width + col];
+                        assert_eq!(
+                            value.to_bits(),
+                            expected.to_bits(),
+                            "{op:?} d={d}, t={t}, col={col}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_single_day_means_are_positive_zero_and_reject_nonfinite_values() {
+        let xs = vec![
+            -0.,
+            0.,
+            1.,
+            -1.,
+            f64::MIN_POSITIVE,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        let width = 2 * BLOCK_COLS + 3;
+        for d in [1, 4, 7, 8] {
+            let mut out = vec![42.; xs.len() * width];
+            rolling_panel(
+                TsMean,
+                d,
+                width,
+                Rows::Shared(xs.clone()),
+                None,
+                None,
+                &mut out,
+            );
+            for (t, row) in out.chunks_exact(width).enumerate() {
+                let expected = rolling(TsMean, t, d, |s| xs[s], |_| 0.);
+                for actual in row {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "d={d}, t={t}");
                 }
             }
         }

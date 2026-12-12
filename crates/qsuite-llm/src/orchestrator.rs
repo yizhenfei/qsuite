@@ -75,6 +75,12 @@ pub struct EvalBreakdownPerf {
     pub evaluated_candidates: usize,
     #[serde(default)]
     pub probe_variants: usize,
+    #[serde(default)]
+    pub probe_screened_out: usize,
+    #[serde(default)]
+    pub probe_full_simulations: usize,
+    #[serde(default)]
+    pub probe_screen_cpu_ms: u64,
     pub sign_flips: usize,
     pub expr_eval_cpu_ms: u64,
     #[serde(default)]
@@ -83,6 +89,10 @@ pub struct EvalBreakdownPerf {
     pub shared_expr_builds: usize,
     #[serde(default)]
     pub batch_cache_peak_reserved_bytes: usize,
+    #[serde(default)]
+    pub forward_shared_batches: usize,
+    #[serde(default)]
+    pub forward_prepare_ms: u64,
     #[serde(default)]
     pub forward_rows_built: usize,
     #[serde(default)]
@@ -240,6 +250,9 @@ struct CandidateTiming {
     probe_window: Option<i64>,
     initial: FactorEvalRunTiming,
     flipped: Option<FactorEvalRunTiming>,
+    probe_screen_us: u64,
+    probe_screened_out: bool,
+    probe_simulated: bool,
     panel_extract: std::time::Duration,
     total_ms: u64,
 }
@@ -253,6 +266,8 @@ struct EvalPerfAcc {
     probe_wall_ms: u64,
     probe_busy_sum_ms: u64,
     peak_reserved_bytes: usize,
+    forward_shared_batches: usize,
+    forward_prepare_ms: u64,
 }
 
 impl EvalPerfAcc {
@@ -286,6 +301,8 @@ impl EvalPerfAcc {
         perf.probe_wall_ms = self.probe_wall_ms;
         perf.probe_busy_sum_ms = self.probe_busy_sum_ms;
         perf.batch_cache_peak_reserved_bytes = self.peak_reserved_bytes;
+        perf.forward_shared_batches = self.forward_shared_batches;
+        perf.forward_prepare_ms = self.forward_prepare_ms;
         perf
     }
 }
@@ -320,9 +337,13 @@ impl EvalBreakdownPerf {
         let mut ops = HashMap::<String, (usize, u64)>::new();
         let (mut expr, mut sample, mut sim, mut metrics) = (0, 0, 0, 0);
         let (mut weights, mut ic, mut portfolio, mut quantiles) = (0, 0, 0, 0);
+        let mut screen_us = 0;
         let mut panel = std::time::Duration::ZERO;
         for candidate in candidates {
             result.sign_flips += usize::from(candidate.flipped.is_some());
+            result.probe_screened_out += usize::from(candidate.probe_screened_out);
+            result.probe_full_simulations += usize::from(candidate.probe_simulated);
+            screen_us += candidate.probe_screen_us;
             panel += candidate.panel_extract;
             let mut slow = SlowCandidatePerf {
                 candidate_index: candidate.candidate_index,
@@ -357,6 +378,7 @@ impl EvalBreakdownPerf {
             result.slowest_candidates.push(slow);
         }
         result.expr_eval_cpu_ms = expr / 1000;
+        result.probe_screen_cpu_ms = screen_us / 1000;
         result.sample_build_cpu_ms = sample / 1000;
         result.simulate_cpu_ms = sim / 1000;
         result.weights_and_neutralize_cpu_ms = weights / 1000;
@@ -656,6 +678,7 @@ struct PendingCandidate {
     flipped_hash: Option<String>,
     unflipped_toml: Option<String>,
     raw_rank_ic_mean: Option<f64>,
+    probe_screened_out: bool,
     probe_audit: Option<WindowProbeAudit>,
     evaluation: Option<Result<QualityEvaluation, LlmError>>,
     conflicts: Vec<(i64, f64)>,
@@ -1212,45 +1235,7 @@ impl<'a> MineOrchestrator<'a> {
                 detail: json!(reasons), feedback: SanitizedOutcome::TooComplex { reasons },
             }));
         }
-        Ok(Precheck::Ready(Box::new(PendingCandidate {
-            spec, checked, expr_toml, flipped_hash: None, evaluation: None, conflicts: vec![],
-            unflipped_toml: None, raw_rank_ic_mean: None, probe_audit: None,
-        })))
-    }
-
-    fn evaluate_candidate(
-        pending: &mut PendingCandidate, batch: &EvalBatch, fp: &FingerprintConfig,
-        quality_gate: &QualityGateConfig, universe_avg: f64, timing: &mut CandidateTiming,
-    ) -> Result<QualityEvaluation, LlmError> {
-        let ctx = batch.context();
-        let eval = batch.config();
-        let (mut report, mut signal, initial) =
-            batch.evaluate_with_signal_and_timing(&pending.spec)?;
-        timing.initial = initial;
-        pending.raw_rank_ic_mean = report.rank_ic.mean;
-        if should_flip_sign(&report, quality_gate) {
-            let flipped_toml = negate_factor_toml(&pending.expr_toml)?;
-            pending.unflipped_toml = Some(std::mem::replace(&mut pending.expr_toml, flipped_toml));
-            pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
-            let hash = check_factor(&pending.spec)?.expr_hash;
-            pending.flipped_hash = Some(hash);
-            for value in &mut signal {
-                *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
-            }
-            let (flipped, run) = batch.evaluate_signal_for_spec_with_timing(&pending.spec, &signal)?;
-            report = flipped;
-            timing.flipped = Some(run);
-        }
-        let verdict = evaluate_quality_gate(&report, universe_avg, quality_gate);
-        let panel_and_fp = if verdict.passed {
-            let start = Instant::now();
-            let panel =
-                ctx.extract_neutralized_panel_from_signal(&signal, report.config.warmup_days, eval)?;
-            timing.panel_extract = start.elapsed();
-            let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
-            Some((Arc::new(panel), fingerprint))
-        } else { None };
-        Ok((report, verdict, panel_and_fp))
+        Ok(Precheck::Ready(Box::new(PendingCandidate::new(spec, checked, expr_toml))))
     }
 
     fn process(
@@ -1392,7 +1377,31 @@ struct ProbeGroup {
 }
 
 impl PendingCandidate {
+    fn new(spec: FactorSpec, checked: CheckedFactor, expr_toml: String) -> Self {
+        Self {
+            spec,
+            checked,
+            expr_toml,
+            flipped_hash: None,
+            unflipped_toml: None,
+            raw_rank_ic_mean: None,
+            probe_screened_out: false,
+            probe_audit: None,
+            evaluation: None,
+            conflicts: Vec::new(),
+        }
+    }
+
     fn probe_sample(&self, window: i64) -> Option<ProbeSample> {
+        if self.probe_screened_out {
+            return Some(ProbeSample {
+                window,
+                raw_rank_ic_mean: self.raw_rank_ic_mean.unwrap_or(0.0),
+                passed: false,
+                fitness: f64::NEG_INFINITY,
+                two_sided_turnover: f64::INFINITY,
+            });
+        }
         let (report, verdict, _) = self.evaluation.as_ref()?.as_ref().ok()?;
         Some(ProbeSample {
             window,
@@ -1405,6 +1414,79 @@ impl PendingCandidate {
 }
 
 impl MineOrchestrator<'_> {
+    fn evaluate_candidate(
+        pending: &mut PendingCandidate,
+        batch: &EvalBatch,
+        fp: &FingerprintConfig,
+        quality_gate: &QualityGateConfig,
+        universe_avg: f64,
+        timing: &mut CandidateTiming,
+        probe: bool,
+    ) -> Result<Option<QualityEvaluation>, LlmError> {
+        let ctx = batch.context();
+        let eval = batch.config();
+        let passes = |ic: &qsuite_eval::IcSummary, pool| {
+            gate::passes_signal_gate(ic, pool, universe_avg, quality_gate)
+        };
+        let (mut report, mut signal) = if probe {
+            let run = batch.evaluate_screened(&pending.spec, None, |ic, pool| {
+                !gate::should_flip_mean(ic.mean, quality_gate) && passes(ic, pool)
+            })?;
+            timing.initial = run.timing;
+            timing.probe_screen_us = run.screen_us;
+            pending.raw_rank_ic_mean = run.rank_ic.mean;
+            (run.report, run.signal)
+        } else {
+            let (report, signal, initial) = batch.evaluate_with_signal_and_timing(&pending.spec)?;
+            timing.initial = initial;
+            pending.raw_rank_ic_mean = report.rank_ic.mean;
+            (Some(report), signal)
+        };
+        if gate::should_flip_mean(pending.raw_rank_ic_mean, quality_gate) {
+            let flipped_toml = negate_factor_toml(&pending.expr_toml)?;
+            pending.unflipped_toml = Some(std::mem::replace(&mut pending.expr_toml, flipped_toml));
+            pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
+            let hash = check_factor(&pending.spec)?.expr_hash;
+            pending.flipped_hash = Some(hash);
+            for value in &mut signal {
+                *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
+            }
+            if probe {
+                let flipped = batch.evaluate_screened(&pending.spec, Some(signal), passes)?;
+                timing.flipped = Some(flipped.timing);
+                timing.probe_screen_us += flipped.screen_us;
+                signal = flipped.signal;
+                report = flipped.report;
+            } else {
+                let (flipped, run) =
+                    batch.evaluate_signal_for_spec_with_timing(&pending.spec, &signal)?;
+                report = Some(flipped);
+                timing.flipped = Some(run);
+            }
+        }
+        let Some(report) = report else {
+            pending.probe_screened_out = true;
+            timing.probe_screened_out = true;
+            return Ok(None);
+        };
+        timing.probe_simulated = probe;
+        let verdict = evaluate_quality_gate(&report, universe_avg, quality_gate);
+        let panel_and_fp = if verdict.passed {
+            let start = Instant::now();
+            let panel = ctx.extract_neutralized_panel_from_signal(
+                &signal,
+                report.config.warmup_days,
+                eval,
+            )?;
+            timing.panel_extract = start.elapsed();
+            let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
+            Some((Arc::new(panel), fingerprint))
+        } else {
+            None
+        };
+        Ok(Some((report, verdict, panel_and_fp)))
+    }
+
     fn probe_windows(
         &mut self,
         session: &mut MiningSession,
@@ -1644,7 +1726,10 @@ impl MiningSession<'_> {
         probe: bool,
     ) -> EvaluatedBatch<K> {
         let universe_avg = EvalContext(&view).avg_universe_size();
+        let start = Instant::now();
         let mut batch = EvalBatch::new(self.pool, view, self.eval.clone(), jobs.len());
+        self.perf.eval.forward_shared_batches += usize::from(batch.shared_forward_returns());
+        self.perf.eval.forward_prepare_ms += elapsed_ms(start);
         if probe && jobs.len() >= 2 {
             batch = batch.with_shared_expressions(jobs.iter().map(|(_, _, p)| &p.checked));
         }
@@ -1662,14 +1747,16 @@ impl MiningSession<'_> {
                     ..Default::default()
                 };
                 if !stop.load(Ordering::Relaxed) {
-                    pending.evaluation = Some(MineOrchestrator::evaluate_candidate(
+                    pending.evaluation = MineOrchestrator::evaluate_candidate(
                         &mut pending,
                         &batch,
                         &fp,
                         &quality_gate,
                         universe_avg,
                         &mut timing,
-                    ));
+                        probe,
+                    )
+                    .transpose();
                 }
                 timing.total_ms = elapsed_ms(start);
                 (pos, pending, timing)
@@ -2059,6 +2146,44 @@ fn accept_factor(
         }
     }
     set_status(store, id, FactorStatus::Accepted, None)
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    #[test]
+    fn screened_windows_still_support_neighbors_but_cannot_win() {
+        let source = "[steps]\noutput='ts_mean(close, 20)'";
+        let spec = FactorSpec::parse_toml(source).unwrap();
+        let checked = check_factor(&spec).unwrap();
+        let mut pending = PendingCandidate::new(spec, checked, source.into());
+        assert!(pending.probe_sample(20).is_none());
+        pending.raw_rank_ic_mean = Some(-0.03);
+        pending.probe_screened_out = true;
+        let sample = pending.probe_sample(20).unwrap();
+        assert!(!sample.passed);
+        assert_eq!(sample.raw_rank_ic_mean.to_bits(), (-0.03_f64).to_bits());
+        let winner = ProbeSample {
+            window: 60,
+            raw_rank_ic_mean: -0.02,
+            passed: true,
+            fitness: 1.,
+            two_sided_turnover: 0.2,
+        };
+        let select = |samples: &[ProbeSample]| {
+            select_best_probe_window(
+                samples,
+                5,
+                &QualityGateConfig::default(),
+                &WindowProbeConfig::default(),
+            )
+        };
+        assert_eq!(select(std::slice::from_ref(&winner)), None);
+        assert_eq!(select(&[sample, winner]), Some(60));
+        pending.probe_screened_out = false;
+        pending.evaluation = Some(Err(LlmError::Parse("bad variant".into())));
+        assert!(pending.probe_sample(20).is_none());
+    }
 }
 
 #[cfg(test)]

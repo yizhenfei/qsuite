@@ -48,7 +48,7 @@ mod display_serde {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Restrictions(u8);
 
 impl Restrictions {

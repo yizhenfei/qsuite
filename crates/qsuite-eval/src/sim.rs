@@ -255,29 +255,36 @@ impl Quintiles {
         }
     }
 
-    fn update(
-        &mut self,
-        series: &mut [Vec<f64>; 5],
-        obs: &Observation<'_>,
-        alpha: &[f64],
-        limits: &[Restrictions],
-        excess: &[f64],
-        book: f64,
-    ) {
+    fn assign_buckets(&mut self, obs: &Observation<'_>, alpha: &[f64]) {
         let n = obs.members.len();
-        let mut weights = [0.0; 5];
         if n >= 5 {
             self.partition(&obs.members, alpha);
             self.bucket.fill(u8::MAX);
-            for (q, weight) in weights.iter_mut().enumerate() {
-                let bucket = &self.order[q * n / 5..(q + 1) * n / 5];
-                *weight = book / bucket.len() as f64;
-                for &i in bucket {
+            for q in 0..5 {
+                for &i in &self.order[q * n / 5..(q + 1) * n / 5] {
                     self.bucket[i] = q as u8;
                 }
             }
         }
         self.order.clear();
+    }
+
+    fn update(
+        &mut self,
+        series: &mut [Vec<f64>; 5],
+        obs: &Observation<'_>,
+        limits: &[Restrictions],
+        excess: &[f64],
+        book: f64,
+    ) {
+        let n = obs.members.len();
+        let mut weights = [0.; 5];
+        if n >= 5 {
+            for (q, weight) in weights.iter_mut().enumerate() {
+                let count = (q + 1) * n / 5 - q * n / 5;
+                *weight = book / count as f64;
+            }
+        }
         let mut pnl = [0.0; 5];
         let mut unused = ConstraintStats::default();
         for (i, positions) in self.positions.iter_mut().enumerate() {
@@ -309,7 +316,150 @@ impl Quintiles {
 }
 #[cfg(test)]
 fn simulate(sample: &Sample<'_>, c: &EvalConfig, mode: NeutralizeMode) -> Simulation {
-    simulate_with_timing(sample, c, mode, None).0
+    simulate_with_timing(sample, c, mode, None, None).0
+}
+
+fn prepare_alpha(
+    obs: &Observation<'_>,
+    mode: NeutralizeMode,
+    means: &mut GroupMeans,
+    alpha: &mut [f64],
+) {
+    alpha.fill(0.0);
+    for &i in &obs.members {
+        alpha[i] = obs.signal[i];
+    }
+    if mode != NeutralizeMode::None {
+        means.demean(obs, alpha, None);
+    }
+}
+
+struct IcEvaluator<'a> {
+    workspace: crate::metrics::IcWorkspace,
+    forward: Option<&'a crate::ForwardReturns>,
+    horizon: usize,
+    built: usize,
+    reused: usize,
+}
+
+impl<'a> IcEvaluator<'a> {
+    fn new(horizon: usize, forward: Option<&'a crate::ForwardReturns>) -> Self {
+        debug_assert!(forward.is_none_or(|f| f.horizon == horizon));
+        Self {
+            workspace: Default::default(),
+            forward,
+            horizon,
+            built: 0,
+            reused: 0,
+        }
+    }
+
+    fn cached_returns<'b>(
+        &mut self,
+        sample: &Sample<'_>,
+        t: usize,
+        returns: &'b mut [f64],
+    ) -> Option<(&'b [f64], &'a [u16])> {
+        let (order, built) = self
+            .forward?
+            .row(sample, t, returns, self.workspace.sorter());
+        if built {
+            self.built += 1;
+        } else {
+            self.reused += 1;
+        }
+        Some((returns, order))
+    }
+
+    fn period(
+        &mut self,
+        sample: &Sample<'_>,
+        t: usize,
+        alpha: &[f64],
+        returns: &mut [f64],
+        quintiles: Option<&mut Quintiles>,
+    ) -> Option<crate::IcPeriodRow> {
+        let obs = &sample.observations[sample.first + t];
+        let cached = self.cached_returns(sample, t, returns);
+        let signal =
+            quintiles.and_then(|q| q.prepare_order(&obs.members, alpha, self.workspace.sorter()));
+        self.workspace.period(
+            sample,
+            t,
+            self.horizon,
+            obs,
+            alpha,
+            crate::metrics::IcOrder {
+                signal,
+                returns: cached,
+            },
+        )
+    }
+}
+
+pub(crate) struct PreparedIc {
+    rows: Vec<crate::IcPeriodRow>,
+    buckets: Option<Vec<u8>>,
+    pub(crate) avg_pool_count: f64,
+}
+
+impl PreparedIc {
+    pub(crate) fn summary(&self, horizon: usize) -> crate::IcSummary {
+        crate::metrics::ic_summary(self.rows.iter().map(|r| r.rank_ic).collect(), horizon)
+    }
+}
+
+pub(crate) fn prepare_ic(
+    sample: &Sample<'_>,
+    c: &EvalConfig,
+    mode: NeutralizeMode,
+    forward: Option<&crate::ForwardReturns>,
+) -> (PreparedIc, SimTimingSummary) {
+    const BUCKET_LIMIT: usize = 16 * 1024 * 1024;
+    let started = Instant::now();
+    let mut evaluator = IcEvaluator::new(c.ic_horizon, forward);
+    let n = sample.prices[0].len();
+    let mut means = GroupMeans::default();
+    let mut alpha = vec![0.; n];
+    let mut returns = vec![0.; n];
+    let mut rows = Vec::new();
+    let observations = &sample.observations[sample.first..];
+    let pool_count = observations
+        .iter()
+        .map(|obs| obs.members.len())
+        .sum::<usize>();
+    let avg_pool_count = pool_count as f64 / observations.len() as f64;
+    let mut quintiles = c.quantiles.then(|| Quintiles::new(n));
+    let bytes = n.saturating_mul((sample.prices.len() - 1) / c.ic_horizon);
+    let mut buckets = (c.quantiles && bytes <= BUCKET_LIMIT).then(|| Vec::with_capacity(bytes));
+    for (t, obs) in observations.iter().enumerate().step_by(c.ic_horizon) {
+        if t + c.ic_horizon >= sample.prices.len() {
+            break;
+        }
+        prepare_alpha(obs, mode, &mut means, &mut alpha);
+        if let Some(row) = evaluator.period(sample, t, &alpha, &mut returns, quintiles.as_mut()) {
+            rows.push(row);
+        }
+        if let (Some(saved), Some(q)) = (&mut buckets, &mut quintiles) {
+            q.assign_buckets(obs, &alpha);
+            saved.extend_from_slice(&q.bucket);
+        }
+    }
+    let total_us = dur_us(started.elapsed());
+    (
+        PreparedIc {
+            rows,
+            buckets,
+            avg_pool_count,
+        },
+        SimTimingSummary {
+            ic_us: total_us,
+            total_us,
+            forward_rows_built: evaluator.built,
+            forward_rows_reused: evaluator.reused,
+            ..Default::default()
+        },
+    )
 }
 
 pub(crate) fn simulate_with_timing(
@@ -317,14 +467,12 @@ pub(crate) fn simulate_with_timing(
     c: &EvalConfig,
     mode: NeutralizeMode,
     forward: Option<&crate::ForwardReturns>,
+    mut prepared: Option<PreparedIc>,
 ) -> (Simulation, SimTimingSummary) {
-    debug_assert!(forward.is_none_or(|f| f.horizon == c.ic_horizon));
     let started = Instant::now();
     let mut weights_and_neutralize = Duration::ZERO;
     let mut ic = Duration::ZERO;
-    let mut forward_rows_built = 0;
-    let mut forward_rows_reused = 0;
-    let mut ic_workspace = crate::metrics::IcWorkspace::default();
+    let mut evaluator = IcEvaluator::new(c.ic_horizon, forward);
     let mut portfolio_exec = Duration::ZERO;
     let mut quantiles = Duration::ZERO;
     let n = sample.prices[0].len();
@@ -334,7 +482,9 @@ pub(crate) fn simulate_with_timing(
         daily: vec![],
         constraints: ConstraintStats::default(),
         quantiles: Default::default(),
-        ic: vec![],
+        ic: prepared
+            .as_mut()
+            .map_or_else(Vec::new, |cache| std::mem::take(&mut cache.rows)),
     };
     let mut history = VecDeque::new();
     let mut cum = 0.0;
@@ -346,13 +496,7 @@ pub(crate) fn simulate_with_timing(
     let mut last_group = vec![MISSING_GROUP; n];
     for (o, obs) in sample.observations.iter().enumerate() {
         let stage = Instant::now();
-        alpha.fill(0.0);
-        for &i in &obs.members {
-            alpha[i] = obs.signal[i];
-        }
-        if mode != NeutralizeMode::None {
-            means.demean(obs, &mut alpha, None);
-        }
+        prepare_alpha(obs, mode, &mut means, &mut alpha);
         weights.copy_from_slice(&alpha);
         normalize(&mut weights);
         truncate(&mut weights, obs, &mut means, mode, c.truncation);
@@ -380,29 +524,32 @@ pub(crate) fn simulate_with_timing(
         let Some(t) = o.checked_sub(sample.first) else {
             continue;
         };
-        if t % c.ic_horizon == 0 && t + c.ic_horizon < sample.prices.len() {
+        let ic_day = t % c.ic_horizon == 0 && t + c.ic_horizon < sample.prices.len();
+        let mut buckets_ready = false;
+        if ic_day {
             let stage = Instant::now();
-            let cached = forward.map(|shared| {
-                let (order, built) = shared.row(sample, t, &mut returns, ic_workspace.sorter());
-                if built {
-                    forward_rows_built += 1;
-                } else {
-                    forward_rows_reused += 1;
+            if let Some(cache) = &prepared {
+                if c.ic_horizon == 1
+                    && let Some(data) = forward
+                {
+                    // Fill `returns` when IC is reused so ic_horizon == 1 PnL stays bit-exact.
+                    data.copy_prepared_returns(sample, t, &mut returns);
                 }
-                (returns.as_slice(), order)
-            });
-            let signal = quintiles
-                .as_mut()
-                .and_then(|q| q.prepare_order(&obs.members, &alpha, ic_workspace.sorter()));
-            let order = crate::metrics::IcOrder {
-                signal,
-                returns: cached,
-            };
-            let row = ic_workspace.period(sample, t, c.ic_horizon, obs, &alpha, order);
-            ic += stage.elapsed();
-            if let Some(row) = row {
+                if let Some(q) = &mut quintiles {
+                    if let Some(buckets) = &cache.buckets {
+                        let start = t / c.ic_horizon * n;
+                        q.bucket.copy_from_slice(&buckets[start..start + n]);
+                        buckets_ready = true;
+                    } else {
+                        q.prepare_order(&obs.members, &alpha, evaluator.workspace.sorter());
+                    }
+                }
+            } else if let Some(row) =
+                evaluator.period(sample, t, &alpha, &mut returns, quintiles.as_mut())
+            {
                 result.ic.push(row);
             }
+            ic += stage.elapsed();
         }
         let stage = Instant::now();
         if forward.is_some() && c.ic_horizon == 1 {
@@ -465,10 +612,12 @@ pub(crate) fn simulate_with_timing(
         portfolio_exec += stage.elapsed();
         if let Some(quintiles) = &mut quintiles {
             let stage = Instant::now();
+            if !buckets_ready {
+                quintiles.assign_buckets(obs, &alpha);
+            }
             quintiles.update(
                 &mut result.quantiles,
                 obs,
-                &alpha,
                 &sample.limits[t],
                 &excess,
                 c.booksize,
@@ -489,8 +638,8 @@ pub(crate) fn simulate_with_timing(
             portfolio_exec_us: dur_us(portfolio_exec),
             quantiles_us: dur_us(quantiles),
             observation_days: sample.observations.len(),
-            forward_rows_built,
-            forward_rows_reused,
+            forward_rows_built: evaluator.built,
+            forward_rows_reused: evaluator.reused,
         },
     )
 }
