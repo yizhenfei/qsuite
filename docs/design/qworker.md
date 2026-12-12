@@ -173,7 +173,7 @@ pub enum FieldBlock {
   - `CancelTask`：`{ "cmd": "cancel_task", "task_id": 1 }`（触发该任务的 `stop_flag`，中断正在等待的 LLM 请求或在当前因子边界立即退出）
   - `Drain`：`{ "cmd": "drain", "grace_secs": 60 }`（`qsuited` 停机/发版时通知所有运行中任务在当前轮次完成后停止）
 - **上报事件（`qworker` → `qsuited`）**
-  - `WorkerReady`：`{ "event": "worker_ready", "pid": 41020, "compute_threads": 7 }`
+  - `WorkerReady`：`{ "event": "worker_ready", "pid": 41020, "compute_threads": 7, "dedup_panel_cache_mb": 2048 }`
   - `TaskProgress`：封装既有 `run_started` 与 `round_completed`（含完整 `RoundTiming` 结构化遥测），`qsuited` 现有的计费、成本风控止损、`mining_round_metrics` 落库代码**零改动直接复用**；
   - `TaskLog`：`{ "event": "task_log", "task_id": 1, "line": "..." }`，由 `qsuited` 经既有密钥脱敏后写入对应任务的 `RollingLog`（`/data/qsuite/jobs/<id>/run.log`）；
   - `TaskFinished`：`{ "event": "task_finished", "task_id": 1, "exit_code": 0, "stop_reason": "...", "error": null }`（保持与原 `qfactor` 退出码 `0 / 1 / 2 / 3` 完全一致的错误分类语义）。
@@ -182,13 +182,16 @@ pub enum FieldBlock {
 
 1. **单任务 Panic 隔离**：每个提交到 `ComputePool` 的工作项与任务主循环均由 `std::panic::catch_unwind` 包裹；单个任务若触发意外 panic，仅将该 `task_id` 以 `exit_code = 3` 上报失败，不影响同进程其他任务及 `SharedDataEngine`。
 2. **进程内 `FactorStore` 协调**：`qworker` 内所有任务共享协调的 `FactorStore` 访问，写事务（创建因子、保存评估、更新指纹）经短互斥锁串行提交，彻底消除多进程争抢 SQLite WAL 写锁的 `SQLITE_BUSY` 抖动。
-3. **系统配置收口（`qsuited.toml`）**：
+3. **Gate 2 去重历史因子面板进程级共享缓存（`DedupPanelCache`）**：`NeutralizedPanel` 采用扁平连续 CSR 数组存储，并在 `qworker` 进程内由所有并发任务按评测作用域哈希共享 `Arc<NeutralizedPanel>`，总内存受 `dedup_panel_cache_mb` 字节级 LRU 上限约束（因子替换或下线时自动失效清理），避免单任务无界驻留历史面板。
+4. **系统配置收口（`qsuited.toml`）**：
    ```toml
    [worker]
    # 全局计算线程池大小（默认 = max(CPU 核心数 - 1, 1)，预留 1 核给交互式进程与控制面）
    compute_threads = 7
    # 所有任务结束后的空闲自动休眠秒数（默认 300，设为 0 则常驻不退出）
    idle_timeout_secs = 300
+   # Gate 2 去重历史因子中性化面板的进程级公共 LRU 缓存上限（默认 2048 MiB，设为 0 则仅当轮内复用）
+   dedup_panel_cache_mb = 2048
    ```
    同时移除过渡性的 `[factor].max_eval_concurrency` 配置段；`[binaries]` 中的可执行路径覆写项由 `qfactor` 切换为 `qworker`（`ServiceStatus` 对应更新为 `qworker_available`）。
 

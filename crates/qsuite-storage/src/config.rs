@@ -83,9 +83,12 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
     Ok(value)
 }
 
+pub const DEFAULT_DEDUP_PANEL_CACHE_MB: usize = 2048;
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
+    pub dedup_panel_cache_mb: usize,
     pub compute_threads: Option<usize>,
     pub idle_timeout_secs: u64,
 }
@@ -93,6 +96,7 @@ impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             compute_threads: None,
+            dedup_panel_cache_mb: DEFAULT_DEDUP_PANEL_CACHE_MB,
             idle_timeout_secs: 300,
         }
     }
@@ -468,7 +472,12 @@ mod tests {
     fn worker_eval_concurrency_resolves_and_rejects_zero() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qsuited.toml");
-        for (setting, expected) in [("", None), ("compute_threads = 6", Some(6))] {
+        for (setting, expected, cache_mb) in [
+            ("", None, 2048),
+            ("compute_threads = 6", Some(6), 2048),
+            ("dedup_panel_cache_mb = 512", None, 512),
+            ("dedup_panel_cache_mb = 0", None, 0),
+        ] {
             std::fs::write(
                 &path,
                 format!("[paths]\nhome_dir = 'home'\n[worker]\n{setting}"),
@@ -477,6 +486,7 @@ mod tests {
             let (_, _, _, worker) =
                 resolve_with_settings_lightgbm_and_worker(Some(path.clone())).unwrap();
             assert_eq!(worker.compute_threads, expected);
+            assert_eq!(worker.dedup_panel_cache_mb, cache_mb);
             assert_eq!(worker.idle_timeout_secs, 300);
         }
         std::fs::write(

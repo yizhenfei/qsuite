@@ -6,7 +6,7 @@ use crate::{
 use qsuite_core::{SecurityId, TradeDate};
 use std::time::{Duration, Instant};
 
-enum Values<'a, T> {
+pub(crate) enum Values<'a, T> {
     Borrowed(&'a ColumnBuffer<T>),
     Owned(Vec<T>),
 }
@@ -17,7 +17,7 @@ impl<T> Values<'_, T> {
             Self::Owned(v) => v.len() == len,
         }
     }
-    fn row(&self, t: usize, width: usize) -> &[T] {
+    pub(crate) fn row(&self, t: usize, width: usize) -> &[T] {
         match self {
             Self::Borrowed(v) => v.row(t),
             Self::Owned(v) => &v[t * width..(t + 1) * width],
@@ -86,7 +86,23 @@ struct Input<'a> {
     data: &'a Data<'a>,
     cols: usize,
 }
-impl Input<'_> {
+impl<'a> Input<'a> {
+    fn rows<T: Copy>(&self, v: &'a Values<'a, T>, rows: usize) -> ts_ops::Rows<'a, T> {
+        match self.ty.shape {
+            Shape::Panel => ts_ops::Rows::Panel(v),
+            Shape::Series => ts_ops::Rows::Shared((0..rows).map(|t| v.row(t, 1)[0]).collect()),
+            Shape::Scalar => ts_ops::Rows::Shared(vec![v.row(0, 1)[0]; rows]),
+        }
+    }
+    fn numeric_rows(&self, rows: usize) -> ts_ops::Rows<'a, f64> {
+        self.rows(self.data.numbers(), rows)
+    }
+    fn boolean_rows(&self, rows: usize) -> ts_ops::Rows<'a, BoolVal> {
+        let Data::Boolean(v) = self.data else {
+            unreachable!()
+        };
+        self.rows(v, rows)
+    }
     fn read<T: Copy>(&self, v: &Values<'_, T>, t: usize, i: usize) -> T {
         match self.ty.shape {
             Shape::Scalar => v.row(0, 1)[0],
@@ -222,31 +238,23 @@ fn execute_call(
             m,
             &mut out,
         );
-    } else if op == TsRegBetaIf {
-        let window = args[3].number(0, 0) as usize;
-        out.extend((0..len).map(|k| {
-            let (t, i) = (k / width, k % width);
-            ts_ops::regbeta_if(
-                t,
-                window,
-                |day| args[0].number(day, i),
-                |day| args[1].number(day, i),
-                |day| args[2].boolean(day, i),
-            )
-        }));
+    } else if op.rolling() || op == TsRegBetaIf {
+        out.resize(len, f64::NAN);
+        if width != 0 && len != 0 {
+            let rows = len / width;
+            ts_ops::rolling_panel(
+                op,
+                args.last().unwrap().number(0, 0) as usize,
+                width,
+                args[0].numeric_rows(rows),
+                matches!(op, TsCorr | TsRegBetaIf).then(|| args[1].numeric_rows(rows)),
+                (op == TsRegBetaIf).then(|| args[2].boolean_rows(rows)),
+                &mut out,
+            );
+        }
     } else {
         out.extend((0..len).map(|k| {
             let (t, i) = (k / width, k % width);
-            if op.rolling() {
-                let window = args.last().unwrap().number(0, 0) as usize;
-                return ts_ops::rolling(
-                    op,
-                    t,
-                    window,
-                    |day| args[0].number(day, i),
-                    |day| args[1].number(day, i),
-                );
-            }
             if op == Where {
                 return match args[0].boolean(t, i) {
                     BoolVal::Missing => f64::NAN,

@@ -1,9 +1,9 @@
 use crate::*;
 use qsuite_data_engine::{DataEngine, DataView};
 use qsuite_eval::{
-    BatchPoolStats, ComputePool, EvalConfig, EvalContext, FactorEvalReport, FactorEvalRunTiming,
-    FactorFingerprint, FingerprintConfig, NeutralizedPanel, PrepareStats, coarse_screen,
-    default_compute_threads, exact_rank_corr,
+    BatchPoolStats, ComputePool, DedupPanelCache, EvalConfig, EvalContext, FactorEvalReport,
+    FactorEvalRunTiming, FactorFingerprint, FingerprintConfig, NeutralizedPanel, PrepareStats,
+    coarse_screen, default_compute_threads, exact_rank_corr,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
@@ -30,6 +30,10 @@ pub struct DataEnginePerf {
     pub eval_prepare_ms: u64,
     pub dedup_prepare_ms: u64,
     pub sync_prepare_ms: u64,
+    #[serde(default)]
+    pub panel_load_ms: u64,
+    #[serde(default)]
+    pub sim_build_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -56,6 +60,8 @@ pub struct EvalBreakdownPerf {
     pub worker_busy_sum_ms: u64,
     #[serde(default)]
     pub tail_idle_ms: u64,
+    #[serde(default)]
+    pub probe_wall_ms: u64,
     pub evaluated_candidates: usize,
     #[serde(default)]
     pub probe_variants: usize,
@@ -73,6 +79,12 @@ pub struct EvalBreakdownPerf {
 pub struct DedupBreakdownPerf {
     pub quality_passed: usize,
     pub coarse_hits: usize,
+    #[serde(default)]
+    pub panel_cache_hits: usize,
+    #[serde(default)]
+    pub dedup_panel_cache_entries: usize,
+    #[serde(default)]
+    pub dedup_panel_cache_mb: u64,
     pub panels_recomputed: usize,
     pub early_exits: usize,
     pub prepare_ms: u64,
@@ -85,6 +97,10 @@ pub struct MemoryPerf {
     pub rss_mb: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwm_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_panel_cache_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_panel_cache_entries: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -131,6 +147,8 @@ fn parse_proc_status_memory(text: &str) -> Option<MemoryPerf> {
     Some(MemoryPerf {
         rss_mb: mib("VmRSS:")?,
         hwm_mb: mib("VmHWM:"),
+        dedup_panel_cache_mb: None,
+        dedup_panel_cache_entries: None,
     })
 }
 
@@ -158,6 +176,8 @@ impl DataEnginePerf {
         self.fields_loaded.extend_from_slice(&stats.fields_loaded);
         self.fields_reused += stats.fields_reused;
         self.fields_dropped += stats.fields_dropped;
+        self.panel_load_ms += stats.panel_load_ms;
+        self.sim_build_ms += stats.sim_build_ms;
         let ms = match phase {
             PreparePhase::Eval => &mut self.eval_prepare_ms,
             PreparePhase::Dedup => &mut self.dedup_prepare_ms,
@@ -183,6 +203,7 @@ struct EvalPerfAcc {
     stats: BatchPoolStats,
     evaluated_candidates: usize,
     probe_variants: usize,
+    probe_wall_ms: u64,
 }
 
 impl EvalPerfAcc {
@@ -204,12 +225,14 @@ impl EvalPerfAcc {
     }
 
     fn finish(self) -> EvalBreakdownPerf {
-        EvalBreakdownPerf::aggregate_with_probes(
+        let mut perf = EvalBreakdownPerf::aggregate_with_probes(
             self.timings,
             self.stats,
             self.evaluated_candidates,
             self.probe_variants,
-        )
+        );
+        perf.probe_wall_ms = self.probe_wall_ms;
+        perf
     }
 }
 
@@ -344,6 +367,51 @@ pub struct RoundSummary {
     pub timing: RoundTiming,
 }
 
+impl RoundSummary {
+    pub fn format_log_line(&self) -> String {
+        let t = &self.timing;
+        let probe_ms = t.eval_breakdown.as_ref().map_or(0, |eb| eb.probe_wall_ms);
+        let init_eval_ms = t.eval_ms.saturating_sub(probe_ms);
+        let probe_vars = t.eval_breakdown.as_ref().map_or(0, |eb| eb.probe_variants);
+        let (cache_hits, coarse_hits, cache_mb, cache_entries) =
+            t.dedup_breakdown.as_ref().map_or((0, 0, 0, 0), |db| {
+                (
+                    db.panel_cache_hits,
+                    db.coarse_hits,
+                    db.dedup_panel_cache_mb,
+                    db.dedup_panel_cache_entries,
+                )
+            });
+        let rss_suffix = t
+            .memory
+            .as_ref()
+            .map_or_else(String::new, |m| format!(" rss={}MB", m.rss_mb));
+        let sec = |ms: u64| format!("{}.{}s", ms / 1000, (ms % 1000) / 100);
+        format!(
+            "[round {}] gen={} acc={} qf={} corr={} dup={} err={} | total={} (llm={} ctx={} eval={} probe={} dedup={}) | probe_vars={} cache={}/{} ({}MB/{}){}",
+            self.round_no,
+            self.generated,
+            self.accepted,
+            self.quality_failed,
+            self.too_correlated,
+            self.hash_dup,
+            self.rejected_syntax,
+            sec(t.total_ms),
+            sec(t.llm_ms),
+            sec(t.ctx_ms),
+            sec(init_eval_ms),
+            sec(probe_ms),
+            sec(t.dedup_ms),
+            probe_vars,
+            cache_hits,
+            coarse_hits,
+            cache_mb,
+            cache_entries,
+            rss_suffix,
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct MineRunSummary {
     pub run_id: i64,
@@ -365,6 +433,7 @@ pub struct MineOrchestrator<'a> {
     drain_flag: Arc<AtomicBool>,
     max_eval_concurrency: usize,
     pool: Option<&'a ComputePool>,
+    panel_cache: Option<&'a DedupPanelCache>,
     write_lock: Option<&'a Mutex<()>>,
     log: Option<&'a dyn Fn(String)>,
 }
@@ -379,16 +448,24 @@ struct RoundPerf {
 }
 
 impl RoundPerf {
-    fn finish(mut self, timing: &mut RoundTiming) {
+    fn finish(mut self, timing: &mut RoundTiming, panel_cache: &DedupPanelCache) {
+        let cache_entries = panel_cache.len();
+        let cache_mb = (panel_cache.used_bytes() as u64) / (1024 * 1024);
         self.engine.fields_loaded.sort_unstable();
         self.engine.fields_loaded.dedup();
         self.dedup.prepare_ms = self.engine.dedup_prepare_ms;
         self.dedup.corr_ms = duration_ms(self.corr);
         self.dedup.extract_ms = duration_ms(self.extract);
+        self.dedup.dedup_panel_cache_entries = cache_entries;
+        self.dedup.dedup_panel_cache_mb = cache_mb;
         timing.data_engine = Some(self.engine);
         timing.eval_breakdown = Some(self.eval.finish());
         timing.dedup_breakdown = Some(self.dedup);
-        timing.memory = sample_process_memory();
+        timing.memory = sample_process_memory().map(|mut mem| {
+            mem.dedup_panel_cache_mb = Some(cache_mb);
+            mem.dedup_panel_cache_entries = Some(cache_entries);
+            mem
+        });
     }
 
     fn correlation(
@@ -407,12 +484,13 @@ impl RoundPerf {
 struct MiningSession<'a> {
     perf: RoundPerf,
     pool: &'a ComputePool,
+    panel_cache: &'a DedupPanelCache,
     write_lock: Option<&'a Mutex<()>>,
     eval: EvalConfig,
     fp: FingerprintConfig,
-    context: Option<(usize, String)>,
+    context: Option<(usize, String, String)>,
     fingerprints: Vec<(i64, FactorFingerprint)>,
-    panels: HashMap<i64, NeutralizedPanel>,
+    round_panels: HashMap<i64, Arc<NeutralizedPanel>>,
     accepted: Vec<FactorRecord>,
     hashes: HashMap<String, (i64, FactorStatus)>,
     round_ids: HashSet<i64>,
@@ -462,7 +540,7 @@ impl RejectedCandidate {
 type QualityEvaluation = (
     FactorEvalReport,
     QualityVerdict,
-    Option<(NeutralizedPanel, FactorFingerprint)>,
+    Option<(Arc<NeutralizedPanel>, FactorFingerprint)>,
 );
 
 struct PendingCandidate {
@@ -561,9 +639,15 @@ impl<'a> MineOrchestrator<'a> {
             drain_flag: Arc::new(AtomicBool::new(false)),
             max_eval_concurrency: default_compute_threads(),
             pool: None,
+            panel_cache: None,
             write_lock: None,
             log: None,
         }
+    }
+
+    pub fn with_dedup_panel_cache(mut self, cache: &'a DedupPanelCache) -> Self {
+        self.panel_cache = Some(cache);
+        self
     }
 
     pub fn with_compute_pool(mut self, pool: &'a ComputePool) -> Self {
@@ -649,6 +733,14 @@ impl<'a> MineOrchestrator<'a> {
                 &local_pool
             }
         };
+        let local_cache;
+        let panel_cache = match self.panel_cache {
+            Some(cache) => cache,
+            None => {
+                local_cache = DedupPanelCache::default();
+                &local_cache
+            }
+        };
         let lock = self.write_lock;
         let config_hash = self.config.config_hash();
         let guard = write_guard(lock);
@@ -676,14 +768,14 @@ impl<'a> MineOrchestrator<'a> {
             let dedup_gate = &self.config.dedup_gate;
             let mut session = MiningSession {
                 perf: RoundPerf::default(),
-                pool, write_lock: lock,
+                pool, panel_cache, write_lock: lock,
                 eval: self.config.eval.to_eval_config()?,
                 fp: FingerprintConfig {
                     sample_days: dedup_gate.sample_days, coarse_margin: dedup_gate.coarse_margin,
                     low_coverage_fallback: dedup_gate.low_coverage_fallback,
                 },
                 context: None, fingerprints: Vec::new(), accepted: self.accepted()?,
-                panels: HashMap::new(), hashes:HashMap::new(),round_ids:HashSet::new(),
+                round_panels: HashMap::new(), hashes:HashMap::new(),round_ids:HashSet::new(),
             };
             let llm = &self.config.llm;
             let mut rounds: BTreeMap<_, RecordedRound> = BTreeMap::new();
@@ -757,6 +849,7 @@ impl<'a> MineOrchestrator<'a> {
                     _ => "",
                 };
                 if !reason.is_empty() { return Ok(reason); }
+                session.round_panels.clear();
                 let round_start = Instant::now();
                 let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
                 let response = match timed(&mut round.timing.llm_ms, || provider.complete_messages(&messages)) {
@@ -790,7 +883,7 @@ impl<'a> MineOrchestrator<'a> {
                         if let Some(log) = self.log { log(line); } else { eprintln!("{line}"); }
                         round.usage = response.usage;
                         round.timing.total_ms = elapsed_ms(round_start);
-                        std::mem::take(&mut session.perf).finish(&mut round.timing);
+                        std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache);
                         run_timing.add_assign(&round.timing);
                         if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
                             if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
@@ -859,7 +952,10 @@ impl<'a> MineOrchestrator<'a> {
                         _ => None,
                     }).collect();
                     if self.config.window_probe.enabled {
-                        timed(&mut round.timing.eval_ms, || self.probe_windows(&mut session, &mut pending))?;
+                        let mut probe_ms = 0;
+                        timed(&mut probe_ms, || self.probe_windows(&mut session, &mut pending))?;
+                        round.timing.eval_ms = round.timing.eval_ms.saturating_add(probe_ms);
+                        session.perf.eval.probe_wall_ms = session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
                     }
                     let pending = pending.into_iter().map(|(_, p)| p).collect();
                     timed(&mut round.timing.dedup_ms, || session.prepare_dedup_gate(&mut self.engine, store, &self.config.dedup_gate, pending))?;
@@ -883,6 +979,7 @@ impl<'a> MineOrchestrator<'a> {
                     }
                     recorded.feedback.push(item);
                 }
+                session.round_panels.clear();
                 if round.generated > 0 && recorded.feedback.is_empty() && self.stop_flag.load(Ordering::Relaxed) {
                     return Ok("stop_requested");
                 }
@@ -894,8 +991,11 @@ impl<'a> MineOrchestrator<'a> {
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage, lock)?;
                 round.timing.total_ms = elapsed_ms(round_start);
-                std::mem::take(&mut session.perf).finish(&mut round.timing);
+                std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache);
                 run_timing.add_assign(&round.timing);
+                if let Some(log) = self.log {
+                    log(round.format_log_line());
+                }
                 if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
             }
         })();
@@ -1015,7 +1115,7 @@ impl<'a> MineOrchestrator<'a> {
                 ctx.extract_neutralized_panel_from_signal(&signal, report.config.warmup_days, eval)?;
             timing.panel_extract = start.elapsed();
             let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
-            Some((panel, fingerprint))
+            Some((Arc::new(panel), fingerprint))
         } else { None };
         Ok((report, verdict, panel_and_fp))
     }
@@ -1060,7 +1160,7 @@ impl<'a> MineOrchestrator<'a> {
                 let hits = coarse_screen(fp, &added, dedup_gate.max_abs_rank_corr, &session.fp)?;
                 session.perf.dedup.coarse_hits += hits.len();
                 for hit in hits {
-                    let corr = session.perf.correlation(hit.id, panel, &session.panels[&hit.id])?;
+                    let corr = session.perf.correlation(hit.id, panel, &session.round_panels[&hit.id])?;
                     if corr >= dedup_gate.max_abs_rank_corr {
                         conflicts.push((hit.id, corr));
                         if !dedup_gate.allow_replace { session.perf.dedup.early_exits += 1; break; }
@@ -1068,7 +1168,7 @@ impl<'a> MineOrchestrator<'a> {
                 }
             }
             for (id, corr) in conflicts {
-                if session.panels.contains_key(&id) && conflict.as_ref().is_none_or(|(_, best, _)| corr > *best) {
+                if session.round_panels.contains_key(&id) && conflict.as_ref().is_none_or(|(_, best, _)| corr > *best) {
                     let old = session.accepted.iter().find(|r| r.id == id).expect("active conflict");
                     conflict = Some((id, corr, FactorSpec::parse_toml(&old.expr_toml)?));
                 }
@@ -1112,15 +1212,16 @@ impl<'a> MineOrchestrator<'a> {
                 }
                 session.accepted.retain(|r| r.id != *old);
                 session.fingerprints.retain(|(other, _)| other != old);
-                session.panels.remove(old);
+                session.round_panels.remove(old);
+                session.panel_cache.invalidate_factor(*old);
             }
-            if let Some((warmup, _)) = &mut session.context {
-                *warmup = (*warmup).max(checked.warmup_days);
-            }
+            let (warmup, _, panel_scope) = session.context.as_mut().expect("loaded context");
+            *warmup = (*warmup).max(checked.warmup_days);
+            session.panel_cache.insert(panel_scope, id, Arc::clone(&panel));
             session.round_ids.insert(id);
             session.accepted.push(accepted);
             session.fingerprints.push((id, fp));
-            session.panels.insert(id, panel);
+            session.round_panels.insert(id, panel);
             let detail = json!({"replaced": conflict.map(|(old, _, _)| old)});
             (Accepted, detail, SanitizedOutcome::Accepted)
         } else if let Some((old, corr, _)) = conflict {
@@ -1141,6 +1242,7 @@ impl<'a> MineOrchestrator<'a> {
 }
 
 struct PromotedWarmup {
+    panel_scope: String,
     warmup: usize,
     hash: String,
     expected: (usize, usize),
@@ -1326,6 +1428,7 @@ impl MineOrchestrator<'_> {
             };
             let promoted = (warmup > loaded_warmup).then(|| PromotedWarmup {
                 warmup,
+                panel_scope: EvalContext(&ctx).panel_cache_scope(&session.eval),
                 hash: EvalContext(&ctx).fingerprint_config_hash(&session.eval, &session.fp),
                 expected: EvalContext(&ctx).fingerprint_dimensions(&session.fp),
             });
@@ -1435,7 +1538,7 @@ impl MiningSession<'_> {
         if self
             .context
             .as_ref()
-            .is_some_and(|(loaded, _)| warmup <= *loaded)
+            .is_some_and(|(loaded, _, _)| warmup <= *loaded)
         {
             return Ok(());
         }
@@ -1450,12 +1553,13 @@ impl MiningSession<'_> {
         self.perf
             .engine
             .record(PreparePhase::Sync, ctx.last_prepare_stats());
+        let panel_scope = ctx.panel_cache_scope(&self.eval);
         let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
         let expected = ctx.fingerprint_dimensions(&self.fp);
         self.fingerprints =
             self.history_fingerprints(data, store, &hash, expected, max_warmup, &specs)?;
-        self.context = Some((max_warmup, hash));
-        self.panels.clear();
+        self.context = Some((max_warmup, hash, panel_scope));
+        self.round_panels.clear();
         Ok(())
     }
 
@@ -1464,6 +1568,7 @@ impl MiningSession<'_> {
         data: &mut DataEngine,
         store: &FactorStore,
         PromotedWarmup {
+            panel_scope,
             warmup,
             hash,
             expected,
@@ -1476,8 +1581,8 @@ impl MiningSession<'_> {
         }
         self.fingerprints =
             self.history_fingerprints(data, store, &hash, expected, warmup, &specs)?;
-        self.context = Some((warmup, hash));
-        self.panels.clear();
+        self.context = Some((warmup, hash, panel_scope));
+        self.round_panels.clear();
 
         let mismatched: Vec<_> = pending
             .iter()
@@ -1504,7 +1609,7 @@ impl MiningSession<'_> {
                 let panel = eval.extract_neutralized_panel(&candidate.spec, &self.eval)?;
                 let fp = eval.fingerprint_from_panel(&panel, &self.eval, &self.fp);
                 if let Some(Ok((_, _, slot))) = &mut candidate.evaluation {
-                    *slot = Some((panel, fp));
+                    *slot = Some((Arc::new(panel), fp));
                 }
             }
         }
@@ -1544,6 +1649,7 @@ impl MiningSession<'_> {
             return Ok(());
         };
         self.sync_accepted(data, store, (fp.security_count, fp.sample_days))?;
+        let panel_scope = &self.context.as_ref().expect("loaded context").2;
         let cached: Vec<_> = self.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
         let mut needed = HashSet::new();
         let mut plans = Vec::new();
@@ -1552,7 +1658,14 @@ impl MiningSession<'_> {
             self.perf.dedup.coarse_hits += hits.len();
             let mut missing = Vec::new();
             for hit in hits {
-                if let Some(other) = self.panels.get(&hit.id) {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    self.round_panels.entry(hit.id)
+                    && let Some(other) = self.panel_cache.get(panel_scope, hit.id)
+                {
+                    slot.insert(other);
+                }
+                if let Some(other) = self.round_panels.get(&hit.id) {
+                    self.perf.dedup.panel_cache_hits += 1;
                     let corr = self.perf.correlation(hit.id, panel, other)?;
                     if corr >= gate.max_abs_rank_corr {
                         conflicts.push((hit.id, corr));
@@ -1595,7 +1708,7 @@ impl MiningSession<'_> {
                 let jobs = chunk
                     .iter()
                     .copied()
-                    .filter(|id| !self.panels.contains_key(id))
+                    .filter(|id| !self.round_panels.contains_key(id))
                     .collect();
                 let start = Instant::now();
                 let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
@@ -1608,10 +1721,12 @@ impl MiningSession<'_> {
                 self.perf.dedup.panels_recomputed += panels.len();
                 for result in panels {
                     let (id, other) = result?;
-                    self.panels.insert(id, other);
+                    let other = Arc::new(other);
+                    self.panel_cache.insert(panel_scope, id, Arc::clone(&other));
+                    self.round_panels.insert(id, other);
                 }
                 for &id in chunk {
-                    let corr = self.perf.correlation(id, panel, &self.panels[&id])?;
+                    let corr = self.perf.correlation(id, panel, &self.round_panels[&id])?;
                     if corr >= gate.max_abs_rank_corr {
                         conflicts.push((id, corr));
                         if !gate.allow_replace {
@@ -1693,9 +1808,12 @@ impl MiningSession<'_> {
         if known == active {
             return Ok(());
         }
+        for &removed_id in known.difference(&active) {
+            self.panel_cache.invalidate_factor(removed_id);
+        }
         self.accepted.retain(|record| active.contains(&record.id));
         self.fingerprints.retain(|(id, _)| active.contains(id));
-        self.panels.retain(|id, _| active.contains(id));
+        self.round_panels.retain(|id, _| active.contains(id));
 
         let mut added = Vec::new();
         let mut specs = Vec::new();
@@ -1713,7 +1831,7 @@ impl MiningSession<'_> {
             return Ok(());
         }
 
-        let loaded_warmup = self.context.as_ref().map_or(0, |(loaded, _)| *loaded);
+        let loaded_warmup = self.context.as_ref().map_or(0, |(loaded, _, _)| *loaded);
         if max_new_warmup > loaded_warmup {
             self.accepted.extend(added);
             return self.prepare(data, store, max_new_warmup);
@@ -1790,7 +1908,9 @@ mod telemetry_tests {
             parse_proc_status_memory(status),
             Some(MemoryPerf {
                 rss_mb: 3,
-                hwm_mb: Some(8)
+                hwm_mb: Some(8),
+                dedup_panel_cache_mb: None,
+                dedup_panel_cache_entries: None,
             })
         );
         let rss = parse_proc_status_memory("VmRSS: 1024 kB").unwrap();
@@ -1902,7 +2022,9 @@ mod telemetry_tests {
             true,
         );
         let mut timing = RoundTiming::default();
-        perf.finish(&mut timing);
+        let cache = DedupPanelCache::new(16 * 1024 * 1024);
+        perf.eval.probe_wall_ms = 9;
+        perf.finish(&mut timing, &cache);
 
         assert_eq!(
             timing.data_engine.as_ref().unwrap().fields_loaded,
@@ -1910,6 +2032,7 @@ mod telemetry_tests {
         );
         let eval = timing.eval_breakdown.as_ref().unwrap();
         assert_eq!(eval.workers, 4);
+        assert_eq!(eval.probe_wall_ms, 9);
         assert_eq!(eval.evaluated_candidates, 1);
         assert_eq!(eval.probe_variants, 2);
         assert_eq!(eval.worker_busy_sum_ms, 22);

@@ -10,7 +10,11 @@ use qsuite_core::TradeDate;
 use qsuite_factor::FactorSpec;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cmp::Ordering;
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+};
 
 #[derive(Debug, Clone)]
 pub struct FingerprintConfig {
@@ -50,8 +54,185 @@ pub struct FactorFingerprint {
 pub struct NeutralizedPanel {
     pub dates: Vec<TradeDate>,
     pub security_count: usize,
-    pub rows: Vec<Vec<(usize, f64)>>,
+    row_offsets: Vec<u32>,
+    cols: Vec<u32>,
+    values: Vec<f64>,
     pub coverage_ratio: f64,
+}
+
+impl NeutralizedPanel {
+    pub fn from_rows(
+        dates: Vec<TradeDate>,
+        security_count: usize,
+        rows: Vec<Vec<(usize, f64)>>,
+        coverage_ratio: f64,
+    ) -> Self {
+        assert_eq!(dates.len(), rows.len());
+        let mut panel = Self::empty(dates, security_count, coverage_ratio);
+        for row in rows {
+            panel.push_row(row);
+        }
+        panel.compact();
+        panel
+    }
+
+    fn empty(dates: Vec<TradeDate>, security_count: usize, coverage_ratio: f64) -> Self {
+        let mut row_offsets = Vec::with_capacity(dates.capacity() + 1);
+        row_offsets.push(0);
+        Self {
+            dates,
+            security_count,
+            row_offsets,
+            cols: Vec::new(),
+            values: Vec::new(),
+            coverage_ratio,
+        }
+    }
+
+    fn push_row(&mut self, row: impl IntoIterator<Item = (usize, f64)>) {
+        for (index, value) in row {
+            self.cols
+                .push(u32::try_from(index).expect("panel column exceeds u32"));
+            self.values.push(value);
+        }
+        self.row_offsets
+            .push(u32::try_from(self.cols.len()).expect("panel offset exceeds u32"));
+    }
+
+    fn compact(&mut self) {
+        self.dates.shrink_to_fit();
+        self.row_offsets.shrink_to_fit();
+        self.cols.shrink_to_fit();
+        self.values.shrink_to_fit();
+    }
+
+    pub fn day_count(&self) -> usize {
+        self.dates.len()
+    }
+    pub fn row(&self, day: usize) -> (&[u32], &[f64]) {
+        let range = self.row_offsets[day] as usize..self.row_offsets[day + 1] as usize;
+        (&self.cols[range.clone()], &self.values[range])
+    }
+    pub fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.dates.capacity() * size_of::<TradeDate>()
+            + self.row_offsets.capacity() * size_of::<u32>()
+            + self.cols.capacity() * size_of::<u32>()
+            + self.values.capacity() * size_of::<f64>()
+    }
+}
+
+pub const DEFAULT_DEDUP_PANEL_CACHE_BYTES: usize = 2048 * 1024 * 1024;
+
+type PanelKey = (String, i64);
+
+struct CachedEntry {
+    tick: u64,
+    bytes: usize,
+    panel: Arc<NeutralizedPanel>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<PanelKey, CachedEntry>,
+    order: BTreeMap<u64, PanelKey>,
+    tick: u64,
+    used_bytes: usize,
+}
+
+impl CacheState {
+    fn remove(&mut self, key: &PanelKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.order.remove(&entry.tick);
+            self.used_bytes -= entry.bytes;
+        }
+    }
+}
+
+pub struct DedupPanelCache {
+    max_bytes: usize,
+    state: Mutex<CacheState>,
+}
+
+impl Default for DedupPanelCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_DEDUP_PANEL_CACHE_BYTES)
+    }
+}
+
+impl DedupPanelCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            state: Mutex::default(),
+        }
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+    pub fn used_bytes(&self) -> usize {
+        self.lock().used_bytes
+    }
+    pub fn len(&self) -> usize {
+        self.lock().entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, scope: &str, factor_id: i64) -> Option<Arc<NeutralizedPanel>> {
+        let key = (scope.to_owned(), factor_id);
+        let mut state = self.lock();
+        let CacheState {
+            entries,
+            order,
+            tick,
+            ..
+        } = &mut *state;
+        let entry = entries.get_mut(&key)?;
+        order.remove(&entry.tick);
+        *tick += 1;
+        entry.tick = *tick;
+        order.insert(*tick, key);
+        Some(Arc::clone(&entry.panel))
+    }
+
+    pub fn insert(&self, scope: &str, factor_id: i64, panel: Arc<NeutralizedPanel>) {
+        let bytes = panel.heap_bytes();
+        let key = (scope.to_owned(), factor_id);
+        let mut state = self.lock();
+        state.remove(&key);
+        if self.max_bytes == 0 || bytes > self.max_bytes {
+            return;
+        }
+        state.tick += 1;
+        let tick = state.tick;
+        state.order.insert(tick, key.clone());
+        state
+            .entries
+            .insert(key, CachedEntry { tick, bytes, panel });
+        state.used_bytes += bytes;
+        while state.used_bytes > self.max_bytes {
+            let (_, key) = state.order.pop_first().expect("nonempty cache");
+            state.used_bytes -= state.entries.remove(&key).expect("cached panel").bytes;
+        }
+    }
+
+    pub fn invalidate_factor(&self, factor_id: i64) {
+        let mut state = self.lock();
+        let keys: Vec<_> = state
+            .entries
+            .keys()
+            .filter(|key| key.1 == factor_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            state.remove(&key);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,19 +264,18 @@ pub fn sample_day_indices(total_days: usize, sample_days: usize) -> Vec<usize> {
     }
 }
 
-fn quantize_row(row: &[(usize, f64)], output: &mut [i8]) {
-    if row.len() < 2 {
+fn quantize_row(cols: &[u32], values: &[f64], output: &mut [i8]) {
+    if values.len() < 2 {
         return;
     }
-    let values: Vec<_> = row.iter().map(|&(_, value)| value).collect();
-    let ranks = ranks(&values);
+    let ranks = ranks(values);
     let variance = ranks.iter().map(|rank| (rank - 0.5).powi(2)).sum::<f64>() / ranks.len() as f64;
     if variance == 0.0 {
         return;
     }
     let scale = 127.0 / (3.0 * variance).sqrt();
-    for (&(index, _), rank) in row.iter().zip(ranks) {
-        output[index] = ((rank - 0.5) * scale).round().clamp(-127.0, 127.0) as i8;
+    for (&index, rank) in cols.iter().zip(ranks) {
+        output[index as usize] = ((rank - 0.5) * scale).round().clamp(-127.0, 127.0) as i8;
     }
 }
 
@@ -162,26 +342,29 @@ pub fn exact_rank_corr(
     a: &NeutralizedPanel,
     b: &NeutralizedPanel,
 ) -> Result<ExactCorrResult, EvalError> {
-    if a.dates != b.dates || a.dates.len() != a.rows.len() || b.dates.len() != b.rows.len() {
+    if a.dates != b.dates
+        || a.day_count() + 1 != a.row_offsets.len()
+        || b.day_count() + 1 != b.row_offsets.len()
+    {
         return Err(EvalError::InvalidConfig(
             "neutralized panel dates and rows must align".into(),
         ));
     }
     let (mut sum, mut overlap_days, mut overlap_securities) = (0.0, 0, 0);
     let (mut x, mut y) = (Vec::new(), Vec::new());
-    for (a_row, b_row) in a.rows.iter().zip(&b.rows) {
+    for day in 0..a.day_count() {
+        let (a_row, a_values) = a.row(day);
+        let (b_row, b_values) = b.row(day);
         x.clear();
         y.clear();
         let (mut i, mut j) = (0, 0);
-        while let (Some(&(a_index, a_value)), Some(&(b_index, b_value))) =
-            (a_row.get(i), b_row.get(j))
-        {
+        while let (Some(&a_index), Some(&b_index)) = (a_row.get(i), b_row.get(j)) {
             match a_index.cmp(&b_index) {
                 Ordering::Less => i += 1,
                 Ordering::Greater => j += 1,
                 Ordering::Equal => {
-                    x.push(a_value);
-                    y.push(b_value);
+                    x.push(a_values[i]);
+                    y.push(b_values[j]);
                     i += 1;
                     j += 1;
                 }
@@ -219,6 +402,23 @@ impl EvalContext<'_> {
                 .len()
                 .min(fp_config.sample_days),
         )
+    }
+
+    pub fn panel_cache_scope(&self, config: &EvalConfig) -> String {
+        let bytes = serde_json::to_vec(&(
+            self.latest.to_string(),
+            config.start.to_string(),
+            config.end.unwrap_or(self.latest).to_string(),
+            config.universe.to_string(),
+            config.min_list_days,
+            self.mode(),
+            config.decay,
+            self.security_count(),
+            config.resolved_benchmark().to_string(),
+            &config.param_overrides,
+        ))
+        .expect("serializable panel config");
+        format!("{:x}", Sha256::digest(bytes))
     }
 
     pub fn fingerprint_config_hash(
@@ -277,8 +477,7 @@ impl EvalContext<'_> {
         let security_count = self.security_count();
         let uncapped = vec![false; security_count];
         let days = sample.observations.len() - sample.first;
-        let mut dates = Vec::with_capacity(days);
-        let mut rows = Vec::with_capacity(days);
+        let mut panel = NeutralizedPanel::empty(Vec::with_capacity(days), security_count, 0.0);
         let mut coverage = 0.0;
         for (day, mut obs) in sample
             .observations
@@ -290,22 +489,14 @@ impl EvalContext<'_> {
                 let groups = groups(&obs);
                 demean(&mut obs.signal, &groups, &uncapped);
             }
-            dates.push(obs.date);
+            panel.dates.push(obs.date);
             let mask_count = self.observation_mask_count(day).max(1);
             coverage += obs.members.len() as f64 / mask_count as f64;
-            rows.push(
-                obs.members
-                    .into_iter()
-                    .map(|i| (i, obs.signal[i]))
-                    .collect(),
-            );
+            panel.push_row(obs.members.into_iter().map(|i| (i, obs.signal[i])));
         }
-        NeutralizedPanel {
-            dates,
-            security_count,
-            rows,
-            coverage_ratio: (coverage / days.max(1) as f64).clamp(0.0, 1.0),
-        }
+        panel.coverage_ratio = (coverage / days.max(1) as f64).clamp(0.0, 1.0);
+        panel.compact();
+        panel
     }
 
     pub fn extract_fingerprint(
@@ -324,11 +515,12 @@ impl EvalContext<'_> {
         config: &EvalConfig,
         fp_config: &FingerprintConfig,
     ) -> FactorFingerprint {
-        let indices = sample_day_indices(panel.rows.len(), fp_config.sample_days);
+        let indices = sample_day_indices(panel.day_count(), fp_config.sample_days);
         let width = panel.security_count;
         let mut data = vec![0; indices.len() * width];
         for (output, &index) in data.chunks_exact_mut(width.max(1)).zip(&indices) {
-            quantize_row(&panel.rows[index], output);
+            let (cols, values) = panel.row(index);
+            quantize_row(cols, values, output);
         }
         FactorFingerprint {
             fp_config_hash: self.fingerprint_config_hash(config, fp_config),
@@ -358,13 +550,73 @@ mod tests {
     }
 
     fn panel(width: usize, rows: Vec<Vec<(usize, f64)>>) -> NeutralizedPanel {
-        NeutralizedPanel {
-            dates: (1..=rows.len())
+        NeutralizedPanel::from_rows(
+            (1..=rows.len())
                 .map(|day| format!("2024-01-{day:02}").parse().unwrap())
                 .collect(),
-            security_count: width,
+            width,
             rows,
-            coverage_ratio: 0.9,
+            0.9,
+        )
+    }
+
+    #[test]
+    fn csr_preserves_bits_and_accounts_for_compact_storage() {
+        let config = config();
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
+        let next = 1.0_f64 + f64::EPSILON;
+        let a = panel(3, vec![vec![], vec![(0, 1.0), (2, next)], vec![(1, -0.0)]]);
+        assert_eq!(a.day_count(), 3);
+        assert_eq!(a.row_offsets, [0, 0, 2, 3]);
+        assert_eq!(a.cols, [0, 2, 1]);
+        assert_eq!(a.row(1).1[1].to_bits(), next.to_bits());
+        assert_eq!(a.row(2).1[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(
+            a.heap_bytes(),
+            size_of::<NeutralizedPanel>()
+                + 3 * size_of::<TradeDate>()
+                + 7 * size_of::<u32>()
+                + 3 * size_of::<f64>()
+        );
+        let b = panel(3, vec![vec![], vec![(0, 3.0), (2, 1.0)], vec![]]);
+        let corr = exact_rank_corr(1, &a, &b).unwrap();
+        assert_eq!(corr.mean_rank_corr.to_bits(), (-1.0_f64).to_bits());
+        assert_eq!(corr.overlap_days, 1);
+        let fp = ctx.fingerprint_from_panel(&a, &config, &FingerprintConfig::default());
+        assert_eq!(fp.data, [0, 0, 0, -73, 0, 73, 0, 0, 0]);
+        assert_eq!(fp.coverage_ratio.to_bits(), 0.9_f64.to_bits());
+    }
+
+    #[test]
+    fn panel_cache_refreshes_recency_and_invalidates_all_scopes() {
+        let p = Arc::new(panel(2, vec![vec![(0, 1.0)]]));
+        let bytes = p.heap_bytes();
+        let cache = DedupPanelCache::new(2 * bytes);
+        cache.insert("a", 1, p.clone());
+        cache.insert("a", 2, p.clone());
+        assert!(cache.get("b", 1).is_none());
+        assert!(Arc::ptr_eq(&cache.get("a", 1).unwrap(), &p));
+        cache.insert("b", 1, p.clone());
+        assert!(cache.get("a", 2).is_none());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), cache.max_bytes());
+        cache.invalidate_factor(1);
+        assert!(cache.is_empty());
+        assert_eq!(cache.used_bytes(), 0);
+    }
+
+    #[test]
+    fn panel_cache_skips_disabled_and_oversized_replacements() {
+        let small = Arc::new(panel(2, vec![vec![]]));
+        let large = Arc::new(panel(2, vec![vec![(1, 1.0)]]));
+        for limit in [0, small.heap_bytes()] {
+            let cache = DedupPanelCache::new(limit);
+            cache.insert("a", 1, small.clone());
+            cache.insert("a", 1, small.clone());
+            assert_eq!(cache.used_bytes(), limit);
+            cache.insert("a", 1, large.clone());
+            assert_eq!(cache.used_bytes(), 0);
+            assert!(cache.get("a", 1).is_none());
         }
     }
 
@@ -388,12 +640,12 @@ mod tests {
         let expected = ctx.extract_neutralized_panel(&spec, &config).unwrap();
 
         let row_bits = |panel: &NeutralizedPanel| {
-            panel
-                .rows
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|&(id, value)| (id, value.to_bits()))
+            (0..panel.day_count())
+                .map(|day| {
+                    let (cols, values) = panel.row(day);
+                    cols.iter()
+                        .zip(values)
+                        .map(|(&id, &value)| (id, value.to_bits()))
                         .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>()
@@ -404,7 +656,7 @@ mod tests {
             actual.coverage_ratio.to_bits(),
             expected.coverage_ratio.to_bits()
         );
-        assert!(actual.rows.iter().any(|row| !row.is_empty()));
+        assert!(!actual.values.is_empty());
         assert_eq!(row_bits(&actual), row_bits(&expected));
     }
 
@@ -518,7 +770,7 @@ mod tests {
         };
         let anchor = synthetic(|i, day| ((i * 73 + day * 37) % 257) / 4, Some(0));
         let mut negated = anchor.clone();
-        for (_, value) in negated.rows.iter_mut().flatten() {
+        for value in &mut negated.values {
             *value = -*value;
         }
         let similar = synthetic(
@@ -633,7 +885,7 @@ mod tests {
         near(result.abs_mean_rank_corr, 0.5, 1e-12);
         assert_eq!(result.overlap_days, 1);
         assert_eq!(result.avg_overlap_securities, 3.0);
-        b.rows[0].clear();
+        b = panel(10, vec![vec![], vec![(2, 2.0), (3, 1.0)], vec![]]);
         let empty = exact_rank_corr(7, &a, &b).unwrap();
         assert_eq!(empty.mean_rank_corr, 0.0);
         assert_eq!(empty.abs_mean_rank_corr, 0.0);
@@ -642,7 +894,7 @@ mod tests {
         b.dates.swap(0, 1);
         assert!(exact_rank_corr(7, &a, &b).is_err());
         b.dates = a.dates.clone();
-        b.rows.pop();
+        b.row_offsets.pop();
         assert!(exact_rank_corr(7, &a, &b).is_err());
         b.dates.pop();
         assert!(exact_rank_corr(7, &a, &b).is_err());
@@ -667,7 +919,14 @@ mod tests {
         assert_eq!(exact.abs_mean_rank_corr, 0.0);
         assert_eq!(exact.overlap_days, 3);
         near(exact.avg_overlap_securities, 7.0 / 3.0, 1e-12);
-        b.rows[1].clear();
+        b = panel(
+            3,
+            vec![
+                vec![(0, 0.0), (1, 1.0)],
+                vec![],
+                vec![(0, 3.0), (1, 3.0), (2, 3.0)],
+            ],
+        );
         let fp = ctx.fingerprint_from_panel(&b, &config, &fp_config);
         let matches = coarse_screen(&candidate, &[(1, &fp)], 0.0, &fp_config).unwrap();
         near(matches[0].approx_abs_corr, 1.0, 1e-12);
@@ -774,13 +1033,15 @@ mod tests {
                 ["2024-01-03", "2024-01-04"].map(|date| date.parse().unwrap())
             );
             assert_eq!(panel.security_count, 5);
-            assert_eq!(panel.rows[0].len(), 3);
-            for (i, (&(index, actual), expected)) in panel.rows[0].iter().zip(expected).enumerate()
+            let (cols, values) = panel.row(0);
+            assert_eq!(cols.len(), 3);
+            for (i, ((&index, &actual), expected)) in
+                cols.iter().zip(values).zip(expected).enumerate()
             {
-                assert_eq!(index, i);
+                assert_eq!(index as usize, i);
                 near(actual, expected, 1e-12);
             }
-            assert!(panel.rows[1].is_empty());
+            assert!(panel.row(1).0.is_empty());
             assert_eq!(panel.coverage_ratio, 0.375);
             let fingerprint = ctx.extract_fingerprint(&spec, &config, &fp_config).unwrap();
             assert_eq!(fingerprint.coverage_ratio, panel.coverage_ratio);

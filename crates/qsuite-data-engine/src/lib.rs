@@ -120,6 +120,10 @@ pub struct PrepareStats {
     pub fields_reused: usize,
     pub fields_dropped: usize,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub panel_load_ms: u64,
+    #[serde(default)]
+    pub sim_build_ms: u64,
 }
 
 #[derive(Clone)]
@@ -415,6 +419,8 @@ impl JobDataSession {
             fields_reused,
             fields_dropped,
             elapsed_ms: timing.total_us / 1000,
+            panel_load_ms: timing.panel_load.total_us / 1000,
+            sim_build_ms: (timing.read_industry_us + timing.build_prices_limits_us) / 1000,
         };
         view.load_timing = timing;
         Ok(view)

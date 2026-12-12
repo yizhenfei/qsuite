@@ -1,5 +1,5 @@
 use qsuite_core::*;
-use qsuite_eval::{EvalContext, FingerprintConfig};
+use qsuite_eval::{DedupPanelCache, EvalContext, FingerprintConfig};
 use qsuite_factor::{FactorSpec, check_factor};
 use qsuite_factor_store::*;
 use qsuite_llm::*;
@@ -790,6 +790,98 @@ fn mining_runs_until_max_rounds_without_patience_early_stop() {
     let run = miner.run(&provider, None, None).unwrap();
     assert_eq!(run.rounds_completed, 3);
     assert_eq!(run.stop_reason, "max_rounds");
+}
+
+#[test]
+fn miners_share_panels_only_within_the_same_eval_scope() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let cache = DedupPanelCache::default();
+    let mine = |decay: usize, expressions: &[&str]| {
+        let raw = CONFIG
+            .replace("max_rounds = 2", "max_rounds = 1")
+            .replace("[eval]", &format!("[eval]\ndecay = {decay}"));
+        let mut miner = MineOrchestrator::new(
+            qsuite_data_engine::DataEngine::new(data.clone()),
+            &store,
+            MineConfig::parse_toml(&raw).unwrap(),
+            raw,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_dedup_panel_cache(&cache);
+        let candidates: Vec<_> = expressions
+            .iter()
+            .map(|output| candidate(&expr(output), &[]))
+            .collect();
+        let provider = MockProvider::new([json!({"candidates":candidates})]);
+        let mut result = None;
+        miner
+            .run(
+                &provider,
+                None,
+                Some(&mut |round| {
+                    result = Some((
+                        round.accepted,
+                        round.too_correlated,
+                        round.timing.dedup_breakdown.clone().unwrap(),
+                    ));
+                }),
+            )
+            .unwrap();
+        result.unwrap()
+    };
+    assert_eq!(mine(0, &["to_raw_number(volume)"]).0, 1);
+    assert_eq!(cache.len(), 1);
+    let (_, rejected, warm) = mine(
+        0,
+        &["to_raw_number(volume) * 2", "to_raw_number(volume) * 3"],
+    );
+    assert_eq!(rejected, 2);
+    assert_eq!(warm.panel_cache_hits, 2);
+    assert_eq!(warm.panels_recomputed, 0);
+    let (_, rejected, cold) = mine(3, &["to_raw_number(volume) * 4"]);
+    assert_eq!(rejected, 1);
+    assert_eq!(cold.panel_cache_hits, 0);
+    assert_eq!(cold.panels_recomputed, 1);
+}
+
+#[test]
+fn disabled_panel_cache_keeps_round_dedup_and_recomputes_history() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let cache = DedupPanelCache::new(0);
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        MineConfig::parse_toml(CONFIG).unwrap(),
+        CONFIG.to_owned(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_dedup_panel_cache(&cache);
+    let provider = MockProvider::new([
+        json!({"candidates":[candidate(&expr("to_raw_number(volume)"),&[]),candidate(&expr("to_raw_number(volume) * 2"),&[])]}),
+        json!({"candidates":[candidate(&expr("to_raw_number(volume) * 3"),&[])]}),
+    ]);
+    let mut rounds = Vec::new();
+    miner
+        .run(
+            &provider,
+            None,
+            Some(&mut |round| {
+                let dedup = round.timing.dedup_breakdown.as_ref().unwrap();
+                rounds.push((
+                    round.accepted,
+                    round.too_correlated,
+                    dedup.panels_recomputed,
+                ));
+                assert_eq!(cache.used_bytes(), 0);
+            }),
+        )
+        .unwrap();
+    assert_eq!(rounds, [(1, 1, 0), (0, 1, 1)]);
+    assert!(cache.is_empty());
 }
 
 #[test]
