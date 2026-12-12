@@ -9,7 +9,7 @@ use qsuite_factor::{
 use qsuite_factor_store::*;
 use qsuite_store::DataStore;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -646,16 +646,73 @@ impl<'a> MineOrchestrator<'a> {
             session.sync_accepted(self.data_store, store, (fp.security_count, fp.sample_days))?;
             let ctx = &session.context.as_ref().expect("loaded context").1;
             let cached: Vec<_> = session.fingerprints.iter().map(|(id, fp)| (*id, fp)).collect();
-            for hit in coarse_screen(fp, &cached, gate2.max_abs_rank_corr, &session.fp)? {
+            let hits = coarse_screen(fp, &cached, gate2.max_abs_rank_corr, &session.fp)?;
+            let mut resolved = Vec::with_capacity(hits.len());
+            for hit in hits {
                 let old = session.accepted.iter().find(|r| r.id == hit.id).expect("cached accepted factor");
-                let spec = FactorSpec::parse_toml(&old.expr_toml)?;
-                let other = match session.panels.entry(hit.id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(ctx.extract_neutralized_panel(&spec, &session.eval)?),
-                };
-                let corr = exact_rank_corr(hit.id, panel, other)?.abs_mean_rank_corr;
-                if corr >= gate2.max_abs_rank_corr && conflict.as_ref().is_none_or(|(_, best, _)| corr > *best)
-                { conflict = Some((hit.id, corr, spec)); }
+                resolved.push((hit.id, FactorSpec::parse_toml(&old.expr_toml)?));
+            }
+            if !gate2.allow_replace {
+                for (id, spec) in &resolved {
+                    if let Some(other) = session.panels.get(id) {
+                        let corr = exact_rank_corr(*id, panel, other)?.abs_mean_rank_corr;
+                        if corr >= gate2.max_abs_rank_corr {
+                            conflict = Some((*id, corr, spec.clone()));
+                            break;
+                        }
+                    }
+                }
+                if conflict.is_none() {
+                    let missing: Vec<_> = resolved.into_iter()
+                        .filter(|(id, _)| !session.panels.contains_key(id))
+                        .collect();
+                    let eval_cfg = &session.eval;
+                    let chunk_size = session.max_eval_concurrency.max(1);
+                    for chunk in missing.chunks(chunk_size) {
+                        let loaded = load_batch_columns(ctx, eval_cfg, chunk.iter().map(|(_, spec)| spec))?;
+                        let jobs: Vec<_> = chunk.iter().map(|(id, spec)| (*id, spec)).collect();
+                        let extracted = evaluate_batch(jobs, session.max_eval_concurrency, |(id, spec)| {
+                            (id, ctx.extract_neutralized_panel_with_loaded(spec, eval_cfg, &loaded))
+                        });
+                        drop(loaded);
+                        for ((id, spec), (_, other)) in chunk.iter().zip(extracted) {
+                            let other = other?;
+                            let corr = exact_rank_corr(*id, panel, &other)?.abs_mean_rank_corr;
+                            session.panels.insert(*id, other);
+                            if corr >= gate2.max_abs_rank_corr && conflict.is_none() {
+                                conflict = Some((*id, corr, spec.clone()));
+                            }
+                        }
+                        if conflict.is_some() {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let missing: Vec<_> = resolved.iter()
+                    .filter(|(id, _)| !session.panels.contains_key(id))
+                    .map(|(id, spec)| (*id, spec))
+                    .collect();
+                if !missing.is_empty() {
+                    let eval_cfg = &session.eval;
+                    let loaded = load_batch_columns(ctx, eval_cfg, missing.iter().map(|(_, spec)| *spec))?;
+                    let extracted = evaluate_batch(missing, session.max_eval_concurrency, |(id, spec)| {
+                        (id, ctx.extract_neutralized_panel_with_loaded(spec, eval_cfg, &loaded))
+                    });
+                    drop(loaded);
+                    for (id, other) in extracted {
+                        session.panels.insert(id, other?);
+                    }
+                }
+                for (id, spec) in resolved {
+                    let other = session.panels.get(&id).expect("extracted panel");
+                    let corr = exact_rank_corr(id, panel, other)?.abs_mean_rank_corr;
+                    if corr >= gate2.max_abs_rank_corr
+                        && conflict.as_ref().is_none_or(|(_, best, _)| corr > *best)
+                    {
+                        conflict = Some((id, corr, spec));
+                    }
+                }
             }
         }
         timing.dedup_ms += elapsed_ms(dedup_start);
