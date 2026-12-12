@@ -100,15 +100,17 @@ pub enum FieldBlock {
 
 基于这个最小原子块，三个维度的动态变化都可以做到零浪费共享：
 
-### 3.1 维度一：字段增删 ——「每任务会话工作集 + 全局 `Weak` 注册表」
+### 3.1 维度一：字段增删 ——「每任务会话工作集 + 全局 `Weak` 注册表 + 延迟释放 LRU 保活池」
 
-不引入不可预测的启发式缓存，而是结合引用计数与单任务精确 Diff：
+结合精确引用计数与有界延迟释放队列，兼顾内存安全上限与高频特征列零读盘复用：
 1. **全局块注册表**：`RwLock<HashMap<BlockKey, Weak<FieldBlock>>>`（锁仅保护微秒级哈希查表，**绝不在锁内读盘**）。
-2. **每任务会话（`JobDataSession`）**：每个运行中的任务持有一个自己的 `JobDataSession`（内部保存该任务当前轮次所需的 `Arc<FieldBlock>` 集合）：
-   - **等待 LLM 期间保活**：任务第 $k$ 轮算完进入 80 秒 LLM 等待时，`JobDataSession` 仍持有这批 `Arc`，第 $k+1$ 轮返回时重叠字段 **0 读盘直接复用**；
-   - **轮次切换精确 Diff（先释后载）**：第 $k+1$ 轮请求新 `FieldSet` 时，`JobDataSession` 先 `drop` 不再需要的旧列 `Arc`；若其他活跃任务也没引用该列，`Weak` 引用归零，**物理内存立即释放**；
-   - **跨任务 100% 物理页共享**：任务 A 和任务 B 同时请求 `turnover_rate` 时，后到者通过 `Weak::upgrade()` 直接拿到同一份 `Arc<FieldBlock>`，**全机内存永远等于各活跃任务工作集的并集（$\bigcup$）而非总和（$\sum$）**；
-   - **任务结束即清零**：任务完成或取消时 `drop(JobDataSession)`，其独占列瞬间全部归还。
+2. **每任务会话（`JobDataSession`）**：每个运行中的任务持有一个自己的 `JobDataSession`（内部保存该任务当前阶段所需的 `Arc<FieldBlock>` 集合）：
+   - **同轮跨阶段列保留**：单轮内 `window_probe` 窗口探测阶段保留当轮初始候选已加载的 `FieldSet`，避免同轮内刚读即卸；
+   - **跨阶段 / 跨轮次精确 Diff**：请求新 `FieldSet` 时，`JobDataSession` 释放当前任务不再引用的旧列 `Arc`；
+   - **跨任务 100% 物理页共享**：任务 A 和任务 B 请求同一列时，通过 `Weak::upgrade()` 直接拿到同一份 `Arc<FieldBlock>`。
+3. **进程级有界延迟释放保活池（`field_cache_mb`）**：`SharedDataEngine` 维护字节级强引用 LRU 保活队列（在 `qworker` 中默认 `2048` MiB；单次 CLI 调用与设为 `0` 时关闭保活、即用即放）：
+   - 当所有活跃任务松开某列引用后，其 `FieldBlock` 留在保活池中延迟释放，后续轮次或其他任务再次访问时 $O(1)$ 内存命中、零磁盘 I/O；
+   - 保活池超过 `field_cache_mb` 上限时按 LRU 淘汰最久未访问的数据块；日终行情 `ManifestId` 更新时旧世代保活块自动清空。
 
 ### 3.2 维度二：时间范围与 `warmup` 变化 ——「按分区增量拼接 + 零拷贝时间步切片」
 
@@ -173,7 +175,7 @@ pub enum FieldBlock {
   - `CancelTask`：`{ "cmd": "cancel_task", "task_id": 1 }`（触发该任务的 `stop_flag`，中断正在等待的 LLM 请求或在当前因子边界立即退出）
   - `Drain`：`{ "cmd": "drain", "grace_secs": 60 }`（`qsuited` 停机/发版时通知所有运行中任务在当前轮次完成后停止）
 - **上报事件（`qworker` → `qsuited`）**
-  - `WorkerReady`：`{ "event": "worker_ready", "pid": 41020, "compute_threads": 7, "dedup_panel_cache_mb": 2048 }`
+  - `WorkerReady`：`{ "event": "worker_ready", "pid": 41020, "compute_threads": 7, "field_cache_mb": 2048, "dedup_panel_cache_mb": 2048 }`
   - `TaskProgress`：封装既有 `run_started` 与 `round_completed`（含完整 `RoundTiming` 结构化遥测），`qsuited` 现有的计费、成本风控止损、`mining_round_metrics` 落库代码**零改动直接复用**；
   - `TaskLog`：`{ "event": "task_log", "task_id": 1, "line": "..." }`，由 `qsuited` 经既有密钥脱敏后写入对应任务的 `RollingLog`（`/data/qsuite/jobs/<id>/run.log`）；
   - `TaskFinished`：`{ "event": "task_finished", "task_id": 1, "exit_code": 0, "stop_reason": "...", "error": null }`（保持与原 `qfactor` 退出码 `0 / 1 / 2 / 3` 完全一致的错误分类语义）。
@@ -190,6 +192,8 @@ pub enum FieldBlock {
    compute_threads = 7
    # 所有任务结束后的空闲自动休眠秒数（默认 300，设为 0 则常驻不退出）
    idle_timeout_secs = 300
+   # 行情与特征列 FieldBlock 的进程级延迟释放 LRU 保活上限（默认 2048 MiB，设为 0 则无空闲保活）
+   field_cache_mb = 2048
    # Gate 2 去重历史因子中性化面板的进程级公共 LRU 缓存上限（默认 2048 MiB，设为 0 则仅当轮内复用）
    dedup_panel_cache_mb = 2048
    ```

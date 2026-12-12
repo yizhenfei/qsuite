@@ -217,6 +217,12 @@ impl DataEngine {
     pub fn prepare(&mut self, c: &DataRequest) -> Result<&DataView, DataEngineError> {
         self.session.prepare(c)
     }
+    pub fn field_cache_used_bytes(&self) -> usize {
+        self.session.shared.field_cache_used_bytes()
+    }
+    pub fn field_cache_len(&self) -> usize {
+        self.session.shared.field_cache_len()
+    }
 }
 pub struct JobDataSession {
     shared: Arc<SharedDataEngine>,
@@ -299,6 +305,9 @@ impl JobDataSession {
             self.resident = None;
         }
         self.active_blocks.retain(|key, _| required.contains(key));
+        for (key, block) in &self.active_blocks {
+            self.shared.touch_block(key, block);
+        }
         self.active_bases.retain(|key, _| bases.contains(key));
         self.shared.prune();
         let batches = self.schedule(required);

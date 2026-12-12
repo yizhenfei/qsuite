@@ -84,10 +84,12 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
 }
 
 pub const DEFAULT_DEDUP_PANEL_CACHE_MB: usize = 2048;
+pub const DEFAULT_FIELD_CACHE_MB: usize = 2048;
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
+    pub field_cache_mb: usize,
     pub dedup_panel_cache_mb: usize,
     pub compute_threads: Option<usize>,
     pub idle_timeout_secs: u64,
@@ -97,6 +99,7 @@ impl Default for WorkerConfig {
         Self {
             compute_threads: None,
             dedup_panel_cache_mb: DEFAULT_DEDUP_PANEL_CACHE_MB,
+            field_cache_mb: DEFAULT_FIELD_CACHE_MB,
             idle_timeout_secs: 300,
         }
     }
@@ -465,6 +468,18 @@ mod tests {
         ] {
             std::fs::write(&path, raw).unwrap();
             assert!(load_llm_api_keys(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn worker_field_cache_budget() {
+        for (setting, expected) in [
+            ("", 2048),
+            ("field_cache_mb = 4096", 4096),
+            ("field_cache_mb = 0", 0),
+        ] {
+            let worker: super::WorkerConfig = toml::from_str(setting).unwrap();
+            assert_eq!(worker.field_cache_mb, expected);
         }
     }
 

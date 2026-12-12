@@ -6,7 +6,7 @@ use qsuite_factor::{BoolVal, BuiltinField, Dataset};
 use qsuite_store::Manifest;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Mutex, RwLock, Weak},
 };
 
@@ -58,6 +58,42 @@ pub enum FieldBlock {
     Boolean(Arc<[BoolVal]>),
     Series(Arc<[f64]>),
 }
+impl FieldBlock {
+    pub fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + match self {
+                Self::Numeric(v) | Self::Series(v) => v.len() * size_of::<f64>(),
+                Self::Boolean(v) => v.len() * size_of::<BoolVal>(),
+            }
+    }
+}
+
+struct CachedFieldBlock {
+    block: Arc<FieldBlock>,
+    tick: u64,
+}
+
+#[derive(Default)]
+struct FieldCacheState {
+    blocks: HashMap<BlockKey, CachedFieldBlock>,
+    order: BTreeMap<u64, BlockKey>,
+    tick: u64,
+    used_bytes: usize,
+    manifest_id: Option<ManifestId>,
+}
+
+impl FieldCacheState {
+    fn retain_manifest(&mut self, id: &ManifestId, evicted: &mut Vec<Arc<FieldBlock>>) {
+        if self.manifest_id.as_ref() != Some(id) {
+            evicted.extend(self.blocks.drain().map(|(_, entry)| entry.block));
+            self.order.clear();
+            self.used_bytes = 0;
+            self.tick = 0;
+            self.manifest_id = Some(id.clone());
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PartitionBase {
     pub adj_factor: Arc<[f64]>,
@@ -143,6 +179,8 @@ pub(super) struct FlightResult {
     pub base: Option<Arc<PartitionBase>>,
 }
 pub struct SharedDataEngine {
+    max_field_cache_bytes: usize,
+    field_cache: Mutex<FieldCacheState>,
     pub(super) store: DataStore,
     snapshot: RwLock<Option<Arc<ManifestSnapshot>>>,
     metadata_flight: Mutex<()>,
@@ -153,7 +191,12 @@ pub struct SharedDataEngine {
 
 impl SharedDataEngine {
     pub fn new(store: DataStore) -> Self {
+        Self::with_field_cache_bytes(store, 0)
+    }
+    pub fn with_field_cache_bytes(store: DataStore, max_field_cache_bytes: usize) -> Self {
         Self {
+            max_field_cache_bytes,
+            field_cache: Default::default(),
             store,
             snapshot: Default::default(),
             metadata_flight: Default::default(),
@@ -161,6 +204,68 @@ impl SharedDataEngine {
             bases: Default::default(),
             flights: Default::default(),
         }
+    }
+    fn cache_state(&self) -> std::sync::MutexGuard<'_, FieldCacheState> {
+        self.field_cache.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn field_cache_max_bytes(&self) -> usize {
+        self.max_field_cache_bytes
+    }
+    pub fn field_cache_used_bytes(&self) -> usize {
+        self.cache_state().used_bytes
+    }
+    pub fn field_cache_len(&self) -> usize {
+        self.cache_state().blocks.len()
+    }
+    fn retain_manifest(&self, id: &ManifestId) {
+        if self.max_field_cache_bytes != 0 {
+            let mut evicted = Vec::new();
+            self.cache_state().retain_manifest(id, &mut evicted);
+        }
+    }
+    pub(super) fn touch_block(&self, key: &BlockKey, block: &Arc<FieldBlock>) {
+        if self.max_field_cache_bytes == 0 {
+            return;
+        }
+        let bytes = block.heap_bytes();
+        let mut evicted = Vec::new();
+        let mut state = self.cache_state();
+        state.retain_manifest(&key.manifest_id, &mut evicted);
+        state.tick += 1;
+        let tick = state.tick;
+        if let Some(entry) = state.blocks.get_mut(key)
+            && Arc::ptr_eq(&entry.block, block)
+        {
+            let previous = std::mem::replace(&mut entry.tick, tick);
+            let key = state.order.remove(&previous).unwrap();
+            state.order.insert(tick, key);
+            return;
+        }
+        if let Some(old) = state.blocks.remove(key) {
+            state.order.remove(&old.tick);
+            state.used_bytes -= old.block.heap_bytes();
+            evicted.push(old.block);
+        }
+        if bytes > self.max_field_cache_bytes {
+            return;
+        }
+        state.order.insert(tick, key.clone());
+        state.blocks.insert(
+            key.clone(),
+            CachedFieldBlock {
+                block: Arc::clone(block),
+                tick,
+            },
+        );
+        state.used_bytes += bytes;
+        while state.used_bytes > self.max_field_cache_bytes {
+            let (_, oldest) = state.order.pop_first().unwrap();
+            let old = state.blocks.remove(&oldest).unwrap();
+            state.used_bytes -= old.block.heap_bytes();
+            evicted.push(old.block);
+        }
+        drop(state);
+        drop(evicted);
     }
     pub fn new_session(self: &Arc<Self>) -> JobDataSession {
         JobDataSession {
@@ -229,6 +334,8 @@ impl SharedDataEngine {
         self.ensure_current(&snapshot.id)?;
         let old = self.snapshot.write().unwrap().replace(snapshot.clone());
         drop(old);
+        self.retain_manifest(&snapshot.id);
+        self.prune();
         Ok(snapshot)
     }
     pub(super) fn flight(&self, key: &BaseKey, ds: DatasetKey) -> Arc<Flight> {

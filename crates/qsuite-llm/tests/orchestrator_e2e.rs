@@ -1059,6 +1059,58 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
 }
 
 #[test]
+fn probes_keep_round_columns_and_reuse_released_volume_across_rounds() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let shared = Arc::new(
+        qsuite_data_engine::SharedDataEngine::with_field_cache_bytes(data, 64 * 1024 * 1024),
+    );
+    let store = FactorStore::new(tmp.0.join("field-cache.db"));
+    let raw = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
+        .replace("max_rounds = 2", "max_rounds = 3")
+        .replace("min_fitness = -100.0", "min_fitness = 1000000000.0");
+    let mut miner = MineOrchestrator::new(
+        shared.new_session(),
+        &store,
+        MineConfig::parse_toml(&raw).unwrap(),
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let provider = MockProvider::new([
+        json!({"candidates":[
+            candidate("[params]\nwin = 1\n[steps]\noutput = 'ts_ret(close, win)'", &[]),
+            candidate(&expr("-to_raw_number(volume)"), &[]),
+        ]}),
+        json!({"candidates":[candidate(&expr("to_raw_number(close)"), &[])]}),
+        json!({"candidates":[candidate(&expr("to_raw_number(volume)"), &[])]}),
+    ]);
+    let mut rounds = Vec::new();
+    miner
+        .run(
+            &provider,
+            None,
+            Some(&mut |round| rounds.push(round.timing.clone())),
+        )
+        .unwrap();
+    assert_eq!(rounds.len(), 3);
+    assert!(rounds[0].eval_breakdown.as_ref().unwrap().probe_variants > 0);
+    assert_eq!(
+        rounds[0].dedup_breakdown.as_ref().unwrap().quality_passed,
+        0
+    );
+    let first = rounds[0].data_engine.as_ref().unwrap();
+    assert_eq!(first.fields_loaded, ["close", "volume"]);
+    assert_eq!(first.fields_dropped, 0);
+    let second = rounds[1].data_engine.as_ref().unwrap();
+    assert_eq!(second.fields_dropped, 1);
+    assert_eq!(second.fields_reused, 1);
+    let third = rounds[2].data_engine.as_ref().unwrap();
+    assert!(!third.fields_loaded.iter().any(|field| field == "volume"));
+    assert!(third.fields_reused >= 1);
+    assert!(third.field_cache_blocks > 0);
+}
+
+#[test]
 fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_fields() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
@@ -1111,7 +1163,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
 
     // Case 2: Seeded accepted factor with warmup=3 (`ts_ret(close, 3)`); probe grid=[1, 2] has
     // smaller warmup=2 (`ts_delta(open, win)`), plus a passing `volume` candidate that enters
-    // Gate 2 dedup (reloading `close` after `volume` was dropped during probe).
+    // Gate 2 dedup.
     // R1 must build grid & sim only once (1, 1) and R2 must have (0, 0) rebuilds.
     let store2 = FactorStore::new(tmp.0.join("probe-seeded.db"));
     let seed_raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");

@@ -21,6 +21,10 @@ const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DataEnginePerf {
+    #[serde(default)]
+    pub field_cache_mb: u64,
+    #[serde(default)]
+    pub field_cache_blocks: usize,
     pub prepare_calls: usize,
     pub grid_rebuilds: usize,
     pub sim_rebuilds: usize,
@@ -94,6 +98,8 @@ pub struct DedupBreakdownPerf {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryPerf {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_cache_mb: Option<u64>,
     pub rss_mb: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwm_mb: Option<u64>,
@@ -145,6 +151,7 @@ fn parse_proc_status_memory(text: &str) -> Option<MemoryPerf> {
         (parts.next() == Some("kB")).then_some(kb / 1024)
     };
     Some(MemoryPerf {
+        field_cache_mb: None,
         rss_mb: mib("VmRSS:")?,
         hwm_mb: mib("VmHWM:"),
         dedup_panel_cache_mb: None,
@@ -343,12 +350,31 @@ fn prepare_batch<'b>(
     perf: &mut DataEnginePerf,
     phase: PreparePhase,
 ) -> Result<Arc<DataView>, LlmError> {
+    let fields = batch_fields(config, specs)?;
+    prepare_fields(engine, warmup, config, fields, perf, phase)
+}
+
+fn batch_fields<'b>(
+    config: &EvalConfig,
+    specs: impl IntoIterator<Item = &'b FactorSpec>,
+) -> Result<FieldSet, LlmError> {
     let mut fields = FieldSet::new();
     for spec in specs {
         fields = fields.union(&FieldSet::from_factor(
             &spec.with_param_overrides(&config.param_overrides)?,
         )?);
     }
+    Ok(fields)
+}
+
+fn prepare_fields(
+    engine: &mut DataEngine,
+    warmup: usize,
+    config: &EvalConfig,
+    fields: FieldSet,
+    perf: &mut DataEnginePerf,
+    phase: PreparePhase,
+) -> Result<Arc<DataView>, LlmError> {
     let ctx = engine.prepare_shared(&config.data_request(warmup, fields)?)?;
     perf.record(phase, ctx.last_prepare_stats());
     Ok(ctx)
@@ -373,6 +399,10 @@ impl RoundSummary {
         let probe_ms = t.eval_breakdown.as_ref().map_or(0, |eb| eb.probe_wall_ms);
         let init_eval_ms = t.eval_ms.saturating_sub(probe_ms);
         let probe_vars = t.eval_breakdown.as_ref().map_or(0, |eb| eb.probe_variants);
+        let (field_mb, field_blocks) = t
+            .data_engine
+            .as_ref()
+            .map_or((0, 0), |e| (e.field_cache_mb, e.field_cache_blocks));
         let (cache_hits, coarse_hits, cache_mb, cache_entries) =
             t.dedup_breakdown.as_ref().map_or((0, 0, 0, 0), |db| {
                 (
@@ -388,7 +418,7 @@ impl RoundSummary {
             .map_or_else(String::new, |m| format!(" rss={}MB", m.rss_mb));
         let sec = |ms: u64| format!("{}.{}s", ms / 1000, (ms % 1000) / 100);
         format!(
-            "[round {}] gen={} acc={} qf={} corr={} dup={} err={} | total={} (llm={} ctx={} eval={} probe={} dedup={}) | probe_vars={} cache={}/{} ({}MB/{}){}",
+            "[round {}] gen={} acc={} qf={} corr={} dup={} err={} | total={} (llm={} ctx={} eval={} probe={} dedup={}) | probe_vars={} fcache={}MB/{} cache={}/{} ({}MB/{}){}",
             self.round_no,
             self.generated,
             self.accepted,
@@ -403,6 +433,8 @@ impl RoundSummary {
             sec(probe_ms),
             sec(t.dedup_ms),
             probe_vars,
+            field_mb,
+            field_blocks,
             cache_hits,
             coarse_hits,
             cache_mb,
@@ -448,7 +480,15 @@ struct RoundPerf {
 }
 
 impl RoundPerf {
-    fn finish(mut self, timing: &mut RoundTiming, panel_cache: &DedupPanelCache) {
+    fn finish(
+        mut self,
+        timing: &mut RoundTiming,
+        panel_cache: &DedupPanelCache,
+        engine: &DataEngine,
+    ) {
+        let field_cache_mb = engine.field_cache_used_bytes() as u64 / (1024 * 1024);
+        self.engine.field_cache_mb = field_cache_mb;
+        self.engine.field_cache_blocks = engine.field_cache_len();
         let cache_entries = panel_cache.len();
         let cache_mb = (panel_cache.used_bytes() as u64) / (1024 * 1024);
         self.engine.fields_loaded.sort_unstable();
@@ -462,6 +502,7 @@ impl RoundPerf {
         timing.eval_breakdown = Some(self.eval.finish());
         timing.dedup_breakdown = Some(self.dedup);
         timing.memory = sample_process_memory().map(|mut mem| {
+            mem.field_cache_mb = Some(field_cache_mb);
             mem.dedup_panel_cache_mb = Some(cache_mb);
             mem.dedup_panel_cache_entries = Some(cache_entries);
             mem
@@ -491,6 +532,7 @@ struct MiningSession<'a> {
     context: Option<(usize, String, String)>,
     fingerprints: Vec<(i64, FactorFingerprint)>,
     round_panels: HashMap<i64, Arc<NeutralizedPanel>>,
+    round_fields: FieldSet,
     accepted: Vec<FactorRecord>,
     hashes: HashMap<String, (i64, FactorStatus)>,
     round_ids: HashSet<i64>,
@@ -775,7 +817,7 @@ impl<'a> MineOrchestrator<'a> {
                     low_coverage_fallback: dedup_gate.low_coverage_fallback,
                 },
                 context: None, fingerprints: Vec::new(), accepted: self.accepted()?,
-                round_panels: HashMap::new(), hashes:HashMap::new(),round_ids:HashSet::new(),
+                round_panels: HashMap::new(), round_fields: FieldSet::new(), hashes:HashMap::new(),round_ids:HashSet::new(),
             };
             let llm = &self.config.llm;
             let mut rounds: BTreeMap<_, RecordedRound> = BTreeMap::new();
@@ -850,6 +892,7 @@ impl<'a> MineOrchestrator<'a> {
                 };
                 if !reason.is_empty() { return Ok(reason); }
                 session.round_panels.clear();
+                session.round_fields = FieldSet::new();
                 let round_start = Instant::now();
                 let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
                 let response = match timed(&mut round.timing.llm_ms, || provider.complete_messages(&messages)) {
@@ -883,7 +926,7 @@ impl<'a> MineOrchestrator<'a> {
                         if let Some(log) = self.log { log(line); } else { eprintln!("{line}"); }
                         round.usage = response.usage;
                         round.timing.total_ms = elapsed_ms(round_start);
-                        std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache);
+                        std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache, &self.engine);
                         run_timing.add_assign(&round.timing);
                         if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
                             if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
@@ -980,6 +1023,7 @@ impl<'a> MineOrchestrator<'a> {
                     recorded.feedback.push(item);
                 }
                 session.round_panels.clear();
+                session.round_fields = FieldSet::new();
                 if round.generated > 0 && recorded.feedback.is_empty() && self.stop_flag.load(Ordering::Relaxed) {
                     return Ok("stop_requested");
                 }
@@ -991,7 +1035,7 @@ impl<'a> MineOrchestrator<'a> {
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage, lock)?;
                 round.timing.total_ms = elapsed_ms(round_start);
-                std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache);
+                std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache, &self.engine);
                 run_timing.add_assign(&round.timing);
                 if let Some(log) = self.log {
                     log(round.format_log_line());
@@ -1410,11 +1454,12 @@ impl MineOrchestrator<'_> {
         let loaded_warmup = session.context.as_ref().expect("loaded context").0;
         while let Some(probe_warmup) = jobs.iter().map(|(_, _, p)| p.checked.warmup_days).max() {
             let warmup = probe_warmup.max(loaded_warmup);
-            let ctx = match prepare_batch(
+            let fields = batch_fields(&session.eval, jobs.iter().map(|(_, _, p)| &p.spec))?;
+            let ctx = match prepare_fields(
                 &mut self.engine,
                 warmup,
                 &session.eval,
-                jobs.iter().map(|(_, _, p)| &p.spec),
+                session.round_fields.union(&fields),
                 &mut session.perf.engine,
                 PreparePhase::Eval,
             ) {
@@ -1468,11 +1513,12 @@ impl MiningSession<'_> {
             _ => None,
         });
         let warmup = self.context.as_ref().expect("loaded context").0;
-        let view = prepare_batch(
+        self.round_fields = batch_fields(&self.eval, specs)?;
+        let view = prepare_fields(
             engine,
             warmup,
             &self.eval,
-            specs,
+            self.round_fields.clone(),
             &mut self.perf.engine,
             PreparePhase::Eval,
         )?;
@@ -1907,6 +1953,7 @@ mod telemetry_tests {
         assert_eq!(
             parse_proc_status_memory(status),
             Some(MemoryPerf {
+                field_cache_mb: None,
                 rss_mb: 3,
                 hwm_mb: Some(8),
                 dedup_panel_cache_mb: None,
@@ -2024,7 +2071,8 @@ mod telemetry_tests {
         let mut timing = RoundTiming::default();
         let cache = DedupPanelCache::new(16 * 1024 * 1024);
         perf.eval.probe_wall_ms = 9;
-        perf.finish(&mut timing, &cache);
+        let engine = DataEngine::new(qsuite_store::DataStore::new("unused"));
+        perf.finish(&mut timing, &cache, &engine);
 
         assert_eq!(
             timing.data_engine.as_ref().unwrap().fields_loaded,
