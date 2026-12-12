@@ -240,7 +240,28 @@ struct CodexSession {
     thread_id: String,
     system_prompt: String,
     synced_conversation: Vec<ChatMessage>,
+    cumulative_usage: TokenUsage,
     binary: PathBuf,
+}
+
+fn turn_usage_delta(cumulative: &mut TokenUsage, reported: TokenUsage) -> TokenUsage {
+    if reported.prompt_tokens >= cumulative.prompt_tokens
+        && reported.cached_tokens >= cumulative.cached_tokens
+        && reported.completion_tokens >= cumulative.completion_tokens
+    {
+        let delta = TokenUsage {
+            prompt_tokens: reported.prompt_tokens - cumulative.prompt_tokens,
+            cached_tokens: reported.cached_tokens - cumulative.cached_tokens,
+            completion_tokens: reported.completion_tokens - cumulative.completion_tokens,
+            prompt_cache_miss_tokens: None,
+            reported_cost: None,
+        };
+        *cumulative = reported;
+        delta
+    } else {
+        cumulative.add_assign(reported);
+        reported
+    }
 }
 
 impl Drop for CodexSession {
@@ -469,12 +490,13 @@ impl LlmProvider for CodexCliClient {
             && last.role == "user"
             && history.iter().copied().eq(&session.synced_conversation)
         {
-            let (response, _) = self.run(
+            let (mut response, _) = self.run(
                 session.work_dir.path(),
                 Mode::Resume(&session.thread_id),
                 &system,
                 &last.content,
             )?;
+            response.usage = turn_usage_delta(&mut session.cumulative_usage, response.usage);
             session.synced_conversation.push(last.clone());
             session
                 .synced_conversation
@@ -505,6 +527,7 @@ impl LlmProvider for CodexCliClient {
                 thread_id,
                 system_prompt: system,
                 synced_conversation,
+                cumulative_usage: response.usage,
                 binary: self.binary.clone(),
             });
         }

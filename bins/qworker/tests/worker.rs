@@ -307,27 +307,37 @@ async fn codex_wave_reports_cache_usage_and_stops_on_quota() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let server = Server::new(0).await;
     let binary = server.dir.path().join("mock-codex");
-    fs::write(&binary,r#"#!/bin/sh
+    let state = server.dir.path().join("resumed");
+    fs::write(&binary, format!(r#"#!/bin/sh
 case "$1" in
 features|delete) exit 0 ;;
 esac
 cat >/dev/null
 if [ "$2" = resume ]; then
-    echo '{"type":"turn.failed","error":{"message":"429 usage limit"}}'
-    exit 1
+    if [ -e "{}" ]; then
+        echo '{{"type":"turn.failed","error":{{"message":"429 usage limit"}}}}'
+        exit 1
+    fi
+    touch "{}"
+    echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"{{\"candidates\":[]}}"}}}}'
+    echo '{{"type":"turn.completed","usage":{{"input_tokens":125,"cached_input_tokens":80,"output_tokens":24}}}}'
+    exit 0
 fi
-echo '{"type":"thread.started","thread_id":"run"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"candidates\":[]}"}}'
-echo '{"type":"turn.completed","usage":{"input_tokens":55,"cached_input_tokens":30,"output_tokens":10}}'
-"#).unwrap();
+echo '{{"type":"thread.started","thread_id":"run"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"{{\"candidates\":[]}}"}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":55,"cached_input_tokens":30,"output_tokens":10}}}}'
+"#, state.display(), state.display())).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let mut wave = server.wave(1);
     wave["protocol"] = json!("codex_cli");
     wave["endpoint"] = json!(binary);
     wave["api_key"] = json!("");
     wave["supports_json_object"] = json!(true);
-    wave["mine_config"] =
-        json!(CONFIG.replace("api_key = \"mock-toml-key\"", "api_key_env = \"\""));
+    wave["mine_config"] = json!(
+        CONFIG
+            .replace("api_key = \"mock-toml-key\"", "api_key_env = \"\"")
+            .replace("max_rounds = 2", "max_rounds = 3")
+    );
     let mut worker = launch(&server).await;
     worker.send(wave).await;
     assert_eq!(worker.event().await["progress"]["event"], "run_started");
@@ -337,6 +347,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":55,"cached_input_tokens":
     assert_eq!(progress["input_cache_hit_tokens"], 30);
     assert_eq!(progress["input_cache_miss_tokens"], 25);
     assert_eq!(progress["output_tokens"], 10);
+    let event2 = worker.event().await;
+    let progress2 = &event2["progress"];
+    assert_eq!(progress2["event"], "round_completed", "{event2}");
+    assert_eq!(progress2["input_cache_hit_tokens"], 50);
+    assert_eq!(progress2["input_cache_miss_tokens"], 20);
+    assert_eq!(progress2["output_tokens"], 14);
     let done = worker.event().await;
     assert_eq!(done["exit_code"], 1, "{done}");
     drop(worker.child.stdin.take());

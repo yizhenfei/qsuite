@@ -1804,7 +1804,11 @@ echo '{"type":"thread.started","thread_id":"thread-1"}'
 echo '{"type":"error","message":"Reconnecting..."}'
 echo '{"type":"item.completed","item":{"type":"reasoning","summary":[{"text":"reason"}]}}'
 echo '{"type":"item.completed","item":{"type":"agent_message","content":[{"text":"response"}]}}'
-echo '{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":5,"output_tokens":2}}'"#;
+if [ "$2" = "resume" ]; then
+    echo '{"type":"turn.completed","usage":{"input_tokens":30,"cached_input_tokens":17,"output_tokens":5}}'
+else
+    echo '{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":5,"output_tokens":2}}'
+fi"#;
     #[test]
     fn session_resume_replay_and_cleanup() {
         let (dir, cfg) = mock(SUCCESS);
@@ -1828,7 +1832,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":
             ChatMessage::user("second"),
         ]);
         client.complete("", "isolated").unwrap();
-        client.complete_messages(&messages).unwrap();
+        let resumed = client.complete_messages(&messages).unwrap();
+        assert_eq!(resumed.usage.prompt_tokens, 18);
+        assert_eq!(resumed.usage.cached_tokens, 12);
+        assert_eq!(resumed.usage.input_cache_miss_tokens(), 6);
+        assert_eq!(resumed.usage.completion_tokens, 3);
         assert_eq!(read("input"), "second");
         drop(client);
         let dirs = read("dirs");
