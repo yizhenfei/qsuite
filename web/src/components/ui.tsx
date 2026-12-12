@@ -187,7 +187,11 @@ export const weekdays = {
 export const weekdayOrder = Object.keys(weekdays) as Weekday[];
 
 export function tierLabel(tier: string) {
-  return tier === 'peak' ? '忙时' : tier === 'off_peak' ? '闲时' : tier;
+  if (tier === 'peak') return '忙时';
+  if (tier === 'off_peak') return '闲时';
+  if (tier === 'standard') return '标准';
+  if (tier === 'provider_reported') return '实计';
+  return tier;
 }
 
 export function timeZoneLabel(offset: number) {

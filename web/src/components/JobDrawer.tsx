@@ -23,7 +23,7 @@ function RoundDetails({ id }: { id: number }) {
         <table className="data-table compact mono" aria-label="逐轮成交明细">
           <thead><tr>
             <th scope="col">时间 / 轮次</th>
-            <th scope="col">时段</th>
+            <th scope="col">计价</th>
             <th className="numeric" scope="col">Hit / Miss / Out</th>
             <th className="numeric" scope="col">通过</th>
             <th className="numeric" scope="col">费用</th>
@@ -40,7 +40,10 @@ function RoundDetails({ id }: { id: number }) {
                     <time className="muted" title={round.recorded_at} dateTime={round.recorded_at}>{dateLabel(round.recorded_at, true)}</time>
                     {' '}<span title={`第 ${round.wave_no} 波 · 第 ${round.round_no} 轮`}>R{round.round_no}</span>
                   </td>
-                  <td className={round.pricing_tier === 'off_peak' ? 'green' : 'muted'}>{tierLabel(round.pricing_tier)}</td>
+                  <td className={round.pricing_tier === 'off_peak' ? 'green' : 'muted'}
+                    title={round.pricing_tier === 'provider_reported' ? '由服务商接口实报费用' : undefined}>
+                    {tierLabel(round.pricing_tier)}
+                  </td>
                   <td className="numeric muted" title={tokens.join(' / ')}>
                     {tokens.map((value) => compactTokens.format(value).toLowerCase()).join(' / ')}
                   </td>
