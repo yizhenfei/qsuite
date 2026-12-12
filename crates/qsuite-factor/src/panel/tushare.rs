@@ -3,21 +3,21 @@
 use super::{BoolVal, MarketPanel};
 use crate::ast::Dataset;
 use crate::{BuiltinField, FactorError};
+use arrow_array::{Array, Date32Array, Decimal64Array, Int64Array, RecordBatch, StringArray};
 use qsuite_core::{
-    DailyBasic, Decimal, FinancialReport, FundShare, MarginTrading, MoneyFlow, SecurityId,
-    SecurityInfo, SecurityType, TradeDate, TradeStatus,
+    Decimal, FinancialReport, SecurityId, SecurityInfo, SecurityType, TradeDate, TradeStatus,
 };
 use qsuite_store::{
-    EXPRESS_TABLE_STEM, FORECAST_TABLE_STEM, FUND_SHARE_TABLE_STEM, HOLDER_NUMBER_TABLE_STEM,
-    HOLDER_TRADE_TABLE_STEM, PLEDGE_STAT_TABLE_STEM, REPURCHASE_TABLE_STEM, SHARE_FLOAT_TABLE_STEM,
-    StoreError,
+    DataStore, EXPRESS_TABLE_STEM, FORECAST_TABLE_STEM, FUND_SHARE_TABLE_STEM,
+    HOLDER_NUMBER_TABLE_STEM, HOLDER_TRADE_TABLE_STEM, PLEDGE_STAT_TABLE_STEM,
+    REPURCHASE_TABLE_STEM, SHARE_FLOAT_TABLE_STEM, StoreError,
 };
 use std::collections::{BTreeMap, HashMap};
 
 mod events;
 
-#[derive(Default)]
-pub(crate) struct Columns {
+#[derive(Debug, Default)]
+pub struct LoadedColumns {
     pub(crate) numeric: HashMap<BuiltinField, Vec<f64>>,
     pub(crate) forecast_is_loss: Option<Vec<BoolVal>>,
 }
@@ -30,13 +30,13 @@ fn decimal(value: Option<Decimal>) -> f64 {
     })
 }
 
-pub(crate) fn load(
+pub fn load_tushare_columns(
     panel: &MarketPanel,
-    fields: impl Iterator<Item = BuiltinField>,
-) -> Result<Columns, FactorError> {
+    fields: impl IntoIterator<Item = BuiltinField>,
+) -> Result<LoadedColumns, FactorError> {
     let cells = panel.dates.len() * panel.securities.len();
-    let mut columns = Columns::default();
-    for field in fields.filter(|field| field.dataset().is_some()) {
+    let mut columns = LoadedColumns::default();
+    for field in fields.into_iter().filter(|field| field.dataset().is_some()) {
         if field == BuiltinField::EvtForecastIsLoss {
             columns
                 .forecast_is_loss
@@ -97,20 +97,11 @@ pub(crate) fn load(
             );
         }
         match dataset {
-            Dataset::DailyBasic => {
-                let rows = optional_table(store.read_daily_basic_range(start, end), name)?
-                    .unwrap_or_default();
-                populate_daily(panel, &mut fields, rows, daily_basic_value);
-            }
-            Dataset::MarginTrading => {
-                let rows = optional_table(store.read_margin_trading_range(start, end), name)?
-                    .unwrap_or_default();
-                populate_daily(panel, &mut fields, rows, margin_value);
-            }
-            Dataset::MoneyFlow => {
-                let rows = optional_table(store.read_money_flow_range(start, end), name)?
-                    .unwrap_or_default();
-                populate_daily(panel, &mut fields, rows, money_flow_value);
+            Dataset::DailyBasic
+            | Dataset::MarginTrading
+            | Dataset::MoneyFlow
+            | Dataset::FundShare => {
+                load_daily(store, panel, &mut fields, dataset, name, start..=end)?;
             }
             Dataset::FinancialReport => {
                 let rows = optional_table(store.read_financial_report(), name)?.unwrap_or_default();
@@ -151,20 +142,12 @@ pub(crate) fn load(
                     events::holder_number(panel, &mut fields, rows);
                 }
             }
-            Dataset::FundShare => {
-                let rows = optional_table(store.read_fund_share_range(start, end), name)?
-                    .unwrap_or_default();
-                populate_daily(panel, &mut fields, rows, fund_share_value);
-            }
         }
     }
     Ok(columns)
 }
 
-fn optional_table<T>(
-    result: Result<Vec<T>, StoreError>,
-    name: &str,
-) -> Result<Option<Vec<T>>, FactorError> {
+fn optional_table<T>(result: Result<T, StoreError>, name: &str) -> Result<Option<T>, FactorError> {
     match result {
         Ok(rows) => Ok(Some(rows)),
         Err(StoreError::InvariantViolation(message))
@@ -175,133 +158,210 @@ fn optional_table<T>(
             );
             Ok(None)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(FactorError::Store(error.to_string())),
     }
 }
-
-trait DailyRow {
-    fn key(&self) -> (SecurityId, TradeDate);
-}
-
-macro_rules! daily_rows {
-    ($($row:ty),+ $(,)?) => {$(
-        impl DailyRow for $row {
-            fn key(&self) -> (SecurityId, TradeDate) {
-                (self.security_id, self.trade_date)
-            }
-        }
-    )+};
-}
-
-daily_rows!(DailyBasic, MarginTrading, MoneyFlow, FundShare);
 
 fn listed(security: &SecurityInfo, date: TradeDate) -> bool {
     security.list_date <= date && security.delist_date.is_none_or(|end| date < end)
 }
 
-fn populate_daily<T: DailyRow>(
+const MAIN_AMOUNTS: [&str; 4] = [
+    "buy_elg_amount",
+    "buy_lg_amount",
+    "sell_elg_amount",
+    "sell_lg_amount",
+];
+const MAIN_VOLUMES: [&str; 4] = ["buy_elg_vol", "buy_lg_vol", "sell_elg_vol", "sell_lg_vol"];
+
+fn parquet_column(field: BuiltinField) -> &'static str {
+    use BuiltinField::*;
+    match field {
+        FreeCap => "free_share",
+        EtfShare => "fund_share",
+        MfBuyElgAmount => "buy_elg_amount",
+        MfSellElgAmount => "sell_elg_amount",
+        MfBuyLgAmount => "buy_lg_amount",
+        MfSellLgAmount => "sell_lg_amount",
+        MfNetAmount => "net_mf_amount",
+        MfNetVol => "net_mf_vol",
+        _ => field.as_str(),
+    }
+}
+
+fn load_daily(
+    store: &DataStore,
     panel: &MarketPanel,
     fields: &mut DatasetColumns<'_>,
-    rows: Vec<T>,
-    value: impl Fn(BuiltinField, &T, &MarketPanel, usize) -> f64,
-) {
+    dataset: Dataset,
+    name: &str,
+    years: std::ops::RangeInclusive<i32>,
+) -> Result<(), FactorError> {
+    let mut requested = Vec::new();
+    for (field, _) in fields.iter() {
+        match field {
+            BuiltinField::MfMainNetAmount => requested.extend(MAIN_AMOUNTS),
+            BuiltinField::MfMainNetVol => requested.extend(MAIN_VOLUMES),
+            field => requested.push(parquet_column(**field)),
+        }
+    }
+    let mut batch_error = None;
+    let visit = |batch: &RecordBatch| {
+        populate_batch(panel, fields, dataset, batch).map_err(|error| {
+            let message = error.to_string();
+            batch_error = Some(error);
+            StoreError::InvariantViolation(message)
+        })
+    };
+    let (start, end) = (*years.start(), *years.end());
+    let result = match dataset {
+        Dataset::DailyBasic => store.visit_daily_basic_columns(start, end, &requested, visit),
+        Dataset::MarginTrading => store.visit_margin_trading_columns(start, end, &requested, visit),
+        Dataset::MoneyFlow => store.visit_money_flow_columns(start, end, &requested, visit),
+        Dataset::FundShare => store.visit_fund_share_columns(start, end, &requested, visit),
+        _ => unreachable!(),
+    };
+    if let Some(error) = batch_error {
+        return Err(error);
+    }
+    optional_table(result, name)?;
+    Ok(())
+}
+
+fn column<'a, T: Array + 'static>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> Result<&'a T, FactorError> {
+    let array = batch
+        .column_by_name(name)
+        .ok_or_else(|| FactorError::DataError(format!("missing Arrow column '{name}'")))?;
+    array.as_any().downcast_ref::<T>().ok_or_else(|| {
+        FactorError::DataError(format!(
+            "unexpected Arrow type {} for column '{name}'",
+            array.data_type()
+        ))
+    })
+}
+
+enum BatchValue<'a> {
+    Decimal(&'a Decimal64Array, f64),
+    FreeCap(&'a Int64Array),
+    AdjustedVolume(&'a Int64Array),
+    MainAmount([&'a Decimal64Array; 4], f64),
+    MainVolume([&'a Int64Array; 4]),
+}
+
+fn main_columns<'a, T: Array + 'static>(
+    batch: &'a RecordBatch,
+    [buy_elg, buy_lg, sell_elg, sell_lg]: [&str; 4],
+) -> Result<[&'a T; 4], FactorError> {
+    Ok([
+        column(batch, buy_elg)?,
+        column(batch, buy_lg)?,
+        column(batch, sell_elg)?,
+        column(batch, sell_lg)?,
+    ])
+}
+
+fn main_net([buy_elg, buy_lg, sell_elg, sell_lg]: [i64; 4]) -> i128 {
+    (i128::from(buy_elg) + i128::from(buy_lg)) - (i128::from(sell_elg) + i128::from(sell_lg))
+}
+
+impl<'a> BatchValue<'a> {
+    fn new(batch: &'a RecordBatch, field: BuiltinField) -> Result<Self, FactorError> {
+        use BuiltinField::*;
+        let name = parquet_column(field);
+        Ok(match field {
+            FreeCap => Self::FreeCap(column(batch, name)?),
+            ShortVolume | ShortSellVolume | ShortRepayVolume | MfNetVol | EtfShare => {
+                Self::AdjustedVolume(column(batch, name)?)
+            }
+            MfMainNetAmount => {
+                let arrays = main_columns::<Decimal64Array>(batch, MAIN_AMOUNTS)?;
+                let scale = arrays[0].scale();
+                if arrays.iter().any(|array| array.scale() != scale) {
+                    return Err(FactorError::DataError(
+                        "inconsistent decimal scales for main money flow amount".into(),
+                    ));
+                }
+                Self::MainAmount(arrays, 10_f64.powi(i32::from(scale)))
+            }
+            MfMainNetVol => Self::MainVolume(main_columns(batch, MAIN_VOLUMES)?),
+            _ => {
+                let array = column::<Decimal64Array>(batch, name)?;
+                Self::Decimal(array, 10_f64.powi(i32::from(array.scale())))
+            }
+        })
+    }
+
+    fn value(&self, row: usize, panel: &MarketPanel, cell: usize) -> f64 {
+        match self {
+            Self::Decimal(array, scale) if array.is_valid(row) => array.value(row) as f64 / scale,
+            Self::FreeCap(array) if array.is_valid(row) => {
+                panel.raw_close[cell] * array.value(row) as f64
+            }
+            Self::AdjustedVolume(array) if array.is_valid(row) => {
+                array.value(row) as f64 / panel.adj_factor[cell]
+            }
+            Self::MainAmount(arrays, scale) if arrays.iter().all(|array| array.is_valid(row)) => {
+                main_net(arrays.map(|array| array.value(row))) as f64 / scale
+            }
+            Self::MainVolume(arrays) if arrays.iter().all(|array| array.is_valid(row)) => {
+                main_net(arrays.map(|array| array.value(row))) as f64 / panel.adj_factor[cell]
+            }
+            _ => f64::NAN,
+        }
+    }
+}
+
+fn populate_batch(
+    panel: &MarketPanel,
+    fields: &mut DatasetColumns<'_>,
+    dataset: Dataset,
+    batch: &RecordBatch,
+) -> Result<(), FactorError> {
+    let ids = column::<StringArray>(batch, "security_id")?;
+    let dates = column::<Date32Array>(batch, "trade_date")?;
+    let mut projected = fields
+        .iter_mut()
+        .map(|(field, values)| Ok((BatchValue::new(batch, **field)?, values)))
+        .collect::<Result<Vec<_>, FactorError>>()?;
     let width = panel.securities.len();
-    for row in rows {
-        let (id, date) = row.key();
+    for row in 0..batch.num_rows() {
+        if ids.is_null(row) || dates.is_null(row) {
+            return Err(FactorError::DataError(
+                "null security_id or trade_date in daily dataset".into(),
+            ));
+        }
+        let id: SecurityId = ids.value(row).parse().map_err(|error| {
+            FactorError::DataError(format!("invalid security_id in daily dataset: {error}"))
+        })?;
+        let date = TradeDate::from_days_since_epoch(dates.value(row)).map_err(|error| {
+            FactorError::DataError(format!("invalid trade_date in daily dataset: {error}"))
+        })?;
         let Ok(t) = panel.dates.binary_search(&date) else {
             continue;
         };
         let Ok(col) = panel
             .securities
-            .binary_search_by_key(&id, |s| s.security_id)
+            .binary_search_by_key(&id, |security| security.security_id)
         else {
             continue;
         };
-        if listed(&panel.securities[col], date) {
-            let cell = t * width + col;
-            for (field, values) in &mut *fields {
-                values[cell] = value(**field, &row, panel, cell);
-            }
+        let security = &panel.securities[col];
+        let cell = t * width + col;
+        if !listed(security, date)
+            || (dataset == Dataset::DailyBasic
+                && panel.trade_status[cell] != Some(TradeStatus::Trading))
+            || (dataset == Dataset::FundShare && security.security_type != SecurityType::Etf)
+        {
+            continue;
+        }
+        for (value, values) in &mut projected {
+            values[cell] = value.value(row, panel, cell);
         }
     }
-}
-
-fn daily_basic_value(
-    field: BuiltinField,
-    row: &DailyBasic,
-    panel: &MarketPanel,
-    cell: usize,
-) -> f64 {
-    use BuiltinField::*;
-    if panel.trade_status[cell] != Some(TradeStatus::Trading) {
-        return f64::NAN;
-    }
-    decimal(match field {
-        TurnoverRate => row.turnover_rate,
-        TurnoverRateF => row.turnover_rate_f,
-        Pe => row.pe,
-        PeTtm => row.pe_ttm,
-        Pb => row.pb,
-        Ps => row.ps,
-        PsTtm => row.ps_ttm,
-        DvRatio => row.dv_ratio,
-        DvTtm => row.dv_ttm,
-        FreeCap => {
-            return row
-                .free_share
-                .map_or(f64::NAN, |shares| panel.raw_close[cell] * shares as f64);
-        }
-        _ => unreachable!(),
-    })
-}
-
-fn margin_value(field: BuiltinField, row: &MarginTrading, panel: &MarketPanel, cell: usize) -> f64 {
-    use BuiltinField::*;
-    decimal(match field {
-        MarginBalance => Some(row.margin_balance),
-        MarginBuy => Some(row.margin_buy),
-        MarginRepay => row.margin_repay,
-        ShortBalance => row.short_balance,
-        ShortVolume => return row.short_volume as f64 / panel.adj_factor[cell],
-        ShortSellVolume => return row.short_sell_volume as f64 / panel.adj_factor[cell],
-        ShortRepayVolume => {
-            return row
-                .short_repay_volume
-                .map_or(f64::NAN, |v| v as f64 / panel.adj_factor[cell]);
-        }
-        _ => unreachable!(),
-    })
-}
-
-fn money_flow_value(field: BuiltinField, row: &MoneyFlow, panel: &MarketPanel, cell: usize) -> f64 {
-    use BuiltinField::*;
-    decimal(Some(match field {
-        MfBuyElgAmount => row.buy_elg_amount,
-        MfSellElgAmount => row.sell_elg_amount,
-        MfBuyLgAmount => row.buy_lg_amount,
-        MfSellLgAmount => row.sell_lg_amount,
-        MfNetAmount => row.net_mf_amount,
-        MfMainNetAmount => {
-            (row.buy_elg_amount + row.buy_lg_amount) - (row.sell_elg_amount + row.sell_lg_amount)
-        }
-        MfNetVol => return row.net_mf_vol as f64 / panel.adj_factor[cell],
-        MfMainNetVol => {
-            let net = i128::from(row.buy_elg_vol) + i128::from(row.buy_lg_vol)
-                - i128::from(row.sell_elg_vol)
-                - i128::from(row.sell_lg_vol);
-            return net as f64 / panel.adj_factor[cell];
-        }
-        _ => unreachable!(),
-    }))
-}
-
-fn fund_share_value(_: BuiltinField, row: &FundShare, panel: &MarketPanel, cell: usize) -> f64 {
-    let security = &panel.securities[cell % panel.securities.len()];
-    if security.security_type == SecurityType::Etf {
-        row.fund_share as f64 / panel.adj_factor[cell]
-    } else {
-        f64::NAN
-    }
+    Ok(())
 }
 
 type VisibleReports<'a> = BTreeMap<TradeDate, &'a FinancialReport>;

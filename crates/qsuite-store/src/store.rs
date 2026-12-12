@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
 use chrono::Utc;
+use parquet::arrow::{ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder};
 use qsuite_core::{
     CALENDAR_START_DATE, DailyBasic, EtfNav, Express, FinancialReport, Forecast, FundShare,
     HolderNumber, HolderTrade, IndexWeight, MarginTrading, MoneyFlow, PledgeStat, Repurchase,
@@ -176,7 +178,7 @@ macro_rules! referenced_table_methods {
 }
 
 macro_rules! partitioned_table_methods {
-    ($field:ident, $row:ty, $read:ident, $read_range:ident, $stage:ident, $publish:ident) => {
+    ($field:ident, $row:ty, $read:ident, $read_range:ident, $stage:ident, $publish:ident $(, $visit:ident)?) => {
         pub fn $read(&self, year: i32) -> Result<Vec<$row>, StoreError> {
             self.$read_range(year, year)
         }
@@ -190,6 +192,24 @@ macro_rules! partitioned_table_methods {
                 .ok_or_else(|| missing_table(<$row>::NAME))?;
             self.read_dataset_years::<$row>(table, start_year..=end_year)
         }
+
+        $(
+            pub fn $visit(
+                &self,
+                start_year: i32,
+                end_year: i32,
+                columns: &[&str],
+                visitor: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
+            ) -> Result<(), StoreError> {
+                let manifest = self.read_manifest()?;
+                self.visit_partitioned_columns::<$row>(
+                    manifest.tables.$field.as_ref(),
+                    start_year..=end_year,
+                    columns,
+                    visitor,
+                )
+            }
+        )?
 
         pub fn $stage(
             session: &mut PublishSession<'_>,
@@ -648,7 +668,8 @@ impl DataStore {
         read_daily_basic_year,
         read_daily_basic_range,
         stage_daily_basic,
-        publish_daily_basic
+        publish_daily_basic,
+        visit_daily_basic_columns
     );
     partitioned_table_methods!(
         margin_trading,
@@ -656,7 +677,8 @@ impl DataStore {
         read_margin_trading_year,
         read_margin_trading_range,
         stage_margin_trading,
-        publish_margin_trading
+        publish_margin_trading,
+        visit_margin_trading_columns
     );
     partitioned_table_methods!(
         money_flow,
@@ -664,7 +686,8 @@ impl DataStore {
         read_money_flow_year,
         read_money_flow_range,
         stage_money_flow,
-        publish_money_flow
+        publish_money_flow,
+        visit_money_flow_columns
     );
 
     referenced_table_methods!(
@@ -773,8 +796,67 @@ impl DataStore {
         read_fund_share_year,
         read_fund_share_range,
         stage_fund_share,
-        publish_fund_share
+        publish_fund_share,
+        visit_fund_share_columns
     );
+
+    fn visit_partitioned_columns<T: PartitionedDataset>(
+        &self,
+        table: Option<&PartitionedTableManifest>,
+        years: std::ops::RangeInclusive<i32>,
+        columns: &[&str],
+        mut visitor: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let table = table.ok_or_else(|| missing_table(T::NAME))?;
+        table.validate_partitions(T::NAME)?;
+        let mut required = vec!["security_id", "trade_date"];
+        for &column in columns {
+            if !required.contains(&column) {
+                required.push(column);
+            }
+        }
+        for part in table
+            .partitions
+            .iter()
+            .filter(|part| years.contains(&part.year))
+        {
+            verify_file_integrity(&self.root, &part.path, part.byte_size, &part.sha256)?;
+            let file = File::open(self.root.join(&part.path))?;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+            let indices = required
+                .iter()
+                .map(|col| {
+                    builder.schema().index_of(col).map_err(|_| {
+                        StoreError::InvariantViolation(format!(
+                            "missing column '{col}' in table '{}' ({})",
+                            T::NAME,
+                            part.path
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let projection = ProjectionMask::roots(builder.parquet_schema(), indices);
+            let reader = builder
+                .with_projection(projection)
+                .with_batch_size(65_536)
+                .build()?;
+            let mut row_count = 0;
+            for batch in reader {
+                let batch = batch?;
+                row_count += batch.num_rows() as u64;
+                visitor(&batch)?;
+            }
+            if row_count != part.row_count {
+                return Err(StoreError::InvariantViolation(format!(
+                    "{} row_count for {} expected {}, found {row_count}",
+                    T::NAME,
+                    part.path,
+                    part.row_count
+                )));
+            }
+        }
+        Ok(())
+    }
 
     fn read_dataset_years<T: PartitionedDataset>(
         &self,
@@ -1441,4 +1523,117 @@ pub struct SnapshotTables<'a> {
     pub industry: Option<&'a [SecurityIndustry]>,
     pub actions: &'a [CorporateAction],
     pub bars_by_year: &'a BTreeMap<i32, Vec<DailyBar>>,
+}
+
+#[cfg(test)]
+mod projected_tests {
+    use super::*;
+    use arrow_array::{Array, Decimal64Array, StringArray};
+    use qsuite_core::{Decimal, RATIO_SCALE};
+
+    #[test]
+    fn daily_projection_matches_range_and_checks_missing_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path());
+        let trade_date: TradeDate = "2024-01-02".parse().unwrap();
+        let row = DailyBasic {
+            security_id: "600000.SH".parse().unwrap(),
+            trade_date,
+            turnover_rate: Some(Decimal::new(5807, RATIO_SCALE)),
+            turnover_rate_f: None,
+            pe: None,
+            pe_ttm: None,
+            pb: None,
+            ps: None,
+            ps_ttm: None,
+            dv_ratio: None,
+            dv_ttm: None,
+            free_share: Some(1000),
+        };
+        let path = "daily_basic_2024.parquet";
+        let file = dir.path().join(path);
+        crate::daily_basic::write_daily_basic_parquet(&file, &[row]).unwrap();
+        let (byte_size, sha256) = hash_and_size_file(&file).unwrap();
+        let manifest = Manifest {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            generated_at: "2024-01-02T00:00:00Z".into(),
+            calendar_start_date: CALENDAR_START_DATE.to_string(),
+            latest_trade_date: trade_date.to_string(),
+            tables: ManifestTables {
+                daily_basic: Some(PartitionedTableManifest {
+                    row_count: 1,
+                    partitions: vec![YearPartition {
+                        year: 2024,
+                        path: path.into(),
+                        row_count: 1,
+                        byte_size,
+                        sha256,
+                    }],
+                    latest_trade_date: Some(trade_date.to_string()),
+                }),
+                ..Default::default()
+            },
+        };
+        fs::write(
+            store.manifest_path(),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let expected = store.read_daily_basic_range(2024, 2024).unwrap();
+        let mut seen = 0;
+        store
+            .visit_daily_basic_columns(
+                2024,
+                2024,
+                &["turnover_rate", "security_id", "turnover_rate"],
+                |batch| {
+                    assert_eq!(batch.num_columns(), 3);
+                    assert!(batch.column_by_name("free_share").is_none());
+                    let ids = batch
+                        .column_by_name("security_id")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    let dates = batch
+                        .column_by_name("trade_date")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<arrow_array::Date32Array>()
+                        .unwrap();
+                    let rates = batch
+                        .column_by_name("turnover_rate")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Decimal64Array>()
+                        .unwrap();
+                    for index in 0..batch.num_rows() {
+                        let row = &expected[seen];
+                        assert!(rates.is_valid(index));
+                        assert_eq!(ids.value(index), row.security_id.to_string());
+                        assert_eq!(dates.value(index), row.trade_date.days_since_epoch());
+                        assert_eq!(
+                            qsuite_core::from_scaled_i64(rates.value(index), RATIO_SCALE).unwrap(),
+                            row.turnover_rate.unwrap(),
+                        );
+                        seen += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(seen, expected.len());
+        store
+            .visit_daily_basic_columns(2023, 2023, &[], |_| unreachable!())
+            .unwrap();
+        assert!(matches!(
+            store.visit_daily_basic_columns(2024, 2024, &["unknown"], |_| unreachable!()),
+            Err(StoreError::InvariantViolation(message))
+                if message == format!("missing column 'unknown' in table 'daily_basic' ({path})")
+        ));
+        assert!(matches!(
+            store.visit_margin_trading_columns(2024, 2024, &[], |_| unreachable!()),
+            Err(StoreError::InvariantViolation(message)) if message == "margin_trading missing from manifest"
+        ));
+    }
 }

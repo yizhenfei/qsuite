@@ -156,6 +156,20 @@ fn signal_matrix_matches_factor_report_and_checks_observation_shape() {
     let checked = check_factor(&spec).unwrap();
     let context = EvalContext::load(&store, &config, checked.warmup_days).unwrap();
     let panel = context.panel();
+    assert_eq!(
+        [
+            panel.raw_open.capacity(),
+            panel.raw_high.capacity(),
+            panel.raw_low.capacity(),
+            panel.last_adj_close.capacity(),
+            panel.volume.capacity()
+        ],
+        [0; 5],
+    );
+    assert_eq!(
+        panel.raw_close.len(),
+        panel.dates.len() * panel.securities.len()
+    );
     let mask = context.mask();
     let first = panel.eval_start_idx;
     let history = evaluate_on_panel_from(&checked, panel, mask, 0).unwrap();

@@ -18,6 +18,7 @@ impl From<bool> for BoolVal {
         if value { Self::True } else { Self::False }
     }
 }
+pub const MISSING_GROUP: u16 = u16::MAX;
 pub const DEFAULT_BENCHMARK_INDEX: &str = "000300.SH";
 
 #[derive(Debug, Clone)]
@@ -86,9 +87,9 @@ pub struct MarketPanel {
     pub volume: Vec<i64>,
     pub trade_status: Vec<Option<TradeStatus>>,
     pub risk_status: Vec<Option<RiskStatus>>,
-    pub sector_group: Vec<Option<u32>>,
-    pub industry_group: Vec<Option<u32>>,
-    pub subindustry_group: Vec<Option<u32>>,
+    pub sector_group: Vec<u16>,
+    pub industry_group: Vec<u16>,
+    pub subindustry_group: Vec<u16>,
     pub has_price_limit: Vec<BoolVal>,
     pub is_st: Vec<BoolVal>,
     pub bench_open: Vec<f64>,
@@ -116,6 +117,20 @@ pub struct PanelFilter<'a> {
 }
 
 impl MarketPanel {
+    pub fn release_eval_only_fields(&mut self) {
+        for values in [
+            &mut self.raw_open,
+            &mut self.raw_high,
+            &mut self.raw_low,
+            &mut self.last_adj_close,
+        ] {
+            values.clear();
+            values.shrink_to_fit();
+        }
+        self.volume.clear();
+        self.volume.shrink_to_fit();
+    }
+
     pub fn load(
         store: &DataStore,
         eval_start: TradeDate,
@@ -215,9 +230,9 @@ impl MarketPanel {
             volume: vec![0; cells],
             trade_status: vec![None; cells],
             risk_status: vec![None; cells],
-            sector_group: vec![None; cells],
-            industry_group: vec![None; cells],
-            subindustry_group: vec![None; cells],
+            sector_group: vec![MISSING_GROUP; cells],
+            industry_group: vec![MISSING_GROUP; cells],
+            subindustry_group: vec![MISSING_GROUP; cells],
             has_price_limit: vec![BoolVal::Missing; cells],
             is_st: vec![BoolVal::Missing; cells],
             bench_open: vec![f64::NAN; rows],
@@ -242,7 +257,24 @@ mod math {
     use super::*;
     use qsuite_core::{ADJ_FACTOR_SCALE, CorporateAction, Decimal, PRICE_SCALE, to_scaled_i64};
     use qsuite_store::StoreError;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, hash_map::Entry};
+    use std::hash::Hash;
+
+    fn intern_group<K: Eq + Hash>(
+        groups: &mut HashMap<K, u16>,
+        name: K,
+    ) -> Result<u16, FactorError> {
+        let next = groups.len();
+        match groups.entry(name) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) if next + 1 < usize::from(MISSING_GROUP) => {
+                Ok(*entry.insert(next as u16))
+            }
+            Entry::Vacant(_) => Err(FactorError::DataError(
+                "too many distinct industry groups".into(),
+            )),
+        }
+    }
 
     fn scaled_price(v: i64) -> f64 {
         v as f64 / 10_000.0
@@ -375,14 +407,9 @@ mod math {
         let mut subindustries = HashMap::new();
         for record in records {
             if security_ids.contains(&record.security_id) {
-                let next_sector = sectors.len() as u32;
-                let sector = *sectors.entry(record.sector).or_insert(next_sector);
-                let next_industry = industries.len() as u32;
-                let industry = *industries.entry(record.industry).or_insert(next_industry);
-                let next_subindustry = subindustries.len() as u32;
-                let subindustry = *subindustries
-                    .entry(record.subindustry)
-                    .or_insert(next_subindustry);
+                let sector = intern_group(&mut sectors, record.sector)?;
+                let industry = intern_group(&mut industries, record.industry)?;
+                let subindustry = intern_group(&mut subindustries, record.subindustry)?;
                 assignments.entry(record.security_id).or_default().push((
                     record.in_date,
                     record.out_date,
@@ -430,9 +457,9 @@ mod math {
                         .iter()
                         .find(|(from, to, _, _, _)| *from <= date && to.is_none_or(|d| date < d))
                 {
-                    p.sector_group[k] = Some(sector);
-                    p.industry_group[k] = Some(industry);
-                    p.subindustry_group[k] = Some(subindustry);
+                    p.sector_group[k] = sector;
+                    p.industry_group[k] = industry;
+                    p.subindustry_group[k] = subindustry;
                 }
                 p.last_adj_close[k] = last;
                 while history.peek().is_some_and(|a| a.ex_date <= date) {

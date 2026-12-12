@@ -19,6 +19,7 @@ pub enum FactorError {
         message: String,
     },
     DataError(String),
+    Store(String),
 }
 
 impl FactorError {
@@ -65,7 +66,7 @@ impl fmt::Display for FactorError {
             } => {
                 write!(f, "type error in step '{step}' at byte {offset}: {message}")
             }
-            Self::DataError(msg) => write!(f, "market data error: {msg}"),
+            Self::DataError(msg) | Self::Store(msg) => write!(f, "market data error: {msg}"),
         }
     }
 }

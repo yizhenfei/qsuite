@@ -4,16 +4,25 @@ use crate::{
 };
 use qsuite_core::{RiskStatus, SecurityId, SecurityType, TradeDate, TradeStatus};
 use qsuite_factor::{
-    BoolVal, CheckedFactor, MarketPanel, PanelFilter, PanelLoadTiming, UniverseMask,
-    evaluate_on_panel_with_timing,
+    BoolVal, BuiltinField, CheckedFactor, LoadedColumns, MISSING_GROUP, MarketPanel, PanelFilter,
+    PanelLoadTiming, UniverseMask, evaluate_on_panel_with_loaded_and_timing,
+    evaluate_on_panel_with_timing, load_tushare_columns,
 };
 use qsuite_store::DataStore;
 use std::time::Instant;
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, hash_map::Entry},
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restrictions_use_one_byte() {
+        assert_eq!(std::mem::size_of::<Restrictions>(), 1);
+    }
+
     #[test]
     fn membership_and_risk_are_point_in_time() {
         let id = "000300.SH".parse().unwrap();
@@ -53,7 +62,7 @@ mod tests {
                 Some(risk),
                 1.0,
                 NeutralizeMode::Market,
-                None
+                MISSING_GROUP
             ));
         }
         let mut config = EvalConfig::new(m.in_date);
@@ -70,7 +79,7 @@ mod tests {
                 mode.grouped()
             );
             assert_eq!(
-                investable(true, Some(RiskStatus::Normal), 1.0, mode, None),
+                investable(true, Some(RiskStatus::Normal), 1.0, mode, MISSING_GROUP),
                 !mode.grouped()
             );
         }
@@ -78,21 +87,44 @@ mod tests {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Restrictions {
-    pub delisted: bool,
-    pub suspended: bool,
-    pub up: bool,
-    pub down: bool,
+pub(crate) struct Restrictions(u8);
+
+impl Restrictions {
+    pub(crate) fn from_flags(delisted: bool, suspended: bool, up: bool, down: bool) -> Self {
+        Self(
+            u8::from(delisted)
+                | (u8::from(suspended) << 1)
+                | (u8::from(up) << 2)
+                | (u8::from(down) << 3),
+        )
+    }
+
+    pub(crate) fn delisted(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    pub(crate) fn suspended(self) -> bool {
+        self.0 & (1 << 1) != 0
+    }
+
+    pub(crate) fn up(self) -> bool {
+        self.0 & (1 << 2) != 0
+    }
+
+    pub(crate) fn down(self) -> bool {
+        self.0 & (1 << 3) != 0
+    }
 }
-pub(crate) struct Observation {
+
+pub(crate) struct Observation<'a> {
     pub date: TradeDate,
     pub members: Vec<usize>,
     pub signal: Vec<f64>,
     // Group identifiers refer to sector/industry names interned across the snapshot.
-    pub groups: Vec<Option<usize>>,
+    pub groups: &'a [u16],
 }
 pub(crate) struct Sample<'a> {
-    pub observations: Vec<Observation>,
+    pub observations: Vec<Observation<'a>>,
     pub first: usize,
     pub dates: Cow<'a, [TradeDate]>,
     pub prices: Cow<'a, [Vec<f64>]>,
@@ -125,7 +157,7 @@ pub struct EvalContext {
     obs_dates: Vec<TradeDate>,
     panel: MarketPanel,
     mask: UniverseMask,
-    obs_groups: Vec<Vec<Option<usize>>>,
+    obs_groups: Vec<Vec<u16>>,
     first: usize,
     prices: Vec<Vec<f64>>,
     limits: Vec<Vec<Restrictions>>,
@@ -146,12 +178,12 @@ fn investable(
     risk: Option<RiskStatus>,
     signal: f64,
     mode: NeutralizeMode,
-    group: Option<usize>,
+    group: u16,
 ) -> bool {
     member
         && risk == Some(RiskStatus::Normal)
         && signal.is_finite()
-        && (!mode.grouped() || group.is_some())
+        && (!mode.grouped() || group != MISSING_GROUP)
 }
 fn base_member(
     u: &UniverseSpec,
@@ -197,7 +229,19 @@ impl EvalContext {
         c: &EvalConfig,
         max_warmup_days: usize,
     ) -> Result<(Self, ContextLoadTiming), EvalError> {
-        load_snapshot(store, c, max_warmup_days)
+        let (context, timing, _) = load_snapshot(store, c, max_warmup_days, None)?;
+        Ok((context, timing))
+    }
+
+    pub fn load_with_execution_price_history(
+        store: &DataStore,
+        config: &EvalConfig,
+        max_warmup_days: usize,
+        history_days: usize,
+    ) -> Result<(Self, Vec<f64>), EvalError> {
+        let (context, _, prices) =
+            load_snapshot(store, config, max_warmup_days, Some(history_days))?;
+        Ok((context, prices))
     }
 }
 
@@ -364,10 +408,11 @@ fn load_snapshot(
     store: &DataStore,
     c: &EvalConfig,
     max_warmup_days: usize,
-) -> Result<(EvalContext, ContextLoadTiming), EvalError> {
+    history_days: Option<usize>,
+) -> Result<(EvalContext, ContextLoadTiming, Vec<f64>), EvalError> {
     let started = Instant::now();
     let mode = c.mode()?;
-    let (panel, mask, panel_timing, load_metadata_us, build_universe_mask_us) =
+    let (mut panel, mask, panel_timing, load_metadata_us, build_universe_mask_us) =
         load_panel_and_mask(store, c, max_warmup_days, false)?;
     let eval_start = panel.dates.partition_point(|date| *date < c.start);
     let latest = panel.latest_trade_date;
@@ -384,7 +429,17 @@ fn load_snapshot(
                 s.industry
             };
             let next = names.len();
-            let group = *names.entry(name).or_insert(next);
+            let group = match names.entry(name) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) if next + 1 < usize::from(MISSING_GROUP) => {
+                    *entry.insert(next as u16)
+                }
+                Entry::Vacant(_) => {
+                    return Err(EvalError::DataError(
+                        "too many distinct observation groups".into(),
+                    ));
+                }
+            };
             industries
                 .entry(s.security_id)
                 .or_default()
@@ -406,7 +461,7 @@ fn load_snapshot(
                                 .iter()
                                 .find(|(from, to, _)| *from <= date && to.is_none_or(|d| date < d))
                         })
-                        .map(|v| v.2)
+                        .map_or(MISSING_GROUP, |v| v.2)
                 })
                 .collect()
         })
@@ -437,8 +492,12 @@ fn load_snapshot(
         .collect();
     let mut prices = vec![];
     let mut limits = vec![];
-    for row in exec_start..panel.dates.len() {
-        let (p, l) = panel
+    let quote_start =
+        history_days.map_or(exec_start, |days| panel.eval_start_idx.saturating_sub(days));
+    let mut price_history =
+        Vec::with_capacity(history_days.map_or(0, |_| (panel.dates.len() - quote_start) * n));
+    for row in quote_start..panel.dates.len() {
+        let (p, l): (Vec<_>, Vec<_>) = panel
             .securities
             .iter()
             .enumerate()
@@ -458,20 +517,27 @@ fn load_snapshot(
                 let limited = trading && panel.has_price_limit[k] == BoolVal::True;
                 (
                     price,
-                    Restrictions {
+                    Restrictions::from_flags(
                         delisted,
-                        suspended: !delisted && !trading,
-                        up: limited && crate::sim::at_upper(buy, panel.limit_up[k]),
-                        down: limited && crate::sim::at_lower(sell, panel.limit_down[k]),
-                    },
+                        !delisted && !trading,
+                        limited && crate::sim::at_upper(buy, panel.limit_up[k]),
+                        limited && crate::sim::at_lower(sell, panel.limit_down[k]),
+                    ),
                 )
             })
             .unzip();
+        if history_days.is_some() {
+            price_history.extend_from_slice(&p);
+        }
+        if row < exec_start {
+            continue;
+        }
         prices.push(p);
         if row + 1 < panel.dates.len() {
             limits.push(l);
         }
     }
+    panel.release_eval_only_fields();
     let build_prices_limits_us = dur_us(stage.elapsed());
     let eval_dates = panel.dates[eval_start..].to_vec();
     Ok((
@@ -504,6 +570,7 @@ fn load_snapshot(
             read_industry_us,
             build_prices_limits_us,
         },
+        price_history,
     ))
 }
 
@@ -576,9 +643,9 @@ impl EvalContext {
             raw_high: vec![1.0; cells],
             last_adj_close: vec![1.0; cells],
             list_days: vec![60.0; cells],
-            sector_group: vec![None; cells],
-            industry_group: vec![None; cells],
-            subindustry_group: vec![None; cells],
+            sector_group: vec![MISSING_GROUP; cells],
+            industry_group: vec![MISSING_GROUP; cells],
+            subindustry_group: vec![MISSING_GROUP; cells],
             is_st: vec![BoolVal::False; cells],
             bench_open: vec![1.0; dates.len()],
             bench_close: vec![1.0; dates.len()],
@@ -592,9 +659,9 @@ impl EvalContext {
         };
         let mode = c.mode().unwrap();
         let groups = match mode {
-            NeutralizeMode::Sector => vec![Some(0), Some(0), Some(1), None, None],
-            NeutralizeMode::Industry => vec![Some(0), Some(1), Some(1), None, None],
-            NeutralizeMode::Market | NeutralizeMode::None => vec![None; n],
+            NeutralizeMode::Sector => vec![0, 0, 1, MISSING_GROUP, MISSING_GROUP],
+            NeutralizeMode::Industry => vec![0, 1, 1, MISSING_GROUP, MISSING_GROUP],
+            NeutralizeMode::Market | NeutralizeMode::None => vec![MISSING_GROUP; n],
         };
         let eval_dates = dates[start..stop].to_vec();
         let obs_dates = dates[eval_start_idx..stop - 2].to_vec();
@@ -652,25 +719,52 @@ impl EvalContext {
         Ok(())
     }
 
-    pub(crate) fn build_sample_for_factor(
+    pub fn load_tushare_columns(
+        &self,
+        fields: impl IntoIterator<Item = BuiltinField>,
+    ) -> Result<LoadedColumns, EvalError> {
+        Ok(load_tushare_columns(&self.panel, fields)?)
+    }
+
+    pub(crate) fn evaluate_factor_signal(
         &self,
         checked: &CheckedFactor,
-    ) -> Result<(Sample<'_>, ExprEvalTimingSummary, u64), EvalError> {
-        if checked.warmup_days > self.max_warmup_days {
+        loaded: Option<&LoadedColumns>,
+    ) -> Result<(Vec<f64>, ExprEvalTimingSummary), EvalError> {
+        self.check_warmup(checked.warmup_days)?;
+        let (output, timing) = match loaded {
+            Some(loaded) => {
+                evaluate_on_panel_with_loaded_and_timing(checked, &self.panel, &self.mask, loaded)?
+            }
+            None => evaluate_on_panel_with_timing(checked, &self.panel, &self.mask)?,
+        };
+        Ok((output.values, timing.into()))
+    }
+
+    fn check_warmup(&self, warmup_days: usize) -> Result<(), EvalError> {
+        if warmup_days > self.max_warmup_days {
             return Err(EvalError::InvalidConfig(format!(
-                "factor warmup of {} days exceeds context maximum of {} days",
-                checked.warmup_days, self.max_warmup_days
+                "factor warmup of {warmup_days} days exceeds context maximum of {} days",
+                self.max_warmup_days
             )));
         }
-        let (output, expr_timing) =
-            evaluate_on_panel_with_timing(checked, &self.panel, &self.mask)?;
-        let stage = Instant::now();
-        let len = self.obs_dates.len() * self.security_count();
-        let values = output.values.get(..len).ok_or_else(|| {
-            EvalError::DataError("factor output does not cover the observation dates".into())
-        })?;
-        let sample = self.build_sample_from_values(values, checked.warmup_days)?;
-        Ok((sample, expr_timing.into(), dur_us(stage.elapsed())))
+        Ok(())
+    }
+
+    pub(crate) fn build_sample_from_factor_signal(
+        &self,
+        values: &[f64],
+        warmup_days: usize,
+    ) -> Result<Sample<'_>, EvalError> {
+        self.check_warmup(warmup_days)?;
+        let cols = self.security_count();
+        let full_len = (self.panel.dates.len() - self.panel.eval_start_idx) * cols;
+        let values = if values.len() == full_len {
+            &values[..self.obs_dates.len() * cols]
+        } else {
+            values
+        };
+        self.build_sample_from_values(values, warmup_days)
     }
 
     pub(crate) fn build_sample_from_values(
@@ -709,7 +803,7 @@ impl EvalContext {
                     date,
                     members,
                     signal,
-                    groups: groups.clone(),
+                    groups,
                 }
             })
             .collect();

@@ -260,8 +260,9 @@ fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let (layout, settings, lightgbm) = config::resolve_with_settings_and_lightgbm(cli.config)
-        .map_err(|e| Failure(1, e.to_string()))?;
+    let (layout, settings, lightgbm, factor_config) =
+        config::resolve_with_settings_lightgbm_and_factor(cli.config)
+            .map_err(|e| Failure(1, e.to_string()))?;
     let factors = FactorStore::with_config(layout.db_path(), &SqliteConfig::from(&settings));
     let market = DataStore::new(layout.market_dir());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
@@ -310,7 +311,7 @@ fn execute(
             lightgbm.library_path.as_deref(),
             out,
         )?,
-        Command::Mine(args) => mine::run(args, &market, &factors, out, err)?,
+        Command::Mine(args) => mine::run(args, &market, &factors, factor_config, out, err)?,
         Command::Eval(a) => {
             let started = Instant::now();
             let config = a.eval.config(a.params.clone());

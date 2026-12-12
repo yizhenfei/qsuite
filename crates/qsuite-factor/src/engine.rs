@@ -1,9 +1,9 @@
-use crate::panel::tushare;
 use crate::typecheck::{Instruction, Program};
 use crate::{
     BoolVal, BuiltinField, CheckedFactor, ExprType, FactorError, FactorSpec, MarketPanel, Op,
     Shape, UniverseMask, ValueType, check_factor, ops, ts_ops,
 };
+use crate::{LoadedColumns, load_tushare_columns};
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_store::DataStore;
 use std::borrow::Cow;
@@ -38,9 +38,19 @@ enum Data<'a> {
     Boolean(Cow<'a, [BoolVal]>),
 }
 impl<'a> Data<'a> {
-    fn field(f: BuiltinField, p: &'a MarketPanel, datasets: &'a tushare::Columns) -> Self {
+    fn field(
+        f: BuiltinField,
+        p: &'a MarketPanel,
+        datasets: &'a LoadedColumns,
+    ) -> Result<Self, FactorError> {
         use BuiltinField::*;
-        Self::Numeric(Cow::Borrowed(match f {
+        let missing = || {
+            FactorError::DataError(format!(
+                "field '{}' is not loaded in pruned dataset",
+                f.code()
+            ))
+        };
+        Ok(Self::Numeric(Cow::Borrowed(match f {
             AdjOpen => &p.adj_open,
             AdjHigh => &p.adj_high,
             AdjLow => &p.adj_low,
@@ -58,13 +68,15 @@ impl<'a> Data<'a> {
             BenchAmount => &p.bench_amount,
             Cap => &p.cap,
             CircCap => &p.circ_cap,
-            IsSt => return Self::Boolean(Cow::Borrowed(&p.is_st)),
-            HasPriceLimit => return Self::Boolean(Cow::Borrowed(&p.has_price_limit)),
+            IsSt => return Ok(Self::Boolean(Cow::Borrowed(&p.is_st))),
+            HasPriceLimit => return Ok(Self::Boolean(Cow::Borrowed(&p.has_price_limit))),
             EvtForecastIsLoss => {
-                return Self::Boolean(Cow::Borrowed(datasets.forecast_is_loss.as_deref().unwrap()));
+                return Ok(Self::Boolean(Cow::Borrowed(
+                    datasets.forecast_is_loss.as_deref().ok_or_else(missing)?,
+                )));
             }
-            field => &datasets.numeric[&field],
-        }))
+            field => datasets.numeric.get(&field).ok_or_else(missing)?,
+        })))
     }
     fn numbers(&self) -> &[f64] {
         match self {
@@ -125,9 +137,9 @@ impl Pool {
 struct CrossSection<'a> {
     mask: &'a UniverseMask,
     adj_factor: &'a [f64],
-    sector_group: &'a [Option<u32>],
-    industry_group: &'a [Option<u32>],
-    subindustry_group: &'a [Option<u32>],
+    sector_group: &'a [u16],
+    industry_group: &'a [u16],
+    subindustry_group: &'a [u16],
 }
 
 fn execute_call(
@@ -267,7 +279,7 @@ pub fn evaluate_on_panel_with_timing(
     panel: &MarketPanel,
     universe: &UniverseMask,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
-    evaluate_on_panel_from_with_timing(checked, panel, universe, panel.eval_start_idx)
+    evaluate_on_panel_from_with_timing(checked, panel, universe, panel.eval_start_idx, None)
 }
 
 pub fn evaluate_on_panel_from(
@@ -276,7 +288,75 @@ pub fn evaluate_on_panel_from(
     mask: &UniverseMask,
     start_idx: usize,
 ) -> Result<FactorOutput, FactorError> {
-    evaluate_on_panel_from_with_timing(checked, panel, mask, start_idx).map(|(out, _)| out)
+    evaluate_on_panel_from_with_timing(checked, panel, mask, start_idx, None).map(|(out, _)| out)
+}
+
+pub fn evaluate_on_panel_with_loaded(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+    loaded: &LoadedColumns,
+) -> Result<FactorOutput, FactorError> {
+    evaluate_on_panel_with_loaded_and_timing(checked, panel, universe, loaded).map(|(out, _)| out)
+}
+
+pub fn evaluate_on_panel_with_loaded_and_timing(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+    loaded: &LoadedColumns,
+) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
+    evaluate_on_panel_from_with_timing(checked, panel, universe, panel.eval_start_idx, Some(loaded))
+}
+
+pub fn evaluate_on_panel_from_with_loaded(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+    start_idx: usize,
+    loaded: &LoadedColumns,
+) -> Result<FactorOutput, FactorError> {
+    evaluate_on_panel_from_with_timing(checked, panel, universe, start_idx, Some(loaded))
+        .map(|(out, _)| out)
+}
+
+pub fn required_tushare_fields(spec: &FactorSpec) -> Result<Vec<BuiltinField>, FactorError> {
+    let checked = check_factor(spec)?;
+    let program = Program::compile(&checked.spec, &checked.spec.effective_params)?;
+    let uses = reachable_uses(&program);
+    let mut fields: Vec<_> = tushare_fields(&program, &uses).collect();
+    fields.sort_unstable_by_key(|field| field.code());
+    fields.dedup();
+    Ok(fields)
+}
+
+fn reachable_uses(p: &Program) -> Vec<usize> {
+    let mut uses = vec![0usize; p.nodes.len()];
+    uses[p.output] = 1;
+    // Only dependencies reachable from output need storage or execution.
+    for (i, node) in p.nodes.iter().enumerate().rev() {
+        if uses[i] > 0
+            && let Instruction::Call(_, args) = &node.instruction
+        {
+            for &j in args {
+                uses[j] += 1;
+            }
+        }
+    }
+    uses
+}
+
+fn tushare_fields<'a>(
+    p: &'a Program,
+    uses: &'a [usize],
+) -> impl Iterator<Item = BuiltinField> + 'a {
+    p.nodes
+        .iter()
+        .zip(uses)
+        .filter_map(|(node, &uses)| match node.instruction {
+            Instruction::Field(field) if uses > 0 && field.dataset().is_some() => Some(field),
+            _ => None,
+        })
 }
 
 fn evaluate_on_panel_from_with_timing(
@@ -284,6 +364,7 @@ fn evaluate_on_panel_from_with_timing(
     panel: &MarketPanel,
     universe: &UniverseMask,
     start_idx: usize,
+    loaded: Option<&LoadedColumns>,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
     let started = Instant::now();
     let rows = panel.dates.len();
@@ -310,29 +391,17 @@ fn evaluate_on_panel_from_with_timing(
     };
     let stage = Instant::now();
     let p = Program::compile(&checked.spec, &checked.spec.effective_params)?;
-    let mut uses = vec![0usize; p.nodes.len()];
-    uses[p.output] = 1;
-    // Only dependencies reachable from output need storage or execution.
-    for (i, node) in p.nodes.iter().enumerate().rev() {
-        if uses[i] > 0
-            && let Instruction::Call(_, args) = &node.instruction
-        {
-            for &j in args {
-                uses[j] += 1;
-            }
-        }
-    }
+    let mut uses = reachable_uses(&p);
     let compile = stage.elapsed();
-    let fields = p
-        .nodes
-        .iter()
-        .zip(&uses)
-        .filter_map(|(node, &uses)| match node.instruction {
-            Instruction::Field(field) if uses > 0 => Some(field),
-            _ => None,
-        });
     let stage = Instant::now();
-    let datasets = tushare::load(panel, fields)?;
+    let owned;
+    let datasets = match loaded {
+        Some(loaded) => loaded,
+        None => {
+            owned = load_tushare_columns(panel, tushare_fields(&p, &uses))?;
+            &owned
+        }
+    };
     let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
     let mut pool = Pool::default();
     let mut executed_nodes = 0;
@@ -353,7 +422,7 @@ fn evaluate_on_panel_from_with_timing(
                 v.push(value.number());
                 Data::Numeric(Cow::Owned(v))
             }
-            Instruction::Field(f) => Data::field(*f, panel, &datasets),
+            Instruction::Field(f) => Data::field(*f, panel, datasets)?,
             Instruction::Call(op, ids) => {
                 let call = Instant::now();
                 let inputs: Vec<_> = ids

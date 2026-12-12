@@ -82,12 +82,19 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
     Ok(value)
 }
 
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FactorConfig {
+    pub max_eval_concurrency: Option<usize>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConfigFile {
     pub paths: PathsConfig,
     pub storage: StorageSettings,
     pub lightgbm: LightgbmConfig,
+    pub factor: FactorConfig,
     pub tushare: Option<TushareConfig>,
     pub server: ServerConfig,
     pub binaries: BinariesConfig,
@@ -248,7 +255,7 @@ fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
     let mut raw = String::new();
     file.read_to_string(&mut raw)
         .map_err(|err| StorageError::io("read configuration", path, err))?;
-    toml::from_str(&raw).map_err(|error| {
+    let config: ConfigFile = toml::from_str(&raw).map_err(|error| {
         let location = error
             .span()
             .and_then(|span| raw.get(..span.start))
@@ -267,7 +274,14 @@ fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
             path: path.to_path_buf(),
             location: location.unwrap_or_default(),
         }
-    })
+    })?;
+    if config.factor.max_eval_concurrency == Some(0) {
+        return Err(StorageError::InvalidConfig {
+            path: path.to_path_buf(),
+            location: " ([factor].max_eval_concurrency must be at least 1)".into(),
+        });
+    }
+    Ok(config)
 }
 
 pub fn resolve_layout(location: ConfigLocation, paths: PathsConfig) -> Result<StorageLayout> {
@@ -333,14 +347,47 @@ pub fn resolve_with_settings(
 pub fn resolve_with_settings_and_lightgbm(
     cli_config: Option<PathBuf>,
 ) -> Result<(StorageLayout, StorageSettings, LightgbmConfig)> {
+    resolve_with_settings_lightgbm_and_factor(cli_config)
+        .map(|(layout, settings, lightgbm, _)| (layout, settings, lightgbm))
+}
+
+pub fn resolve_with_settings_lightgbm_and_factor(
+    cli_config: Option<PathBuf>,
+) -> Result<(StorageLayout, StorageSettings, LightgbmConfig, FactorConfig)> {
     let (config, location) = load(cli_config)?;
     let layout = resolve_layout(location, config.paths)?;
-    Ok((layout, config.storage, config.lightgbm))
+    Ok((layout, config.storage, config.lightgbm, config.factor))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn factor_eval_concurrency_resolves_and_rejects_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qsuited.toml");
+        for (setting, expected) in [("", None), ("max_eval_concurrency = 6", Some(6))] {
+            std::fs::write(
+                &path,
+                format!("[paths]\nhome_dir = 'home'\n[factor]\n{setting}"),
+            )
+            .unwrap();
+            let (_, _, _, factor) =
+                resolve_with_settings_lightgbm_and_factor(Some(path.clone())).unwrap();
+            assert_eq!(factor.max_eval_concurrency, expected);
+        }
+        std::fs::write(
+            &path,
+            "[paths]\nhome_dir = 'home'\n[factor]\nmax_eval_concurrency = 0",
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve(Some(path)),
+            Err(StorageError::InvalidConfig { location, .. })
+                if location.contains("[factor].max_eval_concurrency must be at least 1")
+        ));
+    }
 
     #[test]
     fn tushare_config_parsing_and_redaction() {

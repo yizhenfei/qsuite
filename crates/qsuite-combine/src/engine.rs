@@ -2,10 +2,8 @@
 
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
-use qsuite_core::{RiskStatus, SecurityId, TradeDate, TradeStatus};
-use qsuite_eval::{
-    EvalConfig, EvalContext, ExecPriceMode, NeutralizeMode, UniverseSpec, load_signal_panel,
-};
+use qsuite_core::{RiskStatus, SecurityId, TradeDate};
+use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec, load_signal_panel};
 use qsuite_factor::{FactorSpec, MarketPanel, UniverseMask, check_factor, evaluate_on_panel_from};
 use qsuite_lgbm::{Booster, ImportanceType, LgbmLibrary};
 use qsuite_store::DataStore;
@@ -134,30 +132,6 @@ fn finite_f32(value: f64) -> f32 {
     if value.is_finite() { value } else { f32::NAN }
 }
 
-fn execution_prices(panel: &MarketPanel, start: usize, mode: ExecPriceMode) -> Vec<f64> {
-    let n = panel.securities.len();
-    let quoted_prices = match mode {
-        ExecPriceMode::Open => &panel.adj_open,
-        ExecPriceMode::Vwap => &panel.adj_vwap,
-    };
-    (start..panel.dates.len())
-        .flat_map(|row| {
-            panel.securities.iter().enumerate().map(move |(col, s)| {
-                let cell = row * n + col;
-                let delisted = s.delist_date.is_some_and(|date| panel.dates[row] >= date);
-                let trading = !delisted
-                    && panel.trade_status[cell] == Some(TradeStatus::Trading)
-                    && panel.volume[cell] > 0;
-                if trading {
-                    quoted_prices[cell]
-                } else {
-                    panel.last_adj_close[cell]
-                }
-            })
-        })
-        .collect()
-}
-
 fn forward_labels(grid: &FeatureGrid, prices: &[f64], horizon: usize, mode: LabelMode) -> Vec<f32> {
     let n = grid.securities;
     let mut labels = vec![f32::NAN; grid.members.len()];
@@ -276,7 +250,12 @@ pub fn run_combine_with_library(
     let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
         CombineError::InvalidConfig("total warmup exceeds the supported range".into())
     })?;
-    let ctx = EvalContext::load(store, eval_config, total_warmup)?;
+    let (ctx, prices) = EvalContext::load_with_execution_price_history(
+        store,
+        eval_config,
+        total_warmup,
+        history_days,
+    )?;
     let panel = ctx.panel();
     if panel.eval_start_idx < total_warmup {
         return Err(CombineError::InsufficientHistory {
@@ -314,7 +293,6 @@ pub fn run_combine_with_library(
         });
     }
 
-    let prices = execution_prices(panel, feature_start_idx, eval_config.exec_price);
     let labels = forward_labels(
         &grid,
         &prices,

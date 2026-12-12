@@ -1605,8 +1605,11 @@ dependencies = [
 name = "qsuite-factor"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "parquet",
  "qsuite-core",
  "qsuite-store",
+ "serde_json",
  "sha2",
  "toml",
 ]

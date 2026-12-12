@@ -1100,6 +1100,42 @@ impl Drop for MiningFixture {
     }
 }
 
+#[test]
+fn negated_signal_reuse_matches_factor_evaluation_bit_for_bit() {
+    use qsuite_eval::{EvalConfig, EvalContext};
+    use qsuite_factor::LoadedColumns;
+
+    let fixture = MiningFixture::new();
+    let mut config = EvalConfig::new("2024-01-05".parse().unwrap());
+    config.neutralize = Some(NeutralizeMode::Market);
+    config.param_overrides = vec![("window".into(), "3".into())];
+    config.quantiles = true;
+    let ctx = EvalContext::load(&fixture.data, &config, 3).unwrap();
+    let source = "[params]\nwindow = 2\n[steps]\noutput = 'ts_delta(close, window)'";
+    let spec = FactorSpec::parse_toml(source).unwrap();
+    let negated = FactorSpec::parse_toml(&negate_factor_toml(source).unwrap()).unwrap();
+    let (original, mut signal) = ctx
+        .evaluate_with_loaded_and_signal(&spec, &config, &LoadedColumns::default())
+        .unwrap();
+    for value in &mut signal {
+        *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
+    }
+
+    let reused = ctx
+        .evaluate_signal_for_spec(&negated, &signal, &config)
+        .unwrap();
+    let reevaluated = ctx.evaluate(&negated, &config).unwrap();
+    assert_ne!(reused.expr_hash, original.expr_hash);
+    assert_eq!(reused.config.warmup_days, 3);
+    assert_eq!(reused.param_overrides_json, r#"{"window":3}"#);
+    assert!(!reused.daily.is_empty());
+    assert!(!reused.ic_series.is_empty());
+    assert_eq!(
+        serde_json::to_vec(&reused).unwrap(),
+        serde_json::to_vec(&reevaluated).unwrap(),
+    );
+}
+
 const WAVE_CONFIG: &str = r#"
 [llm]
 model = "mock"
