@@ -789,3 +789,71 @@ fn mining_runs_until_max_rounds_without_patience_early_stop() {
     assert_eq!(run.rounds_completed, 3);
     assert_eq!(run.stop_reason, "max_rounds");
 }
+
+#[test]
+fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let raw = CONFIG.replace("auto_flip_sign = false", "auto_flip_sign = true");
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        MineConfig::parse_toml(&raw).unwrap(),
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let provider = MockProvider::new([
+        json!({"candidates": [candidate("[", &[]), candidate(&expr("-to_raw_number(volume)"), &[])]}),
+        json!({"candidates": [candidate(&expr("to_raw_number(volume) * 2"), &[])]}),
+    ]);
+    let mut rounds = Vec::new();
+    let summary = miner
+        .run(
+            &provider,
+            None,
+            Some(&mut |round| {
+                let value = json!(round.timing);
+                assert_eq!(
+                    serde_json::from_value::<RoundTiming>(value).unwrap(),
+                    round.timing
+                );
+                rounds.push(round.timing.clone());
+            }),
+        )
+        .unwrap();
+    let engine = rounds[0].data_engine.as_ref().unwrap();
+    assert_eq!(
+        (
+            engine.prepare_calls,
+            engine.grid_rebuilds,
+            engine.sim_rebuilds
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(engine.fields_loaded, ["volume"]);
+    let eval = rounds[0].eval_breakdown.as_ref().unwrap();
+    assert_eq!(
+        (eval.workers, eval.evaluated_candidates, eval.sign_flips),
+        (1, 1, 1)
+    );
+    assert!(!eval.top_ops.is_empty());
+    assert_eq!(eval.slowest_candidates[0].candidate_index, 1);
+    let warm = rounds[1].data_engine.as_ref().unwrap();
+    assert_eq!((warm.grid_rebuilds, warm.fields_reused), (0, 1));
+    let dedup = rounds[1].dedup_breakdown.as_ref().unwrap();
+    assert_eq!(
+        (dedup.gate1_passed, dedup.coarse_hits, dedup.early_exits),
+        (1, 1, 1)
+    );
+    let legacy = json!(summary.timing);
+    assert_eq!(legacy.as_object().unwrap().len(), 7);
+    assert_eq!(
+        serde_json::from_value::<RoundTiming>(legacy).unwrap(),
+        summary.timing
+    );
+    assert_eq!(
+        summary.timing.total_ms,
+        rounds[0].total_ms + rounds[1].total_ms
+    );
+}

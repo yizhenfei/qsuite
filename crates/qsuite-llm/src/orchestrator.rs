@@ -2,8 +2,8 @@ use crate::*;
 use qsuite_data_engine::DataEngine;
 use qsuite_eval::evaluate_batch;
 use qsuite_eval::{
-    EvalConfig, EvalContext, FactorEvalReport, FactorFingerprint, FingerprintConfig,
-    NeutralizedPanel, coarse_screen, exact_rank_corr,
+    EvalConfig, EvalContext, FactorEvalReport, FactorEvalRunTiming, FactorFingerprint,
+    FingerprintConfig, NeutralizedPanel, PrepareStats, coarse_screen, exact_rank_corr,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
@@ -15,7 +15,67 @@ use std::time::Instant;
 
 const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DataEnginePerf {
+    pub prepare_calls: usize,
+    pub grid_rebuilds: usize,
+    pub sim_rebuilds: usize,
+    pub fields_loaded: Vec<String>,
+    pub fields_reused: usize,
+    pub fields_dropped: usize,
+    pub eval_prepare_ms: u64,
+    pub dedup_prepare_ms: u64,
+    pub sync_prepare_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpPerf {
+    pub op: String,
+    pub calls: usize,
+    pub cpu_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SlowCandidatePerf {
+    pub candidate_index: usize,
+    pub total_ms: u64,
+    pub expr_ms: u64,
+    pub sim_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EvalBreakdownPerf {
+    pub workers: usize,
+    pub evaluated_candidates: usize,
+    pub sign_flips: usize,
+    pub expr_eval_cpu_ms: u64,
+    pub sample_build_cpu_ms: u64,
+    pub simulate_cpu_ms: u64,
+    pub metrics_cpu_ms: u64,
+    pub panel_extract_cpu_ms: u64,
+    pub top_ops: Vec<OpPerf>,
+    pub slowest_candidates: Vec<SlowCandidatePerf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DedupBreakdownPerf {
+    pub gate1_passed: usize,
+    pub coarse_hits: usize,
+    pub panels_recomputed: usize,
+    pub early_exits: usize,
+    pub prepare_ms: u64,
+    pub extract_ms: u64,
+    pub corr_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryPerf {
+    pub rss_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwm_mb: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RoundTiming {
     pub total_ms: u64,
     pub llm_ms: u64,
@@ -24,10 +84,18 @@ pub struct RoundTiming {
     pub eval_ms: u64,
     pub dedup_ms: u64,
     pub repairs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_engine: Option<DataEnginePerf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_breakdown: Option<EvalBreakdownPerf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_breakdown: Option<DedupBreakdownPerf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryPerf>,
 }
 
 impl RoundTiming {
-    pub fn add_assign(&mut self, other: RoundTiming) {
+    pub fn add_assign(&mut self, other: &RoundTiming) {
         self.total_ms = self.total_ms.saturating_add(other.total_ms);
         self.llm_ms = self.llm_ms.saturating_add(other.llm_ms);
         self.repair_ms = self.repair_ms.saturating_add(other.repair_ms);
@@ -38,8 +106,131 @@ impl RoundTiming {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_memory(text: &str) -> Option<MemoryPerf> {
+    let mib = |key: &str| {
+        let mut parts = text
+            .lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .split_whitespace();
+        let kb = parts.next()?.parse::<u64>().ok()?;
+        (parts.next() == Some("kB")).then_some(kb / 1024)
+    };
+    Some(MemoryPerf {
+        rss_mb: mib("VmRSS:")?,
+        hwm_mb: mib("VmHWM:"),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sample_process_memory() -> Option<MemoryPerf> {
+    parse_proc_status_memory(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_process_memory() -> Option<MemoryPerf> {
+    None
+}
+
+enum PreparePhase {
+    Eval,
+    Dedup,
+    Sync,
+}
+
+impl DataEnginePerf {
+    fn record(&mut self, phase: PreparePhase, stats: &PrepareStats) {
+        self.prepare_calls += 1;
+        self.grid_rebuilds += usize::from(stats.grid_rebuilt);
+        self.sim_rebuilds += usize::from(stats.sim_rebuilt);
+        self.fields_loaded.extend_from_slice(&stats.fields_loaded);
+        self.fields_reused += stats.fields_reused;
+        self.fields_dropped += stats.fields_dropped;
+        let ms = match phase {
+            PreparePhase::Eval => &mut self.eval_prepare_ms,
+            PreparePhase::Dedup => &mut self.dedup_prepare_ms,
+            PreparePhase::Sync => &mut self.sync_prepare_ms,
+        };
+        *ms += stats.elapsed_ms;
+    }
+}
+
+#[derive(Default)]
+struct CandidateTiming {
+    candidate_index: usize,
+    initial: FactorEvalRunTiming,
+    flipped: Option<FactorEvalRunTiming>,
+    panel_extract: std::time::Duration,
+    total_ms: u64,
+}
+
+impl EvalBreakdownPerf {
+    fn aggregate(candidates: Vec<CandidateTiming>, concurrency: usize) -> Self {
+        let mut result = Self {
+            workers: concurrency.max(1).min(candidates.len()),
+            evaluated_candidates: candidates.len(),
+            ..Self::default()
+        };
+        let mut ops = HashMap::<String, (usize, u64)>::new();
+        let (mut expr, mut sample, mut sim, mut metrics) = (0, 0, 0, 0);
+        let mut panel = std::time::Duration::ZERO;
+        for candidate in candidates {
+            result.sign_flips += usize::from(candidate.flipped.is_some());
+            panel += candidate.panel_extract;
+            let mut slow = SlowCandidatePerf {
+                candidate_index: candidate.candidate_index,
+                total_ms: candidate.total_ms,
+                ..Default::default()
+            };
+            let (mut expr_us, mut sim_us) = (0, 0);
+            for run in std::iter::once(candidate.initial).chain(candidate.flipped) {
+                expr_us += run.expr_eval.total_us;
+                sim_us += run.simulate.total_us;
+                sample += run.build_observations_us;
+                metrics += run.compute_metrics_us;
+                for op in run.expr_eval.op_timings {
+                    let entry = ops.entry(op.op).or_default();
+                    entry.0 += op.calls;
+                    entry.1 += op.duration_us;
+                }
+            }
+            expr += expr_us;
+            sim += sim_us;
+            slow.expr_ms = expr_us / 1000;
+            slow.sim_ms = sim_us / 1000;
+            result.slowest_candidates.push(slow);
+        }
+        result.expr_eval_cpu_ms = expr / 1000;
+        result.sample_build_cpu_ms = sample / 1000;
+        result.simulate_cpu_ms = sim / 1000;
+        result.metrics_cpu_ms = metrics / 1000;
+        result.panel_extract_cpu_ms = duration_ms(panel);
+        result.top_ops = ops
+            .into_iter()
+            .map(|(op, (calls, us))| OpPerf {
+                op,
+                calls,
+                cpu_ms: us / 1000,
+            })
+            .collect();
+        result
+            .top_ops
+            .sort_unstable_by(|a, b| b.cpu_ms.cmp(&a.cpu_ms).then_with(|| a.op.cmp(&b.op)));
+        result.top_ops.truncate(5);
+        result
+            .slowest_candidates
+            .sort_unstable_by_key(|c| (std::cmp::Reverse(c.total_ms), c.candidate_index));
+        result.slowest_candidates.truncate(3);
+        result
+    }
+}
+
+fn duration_ms(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn elapsed_ms(t: Instant) -> u64 {
-    t.elapsed().as_millis().min(u64::MAX as u128) as u64
+    duration_ms(t.elapsed())
 }
 
 fn timed<T>(ms: &mut u64, work: impl FnOnce() -> T) -> T {
@@ -54,6 +245,8 @@ fn prepare_batch<'a, 'b>(
     warmup: usize,
     config: &EvalConfig,
     specs: impl IntoIterator<Item = &'b FactorSpec>,
+    perf: &mut DataEnginePerf,
+    phase: PreparePhase,
 ) -> Result<EvalContext<'a>, LlmError> {
     let mut fields = FieldSet::new();
     for spec in specs {
@@ -61,7 +254,9 @@ fn prepare_batch<'a, 'b>(
             &spec.with_param_overrides(&config.param_overrides)?,
         )?);
     }
-    Ok(EvalContext::prepare(engine, config, warmup, fields)?)
+    let ctx = EvalContext::prepare(engine, config, warmup, fields)?;
+    perf.record(phase, ctx.last_prepare_stats());
+    Ok(ctx)
 }
 
 #[derive(Debug, Default)]
@@ -99,7 +294,42 @@ pub struct MineOrchestrator<'a> {
     max_eval_concurrency: usize,
 }
 
+#[derive(Default)]
+struct RoundPerf {
+    engine: DataEnginePerf,
+    dedup: DedupBreakdownPerf,
+    eval: EvalBreakdownPerf,
+    corr: std::time::Duration,
+    extract: std::time::Duration,
+}
+
+impl RoundPerf {
+    fn finish(mut self, timing: &mut RoundTiming) {
+        self.engine.fields_loaded.sort_unstable();
+        self.dedup.prepare_ms = self.engine.dedup_prepare_ms;
+        self.dedup.corr_ms = duration_ms(self.corr);
+        self.dedup.extract_ms = duration_ms(self.extract);
+        timing.data_engine = Some(self.engine);
+        timing.eval_breakdown = Some(self.eval);
+        timing.dedup_breakdown = Some(self.dedup);
+        timing.memory = sample_process_memory();
+    }
+
+    fn correlation(
+        &mut self,
+        id: i64,
+        panel: &NeutralizedPanel,
+        other: &NeutralizedPanel,
+    ) -> Result<f64, LlmError> {
+        let start = Instant::now();
+        let corr = exact_rank_corr(id, panel, other)?.abs_mean_rank_corr;
+        self.corr += start.elapsed();
+        Ok(corr)
+    }
+}
+
 struct MiningSession {
+    perf: RoundPerf,
     max_eval_concurrency: usize,
     eval: EvalConfig,
     fp: FingerprintConfig,
@@ -326,6 +556,7 @@ impl<'a> MineOrchestrator<'a> {
             save_run(store, &run, usage)?;
             let gate2 = &self.config.gate2_dedup;
             let mut session = MiningSession {
+                perf: RoundPerf::default(),
                 max_eval_concurrency: self.max_eval_concurrency,
                 eval: self.config.eval.to_eval_config()?,
                 fp: FingerprintConfig {
@@ -431,7 +662,8 @@ impl<'a> MineOrchestrator<'a> {
                         );
                         round.usage = response.usage;
                         round.timing.total_ms = elapsed_ms(round_start);
-                        run_timing.add_assign(round.timing);
+                        std::mem::take(&mut session.perf).finish(&mut round.timing);
+                        run_timing.add_assign(&round.timing);
                         if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
                             if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
                             return Err(error);
@@ -479,23 +711,29 @@ impl<'a> MineOrchestrator<'a> {
                         *stage = Ok(Precheck::Rejected(RejectedCandidate::duplicate(existing, &pending.checked.expr_hash)));
                     }
                 }
-                let survivors: Vec<_> = staged.iter_mut().filter_map(|(_, _, stage)| match stage {
-                    Ok(Precheck::Ready(pending)) => Some(pending.as_mut()),
+                let survivors: Vec<_> = staged.iter_mut().filter_map(|(index, _, stage)| match stage {
+                    Ok(Precheck::Ready(pending)) => Some((*index + offset, pending.as_mut())),
                     _ => None,
                 }).collect();
-                let warmup = survivors.iter().map(|pending| pending.checked.warmup_days).max();
+                let warmup = survivors.iter().map(|(_, pending)| pending.checked.warmup_days).max();
                 let mut context_error = warmup.and_then(|days| timed(&mut round.timing.ctx_ms, || session.prepare(&mut self.engine, store, days)).err());
                 if warmup.is_some() && context_error.is_none() {
                     let warmup_days = session.context.as_ref().expect("loaded context").0;
                     let (eval, fp, gate1) = (&session.eval, &session.fp, &self.config.gate1_quality);
                     context_error = timed(&mut round.timing.eval_ms, || {
-                        let ctx = prepare_batch(&mut self.engine, warmup_days, eval, survivors.iter().map(|pending| &pending.spec))?;
+                        let ctx = prepare_batch(&mut self.engine, warmup_days, eval, survivors.iter().map(|(_, pending)| &pending.spec),
+                            &mut session.perf.engine, PreparePhase::Eval)?;
                         let universe_avg = ctx.avg_universe_size();
-                        evaluate_batch(survivors, self.max_eval_concurrency, |pending| {
+                        let timings = evaluate_batch(survivors, self.max_eval_concurrency, |(candidate_index, pending)| {
+                            let start = Instant::now();
+                            let mut timing = CandidateTiming { candidate_index, ..Default::default() };
                             pending.evaluation = Some(Self::evaluate_candidate(
-                                pending, &ctx, eval, fp, gate1, universe_avg,
+                                pending, &ctx, eval, fp, gate1, universe_avg, &mut timing,
                             ));
+                            timing.total_ms = elapsed_ms(start);
+                            timing
                         });
+                        session.perf.eval = EvalBreakdownPerf::aggregate(timings, self.max_eval_concurrency);
                         Ok::<(), LlmError>(())
                     }).err();
                 }
@@ -536,7 +774,8 @@ impl<'a> MineOrchestrator<'a> {
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
                 round.timing.total_ms = elapsed_ms(round_start);
-                run_timing.add_assign(round.timing);
+                std::mem::take(&mut session.perf).finish(&mut round.timing);
+                run_timing.add_assign(&round.timing);
                 if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
             }
         })();
@@ -613,10 +852,11 @@ impl<'a> MineOrchestrator<'a> {
 
     fn evaluate_candidate(
         pending: &mut PendingCandidate, ctx: &EvalContext, eval: &EvalConfig, fp: &FingerprintConfig,
-        gate1: &Gate1Config, universe_avg: f64,
+        gate1: &Gate1Config, universe_avg: f64, timing: &mut CandidateTiming,
     ) -> Result<QualityEvaluation, LlmError> {
-        let (mut report, mut signal) =
-            ctx.evaluate_with_signal(&pending.spec, eval)?;
+        let (mut report, mut signal, initial) =
+            ctx.evaluate_with_signal_and_timing(&pending.spec, eval)?;
+        timing.initial = initial;
         if should_flip_sign(&report, gate1) {
             pending.expr_toml = negate_factor_toml(&pending.expr_toml)?;
             pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
@@ -625,12 +865,16 @@ impl<'a> MineOrchestrator<'a> {
             for value in &mut signal {
                 *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
             }
-            report = ctx.evaluate_signal_for_spec(&pending.spec, &signal, eval)?;
+            let (flipped, run) = ctx.evaluate_signal_for_spec_with_timing(&pending.spec, &signal, eval)?;
+            report = flipped;
+            timing.flipped = Some(run);
         }
         let verdict = evaluate_gate1(&report, universe_avg, gate1);
         let panel_and_fp = if verdict.passed {
+            let start = Instant::now();
             let panel =
                 ctx.extract_neutralized_panel_from_signal(&signal, report.config.warmup_days, eval)?;
+            timing.panel_extract = start.elapsed();
             let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
             Some((panel, fingerprint))
         } else { None };
@@ -667,11 +911,13 @@ impl<'a> MineOrchestrator<'a> {
                 .filter(|(id, _)| session.round_ids.contains(id))
                 .map(|(id, fp)| (*id, fp)).collect();
             if gate2.allow_replace || conflicts.is_empty() {
-                for hit in coarse_screen(fp, &added, gate2.max_abs_rank_corr, &session.fp)? {
-                    let corr = exact_rank_corr(hit.id, panel, &session.panels[&hit.id])?.abs_mean_rank_corr;
+                let hits = coarse_screen(fp, &added, gate2.max_abs_rank_corr, &session.fp)?;
+                session.perf.dedup.coarse_hits += hits.len();
+                for hit in hits {
+                    let corr = session.perf.correlation(hit.id, panel, &session.panels[&hit.id])?;
                     if corr >= gate2.max_abs_rank_corr {
                         conflicts.push((hit.id, corr));
-                        if !gate2.allow_replace { break; }
+                        if !gate2.allow_replace { session.perf.dedup.early_exits += 1; break; }
                     }
                 }
             }
@@ -685,7 +931,8 @@ impl<'a> MineOrchestrator<'a> {
         timing.dedup_ms += elapsed_ms(dedup_start);
         let replace = if let Some((_, _, spec)) = conflict.as_ref().filter(|_| gate2.allow_replace) {
             let warmup_days = session.context.as_ref().expect("loaded context").0;
-            let ctx = prepare_batch(&mut self.engine, warmup_days, &session.eval, [spec])?;
+            let ctx = prepare_batch(&mut self.engine, warmup_days, &session.eval, [spec],
+                &mut session.perf.engine, PreparePhase::Dedup)?;
             let old = timed(&mut timing.eval_ms, || ctx.evaluate(spec, &session.eval))?.portfolio;
             should_replace_existing(&report, old.fitness, old.two_sided_turnover, gate2)
         } else { false };
@@ -759,6 +1006,9 @@ impl MiningSession {
             specs.push((record.id, spec));
         }
         let ctx = EvalContext::load(data, &self.eval, max_warmup)?;
+        self.perf
+            .engine
+            .record(PreparePhase::Sync, ctx.last_prepare_stats());
         let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
         let expected = ctx.fingerprint_dimensions(&self.fp);
         self.fingerprints =
@@ -775,6 +1025,10 @@ impl MiningSession {
         gate: &Gate2Config,
         pending: Vec<&mut PendingCandidate>,
     ) -> Result<(), LlmError> {
+        self.perf.dedup.gate1_passed += pending
+            .iter()
+            .filter(|p| matches!(&p.evaluation, Some(Ok((_, _, Some(_))))))
+            .count();
         let flipped: Vec<_> = pending
             .iter()
             .filter_map(|p| p.flipped_hash.as_deref())
@@ -802,13 +1056,15 @@ impl MiningSession {
         let mut plans = Vec::new();
         for (panel, fp, conflicts) in candidates {
             let hits = coarse_screen(fp, &cached, gate.max_abs_rank_corr, &self.fp)?;
+            self.perf.dedup.coarse_hits += hits.len();
             let mut missing = Vec::new();
             for hit in hits {
                 if let Some(other) = self.panels.get(&hit.id) {
-                    let corr = exact_rank_corr(hit.id, panel, other)?.abs_mean_rank_corr;
+                    let corr = self.perf.correlation(hit.id, panel, other)?;
                     if corr >= gate.max_abs_rank_corr {
                         conflicts.push((hit.id, corr));
                         if !gate.allow_replace {
+                            self.perf.dedup.early_exits += 1;
                             break;
                         }
                     }
@@ -831,7 +1087,14 @@ impl MiningSession {
             .map(|r| FactorSpec::parse_toml(&r.expr_toml).map(|spec| (r.id, spec)))
             .collect::<Result<HashMap<_, _>, _>>()?;
         let warmup = self.context.as_ref().expect("loaded context").0;
-        let ctx = prepare_batch(data, warmup, &self.eval, specs.values())?;
+        let ctx = prepare_batch(
+            data,
+            warmup,
+            &self.eval,
+            specs.values(),
+            &mut self.perf.engine,
+            PreparePhase::Dedup,
+        )?;
         let workers = self.max_eval_concurrency.max(1);
         for (panel, missing, conflicts) in plans {
             for chunk in missing.chunks(workers) {
@@ -840,19 +1103,23 @@ impl MiningSession {
                     .copied()
                     .filter(|id| !self.panels.contains_key(id))
                     .collect();
+                let start = Instant::now();
                 let panels = evaluate_batch(jobs, workers, |id| {
                     ctx.extract_neutralized_panel(&specs[&id], &self.eval)
                         .map(|p| (id, p))
                 });
+                self.perf.extract += start.elapsed();
+                self.perf.dedup.panels_recomputed += panels.len();
                 for result in panels {
                     let (id, other) = result?;
                     self.panels.insert(id, other);
                 }
                 for &id in chunk {
-                    let corr = exact_rank_corr(id, panel, &self.panels[&id])?.abs_mean_rank_corr;
+                    let corr = self.perf.correlation(id, panel, &self.panels[&id])?;
                     if corr >= gate.max_abs_rank_corr {
                         conflicts.push((id, corr));
                         if !gate.allow_replace {
+                            self.perf.dedup.early_exits += 1;
                             break;
                         }
                     }
@@ -866,7 +1133,7 @@ impl MiningSession {
     }
 
     fn history_fingerprints(
-        &self,
+        &mut self,
         data: &mut DataEngine,
         store: &FactorStore,
         hash: &str,
@@ -889,6 +1156,8 @@ impl MiningSession {
                 warmup,
                 &self.eval,
                 missing.iter().map(|(_, spec)| spec),
+                &mut self.perf.engine,
+                PreparePhase::Sync,
             )?;
             let computed = evaluate_batch(missing, self.max_eval_concurrency, |(id, spec)| {
                 ctx.extract_fingerprint(spec, &self.eval, &self.fp)
@@ -948,8 +1217,8 @@ impl MiningSession {
             return self.prepare(data, store, max_new_warmup);
         }
 
-        let hash = &self.context.as_ref().expect("loaded context").1;
-        let fps = self.history_fingerprints(data, store, hash, expected, loaded_warmup, &specs)?;
+        let hash = self.context.as_ref().expect("loaded context").1.clone();
+        let fps = self.history_fingerprints(data, store, &hash, expected, loaded_warmup, &specs)?;
         self.accepted.extend(added);
         self.fingerprints.extend(fps);
         Ok(())
@@ -994,4 +1263,78 @@ fn accept_factor(
         }
     }
     set_status(store, id, FactorStatus::Accepted, None)
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn proc_status_memory_requires_rss_and_accepts_optional_peak() {
+        let status = "Name:\tqfactor\nVmHWM:\t  8192 kB\nVmRSS:\t  3073 kB\nThreads:\t4\n";
+        assert_eq!(
+            parse_proc_status_memory(status),
+            Some(MemoryPerf {
+                rss_mb: 3,
+                hwm_mb: Some(8)
+            })
+        );
+        let rss = parse_proc_status_memory("VmRSS: 1024 kB").unwrap();
+        assert_eq!(json!(rss), json!({"rss_mb": 1}));
+        assert_eq!(parse_proc_status_memory("VmHWM: 4096 kB"), None);
+        assert_eq!(parse_proc_status_memory("VmRSS: invalid kB"), None);
+    }
+
+    #[test]
+    fn aggregate_sums_before_rounding_and_breaks_ties_by_name_and_index() {
+        let candidates = (0..4)
+            .rev()
+            .map(|candidate_index| {
+                let mut initial = FactorEvalRunTiming::default();
+                initial.expr_eval.total_us = 500;
+                initial.simulate.total_us = 600;
+                initial.expr_eval.op_timings = ["f", "b", "c", "d", "e", "a"]
+                    .map(|op| qsuite_eval::OpTimingSummary {
+                        op: op.into(),
+                        calls: 1,
+                        duration_us: if op == "f" { 500 } else { 250 },
+                    })
+                    .into();
+                let mut flipped = FactorEvalRunTiming::default();
+                flipped.simulate.total_us = 500;
+                CandidateTiming {
+                    candidate_index,
+                    initial,
+                    flipped: Some(flipped),
+                    total_ms: 5,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let perf = EvalBreakdownPerf::aggregate(candidates, 8);
+        assert_eq!(
+            (
+                perf.workers,
+                perf.sign_flips,
+                perf.expr_eval_cpu_ms,
+                perf.simulate_cpu_ms
+            ),
+            (4, 4, 2, 4)
+        );
+        assert_eq!(
+            perf.top_ops
+                .iter()
+                .map(|op| op.op.as_str())
+                .collect::<Vec<_>>(),
+            ["f", "a", "b", "c", "d"]
+        );
+        assert_eq!((perf.top_ops[0].calls, perf.top_ops[0].cpu_ms), (4, 2));
+        assert_eq!(
+            perf.slowest_candidates
+                .iter()
+                .map(|c| (c.candidate_index, c.sim_ms))
+                .collect::<Vec<_>>(),
+            [(0, 1), (1, 1), (2, 1)]
+        );
+    }
 }

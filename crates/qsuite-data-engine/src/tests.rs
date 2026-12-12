@@ -1953,3 +1953,26 @@ fn open_context_and_close_feature_do_not_read_vwap_inputs() {
         matches!(engine.prepare(&req),Err(super::DataEngineError::DataError(msg)) if msg.contains("missing column 'high'"))
     );
 }
+
+#[test]
+fn prepare_stats_track_cold_and_incremental_loads() {
+    use BuiltinField::{AdjClose, AdjHigh, AdjOpen};
+    let f = market_fixture();
+    let mut engine = super::DataEngine::new(f.store.clone());
+    let mut req = request(&f, [AdjClose, AdjHigh]);
+    req.sim_context = Some(super::SimContextRequest {
+        neutralize: super::NeutralizeMode::Market,
+        exec_price: super::ExecPriceMode::Open,
+        decay: 0,
+        history_days: Some(0),
+    });
+    let cold = engine.prepare(&req).unwrap().last_prepare_stats();
+    assert!(cold.grid_rebuilt && cold.sim_rebuilt);
+    assert_eq!(cold.fields_loaded, ["close", "high"]);
+    assert_eq!((cold.fields_reused, cold.fields_dropped), (0, 0));
+    req.fields = [AdjClose, AdjOpen].into_iter().collect();
+    let diff = engine.prepare(&req).unwrap().last_prepare_stats();
+    assert!(!diff.grid_rebuilt && !diff.sim_rebuilt);
+    assert_eq!(diff.fields_loaded, ["open"]);
+    assert_eq!((diff.fields_reused, diff.fields_dropped), (1, 1));
+}
