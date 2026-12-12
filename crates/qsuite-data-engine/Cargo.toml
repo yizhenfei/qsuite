@@ -1,0 +1,21 @@
+[package]
+name = "qsuite-data-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+qsuite-core.workspace = true
+qsuite-store.workspace = true
+qsuite-factor.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+parquet.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

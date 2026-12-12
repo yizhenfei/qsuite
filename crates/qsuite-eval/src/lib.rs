@@ -1,3 +1,5 @@
+mod batch;
+pub use batch::evaluate_batch;
 mod config;
 mod dedup;
 mod display_serde {
@@ -15,7 +17,7 @@ mod display_serde {
             .map_err(serde::de::Error::custom)
     }
 }
-mod error;
+
 #[cfg(test)]
 mod fingerprint_tests;
 mod metrics;
@@ -25,13 +27,13 @@ mod universe;
 
 pub use config::*;
 pub use dedup::*;
-pub use error::*;
 pub use metrics::{
     IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
 use qsuite_core::TradeDate;
-use qsuite_factor::{CheckedFactor, FactorSpec, LoadedColumns, ParamValue, check_factor};
-use qsuite_store::DataStore;
+use qsuite_data_engine::DataEngine;
+pub use qsuite_data_engine::DataEngineError as EvalError;
+use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, ParamValue, check_factor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub use sim::{ConstraintStats, DailyEvalRow};
@@ -42,7 +44,7 @@ pub use timing::{
     ContextLoadTiming, EvalTiming, ExprEvalTimingSummary, FactorEvalRunTiming, OpTimingSummary,
     PanelLoadTimingSummary, SampleBuildTimingSummary, SimTimingSummary,
 };
-pub use universe::{EvalContext, load_signal_panel};
+pub use universe::EvalContext;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSummaryConfig {
@@ -106,7 +108,7 @@ fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Valu
     format!("{:x}", Sha256::digest(bytes))
 }
 pub fn evaluate_factor_report(
-    store: &DataStore,
+    store: &mut DataEngine,
     spec: &FactorSpec,
     config: &EvalConfig,
 ) -> Result<FactorEvalReport, EvalError> {
@@ -114,7 +116,7 @@ pub fn evaluate_factor_report(
 }
 
 pub fn evaluate_factor_report_with_timing(
-    store: &DataStore,
+    store: &mut DataEngine,
     spec: &FactorSpec,
     config: &EvalConfig,
 ) -> Result<(FactorEvalReport, EvalTiming), EvalError> {
@@ -122,8 +124,13 @@ pub fn evaluate_factor_report_with_timing(
     config.mode()?;
     let (effective, checked) = prepare_factor(spec, config)?;
     let check_factor_us = dur_us(started.elapsed());
-    let (ctx, load) = EvalContext::load_with_timing(store, config, checked.warmup_days)?;
-    let (report, run) = ctx.evaluate_checked_with_timing(&effective, checked, config, None)?;
+    let (ctx, load) = EvalContext::load_with_timing(
+        store,
+        config,
+        checked.warmup_days,
+        FieldSet::from_checked(&checked),
+    )?;
+    let (report, run) = ctx.evaluate_checked_with_timing(&effective, checked, config)?;
     Ok((
         report,
         EvalTiming {
@@ -158,7 +165,7 @@ fn prepare_factor(
     Ok((effective, checked))
 }
 
-impl EvalContext {
+impl EvalContext<'_> {
     pub fn evaluate_signal_matrix(
         &self,
         signal_values: &[f64],
@@ -168,7 +175,7 @@ impl EvalContext {
     ) -> Result<FactorEvalReport, EvalError> {
         self.check_config(config)?;
         let sample = self.build_sample_from_values(signal_values, warmup_days)?;
-        let (sim, _) = sim::simulate_with_timing(&sample, config, self.mode);
+        let (sim, _) = sim::simulate_with_timing(&sample, config, self.mode());
         Ok(build_report(
             self,
             &sample,
@@ -200,33 +207,20 @@ impl EvalContext {
         let (effective, checked) = prepare_factor(spec, config)?;
         let check_factor_us = dur_us(stage.elapsed());
         let (report, mut timing) =
-            self.evaluate_checked_with_timing(&effective, checked, config, None)?;
+            self.evaluate_checked_with_timing(&effective, checked, config)?;
         timing.check_factor_us = check_factor_us;
         timing.total_us = dur_us(started.elapsed());
         Ok((report, timing))
     }
 
-    pub fn evaluate_with_loaded(
+    pub fn evaluate_with_signal(
         &self,
         spec: &FactorSpec,
         config: &EvalConfig,
-        loaded: &LoadedColumns,
-    ) -> Result<FactorEvalReport, EvalError> {
-        self.check_config(config)?;
-        let (effective, checked) = prepare_factor(spec, config)?;
-        self.evaluate_checked_with_timing(&effective, checked, config, Some(loaded))
-            .map(|(report, _)| report)
-    }
-
-    pub fn evaluate_with_loaded_and_signal(
-        &self,
-        spec: &FactorSpec,
-        config: &EvalConfig,
-        loaded: &LoadedColumns,
     ) -> Result<(FactorEvalReport, Vec<f64>), EvalError> {
         self.check_config(config)?;
         let (effective, checked) = prepare_factor(spec, config)?;
-        let (values, _) = self.evaluate_factor_signal(&checked, Some(loaded))?;
+        let (values, _) = self.evaluate_factor_signal(&checked)?;
         let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
         let (report, _, _) = self.evaluate_sample_for_spec(&effective, checked, config, &sample);
         Ok((report, values))
@@ -250,10 +244,9 @@ impl EvalContext {
         effective: &FactorSpec,
         checked: CheckedFactor,
         config: &EvalConfig,
-        loaded: Option<&LoadedColumns>,
     ) -> Result<(FactorEvalReport, FactorEvalRunTiming), EvalError> {
         let started = Instant::now();
-        let (values, expr_eval) = self.evaluate_factor_signal(&checked, loaded)?;
+        let (values, expr_eval) = self.evaluate_factor_signal(&checked)?;
         let stage = Instant::now();
         let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
         let build_observations_us = dur_us(stage.elapsed());
@@ -280,7 +273,7 @@ impl EvalContext {
         config: &EvalConfig,
         sample: &universe::Sample<'_>,
     ) -> (FactorEvalReport, SimTimingSummary, u64) {
-        let (sim, simulate) = sim::simulate_with_timing(sample, config, self.mode);
+        let (sim, simulate) = sim::simulate_with_timing(sample, config, self.mode());
         let stage = Instant::now();
         let report = build_report(
             self,
@@ -337,7 +330,7 @@ fn build_report(
         universe: config.universe.to_string(),
         benchmark: context.benchmark.to_string(),
         min_list_days: config.min_list_days,
-        neutralize: context.mode,
+        neutralize: context.mode(),
         exec_price: config.exec_price,
         truncation: config.truncation,
         decay: config.decay,

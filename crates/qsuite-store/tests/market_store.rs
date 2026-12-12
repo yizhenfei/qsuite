@@ -208,6 +208,77 @@ fn schema_batches_and_empty_events() {
     );
 }
 #[test]
+fn projected_daily_bars_match_range_and_reject_missing_columns() {
+    use arrow_array::{Date32Array, Decimal64Array, StringArray};
+    let temp = Temp::new();
+    let store = &temp.0;
+    let a = CALENDAR_START_DATE;
+    let b = d("1991-01-02");
+    store
+        .publish_trading_calendar(&TradingCalendar::new(vec![a, b]).unwrap())
+        .unwrap();
+    store
+        .publish_security_info(&[SecurityInfo::stock(
+            bar(a).security_id,
+            Board::Main,
+            "A",
+            a,
+            None,
+        )
+        .unwrap()])
+        .unwrap();
+    store
+        .publish_market_tables(
+            &[],
+            &BTreeMap::from([(1990, vec![bar(a)]), (1991, vec![bar(b)])]),
+            false,
+        )
+        .unwrap();
+    let expected = store.read_daily_bar_range(1991, 1992).unwrap();
+    let mut seen = 0;
+    store
+        .visit_daily_bar_columns(1991, 1992, &["close"], |batch| {
+            assert_eq!(batch.num_columns(), 3);
+            for i in 0..batch.num_rows() {
+                let row = &expected[seen];
+                assert_eq!(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .value(i),
+                    row.security_id.to_string()
+                );
+                assert_eq!(
+                    batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<Date32Array>()
+                        .unwrap()
+                        .value(i),
+                    row.trade_date.days_since_epoch()
+                );
+                assert_eq!(
+                    batch
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<Decimal64Array>()
+                        .unwrap()
+                        .value(i),
+                    to_scaled_i64(row.close, PRICE_SCALE).unwrap()
+                );
+                seen += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, expected.len());
+    assert!(
+        matches!(store.visit_daily_bar_columns(1991,1992,&["unknown"], |_|unreachable!()),Err(StoreError::InvariantViolation(msg)) if msg.contains("unknown") && msg.contains("daily_bar"))
+    );
+}
+#[test]
 fn references_atomicity_frozen_partitions_and_gc() {
     let temp = Temp::new();
     let store = &temp.0;

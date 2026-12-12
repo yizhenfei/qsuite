@@ -1,26 +1,20 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp_const)]
 
 use super::{BoolVal, MarketPanel};
-use crate::ast::Dataset;
-use crate::{BuiltinField, FactorError};
 use arrow_array::{Array, Date32Array, Decimal64Array, Int64Array, RecordBatch, StringArray};
 use qsuite_core::{
     Decimal, FinancialReport, SecurityId, SecurityInfo, SecurityType, TradeDate, TradeStatus,
 };
+use qsuite_factor::{BuiltinField, FactorError};
+use qsuite_factor::{Dataset, LoadedColumns};
 use qsuite_store::{
     DataStore, EXPRESS_TABLE_STEM, FORECAST_TABLE_STEM, FUND_SHARE_TABLE_STEM,
     HOLDER_NUMBER_TABLE_STEM, HOLDER_TRADE_TABLE_STEM, PLEDGE_STAT_TABLE_STEM,
     REPURCHASE_TABLE_STEM, SHARE_FLOAT_TABLE_STEM, StoreError,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 mod events;
-
-#[derive(Debug, Default)]
-pub struct LoadedColumns {
-    pub(crate) numeric: HashMap<BuiltinField, Vec<f64>>,
-    pub(crate) forecast_is_loss: Option<Vec<BoolVal>>,
-}
 
 type DatasetColumns<'a> = [(&'a BuiltinField, &'a mut Vec<f64>)];
 
@@ -30,7 +24,8 @@ fn decimal(value: Option<Decimal>) -> f64 {
     })
 }
 
-pub fn load_tushare_columns(
+pub(crate) fn load_tushare_columns(
+    store: &DataStore,
     panel: &MarketPanel,
     fields: impl IntoIterator<Item = BuiltinField>,
 ) -> Result<LoadedColumns, FactorError> {
@@ -39,8 +34,9 @@ pub fn load_tushare_columns(
     for field in fields.into_iter().filter(|field| field.dataset().is_some()) {
         if field == BuiltinField::EvtForecastIsLoss {
             columns
-                .forecast_is_loss
-                .get_or_insert_with(|| vec![BoolVal::Missing; cells]);
+                .boolean
+                .entry(field)
+                .or_insert_with(|| vec![BoolVal::Missing; cells]);
         } else {
             columns
                 .numeric
@@ -48,10 +44,7 @@ pub fn load_tushare_columns(
                 .or_insert_with(|| vec![f64::NAN; cells]);
         }
     }
-    let Some(store) = &panel.dataset_store else {
-        return Ok(columns);
-    };
-    if cells == 0 || (columns.numeric.is_empty() && columns.forecast_is_loss.is_none()) {
+    if cells == 0 || (columns.numeric.is_empty() && columns.boolean.is_empty()) {
         return Ok(columns);
     }
 
@@ -82,7 +75,10 @@ pub fn load_tushare_columns(
             .filter(|(field, _)| field.dataset() == Some(dataset))
             .collect();
         let loss = if dataset == Dataset::Forecast {
-            columns.forecast_is_loss.as_deref_mut()
+            columns
+                .boolean
+                .get_mut(&BuiltinField::EvtForecastIsLoss)
+                .map(Vec::as_mut_slice)
         } else {
             None
         };
@@ -158,7 +154,7 @@ fn optional_table<T>(result: Result<T, StoreError>, name: &str) -> Result<Option
             );
             Ok(None)
         }
-        Err(error) => Err(FactorError::Store(error.to_string())),
+        Err(error) => Err(FactorError::DataError(error.to_string())),
     }
 }
 
@@ -297,9 +293,7 @@ impl<'a> BatchValue<'a> {
     fn value(&self, row: usize, panel: &MarketPanel, cell: usize) -> f64 {
         match self {
             Self::Decimal(array, scale) if array.is_valid(row) => array.value(row) as f64 / scale,
-            Self::FreeCap(array) if array.is_valid(row) => {
-                panel.raw_close[cell] * array.value(row) as f64
-            }
+            Self::FreeCap(array) if array.is_valid(row) => array.value(row) as f64,
             Self::AdjustedVolume(array) if array.is_valid(row) => {
                 array.value(row) as f64 / panel.adj_factor[cell]
             }

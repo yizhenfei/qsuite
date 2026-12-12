@@ -128,7 +128,13 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     combine.lgbm.num_boost_round = 8;
     combine.lgbm.min_data_in_leaf = 5;
     combine.lgbm.num_threads = 1;
-    let report = run_combine(&market, &inputs, &eval, &combine).unwrap();
+    let report = run_combine(
+        &mut qsuite_data_engine::DataEngine::new(market.clone()),
+        &inputs,
+        &eval,
+        &combine,
+    )
+    .unwrap();
     assert!(report.fold_models.len() > 1);
     let models_dir = layout.models_artifacts_dir();
     let artifacts: Vec<_> = report
@@ -226,7 +232,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     let input_specs = inputs.map(|input| input.spec);
     for (date, model) in fold_checks {
         let single_fold = predict_combo_signals(
-            &market,
+            &mut qsuite_data_engine::DataEngine::new(market.clone()),
             date,
             date,
             &eval.universe,

@@ -202,8 +202,12 @@ macro_rules! partitioned_table_methods {
                 visitor: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
             ) -> Result<(), StoreError> {
                 let manifest = self.read_manifest()?;
-                self.visit_partitioned_columns::<$row>(
-                    manifest.tables.$field.as_ref(),
+                let name = <$row>::NAME;
+                let table = manifest.tables.$field.as_ref().ok_or_else(|| missing_table(name))?;
+                table.validate_partitions(name)?;
+                self.visit_partitioned_columns(
+                    name,
+                    &table.partitions,
                     start_year..=end_year,
                     columns,
                     visitor,
@@ -800,26 +804,21 @@ impl DataStore {
         visit_fund_share_columns
     );
 
-    fn visit_partitioned_columns<T: PartitionedDataset>(
+    fn visit_partitioned_columns(
         &self,
-        table: Option<&PartitionedTableManifest>,
+        name: &str,
+        partitions: &[YearPartition],
         years: std::ops::RangeInclusive<i32>,
         columns: &[&str],
         mut visitor: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let table = table.ok_or_else(|| missing_table(T::NAME))?;
-        table.validate_partitions(T::NAME)?;
         let mut required = vec!["security_id", "trade_date"];
         for &column in columns {
             if !required.contains(&column) {
                 required.push(column);
             }
         }
-        for part in table
-            .partitions
-            .iter()
-            .filter(|part| years.contains(&part.year))
-        {
+        for part in partitions.iter().filter(|part| years.contains(&part.year)) {
             verify_file_integrity(&self.root, &part.path, part.byte_size, &part.sha256)?;
             let file = File::open(self.root.join(&part.path))?;
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
@@ -829,8 +828,7 @@ impl DataStore {
                     builder.schema().index_of(col).map_err(|_| {
                         StoreError::InvariantViolation(format!(
                             "missing column '{col}' in table '{}' ({})",
-                            T::NAME,
-                            part.path
+                            name, part.path
                         ))
                     })
                 })
@@ -849,9 +847,7 @@ impl DataStore {
             if row_count != part.row_count {
                 return Err(StoreError::InvariantViolation(format!(
                     "{} row_count for {} expected {}, found {row_count}",
-                    T::NAME,
-                    part.path,
-                    part.row_count
+                    name, part.path, part.row_count
                 )));
             }
         }
@@ -1195,6 +1191,22 @@ impl DataStore {
             }
         }
         Ok(rows)
+    }
+    pub fn visit_daily_bar_columns(
+        &self,
+        start_year: i32,
+        end_year: i32,
+        columns: &[&str],
+        visitor: impl FnMut(&RecordBatch) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let manifest = self.read_manifest()?;
+        self.visit_partitioned_columns(
+            DAILY_BAR_TABLE_STEM,
+            &daily_manifest(&manifest)?.partitions,
+            start_year..=end_year,
+            columns,
+            visitor,
+        )
     }
     pub fn scan_daily_bar_range(
         &self,

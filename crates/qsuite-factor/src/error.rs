@@ -1,7 +1,6 @@
 use std::fmt;
 
 use qsuite_core::CoreError;
-use qsuite_store::StoreError;
 
 /// Errors returned during factor specification parsing, static checking, or evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +18,6 @@ pub enum FactorError {
         message: String,
     },
     DataError(String),
-    Store(String),
 }
 
 impl FactorError {
@@ -66,7 +64,7 @@ impl fmt::Display for FactorError {
             } => {
                 write!(f, "type error in step '{step}' at byte {offset}: {message}")
             }
-            Self::DataError(msg) | Self::Store(msg) => write!(f, "market data error: {msg}"),
+            Self::DataError(msg) => write!(f, "market data error: {msg}"),
         }
     }
 }
@@ -75,12 +73,6 @@ impl std::error::Error for FactorError {}
 
 impl From<CoreError> for FactorError {
     fn from(err: CoreError) -> Self {
-        Self::DataError(err.to_string())
-    }
-}
-
-impl From<StoreError> for FactorError {
-    fn from(err: StoreError) -> Self {
         Self::DataError(err.to_string())
     }
 }

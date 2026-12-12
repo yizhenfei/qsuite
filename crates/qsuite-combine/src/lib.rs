@@ -4,8 +4,8 @@ mod preprocess;
 
 pub use config::{CombineConfig, FeaturePreprocess, LabelMode, WindowMode};
 pub use engine::{
-    compute_factor_signals, predict_combo_signals, run_combine, run_combine_with_library,
-    select_fold_index,
+    compute_factor_signals, predict_combo_signals, predict_on_view, run_combine,
+    run_combine_with_library, select_fold_index,
 };
 
 use qsuite_core::TradeDate;

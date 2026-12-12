@@ -1,11 +1,11 @@
 #![allow(clippy::float_arithmetic)]
 
 use super::{DatasetColumns, decimal, listed};
-use crate::{BoolVal, BuiltinField, MarketPanel};
 use qsuite_core::{
     Decimal, Express, Forecast, HolderNumber, HolderTrade, PledgeStat, Repurchase, SecurityId,
     SecurityType, ShareFloat, TradeDate,
 };
+use qsuite_factor::{BoolVal, BuiltinField, MarketPanel};
 use std::collections::BTreeMap;
 
 fn stock_histories<T, K: Ord>(

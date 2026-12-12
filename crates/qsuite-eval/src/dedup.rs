@@ -7,7 +7,7 @@ use crate::{
     sim::{demean, groups},
 };
 use qsuite_core::TradeDate;
-use qsuite_factor::{FactorSpec, LoadedColumns};
+use qsuite_factor::FactorSpec;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -204,7 +204,7 @@ pub fn exact_rank_corr(
     })
 }
 
-impl EvalContext {
+impl EvalContext<'_> {
     pub fn avg_universe_size(&self) -> f64 {
         let window = self.sample_observation_range();
         let days = window.len();
@@ -232,7 +232,7 @@ impl EvalContext {
             config.end.unwrap_or(self.latest).to_string(),
             config.universe.to_string(),
             config.min_list_days,
-            self.mode,
+            self.mode(),
             fp_config.sample_days,
         ))
         .expect("serializable fingerprint config");
@@ -251,27 +251,9 @@ impl EvalContext {
         spec: &FactorSpec,
         config: &EvalConfig,
     ) -> Result<NeutralizedPanel, EvalError> {
-        self.extract_neutralized_panel_inner(spec, config, None)
-    }
-
-    pub fn extract_neutralized_panel_with_loaded(
-        &self,
-        spec: &FactorSpec,
-        config: &EvalConfig,
-        loaded: &LoadedColumns,
-    ) -> Result<NeutralizedPanel, EvalError> {
-        self.extract_neutralized_panel_inner(spec, config, Some(loaded))
-    }
-
-    fn extract_neutralized_panel_inner(
-        &self,
-        spec: &FactorSpec,
-        config: &EvalConfig,
-        loaded: Option<&LoadedColumns>,
-    ) -> Result<NeutralizedPanel, EvalError> {
         self.check_config(config)?;
         let (_, checked) = prepare_factor(spec, config)?;
-        let (values, _) = self.evaluate_factor_signal(&checked, loaded)?;
+        let (values, _) = self.evaluate_factor_signal(&checked)?;
         let sample = self.build_sample_from_factor_signal(&values, checked.warmup_days)?;
         drop(values);
         Ok(self.neutralized_panel_from_sample(sample))
@@ -304,7 +286,7 @@ impl EvalContext {
             .enumerate()
             .skip(sample.first)
         {
-            if self.mode != NeutralizeMode::None {
+            if self.mode() != NeutralizeMode::None {
                 let groups = groups(&obs);
                 demean(&mut obs.signal, &groups, &uncapped);
             }
@@ -336,17 +318,6 @@ impl EvalContext {
         Ok(self.fingerprint_from_panel(&panel, config, fp_config))
     }
 
-    pub fn extract_fingerprint_with_loaded(
-        &self,
-        spec: &FactorSpec,
-        config: &EvalConfig,
-        fp_config: &FingerprintConfig,
-        loaded: &LoadedColumns,
-    ) -> Result<FactorFingerprint, EvalError> {
-        let panel = self.extract_neutralized_panel_with_loaded(spec, config, loaded)?;
-        Ok(self.fingerprint_from_panel(&panel, config, fp_config))
-    }
-
     pub fn fingerprint_from_panel(
         &self,
         panel: &NeutralizedPanel,
@@ -365,7 +336,7 @@ impl EvalContext {
             start_date: config.start,
             end_date: config.end.unwrap_or(self.latest),
             universe: config.universe.to_string(),
-            neutralize: self.mode,
+            neutralize: self.mode(),
             sample_days: indices.len(),
             security_count: width,
             coverage_ratio: panel.coverage_ratio,
@@ -408,11 +379,9 @@ mod tests {
     fn neutralized_panel_from_signal_matches_factor_bit_for_bit() {
         let mut config = config();
         config.neutralize = Some(NeutralizeMode::Sector);
-        let ctx = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
         let spec = FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap();
-        let (report, signal) = ctx
-            .evaluate_with_loaded_and_signal(&spec, &config, &LoadedColumns::default())
-            .unwrap();
+        let (report, signal) = ctx.evaluate_with_signal(&spec, &config).unwrap();
         let actual = ctx
             .extract_neutralized_panel_from_signal(&signal, report.config.warmup_days, &config)
             .unwrap();
@@ -444,7 +413,7 @@ mod tests {
         let mut config = config();
         config.decay = 3;
         config.end = Some("2024-01-05".parse().unwrap());
-        let ctx = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
         let spec = FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap();
         let report = ctx.evaluate(&spec, &config).unwrap();
         let panel = ctx.extract_neutralized_panel(&spec, &config).unwrap();
@@ -458,7 +427,7 @@ mod tests {
     fn average_universe_size_counts_empty_mask_dates() {
         let mut config = config();
         config.decay = 3;
-        let ctx = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
         let spec = FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap();
         let report = ctx.evaluate(&spec, &config).unwrap();
         let panel = ctx.extract_neutralized_panel(&spec, &config).unwrap();
@@ -475,7 +444,7 @@ mod tests {
         let mut config = config();
         config.start = "2024-01-06".parse().unwrap();
         assert_eq!(
-            EvalContext::fingerprint_fixture(&config).avg_universe_size(),
+            EvalContext(&EvalContext::fingerprint_fixture(&config)).avg_universe_size(),
             0.0
         );
     }
@@ -496,7 +465,7 @@ mod tests {
     #[test]
     fn quantization_scatters_ties_and_zeroes_missing_or_degenerate_rows() {
         let config = config();
-        let ctx = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
         let panel = panel(
             5,
             vec![
@@ -527,7 +496,7 @@ mod tests {
     #[test]
     fn quantized_cosine_tracks_spearman_with_ties_and_missing_securities() {
         let config = config();
-        let ctx = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
         let fp_config = FingerprintConfig::default();
         let width = 257;
         let synthetic = |value: fn(usize, usize) -> usize, extra_missing: Option<usize>| {
@@ -588,7 +557,7 @@ mod tests {
     #[test]
     fn coarse_screen_uses_the_margin_and_either_low_coverage() {
         let config = config();
-        let ctx = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
         let fp_config = FingerprintConfig::default();
         assert_eq!(fp_config.sample_days, 60);
         assert_eq!(fp_config.coarse_margin, 0.10);
@@ -621,7 +590,7 @@ mod tests {
     #[test]
     fn coarse_screen_validates_shapes_and_handles_zero_width() {
         let config = config();
-        let ctx = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
         let fp_config = FingerprintConfig::default();
         let panel = panel(0, vec![vec![], vec![]]);
         let zero = ctx.fingerprint_from_panel(&panel, &config, &fp_config);
@@ -682,7 +651,7 @@ mod tests {
     #[test]
     fn both_stages_average_signed_daily_correlations() {
         let config = config();
-        let ctx = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
         let fp_config = FingerprintConfig::default();
         let rising = vec![(0, 0.0), (1, 1.0)];
         let falling = vec![(0, 1.0), (1, 0.0)];
@@ -707,7 +676,8 @@ mod tests {
     #[test]
     fn hash_tracks_fingerprint_scope_and_metadata_round_trips() {
         let config = config();
-        let mut ctx = EvalContext::fingerprint_fixture(&config);
+        let mut view = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&view);
         let fp_config = FingerprintConfig::default();
         let hash = ctx.fingerprint_config_hash(&config, &fp_config);
         let scope = br#"["2024-01-06","2024-01-04","2024-01-06","all-stock",60,"none",60]"#;
@@ -719,7 +689,7 @@ mod tests {
         changed.benchmark = Some(config.resolved_benchmark());
         assert_eq!(hash, ctx.fingerprint_config_hash(&changed, &fp_config));
         changed.benchmark = Some("000852.SH".parse().unwrap());
-        let alternate = EvalContext::fingerprint_fixture(&changed);
+        let alternate = EvalContext(&EvalContext::fingerprint_fixture(&changed));
         assert_ne!(
             hash,
             alternate.fingerprint_config_hash(&changed, &fp_config)
@@ -760,9 +730,10 @@ mod tests {
         changed_fp.sample_days = 1;
         assert_ne!(hash, ctx.fingerprint_config_hash(&config, &changed_fp));
         changed.neutralize = Some(NeutralizeMode::Market);
-        let market = EvalContext::fingerprint_fixture(&changed);
+        let market = EvalContext(&EvalContext::fingerprint_fixture(&changed));
         assert_ne!(hash, market.fingerprint_config_hash(&changed, &fp_config));
-        ctx.latest = "2024-01-07".parse().unwrap();
+        view.latest = "2024-01-07".parse().unwrap();
+        let ctx = EvalContext(&view);
         assert_ne!(hash, ctx.fingerprint_config_hash(&changed, &fp_config));
 
         let panel = panel(2, vec![vec![(0, 0.0), (1, 1.0)]]);
@@ -791,12 +762,12 @@ mod tests {
         ] {
             config.neutralize = Some(mode);
             config.decay = 0;
-            let without_decay = EvalContext::fingerprint_fixture(&config);
+            let without_decay = EvalContext(&EvalContext::fingerprint_fixture(&config));
             let baseline = without_decay
                 .extract_fingerprint(&spec, &config, &fp_config)
                 .unwrap();
             config.decay = 3;
-            let ctx = EvalContext::fingerprint_fixture(&config);
+            let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
             let panel = ctx.extract_neutralized_panel(&spec, &config).unwrap();
             assert_eq!(
                 panel.dates,

@@ -375,6 +375,28 @@ fn fingerprints_round_trip_update_and_filter() {
 }
 
 #[test]
+fn fingerprint_batch_rolls_back_if_a_later_shape_is_invalid() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let a = create_accepted(store, "first", "close");
+    let b = create_accepted(store, "second", "open");
+    let fp = fingerprint("batch");
+    let mut bad = fp.clone();
+    bad.data.pop();
+    assert!(
+        store
+            .upsert_fingerprints(&[(a.id, &fp), (b.id, &bad)])
+            .is_err()
+    );
+    assert!(
+        store
+            .list_accepted_fingerprints("batch")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn fingerprints_reject_shape_mismatches() {
     let fixture = Fixture::new();
     let s = &fixture.store;

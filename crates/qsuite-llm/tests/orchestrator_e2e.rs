@@ -220,7 +220,13 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     let store = FactorStore::new(tmp.0.join("factors.db"));
     let config = MineConfig::parse_toml(CONFIG).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let miner = MineOrchestrator::new(&data, &store, config.clone(), CONFIG.into(), stop.clone());
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        config.clone(),
+        CONFIG.into(),
+        stop.clone(),
+    );
     let (system, _) = miner.build_dry_run_prompt().unwrap();
     assert!(!store.path().exists());
 
@@ -311,7 +317,8 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
         assert_eq!(detail.evals.len(), 1);
     }
     let eval = config.eval.to_eval_config().unwrap();
-    let ctx = EvalContext::load(&data, &eval, 0).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(data.clone());
+    let ctx = EvalContext::load(&mut engine, &eval, 0).unwrap();
     let fp_hash = ctx.fingerprint_config_hash(&eval, &FingerprintConfig::default());
     assert_eq!(
         store.list_accepted_fingerprints(&fp_hash).unwrap()[0].0,
@@ -461,7 +468,13 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
 
     let mut changed = config;
     changed.budget.max_rounds += 1;
-    let other = MineOrchestrator::new(&data, &store, changed, CONFIG.into(), stop);
+    let mut other = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        changed,
+        CONFIG.into(),
+        stop,
+    );
     assert!(matches!(
         other.run(&MockProvider::new([]), Some(resumed.run_id), None),
         Err(LlmError::Config(_))
@@ -486,8 +499,8 @@ fn malformed_completion_is_persisted_before_error_and_resume_appends() {
     let data = DataStore::new(tmp.0.join("data"));
     let store = FactorStore::new(tmp.0.join("factors.db"));
     let config = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
-    let miner = MineOrchestrator::new(
-        &data,
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         MineConfig::parse_toml(&config).unwrap(),
         config,
@@ -561,8 +574,8 @@ fn sign_flip_and_replacement_update_the_active_library() {
             "[gate2_dedup]\nallow_replace = true\nreplace_min_fitness_gain = 0.0",
         );
     let config = MineConfig::parse_toml(&raw).unwrap();
-    let miner = MineOrchestrator::new(
-        &data,
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         config.clone(),
         raw,
@@ -600,7 +613,8 @@ fn sign_flip_and_replacement_update_the_active_library() {
         [json!({"candidate_index": 0, "outcome": {"kind": "accepted"}}),]
     );
     let eval = config.eval.to_eval_config().unwrap();
-    let ctx = EvalContext::load(&data, &eval, 0).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(data.clone());
+    let ctx = EvalContext::load(&mut engine, &eval, 0).unwrap();
     let hash = ctx.fingerprint_config_hash(&eval, &FingerprintConfig::default());
     let fingerprints = store.list_accepted_fingerprints(&hash).unwrap();
     assert_eq!(
@@ -617,8 +631,8 @@ fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
         let store = FactorStore::new(tmp.0.join(format!("factors_{index}.db")));
         let mut config = MineConfig::parse_toml(CONFIG).unwrap();
         config.budget.max_rounds = 1;
-        let miner = MineOrchestrator::new(
-            &data,
+        let mut miner = MineOrchestrator::new(
+            qsuite_data_engine::DataEngine::new(data.clone()),
             &store,
             config,
             CONFIG.into(),
@@ -650,7 +664,13 @@ fn resume_replays_all_completed_rounds_beyond_legacy_window() {
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 3");
     let config = MineConfig::parse_toml(&raw).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let miner = MineOrchestrator::new(&data, &store, config, raw, stop.clone());
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        config,
+        raw,
+        stop.clone(),
+    );
     let first = json!({"candidates": [candidate("[first", &[])]});
     let second = json!({"candidates": [candidate("[second", &[])]});
     let provider = MockProvider::new([first, second.clone()]);
@@ -688,8 +708,8 @@ fn gate2_syncs_factors_accepted_externally_mid_run() {
     let data = fixture(&tmp.0.join("data"));
     let store = FactorStore::new(tmp.0.join("factors.db"));
     let config = MineConfig::parse_toml(CONFIG).unwrap();
-    let miner = MineOrchestrator::new(
-        &data,
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
         &store,
         config.clone(),
         CONFIG.into(),
@@ -706,8 +726,8 @@ fn gate2_syncs_factors_accepted_externally_mid_run() {
             None,
             Some(&mut |round| {
                 if round.round_no == 1 {
-                    let peer = MineOrchestrator::new(
-                        &data,
+                    let mut peer = MineOrchestrator::new(
+                        qsuite_data_engine::DataEngine::new(data.clone()),
                         &store,
                         peer_config.clone(),
                         CONFIG.into(),
@@ -737,7 +757,13 @@ fn mining_runs_until_max_rounds_without_patience_early_stop() {
         CONFIG.replace("max_rounds = 2", "max_rounds = 3")
     );
     let config = MineConfig::parse_toml(&raw).unwrap();
-    let miner = MineOrchestrator::new(&data, &store, config, raw, Arc::new(AtomicBool::new(false)));
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        config,
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    );
     let provider = MockProvider::new([
         json!({"candidates": []}),
         json!({"candidates": []}),

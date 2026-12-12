@@ -10,12 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-pub(crate) fn at_upper(price: f64, limit: f64) -> bool {
-    price >= limit - 1e-9
-}
-pub(crate) fn at_lower(price: f64, limit: f64) -> bool {
-    price <= limit + 1e-9
-}
+#[cfg(test)]
+use qsuite_data_engine::quotes::{at_lower, at_upper, execution_quote};
 pub(crate) fn period_return(a: f64, b: f64) -> Option<f64> {
     if a <= 0.0 || !a.is_finite() || b <= 0.0 {
         return None;
@@ -49,19 +45,6 @@ pub(crate) struct Simulation {
     pub constraints: ConstraintStats,
     pub quantiles: [Vec<f64>; 5],
     pub ic: Vec<crate::IcPeriodRow>,
-}
-pub(crate) fn execution_quote(
-    mode: crate::ExecPriceMode,
-    trading: bool,
-    last: f64,
-    open: [f64; 3],
-    vwap: [f64; 3],
-) -> (f64, f64, f64) {
-    let [price, buy, sell] = match mode {
-        crate::ExecPriceMode::Open => open,
-        crate::ExecPriceMode::Vwap => vwap,
-    };
-    (if trading { price } else { last }, buy, sell)
 }
 pub(crate) type Groups = BTreeMap<u16, Vec<usize>>;
 pub(crate) fn groups(obs: &Observation<'_>) -> Groups {

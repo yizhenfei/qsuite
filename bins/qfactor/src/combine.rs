@@ -2,11 +2,13 @@ use super::{EvalOptions, Failure, report};
 use clap::Args;
 use qsuite_combine::{
     CombineConfig, CombineError, CombineInputFactor, FeatureImportanceRow, FeaturePreprocess,
-    FoldModelSnapshot, LabelMode, StoredModelArtifact, WindowMode, predict_combo_signals,
+    FoldModelSnapshot, LabelMode, StoredModelArtifact, WindowMode, predict_on_view,
     run_combine_with_library,
 };
+use qsuite_data_engine::DataEngine;
 use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport};
 use qsuite_factor::FactorSpec;
+use qsuite_factor::{FieldSet, check_factor};
 use qsuite_factor_store::{
     CreateLgbmFactorInput, FactorKind, FactorRecord, FactorStatus, FactorStore, LgbmFactorSpec,
     LgbmInputFactorSnapshot, ListFactorsQuery, validate_factor_name,
@@ -16,7 +18,6 @@ use qsuite_storage::{
     StorageLayout,
     fs::{atomic_write_bytes, ensure_dir},
 };
-use qsuite_store::DataStore;
 use report::Align::{Left, Right};
 use sha2::{Digest, Sha256};
 use std::{
@@ -140,7 +141,7 @@ impl From<CombineError> for Failure {
 pub(super) fn execute(
     args: CombineArgs,
     store: &FactorStore,
-    market: &DataStore,
+    market: &mut DataEngine,
     layout: &StorageLayout,
     library_path: Option<&Path>,
     out: &mut dyn Write,
@@ -390,9 +391,7 @@ fn feature_importance(out: &mut dyn Write, values: &[FeatureImportanceRow]) -> i
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate(
-    market: &DataStore,
     layout: &StorageLayout,
     library_path: Option<&Path>,
     context: &EvalContext,
@@ -438,25 +437,12 @@ pub(super) fn evaluate(
             })
         })
         .collect::<Result<Vec<_>, Failure>>()?;
-    let factor_specs = spec
-        .input_factors
-        .iter()
-        .map(|snapshot| FactorSpec::parse_toml(&snapshot.expr_toml))
-        .collect::<Result<Vec<_>, _>>()?;
+    let checked = inputs(spec)?;
     let dates = context.obs_dates();
-    let end = *dates
-        .last()
-        .ok_or_else(|| Failure(2, "no observation dates".into()))?;
-    let start = dates.get(1).copied().unwrap_or(end);
-    let signals = predict_combo_signals(
-        market,
-        start,
-        end,
-        &config.universe,
-        config.benchmark,
-        config.min_list_days,
+    let signals = predict_on_view(
+        context.0,
         spec.combine_config.preprocess,
-        &factor_specs,
+        &checked,
         &models,
         library_path,
     )?;
@@ -485,4 +471,13 @@ pub(super) fn warmup_days(spec: &LgbmFactorSpec) -> usize {
         .map(|factor| factor.warmup_days)
         .max()
         .unwrap_or(0)
+}
+fn inputs(spec: &LgbmFactorSpec) -> Result<Vec<qsuite_factor::CheckedFactor>, Failure> {
+    spec.input_factors
+        .iter()
+        .map(|s| Ok(check_factor(&FactorSpec::parse_toml(&s.expr_toml)?)?))
+        .collect()
+}
+pub(super) fn fields(spec: &LgbmFactorSpec) -> Result<FieldSet, Failure> {
+    Ok(FieldSet::from_batch(&inputs(spec)?))
 }
