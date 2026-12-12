@@ -370,7 +370,8 @@ export default function JobsView({ status, pending, openMaintenance, notify, ref
       {selected && <JobDrawer key={selected.id} initialJob={selected} onClose={() => setSelected(undefined)} />}
       {creating && <NewJobModal onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
-        selectFilter(job.status === 'queued' ? 'queued' : 'running');
+        const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;
+        selectFilter(slotsFull ? 'queued' : 'running');
         refresh();
         notify(`已提交任务 #${job.id}`);
       }} />}
