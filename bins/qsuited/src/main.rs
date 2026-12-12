@@ -12,7 +12,6 @@ use std::net::SocketAddr;
 use std::{
     error::Error,
     fs::{self, File, OpenOptions},
-    future::IntoFuture as _,
     io,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -107,7 +106,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     })
     .await??;
     let (shutdown, receiver) = watch::channel(false);
-    let mut server_shutdown = receiver.clone();
+    let (http_shutdown, mut server_shutdown) = watch::channel(false);
     let mut scheduler = tokio::spawn({
         let manager = manager.clone();
         let receiver = receiver.clone();
@@ -121,16 +120,20 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let mut maintenance = tokio::spawn(maintenance.run(receiver));
 
     tracing::info!(%address, "qsuited listening on {address}");
-    let server = axum::serve(
-        listener,
-        build_router_with_auth(manager.clone(), web_dir, auth)
-            .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = server_shutdown.wait_for(|stopping| *stopping).await;
-    })
-    .into_future();
-    tokio::pin!(server);
+    let mut server = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            axum::serve(
+                listener,
+                build_router_with_auth(manager, web_dir, auth)
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = server_shutdown.wait_for(|stopping| *stopping).await;
+            })
+            .await
+        }
+    });
 
     let mut server_result = None;
     let mut scheduler_result = None;
@@ -143,11 +146,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         result = signal => signal_result = result,
     }
     shutdown.send_replace(true);
-    tracing::info!(%address, "daemon shutting down");
-    let server_result = match server_result {
-        Some(result) => result,
-        None => server.await,
-    };
+    tracing::info!(%address, "daemon draining background workers before shutdown");
     let scheduler_result = match scheduler_result {
         Some(result) => result,
         None => scheduler.await,
@@ -157,11 +156,17 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         Some(result) => result,
         None => maintenance.await,
     };
+    http_shutdown.send_replace(true);
+    tracing::info!(%address, "daemon shutting down HTTP server");
+    let server_result = match server_result {
+        Some(result) => result,
+        None => server.await,
+    };
     tokio::task::spawn_blocking(move || drop(manager)).await?;
     pricing_result?;
     maintenance_result??;
     signal_result?;
-    server_result?;
+    server_result??;
     scheduler_result??;
     Ok(())
 }
