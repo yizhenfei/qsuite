@@ -22,8 +22,6 @@ pub struct Args {
     bind: Option<SocketAddr>,
     #[arg(long)]
     web_dir: Option<PathBuf>,
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    max_concurrent: Option<u32>,
 }
 
 pub struct Config {
@@ -40,11 +38,6 @@ impl Config {
         let mut jobs = JobsConfig::new(layout);
         jobs.storage = file.storage;
         jobs.qworker_bin = file.binaries.qworker.unwrap_or(jobs.qworker_bin);
-        jobs.max_concurrent_jobs = args
-            .max_concurrent
-            .map(|jobs| jobs as usize)
-            .or(file.scheduler.max_concurrent_jobs)
-            .unwrap_or(jobs.max_concurrent_jobs);
         jobs.cancel_grace_secs = file
             .scheduler
             .cancel_grace_secs
@@ -58,14 +51,6 @@ impl Config {
             .retry_backoff_secs
             .unwrap_or(jobs.retry_backoff_secs);
         jobs.seed_defaults = file.scheduler.seed_defaults.unwrap_or(jobs.seed_defaults);
-        if let Some(raw) = file.scheduler.usd_to_cny.as_deref() {
-            jobs.usd_to_cny = JobsConfig::parse_usd_to_cny(raw).map_err(|message| {
-                StorageError::InvalidConfig {
-                    path: jobs.layout.config_path.clone().unwrap_or_default(),
-                    location: format!(": {message}"),
-                }
-            })?;
-        }
 
         Ok(Self {
             auth: file.auth,
@@ -121,13 +106,10 @@ mod tests {
             "127.0.0.1:7777",
             "--web-dir",
             "web-override",
-            "--max-concurrent",
-            "3",
         ]))
         .unwrap();
         assert_eq!(overridden.bind.to_string(), "127.0.0.1:7777");
         assert_eq!(overridden.web_dir, PathBuf::from("web-override"));
-        assert_eq!(overridden.jobs.max_concurrent_jobs, 3);
     }
 
     #[test]

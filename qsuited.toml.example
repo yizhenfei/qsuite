@@ -22,12 +22,11 @@ qworker = "/usr/local/bin/qworker"
 # bedrock = "ABSK..."
 
 [scheduler]
-max_concurrent_jobs = 5
+# 最大挖掘并发数与 USD->CNY 汇率已在 Web「维护任务 -> 全站配置」中实时管理
 cancel_grace_secs = 15
 shutdown_grace_secs = 300
 retry_backoff_secs = [30, 60, 120, 300, 600]
 seed_defaults = true
-# usd_to_cny = "6.68"
 
 [storage]
 sqlite_busy_timeout_ms = 10000

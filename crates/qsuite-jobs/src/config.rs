@@ -2,7 +2,6 @@ use qsuite_storage::{StorageLayout, StorageSettings};
 use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::str::FromStr;
 
 pub const DEFAULT_USD_TO_CNY: Decimal = Decimal::from_parts(668, 0, 0, false, 2);
 
@@ -38,14 +37,5 @@ impl JobsConfig {
             seed_defaults: true,
             usd_to_cny: DEFAULT_USD_TO_CNY,
         }
-    }
-
-    pub fn parse_usd_to_cny(raw: &str) -> Result<Decimal, String> {
-        let rate = Decimal::from_str(raw.trim())
-            .map_err(|_| format!("invalid scheduler.usd_to_cny {raw:?}"))?;
-        if rate <= Decimal::ZERO {
-            return Err("scheduler.usd_to_cny must be positive".into());
-        }
-        Ok(rate)
     }
 }
