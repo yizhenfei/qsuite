@@ -664,6 +664,7 @@ fn system_prompt_lists_supported_fields_functions_and_limits() {
     }
     assert!(filtered.contains("max_ast_nodes = 21, max_ast_depth = 7, max_params = 4"));
     assert!(filtered.contains("automatically probes multiple horizons ([5, 20, 60, 120, 250])"));
+    assert!(filtered.contains("Do not farm conditional templates via lag/mask enumeration"));
     assert!(filtered.contains(
         r#"{"candidates": [{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}]}"#
     ));
