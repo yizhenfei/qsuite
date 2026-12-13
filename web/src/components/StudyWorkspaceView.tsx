@@ -175,7 +175,7 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
                 setExpandedPhase(leaf ? null : kind);
                 onSubviewChange(target);
               }}>
-              {label}{active && seq === current.seq && <span className="dot blue" />}
+              {label}
               {locked ? <Lock /> : !leaf && <span aria-hidden="true" className="muted">{expanded ? '▾' : '▸'}</span>}
             </button>
             {expanded && views.map(([key, title]) => <button className="phase-child" key={key}
