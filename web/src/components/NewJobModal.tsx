@@ -6,15 +6,18 @@ import {
 } from './JobConfigForm';
 import type { ConfigMode, MiningFormState } from './JobConfigForm';
 import { ModelOptions } from './LlmOptions';
-import type { Job } from '../api/types';
+import { phaseSeq } from './study';
+import type { Job, StudyRecord } from '../api/types';
 import { DEFAULT_USD_TO_CNY, Dialog, ErrorText, cnyToUsd, decimalInput, errorMessage, isUsd, useQuery } from './ui';
 import { loadMiningSettings } from './miningSettings';
 
 export default function NewJobModal({
+  study,
   usdToCny = DEFAULT_USD_TO_CNY,
   onClose,
   onCreated,
 }: {
+  study: StudyRecord;
   usdToCny?: string;
   onClose: () => void;
   onCreated: (job: Job) => void;
@@ -47,7 +50,13 @@ export default function NewJobModal({
   const minutes = customMinutes ?? settings.data.minutes;
   const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
   const defaults = jobDefaults(config, selectedModel);
-  const form = { ...defaults, ...overrides };
+  const miningSeq = phaseSeq(study, 'factor_mining');
+  const mining = (miningSeq ? study.segments.find((s) => s.seq === miningSeq) : undefined) ?? study.segments[0];
+  const form = {
+    ...defaults, ...overrides,
+    startDate: mining.start_date, endDate: mining.end_date ?? '', universe: study.universe,
+    neutralize: study.neutralize, execPrice: study.exec_price, minListDays: String(study.min_list_days),
+  };
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
   const usdModel = currency ? isUsd(currency) : false;
@@ -67,13 +76,7 @@ export default function NewJobModal({
   }
 
   function patchForm<K extends keyof MiningFormState>(key: K, value: MiningFormState[K]) {
-    setOverrides((current) => {
-      const next = { ...current, [key]: value };
-      if (key === 'universe' && value === 'all-etf' && (form.neutralize === 'sector' || form.neutralize === 'industry')) {
-        next.neutralize = 'market';
-      }
-      return next;
-    });
+    setOverrides((current) => ({ ...current, [key]: value }));
   }
 
   function switchMode(next: ConfigMode) {
@@ -124,6 +127,7 @@ export default function NewJobModal({
         ? (usdModel ? cnyToUsd(total.trim(), usdToCny, 4) : total.trim())
         : undefined;
       const job = await api.submitJob({
+        study_id: study.id,
         title: title.trim() || selectedModel.display_name,
         model_id: selectedModel.id,
         config_toml: configToml,
@@ -195,7 +199,7 @@ export default function NewJobModal({
             </label>
           </div>
 
-          <MiningConfigBody
+          <MiningConfigBody study={study}
             mode={mode}
             onModeChange={switchMode}
             form={form}

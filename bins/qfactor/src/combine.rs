@@ -10,8 +10,8 @@ use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport};
 use qsuite_factor::FactorSpec;
 use qsuite_factor::{FieldSet, check_factor};
 use qsuite_factor_store::{
-    CreateLgbmFactorInput, FactorKind, FactorRecord, FactorStatus, FactorStore, LgbmFactorSpec,
-    LgbmInputFactorSnapshot, ListFactorsQuery, validate_factor_name,
+    CreateLgbmFactorInput, FactorKind, FactorRecord, FactorStatus, FactorStore, FactorStoreError,
+    LgbmFactorSpec, LgbmInputFactorSnapshot, ListFactorsQuery, PhaseKind, validate_factor_name,
 };
 use qsuite_lgbm::{LgbmError, Objective, TrainParams};
 use qsuite_storage::{
@@ -29,7 +29,7 @@ use std::{
 
 #[derive(Args)]
 pub(super) struct CombineArgs {
-    #[arg(required_unless_present_any = ["status", "all"], conflicts_with_all = ["status", "all"])]
+    #[arg(conflicts_with_all = ["status", "all"])]
     targets: Vec<String>,
     #[arg(long, conflicts_with = "all")]
     status: Option<FactorStatus>,
@@ -139,7 +139,8 @@ impl From<CombineError> for Failure {
 }
 
 pub(super) fn execute(
-    args: CombineArgs,
+    mut args: CombineArgs,
+    target_study: Option<&str>,
     store: &FactorStore,
     market: &mut DataEngine,
     layout: &StorageLayout,
@@ -151,11 +152,33 @@ pub(super) fn execute(
     {
         validate_factor_name(name)?;
     }
+    let study = match store.resolve_study(target_study) {
+        Ok(s) => Some(s),
+        Err(FactorStoreError::StudyNotFound(_)) if args.no_save && target_study.is_none() => None,
+        Err(e) => return Err(e.into()),
+    };
+    let phase = PhaseKind::FactorCombine;
+    if !args.no_save && !study.as_ref().unwrap().is_phase_active(phase) {
+        return Err(FactorStoreError::StudyBoundaryViolation(
+            "factor_combine phase is not active".into(),
+        )
+        .into());
+    }
+    let seq = study.as_ref().and_then(|s| s.phase_segment_seq(phase));
+    let scope = args.eval.resolve(study.as_ref(), seq, Vec::new())?;
+    let study_id = scope.study_id;
+    if args.targets.is_empty() && args.status.is_none() && !args.all {
+        if study.is_none() {
+            return Err(Failure(1, "provide targets, --status or --all".into()));
+        }
+        args.status = Some(FactorStatus::Accepted);
+    }
     let config = args.config();
     config.validate()?;
     let factors = if args.targets.is_empty() {
         store
             .list_factors(&ListFactorsQuery {
+                study_id,
                 status: args.status,
                 kind: Some(FactorKind::Expr),
                 limit: usize::MAX,
@@ -167,7 +190,7 @@ pub(super) fn execute(
     } else {
         args.targets
             .iter()
-            .map(|target| store.get_factor(target))
+            .map(|target| store.get_factor_in_study(study_id, target))
             .collect::<Result<Vec<_>, _>>()?
     };
     let mut seen = HashSet::new();
@@ -204,13 +227,7 @@ pub(super) fn execute(
             "at least two distinct input factors are required".into(),
         ));
     }
-    let result = run_combine_with_library(
-        market,
-        &inputs,
-        &args.eval.config(Vec::new()),
-        &config,
-        library_path,
-    )?;
+    let result = run_combine_with_library(market, &inputs, &scope.config, &config, library_path)?;
     if !args.no_save {
         let parent_ids: Vec<_> = factors.iter().map(|factor| factor.id).collect();
         let input_factors: Vec<_> = result
@@ -265,15 +282,18 @@ pub(super) fn execute(
             })
             .collect::<Result<Vec<_>, Failure>>();
         let saved = model_artifacts.and_then(|model_artifacts| {
-            Ok(store.create_lgbm_factor(CreateLgbmFactorInput {
-                name: args.name.as_deref(),
-                description: args.desc.as_deref(),
-                parent_ids: &parent_ids,
-                train_min_list_days: args.eval.min_list_days,
-                input_factors: &input_factors,
-                model_artifacts: &model_artifacts,
-                report: &result,
-            })?)
+            Ok(store.create_lgbm_factor_in_study(
+                study_id.unwrap(),
+                CreateLgbmFactorInput {
+                    name: args.name.as_deref(),
+                    description: args.desc.as_deref(),
+                    parent_ids: &parent_ids,
+                    train_min_list_days: scope.config.min_list_days,
+                    input_factors: &input_factors,
+                    model_artifacts: &model_artifacts,
+                    report: &result,
+                },
+            )?)
         });
         if saved.is_err() {
             for path in written {

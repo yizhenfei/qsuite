@@ -264,3 +264,31 @@ impl Worker {
         );
     }
 }
+
+pub fn seed_study(
+    store: &qsuite_factor_store::FactorStore,
+    name: &str,
+) -> qsuite_factor_store::StudyRecord {
+    use qsuite_factor_store::*;
+    store
+        .create_study(CreateStudyInput {
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "none",
+            exec_price: "open",
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "Mining".into(),
+                start_date: "2024-01-05".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+        })
+        .unwrap()
+}

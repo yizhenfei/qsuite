@@ -148,7 +148,10 @@ fn both_stores_can_write_after_initializing_in_either_order() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("db/qsuite.db");
         let factors = FactorStore::new(&path);
-        let create_price = || create_factor(&factors, "price", "[steps]\noutput = 'close'", &[]);
+        let create_price = || {
+            seed_study(&factors, "default");
+            create_factor(&factors, "price", "[steps]\noutput = 'close'", &[])
+        };
         let price_id = factors_first.then(create_price);
         let backtests = BacktestStore::open(&path).unwrap();
         assert!(backtests.list_runs(None).unwrap().is_empty());
@@ -216,6 +219,7 @@ fn concurrent_readers_and_stores_share_one_database() {
     let path = layout.db_path();
     let jobs = JobManager::new(JobsConfig::new(layout)).unwrap();
     let backtests = BacktestStore::open(&path).unwrap();
+    seed_study(&FactorStore::new(&path), "default");
     let mut factor_process = Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "tests::factor_writer_subprocess"])
         .env(FACTOR_PROCESS_DB, &path)
@@ -258,6 +262,7 @@ fn concurrent_readers_and_stores_share_one_database() {
                     let title = format!("job {worker}/{index}");
                     let job = jobs
                         .submit_mining_job(SubmitMiningJobRequest {
+                            study_id: None,
                             title: Some(title.clone()),
                             config_toml: Some("[llm]".into()),
                             config_path: None,
@@ -425,15 +430,59 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 2 WHERE namespace = 'backtest'",
+        "UPDATE schema_migrations SET version = 3 WHERE namespace = 'backtest' AND version = 2",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 2,
-            supported: 1
+            found: 3,
+            supported: 2
         })
     ));
+}
+
+fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
+    use qsuite_factor_store::*;
+    store
+        .create_study(CreateStudyInput {
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "none",
+            exec_price: "open",
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "Mining".into(),
+                start_date: "2024-01-05".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+        })
+        .unwrap()
+}
+
+#[test]
+fn study_runs_respect_segment_and_limit() {
+    let store = BacktestStore::open(":memory:").unwrap();
+    let data = result();
+    let save = |study, seq| {
+        store
+            .save_run_in_study(Some(study), Some(seq), None, "test", &data)
+            .unwrap()
+    };
+    let first = save(1, 1);
+    let last = save(1, 2);
+    save(2, 1);
+    let unbound = store.save_run(None, "test", &data).unwrap();
+    assert_eq!((unbound.study_id, unbound.segment_seq), (None, None));
+    assert_eq!((first.study_id, first.segment_seq), (Some(1), Some(1)));
+    assert_eq!(store.list_runs_in_study(1, Some(1), None).unwrap(), [first]);
+    assert_eq!(store.list_runs_in_study(1, None, Some(1)).unwrap(), [last]);
 }

@@ -27,6 +27,8 @@ export type FactorSort =
 export type FactorSortOrder = 'asc' | 'desc';
 
 export interface FactorQuery {
+  study_id?: number;
+  segment_seq?: number;
   status?: FactorStatus;
   kind?: FactorKind;
   source?: FactorSource;
@@ -117,6 +119,7 @@ export interface FactorEvalWithDetail extends FactorEvalSummary {
 }
 
 export interface FactorListItem {
+  segment_evals?: FactorSegmentEval[];
   factor: FactorRecord;
   eval: FactorEvalSummary | null;
 }
@@ -184,6 +187,7 @@ export interface LgbmFactorSpec {
 }
 
 export interface FactorFullDetail {
+  segment_evals?: FactorSegmentEval[];
   factor: FactorRecord;
   parents: RelatedFactorSummary[];
   children: RelatedFactorSummary[];
@@ -241,6 +245,7 @@ export interface CostPolicy {
 export type UpdateCostPolicyInput = Pick<CostPolicy, 'window_secs'> & Partial<Omit<CostPolicy, 'window_secs'>>;
 
 export interface SubmitJobInput {
+  study_id?: number;
   title: string;
   model_id: number;
   config_toml: string;
@@ -249,6 +254,7 @@ export interface SubmitJobInput {
 }
 
 export interface Job extends CostPolicy {
+  study_id?: number | null;
   id: number;
   model_id: number;
   pricing_model: string;
@@ -494,4 +500,104 @@ export interface MaintenanceEvent {
   resolution_note: string | null;
   created_at: string;
   resolved_at: string | null;
+}
+
+export type StudyStatus = 'active' | 'completed' | 'voided';
+export type PhaseKind = 'factor_mining' | 'factor_combine' | 'strategy_backtest' | 'holdout_audit';
+
+export interface StudyTemplateSegment {
+  seq: number;
+  name: string;
+}
+
+export interface StudyPhaseBinding {
+  phase_kind: PhaseKind;
+  segment_seq: number;
+}
+
+export interface StudyTemplate {
+  id: number;
+  key: string;
+  name: string;
+  description: string;
+  is_default: boolean;
+  segments: StudyTemplateSegment[];
+  phases: StudyPhaseBinding[];
+}
+
+export interface StudySegmentInput {
+  name: string;
+  start_date: string;
+  end_date?: string | null;
+}
+
+export interface StudySegment extends StudySegmentInput {
+  seq: number;
+  end_date: string | null;
+  unlocked_at: string | null;
+}
+
+export interface StudyRecord {
+  id: number;
+  name: string;
+  description: string;
+  universe: string;
+  benchmark: string;
+  min_list_days: number;
+  neutralize: string;
+  exec_price: string;
+  current_segment_seq: number;
+  status: StudyStatus;
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+  segments: StudySegment[];
+  phases: StudyPhaseBinding[];
+}
+
+export interface StudyListItem {
+  study: StudyRecord;
+  accepted_expr_count: number;
+  total_factor_count: number;
+}
+
+export interface StudyPage {
+  items: StudyListItem[];
+  total: number;
+  universes: string[];
+  status_counts: Record<StudyStatus | 'total', number>;
+}
+
+export interface AdvanceWarning {
+  code: string;
+  message: string;
+}
+
+export interface StudyDetail extends StudyListItem {
+  advance_warnings: AdvanceWarning[];
+  is_draft: boolean;
+  job_counts: Record<JobStatus, number>;
+}
+
+export interface CreateStudyInput {
+  name: string;
+  description?: string;
+  universe: string;
+  benchmark?: string;
+  min_list_days?: number;
+  neutralize: string;
+  exec_price?: string;
+  segments: StudySegmentInput[];
+  phases: StudyPhaseBinding[];
+  set_default?: boolean;
+}
+
+export interface UpdateStudyInput extends Partial<Omit<CreateStudyInput, 'set_default'>> {
+  status?: StudyStatus;
+}
+
+export interface FactorSegmentEval {
+  segment_seq: number;
+  segment_name: string;
+  eval: FactorEvalSummary;
 }

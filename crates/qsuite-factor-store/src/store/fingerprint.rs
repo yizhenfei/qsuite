@@ -63,6 +63,16 @@ impl FactorStore {
         &self,
         fp_config_hash: &str,
     ) -> Result<Vec<(i64, FactorFingerprint)>> {
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(Vec::new());
+        };
+        self.list_accepted_fingerprints_in_study(study_id, fp_config_hash)
+    }
+    pub fn list_accepted_fingerprints_in_study(
+        &self,
+        study_id: i64,
+        fp_config_hash: &str,
+    ) -> Result<Vec<(i64, FactorFingerprint)>> {
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
@@ -70,10 +80,10 @@ impl FactorStore {
         let mut stmt = tx.prepare(
             "SELECT fp.* FROM factor_fingerprints fp
             JOIN factors f ON f.id = fp.factor_id
-            WHERE f.status = 'accepted' AND fp.fp_config_hash = ?1
+            JOIN study_factors sf ON sf.factor_id=f.id WHERE sf.study_id=?2 AND f.kind='expr' AND sf.status = 'accepted' AND fp.fp_config_hash = ?1
             ORDER BY f.id ASC",
         )?;
-        let mut rows = stmt.query([fp_config_hash])?;
+        let mut rows = stmt.query(params![fp_config_hash, study_id])?;
         let mut fingerprints = Vec::new();
         while let Some(row) = rows.next()? {
             fingerprints.push((row.get("factor_id")?, read_fingerprint(row)?));
@@ -83,6 +93,19 @@ impl FactorStore {
 
     pub fn visit_accepted_fingerprints(
         &self,
+        fp_config_hash: &str,
+        dimensions: (usize, usize),
+        ids: &[i64],
+        visit: impl FnMut(i64, FactorFingerprint),
+    ) -> Result<()> {
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(());
+        };
+        self.visit_accepted_fingerprints_in_study(study_id, fp_config_hash, dimensions, ids, visit)
+    }
+    pub fn visit_accepted_fingerprints_in_study(
+        &self,
+        study_id: i64,
         fp_config_hash: &str,
         (security_count, sample_days): (usize, usize),
         ids: &[i64],
@@ -105,7 +128,7 @@ impl FactorStore {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut stmt = tx.prepare(&format!(
                 "SELECT fp.* FROM factor_fingerprints fp JOIN factors f ON f.id=fp.factor_id
-                 WHERE f.status='accepted' AND fp.fp_config_hash=? AND fp.security_count=?
+                 JOIN study_factors sf ON sf.factor_id=f.id WHERE sf.study_id={study_id} AND f.kind='expr' AND sf.status='accepted' AND fp.fp_config_hash=? AND fp.security_count=?
                  AND fp.sample_days=? AND fp.factor_id IN ({placeholders})
                  ORDER BY fp.factor_id"
             ))?;
@@ -127,36 +150,59 @@ impl FactorStore {
         &self,
         fp_config_hash: &str,
     ) -> Result<Vec<FactorRecord>> {
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(Vec::new());
+        };
+        self.list_missing_fingerprint_factors_in_study(study_id, fp_config_hash)
+    }
+    pub fn list_missing_fingerprint_factors_in_study(
+        &self,
+        study_id: i64,
+        fp_config_hash: &str,
+    ) -> Result<Vec<FactorRecord>> {
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
         let tx = conn.transaction()?;
         let mut stmt = tx.prepare(
             "SELECT f.id FROM factors f
-             WHERE f.status = 'accepted' AND NOT EXISTS (
+             JOIN study_factors sf ON sf.factor_id=f.id WHERE sf.study_id=?2 AND f.kind='expr' AND sf.status = 'accepted' AND NOT EXISTS (
                  SELECT 1 FROM factor_fingerprints fp
                  WHERE fp.factor_id = f.id AND fp.fp_config_hash = ?1
              )
              ORDER BY f.id ASC",
         )?;
-        stmt.query_map([fp_config_hash], |row| row.get(0))?
-            .map(|id| record(&tx, id?))
+        stmt.query_map(params![fp_config_hash, study_id], |row| row.get(0))?
+            .map(|id| record(&tx, study_id, id?))
             .collect()
     }
 
     pub fn find_factor_by_hash(&self, expr_hash: &str) -> Result<Option<FactorRecord>> {
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(None);
+        };
+        self.find_factor_by_hash_in_study(study_id, expr_hash)
+    }
+    pub fn find_factor_by_hash_in_study(
+        &self,
+        study_id: i64,
+        expr_hash: &str,
+    ) -> Result<Option<FactorRecord>> {
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(None);
         };
         let tx = conn.transaction()?;
         let id = tx
             .query_row(
-                "SELECT id FROM factors WHERE expr_hash = ?1",
-                [expr_hash],
+                "SELECT id
+             FROM factors f
+             JOIN study_factors sf ON sf.factor_id=f.id
+             WHERE expr_hash=?1 AND sf.study_id=?2",
+                params![expr_hash, study_id],
                 |r| r.get(0),
             )
             .optional()?;
-        id.map(|id| record(&tx, id)).transpose()
+        id.map(|id| record(&tx, study_id, id)).transpose()
     }
 }
 

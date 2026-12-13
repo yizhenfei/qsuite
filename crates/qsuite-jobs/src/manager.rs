@@ -6,6 +6,7 @@ use crate::{
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
+use qsuite_factor_store::{FactorStore, FactorStoreError, PhaseKind, StudyRecord};
 use qsuite_llm::{
     CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
     probe_codex_login_status,
@@ -14,6 +15,7 @@ use qsuite_pricing::{
     ModelPriceSchedule, PricingError, checked_calculate_cost, fetch_url_text,
     parse_pricing_with_known_models, select_rates,
 };
+use qsuite_storage::sqlite::SqliteConfig;
 use qsuite_storage::{StorageLayout, StorageSettings};
 use qsuite_store::DataStore;
 use rust_decimal::Decimal;
@@ -221,6 +223,9 @@ impl JobManager {
         {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
+        FactorStore::with_config(cfg.layout.db_path(), &SqliteConfig::from(&cfg.storage))
+            .list_study_templates()
+            .map_err(|error| JobsError::Invalid(error.to_string()))?;
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
         let efforts = store
             .jobs_missing_effort()?
@@ -363,6 +368,17 @@ impl JobManager {
             .usd_to_cny
     }
 
+    pub fn get_mining_defaults(&self) -> Result<crate::MiningDefaults> {
+        self.store().mining_defaults()
+    }
+
+    pub fn update_mining_defaults(
+        &self,
+        input: crate::MiningDefaults,
+    ) -> Result<crate::MiningDefaults> {
+        self.store().set_mining_defaults(input)
+    }
+
     pub fn site_settings(&self) -> SiteSettings {
         let current = self
             .inner
@@ -438,6 +454,27 @@ impl JobManager {
         })
     }
 
+    fn mining_study(&self, id: Option<i64>) -> Result<Option<StudyRecord>> {
+        let store = FactorStore::with_config(
+            self.layout().db_path(),
+            &SqliteConfig::from(&self.inner.cfg.storage),
+        );
+        let target = id.map(|id| id.to_string());
+        match store.resolve_study(target.as_deref()) {
+            Ok(study) if !study.is_phase_active(PhaseKind::FactorMining) => {
+                Err(JobsError::Conflict(format!(
+                    "factor_mining is not active in study {}",
+                    study.name
+                )))
+            }
+            Ok(study) => Ok(Some(study)),
+            Err(FactorStoreError::StudyNotFound(_)) if id.is_none() => Ok(None),
+            Err(FactorStoreError::StudyNotFound(_)) => Err(JobsError::NotFound("study")),
+            Err(FactorStoreError::StudyBoundaryViolation(msg)) => Err(JobsError::Conflict(msg)),
+            Err(error) => Err(JobsError::Invalid(error.to_string())),
+        }
+    }
+
     pub fn submit_mining_job(&self, req: SubmitMiningJobRequest) -> Result<Job> {
         let window = req.cost_policy.window_secs;
         self.submit_mining_job_with_window(req, Some(window))
@@ -448,7 +485,7 @@ impl JobManager {
         mut req: SubmitMiningJobRequest,
         window: Option<u64>,
     ) -> Result<Job> {
-        let defaults = self.store().mining_defaults()?;
+        let defaults = self.get_mining_defaults()?;
         req.cost_policy.window_secs = window.unwrap_or(defaults.window_secs);
         let policy = &req.cost_policy;
         if policy.max_total_output_tokens == Some(0) {
@@ -524,6 +561,26 @@ impl JobManager {
             );
         }
         defaults.fill_missing(&mut config)?;
+        if let Some(study) = self.mining_study(req.study_id)? {
+            req.study_id = Some(study.id);
+            let segment = study.current_segment().expect("validated current segment");
+            let eval = config
+                .entry("eval")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| JobsError::Invalid("eval must be a table".into()))?;
+            eval.insert("start_date".into(), segment.start_date.clone().into());
+            if let Some(end) = &segment.end_date {
+                eval.insert("end_date".into(), end.clone().into());
+            } else {
+                eval.remove("end_date");
+            }
+            eval.insert("universe".into(), study.universe.into());
+            eval.insert("benchmark".into(), study.benchmark.into());
+            eval.insert("min_list_days".into(), study.min_list_days.into());
+            eval.insert("neutralize".into(), study.neutralize.into());
+            eval.insert("exec_price".into(), study.exec_price.into());
+        }
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
         qsuite_llm::MineConfig::deserialize_toml(&snapshot)
@@ -535,6 +592,35 @@ impl JobManager {
             .submit(self.layout(), &req, &snapshot, effort)?;
         self.inner.wake.notify_one();
         Ok(job)
+    }
+
+    pub fn list_jobs_in_study(
+        &self,
+        study_id: Option<i64>,
+        status: Option<crate::JobStatusFilter>,
+        sort: crate::JobSortField,
+        order: Option<crate::JobSortOrder>,
+        limit: u32,
+        offset: u64,
+    ) -> Result<Vec<Job>> {
+        self.store().list_jobs_in_study(
+            study_id,
+            status,
+            sort,
+            order,
+            self.usd_to_cny(),
+            (limit, offset),
+        )
+    }
+
+    pub fn job_counts_in_study(&self, study_id: Option<i64>) -> Result<BTreeMap<JobStatus, u64>> {
+        self.store().job_counts_in_study(study_id)
+    }
+
+    pub fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {
+        let jobs = self.store().cancel_study_jobs(study_id)?;
+        self.inner.cancellation.send_replace(());
+        Ok(jobs)
     }
 
     pub fn cancel_job(&self, id: i64) -> Result<Job> {
@@ -780,6 +866,9 @@ async fn wait_retry(id: i64, rx: &mut watch::Receiver<(i64, u64)>) {
 
 impl JobManager {
     fn wave_command(&self, job: &Job) -> Result<WaveCommand> {
+        if job.study_id.is_some() {
+            self.mining_study(job.study_id)?;
+        }
         let config = read_mining_config(&job.config_toml_path)?;
         let llm = config["llm"].as_table().expect("validated llm table");
         let model = self.store().get_model(job.model_id)?;
@@ -815,7 +904,7 @@ impl JobManager {
             ));
         }
         let command = serde_json::json!({
-            "cmd":"start_mining_wave","job_id":job.id,"mine_config":job.config_toml_path,
+            "cmd":"start_mining_wave","study_id":job.study_id,"job_id":job.id,"mine_config":job.config_toml_path,
             "protocol":provider.protocol,"model":model.api_model,"endpoint":provider.endpoint,"api_key":cli_key,
             "resume_run_id":job.current_run_id,"supports_temperature":model.supports_temperature,
             "supports_json_object":model.supports_json_object,

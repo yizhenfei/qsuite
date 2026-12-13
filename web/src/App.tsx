@@ -2,8 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import LoginView from './components/LoginView';
 import type { AuthState } from './api/types';
 import { api, setUnauthorizedHandler } from './api/client';
-import FactorsView from './components/FactorsView';
-import JobsView from './components/JobsView';
+import StudiesView from './components/StudiesView';
+import StudyWorkspaceView from './components/StudyWorkspaceView';
 import MaintenanceView from './components/MaintenanceView';
 import PricingView from './components/PricingView';
 import SiteSettingsView from './components/SiteSettingsView';
@@ -13,22 +13,28 @@ import { defaultRouteForView, parseRoute, routePath } from './routes';
 import type { AppRoute, View } from './routes';
 
 const views: Record<View, string> = {
-  jobs: '挖掘任务',
-  factors: '因子库',
+  studies: '研究课题',
+  study: '研究课题',
   maintenance: '维护事件',
   pricing: '模型配置',
   settings: '全站配置',
 };
 
-type NavGroup = 'factor' | 'maintenance';
+type NavGroup = 'research' | 'maintenance';
 const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
-  { id: 'factor', label: '因子', items: ['jobs', 'factors'] },
+  { id: 'research', label: '研究', items: ['studies'] },
   { id: 'maintenance', label: '维护任务', items: ['maintenance', 'pricing', 'settings'] },
 ];
 
 export default function App() {
   const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.pathname));
   const view = route.view;
+  const [loaded, setLoaded] = useState<{ id: number; name: string }>();
+  const studyId = route.view === 'study' ? route.studyId : undefined;
+  const studyName = loaded && loaded.id === studyId ? loaded.name : `#${studyId}`;
+  const onStudyLoaded = useCallback((name: string) => {
+    if (studyId) setLoaded({ id: studyId, name });
+  }, [studyId]);
   const [openGroup, setOpenGroup] = useState<NavGroup | null>(null);
   const navRef = useRef<HTMLElement>(null);
   const [revision, setRevision] = useState(0);
@@ -87,9 +93,9 @@ export default function App() {
     if (enabled) return setUnauthorizedHandler(() => signedOut(true));
   }, [enabled]);
 
-  const status = useQuery(api.status, { enabled, refresh: revision, interval: view === 'jobs' ? 3000 : 15000 });
+  const status = useQuery(api.status, { enabled, refresh: revision, interval: view === 'study' ? 3000 : 15000 });
   const pending = status.data?.pending_maintenance_events ?? 0;
-  const activeGroup = navGroups.find((group) => group.items.includes(view));
+  const activeGroup = navGroups.find((group) => group.items.includes(view === 'study' ? 'studies' : view));
   const pendingBadge = pending > 0 && (
     <span className="pending-badge mono" aria-label={`${pending} 条待确认`}>{pending}</span>
   );
@@ -195,10 +201,14 @@ export default function App() {
             );
           })}
         </nav>
-        <div className="topbar-breadcrumb">
+        <div className={activeGroup?.id === 'research' ? 'topbar-breadcrumb research-path' : 'topbar-breadcrumb'}>
           <span className="muted">{activeGroup?.label}</span>
           <span className="muted" aria-hidden="true">/</span>
-          <span>{views[view]}</span>
+          {view === 'study' ? <>
+            <button type="button" className="breadcrumb-link" onClick={() => navigate({ view: 'studies', status: 'active' })}>研究课题</button>
+            <span className="muted" aria-hidden="true">/</span>
+            <span className="truncate" title={studyName}>{studyName}</span>
+          </> : <span>{views[view]}</span>}
         </div>
         {auth.auth_enabled && (
           <div className="topbar-account">
@@ -209,14 +219,16 @@ export default function App() {
       </header>
       <main className="console">
         <ErrorText message={status.error && `服务状态 · ${status.error}`} retry={status.retry} />
-        {route.view === 'jobs' && <JobsView tab={route.tab}
-          onTabChange={(tab) => navigate({ view: 'jobs', tab })}
+        {route.view === 'studies' && <StudiesView status={route.status}
+          onStatusChange={(status) => navigate({ view: 'studies', status })}
+          onOpen={(studyId) => navigate({ view: 'study', studyId, jobTab: 'running', factorTab: 'all' })} />}
+        {route.view === 'study' && <StudyWorkspaceView key={route.studyId} route={route}
+          onStudyLoaded={onStudyLoaded} onSubviewChange={(subview, options) => navigate({ ...route, subview }, options)}
+          onJobTabChange={(jobTab) => navigate({ ...route, jobTab })}
+          onFactorTabChange={(factorTab) => navigate({ ...route, factorTab })}
           status={status.data} pending={pending}
           openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
           notify={notify} refreshStatus={refreshStatus} />}
-        {route.view === 'factors' && <FactorsView statusTab={route.tab === 'all' ? undefined : route.tab}
-          onStatusTabChange={(next) => navigate({ view: 'factors', tab: next ?? 'all' })}
-          notify={notify} />}
         {route.view === 'maintenance' && <MaintenanceView tab={route.tab}
           onTabChange={(tab) => navigate({ view: 'maintenance', tab })}
           notify={notify} refreshStatus={refreshStatus} />}

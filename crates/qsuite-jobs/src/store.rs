@@ -85,6 +85,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "llm_defaults",
         sql: include_str!("llm_defaults.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 11,
+        name: "job_study_binding",
+        sql: include_str!("job_study_binding.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
@@ -187,6 +193,8 @@ pub struct CostPolicy {
 
 #[derive(Deserialize)]
 pub struct SubmitMiningJobRequest {
+    #[serde(default)]
+    pub study_id: Option<i64>,
     pub model_id: i64,
     pub title: Option<String>,
     pub config_toml: Option<String>,
@@ -199,6 +207,7 @@ pub struct SubmitMiningJobRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Job {
+    pub study_id: Option<i64>,
     pub model_id: i64,
     pub pricing_model: String,
     pub reasoning_effort: Option<String>,
@@ -451,6 +460,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         .ok_or(rusqlite::Error::InvalidQuery)?;
     let active_ms = row.get::<_, u64>("active_ms")?;
     Ok(Job {
+        study_id: row.get("study_id")?,
         id: row.get("id")?,
         kind: row.get("kind")?,
         status,
@@ -699,6 +709,7 @@ fn open_connections(
     seed_defaults: bool,
 ) -> Result<(Connection, Vec<Connection>)> {
     let mut db = sqlite::open_read_write(path, config).map_err(connection_error)?;
+    sqlite::migrate(&mut db, "factor", qsuite_factor_store::FACTOR_MIGRATIONS)?;
     sqlite::migrate_with(&mut db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 1 && seed_defaults {
             seed_pricing(tx)?;
@@ -984,6 +995,7 @@ impl Store {
         let layout = layout.clone();
         let title = req.title.clone();
         let policy = req.cost_policy.clone();
+        let study_id = req.study_id;
         let model_id = req.model_id;
         let snapshot = snapshot.to_owned();
         let reasoning_effort = reasoning_effort
@@ -995,8 +1007,8 @@ impl Store {
             let model = find_model(&tx, model_id)?;
             tx.execute(
                 "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, max_total_output_tokens, created_at, updated_at, model_id, reasoning_effort)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
+                                  max_total_cost, max_total_output_tokens, created_at, updated_at, model_id, reasoning_effort, study_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
                 params![
                     title.as_deref().unwrap_or(&model.display_name),
                     model.display_name,
@@ -1007,7 +1019,7 @@ impl Store {
                     policy.max_total_output_tokens,
                     now(),
                     model_id,
-                    reasoning_effort,
+                    reasoning_effort,study_id,
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1097,6 +1109,18 @@ impl Store {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<Job>> {
+        self.list_jobs_in_study(None, status, sort, order, usd_to_cny, (limit, offset))
+    }
+
+    pub fn list_jobs_in_study(
+        &self,
+        study_id: Option<i64>,
+        status: Option<JobStatusFilter>,
+        sort: JobSortField,
+        order: Option<JobSortOrder>,
+        usd_to_cny: Decimal,
+        (limit, offset): (u32, u64),
+    ) -> Result<Vec<Job>> {
         let reader = self.read();
         let db = reader.unchecked_transaction()?;
         let limit = limit.min(1000);
@@ -1119,42 +1143,24 @@ impl Store {
                     JobSortOrder::Asc => "ASC",
                     JobSortOrder::Desc => "DESC",
                 };
-                if let Some(code) = single_status {
-                    many(
-                        &db,
-                        &format!(
-                            "SELECT * FROM jobs WHERE {where_clause} ORDER BY id {dir} LIMIT ?2 OFFSET ?3"
-                        ),
-                        params![code, limit, offset],
-                        job_row,
-                    )?
-                } else {
-                    many(
-                        &db,
-                        &format!(
-                            "SELECT * FROM jobs WHERE {where_clause} ORDER BY id {dir} LIMIT ?1 OFFSET ?2"
-                        ),
-                        params![limit, offset],
-                        job_row,
-                    )?
-                }
+                many(
+                    &db,
+                    &format!(
+                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY id {dir} LIMIT ?3 OFFSET ?4"
+                    ),
+                    params![single_status, study_id, limit, offset],
+                    job_row,
+                )?
             }
             JobSortField::UnitCost => {
-                let mut all = if let Some(code) = single_status {
-                    many(
-                        &db,
-                        &format!("SELECT * FROM jobs WHERE {where_clause} ORDER BY id DESC"),
-                        params![code],
-                        job_row,
-                    )?
-                } else {
-                    many(
-                        &db,
-                        &format!("SELECT * FROM jobs WHERE {where_clause} ORDER BY id DESC"),
-                        [],
-                        job_row,
-                    )?
-                };
+                let mut all = many(
+                    &db,
+                    &format!(
+                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY id DESC"
+                    ),
+                    params![single_status, study_id],
+                    job_row,
+                )?;
                 let dir = order.unwrap_or(JobSortOrder::Asc);
                 all.sort_by(|a, b| {
                     let ca = job_unit_cost_cny(a, usd_to_cny);
@@ -1192,14 +1198,21 @@ impl Store {
     }
 
     pub fn job_counts(&self) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
+        self.job_counts_in_study(None)
+    }
+
+    pub fn job_counts_in_study(
+        &self,
+        study_id: Option<i64>,
+    ) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
         let reader = self.read();
         let db = reader.unchecked_transaction()?;
         JobStatus::ALL
             .into_iter()
             .map(|status| {
                 let count = db.query_row(
-                    "SELECT count(*) FROM jobs WHERE status = ?1",
-                    [status.as_str()],
+                    "SELECT count(*) FROM jobs WHERE status = ?1 AND (?2 IS NULL OR study_id=?2)",
+                    params![status.as_str(), study_id],
                     |row| row.get(0),
                 )?;
                 Ok((status, count))
@@ -1242,6 +1255,20 @@ impl Store {
                  )
                  RETURNING *", [now()], job_row,
             ).optional().map_err(Into::into)
+        })
+    }
+
+    pub(crate) fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {
+        self.write(move |tx| {
+            many(
+                tx,
+                "UPDATE jobs SET stop_reason='user_stopped', updated_at=?2,
+                finished_at=CASE WHEN status='queued' THEN ?2 ELSE finished_at END,
+                status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END
+                WHERE study_id=?1 AND status IN ('queued','running') RETURNING *",
+                params![study_id, now()],
+                job_row,
+            )
         })
     }
 

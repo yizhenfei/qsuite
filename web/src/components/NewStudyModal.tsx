@@ -1,0 +1,124 @@
+import { useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
+import { api } from '../api/client';
+import type { StudySegmentInput, StudyTemplate } from '../api/types';
+import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
+import { phases } from './study';
+
+const holdout = ['2025-01-02', null];
+const validation = ['2023-01-03', '2024-12-31'];
+const dates: Record<number, (string | null)[][]> = {
+  2: [['2016-01-04', '2024-12-31'], holdout],
+  3: [['2016-01-04', '2022-12-30'], validation, holdout],
+  4: [['2016-01-04', '2020-12-31'], ['2021-01-04', '2022-12-30'], validation, holdout],
+};
+
+function boundLabels(template: StudyTemplate, seq: number) {
+  return phases
+    .filter((p) => template.phases.some((b) => b.phase_kind === p.kind && b.segment_seq === seq))
+    .map((p) => p.label)
+    .join(' · ');
+}
+
+export default function NewStudyModal({ onClose, onCreated }: {
+  onClose: () => void;
+  onCreated: (id: number) => void;
+}) {
+  const templates = useQuery(api.studyTemplates);
+  const [template, setTemplate] = useState<StudyTemplate>();
+  const [segments, setSegments] = useState<StudySegmentInput[]>([]);
+  const [universe, setUniverse] = useState('all-stock');
+  const [benchmark, setBenchmark] = useState('000300.SH');
+  const [neutralize, setNeutralize] = useState('sector');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+
+  function choose(item: StudyTemplate) {
+    setTemplate(item);
+    setError(undefined);
+    setSegments(item.segments.map(({ name }, i) => {
+      const [start, end] = dates[item.segments.length]?.[i] ?? [];
+      return { name, start_date: start ?? '', end_date: end ?? null };
+    }));
+  }
+
+  useEffect(() => {
+    const item = templates.data?.find((t) => t.is_default) ?? templates.data?.[0];
+    if (item) choose(item);
+  }, [templates.data]);
+
+  function edit(index: number, patch: Pick<Partial<StudySegmentInput>, 'start_date' | 'end_date'>) {
+    setSegments(segments.map((s, i) => i === index ? { ...s, ...patch } : s));
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!template) return;
+    const form = new FormData(event.currentTarget);
+    const name = String(form.get('name')).trim();
+    if (!name) return setError('请填写课题名称');
+    for (const [i, segment] of segments.entries()) {
+      if (segment.end_date && segment.start_date > segment.end_date) return setError(`「${segment.name}」结束日期早于起始日期`);
+      if (i && segment.start_date <= segments[i - 1].end_date!) return setError(`「${segment.name}」须在上一段结束后开始`);
+    }
+    setBusy(true);
+    setError(undefined);
+    try {
+      const study = await api.createStudy({
+        name, universe, benchmark: benchmark.trim(), neutralize, exec_price: String(form.get('price')),
+        min_list_days: Number(form.get('days')), segments, phases: template.phases,
+      });
+      onCreated(study.id);
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <Dialog title="新建研究课题" wide onClose={onClose} busy={busy}>
+    <form className="dialog-form" onSubmit={submit}>
+      <div className="dialog-body form-stack">
+        <label>课题名称 *<input required name="name" /></label>
+        <div className="field-grid three">
+          <label>股票池<select value={universe} onChange={(e) => {
+            const value = e.target.value;
+            setUniverse(value);
+            if (value.endsWith('.SH')) setBenchmark(value);
+            if (value === 'all-etf') setNeutralize('none');
+          }}>
+            {['all-stock', '000300.SH', '000905.SH', '000852.SH', 'all-etf'].map((u) => <option key={u}>{u}</option>)}
+          </select></label>
+          <label>基准指数<input required value={benchmark} onChange={(e) => setBenchmark(e.target.value)} /></label>
+          <label>行业中性化<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
+            {['sector', 'industry', 'subindustry', 'market', 'none'].map((v) => <option key={v}>{v}</option>)}
+          </select></label>
+          <label>成交价口径<select name="price"><option>open</option><option>vwap</option></select></label>
+          <label>最少上市天数<input name="days" required type="number" min={0} defaultValue={60} /></label>
+        </div>
+        <ErrorText message={templates.error} retry={templates.retry} />
+        <div className="field-grid two" role="group" aria-label="工作流模板">
+          {templates.data?.map((t) => <button type="button" className="button study-template" key={t.id}
+            aria-pressed={template?.id === t.id} onClick={() => choose(t)}>{t.name}</button>)}
+        </div>
+        <span className="muted">{templates.loading ? '正在加载模板…' : template?.description}</span>
+        {template && segments.map((s, i) => <div className="surface segment-fields" key={`${template.id}-${i}`}>
+          <div className="segment-info">
+            <strong>{s.name}</strong>
+            <span className="muted">{boundLabels(template, i + 1)}</span>
+          </div>
+          <label>起始日期<input className="mono" required type="date" value={s.start_date}
+            onChange={(e) => edit(i, { start_date: e.target.value })} /></label>
+          <label>结束日期{i === segments.length - 1 && '（可选）'}
+            <input className="mono" type="date" required={i < segments.length - 1} value={s.end_date ?? ''}
+              onChange={(e) => edit(i, { end_date: e.target.value || null })} /></label>
+        </div>)}
+      </div>
+      <footer className="dialog-footer study-footer">
+        <ErrorText message={error} />
+        <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
+        <button className="button primary" disabled={!template || busy}>{busy ? '创建中…' : '创建课题'}</button>
+      </footer>
+    </form>
+  </Dialog>;
+}

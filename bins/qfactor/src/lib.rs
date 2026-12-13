@@ -2,6 +2,7 @@ mod capabilities;
 mod combine;
 mod dedup;
 mod report;
+mod study;
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_data_engine::DataEngine;
@@ -34,11 +35,15 @@ const DEFAULT_IC_HORIZON: usize = 1;
 pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "ID_OR_NAME")]
+    pub study: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 #[derive(Subcommand)]
 enum Command {
+    #[command(subcommand)]
+    Study(study::Command),
     Check {
         factor_file: Option<String>,
         #[arg(long="param",value_name="KEY=VALUE",value_parser=parameter)]
@@ -59,6 +64,8 @@ enum Command {
     Combine(combine::CombineArgs),
     Dedup(dedup::DedupArgs),
     List {
+        #[arg(long)]
+        segment: Option<i32>,
         #[arg(long, value_name = "expr|lgbm")]
         kind: Option<FactorKind>,
         #[arg(long)]
@@ -102,6 +109,8 @@ enum Command {
 }
 #[derive(Args)]
 struct EvalArgs {
+    #[arg(long)]
+    segment: Option<i32>,
     targets: Vec<String>,
     #[arg(long)]
     status: Option<FactorStatus>,
@@ -127,19 +136,19 @@ struct EvalArgs {
 #[derive(Args)]
 struct EvalOptions {
     #[arg(long)]
-    start: TradeDate,
+    start: Option<TradeDate>,
     #[arg(long)]
     end: Option<TradeDate>,
-    #[arg(long, default_value = DEFAULT_UNIVERSE)]
-    universe: UniverseSpec,
+    #[arg(long)]
+    universe: Option<UniverseSpec>,
     #[arg(long)]
     benchmark: Option<SecurityId>,
-    #[arg(long, default_value_t = DEFAULT_MIN_LIST_DAYS)]
-    min_list_days: i32,
     #[arg(long)]
-    neutralize: Option<NeutralizeMode>,
-    #[arg(long, default_value = "open")]
-    exec_price: ExecPriceMode,
+    min_list_days: Option<i32>,
+    #[arg(long)]
+    neutralize: Option<String>,
+    #[arg(long)]
+    exec_price: Option<ExecPriceMode>,
     #[arg(long, default_value_t = DEFAULT_TRUNCATION)]
     truncation: f64,
     #[arg(long, default_value_t = DEFAULT_DECAY)]
@@ -151,23 +160,118 @@ struct EvalOptions {
     #[arg(long)]
     no_quantiles: bool,
 }
+
+fn parse<T: std::str::FromStr>(raw: &str) -> Result<T, Failure> {
+    raw.parse()
+        .map_err(|_| Failure(1, format!("invalid value {raw:?}")))
+}
+fn neutralization(raw: &str) -> Result<Option<NeutralizeMode>, Failure> {
+    if raw == "none" {
+        Ok(None)
+    } else {
+        parse(raw).map(Some)
+    }
+}
+fn study_dates(
+    study: &StudyRecord,
+    seq: i32,
+    start: Option<TradeDate>,
+    end: Option<TradeDate>,
+) -> Result<(TradeDate, Option<TradeDate>), Failure> {
+    let seg = study
+        .segment(seq)
+        .filter(|_| (1..=study.current_segment_seq).contains(&seq))
+        .ok_or_else(|| {
+            FactorStoreError::StudyBoundaryViolation(format!(
+                "segment {seq} is locked (current_segment_seq = {})",
+                study.current_segment_seq
+            ))
+        })?;
+    let start = start.unwrap_or(parse(&seg.start_date)?);
+    let end = end.or(seg.end_date.as_deref().map(parse).transpose()?);
+    if let Some(max) = study.current_segment().unwrap().end_date.as_deref() {
+        let max: TradeDate = parse(max)?;
+        for (label, date) in [("end", end), ("start", Some(start))] {
+            if let Some(date) = date
+                && date > max
+            {
+                return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                    "{label} date {date} exceeds active segment end date {max}"
+                ))
+                .into());
+            }
+        }
+    }
+    Ok((start, end))
+}
+struct Evaluation {
+    config: EvalConfig,
+    study_id: Option<i64>,
+    segment: Option<i32>,
+}
 impl EvalOptions {
-    fn config(&self, param_overrides: Vec<(String, String)>) -> EvalConfig {
-        EvalConfig {
-            start: self.start,
-            end: self.end,
-            universe: self.universe.clone(),
-            benchmark: self.benchmark,
-            min_list_days: self.min_list_days,
-            neutralize: self.neutralize,
-            exec_price: self.exec_price,
+    fn resolve(
+        &self,
+        study: Option<&StudyRecord>,
+        segment: Option<i32>,
+        param_overrides: Vec<(String, String)>,
+    ) -> Result<Evaluation, Failure> {
+        let (start, end) = if let Some(s) = study {
+            study_dates(
+                s,
+                segment.unwrap_or(s.current_segment_seq),
+                self.start,
+                self.end,
+            )?
+        } else {
+            (
+                self.start.ok_or_else(|| {
+                    Failure(
+                        1,
+                        "--start is required when evaluating without a study".into(),
+                    )
+                })?,
+                self.end,
+            )
+        };
+        let config = EvalConfig {
+            start,
+            end,
+            universe: self.universe.clone().unwrap_or(parse(
+                study.map_or(DEFAULT_UNIVERSE, |s| s.universe.as_str()),
+            )?),
+            benchmark: self
+                .benchmark
+                .or(study.map(|s| parse(&s.benchmark)).transpose()?),
+            min_list_days: self
+                .min_list_days
+                .unwrap_or_else(|| study.map_or(DEFAULT_MIN_LIST_DAYS, |s| s.min_list_days)),
+            neutralize: neutralization(
+                self.neutralize
+                    .as_deref()
+                    .or_else(|| study.map(|s| s.neutralize.as_str()))
+                    .unwrap_or("none"),
+            )?,
+            exec_price: self
+                .exec_price
+                .unwrap_or(parse(study.map_or("open", |s| s.exec_price.as_str()))?),
             truncation: self.truncation,
             decay: self.decay,
             booksize: self.booksize,
             ic_horizon: self.ic_horizon,
             quantiles: !self.no_quantiles,
             param_overrides,
-        }
+        };
+        let segment = segment.or_else(|| {
+            study
+                .filter(|_| self.start.is_none() && self.end.is_none())
+                .map(|s| s.current_segment_seq)
+        });
+        Ok(Evaluation {
+            config,
+            study_id: study.map(|s| s.id),
+            segment,
+        })
     }
 }
 fn parameter(raw: &str) -> Result<(String, String), String> {
@@ -244,7 +348,7 @@ pub fn run_with_io<R: Read, W: Write, E: Write>(
             return 1;
         }
     };
-    match execute(cli, stdin, stdin_is_tty, stdout) {
+    match execute(cli, stdin, stdin_is_tty, stdout, stderr) {
         Ok(()) => 0,
         Err(Failure(code, message)) => {
             let _ = writeln!(stderr, "{message}");
@@ -253,7 +357,13 @@ pub fn run_with_io<R: Read, W: Write, E: Write>(
     }
 }
 
-fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Result<(), Failure> {
+fn execute(
+    cli: Cli,
+    stdin: &mut dyn Read,
+    tty: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), Failure> {
     let (layout, settings, lightgbm, worker) =
         config::resolve_with_settings_lightgbm_and_worker(cli.config)
             .map_err(|e| Failure(1, e.to_string()))?;
@@ -261,7 +371,14 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
     let market = DataStore::new(layout.market_dir());
     let mut engine = DataEngine::new(market.clone());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
+    let target_study = cli.study.as_deref();
+    let explicit_id = || {
+        target_study
+            .map(|t| factors.resolve_study(Some(t)).map(|s| s.id))
+            .transpose()
+    };
     match cli.command {
+        Command::Study(cmd) => study::execute(cmd, target_study, &factors, stdin, tty, out, err)?,
         Command::Check {
             factor_file,
             params,
@@ -288,19 +405,31 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             source,
         } => {
             let toml = read(factor_file.as_deref(), stdin)?;
-            let factor = factors.create_factor(CreateFactorInput {
-                expr_toml: &toml,
-                name: name.as_deref(),
-                description: desc.as_deref(),
-                parents: &parents,
-                source,
-                source_model: None,
-            })?;
+            let factor = factors.create_factor_in_study(
+                factors.resolve_study(target_study)?.id,
+                CreateFactorInput {
+                    expr_toml: &toml,
+                    name: name.as_deref(),
+                    description: desc.as_deref(),
+                    parents: &parents,
+                    source,
+                    source_model: None,
+                },
+            )?;
             report::record(out, &factor)?;
         }
-        Command::Dedup(args) => dedup::run(args, worker, &factors, &mut engine, stdin, tty, out)?,
+        Command::Dedup(args) => dedup::run(
+            args,
+            worker,
+            (&factors, &factors.resolve_study(target_study)?),
+            &mut engine,
+            stdin,
+            tty,
+            out,
+        )?,
         Command::Combine(args) => combine::execute(
             args,
+            target_study,
             &factors,
             &mut engine,
             &layout,
@@ -309,7 +438,18 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
         )?,
         Command::Eval(a) => {
             let started = Instant::now();
-            let config = a.eval.config(a.params.clone());
+            let study = if !a.no_save || target_study.is_some() || a.segment.is_some() {
+                Some(factors.resolve_study(target_study)?)
+            } else if a.all || a.status.is_some() || a.targets.first().is_some_and(|t| t != "-") {
+                factors.resolve_study(None).ok()
+            } else {
+                None
+            };
+            let evaluation = a
+                .eval
+                .resolve(study.as_ref(), a.segment, a.params.clone())?;
+            let config = &evaluation.config;
+            let study_id = evaluation.study_id;
             if a.all || a.status.is_some() || a.targets.len() > 1 {
                 return evaluate_batch(
                     &factors,
@@ -317,7 +457,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                     &layout,
                     lightgbm.library_path.as_deref(),
                     a,
-                    &config,
+                    &evaluation,
                     out,
                 );
             }
@@ -326,10 +466,10 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                 .first()
                 .map(String::as_str)
                 .filter(|t| *t != "-")
-                .map(|target| factors.get_factor(target))
+                .map(|target| factors.get_factor_in_study(study_id, target))
                 .transpose()?;
             let input = match &registered {
-                Some(factor) => EvalInput::registered(&factors, factor, &config)?,
+                Some(factor) => EvalInput::registered(&factors, study_id, factor, config)?,
                 None => EvalInput::Expr(FactorSpec::parse_toml(&read(None, stdin)?)?),
             };
             let label = registered.as_ref().map_or_else(
@@ -339,16 +479,15 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             let load_spec_us = report::elapsed_us(started);
             let (r, eval, effective) = match input {
                 EvalInput::Expr(spec) => {
-                    let (r, eval) =
-                        evaluate_factor_report_with_timing(&mut engine, &spec, &config)?;
-                    let effective = effective_spec(&spec, &config)?;
+                    let (r, eval) = evaluate_factor_report_with_timing(&mut engine, &spec, config)?;
+                    let effective = effective_spec(&spec, config)?;
                     (r, eval, Some(effective))
                 }
                 EvalInput::Lgbm(spec) => {
                     let stage = Instant::now();
                     let (context, load) = EvalContext::load_with_timing(
                         &mut engine,
-                        &config,
+                        config,
                         combine::warmup_days(&spec),
                         combine::fields(&spec)?,
                     )?;
@@ -357,7 +496,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
                         &layout,
                         lightgbm.library_path.as_deref(),
                         &context,
-                        &config,
+                        config,
                         factor,
                         &spec,
                     )?;
@@ -373,7 +512,12 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             };
             let save_db_us = if let Some(f) = registered.filter(|_| !a.no_save) {
                 let stage = Instant::now();
-                factors.save_factor_eval(&f.id.to_string(), &r)?;
+                factors.save_factor_eval_in_study(
+                    study_id.unwrap(),
+                    evaluation.segment,
+                    &f.id.to_string(),
+                    &r,
+                )?;
                 report::elapsed_us(stage)
             } else {
                 0
@@ -397,6 +541,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             }
         }
         Command::List {
+            segment,
             kind,
             status,
             universe,
@@ -407,6 +552,8 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             json,
         } => {
             let items = factors.list_factors(&ListFactorsQuery {
+                study_id: explicit_id()?,
+                segment_seq: segment,
                 kind,
                 status,
                 universe,
@@ -423,7 +570,7 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             }
         }
         Command::Show { target, json } => {
-            let detail = factors.get_factor_detail(&target)?;
+            let detail = factors.get_factor_detail_in_study(explicit_id()?, &target)?;
             if json {
                 report::json(out, &detail)?;
             } else {
@@ -437,13 +584,16 @@ fn execute(cli: Cli, stdin: &mut dyn Read, tty: bool, out: &mut dyn Write) -> Re
             name,
             desc,
         } => {
-            let factor = factors.update_factor_status(UpdateStatusInput {
-                target: &target,
-                new_status,
-                status_note: note.as_deref(),
-                name: name.as_deref(),
-                description: desc.as_deref(),
-            })?;
+            let factor = factors.update_factor_status_in_study(
+                factors.resolve_study(target_study)?.id,
+                UpdateStatusInput {
+                    target: &target,
+                    new_status,
+                    status_note: note.as_deref(),
+                    name: name.as_deref(),
+                    description: desc.as_deref(),
+                },
+            )?;
             report::record(out, &factor)?;
         }
         Command::Capabilities { json } => capabilities::write(&layout, &market, out, json)?,
@@ -457,10 +607,12 @@ fn evaluate_batch(
     layout: &StorageLayout,
     library_path: Option<&Path>,
     args: EvalArgs,
-    config: &EvalConfig,
+    scope: &Evaluation,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
     let started = Instant::now();
+    let config = &scope.config;
+    let study_id = scope.study_id;
     if args.targets.iter().any(|target| target == "-") {
         return Err(Failure(
             1,
@@ -483,6 +635,7 @@ fn evaluate_batch(
     let factors = if args.targets.is_empty() {
         store
             .list_factors(&ListFactorsQuery {
+                study_id,
                 status: args.status,
                 limit: usize::MAX,
                 ..Default::default()
@@ -493,7 +646,7 @@ fn evaluate_batch(
     } else {
         args.targets
             .iter()
-            .map(|target| store.get_factor(target))
+            .map(|target| store.get_factor_in_study(study_id, target))
             .collect::<Result<Vec<_>, _>>()?
     };
     if factors.is_empty() {
@@ -503,7 +656,7 @@ fn evaluate_batch(
     let mut max_warmup_days = 0;
     let mut inputs = Vec::with_capacity(factors.len());
     for factor in &factors {
-        let input = EvalInput::registered(store, factor, config)?;
+        let input = EvalInput::registered(store, study_id, factor, config)?;
         let warmup = match &input {
             EvalInput::Expr(spec) => {
                 let checked = check_factor(&effective_spec(spec, config)?)?;
@@ -541,7 +694,12 @@ fn evaluate_batch(
             0
         } else {
             let stage = Instant::now();
-            store.save_factor_eval(&factor.id.to_string(), &evaluation)?;
+            store.save_factor_eval_in_study(
+                study_id.unwrap(),
+                scope.segment,
+                &factor.id.to_string(),
+                &evaluation,
+            )?;
             report::elapsed_us(stage)
         };
         timings.push(report::BatchFactorTiming {
@@ -576,6 +734,7 @@ enum EvalInput {
 impl EvalInput {
     fn registered(
         store: &FactorStore,
+        study_id: Option<i64>,
         factor: &FactorRecord,
         config: &EvalConfig,
     ) -> Result<Self, Failure> {
@@ -588,7 +747,7 @@ impl EvalInput {
                         format!("--param is unavailable for LightGBM factor #{}", factor.id),
                     ));
                 }
-                let detail = store.get_factor_detail(&factor.id.to_string())?;
+                let detail = store.get_factor_detail_in_study(study_id, &factor.id.to_string())?;
                 let spec = detail.lgbm_spec.ok_or_else(|| {
                     Failure(
                         3,

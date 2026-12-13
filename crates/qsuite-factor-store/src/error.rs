@@ -6,6 +6,8 @@ use std::fmt;
 pub enum FactorStoreError {
     InvalidInput(String),
     NotFound(String),
+    StudyNotFound(String),
+    StudyBoundaryViolation(String),
     InvalidStatusTransition(String),
     Factor(FactorError),
     DuplicateExprHash {
@@ -31,7 +33,11 @@ pub enum FactorStoreError {
 impl FactorStoreError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::InvalidInput(_) | Self::NotFound(_) | Self::InvalidStatusTransition(_) => 1,
+            Self::StudyNotFound(_)
+            | Self::StudyBoundaryViolation(_)
+            | Self::InvalidInput(_)
+            | Self::NotFound(_)
+            | Self::InvalidStatusTransition(_) => 1,
             Self::Factor(_) | Self::DuplicateExprHash { .. } | Self::DuplicateName { .. } => 2,
             Self::UnsupportedVersion { .. }
             | Self::MigrationChecksumMismatch { .. }
@@ -43,9 +49,11 @@ impl FactorStoreError {
 impl fmt::Display for FactorStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidInput(s) | Self::InvalidStatusTransition(s) | Self::Storage(s) => {
-                f.write_str(s)
-            }
+            Self::StudyNotFound(s) => write!(f, "study {s:?} not found"),
+            Self::StudyBoundaryViolation(s)
+            | Self::InvalidInput(s)
+            | Self::InvalidStatusTransition(s)
+            | Self::Storage(s) => f.write_str(s),
             Self::NotFound(s) => write!(f, "factor {s:?} not found"),
             Self::Factor(e) => e.fmt(f),
             Self::DuplicateExprHash {

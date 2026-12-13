@@ -21,7 +21,17 @@ use qsuite_store::DataStore;
 
 use crate::cli::{Cli, Command, RunArgs};
 
+use qsuite_factor_store::{FactorStore, FactorStoreError, PhaseKind, StudyStatus};
 struct Failure(u8, String);
+impl From<FactorStoreError> for Failure {
+    fn from(e: FactorStoreError) -> Self {
+        Self(e.exit_code() as u8, e.to_string())
+    }
+}
+fn parse<T: std::str::FromStr>(raw: &str) -> Result<T, Failure> {
+    raw.parse()
+        .map_err(|_| Failure(1, format!("invalid study value {raw:?}")))
+}
 
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
@@ -103,8 +113,19 @@ fn execute(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result
         Command::Inspect { strategy, format } => {
             render::inspection(stdout, format, &inspect_plugin(strategy)?)?;
         }
-        Command::List { limit, format } => {
-            let runs = if db.try_exists()? {
+        Command::List {
+            study,
+            limit,
+            format,
+        } => {
+            let runs = if let Some(target) = study {
+                let s = FactorStore::with_config(&db, &sqlite).resolve_study(Some(&target))?;
+                BacktestStore::open_with_config(&db, &sqlite)?.list_runs_in_study(
+                    s.id,
+                    Some(s.current_segment_seq),
+                    limit,
+                )?
+            } else if db.try_exists()? {
                 BacktestStore::open_with_config(&db, &sqlite)?.list_runs(limit)?
             } else {
                 Vec::new()
@@ -150,10 +171,67 @@ fn run(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<(), Failure> {
-    let mut config = args.config();
-    config.validate()?;
     let market = DataStore::new(layout.market_dir());
-    config.factors = resolve_factors(
+    let study = args
+        .study
+        .as_deref()
+        .map(|target| {
+            FactorStore::with_config(layout.db_path(), sqlite).resolve_study(Some(target))
+        })
+        .transpose()?;
+    let (start, end, benchmark) = if let Some(s) = &study {
+        let seq = s
+            .phase_segment_seq(PhaseKind::StrategyBacktest)
+            .ok_or_else(|| {
+                Failure(
+                    1,
+                    "strategy_backtest phase is not enabled in this study".into(),
+                )
+            })?;
+        if s.status == StudyStatus::Voided {
+            return Err(Failure(1, "study is voided".into()));
+        }
+        if s.current_segment_seq < seq {
+            return Err(Failure(
+                1,
+                "strategy_backtest segment is not unlocked yet".into(),
+            ));
+        }
+        let segment = s.current_segment().unwrap();
+        let start = args.start.unwrap_or(parse(&segment.start_date)?);
+        let max = segment.end_date.as_deref().map(parse).transpose()?;
+        if let (Some(end), Some(max)) = (args.end, max)
+            && end > max
+        {
+            return Err(Failure(
+                1,
+                format!("end date {end} exceeds unlocked segment end date {max}"),
+            ));
+        }
+        let end = match args.end.or(max) {
+            Some(end) => end,
+            None => market
+                .read_manifest()
+                .map_err(|e| Failure(2, e.to_string()))?
+                .latest_trade_date
+                .parse()
+                .map_err(|_| Failure(2, "market manifest has no latest_trade_date".into()))?,
+        };
+        (start, end, parse(&s.benchmark)?)
+    } else {
+        let (Some(start), Some(end)) = (args.start, args.end) else {
+            return Err(Failure(
+                1,
+                "--start and --end are required unless --study is specified".into(),
+            ));
+        };
+        (start, end, parse("000300.SH")?)
+    };
+    let mut config = args.config(start, end, benchmark);
+    config.validate()?;
+    let study_id = study.as_ref().map(|s| s.id);
+    config.factors = factor::resolve_in_study(
+        study_id,
         &args.factors,
         layout,
         sqlite,
@@ -194,7 +272,9 @@ fn run(
     let sha = strategy.plugin_sha256();
     let saved = if args.save {
         Some(
-            BacktestStore::open_with_config(layout.db_path(), sqlite)?.save_run(
+            BacktestStore::open_with_config(layout.db_path(), sqlite)?.save_run_in_study(
+                study_id,
+                study.as_ref().map(|s| s.current_segment_seq),
                 args.name.as_deref(),
                 sha,
                 &result,

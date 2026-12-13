@@ -24,6 +24,8 @@ pub(crate) enum Command {
         format: Format,
     },
     List {
+        #[arg(long, value_name = "ID_OR_NAME")]
+        study: Option<String>,
         #[arg(long)]
         limit: Option<usize>,
         #[arg(long, default_value = "text")]
@@ -53,16 +55,18 @@ pub(crate) enum Command {
 #[derive(Args)]
 pub(crate) struct RunArgs {
     pub strategy: PathBuf,
+    #[arg(long, value_name = "ID_OR_NAME")]
+    pub study: Option<String>,
     #[arg(long, value_name = "YYYY-MM-DD")]
-    start: TradeDate,
+    pub start: Option<TradeDate>,
     #[arg(long, value_name = "YYYY-MM-DD")]
-    end: TradeDate,
+    pub end: Option<TradeDate>,
     #[arg(long, default_value_t = 250)]
     lookback: usize,
     #[arg(long, default_value = "1000000")]
     cash: Decimal,
-    #[arg(long, default_value = "000300.SH", value_parser = benchmark)]
-    benchmark: Benchmark,
+    #[arg(long, value_parser = benchmark)]
+    benchmark: Option<Benchmark>,
     #[arg(long, conflicts_with = "benchmark")]
     no_benchmark: bool,
     #[arg(long, default_value = "0.00025")]
@@ -111,14 +115,21 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
-    pub(crate) fn config(&self) -> BacktestConfig {
+    pub(crate) fn config(
+        &self,
+        start: TradeDate,
+        end: TradeDate,
+        default_benchmark: SecurityId,
+    ) -> BacktestConfig {
         BacktestConfig {
             lookback_days: self.lookback,
             initial_cash: self.cash,
             benchmark: if self.no_benchmark {
                 None
             } else {
-                self.benchmark.0
+                self.benchmark
+                    .as_ref()
+                    .map_or(Some(default_benchmark), |b| b.0)
             },
             commission_rate: self.commission,
             min_commission: self.min_commission,
@@ -135,7 +146,7 @@ impl RunArgs {
             delist_recovery_ratio: self.delist_recovery_ratio,
             log_level: self.log_level.threshold(),
             log_enabled: self.log_level != LogFilter::Off,
-            ..BacktestConfig::new(self.start, self.end)
+            ..BacktestConfig::new(start, end)
         }
     }
 }

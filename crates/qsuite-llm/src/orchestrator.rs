@@ -565,6 +565,7 @@ pub struct MineRunSummary {
 }
 
 pub struct MineOrchestrator<'a> {
+    study_id: Option<i64>,
     engine: DataEngine,
     factor_store: &'a FactorStore,
     config: MineConfig,
@@ -645,6 +646,7 @@ type HistoryMatches = HashMap<String, (Option<i64>, FactorStatus)>;
 
 fn lookup_history<'a>(
     store: &FactorStore,
+    study_id: i64,
     candidates: impl Iterator<Item = &'a CheckedFactor>,
     auto_flip: bool,
 ) -> Result<HistoryMatches, LlmError> {
@@ -653,7 +655,7 @@ fn lookup_history<'a>(
         .iter()
         .map(|c| c.canonical_hash.as_str())
         .collect();
-    let history = store.lookup_canonical_history(&hashes)?;
+    let history = store.lookup_canonical_history_in_study(study_id, &hashes)?;
     let mut matches = HistoryMatches::new();
     for checked in candidates {
         let Some(entries) = history.get(&checked.canonical_hash) else {
@@ -677,6 +679,8 @@ fn lookup_history<'a>(
 }
 
 struct MiningSession<'a> {
+    study_id: i64,
+    segment_seq: i32,
     perf: RoundPerf,
     pool: &'a ComputePool,
     panel_cache: &'a DedupPanelCache,
@@ -786,6 +790,7 @@ struct ConversationSnapshot<'a> {
 }
 
 fn legacy_feedback(
+    study_id: i64,
     store: &FactorStore,
     attempt: &MiningAttemptRecord,
     diagnostic: &Value,
@@ -806,13 +811,20 @@ fn legacy_feedback(
         },
         MiningOutcome::HashDup => SanitizedOutcome::ExactDuplicate {
             previous_status: match attempt.factor_id {
-                Some(id) => store.get_factor(&id.to_string())?.status.to_string(),
+                Some(id) => store
+                    .get_factor_in_study(Some(study_id), &id.to_string())?
+                    .status
+                    .to_string(),
                 None => "unknown".into(),
             },
         },
         MiningOutcome::TooCorrelated => SanitizedOutcome::from_correlated_conflict(
             match detail["conflict_id"].as_i64() {
-                Some(id) => store.get_factor(&id.to_string())?.expr_toml,
+                Some(id) => {
+                    store
+                        .get_factor_in_study(Some(study_id), &id.to_string())?
+                        .expr_toml
+                }
                 None => String::new(),
             },
             detail["corr"].as_f64().unwrap_or_default(),
@@ -838,6 +850,7 @@ impl<'a> MineOrchestrator<'a> {
         stop_flag: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            study_id: None,
             engine: engine.into(),
             factor_store,
             config,
@@ -851,6 +864,15 @@ impl<'a> MineOrchestrator<'a> {
             write_lock: None,
             log: None,
         }
+    }
+
+    pub fn with_study_id(self, study_id: i64) -> Self {
+        self.with_optional_study_id(Some(study_id))
+    }
+
+    pub fn with_optional_study_id(mut self, study_id: Option<i64>) -> Self {
+        self.study_id = study_id;
+        self
     }
 
     pub fn with_dedup_panel_cache(mut self, cache: &'a DedupPanelCache) -> Self {
@@ -901,36 +923,37 @@ impl<'a> MineOrchestrator<'a> {
         self.raw_config_toml.clone()
     }
 
-    fn accepted(&self) -> Result<Vec<FactorRecord>, LlmError> {
-        Ok(self.factor_store.list_accepted_expressions()?)
+    fn accepted(&self, study_id: i64) -> Result<Vec<FactorRecord>, LlmError> {
+        Ok(self.factor_store.list_accepted_expressions_in_study(study_id)?)
     }
-    fn crowded_list(&self) -> Result<Vec<SanitizedCrowdedEntry>, LlmError> {
-        Ok(self.factor_store.list_crowded_accepted_factors(self.config.llm.crowded_library_limit)?
+    fn crowded_list(&self, study_id: i64) -> Result<Vec<SanitizedCrowdedEntry>, LlmError> {
+        Ok(self.factor_store.list_crowded_accepted_factors_in_study(study_id, self.config.llm.crowded_library_limit)?
             .into_iter().map(|entry| SanitizedCrowdedEntry {
                 expr_preview: entry.expr_toml, blocked_count: entry.blocked_count,
             }).collect())
     }
 
-    fn avoid_list(&self) -> Result<Vec<SanitizedAvoidEntry>, LlmError> {
-        Ok(self.factor_store.list_frequent_rejected_factors(self.config.llm.rejected_avoid_limit)?
+    fn avoid_list(&self, study_id: i64) -> Result<Vec<SanitizedAvoidEntry>, LlmError> {
+        Ok(self.factor_store.list_frequent_rejected_factors_in_study(study_id, self.config.llm.rejected_avoid_limit)?
             .into_iter().map(|entry| SanitizedAvoidEntry {
                 expr_preview: entry.expr_toml, reason: entry.reason, repeat_count: entry.dup_count,
             }).collect())
     }
 
-    fn opening_prompt(&self, accepted: &[FactorRecord]) -> Result<String, LlmError> {
+    fn opening_prompt(&self, study_id: i64, accepted: &[FactorRecord]) -> Result<String, LlmError> {
         let llm = &self.config.llm;
         let coverage = LibraryCoverageStats::build_for_universe(accepted, llm.exclude_market_specific_fields, &self.config.eval.universe);
         Ok(build_opening_user_prompt(
             llm.batch_size,
             llm.extra_prompt.as_deref(),
             &coverage,
-            &self.crowded_list()?,
-            &self.avoid_list()?,
+            &self.crowded_list(study_id)?,
+            &self.avoid_list(study_id)?,
         ))
     }
 
     pub fn build_dry_run_prompt(&self) -> Result<(String, String), LlmError> {
+        let study = self.factor_store.resolve_study(self.study_id.map(|id| id.to_string()).as_deref())?;
         Ok((
             build_system_prompt(
                 &self.config.llm,
@@ -938,7 +961,7 @@ impl<'a> MineOrchestrator<'a> {
                 &self.config.window_probe,
                 &self.config.eval.universe,
             ),
-            self.opening_prompt(&self.accepted()?)?,
+            self.opening_prompt(study.id, &self.accepted(study.id)?)?,
         ))
     }
 
@@ -954,8 +977,27 @@ impl<'a> MineOrchestrator<'a> {
         on_start: Option<&mut dyn FnMut(i64)>,
         mut on_round: Option<&mut dyn FnMut(&RoundSummary)>,
     ) -> Result<MineRunSummary, LlmError> {
-        self.config.validate()?;
         let store = self.factor_store;
+        let existing = resume_run_id.map(|id| store.get_mining_run(id)).transpose()?;
+        let previous = existing.as_ref().map(|run| run.study_id);
+        if self.study_id.zip(previous).is_some_and(|(selected, original)| selected != original) {
+            return Err(LlmError::Config("resume_run_id belongs to a different study".into()));
+        }
+        let target = self.study_id.or(previous).map(|id| id.to_string());
+        let study = store.resolve_study(target.as_deref())?;
+        if !study.is_phase_active(PhaseKind::FactorMining) {
+            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                "factor_mining is not active in study {:?}", study.name
+            )).into());
+        }
+        if let Some(seg_end) = &study.current_segment().expect("validated current segment").end_date
+            && !self.config.eval.end_date.as_deref().is_some_and(|end| end <= seg_end.as_str())
+        {
+            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                "eval.end_date exceeds active segment end_date {seg_end}"
+            )).into());
+        }
+        self.config.validate()?;
         let local_pool;
         let pool = match self.pool {
             Some(pool) => pool,
@@ -975,9 +1017,9 @@ impl<'a> MineOrchestrator<'a> {
         let lock = self.write_lock;
         let config_hash = self.config.config_hash();
         let guard = write_guard(lock);
-        let mut run = match resume_run_id {
-            Some(id) => store.get_mining_run(id)?,
-            None => store.create_mining_run(CreateMiningRunInput {
+        let mut run = match existing {
+            Some(run) => run,
+            None => store.create_mining_run_in_study(study.id, CreateMiningRunInput {
                 model: &self.config.llm.model, endpoint: &self.config.llm.endpoint,
                 config_hash: &config_hash, config_toml: &self.audit_config_toml(),
             })?,
@@ -998,6 +1040,7 @@ impl<'a> MineOrchestrator<'a> {
             save_run(store, &run, usage, lock)?;
             let dedup_gate = &self.config.dedup_gate;
             let mut session = MiningSession {
+                study_id: study.id, segment_seq: study.current_segment_seq,
                 perf: RoundPerf::default(),
                 pool, panel_cache, write_lock: lock,
                 eval: self.config.eval.to_eval_config()?,
@@ -1005,7 +1048,7 @@ impl<'a> MineOrchestrator<'a> {
                     sample_days: dedup_gate.sample_days, coarse_margin: dedup_gate.coarse_margin,
                     low_coverage_fallback: dedup_gate.low_coverage_fallback,
                 },
-                context: None, fingerprints: Vec::new(), accepted: self.accepted()?,
+                context: None, fingerprints: Vec::new(), accepted: self.accepted(study.id)?,
                 round_panels: HashMap::new(), round_fields: FieldSet::new(), hashes:HashMap::new(),round_ids:HashSet::new(),
             };
             let llm = &self.config.llm;
@@ -1030,7 +1073,7 @@ impl<'a> MineOrchestrator<'a> {
                                 .map(str::trim)
                                 .filter(|name| !name.is_empty())
                                 .map(str::to_owned),
-                            outcome: legacy_feedback(store, &attempt, &diagnostic)?,
+                            outcome: legacy_feedback(study.id, store, &attempt, &diagnostic)?,
                         },
                     };
                     round.feedback.push(feedback);
@@ -1045,7 +1088,7 @@ impl<'a> MineOrchestrator<'a> {
             let mut save_opening = persisted_opening.is_none();
             let opening = match persisted_opening {
                 Some(opening) => opening,
-                None => self.opening_prompt(&session.accepted)?,
+                None => self.opening_prompt(study.id, &session.accepted)?,
             };
             let batch_size = llm.batch_size;
             let system = build_system_prompt(
@@ -1162,7 +1205,7 @@ impl<'a> MineOrchestrator<'a> {
                     Ok(Precheck::Ready(pending)) => Some(&pending.checked),
                     _ => None,
                 });
-                session.hashes = lookup_history(store, checked, auto_flip)?;
+                session.hashes = lookup_history(store, session.study_id, checked, auto_flip)?;
                 for (_, _, stage) in &mut staged {
                     if let Ok(Precheck::Ready(pending)) = stage
                         && let Some(&existing) = session.hashes.get(dedup_key(&pending.checked, auto_flip))
@@ -1415,32 +1458,32 @@ impl<'a> MineOrchestrator<'a> {
             None => should_persist_rejected_quality(&report, universe_avg, &health, &self.config.quality_gate),
         };
         let persist = panel_and_fp.is_some() || (reserve && !store
-            .lookup_canonical_history(&[&checked.canonical_hash])?
+            .lookup_canonical_history_in_study(session.study_id, &[&checked.canonical_hash])?
             .values().flatten().any(|entry| entry.factor_id.is_some()));
         let factor_id = if persist {
-            let created = match store.create_factor(CreateFactorInput {
+            let created = match store.create_factor_in_study(session.study_id, CreateFactorInput {
                 expr_toml: &expr_toml, name: None, description, parents: &[], source: FactorSource::Llm,
                 source_model: Some(&self.config.llm.model),
             }) {
                 Ok(record) => record,
                 Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => {
                     drop(guard);
-                    let existing = store.get_factor(&existing_id.to_string())?;
+                    let existing = store.get_factor_in_study(Some(session.study_id), &existing_id.to_string())?;
                     return audit_rejection(RejectedCandidate::duplicate(
                         (Some(existing.id), existing.status), &expr_hash, &checked.canonical_hash,
                     ));
                 }
                 Err(error) => return Err(error.into()),
             };
-            store.save_factor_eval(&created.id.to_string(), &report)?;
+            store.save_factor_eval_in_study(session.study_id, Some(session.segment_seq), &created.id.to_string(), &report)?;
             Some(created.id)
         } else { None };
         let (outcome, detail, feedback) = if let Some((panel, fp)) = panel_and_fp {
             let id = factor_id.expect("accepted factor persisted");
             timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
-            let accepted = accept_factor(store, id, candidate.name.as_deref())?;
+            let accepted = accept_factor(store, session.study_id, id, candidate.name.as_deref())?;
             if let Some((old, _, _)) = &conflict {
-                set_status(store, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
+                set_status(store, session.study_id, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
                 session.round_ids.remove(old);
                 for (other, status) in session.hashes.values_mut() {
                     if *other == Some(*old) { *status = FactorStatus::Rejected; }
@@ -1461,13 +1504,13 @@ impl<'a> MineOrchestrator<'a> {
             (Accepted, detail, SanitizedOutcome::Accepted)
         } else if let Some((old, corr, _)) = conflict {
             if let Some(id) = factor_id {
-                set_status(store, id, FactorStatus::Rejected, Some(&format!("dup of #{old} (corr={corr:.3})")))?;
+                set_status(store, session.study_id, id, FactorStatus::Rejected, Some(&format!("dup of #{old} (corr={corr:.3})")))?;
             }
             let old_expr = &session.accepted.iter().find(|record| record.id == old).expect("accepted conflict").expr_toml;
             let feedback = SanitizedOutcome::from_correlated_conflict(old_expr.clone(), corr);
             (TooCorrelated, json!({"conflict_id": old, "corr": corr}), feedback)
         } else {
-            if let Some(id) = factor_id { set_status(store, id, FactorStatus::Rejected, None)?; }
+            if let Some(id) = factor_id { set_status(store, session.study_id, id, FactorStatus::Rejected, None)?; }
             let detail = json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
             (QualityFailed, detail, SanitizedOutcome::from_quality_verdict(&verdict))
         };
@@ -1724,6 +1767,7 @@ impl MineOrchestrator<'_> {
             .flat_map(|g| g.variants.iter().map(|(_, p)| &p.checked));
         session.hashes.extend(lookup_history(
             self.factor_store,
+            session.study_id,
             variants,
             quality.auto_flip_sign,
         )?);
@@ -2274,12 +2318,18 @@ impl MiningSession<'_> {
         let mut cached = BTreeMap::new();
         let ids: Vec<_> = specs.iter().map(|(id, _)| *id).collect();
         self.panel_cache.prune_fingerprints();
-        store.visit_accepted_fingerprints(hash, expected, &ids, |id, fp| {
-            let (shared, hit) = self.panel_cache.share_fingerprint(id, fp);
-            cached.insert(id, shared);
-            self.perf.dedup.fingerprints_read += 1;
-            self.perf.dedup.fingerprints_shared += usize::from(hit);
-        })?;
+        store.visit_accepted_fingerprints_in_study(
+            self.study_id,
+            hash,
+            expected,
+            &ids,
+            |id, fp| {
+                let (shared, hit) = self.panel_cache.share_fingerprint(id, fp);
+                cached.insert(id, shared);
+                self.perf.dedup.fingerprints_read += 1;
+                self.perf.dedup.fingerprints_shared += usize::from(hit);
+            },
+        )?;
         self.perf.dedup.fingerprint_read_ms += elapsed_ms(started);
         let missing: Vec<_> = specs
             .iter()
@@ -2332,7 +2382,7 @@ impl MiningSession<'_> {
         store: &FactorStore,
         expected: (usize, usize),
     ) -> Result<(), LlmError> {
-        let current = store.list_accepted_expressions()?;
+        let current = store.list_accepted_expressions_in_study(self.study_id)?;
         let known: HashSet<i64> = self.accepted.iter().map(|record| record.id).collect();
         let active: HashSet<i64> = current.iter().map(|record| record.id).collect();
         if known == active {
@@ -2397,14 +2447,15 @@ fn save_run(
 }
 
 #[rustfmt::skip]
-fn set_status(store: &FactorStore, id: i64, new_status: FactorStatus, status_note: Option<&str>) -> Result<FactorRecord, LlmError> {
-    store.update_factor_status(UpdateStatusInput {
+fn set_status(store: &FactorStore, study_id: i64, id: i64, new_status: FactorStatus, status_note: Option<&str>) -> Result<FactorRecord, LlmError> {
+    store.update_factor_status_in_study(study_id, UpdateStatusInput {
         target: &id.to_string(), new_status, status_note, name: None, description: None,
     }).map_err(Into::into)
 }
 
 fn accept_factor(
     store: &FactorStore,
+    study_id: i64,
     id: i64,
     proposed_name: Option<&str>,
 ) -> Result<FactorRecord, LlmError> {
@@ -2412,19 +2463,22 @@ fn accept_factor(
     if let Some(name) = proposed_name.filter(|name| validate_factor_name(name).is_ok()) {
         let names = std::iter::once(name.to_owned()).chain((2..=99).map(|n| format!("{name}_{n}")));
         for name in names {
-            match store.update_factor_status(UpdateStatusInput {
-                target: &target,
-                new_status: FactorStatus::Accepted,
-                status_note: None,
-                name: Some(&name),
-                description: None,
-            }) {
+            match store.update_factor_status_in_study(
+                study_id,
+                UpdateStatusInput {
+                    target: &target,
+                    new_status: FactorStatus::Accepted,
+                    status_note: None,
+                    name: Some(&name),
+                    description: None,
+                },
+            ) {
                 Err(FactorStoreError::DuplicateName { .. }) => continue,
                 result => return Ok(result?),
             }
         }
     }
-    set_status(store, id, FactorStatus::Accepted, None)
+    set_status(store, study_id, id, FactorStatus::Accepted, None)
 }
 
 #[cfg(test)]

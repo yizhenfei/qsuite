@@ -25,6 +25,7 @@ async fn concurrent_waves_reuse_blocks_and_cancel_only_the_waiting_request() {
     assert_eq!(worker.event().await["exit_code"], 1);
     let store = FactorStore::new(server.dir.path().join("home/db/qsuite.db"));
     assert!(!store.path().exists());
+    seed_study(&store, "default");
     worker.send(server.wave(1)).await;
     let first = worker.event().await;
     assert_eq!(first["progress"]["model"], "override-model");
@@ -125,6 +126,10 @@ async fn concurrent_waves_reuse_blocks_and_cancel_only_the_waiting_request() {
 #[tokio::test]
 async fn drain_commits_the_current_round_and_idle_worker_exits() {
     let server = Server::new(1).await;
+    seed_study(
+        &FactorStore::new(server.dir.path().join("home/db/qsuite.db")),
+        "default",
+    );
     let mut worker = launch(&server).await;
     worker.send(server.wave(1)).await;
     let run = worker.event().await["progress"]["run_id"].as_i64().unwrap();
@@ -155,6 +160,10 @@ async fn scheduler_recovers_both_runs_after_sigkill_then_respawns_after_idle() {
     use qsuite_jobs::{CostPolicy, JobManager, JobStatus, JobsConfig, SubmitMiningJobRequest};
     use rust_decimal::Decimal;
     let server = Server::new(1).await;
+    seed_study(
+        &FactorStore::new(server.dir.path().join("home/db/qsuite.db")),
+        "default",
+    );
     let mut cfg =
         JobsConfig::new(qsuite_storage::config::resolve(Some(server.path.clone())).unwrap());
     cfg.qworker_bin = env!("CARGO_BIN_EXE_qworker").into();
@@ -170,6 +179,7 @@ async fn scheduler_recovers_both_runs_after_sigkill_then_respawns_after_idle() {
     let submit = |limit| {
         manager
             .submit_mining_job(SubmitMiningJobRequest {
+                study_id: None,
                 title: None,
                 model_id: 1,
                 config_toml: Some(
@@ -307,6 +317,10 @@ async fn scheduler_recovers_both_runs_after_sigkill_then_respawns_after_idle() {
 async fn codex_wave_reports_cache_usage_and_stops_on_quota() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let server = Server::new(0).await;
+    seed_study(
+        &FactorStore::new(server.dir.path().join("home/db/qsuite.db")),
+        "default",
+    );
     let binary = server.dir.path().join("mock-codex");
     let state = server.dir.path().join("resumed");
     fs::write(&binary, format!(r#"#!/bin/sh

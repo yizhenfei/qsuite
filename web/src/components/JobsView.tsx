@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
-import type { Job, JobSortField, JobSortOrder, ServiceStatus } from '../api/types';
+import type { Job, JobSortField, JobSortOrder, ServiceStatus, JobStatus, StudyRecord } from '../api/types';
 import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
@@ -212,7 +212,11 @@ function renderCell(job: Job, key: Column['key'], usdToCny: string): ReactNode {
   }
 }
 
-export default function JobsView({ tab, onTabChange, status, pending, openMaintenance, notify, refreshStatus }: {
+export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, onTabChange, status, pending, openMaintenance, notify, refreshStatus }: {
+  study: StudyRecord;
+  jobCounts: Record<JobStatus, number>;
+  canCreate: boolean;
+  onMutated?: () => void;
   tab: Filter;
   onTabChange: (tab: Filter) => void;
   status?: ServiceStatus;
@@ -236,11 +240,11 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
 
   useEffect(() => { setPage(0); }, [tab]);
   const readJobs = useCallback((signal: AbortSignal) =>
-    api.jobs(filter, pageSize + 1, page * pageSize, signal, sort, order), [filter, page, sort, order]);
+    api.jobs(filter, pageSize + 1, page * pageSize, signal, sort, order, study.id), [filter, page, sort, order, study.id]);
   const jobs = useQuery(readJobs, { refresh: revision, interval: 3000 });
   const items = jobs.data?.slice(0, pageSize) ?? [];
   const visible = columns.filter((column) => column.visible);
-  const counts = status?.job_counts;
+  const counts = jobCounts;
 
   function changeColumns(next: Column[]) {
     setColumns(next);
@@ -268,6 +272,7 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
   function refresh() {
     setRevision((value) => value + 1);
     refreshStatus();
+    onMutated?.();
   }
 
   async function stop(id: number) {
@@ -321,7 +326,8 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
             <span className="dot" aria-hidden="true" /><span><span className="mono">{pending}</span> 条报价变动待确认</span>
           </button>}
           <Columns columns={columns} onChange={changeColumns} />
-          <button type="button" className="button primary" onClick={() => setCreating(true)}>+ 新建任务</button>
+          {canCreate ? <button type="button" className="button primary" onClick={() => setCreating(true)}>新建任务</button>
+            : <span className="muted">该阶段已定版</span>}
         </div>
       </div>
       <ErrorText message={actionError} />
@@ -400,7 +406,7 @@ export default function JobsView({ tab, onTabChange, status, pending, openMainte
       </div>
       <Pagination page={page} hasNext={(jobs.data?.length ?? 0) > pageSize} onChange={setPage} />
       {selected && <JobDrawer key={selected.id} initialJob={selected} usdToCny={usdToCny} notify={notify} onChanged={refresh} onClose={() => setSelected(undefined)} />}
-      {creating && <NewJobModal usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
+      {canCreate && creating && <NewJobModal study={study} usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
         const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;
         selectFilter(slotsFull ? 'queued' : 'running');

@@ -19,14 +19,17 @@ use serde_json::Value;
 const FIRST: &str = "510300.SH";
 const SECOND: &str = "510500.SH";
 
-fn build_plugin(target: &Path) -> PathBuf {
+fn build_plugin() -> PathBuf {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = workspace.join("target");
     let manifest =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/etf-momentum/Cargo.toml");
     let output = Command::new(env!("CARGO"))
         .args(["build", "--offline", "--locked", "--manifest-path"])
         .arg(manifest)
+        .current_dir(workspace)
         .arg("--target-dir")
-        .arg(target)
+        .arg(&target)
         .output()
         .unwrap();
     assert!(
@@ -64,7 +67,29 @@ fn publish_market(path: &Path) {
         )
         .unwrap()
     });
-    data.publish_security_info(&securities).unwrap();
+    let mut info = securities.to_vec();
+    let stock = "600001.SH".parse().unwrap();
+    info.push(
+        SecurityInfo::stock(
+            stock,
+            qsuite_core::infer_stock_board(stock).unwrap(),
+            "Sample",
+            CALENDAR_START_DATE,
+            None,
+        )
+        .unwrap(),
+    );
+    info.push(
+        SecurityInfo::index(
+            "000905.SH".parse().unwrap(),
+            "CSI 500",
+            CALENDAR_START_DATE,
+            None,
+        )
+        .unwrap(),
+    );
+    info.sort_by_key(|s| s.security_id);
+    data.publish_security_info(&info).unwrap();
     let mut rows = Vec::new();
     for (security, prices) in securities
         .iter()
@@ -155,7 +180,7 @@ fn cli(home: &Path, args: &[&str]) -> Output {
 #[test]
 fn all_subcommands_round_trip_with_a_dynamic_strategy() {
     let temp = tempfile::tempdir().unwrap();
-    let plugin = build_plugin(&temp.path().join("target"));
+    let plugin = build_plugin();
     let plugin = plugin.to_str().unwrap();
     let db = temp.path().join("db/qsuite.db");
     let data = temp.path().join("market");
@@ -466,4 +491,111 @@ fn legacy_storage_options_are_removed() {
         cli(temp.path(), &["list", flag, "legacy"])
             .error(1, &format!("unexpected argument '{flag}'"));
     }
+}
+
+#[test]
+fn study_run_requires_unlocked_dates_and_saves_binding() {
+    use qsuite_factor_store::{
+        CreateStudyInput, FactorStore, PhaseKind, StudyPhaseBinding, StudySegmentInput,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let market = home.join("market");
+    publish_market(&market);
+    let data = DataStore::new(market);
+    let id = "000905.SH".parse().unwrap();
+    let p = Decimal::from(1000);
+    let bars = [
+        "2024-01-31",
+        "2024-02-01",
+        "2024-02-02",
+        "2024-03-01",
+        "2024-03-04",
+    ]
+    .map(|date| qsuite_core::IndexDailyBar {
+        index_id: id,
+        trade_date: date.parse().unwrap(),
+        open: p,
+        close: p,
+        high: p,
+        low: p,
+        pre_close: p,
+        volume: 1000,
+        amount: p,
+    });
+    data.publish_index_tables(
+        &bars,
+        &[qsuite_core::IndexConstituent {
+            index_id: id,
+            security_id: "600001.SH".parse().unwrap(),
+            in_date: bars[0].trade_date,
+            out_date: None,
+        }],
+    )
+    .unwrap();
+    let db = home.join("db/qsuite.db");
+    let factors = FactorStore::new(&db);
+    let study = factors
+        .create_study(CreateStudyInput {
+            name: "trial",
+            description: "",
+            universe: "all-etf",
+            benchmark: "000905.SH",
+            min_list_days: 60,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "Research".into(),
+                    start_date: "2024-01-01".into(),
+                    end_date: Some("2024-01-31".into()),
+                },
+                StudySegmentInput {
+                    name: "Test".into(),
+                    start_date: "2024-02-01".into(),
+                    end_date: Some("2024-03-04".into()),
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::StrategyBacktest,
+                    segment_seq: 2,
+                },
+            ],
+            set_default: true,
+        })
+        .unwrap();
+    let plugin = build_plugin();
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "run",
+            plugin.to_str().unwrap(),
+            "--study",
+            "trial",
+            "--save",
+            "--param",
+            "lookback=1",
+            "--param",
+            "pool=510300.SH,510500.SH",
+            "--format",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        cli(home, &args)
+    };
+    run(&[]).error(1, "not unlocked");
+    factors.advance_study("trial").unwrap();
+    run(&["--end", "2024-03-05"]).error(1, "exceeds unlocked");
+    run(&[]).success();
+    let runs = cli(home, &["list", "--study", "trial", "--format", "json"]).json();
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_eq!(runs[0]["benchmark"], "000905.SH");
+    assert_eq!(runs[0]["study_id"], study.id);
+    assert_eq!(runs[0]["segment_seq"], 2);
+    assert_eq!(runs[0]["start_date"], "2024-02-01");
+    assert_eq!(runs[0]["end_date"], "2024-03-04");
 }

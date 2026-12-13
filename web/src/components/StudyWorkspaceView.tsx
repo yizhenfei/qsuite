@@ -1,0 +1,200 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api } from '../api/client';
+import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySegment } from '../api/types';
+import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
+import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
+import type { Notify } from './ui';
+import { currentStep, phaseLabels, phases, phaseSeq, resolveSubview } from './study';
+import JobsView from './JobsView';
+import FactorsView from './FactorsView';
+
+function Lock() {
+  return <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+    <rect x="4" y="8" width="12" height="10" rx="2" />
+    <path d="M6.5 8V5.5a3.5 3.5 0 0 1 7 0V8M10 12v2" />
+  </svg>;
+}
+
+function range(segment: StudySegment) {
+  return `${segment.start_date} ~ ${segment.end_date ?? '最新'}`;
+}
+
+function Overview({ study, onVoid }: { study: StudyRecord; onVoid: () => void }) {
+  const fields = [['股票池', study.universe], ['基准指数', study.benchmark],
+    ['行业中性化', study.neutralize], ['成交价口径', study.exec_price]];
+  return <section className="view" aria-label="概览">
+    <div className="factor-grid">
+      {fields.map(([label, value]) => <dl className="surface factor-card" key={label}>
+        <dt className="muted">{label}</dt><dd className="mono">{value}</dd>
+      </dl>)}
+    </div>
+    <div className="surface table-scroll">
+      <table className="data-table">
+        <thead><tr><th>样本段</th><th>时间区间</th><th>绑定环节</th><th>状态</th></tr></thead>
+        <tbody>{study.segments.map((s) => <tr key={s.seq}>
+          <td>{s.name}</td><td className="mono nowrap">{range(s)}</td><td>{phaseLabels(study, s.seq)}</td>
+          <td>{s.seq > study.current_segment_seq ? <span className="icon-label muted nowrap"><Lock />未开启</span>
+            : s.seq === study.current_segment_seq && study.status === 'active'
+              ? <span className="icon-label nowrap"><span className="dot blue" />当前样本段</span>
+              : <span className="icon-label nowrap"><span className="dot green" />已定版</span>}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+    {study.status === 'active' && <button className="text-button muted void-study" onClick={onVoid}>作废此课题…</button>}
+  </section>;
+}
+
+type Action = 'advance' | 'completed' | 'voided';
+
+function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess }: {
+  detail: StudyDetail;
+  action: Action;
+  current: StudySegment;
+  next?: StudySegment;
+  onClose: () => void;
+  onSuccess: (detail: StudyDetail) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const titles = { advance: '确认推进至下一阶段？', completed: '确认完成此课题？', voided: '确认作废此课题？' };
+  const labels = { advance: '确认推进', completed: '完成课题', voided: '确认作废' };
+
+  async function confirm() {
+    setBusy(true);
+    setError(undefined);
+    try {
+      onSuccess(action === 'advance' ? await api.advanceStudy(detail.study.id)
+        : await api.updateStudy(detail.study.id, { status: action }));
+    } catch (cause) {
+      setError(errorMessage(cause));
+      setBusy(false);
+    }
+  }
+
+  return <Dialog title={titles[action]} busy={busy} onClose={onClose}>
+    <div className="dialog-body form-stack">
+      {action === 'advance' && next && <>
+        <p>「{current.name}」将定版，环节产出转为只读。推进后将开启「{next.name}」（{range(next)}）。此操作不可撤销。</p>
+        {detail.advance_warnings.map((w) => <div key={w.code} className="study-warning amber">{w.message}</div>)}
+      </>}
+      {action === 'voided' && <p>作废「{detail.study.name}」将取消所有排队和运行中的挖掘任务。此操作不可撤销。</p>}
+      {action === 'completed' && <p>完成后「{current.name}」将定版，课题转为只读。</p>}
+      <ErrorText message={error} />
+    </div>
+    <footer className="dialog-footer">
+      <button className="button muted" disabled={busy} onClick={onClose}>取消</button>
+      <button className={action === 'voided' ? 'button danger' : 'button primary'} disabled={busy}
+        onClick={confirm}>{busy ? '处理中…' : labels[action]}</button>
+    </footer>
+  </Dialog>;
+}
+
+interface Props {
+  route: StudyRoute;
+  onStudyLoaded: (name: string) => void;
+  onSubviewChange: (view: StudySubview, options?: { replace: boolean }) => void;
+  onJobTabChange: (tab: JobTab) => void;
+  onFactorTabChange: (tab: FactorTab) => void;
+  status?: ServiceStatus;
+  pending: number;
+  openMaintenance: () => void;
+  notify: Notify;
+  refreshStatus: () => void;
+}
+
+export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChange, onJobTabChange,
+  onFactorTabChange, status, pending, openMaintenance, notify, refreshStatus }: Props) {
+  const [poll, setPoll] = useState(true);
+  const [action, setAction] = useState<Action>();
+  const [expandedPhase, setExpandedPhase] = useState<PhaseKind | null>(null);
+  const read = useCallback((signal: AbortSignal) => api.study(route.studyId, signal), [route.studyId]);
+  const query = useQuery(read, { interval: poll ? 5000 : undefined });
+  const detail = query.data;
+  const study = detail?.study;
+  const view = study && resolveSubview(study, route.subview);
+
+  useEffect(() => {
+    if (study) {
+      setPoll(study.status === 'active');
+      onStudyLoaded(study.name);
+    }
+  }, [study?.name, study?.status, onStudyLoaded]);
+  useEffect(() => {
+    if (view && view !== route.subview) onSubviewChange(view, { replace: true });
+  }, [view, route.subview, onSubviewChange]);
+  useEffect(() => {
+    const parent = phases.find((p) => p.views.length > 1 && p.views.some(([key]) => key === view));
+    setExpandedPhase(parent?.kind ?? null);
+  }, [view]);
+  useEffect(() => setAction(undefined), [study?.current_segment_seq, study?.status]);
+
+  if (!study || !detail || !view) return query.loading ? <Empty>正在加载课题…</Empty>
+    : <ErrorText message={query.error} retry={query.retry} />;
+
+  const current = study.segments.find((s) => s.seq === study.current_segment_seq)!;
+  const next = study.segments.find((s) => s.seq === current.seq + 1);
+  const active = study.status === 'active';
+  const canCreate = active && phaseSeq(study, 'factor_mining') === current.seq;
+
+  function changed(updated: StudyDetail) {
+    setAction(undefined);
+    query.update(() => updated);
+    query.retry();
+    refreshStatus();
+    onSubviewChange(resolveSubview(updated.study), { replace: true });
+    notify(updated.study.status === 'voided' ? '课题已作废' : updated.study.status === 'completed'
+      ? '课题已完成' : `已推进至 ${next?.name}`);
+  }
+
+  return <div className="study-workspace">
+    <aside className="surface study-sidebar">
+      <div className="study-stage">
+        <span className="muted">当前阶段</span>
+        <strong>{current.name}</strong>
+        {active ? <button className="button" onClick={() => setAction(next ? 'advance' : 'completed')}>
+          {next ? `推进至 ${next.name} →` : '完成课题'}
+        </button> : <span className="icon-label"><span className={study.status === 'completed' ? 'dot green' : 'dot muted'} />
+          {currentStep(study)}</span>}
+      </div>
+      <nav className="study-menu" aria-label="研究环节">
+        <button aria-current={view === 'overview' ? 'page' : undefined} onClick={() => onSubviewChange('overview')}>概览</button>
+        {phases.map(({ kind, label, views }) => {
+          const seq = phaseSeq(study, kind);
+          if (!seq) return null;
+          const locked = seq > current.seq;
+          const leaf = views.length === 1;
+          const expanded = !locked && !leaf && expandedPhase === kind;
+          const target = views[0][0];
+          const segment = study.segments.find((s) => s.seq === seq)!;
+          return <div key={kind} className="phase-group">
+            <button disabled={locked} title={locked ? `推进至「${segment.name}」后开启` : undefined}
+              aria-expanded={leaf || locked ? undefined : expanded}
+              aria-current={views.some(([key]) => key === view) && !expanded ? 'page' : undefined}
+              onClick={() => {
+                if (expanded) return setExpandedPhase(null);
+                setExpandedPhase(leaf ? null : kind);
+                onSubviewChange(target);
+              }}>
+              {label}{active && seq === current.seq && <span className="dot blue" />}
+              {locked ? <Lock /> : !leaf && <span aria-hidden="true" className="muted">{expanded ? '▾' : '▸'}</span>}
+            </button>
+            {expanded && views.map(([key, title]) => <button className="phase-child" key={key}
+              aria-current={view === key ? 'page' : undefined} onClick={() => onSubviewChange(key)}>{title}</button>)}
+          </div>;
+        })}
+      </nav>
+    </aside>
+    <div className="study-canvas view">
+      <ErrorText message={query.error} retry={query.retry} />
+      {view === 'overview' ? <Overview study={study} onVoid={() => setAction('voided')} />
+        : view === 'mining-jobs' ? <JobsView study={study} jobCounts={detail.job_counts} canCreate={canCreate}
+          tab={route.jobTab} onTabChange={onJobTabChange} onMutated={query.retry} status={status} pending={pending}
+          openMaintenance={openMaintenance} refreshStatus={refreshStatus} notify={notify} />
+        : view === 'mining-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
+          onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')} notify={notify} onMutated={query.retry} />
+        : <section className="surface"><Empty>暂未提供 Web 界面，请通过命令行工具执行（后续专项建设）</Empty></section>}
+    </div>
+    {action && active && <AdvanceStudyDialog detail={detail} current={current} next={next} action={action}
+      onClose={() => setAction(undefined)} onSuccess={changed} />}
+  </div>;
+}

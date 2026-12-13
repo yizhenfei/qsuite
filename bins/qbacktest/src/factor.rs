@@ -43,6 +43,17 @@ pub fn resolve_factors(
     config: &BacktestConfig,
     library_path: Option<&Path>,
 ) -> Result<BTreeMap<String, DailyFactors>, FactorError> {
+    resolve_in_study(None, targets, layout, sqlite, market, config, library_path)
+}
+pub(super) fn resolve_in_study(
+    study_id: Option<i64>,
+    targets: &[String],
+    layout: &StorageLayout,
+    sqlite: &SqliteConfig,
+    market: &DataStore,
+    config: &BacktestConfig,
+    library_path: Option<&Path>,
+) -> Result<BTreeMap<String, DailyFactors>, FactorError> {
     let mut seen = BTreeSet::new();
     for target in targets {
         let reference = TargetRef::parse(target).map_err(|error| {
@@ -67,7 +78,7 @@ pub fn resolve_factors(
         let load_error =
             |error: &dyn fmt::Display| FactorError::Load(format!("--factor {target}: {error}"));
         let detail = store
-            .get_factor_detail(target)
+            .get_factor_detail_in_study(study_id, target)
             .map_err(|error| load_error(&error))?;
         let daily = resolve_source(&detail, &models_dir, &mut engine, config, library_path)
             .map_err(|error| load_error(error.as_ref()))?;

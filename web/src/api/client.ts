@@ -1,4 +1,5 @@
 import type {
+  StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
@@ -71,6 +72,14 @@ export const api = {
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
   logout: () => write<{ authenticated: false }>('/auth/logout', 'POST'),
   status: (signal?: AbortSignal) => request<ServiceStatus>('/status', { signal }),
+  studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
+  studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
+    request<StudyPage>(`/studies${queryString(params)}`, { signal }),
+  createStudy: (input: CreateStudyInput) => write<StudyRecord>('/studies', 'POST', input),
+  study: (id: number, signal: AbortSignal) => request<StudyDetail>(`/studies/${id}`, { signal }),
+  updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
+  setDefaultStudy: (id: number) => write<StudyDetail>(`/studies/${id}/set-default`, 'POST'),
+  advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
   jobs: (
     status: JobStatusFilter | undefined,
     limit: number,
@@ -78,13 +87,14 @@ export const api = {
     signal: AbortSignal,
     sort?: JobSortField,
     order?: JobSortOrder,
+    studyId?: number,
   ) =>
-    request<Job[]>(`/jobs${queryString({ status, sort, order, limit, offset })}`, { signal }),
+    request<Job[]>(`/jobs${queryString({ status, sort, order, limit, offset, study_id: studyId })}`, { signal }),
   job: (id: number, signal: AbortSignal) => request<JobDetail>(`/jobs/${id}`, { signal }),
   factors: (params: FactorQuery, signal: AbortSignal) =>
     request<FactorPage>(`/factors${queryString({ ...params })}`, { signal }),
-  factor: (id: number, signal: AbortSignal) => request<FactorFullDetail>(`/factors/${id}`, { signal }),
-  updateFactor: (id: number, input: UpdateFactor) => write<FactorFullDetail>(`/factors/${id}`, 'PUT', input),
+  factor: (id: number, signal: AbortSignal, studyId?: number) => request<FactorFullDetail>(`/factors/${id}${queryString({ study_id: studyId })}`, { signal }),
+  updateFactor: (id: number, input: UpdateFactor, studyId?: number) => write<FactorFullDetail>(`/factors/${id}${queryString({ study_id: studyId })}`, 'PUT', input),
   submitJob: (input: SubmitJobInput) => write<Job>('/jobs', 'POST', input),
   updateJobCostPolicy: (id: number, input: UpdateCostPolicyInput) => write<Job>(`/jobs/${id}/cost-policy`, 'PUT', input),
   cancelJob: (id: number) => write<Job>(`/jobs/${id}/cancel`, 'POST'),

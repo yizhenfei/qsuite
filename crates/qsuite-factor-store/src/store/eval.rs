@@ -16,10 +16,14 @@ macro_rules! archive {
 }
 
 const FACTOR_LIST_FILTERS: &str = r"
-    FROM factors f
-    LEFT JOIN factor_evals e ON e.id=(SELECT id FROM factor_evals WHERE factor_id=f.id
-        AND (?1 IS NULL OR universe=?1) ORDER BY evaluated_at DESC,id DESC LIMIT 1)
-    WHERE (?1 IS NULL OR e.id IS NOT NULL) AND (?2 IS NULL OR f.status=?2)
+    FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+    LEFT JOIN factor_evals e ON e.id=(
+        SELECT a.eval_id FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id
+        WHERE a.study_id=sf.study_id AND a.factor_id=f.id AND a.segment_seq<=?8
+          AND (?9 IS NULL OR a.segment_seq=?9) AND (?10 IS NULL OR v.end_date<=?10)
+          AND (?1 IS NULL OR v.universe=?1)
+        ORDER BY a.segment_seq DESC LIMIT 1)
+    WHERE sf.study_id=?7 AND (?1 IS NULL OR e.id IS NOT NULL) AND (?2 IS NULL OR sf.status=?2)
         AND (?3 IS NULL OR f.source=?3) AND (?4 IS NULL OR f.created_at>=?4)
         AND (?5 IS NULL OR f.kind=?5)
         AND (?6 IS NULL OR CAST(f.id AS TEXT) LIKE ?6 ESCAPE '\'
@@ -34,6 +38,7 @@ struct FactorDetailParts<E> {
     parents: Vec<RelatedFactorSummary>,
     children: Vec<RelatedFactorSummary>,
     evals: Vec<E>,
+    segment_evals: Vec<FactorSegmentEval>,
     lgbm_spec: Option<LgbmFactorSpec>,
 }
 
@@ -43,12 +48,61 @@ impl FactorStore {
         target: &str,
         report: &FactorEvalReport,
     ) -> Result<(FactorRecord, i64)> {
+        self.save_factor_eval_in_study(self.resolve_study(None)?.id, None, target, report)
+    }
+    pub fn save_factor_eval_in_study(
+        &self,
+        study_id: i64,
+        segment_seq: Option<i32>,
+        target: &str,
+        report: &FactorEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
         let mut conn = self.existing_rw(target)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let study = load_study(&tx, Some(study_id))?;
+        let start = report.config.start_date.to_string();
+        let end = report.config.end_date.to_string();
+        let seq = segment_seq.unwrap_or_else(|| {
+            study
+                .segments
+                .iter()
+                .find(|s| {
+                    s.seq <= study.current_segment_seq
+                        && s.start_date <= start
+                        && s.end_date.as_ref().is_none_or(|max| &end <= max)
+                })
+                .map_or(study.current_segment_seq, |s| s.seq)
+        });
+        check_end(&study, seq, &end)?;
         let id = resolve(&tx, target)?;
-        let factor = record(&tx, id)?;
-        let eval_id = archive_eval(&tx, &factor, report)?;
-        let factor = record(&tx, id)?;
+        let factor = match record(&tx, study_id, id) {
+            Ok(f) => f,
+            Err(FactorStoreError::NotFound(_)) => {
+                let (kind, source): (String, String) =
+                    tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                let kind = parse_stored(kind)?;
+                require_phase(&study, production_phase(kind))?;
+                let origin = match kind {
+                    FactorKind::Lgbm => {
+                        check_end(
+                            &study,
+                            study.current_segment_seq,
+                            &lgbm::load_spec(&tx, id)?.train_end_date,
+                        )?;
+                        StudyFactorOrigin::Combined
+                    }
+                    FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
+                    FactorKind::Expr => StudyFactorOrigin::Manual,
+                };
+                attach(&tx, study_id, id, origin)?;
+                record(&tx, study_id, id)?
+            }
+            Err(e) => return Err(e),
+        };
+        let eval_id = archive_eval(&tx, &study, seq, &factor, report)?;
+        let factor = record(&tx, study_id, id)?;
         tx.commit()?;
         Ok((factor, eval_id))
     }
@@ -70,6 +124,18 @@ impl FactorStore {
             return Ok(FactorPage::default());
         };
         let tx = conn.transaction()?;
+        if query.study_id.is_none()
+            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM studies)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Ok(FactorPage::default());
+        }
+        let study = load_study(&tx, query.study_id)?;
+        if let Some(seq) = query.segment_seq {
+            check_seq(&study, seq)?;
+        }
+        let max_end = study.current_segment().and_then(|s| s.end_date.as_deref());
         let direction = match query.order.unwrap_or(match query.sort {
             FactorSortField::Id => FactorSortOrder::Asc,
             _ => FactorSortOrder::Desc,
@@ -95,15 +161,21 @@ impl FactorStore {
             FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
         };
         let sql = format!(
-            "SELECT f.id AS listed_id,e.* {FACTOR_LIST_FILTERS} ORDER BY {order} LIMIT ?8 OFFSET ?7"
+            "SELECT f.id AS listed_id,e.* {FACTOR_LIST_FILTERS}
+             ORDER BY {order}
+             LIMIT ?12 OFFSET ?11"
         );
-        let filters: [&dyn rusqlite::ToSql; 6] = [
+        let filters: [&dyn rusqlite::ToSql; 10] = [
             &query.universe,
             &query.status.map(|status| status.to_string()),
             &query.source.map(|source| source.to_string()),
             &since,
             &query.kind.map(|kind| kind.to_string()),
             &query.query.as_deref().and_then(like_pattern),
+            &study.id,
+            &study.current_segment_seq,
+            &query.segment_seq,
+            &max_end,
         ];
         let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
         let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
@@ -120,7 +192,8 @@ impl FactorStore {
                 .map(|_| FactorEvalSummary::from_row(row))
                 .transpose()?;
             page.items.push(FactorListItem {
-                factor: record(&tx, row.get("listed_id")?)?,
+                factor: record(&tx, study.id, row.get("listed_id")?)?,
+                segment_evals: segment_evals(&tx, &study, row.get("listed_id")?)?,
                 eval,
             });
         }
@@ -131,27 +204,54 @@ impl FactorStore {
                 |row| row.get(0),
             )?;
             page.universes = tx
-                .prepare("SELECT DISTINCT universe FROM factor_evals ORDER BY universe")?
-                .query_map([], |row| row.get(0))?
+                .prepare(
+                    "SELECT DISTINCT e.universe
+             FROM study_segment_evals a
+             JOIN factor_evals e ON e.id=a.eval_id
+             WHERE a.study_id=?1 AND a.segment_seq<=?2
+             AND (?3 IS NULL OR e.end_date<=?3)
+             ORDER BY e.universe",
+                )?
+                .query_map(
+                    params![study.id, study.current_segment_seq, max_end],
+                    |row| row.get(0),
+                )?
                 .collect::<rusqlite::Result<_>>()?;
-            page.status_counts = status_counts(&tx)?;
+            page.status_counts = status_counts(&tx, study.id)?;
         }
         Ok(page)
     }
 
     pub fn get_factor_detail(&self, target: &str) -> Result<FactorDetail> {
-        let parts = self.read_factor_detail(target, |row| Ok(FactorEvalSummary::from_row(row)?))?;
+        self.get_factor_detail_in_study(None, target)
+    }
+    pub fn get_factor_detail_in_study(
+        &self,
+        study_id: Option<i64>,
+        target: &str,
+    ) -> Result<FactorDetail> {
+        let parts = self.read_factor_detail(study_id, target, |row| {
+            Ok(FactorEvalSummary::from_row(row)?)
+        })?;
         Ok(FactorDetail {
             factor: parts.factor,
             parents: parts.parents,
             children: parts.children,
             evals: parts.evals,
+            segment_evals: parts.segment_evals,
             lgbm_spec: parts.lgbm_spec,
         })
     }
 
     pub fn get_factor_full_detail(&self, target: &str) -> Result<FactorFullDetail> {
-        let parts = self.read_factor_detail(target, |row| {
+        self.get_factor_full_detail_in_study(None, target)
+    }
+    pub fn get_factor_full_detail_in_study(
+        &self,
+        study_id: Option<i64>,
+        target: &str,
+    ) -> Result<FactorFullDetail> {
+        let parts = self.read_factor_detail(study_id, target, |row| {
             let detail_json: String = row.get("detail_json")?;
             Ok(FactorEvalWithDetail {
                 summary: FactorEvalSummary::from_row(row)?,
@@ -163,12 +263,14 @@ impl FactorStore {
             parents: parts.parents,
             children: parts.children,
             evals: parts.evals,
+            segment_evals: parts.segment_evals,
             lgbm_spec: parts.lgbm_spec,
         })
     }
 
     fn read_factor_detail<E>(
         &self,
+        study_id: Option<i64>,
         target: &str,
         read_eval: impl Fn(&rusqlite::Row<'_>) -> Result<E>,
     ) -> Result<FactorDetailParts<E>> {
@@ -176,30 +278,77 @@ impl FactorStore {
             .open_ro_if_exists()?
             .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
         let tx = conn.transaction()?;
+        let study = load_study(&tx, study_id)?;
         let id = resolve(&tx, target)?;
+        let factor = record(&tx, study.id, id)?;
+        let max_end = study.current_segment().and_then(|s| s.end_date.as_deref());
         let mut stmt = tx.prepare(
-            "SELECT * FROM factor_evals WHERE factor_id=?1 ORDER BY evaluated_at DESC,id DESC",
+            "WITH anchors AS (
+    SELECT eval_id, max(segment_seq) FILTER (WHERE study_id=?3 AND segment_seq<=?4) AS visible_seq
+    FROM study_segment_evals WHERE factor_id=?1 GROUP BY eval_id
+ )
+ SELECT e.* FROM factor_evals e LEFT JOIN anchors a ON a.eval_id=e.id
+ WHERE e.factor_id=?1 AND (?2 IS NULL OR e.end_date<=?2)
+   AND (a.eval_id IS NULL OR a.visible_seq IS NOT NULL)
+ ORDER BY a.visible_seq DESC,e.evaluated_at DESC,e.id DESC",
         )?;
-        let mut rows = stmt.query([id])?;
+        let mut rows = stmt.query(params![id, max_end, study.id, study.current_segment_seq])?;
         let mut evals = Vec::new();
         while let Some(row) = rows.next()? {
             evals.push(read_eval(row)?);
         }
-        let factor = record(&tx, id)?;
+        let segment_evals = segment_evals(&tx, &study, id)?;
         let lgbm_spec = (factor.kind == FactorKind::Lgbm)
             .then(|| lgbm::load_spec(&tx, id))
             .transpose()?;
         Ok(FactorDetailParts {
             factor,
             lgbm_spec,
-            parents: related(&tx, id, "child_id", "parent_id")?,
-            children: related(&tx, id, "parent_id", "child_id")?,
+            parents: related(&tx, &study, id, "child_id", "parent_id")?,
+            children: related(&tx, &study, id, "parent_id", "child_id")?,
             evals,
+            segment_evals,
         })
     }
 }
 
-fn like_pattern(keyword: &str) -> Option<String> {
+fn check_seq(study: &StudyRecord, seq: i32) -> Result<()> {
+    if !(1..=study.current_segment_seq).contains(&seq) {
+        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            "segment {seq} is locked (current_segment_seq = {})",
+            study.current_segment_seq
+        )));
+    }
+    Ok(())
+}
+pub(super) fn check_end(study: &StudyRecord, seq: i32, end: &str) -> Result<()> {
+    check_seq(study, seq)?;
+    if let Some(max) = study.segment(seq).and_then(|s| s.end_date.as_deref())
+        && end > max
+    {
+        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            "evaluation end {end} exceeds segment {seq} end {max}"
+        )));
+    }
+    Ok(())
+}
+fn segment_evals(db: &Connection, study: &StudyRecord, id: i64) -> Result<Vec<FactorSegmentEval>> {
+    let max = study.current_segment().and_then(|s| s.end_date.as_deref());
+    let mut stmt=db.prepare_cached(
+ "SELECT a.segment_seq,s.name,e.* FROM study_segment_evals a
+ JOIN study_segments s ON s.study_id=a.study_id AND s.seq=a.segment_seq
+ JOIN factor_evals e ON e.id=a.eval_id WHERE a.study_id=?1 AND a.factor_id=?2 AND a.segment_seq<=?3 AND (?4 IS NULL OR e.end_date<=?4) ORDER BY a.segment_seq")?;
+    Ok(stmt
+        .query_map(params![study.id, id, study.current_segment_seq, max], |r| {
+            Ok(FactorSegmentEval {
+                segment_seq: r.get(0)?,
+                segment_name: r.get(1)?,
+                eval: FactorEvalSummary::from_row(r)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub(super) fn like_pattern(keyword: &str) -> Option<String> {
     let keyword = keyword.trim();
     if keyword.is_empty() {
         return None;
@@ -215,10 +364,15 @@ fn like_pattern(keyword: &str) -> Option<String> {
     Some(pattern)
 }
 
-fn status_counts(conn: &Connection) -> Result<FactorStatusCounts> {
+fn status_counts(conn: &Connection, study_id: i64) -> Result<FactorStatusCounts> {
     let mut counts = FactorStatusCounts::default();
-    let mut stmt = conn.prepare("SELECT status, count(*) FROM factors GROUP BY status")?;
-    let mut rows = stmt.query([])?;
+    let mut stmt = conn.prepare(
+        "SELECT status, count(*)
+             FROM study_factors
+             WHERE study_id=?
+             GROUP BY status",
+    )?;
+    let mut rows = stmt.query([study_id])?;
     while let Some(row) = rows.next()? {
         let count = row.get::<_, usize>(1)?;
         match parse_stored(row.get(0)?)? {
@@ -234,6 +388,8 @@ fn status_counts(conn: &Connection) -> Result<FactorStatusCounts> {
 
 pub(super) fn archive_eval(
     tx: &Connection,
+    study: &StudyRecord,
+    seq: i32,
     factor: &FactorRecord,
     report: &FactorEvalReport,
 ) -> Result<i64> {
@@ -303,25 +459,46 @@ pub(super) fn archive_eval(
         detail_json => detail,
         evaluated_at => timestamp,
     )?;
-    if factor.status == FactorStatus::Draft {
+    tx.execute(
+        "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id)
+             VALUES(?,?,?,?)
+             ON CONFLICT(study_id,factor_id,segment_seq) DO UPDATE
+             SET eval_id=excluded.eval_id",
+        params![study.id, id, seq, eval_id],
+    )?;
+    if factor.status == FactorStatus::Draft && study.is_phase_active(production_phase(factor.kind))
+    {
         tx.execute(
-            "UPDATE factors SET status='evaluated', updated_at=?1 WHERE id=?2",
-            params![timestamp, id],
+            "UPDATE study_factors SET status='evaluated',updated_at=?
+             WHERE study_id=? AND factor_id=?",
+            params![timestamp, study.id, id],
         )?;
     }
     Ok(eval_id)
 }
 
-fn related(conn: &Connection, id: i64, from: &str, to: &str) -> Result<Vec<RelatedFactorSummary>> {
+fn related(
+    conn: &Connection,
+    study: &StudyRecord,
+    id: i64,
+    from: &str,
+    to: &str,
+) -> Result<Vec<RelatedFactorSummary>> {
     let sql = format!(
-        "SELECT f.id,f.name,f.status,e.universe,e.ir,e.fitness,f.kind
+        "SELECT f.id,f.name,sf.status,e.universe,e.ir,e.fitness,f.kind
         FROM factor_parents link JOIN factors f ON f.id=link.{to}
-        LEFT JOIN factor_evals e ON e.id=(SELECT id FROM factor_evals WHERE factor_id=f.id
-            ORDER BY evaluated_at DESC,id DESC LIMIT 1)
+JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?2
+ LEFT JOIN factor_evals e ON e.id=(SELECT a.eval_id FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id WHERE a.factor_id=f.id AND a.study_id=?2 AND a.segment_seq<=?3 AND (?4 IS NULL OR v.end_date<=?4)
+ ORDER BY a.segment_seq DESC LIMIT 1)
         WHERE link.{from}=?1 ORDER BY f.id"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query([id])?;
+    let mut rows = stmt.query(params![
+        id,
+        study.id,
+        study.current_segment_seq,
+        study.current_segment().and_then(|s| s.end_date.as_deref())
+    ])?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
         items.push(RelatedFactorSummary {

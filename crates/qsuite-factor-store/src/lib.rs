@@ -1,3 +1,5 @@
+pub const CURRENT_DB_VERSION: i32 = 9;
+
 mod error;
 #[macro_use]
 mod types;

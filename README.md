@@ -5,7 +5,7 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 ## 核心命令行工具
 
 - **`qdata`**（`bins/qdata`）：离线可复现的历史数据抓取、三源交叉校验、不可变 Parquet 快照发布与全表不变量校验工具。
-- **`qfactor`**（`bins/qfactor`）：强类型物理量纲因子表达式检查、SQLite 谱系管理、多基准联动评测及能力自省（`qfactor capabilities --json`）工具。
+- **`qfactor`**（`bins/qfactor`）：强类型物理量纲因子表达式检查、研究课题（`qfactor study`）与多样本段工作流隔离、SQLite 谱系管理、多基准联动评测及能力自省（`qfactor capabilities --json`）工具。
 - **`qbacktest`**（`bins/qbacktest`）：全定点零浮点日线事件驱动回测引擎 CLI，支持原生动态库策略加载、绩效分析与多运行对比。
 - **`qsuited`**（`bins/qsuited`）：常驻后台调度服务、Web 控制台托管、单库 SQLite 自维护（在线热备、WAL 截断、完整性巡检、日志与快照 GC）及 `storage` 运维工具。
 
@@ -27,6 +27,7 @@ QSuite 是使用 Rust 开发的量化研究与交易软件，覆盖沪深市场�
 - [因子存储与命令行工具 qfactor 设计](docs/design/factor-store.md)
 - [因子定向优化设计](docs/design/factor-optimize.md)
 - [LightGBM 因子组合设计](docs/design/factor-combine.md)
+- [研究课题（Study）与可配置「样本段 × 研究环节」架构设计](docs/design/study-workflow.md)
 - [回测引擎与命令行工具 qbacktest 设计](docs/design/backtest.md)
 - [策略回调函数与 SDK API 设计](docs/design/strategy-sdk.md)
 - [常驻后台服务 `qsuited` 与 Web 控制台设计](docs/design/qsuited.md)

@@ -9,13 +9,14 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use qsuite_factor_store::{
-    FactorFullDetail, FactorKind, FactorPage, FactorSortField, FactorSortOrder, FactorSource,
-    FactorStatus, FactorStore, FactorStoreError, ListFactorsQuery, MiningMessageRecord,
-    UpdateFactorInput,
+    AdvanceWarning, CreateStudyInput, FactorFullDetail, FactorKind, FactorPage, FactorSortField,
+    FactorSortOrder, FactorSource, FactorStatus, FactorStore, FactorStoreError, ListFactorsQuery,
+    ListStudiesQuery, MiningMessageRecord, StudyDetail, StudyPage, StudyPhaseBinding, StudyRecord,
+    StudySegmentInput, StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
-    CostPolicy, JobManager, JobSortField, JobSortOrder, JobStatusFilter, JobsError, MiningDefaults,
-    PricingSourceInput, ServiceStatus, SiteSettings, SubmitMiningJobRequest,
+    CostPolicy, JobManager, JobSortField, JobSortOrder, JobStatus, JobStatusFilter, JobsError,
+    MiningDefaults, PricingSourceInput, ServiceStatus, SiteSettings, SubmitMiningJobRequest,
     UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
@@ -23,6 +24,7 @@ use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     path::{Path as FsPath, PathBuf},
@@ -39,6 +41,11 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
 pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthService) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/study-templates", get(study_templates))
+        .route("/studies", get(list_studies).post(create_study))
+        .route("/studies/{target}", get(get_study).put(update_study))
+        .route("/studies/{target}/set-default", post(set_default_study))
+        .route("/studies/{target}/advance", post(advance_study))
         .route("/factors", get(list_factors))
         .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/jobs", get(list_jobs).post(submit_job))
@@ -309,13 +316,15 @@ impl From<JobsError> for ApiError {
 impl From<FactorStoreError> for ApiError {
     fn from(error: FactorStoreError) -> Self {
         let (status, code) = match &error {
-            FactorStoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            FactorStoreError::NotFound(_) | FactorStoreError::StudyNotFound(_) => {
+                (StatusCode::NOT_FOUND, "not_found")
+            }
             FactorStoreError::InvalidInput(_)
             | FactorStoreError::InvalidStatusTransition(_)
             | FactorStoreError::Factor(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-            FactorStoreError::DuplicateName { .. } | FactorStoreError::DuplicateExprHash { .. } => {
-                (StatusCode::CONFLICT, "conflict")
-            }
+            FactorStoreError::StudyBoundaryViolation(_)
+            | FactorStoreError::DuplicateName { .. }
+            | FactorStoreError::DuplicateExprHash { .. } => (StatusCode::CONFLICT, "conflict"),
             _ => return Self::internal(error, "factor store request failed"),
         };
         Self(status, code, error.to_string())
@@ -391,8 +400,218 @@ fn factor_store(manager: &JobManager) -> FactorStore {
     )
 }
 
+fn page_limit(limit: Option<usize>) -> Result<usize, ApiError> {
+    let limit = limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "limit must be between 1 and 200".into(),
+        ));
+    }
+    Ok(limit)
+}
+
+async fn study_templates(
+    State(manager): State<JobManager>,
+) -> Result<Json<Vec<StudyTemplateRecord>>, ApiError> {
+    Ok(Json(
+        blocking(move || factor_store(&manager).list_study_templates()).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ListStudiesParams {
+    status: Option<StudyStatus>,
+    universe: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_studies(
+    State(manager): State<JobManager>,
+    ApiQuery(params): ApiQuery<ListStudiesParams>,
+) -> Result<Json<StudyPage>, ApiError> {
+    let query = ListStudiesQuery {
+        status: params.status,
+        universe: params
+            .universe
+            .as_deref()
+            .and_then(non_blank)
+            .map(str::to_owned),
+        query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
+        limit: page_limit(params.limit)?,
+        offset: params.offset.unwrap_or_default(),
+    };
+    Ok(Json(
+        blocking(move || factor_store(&manager).list_studies_page(&query)).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateStudyBody {
+    name: String,
+    #[serde(default)]
+    description: String,
+    universe: String,
+    benchmark: Option<String>,
+    min_list_days: Option<i32>,
+    neutralize: String,
+    exec_price: Option<String>,
+    segments: Vec<StudySegmentInput>,
+    phases: Vec<StudyPhaseBinding>,
+    #[serde(default)]
+    set_default: bool,
+}
+
+async fn create_study(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<CreateStudyBody>,
+) -> Result<(StatusCode, Json<StudyRecord>), ApiError> {
+    let study = blocking(move || {
+        let universe = body.universe.trim();
+        let benchmark = body.benchmark.as_deref().unwrap_or_else(|| {
+            if universe.parse::<qsuite_core::SecurityId>().is_ok() {
+                universe
+            } else {
+                "000300.SH"
+            }
+        });
+        factor_store(&manager).create_study(CreateStudyInput {
+            name: &body.name,
+            description: &body.description,
+            universe,
+            benchmark,
+            min_list_days: body.min_list_days.unwrap_or(60),
+            neutralize: &body.neutralize,
+            exec_price: body.exec_price.as_deref().unwrap_or("open"),
+            segments: &body.segments,
+            phases: &body.phases,
+            set_default: body.set_default,
+        })
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(study)))
+}
+
+#[derive(Serialize)]
+struct StudyDetailResponse {
+    #[serde(flatten)]
+    detail: StudyDetail,
+    job_counts: BTreeMap<JobStatus, u64>,
+}
+
+fn study_detail(
+    manager: &JobManager,
+    store: &FactorStore,
+    target: &str,
+) -> Result<Json<StudyDetailResponse>, ApiError> {
+    let mut detail = store.get_study_detail(target)?;
+    let job_counts = manager.job_counts_in_study(Some(detail.study.id))?;
+    let active_jobs = job_counts.get(&JobStatus::Queued).copied().unwrap_or(0)
+        + job_counts.get(&JobStatus::Running).copied().unwrap_or(0);
+    if detail.study.status == StudyStatus::Active
+        && detail
+            .study
+            .segment(detail.study.current_segment_seq + 1)
+            .is_some()
+        && active_jobs > 0
+    {
+        detail.advance_warnings.insert(
+            0,
+            AdvanceWarning {
+                code: "active_jobs".into(),
+                message: format!(
+                    "当前课题仍有 {active_jobs} 个运行或排队中的挖掘任务，确认推进后将自动取消。"
+                ),
+            },
+        );
+    }
+    Ok(Json(StudyDetailResponse { detail, job_counts }))
+}
+
+async fn get_study(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<StudyDetailResponse>, ApiError> {
+    blocking(move || study_detail(&manager, &factor_store(&manager), &target)).await
+}
+
+#[derive(Deserialize)]
+struct UpdateStudyBody {
+    name: Option<String>,
+    description: Option<String>,
+    status: Option<StudyStatus>,
+    universe: Option<String>,
+    benchmark: Option<String>,
+    min_list_days: Option<i32>,
+    neutralize: Option<String>,
+    exec_price: Option<String>,
+    segments: Option<Vec<StudySegmentInput>>,
+    phases: Option<Vec<StudyPhaseBinding>>,
+}
+
+async fn update_study(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<UpdateStudyBody>,
+) -> Result<Json<StudyDetailResponse>, ApiError> {
+    blocking(move || {
+        let store = factor_store(&manager);
+        let updated = store.update_study(
+            &target,
+            UpdateStudyInput {
+                name: body.name.as_deref(),
+                description: body.description.as_deref(),
+                status: body.status,
+                universe: body.universe.as_deref(),
+                benchmark: body.benchmark.as_deref(),
+                min_list_days: body.min_list_days,
+                neutralize: body.neutralize.as_deref(),
+                exec_price: body.exec_price.as_deref(),
+                segments: body.segments.as_deref(),
+                phases: body.phases.as_deref(),
+            },
+        )?;
+        if body.status == Some(StudyStatus::Voided) {
+            manager.cancel_study_jobs(updated.id)?;
+        }
+        study_detail(&manager, &store, &updated.id.to_string())
+    })
+    .await
+}
+
+async fn set_default_study(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<StudyDetailResponse>, ApiError> {
+    blocking(move || {
+        let store = factor_store(&manager);
+        let updated = store.set_default_study(&target)?;
+        study_detail(&manager, &store, &updated.id.to_string())
+    })
+    .await
+}
+
+async fn advance_study(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<StudyDetailResponse>, ApiError> {
+    blocking(move || {
+        let store = factor_store(&manager);
+        let study = store.resolve_study(Some(&target))?;
+        manager.cancel_study_jobs(study.id)?;
+        let advanced = store.advance_study(&study.id.to_string())?;
+        study_detail(&manager, &store, &advanced.id.to_string())
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 struct ListFactorsParams {
+    study_id: Option<i64>,
+    segment_seq: Option<i32>,
     kind: Option<FactorKind>,
     status: Option<FactorStatus>,
     source: Option<FactorSource>,
@@ -413,15 +632,10 @@ async fn list_factors(
     State(manager): State<JobManager>,
     ApiQuery(params): ApiQuery<ListFactorsParams>,
 ) -> Result<Json<FactorPage>, ApiError> {
-    let limit = params.limit.unwrap_or(50);
-    if !(1..=200).contains(&limit) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "limit must be between 1 and 200".into(),
-        ));
-    }
+    let limit = page_limit(params.limit)?;
     let query = ListFactorsQuery {
+        study_id: params.study_id,
+        segment_seq: params.segment_seq,
         kind: params.kind,
         status: params.status,
         source: params.source,
@@ -442,17 +656,27 @@ async fn list_factors(
     ))
 }
 
+#[derive(Deserialize, Default)]
+struct FactorScopeParams {
+    study_id: Option<i64>,
+}
+
 async fn get_factor(
+    ApiQuery(params): ApiQuery<FactorScopeParams>,
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<FactorFullDetail>, ApiError> {
     Ok(Json(
-        blocking(move || factor_store(&manager).get_factor_full_detail(&target)).await?,
+        blocking(move || {
+            factor_store(&manager).get_factor_full_detail_in_study(params.study_id, &target)
+        })
+        .await?,
     ))
 }
 
 #[derive(Deserialize)]
 struct UpdateFactorBody {
+    study_id: Option<i64>,
     status: Option<FactorStatus>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     name: Option<Option<String>>,
@@ -470,6 +694,7 @@ where
 }
 
 async fn update_factor(
+    ApiQuery(params): ApiQuery<FactorScopeParams>,
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     ApiJson(body): ApiJson<UpdateFactorBody>,
@@ -477,7 +702,7 @@ async fn update_factor(
     Ok(Json(
         blocking(move || {
             let store = factor_store(&manager);
-            let updated = store.update_factor(UpdateFactorInput {
+            let input = UpdateFactorInput {
                 target: &target,
                 status: body.status,
                 name: body
@@ -492,8 +717,14 @@ async fn update_factor(
                     .status_note
                     .as_ref()
                     .map(|value| value.as_deref().and_then(non_blank)),
-            })?;
-            store.get_factor_full_detail(&updated.id.to_string())
+            };
+            if let Some(id) = params.study_id.or(body.study_id) {
+                let updated = store.update_factor_in_study(id, input)?;
+                store.get_factor_full_detail_in_study(Some(id), &updated.id.to_string())
+            } else {
+                let updated = store.update_factor(input)?;
+                store.get_factor_full_detail(&updated.id.to_string())
+            }
         })
         .await?,
     ))
@@ -508,6 +739,7 @@ fn log_limit() -> u64 {
 
 #[derive(Deserialize)]
 struct JobsQuery {
+    study_id: Option<i64>,
     status: Option<JobStatusFilter>,
     sort: Option<JobSortField>,
     order: Option<JobSortOrder>,
@@ -641,14 +873,24 @@ async fn list_jobs(
     State(manager): State<JobManager>,
     ApiQuery(query): ApiQuery<JobsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let usd_to_cny = manager.usd_to_cny();
+    let sort = query.sort.unwrap_or(JobSortField::Id);
     Ok(Json(
         blocking(move || {
+            if query.study_id.is_some() {
+                return manager.list_jobs_in_study(
+                    query.study_id,
+                    query.status,
+                    sort,
+                    query.order,
+                    query.limit,
+                    query.offset,
+                );
+            }
             manager.store().list_jobs_filtered(
                 query.status,
-                query.sort.unwrap_or(JobSortField::Id),
+                sort,
                 query.order,
-                usd_to_cny,
+                manager.usd_to_cny(),
                 query.limit,
                 query.offset,
             )
@@ -838,7 +1080,7 @@ async fn get_mining_defaults(
     State(manager): State<JobManager>,
 ) -> Result<Json<MiningSettings>, ApiError> {
     Ok(Json(
-        blocking(move || MiningSettings::new(manager.store().mining_defaults()?)).await?,
+        blocking(move || MiningSettings::new(manager.get_mining_defaults()?)).await?,
     ))
 }
 
@@ -847,7 +1089,7 @@ async fn update_mining_defaults(
     ApiJson(body): ApiJson<MiningDefaults>,
 ) -> Result<Json<MiningSettings>, ApiError> {
     Ok(Json(
-        blocking(move || MiningSettings::new(manager.store().set_mining_defaults(body)?)).await?,
+        blocking(move || MiningSettings::new(manager.update_mining_defaults(body)?)).await?,
     ))
 }
 

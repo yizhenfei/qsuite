@@ -17,12 +17,20 @@ use crate::{
 };
 
 const NAMESPACE: &str = "backtest";
-pub const BACKTEST_MIGRATIONS: &[Migration] = &[Migration {
-    namespace: NAMESPACE,
-    version: 1,
-    name: "init_backtests",
-    sql: include_str!("schema_v2.sql"),
-}];
+pub const BACKTEST_MIGRATIONS: &[Migration] = &[
+    Migration {
+        namespace: NAMESPACE,
+        version: 1,
+        name: "init_backtests",
+        sql: include_str!("schema_v2.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 2,
+        name: "backtest_study_binding",
+        sql: include_str!("backtest_study_binding.sql"),
+    },
+];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
 #[derive(Debug)]
@@ -47,6 +55,17 @@ impl BacktestStore {
         plugin_sha256: &str,
         result: &BacktestResult,
     ) -> Result<BacktestRunSummary> {
+        self.save_run_in_study(None, None, name, plugin_sha256, result)
+    }
+
+    pub fn save_run_in_study(
+        &self,
+        study_id: Option<i64>,
+        segment_seq: Option<i32>,
+        name: Option<&str>,
+        plugin_sha256: &str,
+        result: &BacktestResult,
+    ) -> Result<BacktestRunSummary> {
         let config = &result.config;
         let meta = &result.strategy_meta;
         let config_json = serde_json::to_string(&report_config(config))?;
@@ -59,8 +78,8 @@ impl BacktestStore {
             "INSERT INTO backtest_runs (
                 name, strategy_name, strategy_version, strategy_description, plugin_sha256,
                 start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
-                config_json, params_json, metrics_json, created_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                config_json, params_json, metrics_json, created_at, study_id, segment_seq
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
              ON CONFLICT(name) DO NOTHING",
             params![
                 name,
@@ -78,6 +97,8 @@ impl BacktestStore {
                 params_json,
                 metrics_json,
                 created_at,
+                study_id,
+                segment_seq,
             ],
         )?;
         if changed == 0 {
@@ -151,6 +172,22 @@ impl BacktestStore {
             .prepare("SELECT * FROM backtest_runs ORDER BY id DESC LIMIT ?1")?;
         Ok(stmt
             .query_map([limit], BacktestRunSummary::from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn list_runs_in_study(
+        &self,
+        study_id: i64,
+        max_segment_seq: Option<i32>,
+        limit: Option<usize>,
+    ) -> Result<Vec<BacktestRunSummary>> {
+        let limit = limit.map_or(-1, |limit| i64::try_from(limit).unwrap_or(i64::MAX));
+        let mut stmt = self.conn.prepare("SELECT * FROM backtest_runs WHERE study_id = ?1 AND (?2 IS NULL OR segment_seq <= ?2) ORDER BY id DESC LIMIT ?3")?;
+        Ok(stmt
+            .query_map(
+                params![study_id, max_segment_seq, limit],
+                BacktestRunSummary::from_row,
+            )?
             .collect::<rusqlite::Result<_>>()?)
     }
 

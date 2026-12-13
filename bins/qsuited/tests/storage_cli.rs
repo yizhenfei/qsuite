@@ -168,7 +168,7 @@ fn seed_research(path: &Path) {
     for migration in FACTOR_MIGRATIONS[..5]
         .iter()
         .filter(|migration| migration.version != 4)
-        .chain(BACKTEST_MIGRATIONS)
+        .chain(&BACKTEST_MIGRATIONS[..1])
     {
         db.execute_batch(migration.sql).unwrap();
     }
@@ -330,6 +330,17 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
             "SELECT max(version) FROM schema_migrations WHERE namespace = 'factor'"
         ),
         CURRENT_DB_VERSION
+    );
+    assert_eq!(
+        value::<String>(
+            &db,
+            "SELECT name FROM schema_migrations WHERE namespace='factor' AND version=9"
+        ),
+        "research_studies"
+    );
+    assert_eq!(
+        value::<i64>(&db, "SELECT count(*) FROM study_factors WHERE study_id=1"),
+        3
     );
     assert_eq!(
         value::<i64>(

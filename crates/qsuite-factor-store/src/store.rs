@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod study;
+use study::{load_study, require_phase};
 mod eval;
 mod fingerprint;
 mod lgbm;
@@ -69,6 +71,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "factor_canonical_hashes",
         sql: include_str!("schema_v8.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 9,
+        name: "research_studies",
+        sql: include_str!("schema_v9.sql"),
     },
 ];
 
@@ -161,14 +169,22 @@ fn resolve(conn: &Connection, raw: &str) -> Result<i64> {
     id.optional()?
         .ok_or_else(|| FactorStoreError::NotFound(raw.into()))
 }
-fn record(conn: &Connection, id: i64) -> Result<FactorRecord> {
-    let mut stmt = conn.prepare_cached("SELECT * FROM factors WHERE id=?1")?;
-    let mut rows = stmt.query([id])?;
+fn record(conn: &Connection, study_id: i64, id: i64) -> Result<FactorRecord> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.*,sf.status,sf.status_note
+             FROM factors f
+             JOIN study_factors sf ON sf.factor_id=f.id
+             WHERE f.id=?1 AND sf.study_id=?2",
+    )?;
+    let mut rows = stmt.query([id, study_id])?;
     let r = rows
         .next()?
         .ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
     let mut parents = conn.prepare_cached(
-        "SELECT parent_id FROM factor_parents WHERE child_id=?1 ORDER BY parent_id",
+        "SELECT parent_id
+             FROM factor_parents
+             WHERE child_id=?1
+             ORDER BY parent_id",
     )?;
     let parent_ids = parents
         .query_map([id], |r| r.get(0))?
@@ -219,23 +235,76 @@ fn check_name(conn: &Connection, name: Option<&str>, skip: i64) -> Result<()> {
     }
     Ok(())
 }
-fn check_hash(conn: &Connection, hash: &str) -> Result<()> {
-    if let Some(existing_id) = conn
-        .query_row("SELECT id FROM factors WHERE expr_hash=?1", [hash], |r| {
-            r.get(0)
-        })
-        .optional()?
-    {
-        return Err(FactorStoreError::DuplicateExprHash {
-            existing_id,
-            expr_hash: hash.into(),
-        });
+fn reusable(conn: &Connection, study_id: i64, hash: &str, kind: FactorKind) -> Result<Option<i64>> {
+    let found = conn
+        .query_row(
+            "SELECT f.id,f.kind,sf.factor_id IS NOT NULL
+             FROM factors f
+             LEFT JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1
+             WHERE f.expr_hash=?2",
+            params![study_id, hash],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    match found {
+        Some((existing_id, k, attached)) if attached || k != kind.to_string() => {
+            Err(FactorStoreError::DuplicateExprHash {
+                existing_id,
+                expr_hash: hash.into(),
+            })
+        }
+        Some((id, _, _)) => Ok(Some(id)),
+        None => Ok(None),
     }
+}
+fn attach(db: &Connection, study_id: i64, id: i64, origin: StudyFactorOrigin) -> Result<()> {
+    let status = if origin == StudyFactorOrigin::Combined {
+        "evaluated"
+    } else {
+        "draft"
+    };
+    db.execute(
+        "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?5)",
+        params![study_id, id, status, origin.to_string(), now()],
+    )?;
     Ok(())
 }
+fn production_phase(kind: FactorKind) -> PhaseKind {
+    match kind {
+        FactorKind::Expr => PhaseKind::FactorMining,
+        FactorKind::Lgbm => PhaseKind::FactorCombine,
+    }
+}
 impl FactorStore {
+    fn default_id_if_any(&self) -> Result<Option<i64>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        Ok(conn
+            .query_row("SELECT id FROM studies WHERE is_default=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
     pub fn lookup_factor_hashes(
         &self,
+        hashes: &[&str],
+    ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(Default::default());
+        };
+        self.lookup_factor_hashes_in_study(study_id, hashes)
+    }
+    pub fn lookup_factor_hashes_in_study(
+        &self,
+        study_id: i64,
         hashes: &[&str],
     ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
         let mut found = std::collections::HashMap::new();
@@ -248,7 +317,10 @@ impl FactorStore {
         for chunk in hashes.chunks(900) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut stmt = conn.prepare(&format!(
-                "SELECT expr_hash,id,status FROM factors WHERE expr_hash IN ({placeholders})"
+                "SELECT expr_hash,id,sf.status
+             FROM factors f
+             JOIN study_factors sf ON sf.factor_id=f.id
+             WHERE sf.study_id={study_id} AND expr_hash IN ({placeholders})"
             ))?;
             let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
             while let Some(row) = rows.next()? {
@@ -258,14 +330,20 @@ impl FactorStore {
         Ok(found)
     }
     pub fn list_accepted_expressions(&self) -> Result<Vec<FactorRecord>> {
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(Vec::new());
+        };
+        self.list_accepted_expressions_in_study(study_id)
+    }
+    pub fn list_accepted_expressions_in_study(&self, study_id: i64) -> Result<Vec<FactorRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
         let mut stmt = conn.prepare(
-            "SELECT f.*,p.parent_id FROM factors f LEFT JOIN factor_parents p ON p.child_id=f.id
-            WHERE f.status='accepted' AND f.kind='expr' ORDER BY f.id,p.parent_id",
+            "SELECT f.*,sf.status,sf.status_note,p.parent_id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id LEFT JOIN factor_parents p ON p.child_id=f.id
+            WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind='expr' ORDER BY f.id,p.parent_id",
         )?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([study_id])?;
         let mut records = Vec::<FactorRecord>::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get("id")?;
@@ -307,7 +385,9 @@ impl FactorStore {
         }
         let mut conn = sqlite::open_read_only(&self.path, &self.config)?;
         let has_factors: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'factors')",
+            "SELECT EXISTS (SELECT 1
+             FROM sqlite_schema
+             WHERE type = 'table' AND name = 'factors')",
             [],
             |row| row.get(0),
         )?;
@@ -332,68 +412,126 @@ impl FactorStore {
         self.open_rw()
     }
     pub fn create_factor(&self, input: CreateFactorInput<'_>) -> Result<FactorRecord> {
-        let spec = FactorSpec::parse_toml(input.expr_toml).map_err(FactorStoreError::Factor)?;
-        let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
-        if let Some(name) = input.name {
-            validate_factor_name(name)?;
-        }
+        self.create_factor_in_study(self.resolve_study(None)?.id, input)
+    }
+    pub fn create_factor_in_study(
+        &self,
+        study_id: i64,
+        input: CreateFactorInput<'_>,
+    ) -> Result<FactorRecord> {
         let mut conn = self.open_rw()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_phase(&load_study(&tx, Some(study_id))?, PhaseKind::FactorMining)?;
+        let spec = FactorSpec::parse_toml(input.expr_toml).map_err(FactorStoreError::Factor)?;
+        let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
         let hash = checked.expr_hash;
-        check_hash(&tx, &hash)?;
-        check_name(&tx, input.name, 0)?;
-        let parents = input
-            .parents
-            .iter()
-            .map(|p| resolve(&tx, p))
-            .collect::<Result<BTreeSet<_>>>()?;
-        let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
-        tx.execute("INSERT INTO factors (name,description,expr_toml,expr_hash,status,source,source_model,created_at,updated_at,canonical_hash)
-                    VALUES (?1,?2,?3,?4,'draft',?5,?6,?7,?7,?8)",
-                    params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now(),checked.canonical_hash])?;
-        let id = tx.last_insert_rowid();
-        for parent in parents {
+        let id = if let Some(id) = reusable(&tx, study_id, &hash, FactorKind::Expr)? {
             tx.execute(
-                "INSERT INTO factor_parents(child_id,parent_id) VALUES (?1,?2)",
-                [id, parent],
+                "UPDATE factors SET canonical_hash=?1 WHERE id=?2 AND canonical_hash IS NULL",
+                params![checked.canonical_hash, id],
             )?;
-        }
-        let factor = record(&tx, id)?;
+            id
+        } else {
+            if let Some(name) = input.name {
+                validate_factor_name(name)?;
+            }
+            check_name(&tx, input.name, 0)?;
+            let parents = input
+                .parents
+                .iter()
+                .map(|p| resolve(&tx, p))
+                .collect::<Result<BTreeSet<_>>>()?;
+            let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
+            tx.execute(
+ "INSERT INTO factors (name,description,expr_toml,expr_hash,source,source_model,created_at,updated_at,canonical_hash)
+                    VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8)",
+                    params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now(),checked.canonical_hash])?;
+            let id = tx.last_insert_rowid();
+            for parent in parents {
+                tx.execute(
+                    "INSERT INTO factor_parents(child_id,parent_id) VALUES (?1,?2)",
+                    [id, parent],
+                )?;
+            }
+            id
+        };
+        attach(
+            &tx,
+            study_id,
+            id,
+            match input.source {
+                FactorSource::Llm => StudyFactorOrigin::Mined,
+                FactorSource::Manual => StudyFactorOrigin::Manual,
+            },
+        )?;
+        let factor = record(&tx, study_id, id)?;
         tx.commit()?;
         Ok(factor)
     }
     pub fn get_factor(&self, target: &str) -> Result<FactorRecord> {
+        self.get_factor_in_study(None, target)
+    }
+    pub fn get_factor_in_study(&self, study_id: Option<i64>, target: &str) -> Result<FactorRecord> {
         let mut conn = self
             .open_ro_if_exists()?
             .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
         let tx = conn.transaction()?;
-        record(&tx, resolve(&tx, target)?)
+        record(&tx, load_study(&tx, study_id)?.id, resolve(&tx, target)?)
     }
     pub fn update_factor_status(&self, input: UpdateStatusInput<'_>) -> Result<FactorRecord> {
+        if !self.path.try_exists()? {
+            return Err(FactorStoreError::NotFound(input.target.into()));
+        }
+        self.update_factor_status_in_study(self.resolve_study(None)?.id, input)
+    }
+    pub fn update_factor_status_in_study(
+        &self,
+        study_id: i64,
+        input: UpdateStatusInput<'_>,
+    ) -> Result<FactorRecord> {
         if let Some(name) = input.name {
             validate_factor_name(name)?;
         }
-        self.update_factor(UpdateFactorInput {
-            target: input.target,
-            status: Some(input.new_status),
-            name: input.name.map(Some),
-            description: input.description.map(Some),
-            status_note: input.status_note.map(Some),
-        })
+        self.update_factor_in_study(
+            study_id,
+            UpdateFactorInput {
+                target: input.target,
+                status: Some(input.new_status),
+                name: input.name.map(Some),
+                description: input.description.map(Some),
+                status_note: input.status_note.map(Some),
+            },
+        )
     }
 
     pub fn update_factor(&self, input: UpdateFactorInput<'_>) -> Result<FactorRecord> {
+        if !self.path.try_exists()? {
+            return Err(FactorStoreError::NotFound(input.target.into()));
+        }
+        self.update_factor_in_study(self.resolve_study(None)?.id, input)
+    }
+    pub fn update_factor_in_study(
+        &self,
+        study_id: i64,
+        input: UpdateFactorInput<'_>,
+    ) -> Result<FactorRecord> {
         let mut conn = self.existing_rw(input.target)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = resolve(&tx, input.target)?;
-        let existing = record(&tx, id)?;
+        let study = load_study(&tx, Some(study_id))?;
+        let existing = record(&tx, study_id, id)?;
+        if input.status.is_some() || input.status_note.is_some() {
+            require_phase(&study, production_phase(existing.kind))?;
+        }
         let status = input.status.unwrap_or(existing.status).to_string();
         if matches!(
             input.status,
             Some(FactorStatus::Accepted | FactorStatus::Evaluated)
         ) && !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM factor_evals WHERE factor_id=?1)",
-            [id],
+            "SELECT EXISTS(SELECT 1
+             FROM study_segment_evals
+             WHERE factor_id=?1 AND study_id=?2 AND segment_seq<=?3)",
+            params![id, study_id, study.current_segment_seq],
             |r| r.get::<_, bool>(0),
         )? {
             return Err(FactorStoreError::InvalidStatusTransition(format!(
@@ -404,19 +542,32 @@ impl FactorStore {
             validate_factor_name(name)?;
             check_name(&tx, Some(name), id)?;
         }
-        tx.execute(
-            "UPDATE factors SET status=?1, status_note=?2, name=?3, description=?4,
-             updated_at=?5 WHERE id=?6",
-            params![
-                status,
-                input.status_note.unwrap_or(existing.status_note.as_deref()),
-                input.name.unwrap_or(existing.name.as_deref()),
-                input.description.unwrap_or(existing.description.as_deref()),
-                now(),
-                id,
-            ],
-        )?;
-        let factor = record(&tx, id)?;
+        let stamp = now();
+        if input.status.is_some() || input.status_note.is_some() {
+            tx.execute(
+                "UPDATE study_factors SET status=?,status_note=?,updated_at=?
+             WHERE study_id=? AND factor_id=?",
+                params![
+                    status,
+                    input.status_note.unwrap_or(existing.status_note.as_deref()),
+                    stamp,
+                    study_id,
+                    id
+                ],
+            )?;
+        }
+        if input.name.is_some() || input.description.is_some() {
+            tx.execute(
+                "UPDATE factors SET name=?,description=?,updated_at=? WHERE id=?",
+                params![
+                    input.name.unwrap_or(existing.name.as_deref()),
+                    input.description.unwrap_or(existing.description.as_deref()),
+                    stamp,
+                    id
+                ],
+            )?;
+        }
+        let factor = record(&tx, study_id, id)?;
         tx.commit()?;
         Ok(factor)
     }

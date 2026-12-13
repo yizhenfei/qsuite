@@ -9,6 +9,8 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BacktestRunSummary {
+    pub study_id: Option<i64>,
+    pub segment_seq: Option<i32>,
     pub id: i64,
     pub name: Option<String>,
     pub strategy_name: String,
@@ -31,6 +33,8 @@ impl BacktestRunSummary {
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get("id")?,
+            study_id: row.get("study_id")?,
+            segment_seq: row.get("segment_seq")?,
             name: row.get("name")?,
             strategy_name: row.get("strategy_name")?,
             strategy_version: row.get("strategy_version")?,

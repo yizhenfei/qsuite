@@ -120,6 +120,31 @@ async fn factors_http_lists_an_empty_library_and_validates_limits() {
     }
 }
 
+async fn create_study(router: &Router, name: &str) -> i64 {
+    let study = api(
+        router,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name":name,"universe":"000905.SH","neutralize":"sector",
+            "segments":[
+                {"name":"训练","start_date":"2020-01-02","end_date":"2025-01-02"},
+                {"name":"验证","start_date":"2025-01-03","end_date":"2025-12-31"},
+                {"name":"留出","start_date":"2026-01-02"}
+            ],
+            "phases":[{"phase_kind":"factor_mining","segment_seq":1},
+                      {"phase_kind":"factor_combine","segment_seq":2},
+                      {"phase_kind":"holdout_audit","segment_seq":3}]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(study["benchmark"], "000905.SH");
+    assert_eq!(study["min_list_days"], 60);
+    assert_eq!(study["exec_price"], "open");
+    study["id"].as_i64().unwrap()
+}
+
 fn factor_library(manager: &JobManager) -> (i64, i64) {
     let store = FactorStore::new(manager.layout().db_path());
     let parent = store
@@ -173,6 +198,12 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
         )
         .unwrap();
     }
+    conn.execute(
+        "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id)
+        SELECT ?1,factor_id,1,id FROM factor_evals WHERE factor_id=?2 AND universe='stocks'",
+        params![store.resolve_study(None).unwrap().id, parent.id],
+    )
+    .unwrap();
     store
         .update_factor_status(UpdateStatusInput {
             target: "parent_factor",
@@ -193,6 +224,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
 #[tokio::test]
 async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
     let (_dir, manager, router) = fixture(None);
+    create_study(&router, "研究").await;
     let (parent, child) = factor_library(&manager);
     for (query, expected) in [
         ("status=evaluated", vec![parent]),
@@ -212,7 +244,7 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
             .collect();
         assert_eq!(ids, expected, "{query}");
         assert_eq!(page["total"], expected.len());
-        assert_eq!(page["universes"], json!(["etfs", "stocks"]));
+        assert_eq!(page["universes"], json!(["stocks"]));
         assert_eq!(
             page["status_counts"],
             json!({"total": 2, "draft": 1, "evaluated": 1, "accepted": 0, "rejected": 0})
@@ -236,7 +268,7 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
     assert_eq!(full["parents"], json!([]));
     assert_eq!(full["children"][0]["id"], child);
     assert_eq!(full["evals"].as_array().unwrap().len(), 2);
-    assert_eq!(full["evals"][0]["universe"], "etfs");
+    assert_eq!(full["evals"][0]["universe"], "stocks");
     let eval = &full["evals"][0]["detail"];
     assert_eq!(eval["yearly_breakdown"][0]["year"], 2025);
     assert_eq!(eval["yearly_breakdown"][0]["ann_excess_return"], 0.2);
@@ -257,6 +289,7 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
 #[tokio::test]
 async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
     let (_dir, manager, router) = fixture(None);
+    create_study(&router, "研究").await;
     let (parent, child) = factor_library(&manager);
     let child_url = format!("/api/factors/{child}");
     for (body, status, code) in [
@@ -576,6 +609,7 @@ for line in sys.stdin:
 #[tokio::test]
 async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
     let (_dir, manager, router) = fixture(None);
+    create_study(&router, "对话记录").await;
     let job_id = submit(&router).await;
     let url = format!("/api/jobs/{job_id}/conversations");
     assert_eq!(
@@ -1219,4 +1253,151 @@ async fn jobs_http_updates_cost_policy_only_for_active_jobs() {
     )
     .await;
     assert_eq!(conflict["error"]["code"], "conflict");
+}
+
+#[tokio::test]
+async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
+    let (_dir, manager, router) = fixture(None);
+    let templates = get(&router, "/api/study-templates").await;
+    assert_eq!(templates.as_array().unwrap().len(), 4);
+    assert_eq!(templates[0]["key"], "standard_2seg");
+    assert_eq!(templates[0]["is_default"], true);
+    let id = create_study(&router, "课题甲").await;
+    let other = create_study(&router, "课题乙").await;
+    let page = get(&router, "/api/studies?status=active").await;
+    assert_eq!(page["status_counts"]["active"], 2);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    let url = format!("/api/studies/{id}");
+    assert_eq!(get(&router, &url).await["study"]["current_segment_seq"], 1);
+    let (factor, _) = factor_library(&manager);
+    let other_url = format!("/api/studies/{other}/set-default");
+    api(&router, Method::POST, &other_url, None, StatusCode::OK).await;
+    let other_job = submit(&router).await;
+    let factor_url = format!("/api/factors/{factor}?study_id={id}");
+    let updated = api(
+        &router,
+        Method::PUT,
+        &factor_url,
+        Some(json!({"study_id":other,"status":"accepted"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated["factor"]["status"], "accepted");
+    let body =
+        json!({"study_id":id,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}});
+    let job = api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(body.clone()),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(job["study_id"], id);
+    let job_url = format!("/api/jobs/{}", job["id"]);
+    let snapshot = get(&router, &job_url).await;
+    let config = snapshot["config_toml"]
+        .as_str()
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    assert_eq!(config["eval"]["start_date"].as_str(), Some("2020-01-02"));
+    assert_eq!(config["eval"]["end_date"].as_str(), Some("2025-01-02"));
+    assert_eq!(config["eval"]["universe"].as_str(), Some("000905.SH"));
+    assert_eq!(
+        get(&router, &format!("/api/jobs?study_id={id}")).await[0]["id"],
+        job["id"]
+    );
+    let other_jobs = get(&router, &format!("/api/jobs?study_id={other}")).await;
+    assert_eq!(other_jobs.as_array().unwrap().len(), 1);
+    assert_eq!(other_jobs[0]["id"], other_job);
+    let detail = get(&router, &url).await;
+    assert_eq!(detail["job_counts"]["queued"], 1);
+    assert_eq!(detail["advance_warnings"][0]["code"], "active_jobs");
+    let advanced = api(
+        &router,
+        Method::POST,
+        &format!("{url}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(advanced["study"]["current_segment_seq"], 2);
+    assert_eq!(get(&router, &job_url).await["status"], "cancelled");
+    assert_eq!(
+        get(&router, &format!("/api/jobs/{other_job}")).await["status"],
+        "queued"
+    );
+    api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(body),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let renamed = api(
+        &router,
+        Method::PUT,
+        &format!("/api/factors/{factor}"),
+        Some(json!({"study_id":id,"name":"locked_factor"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(renamed["factor"]["name"], "locked_factor");
+    api(
+        &router,
+        Method::PUT,
+        &factor_url,
+        Some(json!({"status":"rejected"})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let page_url = format!("/api/factors?study_id={id}&kind=expr&sort=id");
+    let page = get(&router, &page_url).await;
+    let evals = &page["items"][0]["segment_evals"];
+    assert_eq!(evals.as_array().unwrap().len(), 1);
+    assert_eq!(evals[0]["segment_seq"], 1);
+    assert_eq!(get(&router, &factor_url).await["segment_evals"], *evals);
+    let second = get(&router, &format!("{page_url}&segment_seq=2")).await;
+    assert!(second["items"][0]["eval"].is_null());
+    api(
+        &router,
+        Method::GET,
+        &format!("{page_url}&segment_seq=3"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn voiding_study_cancels_its_jobs() {
+    let (_dir, _manager, router) = fixture(None);
+    create_study(&router, "甲").await;
+    let id = create_study(&router, "乙").await;
+    let url = format!("/api/studies/{id}");
+    let detail = api(
+        &router,
+        Method::POST,
+        &format!("{url}/set-default"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(detail["study"]["is_default"], true);
+    let job = submit(&router).await;
+    let detail = api(
+        &router,
+        Method::PUT,
+        &url,
+        Some(json!({"status":"voided"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(detail["study"]["status"], "voided");
+    assert_eq!(
+        get(&router, &format!("/api/jobs/{job}")).await["status"],
+        "cancelled"
+    );
 }

@@ -3,7 +3,8 @@ import { applyEdits, serializeConfig } from './miningSettings';
 import type { Edits, MiningConfig } from './miningSettings';
 import { modelParameters, numericParameters, validateParameters } from './llmParameters';
 import type { NumericParameters } from './llmParameters';
-import type { LlmModel } from '../api/types';
+import { phaseSeq } from './study';
+import type { LlmModel, StudyRecord } from '../api/types';
 
 export type ConfigMode = 'ui' | 'toml';
 
@@ -296,6 +297,7 @@ export function parseTomlToForm(raw: string | null | undefined): MiningFormState
 }
 
 export function MiningConfigBody({
+  study,
   mode,
   onModeChange,
   form,
@@ -309,6 +311,7 @@ export function MiningConfigBody({
   locked = false,
   busy = false,
 }: {
+  study?: StudyRecord;
   mode: ConfigMode;
   onModeChange: (next: ConfigMode) => void;
   form: MiningFormState;
@@ -323,7 +326,8 @@ export function MiningConfigBody({
   busy?: boolean;
 }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const modifiedAdvancedCount = countModifiedAdvanced(form, defaults);
+  const mining = study?.segments.find((s) => s.seq === phaseSeq(study, 'factor_mining'));
+  const modifiedAdvancedCount = countModifiedAdvanced(form, study ? { ...(defaults ?? LEGACY_SNAPSHOT_DEFAULTS), minListDays: form.minListDays } : defaults);
   const parsedRounds = num(form.maxRounds);
   const parsedTokens = num(form.maxTokens);
   const recommendedTokens = Number.isInteger(parsedRounds) && parsedRounds > 0
@@ -389,10 +393,11 @@ export function MiningConfigBody({
             </div>
           </section>
 
-          <section className="surface job-section">
+          {study && mining ? <section className="surface job-section">
+            继承课题口径：{mining.name} ({mining.start_date} ~ {mining.end_date ?? '最新'}) · {study.universe} · {study.neutralize} · {study.exec_price}
+          </section> : <section className="surface job-section">
             <div className="section-heading">
               <h3>评测范围</h3>
-              {form.universe === 'all-etf' && <span className="amber">场内 ETF 自动使用全市场中性化</span>}
             </div>
             <div className="field-grid three">
               <label>股票池
@@ -403,6 +408,7 @@ export function MiningConfigBody({
                   <option value="all-stock">全市场 A 股</option>
                   <option value="000905.SH">中证 500</option>
                   <option value="000300.SH">沪深 300</option>
+                  <option value="000852.SH">中证 1000</option>
                   <option value="000016.SH">上证 50</option>
                   <option value="all-etf">场内 ETF</option>
                 </select>
@@ -413,6 +419,7 @@ export function MiningConfigBody({
                   {!locked && !form.neutralize && <option value="">未指定</option>}
                   <option value="sector" disabled={form.universe === 'all-etf'}>一级行业</option>
                   <option value="industry" disabled={form.universe === 'all-etf'}>细分行业</option>
+                  <option value="subindustry">子行业</option>
                   <option value="market">全市场</option>
                   <option value="none">不中性化</option>
                 </select>
@@ -435,7 +442,7 @@ export function MiningConfigBody({
                   onChange={(event) => patchForm?.('endDate', event.target.value)} />
               </label>
             </div>
-          </section>
+          </section>}
 
           <section className="surface job-section">
             <button type="button" className="advanced-toggle" aria-expanded={advancedOpen}
@@ -516,7 +523,7 @@ export function MiningConfigBody({
                   <div className="muted">评测细节</div>
                   <div className="field-grid four">
                     <label>最小上市天数
-                      <input className="mono" type="number" min={0} step={1} disabled={locked} value={form.minListDays}
+                      <input className="mono" type="number" min={0} step={1} disabled={locked || !!study} value={form.minListDays}
                         onChange={(event) => patchForm?.('minListDays', event.target.value)} />
                     </label>
                     <label>单票权重上限
@@ -548,7 +555,7 @@ export function MiningConfigBody({
             )}
           </div>
           {!locked && manualToml !== undefined && (
-            <p className="toml-notice amber">手写 TOML 将原样提交，缺省参数依次使用模型和全站默认值。</p>
+            <p className="toml-notice amber">评测范围以课题为准，缺省参数由后端按所选模型和全站默认值补齐。</p>
           )}
           <textarea id={locked ? 'job-toml-readonly' : 'mining-toml'} className="mono" required={!locked} disabled={locked}
             rows={14} spellCheck={false}

@@ -13,6 +13,11 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        let fixture = Self::empty();
+        seed_test_study(&fixture.store, "test", false);
+        fixture
+    }
+    fn empty() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "qsuite-factor-store-{}-{}",
@@ -137,7 +142,7 @@ fn factor_version(conn: &Connection) -> i32 {
 
 #[test]
 fn lazy_creation_and_version_checks() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let s = &fixture.store;
     assert!(s.list_factors(&Default::default()).unwrap().is_empty());
     assert!(s.list_accepted_fingerprints("config").unwrap().is_empty());
@@ -160,6 +165,7 @@ fn lazy_creation_and_version_checks() {
         Err(FactorStoreError::NotFound(_))
     ));
     assert!(!fixture.dir.exists());
+    seed_test_study(s, "test", false);
     create(s, "a", "close", &[]).unwrap();
     let conn = Connection::open(s.path()).unwrap();
     assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
@@ -264,7 +270,7 @@ fn assert_fingerprint_eq(actual: &FactorFingerprint, expected: &FactorFingerprin
 
 #[test]
 fn baselined_v1_preserves_factors_during_migration() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let s = &fixture.store;
     std::fs::create_dir_all(&fixture.dir).unwrap();
     let mut conn = Connection::open(s.path()).unwrap();
@@ -775,7 +781,7 @@ fn lists_factors_by_timestamp_and_filters_by_source_and_since() {
 
 #[test]
 fn factor_page_handles_missing_and_empty_databases() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let store = &fixture.store;
     let check_empty = || {
         let page = store
@@ -861,8 +867,9 @@ fn v7_backfills_only_llm_factors_from_the_earliest_attempt() {
 
 #[test]
 fn factor_page_filters_and_sorts_with_global_counts() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let store = &fixture.store;
+    seed_test_study(store, "page", true);
     let alpha = store
         .create_factor(CreateFactorInput {
             name: Some("alpha_beta"),
@@ -880,13 +887,16 @@ fn factor_page_filters_and_sorts_with_global_counts() {
     alpha_eval.portfolio.ir = Some(3.0);
     store.save_factor_eval("alpha_beta", &alpha_eval).unwrap();
     store
-        .save_factor_eval("alpha_beta", &report(&alpha, "etfs"))
-        .unwrap();
-    store
         .save_factor_eval("alphaxbeta", &report(&other, "stocks"))
         .unwrap();
     status(store, "alpha_beta", FactorStatus::Accepted).unwrap();
     status(store, "rejected", FactorStatus::Rejected).unwrap();
+    store.advance_study("page").unwrap();
+    let mut etfs = report(&alpha, "etfs");
+    etfs.config.start_date = "2026-01-02".parse().unwrap();
+    etfs.config.end_date = etfs.config.start_date;
+    etfs.config.data_latest_date = etfs.config.end_date;
+    store.save_factor_eval("alpha_beta", &etfs).unwrap();
     let counts = FactorStatusCounts {
         total: 4,
         draft: 1,
@@ -1061,7 +1071,7 @@ fn update_factor_edits_and_clears_metadata_and_validates_changes() {
 
 #[test]
 fn rejects_invalid_since_without_a_database() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     for since in [
         "",
         "2025-1-02",
@@ -1083,25 +1093,33 @@ fn rejects_invalid_since_without_a_database() {
 
 #[test]
 fn v2_migrates_and_persists_mining_audit() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let store = &fixture.store;
-    let legacy = create_accepted(store, "legacy", "close");
+    let conn = legacy_db(&fixture, 2);
+    conn.execute_batch("INSERT INTO factors(id,name,expr_toml,expr_hash,status,source,created_at,updated_at) VALUES(1,'legacy','expr','hash','accepted','manual','start','end');").unwrap();
     let fp = fingerprint("config");
-    store.upsert_fingerprint(legacy.id, &fp).unwrap();
-    let conn = Connection::open(store.path()).unwrap();
-    conn.execute_batch(
-        "DROP TABLE mining_messages;
-         DROP TABLE mining_attempts;
-         DROP TABLE mining_runs;
-         DROP TABLE factor_lgbm_specs;
-         DROP INDEX idx_factors_canonical_hash;
-         ALTER TABLE factors DROP COLUMN canonical_hash;
-         ALTER TABLE factors DROP COLUMN source_model;
-         ALTER TABLE factors DROP COLUMN kind;
-         DELETE FROM schema_migrations WHERE namespace = 'factor' AND version > 2;",
+    use std::io::Write;
+    let mut writer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    writer
+        .write_all(&fp.data.iter().map(|&x| x as u8).collect::<Vec<_>>())
+        .unwrap();
+    conn.execute(
+        "INSERT INTO factor_fingerprints VALUES(1,1,?,?,?,?,?,?,?,?,?,?,'start')",
+        rusqlite::params![
+            fp.fp_config_hash,
+            fp.data_latest_date.to_string(),
+            fp.start_date.to_string(),
+            fp.end_date.to_string(),
+            fp.universe,
+            fp.neutralize.to_string(),
+            fp.sample_days,
+            fp.security_count,
+            fp.coverage_ratio,
+            writer.finish().unwrap()
+        ],
     )
     .unwrap();
-
+    let legacy = store.get_factor("legacy").unwrap();
     let check_fingerprint = || {
         let rows = store.list_accepted_fingerprints("config").unwrap();
         assert_eq!(rows.len(), 1);
@@ -1195,7 +1213,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         StoredModelArtifact,
     };
 
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let store = &fixture.store;
     let query = ListFactorsQuery {
         kind: Some(FactorKind::Lgbm),
@@ -1417,24 +1435,27 @@ fn mining_run(store: &FactorStore) -> i64 {
 
 #[test]
 fn v3_migration_preserves_runs_with_empty_conversations() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let store = &fixture.store;
-    let run_id = mining_run(store);
-    let run = store.get_mining_run(run_id).unwrap();
-    let conn = Connection::open(store.path()).unwrap();
-    conn.execute_batch(
-        "DROP TABLE mining_messages;
-         DROP INDEX idx_mining_attempts_canonical;
-         DROP INDEX idx_mining_attempts_canon_global;
-         ALTER TABLE mining_attempts DROP COLUMN canonical_hash;
-         DROP TABLE factor_lgbm_specs;
-         DROP INDEX idx_factors_canonical_hash;
-         ALTER TABLE factors DROP COLUMN canonical_hash;
-         ALTER TABLE factors DROP COLUMN source_model;
-         ALTER TABLE factors DROP COLUMN kind;
-         DELETE FROM schema_migrations WHERE namespace = 'factor' AND version > 3;",
-    )
-    .unwrap();
+    let conn = legacy_db(&fixture, 3);
+    conn.execute_batch("INSERT INTO mining_runs (id,model,endpoint,config_hash,config_toml,status,started_at,updated_at) VALUES(1,'mock','http://localhost','hash','','running','start','end');").unwrap();
+    let run_id = 1;
+    let run = MiningRunRecord {
+        id: 1,
+        study_id: 1,
+        model: "mock".into(),
+        endpoint: "http://localhost".into(),
+        config_hash: "hash".into(),
+        config_toml: String::new(),
+        status: MiningRunStatus::Running,
+        started_at: "start".into(),
+        updated_at: "end".into(),
+        rounds_completed: 0,
+        total_generated: 0,
+        total_accepted: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+    };
     assert_eq!(factor_version(&conn), 3);
     assert!(store.list_mining_messages(run_id).unwrap().is_empty());
     assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
@@ -1443,10 +1464,11 @@ fn v3_migration_preserves_runs_with_empty_conversations() {
 
 #[test]
 fn mining_messages_round_trip_by_sequence_then_id() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let store = &fixture.store;
     assert!(store.list_mining_messages(1).unwrap().is_empty());
     assert!(!store.path().exists());
+    seed_test_study(store, "test", false);
     let run_id = mining_run(store);
     let other_run = mining_run(store);
     let assistant = store
@@ -1516,10 +1538,11 @@ fn mining_messages_round_trip_by_sequence_then_id() {
 
 #[test]
 fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let store = &fixture.store;
     assert!(store.list_recent_mining_attempts(2).unwrap().is_empty());
     assert!(!store.path().exists());
+    seed_test_study(store, "test", false);
     let first_run = mining_run(store);
     let second_run = mining_run(store);
     assert!(store.list_recent_mining_attempts(2).unwrap().is_empty());
@@ -1566,10 +1589,11 @@ fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
 
 #[test]
 fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::empty();
     let store = &fixture.store;
     assert!(store.list_frequent_rejected_factors(2).unwrap().is_empty());
     assert!(!store.path().exists());
+    seed_test_study(store, "test", false);
     let run_id = mining_run(store);
     let create = |expr, source, new_status| {
         let record = store
@@ -1816,7 +1840,7 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
     use qsuite_factor::{FactorSpec, check_factor};
     use qsuite_storage::sqlite::migrate;
     for raw in [false, true] {
-        let fixture = Fixture::new();
+        let fixture = Fixture::empty();
         std::fs::create_dir_all(&fixture.dir).unwrap();
         let store = &fixture.store;
         let mut db = Connection::open(store.path()).unwrap();
@@ -1848,7 +1872,7 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
         let history = store
             .lookup_canonical_history(&[&ca.canonical_hash])
             .unwrap();
-        assert_eq!(factor_version(&db), 8);
+        assert_eq!(factor_version(&db), 9);
         assert_eq!(
             history[&ca.canonical_hash]
                 .iter()
@@ -1870,4 +1894,691 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
         assert_eq!(attempts[2].canonical_hash, None);
         assert!(store.list_frequent_rejected_factors(10).unwrap().is_empty());
     }
+}
+fn legacy_db(fixture: &Fixture, version: usize) -> Connection {
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let mut db = Connection::open(fixture.store.path()).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..version]).unwrap();
+    db
+}
+
+fn binding(phase_kind: PhaseKind, segment_seq: i32) -> StudyPhaseBinding {
+    StudyPhaseBinding {
+        phase_kind,
+        segment_seq,
+    }
+}
+fn test_segments() -> [StudySegmentInput; 2] {
+    [
+        StudySegmentInput {
+            name: "train".into(),
+            start_date: "2020-01-01".into(),
+            end_date: Some("2025-12-31".into()),
+        },
+        StudySegmentInput {
+            name: "combine".into(),
+            start_date: "2026-01-01".into(),
+            end_date: None,
+        },
+    ]
+}
+fn study_input<'a>(
+    name: &'a str,
+    segments: &'a [StudySegmentInput],
+    phases: &'a [StudyPhaseBinding],
+) -> CreateStudyInput<'a> {
+    CreateStudyInput {
+        name,
+        description: "",
+        universe: "all-stock",
+        benchmark: "000300.SH",
+        min_list_days: 60,
+        neutralize: "sector",
+        exec_price: "open",
+        segments,
+        phases,
+        set_default: false,
+    }
+}
+fn seed_test_study(store: &FactorStore, name: &str, split: bool) -> StudyRecord {
+    let mut segments = test_segments().to_vec();
+    if !split {
+        segments.truncate(1);
+        segments[0].end_date = None;
+    }
+    store
+        .create_study(study_input(
+            name,
+            &segments,
+            &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorCombine, if split { 2 } else { 1 }),
+            ],
+        ))
+        .unwrap()
+}
+fn assert_fk(db: &Connection) {
+    assert!(
+        !db.prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+}
+#[test]
+fn templates_on_fresh_install_and_empty_v7() {
+    for migrate in [false, true] {
+        let f = Fixture::empty();
+        if migrate {
+            legacy_db(&f, 7);
+        }
+        let s = &f.store;
+        let templates = s.list_study_templates().unwrap();
+        assert_eq!(templates.len(), 4);
+        for (template, (key, seqs)) in templates.iter().zip([
+            ("standard_2seg", vec![1, 1, 1, 2]),
+            ("staged_3seg", vec![1, 2, 2, 3]),
+            ("strict_4seg", vec![1, 2, 3, 4]),
+            ("direct_3seg", vec![1, 2, 3]),
+        ]) {
+            assert_eq!(template.key, key);
+            assert_eq!(template.is_default, key == "standard_2seg");
+            assert_eq!(template.segments.len(), *seqs.last().unwrap() as usize);
+            assert_eq!(
+                template
+                    .phases
+                    .iter()
+                    .map(|p| p.segment_seq)
+                    .collect::<Vec<_>>(),
+                seqs
+            );
+            assert_eq!(
+                template
+                    .phases
+                    .iter()
+                    .map(|p| p.phase_kind)
+                    .collect::<Vec<_>>(),
+                PhaseKind::ALL
+                    .into_iter()
+                    .filter(|p| key != "direct_3seg" || *p != PhaseKind::FactorCombine)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(s.list_studies(&Default::default()).unwrap().total, 0);
+        assert!(matches!(
+            create(s, "a", "close", &[]),
+            Err(FactorStoreError::StudyNotFound(_))
+        ));
+        assert_fk(&Connection::open(s.path()).unwrap());
+    }
+}
+
+#[test]
+fn populated_v8_preserves_hash_and_backfills_missing_hash() {
+    let f = Fixture::empty();
+    let db = legacy_db(&f, 8);
+    db.execute_batch("INSERT INTO factors(id,expr_toml,expr_hash,canonical_hash,status,source,created_at,updated_at) VALUES
+    (7,'formula','h','canonical','accepted','llm','old','new'),
+    (8,'[','fallback',NULL,'draft','manual','old','new');").unwrap();
+    let study = f.store.resolve_study(None).unwrap();
+    assert_eq!(study.name, "legacy_baseline");
+    assert_eq!(factor_version(&db), 9);
+    let history = f
+        .store
+        .lookup_canonical_history(&["canonical", "fallback"])
+        .unwrap();
+    assert_eq!(history["canonical"][0].factor_id, Some(7));
+    assert_eq!(history["canonical"][0].status, FactorStatus::Accepted);
+    assert_eq!(history["fallback"][0].factor_id, Some(8));
+    assert_fk(&db);
+}
+
+#[test]
+fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
+    let f = Fixture::empty();
+    let db = legacy_db(&f, 7);
+    db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,status_note,source,created_at,updated_at) VALUES
+ (7,'expr','formula','h','accepted','keep','llm','old','new'),
+ (9,'lgbm','','combo','rejected','drop','manual','old','new'),
+ (10,'expr','manual','h2','draft',NULL,'manual','old','new');
+ INSERT INTO factor_parents VALUES(9,7);
+ INSERT INTO factor_lgbm_specs VALUES(9,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','[]','[]','[]',123);
+ INSERT INTO factor_fingerprints VALUES(4,7,'fp','d','s','e','u','sector',1,1,1,X'02','created');
+ INSERT INTO mining_runs(id,model,endpoint,config_hash,config_toml,status,started_at,updated_at) VALUES(5,'m','e','h','t','completed','s','e');
+ INSERT INTO mining_attempts VALUES(6,5,1,1,7,'h','idea','raw',0,'accepted','{}','created');
+ INSERT INTO mining_messages(id,run_id,round_no,seq,role,content,created_at) VALUES(8,5,1,1,'user','msg','created');
+ WITH data(id,fid,u,d) AS (VALUES(11,7,'all-etf','2019-01-01'),(12,7,'all-etf','2020-01-01'),(13,7,'all-etf','2021-01-01'),(14,7,'all-stock','2022-01-01'),(15,9,'all-stock','2023-01-01'))
+ INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+ SELECT id,fid,id,d,d,d,1,u,'000905.SH',30,'market','vwap',0,0,1,1,'{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}',d FROM data;").unwrap();
+    let study = f.store.resolve_study(None).unwrap();
+    assert_eq!(study.id, 1);
+    assert_eq!(study.name, "legacy_baseline");
+    assert!(study.is_default);
+    assert_eq!(study.universe, "all-etf");
+    assert_eq!(study.benchmark, "000905.SH");
+    assert_eq!(study.min_list_days, 30);
+    assert_eq!(study.neutralize, "market");
+    assert_eq!(study.exec_price, "vwap");
+    assert_eq!(study.segments[0].start_date, "2019-01-01");
+    assert!(study.segments[0].end_date.is_none());
+    assert_eq!(study.phases.len(), 3);
+    assert_eq!(f.store.get_mining_run(5).unwrap().study_id, 1);
+    assert_eq!(f.store.list_mining_messages(5).unwrap()[0].content, "msg");
+    assert_eq!(
+        f.store.list_mining_attempts(5).unwrap()[0].factor_id,
+        Some(7)
+    );
+    assert_eq!(f.store.get_factor("9").unwrap().parent_ids, [7]);
+    for (sql, want) in [
+        (
+            "SELECT group_concat(factor_id||':'||origin||':'||status||':'||coalesce(status_note,'') ORDER BY factor_id) FROM study_factors",
+            "7:mined:accepted:keep,9:combined:rejected:drop,10:manual:draft:",
+        ),
+        (
+            "SELECT group_concat(eval_id ORDER BY factor_id) FROM study_segment_evals",
+            "13,15",
+        ),
+        (
+            "SELECT group_concat(id ORDER BY id) FROM factor_evals",
+            "11,12,13,14,15",
+        ),
+        (
+            "SELECT hex(fingerprint_blob) FROM factor_fingerprints WHERE factor_id=7",
+            "02",
+        ),
+        (
+            "SELECT CAST(oos_predicted_cells AS TEXT) FROM factor_lgbm_specs WHERE factor_id=9",
+            "123",
+        ),
+        (
+            "SELECT CAST(count(*) AS TEXT) FROM pragma_table_info('factors') WHERE name IN ('status','status_note')",
+            "0",
+        ),
+    ] {
+        assert_eq!(
+            db.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap(),
+            want
+        );
+    }
+    assert_fk(&db);
+}
+#[test]
+fn study_invariants_and_lifecycle() {
+    use PhaseKind::*;
+    let f = Fixture::empty();
+    let s = &f.store;
+    let segments = test_segments();
+    let phases = [binding(FactorMining, 1), binding(FactorCombine, 2)];
+    let base = study_input("research", &segments, &phases);
+    for input in [
+        CreateStudyInput { name: " ", ..base },
+        CreateStudyInput {
+            universe: "",
+            ..base
+        },
+        CreateStudyInput {
+            benchmark: "invalid",
+            ..base
+        },
+        CreateStudyInput {
+            min_list_days: -1,
+            ..base
+        },
+        CreateStudyInput {
+            neutralize: "bad",
+            ..base
+        },
+        CreateStudyInput {
+            exec_price: "close",
+            ..base
+        },
+        CreateStudyInput {
+            segments: &[],
+            ..base
+        },
+        CreateStudyInput {
+            phases: &[],
+            ..base
+        },
+    ] {
+        assert!(matches!(
+            s.create_study(input),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+    for end in [
+        None,
+        Some("2026-01-01"),
+        Some("2025-02-29"),
+        Some("2019-12-31"),
+        Some("2025-1-01"),
+    ] {
+        let mut invalid = segments.clone();
+        invalid[0].end_date = end.map(String::from);
+        assert!(matches!(
+            s.create_study(CreateStudyInput {
+                segments: &invalid,
+                ..base
+            }),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+    for invalid in [
+        vec![binding(FactorMining, 2), binding(FactorCombine, 1)],
+        vec![binding(FactorMining, 1), binding(HoldoutAudit, 1)],
+        vec![
+            binding(FactorMining, 1),
+            binding(FactorCombine, 2),
+            binding(HoldoutAudit, 2),
+        ],
+        vec![binding(FactorMining, 1), binding(FactorMining, 2)],
+        vec![binding(FactorMining, 1), binding(FactorCombine, 3)],
+        vec![binding(FactorMining, 1)],
+        vec![binding(HoldoutAudit, 2)],
+    ] {
+        assert!(matches!(
+            s.create_study(CreateStudyInput {
+                phases: &invalid,
+                ..base
+            }),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+    let a = s.create_study(base).unwrap();
+    assert!(a.is_default);
+    assert_eq!(a.segments[0].unlocked_at.as_ref(), Some(&a.created_at));
+    assert!(a.segments[1].unlocked_at.is_none());
+    assert!(matches!(
+        s.create_study(base),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    assert!(s.get_study_detail("research").unwrap().is_draft);
+    let b = s
+        .create_study(CreateStudyInput {
+            name: " 999 ",
+            set_default: true,
+            ..base
+        })
+        .unwrap();
+    assert_eq!(s.resolve_study(Some("999")).unwrap(), b);
+    assert_eq!(s.resolve_study(None).unwrap(), b);
+    assert!(s.set_default_study("1").unwrap().is_default);
+    let change = UpdateStudyInput {
+        neutralize: Some("none"),
+        phases: Some(&phases),
+        ..Default::default()
+    };
+    assert_eq!(
+        s.update_study("research", change).unwrap().neutralize,
+        "none"
+    );
+    let complete = UpdateStudyInput {
+        status: Some(StudyStatus::Completed),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.update_study("research", complete),
+        Err(FactorStoreError::InvalidStatusTransition(_))
+    ));
+    mining_run(s);
+    assert!(!s.get_study_detail("research").unwrap().is_draft);
+    assert!(matches!(
+        s.update_study("research", change),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+    s.advance_study("research").unwrap();
+    assert!(matches!(
+        s.advance_study("research"),
+        Err(FactorStoreError::InvalidStatusTransition(_))
+    ));
+    s.update_study("research", complete).unwrap();
+    s.update_study(
+        "999",
+        UpdateStudyInput {
+            status: Some(StudyStatus::Voided),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        s.set_default_study("999"),
+        Err(FactorStoreError::InvalidStatusTransition(_))
+    ));
+    for target in ["research", "999"] {
+        assert!(matches!(
+            s.update_study(
+                target,
+                UpdateStudyInput {
+                    status: Some(StudyStatus::Active),
+                    ..Default::default()
+                }
+            ),
+            Err(FactorStoreError::InvalidStatusTransition(_))
+        ));
+    }
+    let page = s
+        .list_studies(&ListStudiesQuery {
+            query: Some("search".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].study.status, StudyStatus::Completed);
+    assert_eq!(page.status_counts.voided, 1);
+}
+
+fn expr_input(expr_toml: &str) -> CreateFactorInput<'_> {
+    CreateFactorInput {
+        expr_toml,
+        name: None,
+        description: None,
+        parents: &[],
+        source: FactorSource::Llm,
+        source_model: None,
+    }
+}
+fn review(target: &str, new_status: FactorStatus) -> UpdateStatusInput<'_> {
+    UpdateStatusInput {
+        target,
+        new_status,
+        status_note: Some("note"),
+        description: None,
+        name: None,
+    }
+}
+fn run_input() -> CreateMiningRunInput<'static> {
+    CreateMiningRunInput {
+        model: "mock",
+        endpoint: "local",
+        config_hash: "config",
+        config_toml: "",
+    }
+}
+
+#[test]
+fn segment_visibility_and_production_locks() {
+    use FactorStoreError::StudyBoundaryViolation;
+    let f = Fixture::empty();
+    let s = &f.store;
+    let id = seed_test_study(s, "split", true).id;
+    let a = create(s, "a", "open", &[]).unwrap();
+    let first = report(&a, "first");
+    let first_id = s.save_factor_eval("a", &first).unwrap().1;
+    let mut later = report(&a, "later");
+    later.config.start_date = "2026-01-02".parse().unwrap();
+    later.config.end_date = later.config.start_date;
+    later.config.data_latest_date = later.config.end_date;
+    for seq in [None, Some(0), Some(1), Some(2)] {
+        assert!(matches!(
+            s.save_factor_eval_in_study(id, seq, "a", &later),
+            Err(StudyBoundaryViolation(_))
+        ));
+    }
+    let page = |segment_seq| {
+        s.list_factors_page(&ListFactorsQuery {
+            study_id: Some(id),
+            segment_seq,
+            ..Default::default()
+        })
+    };
+    assert!(matches!(page(Some(2)), Err(StudyBoundaryViolation(_))));
+    let other = seed_test_study(s, "other", false);
+    let other_eval = s
+        .save_factor_eval_in_study(other.id, None, "a", &later)
+        .unwrap()
+        .1;
+    let db = Connection::open(s.path()).unwrap();
+    db.execute(
+        "INSERT INTO study_segment_evals VALUES(?,?,2,?)",
+        [id, a.id, other_eval],
+    )
+    .unwrap();
+    let detail = s.get_factor_full_detail_in_study(Some(id), "a").unwrap();
+    assert_eq!(detail.evals.len(), 1);
+    assert_eq!(detail.evals[0].summary.id, first_id);
+    assert_eq!(detail.segment_evals.len(), 1);
+    let before = page(None).unwrap();
+    assert_eq!(before.items[0].segment_evals.len(), 1);
+    assert_eq!(before.items[0].eval.as_ref().unwrap().id, first_id);
+    assert_eq!(before.universes, ["first"]);
+    let mut combo = qsuite_combine::CombineReport {
+        combo_hash: "combo".into(),
+        factors: vec![],
+        combine_config: Default::default(),
+        eval: later.clone(),
+        folds: vec![],
+        feature_importance: vec![],
+        fold_models: vec![],
+        oos_predicted_cells: 1,
+    };
+    combo.eval.expr_hash = combo.combo_hash.clone();
+    let parents = [a.id];
+    let register = |sid| {
+        s.create_lgbm_factor_in_study(
+            sid,
+            CreateLgbmFactorInput {
+                name: Some("model"),
+                description: None,
+                parent_ids: &parents,
+                train_min_list_days: 60,
+                input_factors: &[],
+                model_artifacts: &[],
+                report: &combo,
+            },
+        )
+    };
+    assert!(matches!(register(id), Err(StudyBoundaryViolation(_))));
+    let d = s.get_study_detail("split").unwrap();
+    assert_eq!(d.advance_warnings[0].code, "insufficient_accepted_factors");
+    assert!(!d.is_draft);
+    assert!(matches!(
+        s.update_study(
+            "split",
+            UpdateStudyInput {
+                min_list_days: Some(1),
+                ..Default::default()
+            }
+        ),
+        Err(StudyBoundaryViolation(_))
+    ));
+    let advanced = s.advance_study("split").unwrap();
+    assert_eq!(advanced.current_segment_seq, 2);
+    assert!(advanced.segments[1].unlocked_at.is_some());
+    assert!(matches!(
+        s.create_factor_in_study(id, expr_input(&a.expr_toml)),
+        Err(StudyBoundaryViolation(_))
+    ));
+    assert!(matches!(
+        s.create_mining_run_in_study(id, run_input()),
+        Err(StudyBoundaryViolation(_))
+    ));
+    assert!(matches!(
+        s.update_factor_status_in_study(id, review("a", FactorStatus::Accepted)),
+        Err(StudyBoundaryViolation(_))
+    ));
+    let model = register(id).unwrap().0;
+    assert_eq!(model.id, register(other.id).unwrap().0.id);
+    assert_eq!(
+        s.get_factor_detail("model").unwrap().segment_evals[0].segment_seq,
+        2
+    );
+    let (_, second_id) = s
+        .save_factor_eval_in_study(id, Some(2), "a", &later)
+        .unwrap();
+    let after = page(None).unwrap();
+    assert_eq!(after.items[0].eval.as_ref().unwrap().id, second_id);
+    assert_eq!(
+        page(Some(1)).unwrap().items[0].eval.as_ref().unwrap().id,
+        first_id
+    );
+    assert_eq!(after.items[0].segment_evals.len(), 2);
+    let full = s.get_factor_full_detail("a").unwrap();
+    assert_eq!(full.segment_evals[0].segment_name, "train");
+    assert_eq!(full.segment_evals[1].segment_name, "combine");
+    assert_eq!(full.evals[0].summary.id, second_id);
+}
+
+#[test]
+fn suppressed_history_is_local_even_when_another_study_persisted_the_formula() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let factor = mining_factor(s, "close", FactorStatus::Accepted);
+    let hash = factor.canonical_hash.as_deref().unwrap();
+    let b = seed_test_study(s, "second", false).id;
+    assert!(
+        s.lookup_canonical_history_in_study(b, &[hash])
+            .unwrap()
+            .is_empty()
+    );
+    let run = s.create_mining_run_in_study(b, run_input()).unwrap();
+    for (candidate_index, outcome) in [MiningOutcome::QualityFailed, MiningOutcome::HashDup]
+        .into_iter()
+        .enumerate()
+    {
+        s.record_mining_attempt(CreateMiningAttemptInput {
+            run_id: run.id,
+            round_no: 1,
+            candidate_index,
+            factor_id: None,
+            expr_hash: Some(&factor.expr_hash),
+            canonical_hash: Some(hash),
+            hypothesis: None,
+            raw_expr_toml: &factor.expr_toml,
+            repair_count: 0,
+            outcome,
+            diagnostic_json: "{}",
+        })
+        .unwrap();
+    }
+    let history = s.lookup_canonical_history_in_study(b, &[hash]).unwrap();
+    assert_eq!(history[hash].len(), 1);
+    assert_eq!(history[hash][0].factor_id, None);
+    assert_eq!(
+        s.lookup_canonical_history(&[hash]).unwrap()[hash][0].factor_id,
+        Some(factor.id)
+    );
+    assert_eq!(
+        s.list_frequent_rejected_factors_in_study(b, 5).unwrap()[0].dup_count,
+        1
+    );
+    assert!(s.list_frequent_rejected_factors(5).unwrap().is_empty());
+}
+
+#[test]
+fn shared_formula_has_independent_reviews_fingerprints_and_mining_memory() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = s.resolve_study(None).unwrap().id;
+    let b = seed_test_study(s, "second", false).id;
+    let factor = mining_factor(s, "close", FactorStatus::Accepted);
+    let target = factor.id.to_string();
+    assert!(matches!(
+        s.get_factor_in_study(Some(b), &target),
+        Err(FactorStoreError::NotFound(_))
+    ));
+    assert!(
+        s.lookup_factor_hashes_in_study(b, &[&factor.expr_hash])
+            .unwrap()
+            .is_empty()
+    );
+    let reused = s
+        .create_factor_in_study(b, expr_input(&factor.expr_toml))
+        .unwrap();
+    assert_eq!(reused.id, factor.id);
+    assert!(
+        s.get_factor_detail_in_study(Some(b), &target)
+            .unwrap()
+            .evals
+            .is_empty()
+    );
+    assert_eq!(reused.status, FactorStatus::Draft);
+    assert!(matches!(
+        s.update_factor_status_in_study(b, review(&target, FactorStatus::Accepted)),
+        Err(FactorStoreError::InvalidStatusTransition(_))
+    ));
+    s.update_factor_status_in_study(b, review(&target, FactorStatus::Rejected))
+        .unwrap();
+    let fp = fingerprint("shared");
+    s.upsert_fingerprint(factor.id, &fp).unwrap();
+    let conflict = format!(r#"{{"detail":{{"conflict_id":{}}}}}"#, factor.id);
+    for (sid, count) in [(a, 1), (b, 2)] {
+        let run = s.create_mining_run_in_study(sid, run_input()).unwrap();
+        assert_eq!(run.study_id, sid);
+        for i in 0..count {
+            mining_attempt(
+                s,
+                run.id,
+                i,
+                &factor,
+                MiningOutcome::TooCorrelated,
+                &conflict,
+            );
+            mining_attempt(s, run.id, i + count, &factor, MiningOutcome::HashDup, "{}");
+        }
+    }
+    for (sid, state, n) in [
+        (a, FactorStatus::Accepted, 1),
+        (b, FactorStatus::Rejected, 0),
+    ] {
+        assert_eq!(
+            s.get_factor_in_study(Some(sid), &target).unwrap().status,
+            state
+        );
+        assert_eq!(
+            s.lookup_factor_hashes_in_study(sid, &[&factor.expr_hash])
+                .unwrap()[&factor.expr_hash]
+                .1,
+            state
+        );
+        assert_eq!(s.list_accepted_expressions_in_study(sid).unwrap().len(), n);
+        assert_eq!(
+            s.list_accepted_fingerprints_in_study(sid, "shared")
+                .unwrap()
+                .len(),
+            n
+        );
+        assert_eq!(
+            s.list_missing_fingerprint_factors_in_study(sid, "missing")
+                .unwrap()
+                .len(),
+            n
+        );
+        let mut seen = Vec::new();
+        s.visit_accepted_fingerprints_in_study(
+            sid,
+            "shared",
+            (fp.security_count, fp.sample_days),
+            &[factor.id],
+            |id, _| seen.push(id),
+        )
+        .unwrap();
+        assert_eq!(seen.len(), n);
+    }
+    assert_eq!(
+        s.list_recent_mining_attempts_in_study(a, 5).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        s.list_recent_mining_attempts_in_study(b, 5).unwrap().len(),
+        4
+    );
+    assert_eq!(
+        s.list_crowded_accepted_factors_in_study(a, 5).unwrap()[0].blocked_count,
+        1
+    );
+    assert!(
+        s.list_crowded_accepted_factors_in_study(b, 5)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        s.list_frequent_rejected_factors_in_study(a, 5)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.list_frequent_rejected_factors_in_study(b, 5).unwrap()[0].dup_count,
+        2
+    );
 }

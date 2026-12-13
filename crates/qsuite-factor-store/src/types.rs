@@ -5,8 +5,6 @@ use qsuite_combine::{
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-pub const CURRENT_DB_VERSION: i32 = 8;
-
 macro_rules! controlled_enum {
     ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +122,8 @@ pub struct FactorRecord {
 
 #[derive(Debug, Clone)]
 pub struct ListFactorsQuery {
+    pub study_id: Option<i64>,
+    pub segment_seq: Option<i32>,
     pub kind: Option<FactorKind>,
     pub status: Option<FactorStatus>,
     pub universe: Option<String>,
@@ -138,6 +138,8 @@ pub struct ListFactorsQuery {
 impl Default for ListFactorsQuery {
     fn default() -> Self {
         Self {
+            study_id: None,
+            segment_seq: None,
             kind: None,
             status: None,
             universe: None,
@@ -161,6 +163,8 @@ pub struct StoredEvalDetail {
 pub struct FactorListItem {
     pub factor: FactorRecord,
     pub eval: Option<FactorEvalSummary>,
+    #[serde(default)]
+    pub segment_evals: Vec<FactorSegmentEval>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactorStatusCounts {
@@ -226,6 +230,8 @@ pub struct FactorDetail {
     pub factor: FactorRecord,
     pub parents: Vec<RelatedFactorSummary>,
     pub children: Vec<RelatedFactorSummary>,
+    #[serde(default)]
+    pub segment_evals: Vec<FactorSegmentEval>,
     pub evals: Vec<FactorEvalSummary>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
 }
@@ -242,6 +248,8 @@ pub struct FactorFullDetail {
     pub factor: FactorRecord,
     pub parents: Vec<RelatedFactorSummary>,
     pub children: Vec<RelatedFactorSummary>,
+    #[serde(default)]
+    pub segment_evals: Vec<FactorSegmentEval>,
     pub evals: Vec<FactorEvalWithDetail>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
 }
@@ -309,4 +317,190 @@ eval_summary! {
     monotonicity_corr: Option<f64>,
     top_bottom_spread_ann: Option<f64>,
     evaluated_at: String,
+}
+
+controlled_enum!(StudyStatus, "lowercase", Active => "active", Completed => "completed", Voided => "voided");
+controlled_enum!(PhaseKind, "snake_case", FactorMining => "factor_mining", FactorCombine => "factor_combine", StrategyBacktest => "strategy_backtest", HoldoutAudit => "holdout_audit");
+controlled_enum!(StudyFactorOrigin, "lowercase", Mined => "mined", Manual => "manual", Combined => "combined");
+
+impl PhaseKind {
+    pub const ALL: [Self; 4] = [
+        Self::FactorMining,
+        Self::FactorCombine,
+        Self::StrategyBacktest,
+        Self::HoldoutAudit,
+    ];
+    pub fn order(self) -> u8 {
+        self as u8 + 1
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyTemplateSegment {
+    pub seq: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyPhaseBinding {
+    pub phase_kind: PhaseKind,
+    pub segment_seq: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyTemplateRecord {
+    pub id: i64,
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub is_default: bool,
+    pub segments: Vec<StudyTemplateSegment>,
+    pub phases: Vec<StudyPhaseBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudySegmentInput {
+    pub name: String,
+    pub start_date: String,
+    pub end_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudySegmentRecord {
+    pub seq: i32,
+    pub name: String,
+    pub start_date: String,
+    pub end_date: Option<String>,
+    pub unlocked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyRecord {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub universe: String,
+    pub benchmark: String,
+    pub min_list_days: i32,
+    pub neutralize: String,
+    pub exec_price: String,
+    pub current_segment_seq: i32,
+    pub status: StudyStatus,
+    pub is_default: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub segments: Vec<StudySegmentRecord>,
+    pub phases: Vec<StudyPhaseBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListStudiesQuery {
+    pub status: Option<StudyStatus>,
+    pub universe: Option<String>,
+    pub query: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct StudyStatusCounts {
+    pub total: usize,
+    pub active: usize,
+    pub completed: usize,
+    pub voided: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyListItem {
+    pub study: StudyRecord,
+    pub accepted_expr_count: usize,
+    pub total_factor_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct StudyPage {
+    pub items: Vec<StudyListItem>,
+    pub total: usize,
+    pub universes: Vec<String>,
+    pub status_counts: StudyStatusCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdvanceWarning {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyDetail {
+    pub study: StudyRecord,
+    pub accepted_expr_count: usize,
+    pub total_factor_count: usize,
+    pub advance_warnings: Vec<AdvanceWarning>,
+    pub is_draft: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorSegmentEval {
+    pub segment_seq: i32,
+    pub segment_name: String,
+    pub eval: FactorEvalSummary,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CreateStudyInput<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub universe: &'a str,
+    pub benchmark: &'a str,
+    pub min_list_days: i32,
+    pub neutralize: &'a str,
+    pub exec_price: &'a str,
+    pub segments: &'a [StudySegmentInput],
+    pub phases: &'a [StudyPhaseBinding],
+    pub set_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpdateStudyInput<'a> {
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub universe: Option<&'a str>,
+    pub benchmark: Option<&'a str>,
+    pub min_list_days: Option<i32>,
+    pub neutralize: Option<&'a str>,
+    pub exec_price: Option<&'a str>,
+    pub segments: Option<&'a [StudySegmentInput]>,
+    pub phases: Option<&'a [StudyPhaseBinding]>,
+    pub status: Option<StudyStatus>,
+}
+
+impl Default for ListStudiesQuery {
+    fn default() -> Self {
+        Self {
+            status: None,
+            universe: None,
+            query: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+impl StudyRecord {
+    pub fn segment(&self, seq: i32) -> Option<&StudySegmentRecord> {
+        self.segments.iter().find(|s| s.seq == seq)
+    }
+    pub fn current_segment(&self) -> Option<&StudySegmentRecord> {
+        self.segment(self.current_segment_seq)
+    }
+    pub fn phase_segment_seq(&self, kind: PhaseKind) -> Option<i32> {
+        self.phases
+            .iter()
+            .find(|p| p.phase_kind == kind)
+            .map(|p| p.segment_seq)
+    }
+    pub fn is_phase_active(&self, kind: PhaseKind) -> bool {
+        self.status == StudyStatus::Active
+            && self.phase_segment_seq(kind) == Some(self.current_segment_seq)
+    }
 }

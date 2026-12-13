@@ -45,6 +45,8 @@ fn default_protocol() -> String {
 
 #[derive(Deserialize)]
 struct Wave {
+    #[serde(default)]
+    study_id: Option<i64>,
     #[serde(default = "default_protocol")]
     protocol: String,
     task_id: u64,
@@ -147,6 +149,7 @@ impl Worker {
             raw,
             control.stop.clone(),
         )
+        .with_optional_study_id(wave.study_id)
         .with_compute_pool(&self.pool)
         .with_memory_budget(&self.memory)
         .with_dedup_panel_cache(&self.panel_cache)
@@ -380,6 +383,10 @@ async fn worker_panic_isolation() {
         return;
     }
     let server = Server::new(0).await;
+    common::seed_study(
+        &FactorStore::new(server.dir.path().join("home/db/qsuite.db")),
+        "default",
+    );
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([

@@ -1,32 +1,38 @@
-import type { EventStatus, FactorStatus } from './api/types';
+import type { EventStatus, FactorStatus, StudyStatus } from './api/types';
 
 export type JobTab = 'running' | 'queued' | 'ended';
 export type FactorTab = 'all' | FactorStatus;
 export type MaintenanceTab = EventStatus | 'all';
 
+const studySubviews = ['overview', 'mining-jobs', 'mining-factors', 'combine-models',
+  'combine-importance', 'backtest-runs', 'backtest-compare', 'audit'] as const;
+export type StudySubview = typeof studySubviews[number];
+export type StudyFilter = StudyStatus | 'all';
+export type StudyRoute = { view: 'study'; studyId: number; subview?: StudySubview; jobTab: JobTab; factorTab: FactorTab };
+
 export type AppRoute =
-  | { view: 'jobs'; tab: JobTab }
-  | { view: 'factors'; tab: FactorTab }
+  | { view: 'studies'; status: StudyFilter }
+  | StudyRoute
   | { view: 'maintenance'; tab: MaintenanceTab }
   | { view: 'pricing' }
   | { view: 'settings' };
 
 export type View = AppRoute['view'];
 
-const jobTabs: readonly JobTab[] = ['running', 'queued', 'ended'];
-const factorTabs: readonly FactorStatus[] = ['accepted', 'evaluated', 'draft', 'rejected'];
 const maintenanceTabs: readonly MaintenanceTab[] = [
   'pending', 'verified', 'approved', 'rejected', 'superseded', 'resolved', 'all',
 ];
 
 export function parseRoute(pathname: string): AppRoute {
   const parts = pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
-  const [head, sub] = parts;
+  const [head, sub, page] = parts;
   switch (head) {
-    case 'jobs':
-      return { view: 'jobs', tab: jobTabs.includes(sub as JobTab) ? (sub as JobTab) : 'running' };
-    case 'factors':
-      return { view: 'factors', tab: factorTabs.includes(sub as FactorStatus) ? (sub as FactorStatus) : 'all' };
+    case 'studies':
+      if (/^[1-9][0-9]*$/.test(sub) && Number.isSafeInteger(Number(sub))) {
+        return { view: 'study', studyId: Number(sub), subview: studySubviews.find((item) => item === page),
+          jobTab: 'running', factorTab: 'all' };
+      }
+      return { view: 'studies', status: sub === 'completed' || sub === 'voided' || sub === 'all' ? sub : 'active' };
     case 'maintenance':
       return {
         view: 'maintenance',
@@ -37,16 +43,16 @@ export function parseRoute(pathname: string): AppRoute {
     case 'settings':
       return { view: 'settings' };
     default:
-      return { view: 'jobs', tab: 'running' };
+      return { view: 'studies', status: 'active' };
   }
 }
 
 export function routePath(route: AppRoute): string {
   switch (route.view) {
-    case 'jobs':
-      return `/jobs/${route.tab}`;
-    case 'factors':
-      return route.tab === 'all' ? '/factors' : `/factors/${route.tab}`;
+    case 'studies':
+      return route.status === 'active' ? '/studies' : `/studies/${route.status}`;
+    case 'study':
+      return `/studies/${route.studyId}${route.subview ? '/' + route.subview : ''}`;
     case 'maintenance':
       return `/maintenance/${route.tab}`;
     case 'pricing':
@@ -58,8 +64,8 @@ export function routePath(route: AppRoute): string {
 
 export function defaultRouteForView(view: View): AppRoute {
   switch (view) {
-    case 'jobs': return { view: 'jobs', tab: 'running' };
-    case 'factors': return { view: 'factors', tab: 'all' };
+    case 'study':
+    case 'studies': return { view: 'studies', status: 'active' };
     case 'maintenance': return { view: 'maintenance', tab: 'pending' };
     case 'pricing': return { view: 'pricing' };
     case 'settings': return { view: 'settings' };

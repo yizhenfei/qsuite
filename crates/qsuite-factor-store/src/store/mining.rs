@@ -21,7 +21,7 @@ macro_rules! mining_record {
 }
 mining_record! {
     MiningRunRecord, status: MiningRunStatus,
-    id: i64, model: String, endpoint: String, config_hash: String, config_toml: String,
+    id: i64, study_id:i64, model: String, endpoint: String, config_hash: String, config_toml: String,
     rounds_completed: usize, total_generated: usize, total_accepted: usize,
     prompt_tokens: u64, completion_tokens: u64, started_at: String, updated_at: String,
 }
@@ -126,21 +126,37 @@ pub struct CreateMiningMessageInput<'a> {
     pub llm_ms: Option<u64>,
 }
 
-#[rustfmt::skip]
 impl FactorStore {
     pub fn create_mining_run(&self, input: CreateMiningRunInput<'_>) -> Result<MiningRunRecord> {
-        Ok(self.open_rw()?.query_row(
-            "INSERT INTO mining_runs (model,endpoint,config_hash,config_toml,status,started_at,updated_at)
-             VALUES (?1,?2,?3,?4,'running',?5,?5) RETURNING *",
-            params![input.model, input.endpoint, input.config_hash, input.config_toml, now()],
+        self.create_mining_run_in_study(self.resolve_study(None)?.id, input)
+    }
+    pub fn create_mining_run_in_study(
+        &self,
+        study_id: i64,
+        input: CreateMiningRunInput<'_>,
+    ) -> Result<MiningRunRecord> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_phase(&load_study(&tx, Some(study_id))?, PhaseKind::FactorMining)?;
+        let run=tx.query_row(
+            "INSERT INTO mining_runs (model,endpoint,config_hash,config_toml,status,started_at,updated_at,study_id)
+             VALUES (?1,?2,?3,?4,'running',?5,?5,?6) RETURNING *",
+            params![input.model, input.endpoint, input.config_hash, input.config_toml, now(),study_id],
             MiningRunRecord::read,
-        )?)
+        )?;
+        tx.commit()?;
+        Ok(run)
     }
     pub fn get_mining_run(&self, run_id: i64) -> Result<MiningRunRecord> {
         let missing = || FactorStoreError::NotFound(format!("mining run #{run_id}"));
         let conn = self.open_ro_if_exists()?.ok_or_else(missing)?;
-        conn.query_row("SELECT * FROM mining_runs WHERE id=?1", [run_id], MiningRunRecord::read)
-            .optional()?.ok_or_else(missing)
+        conn.query_row(
+            "SELECT * FROM mining_runs WHERE id=?1",
+            [run_id],
+            MiningRunRecord::read,
+        )
+        .optional()?
+        .ok_or_else(missing)
     }
     pub fn update_mining_run(&self, input: UpdateMiningRunInput) -> Result<MiningRunRecord> {
         let target = format!("mining run #{}", input.run_id);
@@ -152,7 +168,10 @@ impl FactorStore {
             MiningRunRecord::read,
         ).optional()?.ok_or(FactorStoreError::NotFound(target))
     }
-    pub fn record_mining_attempt(&self, input: CreateMiningAttemptInput<'_>) -> Result<MiningAttemptRecord> {
+    pub fn record_mining_attempt(
+        &self,
+        input: CreateMiningAttemptInput<'_>,
+    ) -> Result<MiningAttemptRecord> {
         Ok(self.existing_rw(&format!("mining run #{}", input.run_id))?.query_row(
             "INSERT INTO mining_attempts (run_id,round_no,candidate_index,factor_id,expr_hash,hypothesis,
              raw_expr_toml,repair_count,outcome,diagnostic_json,created_at,canonical_hash)
@@ -164,75 +183,158 @@ impl FactorStore {
         )?)
     }
     pub fn list_mining_attempts(&self, run_id: i64) -> Result<Vec<MiningAttemptRecord>> {
-        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
-        let sql = "SELECT * FROM mining_attempts WHERE run_id=?1 ORDER BY round_no,candidate_index,id";
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let sql = "SELECT *
+             FROM mining_attempts
+             WHERE run_id=?1
+             ORDER BY round_no,candidate_index,id";
         let mut stmt = conn.prepare(sql)?;
-        Ok(stmt.query_map([run_id], MiningAttemptRecord::read)?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt
+            .query_map([run_id], MiningAttemptRecord::read)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn record_mining_message(&self, input: CreateMiningMessageInput<'_>) -> Result<MiningMessageRecord> {
-        Ok(self.existing_rw(&format!("mining run #{}", input.run_id))?.query_row(
-            "INSERT INTO mining_messages (run_id,round_no,seq,role,content,reasoning_content,
+    pub fn record_mining_message(
+        &self,
+        input: CreateMiningMessageInput<'_>,
+    ) -> Result<MiningMessageRecord> {
+        Ok(self
+            .existing_rw(&format!("mining run #{}", input.run_id))?
+            .query_row(
+                "INSERT INTO mining_messages (run_id,round_no,seq,role,content,reasoning_content,
              parse_error,prompt_tokens,cached_tokens,completion_tokens,llm_ms,created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING *",
-            params![input.run_id, input.round_no, input.seq, input.role.to_string(), input.content,
-                input.reasoning_content, input.parse_error, input.prompt_tokens, input.cached_tokens,
-                input.completion_tokens, input.llm_ms, now()],
-            MiningMessageRecord::read,
-        )?)
+                params![
+                    input.run_id,
+                    input.round_no,
+                    input.seq,
+                    input.role.to_string(),
+                    input.content,
+                    input.reasoning_content,
+                    input.parse_error,
+                    input.prompt_tokens,
+                    input.cached_tokens,
+                    input.completion_tokens,
+                    input.llm_ms,
+                    now()
+                ],
+                MiningMessageRecord::read,
+            )?)
     }
 
     pub fn list_mining_messages(&self, run_id: i64) -> Result<Vec<MiningMessageRecord>> {
-        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
-        let sql = "SELECT * FROM mining_messages WHERE run_id=?1 ORDER BY seq ASC, id ASC";
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let sql = "SELECT *
+             FROM mining_messages
+             WHERE run_id=?1
+             ORDER BY seq ASC, id ASC";
         let mut stmt = conn.prepare(sql)?;
-        Ok(stmt.query_map([run_id], MiningMessageRecord::read)?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt
+            .query_map([run_id], MiningMessageRecord::read)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn list_recent_mining_attempts(&self, limit_rounds: usize) -> Result<Vec<MiningAttemptRecord>> {
-        if limit_rounds == 0 { return Ok(Vec::new()); }
-        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
+    pub fn list_recent_mining_attempts(
+        &self,
+        limit_rounds: usize,
+    ) -> Result<Vec<MiningAttemptRecord>> {
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(Vec::new());
+        };
+        self.list_recent_mining_attempts_in_study(study_id, limit_rounds)
+    }
+    pub fn list_recent_mining_attempts_in_study(
+        &self,
+        study_id: i64,
+        limit_rounds: usize,
+    ) -> Result<Vec<MiningAttemptRecord>> {
+        if limit_rounds == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
         let mut stmt = conn.prepare(
             "WITH recent_rounds AS (
-                 SELECT run_id, round_no, MAX(id) AS last_id FROM mining_attempts
+                 SELECT run_id, round_no, MAX(ma.id) AS last_id FROM mining_attempts ma JOIN mining_runs mr ON mr.id=ma.run_id WHERE mr.study_id=?2
                  GROUP BY run_id, round_no ORDER BY last_id DESC LIMIT ?1
              )
              SELECT ma.* FROM recent_rounds rr JOIN mining_attempts ma USING (run_id, round_no)
              ORDER BY rr.last_id ASC, ma.candidate_index ASC, ma.id ASC"
         )?;
         let limit = i64::try_from(limit_rounds).unwrap_or(i64::MAX);
-        Ok(stmt.query_map([limit], MiningAttemptRecord::read)?.collect::<rusqlite::Result<_>>()?)
+        Ok(stmt
+            .query_map([limit, study_id], MiningAttemptRecord::read)?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn list_crowded_accepted_factors(&self, limit: usize) -> Result<Vec<CrowdedFactorEntry>> {
-        if limit == 0 { return Ok(Vec::new()); }
-        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(Vec::new());
+        };
+        self.list_crowded_accepted_factors_in_study(study_id, limit)
+    }
+    pub fn list_crowded_accepted_factors_in_study(
+        &self,
+        study_id: i64,
+        limit: usize,
+    ) -> Result<Vec<CrowdedFactorEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
         let mut stmt = conn.prepare(
             "SELECT f.id, f.expr_toml, COUNT(ma.id) AS blocked_count
              FROM mining_attempts ma
              JOIN factors f ON f.id = CAST(json_extract(ma.diagnostic_json, '$.detail.conflict_id') AS INTEGER)
-             WHERE ma.outcome = 'too_correlated' AND f.status = 'accepted'
+             JOIN mining_runs mr ON mr.id=ma.run_id AND mr.study_id=?2
+ JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?2
+ WHERE ma.outcome='too_correlated' AND sf.status='accepted' AND f.kind='expr'
              GROUP BY f.id
              ORDER BY blocked_count DESC, f.id DESC
              LIMIT ?1"
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let entries = stmt.query_map([limit], |row| Ok(CrowdedFactorEntry {
-            factor_id: row.get(0)?, expr_toml: row.get(1)?, blocked_count: row.get(2)?,
-        }))?;
+        let entries = stmt.query_map([limit, study_id], |row| {
+            Ok(CrowdedFactorEntry {
+                factor_id: row.get(0)?,
+                expr_toml: row.get(1)?,
+                blocked_count: row.get(2)?,
+            })
+        })?;
         Ok(entries.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn list_frequent_rejected_factors(&self, limit: usize) -> Result<Vec<RejectedAvoidEntry>> {
-        if limit == 0 { return Ok(Vec::new()); }
-        let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
+        let Some(study_id) = self.default_id_if_any()? else {
+            return Ok(Vec::new());
+        };
+        self.list_frequent_rejected_factors_in_study(study_id, limit)
+    }
+    pub fn list_frequent_rejected_factors_in_study(
+        &self,
+        study_id: i64,
+        limit: usize,
+    ) -> Result<Vec<RejectedAvoidEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
         let mut stmt = conn.prepare(
             "WITH duplicates AS (
                 SELECT COALESCE(canonical_hash, expr_hash) AS hash, COUNT(*) AS n
-                FROM mining_attempts WHERE outcome='hash_dup' GROUP BY hash
+                FROM mining_attempts ma JOIN mining_runs mr ON mr.id=ma.run_id WHERE mr.study_id=?1 AND ma.outcome='hash_dup' GROUP BY hash
              ), suppressed AS (
-                SELECT MAX(id) AS id FROM mining_attempts
-                WHERE factor_id IS NULL AND outcome IN ('quality_failed', 'too_correlated')
+                SELECT MAX(ma.id) AS id FROM mining_attempts ma JOIN mining_runs mr ON mr.id=ma.run_id
+                WHERE mr.study_id=?1 AND ma.factor_id IS NULL AND outcome IN ('quality_failed', 'too_correlated')
                 GROUP BY COALESCE(canonical_hash, expr_hash, raw_expr_toml)
              )
              SELECT f.id AS id, f.expr_toml,
@@ -241,21 +343,22 @@ impl FactorStore {
                         THEN 1 END) AS dup_count,
                     COALESCE(MAX(CASE WHEN ma.outcome IN ('quality_failed', 'too_correlated')
                                       THEN ma.outcome END), 'rejected') AS reason
-             FROM factors f LEFT JOIN mining_attempts ma ON ma.factor_id = f.id
+             FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
+             LEFT JOIN mining_attempts ma ON ma.factor_id=f.id AND ma.run_id IN (SELECT id FROM mining_runs WHERE study_id=?1)
              LEFT JOIN duplicates d ON d.hash = f.canonical_hash
-             WHERE f.source = 'llm' AND f.status = 'rejected'
+             WHERE sf.study_id=?1 AND sf.origin='mined' AND sf.status='rejected'
              GROUP BY f.id
              UNION ALL
              SELECT ma.id, ma.raw_expr_toml, COALESCE(d.n, 0), ma.outcome
              FROM suppressed s JOIN mining_attempts ma ON ma.id=s.id
              LEFT JOIN duplicates d ON d.hash=COALESCE(ma.canonical_hash, ma.expr_hash)
-             WHERE NOT EXISTS (SELECT 1 FROM factors f
+             WHERE NOT EXISTS (SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1
                  WHERE f.canonical_hash=COALESCE(ma.canonical_hash, ma.expr_hash)
                     OR (f.canonical_hash IS NULL AND f.expr_hash=COALESCE(ma.canonical_hash, ma.expr_hash)))
-             ORDER BY dup_count DESC, id DESC LIMIT ?1"
+             ORDER BY dup_count DESC, id DESC LIMIT ?2"
         )?;
         let fetch_limit = i64::try_from(limit.saturating_mul(8).max(200)).unwrap_or(i64::MAX);
-        let entries = stmt.query_map([fetch_limit], |row| {
+        let entries = stmt.query_map([study_id, fetch_limit], |row| {
             Ok(RejectedAvoidEntry {
                 factor_id: row.get(0)?,
                 expr_toml: row.get(1)?,
@@ -272,9 +375,13 @@ impl FactorStore {
         let mut round = Vec::with_capacity(buckets.len());
         while result.len() < limit {
             round.extend(buckets.iter().enumerate().filter_map(|(i, bucket)| {
-                bucket.front().map(|entry| (Reverse((entry.dup_count, entry.factor_id)), i))
+                bucket
+                    .front()
+                    .map(|entry| (Reverse((entry.dup_count, entry.factor_id)), i))
             }));
-            if round.is_empty() { break; }
+            if round.is_empty() {
+                break;
+            }
             round.sort_unstable();
             for (_, i) in round.drain(..).take(limit - result.len()) {
                 result.push(buckets[i].pop_front().unwrap());
@@ -297,6 +404,17 @@ impl FactorStore {
         &self,
         canonical_hashes: &[&str],
     ) -> Result<std::collections::HashMap<String, Vec<CanonicalHistoryEntry>>> {
+        if !self.path.try_exists()? {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.lookup_canonical_history_in_study(self.resolve_study(None)?.id, canonical_hashes)
+    }
+
+    pub fn lookup_canonical_history_in_study(
+        &self,
+        study_id: i64,
+        canonical_hashes: &[&str],
+    ) -> Result<std::collections::HashMap<String, Vec<CanonicalHistoryEntry>>> {
         let mut found = std::collections::HashMap::<String, Vec<CanonicalHistoryEntry>>::new();
         if canonical_hashes.is_empty() {
             return Ok(found);
@@ -308,13 +426,20 @@ impl FactorStore {
         hashes.sort_unstable();
         hashes.dedup();
         for chunk in hashes.chunks(900) {
+            let params = || {
+                rusqlite::params_from_iter(
+                    std::iter::once(&study_id as &dyn rusqlite::ToSql)
+                        .chain(chunk.iter().map(|hash| hash as &dyn rusqlite::ToSql)),
+                )
+            };
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut stmt = conn.prepare(&format!(
-                "SELECT canonical_hash, id, status, expr_hash, expr_toml FROM factors
-                 WHERE kind='expr' AND canonical_hash IN ({placeholders})
-                 ORDER BY (status='accepted') DESC, (source='manual') DESC, id ASC"
+                "SELECT f.canonical_hash, f.id, sf.status, f.expr_hash, f.expr_toml
+                 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+                 WHERE sf.study_id=? AND f.kind='expr' AND f.canonical_hash IN ({placeholders})
+                 ORDER BY (sf.status='accepted') DESC, (f.source='manual') DESC, f.id ASC"
             ))?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            let mut rows = stmt.query(params())?;
             while let Some(row) = rows.next()? {
                 found
                     .entry(row.get(0)?)
@@ -327,11 +452,12 @@ impl FactorStore {
                     });
             }
             let mut stmt = conn.prepare(&format!(
-                "SELECT canonical_hash, expr_hash, raw_expr_toml FROM mining_attempts
-                 WHERE factor_id IS NULL AND outcome IN ('quality_failed','too_correlated')
-                 AND canonical_hash IN ({placeholders}) ORDER BY id ASC"
+                "SELECT ma.canonical_hash, ma.expr_hash, ma.raw_expr_toml FROM mining_attempts ma
+                 JOIN mining_runs mr ON mr.id=ma.run_id
+                 WHERE mr.study_id=? AND ma.factor_id IS NULL AND ma.outcome IN ('quality_failed','too_correlated')
+                 AND ma.canonical_hash IN ({placeholders}) ORDER BY ma.id ASC"
             ))?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            let mut rows = stmt.query(params())?;
             while let Some(row) = rows.next()? {
                 let entries = found.entry(row.get(0)?).or_default();
                 let expr_hash = row.get(1)?;

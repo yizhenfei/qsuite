@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use qsuite_core::TradeDate;
 use qsuite_data_engine::DataEngine;
 use qsuite_eval::{
-    EvalConfig, EvalContext, ExactCorrResult, FactorFingerprint, FingerprintConfig, NeutralizeMode,
+    EvalConfig, EvalContext, ExactCorrResult, FactorFingerprint, FingerprintConfig,
     NeutralizedPanel, UniverseSpec, coarse_screen, evaluate_batch, exact_rank_corr,
 };
 use qsuite_factor::{FactorSpec, FieldSet, check_factor};
@@ -24,15 +24,15 @@ pub(super) struct DedupArgs {
 #[derive(Args)]
 struct DedupScopeArgs {
     #[arg(long)]
-    start: TradeDate,
+    start: Option<TradeDate>,
     #[arg(long)]
     end: Option<TradeDate>,
-    #[arg(long, default_value = "000300.SH")]
-    universe: UniverseSpec,
-    #[arg(long, default_value_t = 60)]
-    min_list_days: i32,
     #[arg(long)]
-    neutralize: Option<NeutralizeMode>,
+    universe: Option<UniverseSpec>,
+    #[arg(long)]
+    min_list_days: Option<i32>,
+    #[arg(long)]
+    neutralize: Option<String>,
     #[arg(long, default_value_t = 60)]
     sample_days: usize,
     #[arg(long, default_value = "0.10", value_parser = fraction)]
@@ -142,7 +142,7 @@ struct Session {
 pub(super) fn run(
     args: DedupArgs,
     worker: qsuite_storage::config::WorkerConfig,
-    store: &FactorStore,
+    (store, study): (&FactorStore, &qsuite_factor_store::StudyRecord),
     data: &mut DataEngine,
     stdin: &mut dyn Read,
     tty: bool,
@@ -160,7 +160,7 @@ pub(super) fn run(
             let (id, spec) = match target {
                 Some(value) if value != "-" && !Path::new(value).exists() => {
                     qsuite_factor_store::TargetRef::parse(value)?;
-                    let factor = store.get_factor(value)?;
+                    let factor = store.get_factor_in_study(Some(study.id), value)?;
                     if factor.kind != qsuite_factor_store::FactorKind::Expr {
                         return Err(Failure(
                             1,
@@ -177,19 +177,28 @@ pub(super) fn run(
             (scope, Some((id, spec)))
         }
     };
+    let (start, end) =
+        super::study_dates(study, study.current_segment_seq, scope.start, scope.end)?;
     let eval_config = EvalConfig {
-        end: scope.end,
-        universe: scope.universe.clone(),
-        min_list_days: scope.min_list_days,
-        neutralize: scope.neutralize,
-        ..EvalConfig::new(scope.start)
+        end,
+        universe: scope
+            .universe
+            .clone()
+            .unwrap_or(super::parse(&study.universe)?),
+        min_list_days: scope.min_list_days.unwrap_or(study.min_list_days),
+        neutralize: super::neutralization(
+            scope.neutralize.as_deref().unwrap_or(&study.neutralize),
+        )?,
+        benchmark: Some(super::parse(&study.benchmark)?),
+        exec_price: super::parse(&study.exec_price)?,
+        ..EvalConfig::new(start)
     };
     let fp_config = FingerprintConfig {
         sample_days: scope.sample_days,
         coarse_margin: scope.coarse_margin,
         low_coverage_fallback: scope.low_coverage_fallback,
     };
-    let accepted = store.list_accepted_expressions()?;
+    let accepted = store.list_accepted_expressions_in_study(study.id)?;
     let mut warmup = 0;
     if let Some((_, spec)) = &candidate {
         warmup = check_factor(spec)?.warmup_days;
@@ -208,7 +217,7 @@ pub(super) fn run(
         BTreeMap::new()
     } else {
         store
-            .list_accepted_fingerprints(&hash)?
+            .list_accepted_fingerprints_in_study(study.id, &hash)?
             .into_iter()
             .filter(|(id, fp)| {
                 specs.contains_key(id) && (fp.security_count, fp.sample_days) == expected

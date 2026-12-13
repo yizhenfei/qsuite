@@ -1,0 +1,564 @@
+use super::*;
+use FactorStoreError::{
+    InvalidInput, InvalidStatusTransition, StudyBoundaryViolation, StudyNotFound,
+};
+use qsuite_core::{SecurityId, TradeDate};
+use qsuite_eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
+
+const DEFAULT_MISSING: &str =
+    "default (no default study configured; create one with 'qfactor study create')";
+
+fn resolve_id(db: &Connection, target: Option<&str>) -> Result<i64> {
+    let Some(raw) = target.map(str::trim) else {
+        return db
+            .query_row("SELECT id FROM studies WHERE is_default=1", [], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| StudyNotFound(DEFAULT_MISSING.into()));
+    };
+    let numeric = raw
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && raw.bytes().all(|b| b.is_ascii_digit()));
+    db.query_row(
+        "SELECT id
+             FROM studies
+             WHERE id=?1 OR name=?2
+             ORDER BY (id=?1) DESC
+             LIMIT 1",
+        params![numeric, raw],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| StudyNotFound(raw.into()))
+}
+
+fn phases(db: &Connection, sql: &str, id: i64) -> Result<Vec<StudyPhaseBinding>> {
+    let mut stmt = db.prepare_cached(sql)?;
+    let mut rows = stmt.query([id])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        result.push(StudyPhaseBinding {
+            phase_kind: parse_stored(row.get(0)?)?,
+            segment_seq: row.get(1)?,
+        });
+    }
+    result.sort_by_key(|p| p.phase_kind.order());
+    Ok(result)
+}
+
+pub(super) fn load_study(db: &Connection, id: Option<i64>) -> Result<StudyRecord> {
+    let id = match id {
+        Some(id) => id,
+        None => resolve_id(db, None)?,
+    };
+    let mut stmt = db.prepare_cached("SELECT * FROM studies WHERE id=?1")?;
+    let mut rows = stmt.query([id])?;
+    let r = rows.next()?.ok_or_else(|| StudyNotFound(id.to_string()))?;
+    let segments = db
+        .prepare_cached(
+            "SELECT seq,name,start_date,end_date,unlocked_at
+             FROM study_segments
+             WHERE study_id=?1
+             ORDER BY seq",
+        )?
+        .query_map([id], |r| {
+            Ok(StudySegmentRecord {
+                seq: r.get(0)?,
+                name: r.get(1)?,
+                start_date: r.get(2)?,
+                end_date: r.get(3)?,
+                unlocked_at: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let study = StudyRecord {
+        id,
+        name: r.get("name")?,
+        description: r.get("description")?,
+        universe: r.get("universe")?,
+        benchmark: r.get("benchmark")?,
+        min_list_days: r.get("min_list_days")?,
+        neutralize: r.get("neutralize")?,
+        exec_price: r.get("exec_price")?,
+        current_segment_seq: r.get("current_segment_seq")?,
+        status: parse_stored(r.get("status")?)?,
+        is_default: r.get("is_default")?,
+        created_at: r.get("created_at")?,
+        updated_at: r.get("updated_at")?,
+        segments,
+        phases: phases(
+            db,
+            "SELECT phase_kind,segment_seq FROM study_phases WHERE study_id=?1",
+            id,
+        )?,
+    };
+    if study.current_segment().is_none() {
+        return Err(FactorStoreError::Storage(format!(
+            "missing current segment for study {id}"
+        )));
+    }
+    Ok(study)
+}
+
+pub(super) fn require_phase(study: &StudyRecord, kind: PhaseKind) -> Result<()> {
+    if !study.is_phase_active(kind) {
+        return Err(StudyBoundaryViolation(format!(
+            "{kind} is not active in study {}",
+            study.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_name(db: &Connection, name: &str, skip: i64) -> Result<()> {
+    if name.is_empty() {
+        return Err(InvalidInput("study name is required".into()));
+    }
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM studies WHERE name=?1 AND id<>?2)",
+        params![name, skip],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(InvalidInput(format!("duplicate study name {name:?}")));
+    }
+    Ok(())
+}
+
+fn date(raw: &str) -> Result<TradeDate> {
+    raw.parse::<TradeDate>()
+        .ok()
+        .filter(|d| d.to_string() == raw && raw.len() == 10)
+        .ok_or_else(|| InvalidInput(format!("invalid segment date {raw:?}")))
+}
+
+fn validate_contract(input: &CreateStudyInput<'_>) -> Result<()> {
+    if input.universe.trim().is_empty() || input.universe.trim().parse::<UniverseSpec>().is_err() {
+        return Err(InvalidInput("invalid universe".into()));
+    }
+    if input.benchmark.parse::<SecurityId>().is_err() {
+        return Err(InvalidInput("invalid benchmark".into()));
+    }
+    if input.min_list_days < 0 {
+        return Err(InvalidInput("negative min_list_days".into()));
+    }
+    if input.neutralize != "none" && input.neutralize.parse::<NeutralizeMode>().is_err() {
+        return Err(InvalidInput("invalid neutralize".into()));
+    }
+    if !matches!(input.exec_price, "open" | "vwap")
+        || input.exec_price.parse::<ExecPriceMode>().is_err()
+    {
+        return Err(InvalidInput("invalid exec_price".into()));
+    }
+    let n = input.segments.len();
+    if !(1..=8).contains(&n) {
+        return Err(InvalidInput("expected 1 to 8 segments".into()));
+    }
+    let mut previous = None;
+    for (i, s) in input.segments.iter().enumerate() {
+        if s.name.trim().is_empty() {
+            return Err(InvalidInput("segment name is required".into()));
+        }
+        let start = date(&s.start_date)?;
+        let end = s.end_date.as_deref().map(date).transpose()?;
+        if end.is_none() && i + 1 < n {
+            return Err(InvalidInput("non-final segment needs end_date".into()));
+        }
+        if previous.is_some_and(|prev| prev >= start) || end.is_some_and(|end| start > end) {
+            return Err(InvalidInput("overlapping or reversed segment dates".into()));
+        }
+        previous = end;
+    }
+    let mut bindings = input.phases.to_vec();
+    bindings.sort_by_key(|b| b.phase_kind.order());
+    if !bindings
+        .iter()
+        .any(|b| b.phase_kind != PhaseKind::HoldoutAudit)
+    {
+        return Err(InvalidInput("missing research phase".into()));
+    }
+    let mut last = 0;
+    let mut kind = None;
+    for b in bindings {
+        let seq = b.segment_seq;
+        if Some(b.phase_kind) == kind {
+            return Err(InvalidInput("duplicate phase".into()));
+        }
+        if !(1..=n as i32).contains(&seq) || seq < last || seq > last + 1 {
+            return Err(InvalidInput("phases must cover segments in order".into()));
+        }
+        if b.phase_kind == PhaseKind::HoldoutAudit && (seq != n as i32 || last == seq) {
+            return Err(InvalidInput("holdout must own the final segment".into()));
+        }
+        last = seq;
+        kind = Some(b.phase_kind);
+    }
+    if last != n as i32 {
+        return Err(InvalidInput("unbound segment".into()));
+    }
+    Ok(())
+}
+
+fn write_segments(
+    db: &Connection,
+    id: i64,
+    input: &CreateStudyInput<'_>,
+    created: &str,
+) -> Result<()> {
+    for (i, s) in input.segments.iter().enumerate() {
+        db.execute(
+            "INSERT INTO study_segments(study_id,seq,name,start_date,end_date,unlocked_at)
+             VALUES(?,?,?,?,?,?)",
+            params![
+                id,
+                i + 1,
+                s.name.trim(),
+                s.start_date,
+                s.end_date,
+                (i == 0).then_some(created)
+            ],
+        )?;
+    }
+    for p in input.phases {
+        db.execute(
+            "INSERT INTO study_phases(study_id,phase_kind,segment_seq)
+             VALUES(?,?,?)",
+            params![id, p.phase_kind.to_string(), p.segment_seq],
+        )?;
+    }
+    Ok(())
+}
+
+fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
+    if s.current_segment_seq != 1 || s.status != StudyStatus::Active {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM study_factors WHERE study_id=?1)
+      AND NOT EXISTS(SELECT 1 FROM mining_runs WHERE study_id=?1)",
+        [s.id],
+        |r| r.get(0),
+    )?)
+}
+fn item(db: &Connection, id: i64) -> Result<StudyListItem> {
+    let (accepted_expr_count, total_factor_count) = db.query_row(
+        "SELECT count(*) FILTER(WHERE sf.status='accepted'
+             AND f.kind='expr'),count(*)
+             FROM study_factors sf
+             JOIN factors f ON f.id=sf.factor_id
+             WHERE sf.study_id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(StudyListItem {
+        study: load_study(db, Some(id))?,
+        accepted_expr_count,
+        total_factor_count,
+    })
+}
+
+impl FactorStore {
+    pub fn resolve_study(&self, target: Option<&str>) -> Result<StudyRecord> {
+        let mut conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| StudyNotFound(target.unwrap_or(DEFAULT_MISSING).trim().into()))?;
+        let tx = conn.transaction()?;
+        load_study(&tx, Some(resolve_id(&tx, target)?))
+    }
+
+    pub fn list_study_templates(&self) -> Result<Vec<StudyTemplateRecord>> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT id,key,name,description,is_default
+             FROM study_templates
+             ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let id = r.get(0)?;
+            let segments = tx
+                .prepare_cached(
+                    "SELECT seq,name
+             FROM study_template_segments
+             WHERE template_id=?1
+             ORDER BY seq",
+                )?
+                .query_map([id], |s| {
+                    Ok(StudyTemplateSegment {
+                        seq: s.get(0)?,
+                        name: s.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            out.push(StudyTemplateRecord {
+                id,
+                key: r.get(1)?,
+                name: r.get(2)?,
+                description: r.get(3)?,
+                is_default: r.get(4)?,
+                segments,
+                phases: phases(
+                    &tx,
+                    "SELECT phase_kind,segment_seq
+             FROM study_template_phases
+             WHERE template_id=?1",
+                    id,
+                )?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_studies(&self, q: &ListStudiesQuery) -> Result<StudyPage> {
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(StudyPage::default());
+        };
+        let tx = conn.transaction()?;
+        let status_counts = tx.query_row(
+            "SELECT count(*),count(*) FILTER(WHERE status='active'),count(*)
+             FILTER(WHERE status='completed'),count(*) FILTER(WHERE status='voided')
+             FROM studies",
+            [],
+            |r| {
+                Ok(StudyStatusCounts {
+                    total: r.get(0)?,
+                    active: r.get(1)?,
+                    completed: r.get(2)?,
+                    voided: r.get(3)?,
+                })
+            },
+        )?;
+        let universes = tx
+            .prepare("SELECT DISTINCT universe FROM studies ORDER BY universe")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let status = q.status.map(|s| s.to_string());
+        let pattern = q.query.as_deref().and_then(eval::like_pattern);
+        const FILTER: &str = r"FROM studies WHERE (?1 IS NULL OR status=?1) AND (?2 IS NULL OR universe=?2)
+ AND (?3 IS NULL OR name LIKE ?3 ESCAPE '\' OR description LIKE ?3 ESCAPE '\' OR CAST(id AS TEXT) LIKE ?3 ESCAPE '\')";
+        let total = tx.query_row(
+            &format!("SELECT count(*) {FILTER}"),
+            params![status, q.universe, pattern],
+            |r| r.get(0),
+        )?;
+        let items = tx
+            .prepare(&format!(
+                "SELECT id {FILTER} ORDER BY id DESC LIMIT ?4 OFFSET ?5"
+            ))?
+            .query_map(
+                params![
+                    status,
+                    q.universe,
+                    pattern,
+                    q.limit.min(i64::MAX as usize),
+                    q.offset.min(i64::MAX as usize)
+                ],
+                |r| r.get(0),
+            )?
+            .map(|id| item(&tx, id?))
+            .collect::<Result<_>>()?;
+        Ok(StudyPage {
+            items,
+            total,
+            universes,
+            status_counts,
+        })
+    }
+    pub fn list_studies_page(&self, q: &ListStudiesQuery) -> Result<StudyPage> {
+        self.list_studies(q)
+    }
+
+    pub fn get_study_detail(&self, target: &str) -> Result<StudyDetail> {
+        let mut conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| StudyNotFound(target.into()))?;
+        let tx = conn.transaction()?;
+        let StudyListItem {
+            study,
+            accepted_expr_count,
+            total_factor_count,
+        } = item(&tx, resolve_id(&tx, Some(target))?)?;
+        let is_draft = is_draft(&tx, &study)?;
+        let mut advance_warnings = Vec::new();
+        let next = study.current_segment_seq + 1;
+        if study.status == StudyStatus::Active
+            && study.segment(next).is_some()
+            && study.phase_segment_seq(PhaseKind::FactorCombine) == Some(next)
+            && accepted_expr_count < 2
+        {
+            advance_warnings.push(AdvanceWarning {
+                code: "insufficient_accepted_factors".into(),
+                message: format!("当前已采纳公式因子仅 {accepted_expr_count} 个（不足 2 个），推进后无法直接运行 LightGBM 因子合成。"),
+            });
+        }
+        Ok(StudyDetail {
+            study,
+            accepted_expr_count,
+            total_factor_count,
+            is_draft,
+            advance_warnings,
+        })
+    }
+
+    fn write_study(&self, write: impl FnOnce(&Connection) -> Result<i64>) -> Result<StudyRecord> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = write(&tx)?;
+        let saved = load_study(&tx, Some(id))?;
+        tx.commit()?;
+        Ok(saved)
+    }
+    pub fn create_study(&self, input: CreateStudyInput<'_>) -> Result<StudyRecord> {
+        self.write_study(|db| {
+            validate_name(db, input.name.trim(), 0)?;
+            validate_contract(&input)?;
+            if input.set_default {
+                db.execute("UPDATE studies SET is_default=0 WHERE is_default=1", [])?;
+            }
+            let stamp = now();
+            db.execute(
+                "INSERT INTO studies(name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,created_at,updated_at)
+ VALUES(?1,?2,?3,?4,?5,?6,?7,NOT EXISTS(SELECT 1 FROM studies WHERE is_default=1),?8,?8)",
+                params![
+                    input.name.trim(),
+                    input.description,
+                    input.universe.trim(),
+                    input.benchmark,
+                    input.min_list_days,
+                    input.neutralize,
+                    input.exec_price,
+                    stamp
+                ],
+            )?;
+            let id = db.last_insert_rowid();
+            write_segments(db, id, &input, &stamp)?;
+            Ok(id)
+        })
+    }
+
+    pub fn update_study(&self, target: &str, input: UpdateStudyInput<'_>) -> Result<StudyRecord> {
+        self.write_study(|db| {
+            let id = resolve_id(db, Some(target))?;
+            let s = load_study(db, Some(id))?;
+            let change =
+                input.segments.is_some() || input.phases.is_some() || input.universe.is_some() || input.benchmark.is_some() || input.min_list_days.is_some() || input.neutralize.is_some() || input.exec_price.is_some();
+            if change && !is_draft(db, &s)? {
+                return Err(StudyBoundaryViolation("study contract is locked after research activity begins".into()));
+            }
+            let name = input.name.unwrap_or(&s.name).trim();
+            validate_name(db, name, id)?;
+            let segments: Vec<_> = s
+                .segments
+                .iter()
+                .map(|x| StudySegmentInput {
+                    name: x.name.clone(),
+                    start_date: x.start_date.clone(),
+                    end_date: x.end_date.clone(),
+                })
+                .collect();
+            let merged = CreateStudyInput {
+                name,
+                description: input.description.unwrap_or(&s.description),
+                universe: input.universe.unwrap_or(&s.universe).trim(),
+                benchmark: input.benchmark.unwrap_or(&s.benchmark),
+                min_list_days: input.min_list_days.unwrap_or(s.min_list_days),
+                neutralize: input.neutralize.unwrap_or(&s.neutralize),
+                exec_price: input.exec_price.unwrap_or(&s.exec_price),
+                segments: input.segments.unwrap_or(&segments),
+                phases: input.phases.unwrap_or(&s.phases),
+                set_default: false,
+            };
+            if change {
+                validate_contract(&merged)?;
+            }
+            let status = input.status.unwrap_or(s.status);
+            if s.status != status {
+                if s.status != StudyStatus::Active {
+                    return Err(InvalidStatusTransition("study is already closed".into()));
+                }
+                if status == StudyStatus::Completed && s.current_segment_seq != merged.segments.len() as i32 {
+                    return Err(InvalidStatusTransition("cannot mark study completed before reaching final segment".into()));
+                }
+            }
+            if status == StudyStatus::Voided && s.is_default {
+                db.execute("UPDATE studies SET is_default=0 WHERE id=?1", [id])?;
+                db.execute(
+                    "UPDATE studies SET is_default=1 WHERE id=(
+                        SELECT id FROM studies WHERE status='active' AND id<>?1
+                        ORDER BY updated_at DESC, id DESC LIMIT 1
+                    )",
+                    [id],
+                )?;
+            }
+            if input.segments.is_some() || input.phases.is_some() {
+                db.execute("DELETE FROM study_segments WHERE study_id=?1", [id])?;
+                write_segments(db, id, &merged, &s.created_at)?;
+            }
+            db.execute(
+                "UPDATE studies
+             SET name=?,description=?,universe=?,benchmark=?,min_list_days=?,neutralize=?,exec_price=?,status=?,updated_at=?
+             WHERE id=?",
+                params![
+                    name,
+                    merged.description,
+                    merged.universe,
+                    merged.benchmark,
+                    merged.min_list_days,
+                    merged.neutralize,
+                    merged.exec_price,
+                    status.to_string(),
+                    now(),
+                    id
+                ],
+            )?;
+            Ok(id)
+        })
+    }
+    pub fn advance_study(&self, target: &str) -> Result<StudyRecord> {
+        self.write_study(|db| {
+            let id = resolve_id(db, Some(target))?;
+            let s = load_study(db, Some(id))?;
+            if s.status != StudyStatus::Active {
+                return Err(InvalidStatusTransition(
+                    "only active studies can advance".into(),
+                ));
+            }
+            let next = s.current_segment_seq + 1;
+            if s.segment(next).is_none() {
+                return Err(InvalidStatusTransition(
+                    "already at final segment; mark study completed instead".into(),
+                ));
+            }
+            let stamp = now();
+            db.execute(
+                "UPDATE study_segments SET unlocked_at=?
+             WHERE study_id=? AND seq=?",
+                params![stamp, id, next],
+            )?;
+            db.execute(
+                "UPDATE studies SET updated_at=?,current_segment_seq=? WHERE id=?",
+                params![stamp, next, id],
+            )?;
+            Ok(id)
+        })
+    }
+    pub fn set_default_study(&self, target: &str) -> Result<StudyRecord> {
+        self.write_study(|db| {
+            let id = resolve_id(db, Some(target))?;
+            if load_study(db, Some(id))?.status == StudyStatus::Voided {
+                return Err(InvalidStatusTransition(
+                    "cannot set a voided study as default".into(),
+                ));
+            }
+            db.execute("UPDATE studies SET is_default=0 WHERE is_default=1", [])?;
+            db.execute(
+                "UPDATE studies SET is_default=1,updated_at=? WHERE id=?",
+                params![now(), id],
+            )?;
+            Ok(id)
+        })
+    }
+}

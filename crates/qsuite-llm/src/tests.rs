@@ -1187,6 +1187,7 @@ impl MiningFixture {
         ));
         let data = DataStore::new(dir.join("data"));
         let store = FactorStore::new(dir.join("factors.db"));
+        seed_study(&store, "default");
         let fixture = Self { dir, data, store };
         let start = "1990-12-19".parse().unwrap();
         let dates: Vec<TradeDate> = (1..=24)
@@ -2014,4 +2015,45 @@ fi
             Err(LlmError::Http(_))
         ));
     }
+}
+
+fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
+    use qsuite_factor_store::*;
+    store
+        .create_study(CreateStudyInput {
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "none",
+            exec_price: "open",
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "Mining".into(),
+                start_date: "2024-01-05".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+        })
+        .unwrap()
+}
+
+#[test]
+fn benchmark_changes_config_hash_and_rejects_invalid_ids() {
+    let mut config = MineConfig::parse_toml(CONFIG).unwrap();
+    let hash = config.config_hash();
+    config.eval.benchmark = Some("000300.SH".into());
+    assert_ne!(hash, config.config_hash());
+    assert_eq!(
+        config.eval.to_eval_config().unwrap().benchmark,
+        Some("000300.SH".parse().unwrap())
+    );
+    config.eval.benchmark = Some("invalid".into());
+    assert!(
+        matches!(config.validate(), Err(LlmError::Config(msg)) if msg.starts_with("eval.benchmark:"))
+    );
 }

@@ -81,7 +81,7 @@ impl Sources {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")?;
         for (namespace, migrations) in [
             ("factor", &FACTOR_MIGRATIONS[..5]),
-            ("backtest", BACKTEST_MIGRATIONS),
+            ("backtest", &BACKTEST_MIGRATIONS[..1]),
             ("jobs", &JOBS_MIGRATIONS[..2]),
         ] {
             sqlite::migrate(conn, namespace, migrations)?;
@@ -166,6 +166,7 @@ impl Sources {
             conn.execute_batch(&format!("DETACH DATABASE {schema}"))?;
         }
         qsuite_factor_store::migrate_factor_schema(conn)?;
+        sqlite::migrate(conn, "backtest", BACKTEST_MIGRATIONS)?;
         sqlite::migrate(conn, "jobs", JOBS_MIGRATIONS)?;
         Ok(summary)
     }

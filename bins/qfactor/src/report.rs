@@ -715,18 +715,27 @@ fn scores(e: Option<&FactorEvalSummary>) -> [String; 10] {
     }
 }
 pub fn list(out: &mut dyn Write, items: &[FactorListItem]) -> io::Result<()> {
-    let headers = [
-        &[
-            ("ID", Right),
-            ("Name", Left),
-            ("Kind", Left),
-            ("Status", Left),
-            ("Parents", Left),
-            ("CREATED", Left),
-        ][..],
-        &METRICS,
-    ]
-    .concat();
+    let segments = items
+        .iter()
+        .flat_map(|item| item.segment_evals.iter().map(|e| e.segment_seq))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut headers = vec![
+        ("ID", Right),
+        ("Name", Left),
+        ("Kind", Left),
+        ("Status", Left),
+        ("Parents", Left),
+        ("CREATED", Left),
+    ];
+    let labels = segments
+        .iter()
+        .flat_map(|seq| METRICS.map(|(label, align)| (format!("S{seq} {label}"), align)))
+        .collect::<Vec<_>>();
+    if segments.is_empty() {
+        headers.extend(METRICS)
+    } else {
+        headers.extend(labels.iter().map(|(label, align)| (label.as_str(), *align)));
+    }
     let rows = items
         .iter()
         .map(|item| {
@@ -739,7 +748,18 @@ pub fn list(out: &mut dyn Write, items: &[FactorListItem]) -> io::Result<()> {
                 format!("{:?}", f.parent_ids),
                 f.created_at.clone(),
             ];
-            row.extend(scores(item.eval.as_ref()));
+            if segments.is_empty() {
+                row.extend(scores(item.eval.as_ref()));
+            } else {
+                for seq in &segments {
+                    let eval = item
+                        .segment_evals
+                        .iter()
+                        .find(|e| e.segment_seq == *seq)
+                        .map(|e| &e.eval);
+                    row.extend(scores(eval));
+                }
+            }
             row
         })
         .collect::<Vec<_>>();

@@ -1,6 +1,6 @@
 use qsuite_factor_store::{
-    CURRENT_DB_VERSION, CreateFactorInput, FactorEvalSummary, FactorSource, FactorStore,
-    ListFactorsQuery,
+    CURRENT_DB_VERSION, CreateFactorInput, CreateStudyInput, FactorEvalSummary, FactorSource,
+    FactorStore, ListFactorsQuery, PhaseKind, StudyPhaseBinding, StudySegmentInput,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -21,6 +21,27 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
     )));
     std::fs::create_dir(&fixture.0).unwrap();
     let store = FactorStore::new(fixture.0.join("factors.db"));
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "benchmark",
+            description: "",
+            universe: "000905.SH",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "train".into(),
+                start_date: "2020-01-01".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+            set_default: false,
+        })
+        .unwrap();
     let create_factor = |name, expr_toml| {
         store
             .create_factor(CreateFactorInput {
@@ -52,6 +73,11 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
     )
     .unwrap();
 
+    conn.execute(
+        "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?,?,1,?)",
+        [study.id, factor.id, conn.last_insert_rowid()],
+    )
+    .unwrap();
     let check_eval = |expected| {
         let detail = store.get_factor_detail("stored").unwrap();
         let rows = store.list_factors(&ListFactorsQuery::default()).unwrap();

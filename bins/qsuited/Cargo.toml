@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-core.workspace = true
 argon2.workspace = true
 base64.workspace = true
 hmac.workspace = true
@@ -33,7 +34,6 @@ tracing-subscriber = "0.3"
 
 [dev-dependencies]
 qsuite-llm.workspace = true
-qsuite-core.workspace = true
 
 [lints]
 workspace = true

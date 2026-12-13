@@ -82,6 +82,8 @@ section! { LlmConfig, "llm",
 section! { MineEvalConfig, "eval",
     start_date: String = String::new(),
     end_date: Option<String> = None,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    benchmark: Option<String> = None => |v| v.as_deref().is_none_or(|s| !s.trim().is_empty()),
     universe: String = "all-stock".into(),
     min_list_days: i32 = 60 => |v| *v >= 0,
     neutralize: Option<String> = Some("sector".into()),
@@ -164,6 +166,14 @@ impl MineEvalConfig {
         let end = self.end_date.as_deref().map(|v| date(v, "eval.end_date"));
         let eval = EvalConfig {
             end: end.transpose()?,
+            benchmark: self
+                .benchmark
+                .as_deref()
+                .map(|s| {
+                    s.parse::<qsuite_core::SecurityId>()
+                        .map_err(|e| LlmError::Config(format!("eval.benchmark: {e}")))
+                })
+                .transpose()?,
             universe: self.universe.parse()?,
             neutralize: self.neutralize.as_deref().map(str::parse).transpose()?,
             exec_price: self.exec_price.parse()?,

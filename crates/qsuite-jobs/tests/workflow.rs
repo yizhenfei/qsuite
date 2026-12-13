@@ -91,6 +91,7 @@ fn fixture(script: &str) -> (TempDir, JobsConfig) {
 
 fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMiningJobRequest {
     SubmitMiningJobRequest {
+        study_id: None,
         title: Some("Mining test".into()),
         config_toml: Some(CONFIG.into()),
         config_path: None,
@@ -403,6 +404,42 @@ fn failed_submission_commit_removes_its_job_directory() {
 }
 
 #[test]
+fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
+    let (_dir, config) = fixture("finish(1)");
+    let path = config.layout.db_path();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut db = Connection::open(&path).unwrap();
+    sqlite::migrate(
+        &mut db,
+        "factor",
+        &qsuite_factor_store::FACTOR_MIGRATIONS[..8],
+    )
+    .unwrap();
+    sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..10]).unwrap();
+    db.execute_batch("INSERT INTO factors(id,expr_toml,expr_hash,canonical_hash,status,source,created_at,updated_at)
+      VALUES(17,'legacy','hash','canonical','accepted','manual','start','end');
+      INSERT INTO jobs(id,title,pricing_model,currency,max_cost_per_factor,window_secs,created_at,updated_at)
+      VALUES(42,'existing','model','CNY','10',60,'2024-01-01T00:00:00Z','2024-01-01T00:00:00Z');").unwrap();
+    drop(db);
+    let manager = JobManager::new(config).unwrap();
+    let job = manager.store().get_job(42).unwrap();
+    assert_eq!(job.study_id, Some(1));
+    assert_eq!(job.title, "existing");
+    let db = Connection::open(path).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT MAX(version) FROM schema_migrations WHERE namespace='factor'",
+            [],
+            |r| r.get::<_, i32>(0)
+        )
+        .unwrap(),
+        9
+    );
+    assert!(db.prepare("SELECT 1 FROM studies s JOIN study_factors sf ON s.id=sf.study_id JOIN factors f ON f.id=sf.factor_id
+       WHERE s.id=1 AND s.name='legacy_baseline' AND sf.status='accepted' AND f.id=17 AND f.canonical_hash='canonical'").unwrap().exists([]).unwrap());
+}
+
+#[test]
 fn jobs_share_the_database_with_factor_and_backtest_stores() {
     fn migration_records(path: &Path) -> Vec<(String, i64, String, String, String)> {
         let conn = Connection::open(path).unwrap();
@@ -432,6 +469,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
         let backtests = backtest_first.then(|| BacktestStore::open(&db_path).unwrap());
         let factors = FactorStore::new(db_path.clone());
+        seed_study(&factors, "default");
         let run = factors
             .create_mining_run(CreateMiningRunInput {
                 model: "deepseek-flash",
@@ -452,6 +490,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
             names,
             [
                 ("backtest", 1, "init_backtests"),
+                ("backtest", 2, "backtest_study_binding"),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),
@@ -460,6 +499,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 6, "rename_mining_outcomes"),
                 ("factor", 7, "factor_source_model"),
                 ("factor", 8, "factor_canonical_hashes"),
+                ("factor", 9, "research_studies"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -470,6 +510,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 8, "job_reasoning_effort"),
                 ("jobs", 9, "seed_codex_provider"),
                 ("jobs", 10, "llm_defaults"),
+                ("jobs", 11, "job_study_binding"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -1486,6 +1527,7 @@ fn v4_to_v5_preserves_round_metrics_and_indexes() {
             pricing_tier,round_cost,currency,active_ms,timing_json
          ) VALUES (8,1,1,22,1,'now',10,2,3,5,0,0,11,12,13,'peak','0.012','CNY',250,'{}');"
     ).unwrap();
+    sqlite::migrate(&mut db, "factor", qsuite_factor_store::FACTOR_MIGRATIONS).unwrap();
     sqlite::migrate(&mut db, "jobs", JOBS_MIGRATIONS).unwrap();
     let tokens: (Option<u64>, u64) = db
         .query_row(
@@ -1566,4 +1608,94 @@ if Path("codex_cli").exists() and Path("openai_compat").exists() and not Path("r
         terminal(&manager, id).await;
     }
     stop_scheduler(stop, task).await;
+}
+
+fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
+    use qsuite_factor_store::*;
+    store
+        .create_study(CreateStudyInput {
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "none",
+            exec_price: "open",
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "Mining".into(),
+                start_date: "2024-01-05".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorMining,
+                segment_seq: 1,
+            }],
+        })
+        .unwrap()
+}
+
+#[test]
+fn study_jobs_snapshot_filter_and_cancel() {
+    let (_dir, cfg) = fixture("finish(1)");
+    let manager = JobManager::new(cfg).unwrap();
+    let store = FactorStore::new(manager.layout().db_path());
+    let a = seed_study(&store, "a");
+    let b = seed_study(&store, "b");
+    let default_job = submit(&manager, 3600, None);
+    assert_eq!(default_job.study_id, Some(a.id));
+    let request = || SubmitMiningJobRequest {
+        study_id: Some(b.id),
+        config_toml: Some("[llm]\n[eval]\nstart_date='2000-01-01'\nend_date='2030-01-01'".into()),
+        ..mining_request(3600, None)
+    };
+    let job = manager.submit_mining_job(request()).unwrap();
+    let config: toml::Table =
+        toml::from_str(&fs::read_to_string(&job.config_toml_path).unwrap()).unwrap();
+    let eval = &config["eval"];
+    assert_eq!(eval["start_date"].as_str(), Some("2024-01-05"));
+    assert_eq!(eval["benchmark"].as_str(), Some("000300.SH"));
+    assert!(eval.get("end_date").is_none());
+    assert_eq!(
+        manager.job_counts_in_study(Some(b.id)).unwrap()[&JobStatus::Queued],
+        1
+    );
+    let listed = manager
+        .list_jobs_in_study(Some(b.id), None, qsuite_jobs::JobSortField::Id, None, 10, 0)
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, job.id);
+    assert_eq!(
+        manager.cancel_study_jobs(b.id).unwrap()[0].status,
+        JobStatus::Cancelled
+    );
+    assert_eq!(
+        manager.store().get_job(default_job.id).unwrap().status,
+        JobStatus::Queued
+    );
+    store.set_default_study("b").unwrap();
+    store
+        .update_study(
+            "b",
+            qsuite_factor_store::UpdateStudyInput {
+                status: Some(qsuite_factor_store::StudyStatus::Voided),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        manager.submit_mining_job(request()),
+        Err(JobsError::Conflict(_))
+    ));
+    assert_eq!(store.resolve_study(None).unwrap().id, a.id);
+    store
+        .update_study(
+            "a",
+            qsuite_factor_store::UpdateStudyInput {
+                status: Some(qsuite_factor_store::StudyStatus::Voided),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(store.resolve_study(None).is_err());
 }

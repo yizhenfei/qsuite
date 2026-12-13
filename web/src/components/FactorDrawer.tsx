@@ -274,7 +274,8 @@ function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate:
   );
 }
 
-function MetadataForm({ factor, busy, error, save, cancel }: {
+function MetadataForm({ canEditStatus, factor, busy, error, save, cancel }: {
+  canEditStatus: boolean;
   factor: FactorRecord;
   busy: boolean;
   error: string | undefined;
@@ -286,8 +287,9 @@ function MetadataForm({ factor, busy, error, save, cancel }: {
     const values = new FormData(event.currentTarget);
     const status = values.get('status') as FactorStatus;
     const input: UpdateFactor = {};
-    if (status !== factor.status) input.status = status;
+    if (canEditStatus && status !== factor.status) input.status = status;
     for (const field of ['name', 'description', 'status_note'] as const) {
+      if (!values.has(field)) continue;
       const value = String(values.get(field) ?? '').trim() || null;
       if (value !== factor[field]) input[field] = value;
     }
@@ -300,12 +302,12 @@ function MetadataForm({ factor, busy, error, save, cancel }: {
       <fieldset className="form-stack" disabled={busy}>
         <div className="field-grid two">
           <label>名称<input name="name" className="mono" defaultValue={factor.name ?? ''} /></label>
-          <label>状态<select name="status" defaultValue={factor.status}>
+          <label>状态<select disabled={!canEditStatus} name="status" defaultValue={factor.status}>
             {Object.entries(factorStatuses).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
           </select></label>
         </div>
         <label>描述<textarea name="description" rows={2} defaultValue={factor.description ?? ''} /></label>
-        <label>状态备注<textarea name="status_note" rows={2} defaultValue={factor.status_note ?? ''} /></label>
+        <label>状态备注<textarea disabled={!canEditStatus} name="status_note" rows={2} defaultValue={factor.status_note ?? ''} /></label>
         <ErrorText message={error} />
         <div className="row-buttons">
           <button type="submit" className="button primary">{busy ? '保存中…' : '保存'}</button>
@@ -316,14 +318,16 @@ function MetadataForm({ factor, busy, error, save, cancel }: {
   );
 }
 
-export default function FactorDrawer({ id, notify, onClose, onNavigate, onUpdated }: {
+export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClose, onNavigate, onUpdated }: {
+  studyId: number;
+  canEditStatus: boolean;
   id: number;
   notify: Notify;
   onClose: () => void;
   onNavigate: (id: number) => void;
   onUpdated: () => void;
 }) {
-  const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal), [id]);
+  const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal, studyId), [id, studyId]);
   const detail = useQuery(readFactor);
   const [tab, setTab] = useState<'overview' | 'evals' | 'lgbm'>('overview');
   const [editing, setEditing] = useState(false);
@@ -353,7 +357,7 @@ export default function FactorDrawer({ id, notify, onClose, onNavigate, onUpdate
     setActionError(undefined);
     setFeedback('');
     try {
-      const updated = await api.updateFactor(id, input);
+      const updated = await api.updateFactor(id, input, studyId);
       detail.update(() => updated);
       setEditing(false);
       setFeedback(message);
@@ -383,14 +387,16 @@ export default function FactorDrawer({ id, notify, onClose, onNavigate, onUpdate
         {data && <>
           <div className="toolbar factor-actions">
             <div className="row-buttons">
-              <span title={!data.evals.length ? '至少完成一次评估后才能采纳' : undefined}>
-                <button type="button" className="button success" disabled={busy || editing || data.factor.status === 'accepted' || !data.evals.length}
-                  aria-describedby={!data.evals.length ? 'factor-accept-help' : undefined}
-                  onClick={() => void save({ status: 'accepted' }, `已采纳因子 #${id}`)}>采纳</button>
-              </span>
-              {!data.evals.length && <span id="factor-accept-help" className="sr-only">至少完成一次评估后才能采纳</span>}
-              <button type="button" className="button danger" disabled={busy || editing || data.factor.status === 'rejected'}
-                onClick={() => void save({ status: 'rejected' }, `已拒绝因子 #${id}`)}>拒绝</button>
+              {canEditStatus && <>
+                <span title={!data.evals.length ? '至少完成一次评估后才能采纳' : undefined}>
+                  <button type="button" className="button success" disabled={busy || editing || data.factor.status === 'accepted' || !data.evals.length}
+                    aria-describedby={!data.evals.length ? 'factor-accept-help' : undefined}
+                    onClick={() => void save({ status: 'accepted' }, `已采纳因子 #${id}`)}>采纳</button>
+                </span>
+                {!data.evals.length && <span id="factor-accept-help" className="sr-only">至少完成一次评估后才能采纳</span>}
+                <button type="button" className="button danger" disabled={busy || editing || data.factor.status === 'rejected'}
+                  onClick={() => void save({ status: 'rejected' }, `已拒绝因子 #${id}`)}>拒绝</button>
+              </>}
               <button type="button" className="button" disabled={busy} aria-expanded={editing}
                 onClick={() => toggleEditor(!editing)}>编辑元信息</button>
             </div>
@@ -399,7 +405,7 @@ export default function FactorDrawer({ id, notify, onClose, onNavigate, onUpdate
               <span>更新 <time className="mono" dateTime={data.factor.updated_at} title={data.factor.updated_at}>{dateLabel(data.factor.updated_at)}</time></span>
             </div>
           </div>
-          {editing ? <MetadataForm factor={data.factor} busy={busy} error={actionError}
+          {editing ? <MetadataForm canEditStatus={canEditStatus} factor={data.factor} busy={busy} error={actionError}
             save={(input) => void save(input, `已更新因子 #${id}`)} cancel={() => toggleEditor(false)} /> :
             <ErrorText message={actionError} />}
           {feedback && <div className="job-state green" role="status"><span className="dot" aria-hidden="true" />{feedback}</div>}

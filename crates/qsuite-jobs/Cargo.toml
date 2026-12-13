@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-factor-store.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 qsuite-core.workspace = true
@@ -26,7 +27,6 @@ ureq.workspace = true
 
 [dev-dependencies]
 qsuite-backtest-store.workspace = true
-qsuite-factor-store.workspace = true
 
 [lints]
 workspace = true

@@ -91,6 +91,33 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     layout.ensure_dirs().unwrap();
     let (market, dates) = market_fixture(&layout);
     let factors = FactorStore::new(layout.db_path());
+    use qsuite_factor_store::{CreateStudyInput, PhaseKind, StudyPhaseBinding, StudySegmentInput};
+    factors
+        .create_study(CreateStudyInput {
+            name: "baseline",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 2,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Research".into(),
+                start_date: "1990-12-19".into(),
+                end_date: None,
+            }],
+            phases: &[
+                PhaseKind::FactorMining,
+                PhaseKind::FactorCombine,
+                PhaseKind::StrategyBacktest,
+            ]
+            .map(|phase_kind| StudyPhaseBinding {
+                phase_kind,
+                segment_seq: 1,
+            }),
+            set_default: true,
+        })
+        .unwrap();
     let records = [
         ("price", "[steps]\noutput = 'close'"),
         ("mom_20d", "[steps]\noutput = 'ts_ret(close, 20)'"),
@@ -331,6 +358,8 @@ name = "factor-trader"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+
 [lib]
 crate-type = ["cdylib"]
 
@@ -345,10 +374,12 @@ qsuite-strategy-sdk = {{ path = {sdk:?} }}
         include_str!("fixtures/factor_trader.rs"),
     )
     .unwrap();
-    let target = root.join("target");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = workspace.join("target");
     let output = Command::new(env!("CARGO"))
         .args(["build", "--offline", "--manifest-path"])
         .arg(&manifest)
+        .current_dir(workspace)
         .arg("--target-dir")
         .arg(&target)
         .output()

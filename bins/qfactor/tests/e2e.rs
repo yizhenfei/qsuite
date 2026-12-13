@@ -225,6 +225,23 @@ fn write_config(dir: &Path, contents: &str) -> PathBuf {
     config
 }
 
+const BASELINE: &[&str] = &[
+    "study",
+    "create",
+    "baseline",
+    "--universe",
+    "000300.SH",
+    "--neutralize",
+    "none",
+    "--segment",
+    "研发段=1990-12-19..",
+    "--bind",
+    "factor_mining=1",
+    "--bind",
+    "factor_combine=1",
+    "--bind",
+    "strategy_backtest=1",
+];
 fn fixture_command(dir: &Path) -> Command {
     let mut command = isolated_command(dir);
     command
@@ -636,7 +653,14 @@ fn eval_reads_configured_read_only_market() {
     let manifest = fs::read(market.join("manifest.json")).unwrap();
     run_command(
         isolated_command(&tmp.0).args(["--config", "qsuited.toml"]),
-        &["eval", "--start", "2023-12-05", "--json", "report.json"],
+        &[
+            "eval",
+            "--no-save",
+            "--start",
+            "2023-12-05",
+            "--json",
+            "report.json",
+        ],
         SPEC,
         0,
     );
@@ -661,6 +685,7 @@ fn database_directory_is_created_on_write() {
     };
     assert_eq!(run_nested(&["list", "--json"], "").trim(), "[]");
     assert!(!home.exists());
+    run_nested(BASELINE, "");
     run_nested(&["create", "--name", "nested_factor"], SPEC);
     assert!(home.join("db/qsuite.db").is_file());
     assert!(!home.join("market").exists());
@@ -670,6 +695,7 @@ fn database_directory_is_created_on_write() {
 fn list_timestamp_orders_and_filters() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     let midnight = "2025-01-02T00:00:00Z";
     let latest_creation = "2025-01-03T00:00:01Z";
     let latest_update = "2025-01-04T00:00:00Z";
@@ -810,7 +836,12 @@ fn check_inputs() {
         &SPEC.replace("raw_close / pre_close * k", "k"),
         2,
     );
-    run(dir, &["eval", "--start", "2023-12-01"], SPEC, 3);
+    run(
+        dir,
+        &["eval", "--no-save", "--start", "2023-12-01"],
+        SPEC,
+        3,
+    );
     assert!(!dir.join("db/qsuite.db").exists());
     assert!(!dir.join("market").exists());
 }
@@ -822,6 +853,7 @@ fn report(dir: &Path, path: &str) -> Value {
 fn combine_reports_missing_lightgbm_library_from_config() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     fixture(&dir.join("market"));
     run(dir, &["create", "--name", "momentum"], SPEC, 0);
     run(
@@ -872,6 +904,7 @@ fn combine_reports_missing_lightgbm_library_from_config() {
 fn combine_runs_and_archives_named_factor_pool() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     fixture(&dir.join("market"));
     run(dir, &["create", "--name", "momentum"], SPEC, 0);
     run(
@@ -1095,7 +1128,14 @@ fn timing_outputs() {
         "raw_close / pre_close * k",
         "(raw_close * k / pre_close) * k",
     );
-    let args = ["eval", "--start", "2023-12-05", "--json", "report.json"];
+    let args = [
+        "eval",
+        "--no-save",
+        "--start",
+        "2023-12-05",
+        "--json",
+        "report.json",
+    ];
     let plain = run(dir, &args, &spec, 0);
     let report_before = fs::read(dir.join("report.json")).unwrap();
     assert!(!plain.contains("[6] Execution Timing"));
@@ -1159,6 +1199,7 @@ fn anonymous_exports() {
         dir,
         &[
             "eval",
+            "--no-save",
             "--start",
             "2023-12-05",
             "--json",
@@ -1217,6 +1258,7 @@ fn anonymous_exports() {
         dir,
         &[
             "eval",
+            "--no-save",
             "-",
             "--start",
             "2023-12-05",
@@ -1236,7 +1278,14 @@ fn anonymous_exports() {
     );
     run(
         dir,
-        &["eval", "--start", "2023-12-05", "--json", "out"],
+        &[
+            "eval",
+            "--no-save",
+            "--start",
+            "2023-12-05",
+            "--json",
+            "out",
+        ],
         SPEC,
         3,
     );
@@ -1246,6 +1295,7 @@ fn anonymous_exports() {
 fn lifecycle() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     fixture(&dir.join("market"));
     let call = |args: &[&str], code| run(dir, args, "", code);
     let detail =
@@ -1318,7 +1368,11 @@ fn lifecycle() {
     assert!(call(&["list", "--sort", "ir"], 0).contains("alpha_v2"));
     let list: Vec<Value> =
         serde_json::from_str(&call(&["list", "--universe", "000300.SH", "--json"], 0)).unwrap();
-    assert_eq!(list.len(), 2);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["factor"]["name"], "alpha_v2");
+    let etfs: Value =
+        serde_json::from_str(&call(&["list", "--universe", "all-etf", "--json"], 0)).unwrap();
+    assert_eq!(etfs[0]["factor"]["id"], 1);
     assert!(list.iter().all(|v| v["eval"]["universe"] == "000300.SH"));
     call(&["status", "alpha_v2", "accepted", "--note", "good"], 0);
     call(&["status", "1", "rejected", "--note", "baseline"], 0);
@@ -1340,6 +1394,7 @@ fn lifecycle() {
 fn benchmark_override_is_reported_and_archived_separately() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     fixture(&dir.join("market"));
     run(dir, &["create"], SPEC, 0);
     let eval = ["eval", "1", "--start", "2023-12-05"];
@@ -1367,6 +1422,7 @@ fn benchmark_override_is_reported_and_archived_separately() {
 fn batch_evaluation() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     fixture(&dir.join("market"));
     let slow = SPEC.replace(
         "raw_close / pre_close * k",
@@ -1462,6 +1518,7 @@ fn dedup_json(dir: &Path, subcommand: &str, extra: &[&str], input: &str) -> Valu
 fn dedup_build_skips_cached_fingerprints() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     fixture(&dir.join("market"));
     assert_eq!(dedup_json(dir, "build", &[], "")["built"], 0);
     accept_factor(dir, "baseline", SPEC);
@@ -1495,6 +1552,7 @@ fn dedup_build_skips_cached_fingerprints() {
 fn dedup_check_matches_negation_and_excludes_self() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     fixture(&dir.join("market"));
     accept_factor(dir, "baseline", SPEC);
 
@@ -1537,6 +1595,7 @@ fn dedup_check_matches_negation_and_excludes_self() {
 fn dedup_audit_reports_accepted_pairs_once() {
     let tmp = Temp::new();
     let dir = &tmp.0;
+    run(dir, BASELINE, "", 0);
     fixture(&dir.join("market"));
     accept_factor(dir, "baseline", SPEC);
     let initial = dedup_json(dir, "build", &[], "");
@@ -1572,4 +1631,201 @@ fn dedup_audit_reports_accepted_pairs_once() {
         fingerprints[1].1.security_count
     );
     assert_eq!(dedup_json(dir, "build", &[], "")["skipped"], 2);
+}
+
+#[test]
+fn study_lifecycle_and_segment_visibility() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    let call = |args: &[&str], code| run(dir, args, "", code);
+    let json = |args: &[&str]| serde_json::from_str::<Value>(&call(args, 0)).unwrap();
+    let templates = json(&["study", "templates", "--json"]);
+    assert_eq!(templates.as_array().unwrap().len(), 4);
+    assert_eq!(templates[0]["key"], "standard_2seg");
+    assert_eq!(templates[0]["is_default"], true);
+    let template = templates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["key"] == "staged_3seg")
+        .unwrap();
+    for args in [
+        vec!["study", "create", "bad", "--segment", "2023-12-05.."],
+        vec![
+            "study",
+            "create",
+            "bad",
+            "--template",
+            "unknown",
+            "--segment",
+            "2023-12-05..",
+        ],
+        vec![
+            "study",
+            "create",
+            "bad",
+            "--template",
+            "staged_3seg",
+            "--segment",
+            "2023-12-05..",
+        ],
+    ] {
+        call(&args, 1);
+    }
+    let other = json(&[
+        "study",
+        "create",
+        "other",
+        "--universe",
+        "all-etf",
+        "--segment",
+        "2023-12-05..",
+        "--bind",
+        "factor_mining=1",
+        "--json",
+    ]);
+    assert_eq!(other["neutralize"], "none");
+    assert_eq!(other["segments"][0]["name"], "Segment 1");
+    let study = json(&[
+        "study",
+        "create",
+        "research",
+        "--template",
+        "staged_3seg",
+        "--segment",
+        "2023-12-05..2024-01-04",
+        "--segment",
+        "Model=2024-01-05..2024-01-26",
+        "--segment",
+        "2024-01-29..",
+        "--universe",
+        "000300.SH",
+        "--benchmark",
+        "000852.SH",
+        "--min-list-days",
+        "0",
+        "--neutralize",
+        "market",
+        "--json",
+    ]);
+    assert_eq!(
+        study["segments"][0]["name"],
+        template["segments"][0]["name"]
+    );
+    assert_eq!(study["segments"][1]["name"], "Model");
+    assert_eq!(study["phases"], template["phases"]);
+    let page = json(&["study", "list", "--json"]);
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["status_counts"]["active"], 2);
+    assert_eq!(
+        json(&["study", "use", "research", "--json"])["is_default"],
+        true
+    );
+    assert!(call(&["study", "show"], 0).contains("factor_combine"));
+    assert_eq!(
+        json(&["study", "show", "--json"])["study"]["name"],
+        "research"
+    );
+    assert!(call(&["study", "advance"], 1).contains("--yes"));
+    for (name, spec) in [("momentum", SPEC), ("price", "[steps]\noutput = 'close'")] {
+        run(dir, &["create", "--name", name], spec, 0);
+        let text = call(&["eval", name], 0);
+        assert!(text.contains("2023-12-05..2024-01-04"), "{text}");
+        assert!(text.contains("benchmark: 000852.SH"));
+        assert!(text.contains("neutralize: market"));
+        call(&["status", name, "accepted"], 0);
+    }
+    assert_eq!(json(&["--study", "other", "list", "--json"]), json!([]));
+    call(&["show", "momentum", "--study", "other"], 1);
+    for args in [
+        vec!["eval", "momentum", "--segment", "2"],
+        vec!["eval", "momentum", "--end", "2024-01-05"],
+        vec!["eval", "momentum", "--start", "2024-01-05", "--no-save"],
+        vec!["list", "--segment", "2"],
+        vec!["dedup", "audit", "--end", "2024-01-05"],
+        vec!["combine"],
+    ] {
+        call(&args, 1);
+    }
+    let db = Connection::open(dir.join("db/qsuite.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE jobs(study_id INTEGER,status TEXT,stop_reason TEXT);
+ INSERT INTO jobs VALUES (2,'queued',NULL),(2,'running','prior'),(1,'queued',NULL);",
+    )
+    .unwrap();
+    assert!(call(&["study", "advance"], 1).contains("active_jobs"));
+    call(&["study", "advance", "--yes"], 0);
+    let states = db
+        .prepare("SELECT status,stop_reason FROM jobs ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        states,
+        [
+            ("cancelled".into(), Some("study_advanced".into())),
+            ("running".into(), Some("prior".into())),
+            ("queued".into(), None)
+        ]
+    );
+    run(dir, &["create"], "[steps]\noutput = 'open'", 1);
+    call(&["status", "momentum", "rejected"], 1);
+    assert!(call(&["eval", "momentum"], 0).contains("2024-01-05..2024-01-26"));
+    let items = json(&["list", "--json"]);
+    let evals = items
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["factor"]["name"] == "momentum")
+        .unwrap()["segment_evals"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        evals
+            .iter()
+            .map(|e| e["segment_seq"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let table = call(&["list"], 0);
+    assert!(
+        table.contains("S1 RankIC") && table.contains("S2 RankIC") && !table.contains("S3 RankIC")
+    );
+    call(&["eval", "momentum", "--segment", "3"], 1);
+    let combined = call(
+        &[
+            "combine",
+            "--train-window",
+            "8",
+            "--valid-window",
+            "4",
+            "--retrain-every",
+            "7",
+            "--label-horizon",
+            "2",
+            "--num-boost-round",
+            "8",
+            "--min-data-in-leaf",
+            "4",
+            "--num-threads",
+            "1",
+        ],
+        0,
+    );
+    assert!(combined.contains("Factors: 2"));
+    assert!(combined.contains("2024-01-05..2024-01-26"));
+    call(&["study", "advance", "--yes"], 0);
+    assert_eq!(
+        json(&["study", "complete", "--json"])["status"],
+        "completed"
+    );
+    assert_eq!(
+        json(&["study", "void", "other", "--json"])["status"],
+        "voided"
+    );
 }
