@@ -310,6 +310,112 @@ async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
     assert_eq!(full["factor"]["status"], "accepted");
 }
 
+#[tokio::test]
+async fn mining_settings_apply_to_new_jobs_only() {
+    let (_dir, manager, router) = fixture(None);
+    let url = "/api/settings/mining";
+    let initial = get(&router, url).await;
+    assert_eq!(initial["current"], initial["defaults"]);
+    let raw = initial["current"]["config_toml"].as_str().unwrap();
+    assert!(!raw.contains("api_key"));
+    assert!(raw.contains("2024-12-31"));
+    let input = json!({
+        "config_toml": "[llm]\nbatch_size = 13\n[eval]\nstart_date = '2021-01-01'\nend_date = '2025-01-01'\n[quality_gate]\nmin_ir = 1.5\n[budget]\nmax_total_tokens = 4000\n[window_probe]\nenabled = false",
+        "window_secs": 7200
+    });
+    let saved = api(&router, Method::PUT, url, Some(input), StatusCode::OK).await;
+    assert_eq!(get(&router, url).await, saved);
+    assert_eq!(initial["defaults"], saved["defaults"]);
+    let mut model = manager.store().get_model(1).unwrap().input;
+    model.default_batch_size = Some(7);
+    manager.store().update_model(1, &model).unwrap();
+    let job = api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({"model_id":1,"config_toml":"[llm]","cost_policy":{"max_total_cost":"10"}})),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(job["window_secs"], 7200);
+    assert_eq!(job["max_total_cost"], "10");
+    let path = format!("/api/jobs/{}", job["id"]);
+    let detail = get(&router, &path).await;
+    let read_config = |value: &Value| {
+        toml::from_str::<toml::Table>(value["config_toml"].as_str().unwrap()).unwrap()
+    };
+    let config = read_config(&detail);
+    assert_eq!(config["quality_gate"]["min_ir"].as_float(), Some(1.5));
+    assert_eq!(config["llm"]["batch_size"].as_integer(), Some(7));
+    assert_eq!(config["window_probe"]["enabled"].as_bool(), Some(false));
+    assert_eq!(
+        config["budget"]["max_total_tokens"].as_integer(),
+        Some(4000)
+    );
+    assert_eq!(
+        config["complexity_gate"]["max_ast_nodes"].as_integer(),
+        Some(64)
+    );
+    let custom = api(&router,Method::POST,"/api/jobs",
+        Some(json!({"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::CREATED).await;
+    assert_eq!(custom["window_secs"], 60);
+    let explicit = read_config(&get(&router, &format!("/api/jobs/{}", custom["id"])).await);
+    assert_eq!(explicit["quality_gate"]["min_ir"].as_float(), Some(0.8));
+    assert_eq!(explicit["llm"]["batch_size"].as_integer(), Some(8));
+    assert_eq!(explicit["window_probe"]["enabled"].as_bool(), Some(true));
+    assert!(explicit["eval"].get("end_date").is_none());
+    assert!(explicit["budget"].get("max_total_tokens").is_none());
+    let restored = api(
+        &router,
+        Method::PUT,
+        url,
+        Some(initial["defaults"].clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(restored, initial);
+    assert_eq!(
+        get(&router, &path).await["config_toml"],
+        detail["config_toml"]
+    );
+}
+
+#[tokio::test]
+async fn invalid_mining_defaults_do_not_replace_saved_values() {
+    let (_dir, _manager, router) = fixture(None);
+    let url = "/api/settings/mining";
+    let original = get(&router, url).await;
+    for (raw, secs) in [
+        (
+            "[llm]\napi_key='secret'\n[eval]\nstart_date='2020-01-01'",
+            3600,
+        ),
+        (
+            "[llm]\n[eval]\nstart_date='2020-01-01'\n[window_probe]\ngrid=[]",
+            3600,
+        ),
+        (
+            "[llm]\n[eval]\nstart_date='2020-01-01'\nend_date='2019-01-01'",
+            3600,
+        ),
+        ("[llm]\n[eval]\nstart_date='2020-01-01'", 0),
+        (
+            "[llm]\n[eval]\nstart_date='2020-01-01'\n[dedup_gate]\nmax_abs_rank_corr=0.05",
+            3600,
+        ),
+    ] {
+        api(
+            &router,
+            Method::PUT,
+            url,
+            Some(json!({"config_toml":raw,"window_secs":secs})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    assert_eq!(get(&router, url).await, original);
+}
+
 async fn submit(router: &Router) -> i64 {
     let job = api(
         router,

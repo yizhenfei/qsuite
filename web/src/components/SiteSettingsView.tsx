@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import type { ServiceStatus } from '../api/types';
 import { ErrorText, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
+import MiningSettingsCard from './MiningSettingsCard';
 
 function bytesLabel(bytes: number | null | undefined) {
   if (bytes == null) return '—';
@@ -144,6 +145,7 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
           </dl>
         </section>
       </div>
+      <MiningSettingsCard notify={notify} />
     </section>
   );
 }

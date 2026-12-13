@@ -439,6 +439,17 @@ impl JobManager {
     }
 
     pub fn submit_mining_job(&self, req: SubmitMiningJobRequest) -> Result<Job> {
+        let window = req.cost_policy.window_secs;
+        self.submit_mining_job_with_window(req, Some(window))
+    }
+
+    pub fn submit_mining_job_with_window(
+        &self,
+        mut req: SubmitMiningJobRequest,
+        window: Option<u64>,
+    ) -> Result<Job> {
+        let defaults = self.store().mining_defaults()?;
+        req.cost_policy.window_secs = window.unwrap_or(defaults.window_secs);
         let policy = &req.cost_policy;
         if policy.max_total_output_tokens == Some(0) {
             return Err(JobsError::Invalid(
@@ -512,8 +523,12 @@ impl JobManager {
                 toml::Value::String(extra_prompt.to_owned()),
             );
         }
+        defaults.fill_missing(&mut config)?;
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
+        qsuite_llm::MineConfig::deserialize_toml(&snapshot)
+            .and_then(|config| config.validate_parameters())
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
         let effort = config["llm"].as_table().and_then(reasoning_effort);
         let job = self
             .store()

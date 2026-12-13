@@ -2,7 +2,9 @@ pub mod config;
 mod job_logs;
 pub mod maintenance;
 pub mod manager;
+mod mining_defaults;
 pub mod store;
+pub use mining_defaults::MiningDefaults;
 
 pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};

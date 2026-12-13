@@ -55,8 +55,8 @@ fn is_default_protocol(v: &str) -> bool {
 section! { LlmConfig, "llm",
     #[serde(default = "default_protocol", skip_serializing_if = "is_default_protocol")]
     protocol: String = default_protocol() => |v| matches!(v.as_str(), "openai_compat" | "codex_cli"),
-    endpoint: String = String::new() => |v| !v.trim().is_empty(),
-    model: String = String::new() => |v| !v.trim().is_empty(),
+    endpoint: String = String::new(),
+    model: String = String::new(),
     #[serde(default, skip_serializing_if = "Option::is_none")]
     api_key: Option<String> = None,
     api_key_env: String = "QSUITE_DEEPSEEK_APIKEY".into(),
@@ -200,7 +200,12 @@ impl MineConfig {
     }
 
     pub fn validate(&self) -> Result<(), LlmError> {
-        self.llm.validate()?;
+        if self.llm.endpoint.trim().is_empty() {
+            return Err(LlmError::Config("llm.endpoint".into()));
+        }
+        if self.llm.model.trim().is_empty() {
+            return Err(LlmError::Config("llm.model".into()));
+        }
         if self.llm.protocol == "openai_compat"
             && self.llm.api_key_env.trim().is_empty()
             && self
@@ -211,6 +216,11 @@ impl MineConfig {
         {
             return Err(LlmError::Config("llm.api_key_env".into()));
         }
+        self.validate_parameters()
+    }
+
+    pub fn validate_parameters(&self) -> Result<(), LlmError> {
+        self.llm.validate()?;
         self.eval.to_eval_config()?;
         self.complexity_gate.validate()?;
         self.quality_gate.validate()?;

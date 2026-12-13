@@ -14,7 +14,7 @@ use qsuite_factor_store::{
     UpdateFactorInput,
 };
 use qsuite_jobs::{
-    CostPolicy, JobManager, JobSortField, JobSortOrder, JobStatusFilter, JobsError,
+    CostPolicy, JobManager, JobSortField, JobSortOrder, JobStatusFilter, JobsError, MiningDefaults,
     PricingSourceInput, ServiceStatus, SiteSettings, SubmitMiningJobRequest,
     UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
 };
@@ -52,6 +52,10 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/jobs/{id}/cancel", post(cancel))
         .route("/jobs/{id}/retry", post(retry_job))
         .route("/jobs/{id}/logs", get(logs))
+        .route(
+            "/settings/mining",
+            get(get_mining_defaults).put(update_mining_defaults),
+        )
         .route("/settings/pricing-parser", get(get_parser).put(set_parser))
         .route(
             "/settings/site",
@@ -543,18 +547,18 @@ struct LogQuery {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum SubmitBody {
-    Nested {
-        model_id: i64,
-        title: Option<String>,
-        config_toml: Option<String>,
-        config_path: Option<PathBuf>,
-        #[serde(default)]
-        extra_prompt: Option<String>,
-        cost_policy: CostPolicy,
-    },
-    Flat(SubmitMiningJobRequest),
+struct SubmitBody {
+    cost_policy: Option<SubmissionPolicy>,
+    window_secs: Option<u64>,
+    #[serde(flatten)]
+    request: SubmitMiningJobRequest,
+}
+
+#[derive(Deserialize)]
+struct SubmissionPolicy {
+    window_secs: Option<u64>,
+    #[serde(flatten)]
+    limits: CostPolicy,
 }
 
 async fn status(State(manager): State<JobManager>) -> Result<impl IntoResponse, ApiError> {
@@ -657,25 +661,17 @@ async fn submit_job(
     State(manager): State<JobManager>,
     ApiJson(body): ApiJson<SubmitBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let req = match body {
-        SubmitBody::Nested {
-            model_id,
-            title,
-            config_toml,
-            config_path,
-            extra_prompt,
-            cost_policy,
-        } => SubmitMiningJobRequest {
-            model_id,
-            title,
-            config_toml,
-            config_path,
-            extra_prompt,
-            cost_policy,
-        },
-        SubmitBody::Flat(req) => req,
-    };
-    let job = blocking(move || manager.submit_mining_job(req)).await?;
+    let job = blocking(move || {
+        let mut req = body.request;
+        let window = if let Some(nested) = body.cost_policy {
+            req.cost_policy = nested.limits;
+            nested.window_secs
+        } else {
+            body.window_secs
+        };
+        manager.submit_mining_job_with_window(req, window)
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(job)))
 }
 
@@ -821,6 +817,38 @@ async fn set_parser(
 ) -> Result<impl IntoResponse, ApiError> {
     blocking(move || manager.store().set_pricing_parser_model_id(input.model_id)).await?;
     Ok(Json(input))
+}
+
+#[derive(serde::Serialize)]
+struct MiningSettings {
+    current: MiningDefaults,
+    defaults: MiningDefaults,
+}
+
+impl MiningSettings {
+    fn new(current: MiningDefaults) -> qsuite_jobs::Result<Self> {
+        Ok(Self {
+            current,
+            defaults: MiningDefaults::factory()?,
+        })
+    }
+}
+
+async fn get_mining_defaults(
+    State(manager): State<JobManager>,
+) -> Result<Json<MiningSettings>, ApiError> {
+    Ok(Json(
+        blocking(move || MiningSettings::new(manager.store().mining_defaults()?)).await?,
+    ))
+}
+
+async fn update_mining_defaults(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<MiningDefaults>,
+) -> Result<Json<MiningSettings>, ApiError> {
+    Ok(Json(
+        blocking(move || MiningSettings::new(manager.store().set_mining_defaults(body)?)).await?,
+    ))
 }
 
 async fn get_site_settings(State(manager): State<JobManager>) -> Json<SiteSettings> {

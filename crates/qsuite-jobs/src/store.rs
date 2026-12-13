@@ -169,7 +169,7 @@ impl JobStatus {
     ];
 }
 
-fn default_window_secs() -> u64 {
+pub(crate) fn default_window_secs() -> u64 {
     3600
 }
 
@@ -711,6 +711,14 @@ fn open_connections(
         }
         Ok::<_, JobsError>(())
     })?;
+    db.execute(
+        "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)
+         ON CONFLICT(key) DO NOTHING",
+        params![
+            serde_json::to_string(&crate::MiningDefaults::factory()?)?,
+            now()
+        ],
+    )?;
     let readers = (0..READ_CONNECTIONS)
         .map(|_| sqlite::open_read_only(path, config).map_err(connection_error))
         .collect::<Result<_>>()?;
@@ -1723,6 +1731,28 @@ impl Store {
                 tx.execute("DELETE FROM settings WHERE key='pricing_parser_model_id'",[])?;
             }
             Ok(())
+        })
+    }
+
+    pub fn mining_defaults(&self) -> Result<crate::MiningDefaults> {
+        Ok(self.read().query_row(
+            "SELECT value_json FROM settings WHERE key='mining_defaults'",
+            [],
+            |row| json_field(row, "value_json"),
+        )?)
+    }
+
+    pub fn set_mining_defaults(
+        &self,
+        input: crate::MiningDefaults,
+    ) -> Result<crate::MiningDefaults> {
+        let value = input.normalized()?;
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE settings SET value_json=?1, updated_at=?2 WHERE key='mining_defaults'",
+                params![serde_json::to_string(&value)?, now()],
+            )?;
+            Ok(value)
         })
     }
 

@@ -154,6 +154,39 @@ async fn terminal(manager: &JobManager, id: i64) -> Job {
 }
 
 #[test]
+fn mining_defaults_survive_restart_and_apply_to_file_submissions() {
+    let (dir, config) = fixture("finish(1)");
+    let manager = JobManager::new(config.clone()).unwrap();
+    let mut settings = manager.store().mining_defaults().unwrap();
+    settings.config_toml = "[llm]\nbatch_size = 11\n[eval]\nstart_date = '2022-01-01'\n[window_probe]\ngrid = [7, 15, 30]".into();
+    settings.window_secs = 1800;
+    let saved = manager.store().set_mining_defaults(settings).unwrap();
+    drop(manager);
+    let reopened = JobManager::new(config).unwrap();
+    let current = reopened.store().mining_defaults().unwrap();
+    assert_eq!(current.config_toml, saved.config_toml);
+    assert_eq!(current.window_secs, 1800);
+    let path = dir.path().join("input.toml");
+    fs::write(&path, "[llm]\n[eval]\ndecay=3").unwrap();
+    let job = reopened
+        .submit_mining_job(SubmitMiningJobRequest {
+            config_toml: None,
+            config_path: Some(path),
+            ..mining_request(3600, None)
+        })
+        .unwrap();
+    let cfg = qsuite_llm::MineConfig::deserialize_toml(
+        &fs::read_to_string(job.config_toml_path).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cfg.llm.batch_size, 11);
+    assert_eq!(cfg.eval.start_date, "2022-01-01");
+    assert_eq!(cfg.eval.end_date, None);
+    assert_eq!(cfg.eval.decay, 3);
+    assert_eq!(cfg.window_probe.grid, vec![7, 15, 30]);
+}
+
+#[test]
 fn model_defaults_are_snapshotted_and_task_overrides_win() {
     let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config).unwrap();

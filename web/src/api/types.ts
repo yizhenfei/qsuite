@@ -375,6 +375,16 @@ export interface PricingParserSetting {
   model_id: number | null;
 }
 
+export interface MiningSettingsInput {
+  config_toml: string;
+  window_secs: number;
+}
+
+export interface MiningSettings {
+  current: MiningSettingsInput;
+  defaults: MiningSettingsInput;
+}
+
 export interface SiteSettings {
   max_concurrent_jobs: number;
   usd_to_cny: Decimal;

@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { applyEdits, serializeConfig } from './miningSettings';
+import type { Edits, MiningConfig } from './miningSettings';
 import { modelParameters, numericParameters, validateParameters } from './llmParameters';
 import type { NumericParameters } from './llmParameters';
 import type { LlmModel } from '../api/types';
@@ -30,7 +32,7 @@ export interface MiningFormState extends NumericParameters {
   icHorizon: string;
 }
 
-export const DEFAULTS: MiningFormState = {
+const LEGACY_SNAPSHOT_DEFAULTS: MiningFormState = {
   extraPrompt: '',
   timeoutSecs: '300',
   maxRetries: '3',
@@ -66,20 +68,42 @@ export const ADVANCED_KEYS: (keyof MiningFormState)[] = [
   'minListDays', 'truncation', 'decay', 'icHorizon',
 ];
 
-export function jobDefaults(model?: LlmModel): MiningFormState {
-  const defaults = { ...DEFAULTS, reasoningEffort: model?.default_reasoning_effort ?? '' };
-  const parameters = modelParameters(model);
-  for (const { field } of numericParameters) {
-    if (parameters[field] !== '') defaults[field] = parameters[field];
-  }
-  return defaults;
-}
+const jobFields = {
+  universe: ['eval', 'universe'],
+  neutralize: ['eval', 'neutralize'],
+  execPrice: ['eval', 'exec_price'],
+  startDate: ['eval', 'start_date'],
+  endDate: ['eval', 'end_date'],
+  minListDays: ['eval', 'min_list_days'],
+  truncation: ['eval', 'truncation'],
+  decay: ['eval', 'decay'],
+  icHorizon: ['eval', 'ic_horizon'],
+  minIr: ['quality_gate', 'min_ir'],
+  minFitness: ['quality_gate', 'min_fitness'],
+  minRankIc: ['quality_gate', 'min_rank_ic_mean'],
+  maxTurnover: ['quality_gate', 'max_two_sided_turnover'],
+  posYear: ['quality_gate', 'min_positive_year_ratio'],
+  autoFlip: ['quality_gate', 'auto_flip_sign'],
+  windowProbe: ['window_probe', 'enabled'],
+  maxCorr: ['dedup_gate', 'max_abs_rank_corr'],
+  allowReplace: ['dedup_gate', 'allow_replace'],
+  maxRounds: ['budget', 'max_rounds'],
+  maxTokens: ['budget', 'max_total_tokens'],
+} as const;
 
-function escapeTomlString(value: string) {
-  if (value.includes('\n')) {
-    return `"""\n${value.replace(/\\/g, '\\\\').replace(/"""/g, '\\"\\"\\"')}\n"""`;
+const formKeys = Object.keys(jobFields) as (keyof typeof jobFields)[];
+
+export function jobDefaults(config: MiningConfig, model?: LlmModel): MiningFormState {
+  const parameters = modelParameters(model);
+  for (const { field, toml } of numericParameters) {
+    if (!parameters[field]) parameters[field] = String(config.llm[toml] ?? '');
   }
-  return JSON.stringify(value);
+  const fields = Object.fromEntries(formKeys.map(field => {
+    const [section, key] = jobFields[field];
+    const value = config[section][key];
+    return [field, typeof value === 'boolean' ? value : String(value ?? '')];
+  })) as Pick<MiningFormState, keyof typeof jobFields>;
+  return { ...parameters, ...fields, reasoningEffort: model?.default_reasoning_effort ?? '', extraPrompt: '' };
 }
 
 export function num(value: string) {
@@ -92,60 +116,31 @@ export function differs(current: string, baseline: string) {
   return Number.isFinite(a) && Number.isFinite(b) ? a !== b : current.trim() !== baseline.trim();
 }
 
-export function countModifiedAdvanced(form: MiningFormState) {
+export function countModifiedAdvanced(form: MiningFormState, defaults = LEGACY_SNAPSHOT_DEFAULTS) {
   return ADVANCED_KEYS.filter((key) => {
     const current = form[key];
-    const baseline = DEFAULTS[key];
+    const baseline = defaults[key];
+    if (key === 'maxTurnover' && (current === '' || baseline === '')) return current !== baseline;
     return typeof current === 'boolean'
       ? current !== baseline
       : differs(current, baseline as string);
   }).length;
 }
 
-export function buildTomlFromForm(form: MiningFormState, model?: LlmModel) {
-  const lines = ['[llm]'];
+export function buildTomlFromForm(form: MiningFormState, config: MiningConfig, model?: LlmModel) {
+  const edits: Edits = {};
   for (const { field, toml } of numericParameters) {
-    if (field === 'temperature' && !model?.supports_temperature) continue;
-    if (form[field].trim()) lines.push(`${toml} = ${num(form[field])}`);
+    edits[`llm.${toml}`] = field === 'temperature' && !model?.supports_temperature ? '' : form[field];
   }
-  if (model?.reasoning_efforts.length) {
-    lines.push(`reasoning_effort = ${escapeTomlString(form.reasoningEffort)}`);
+  for (const field of formKeys) {
+    edits[jobFields[field].join('.')] = form[field];
   }
-  const prompt = form.extraPrompt.trim();
-  if (prompt) lines.push(`extra_prompt = ${escapeTomlString(prompt)}`);
-
-  lines.push('', '[eval]');
-  lines.push(`start_date = ${escapeTomlString(form.startDate.trim())}`);
-  if (form.endDate.trim()) lines.push(`end_date = ${escapeTomlString(form.endDate.trim())}`);
-  lines.push(`universe = ${escapeTomlString(form.universe)}`);
-  lines.push(`neutralize = ${escapeTomlString(form.neutralize)}`);
-  if (form.execPrice !== DEFAULTS.execPrice) lines.push(`exec_price = ${escapeTomlString(form.execPrice)}`);
-  if (differs(form.minListDays, DEFAULTS.minListDays)) lines.push(`min_list_days = ${num(form.minListDays)}`);
-  if (differs(form.truncation, DEFAULTS.truncation)) lines.push(`truncation = ${num(form.truncation)}`);
-  if (differs(form.decay, DEFAULTS.decay)) lines.push(`decay = ${num(form.decay)}`);
-  if (differs(form.icHorizon, DEFAULTS.icHorizon)) lines.push(`ic_horizon = ${num(form.icHorizon)}`);
-
-  const qualityGate: string[] = [];
-  if (differs(form.minIr, DEFAULTS.minIr)) qualityGate.push(`min_ir = ${num(form.minIr)}`);
-  if (differs(form.minFitness, DEFAULTS.minFitness)) qualityGate.push(`min_fitness = ${num(form.minFitness)}`);
-  if (differs(form.minRankIc, DEFAULTS.minRankIc)) qualityGate.push(`min_rank_ic_mean = ${num(form.minRankIc)}`);
-  if (differs(form.maxTurnover, DEFAULTS.maxTurnover)) qualityGate.push(`max_two_sided_turnover = ${num(form.maxTurnover)}`);
-  if (differs(form.posYear, DEFAULTS.posYear)) qualityGate.push(`min_positive_year_ratio = ${num(form.posYear)}`);
-  if (form.autoFlip !== DEFAULTS.autoFlip) qualityGate.push(`auto_flip_sign = ${form.autoFlip}`);
-  if (qualityGate.length) lines.push('', '[quality_gate]', ...qualityGate);
-
-  if (form.windowProbe !== DEFAULTS.windowProbe) lines.push('', '[window_probe]', 'enabled = false');
-
-  const dedupGate: string[] = [];
-  if (differs(form.maxCorr, DEFAULTS.maxCorr)) dedupGate.push(`max_abs_rank_corr = ${num(form.maxCorr)}`);
-  if (form.allowReplace !== DEFAULTS.allowReplace) dedupGate.push(`allow_replace = ${form.allowReplace}`);
-  if (dedupGate.length) lines.push('', '[dedup_gate]', ...dedupGate);
-
-  const budget: string[] = [`max_rounds = ${num(form.maxRounds)}`];
-  if (form.maxTokens.trim()) budget.push(`max_total_tokens = ${num(form.maxTokens)}`);
-  lines.push('', '[budget]', ...budget);
-
-  return lines.join('\n');
+  const result = applyEdits(config, edits);
+  if (model?.reasoning_efforts.length) result.llm.reasoning_effort = form.reasoningEffort;
+  if (form.extraPrompt.trim()) result.llm.extra_prompt = form.extraPrompt;
+  if (!form.endDate && config.eval.end_date !== undefined) result.eval.end_date = '';
+  if (!form.maxTokens && config.budget.max_total_tokens !== undefined) result.budget.max_total_tokens = 0n;
+  return serializeConfig(result);
 }
 
 export function estimateWaveTokens(maxRounds: number): number {
@@ -207,9 +202,9 @@ function unquoteTomlScalar(raw: string): string {
 }
 
 export function parseTomlToForm(raw: string | null | undefined): MiningFormState {
-  if (!raw || !raw.trim()) return { ...DEFAULTS };
+  if (!raw || !raw.trim()) return { ...LEGACY_SNAPSHOT_DEFAULTS };
   const parsed: MiningFormState = {
-    ...DEFAULTS,
+    ...LEGACY_SNAPSHOT_DEFAULTS,
     maxOutputTokens: '',
     endDate: '',
   };
@@ -307,6 +302,7 @@ export function MiningConfigBody({
   patchForm,
   onResetAll,
   selectedModel,
+  defaults,
   toml,
   manualToml,
   onManualTomlChange,
@@ -319,6 +315,7 @@ export function MiningConfigBody({
   patchForm?: <K extends keyof MiningFormState>(key: K, value: MiningFormState[K]) => void;
   onResetAll?: () => void;
   selectedModel?: LlmModel;
+  defaults?: MiningFormState;
   toml: string;
   manualToml?: string;
   onManualTomlChange?: (value: string | undefined) => void;
@@ -326,7 +323,7 @@ export function MiningConfigBody({
   busy?: boolean;
 }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const modifiedAdvancedCount = countModifiedAdvanced(form);
+  const modifiedAdvancedCount = countModifiedAdvanced(form, defaults);
   const parsedRounds = num(form.maxRounds);
   const parsedTokens = num(form.maxTokens);
   const recommendedTokens = Number.isInteger(parsedRounds) && parsedRounds > 0
@@ -401,6 +398,8 @@ export function MiningConfigBody({
               <label>股票池
                 <select value={form.universe} disabled={locked}
                   onChange={(event) => patchForm?.('universe', event.target.value)}>
+                  {!locked && !['all-stock', '000905.SH', '000300.SH', '000016.SH', 'all-etf'].includes(form.universe) &&
+                    <option value={form.universe}>{form.universe}</option>}
                   <option value="all-stock">全市场 A 股</option>
                   <option value="000905.SH">中证 500</option>
                   <option value="000300.SH">沪深 300</option>
@@ -411,6 +410,7 @@ export function MiningConfigBody({
               <label>中性化方式
                 <select value={form.neutralize} disabled={locked}
                   onChange={(event) => patchForm?.('neutralize', event.target.value)}>
+                  {!locked && !form.neutralize && <option value="">未指定</option>}
                   <option value="sector" disabled={form.universe === 'all-etf'}>一级行业</option>
                   <option value="industry" disabled={form.universe === 'all-etf'}>细分行业</option>
                   <option value="market">全市场</option>
@@ -452,27 +452,27 @@ export function MiningConfigBody({
                   <div className="muted">质量门控与去重</div>
                   <div className="field-grid four">
                     <label>最低 IR
-                      <input className="mono" type="number" step="0.05" disabled={locked} value={form.minIr}
+                      <input className="mono" type="number" step="any" disabled={locked} value={form.minIr}
                         onChange={(event) => patchForm?.('minIr', event.target.value)} />
                     </label>
                     <label>最低 Fitness
-                      <input className="mono" type="number" step="0.05" disabled={locked} value={form.minFitness}
+                      <input className="mono" type="number" step="any" disabled={locked} value={form.minFitness}
                         onChange={(event) => patchForm?.('minFitness', event.target.value)} />
                     </label>
                     <label>最低 RankIC
-                      <input className="mono" type="number" step="0.005" disabled={locked} value={form.minRankIc}
+                      <input className="mono" type="number" step="any" disabled={locked} value={form.minRankIc}
                         onChange={(event) => patchForm?.('minRankIc', event.target.value)} />
                     </label>
                     <label>最大双边换手
-                      <input className="mono" type="number" min={0} step="0.1" disabled={locked} value={form.maxTurnover}
+                      <input className="mono" type="number" min={0} step="any" disabled={locked} value={form.maxTurnover}
                         onChange={(event) => patchForm?.('maxTurnover', event.target.value)} />
                     </label>
                     <label>去重相关上限
-                      <input className="mono" type="number" min={0} max={1} step="0.05" disabled={locked} value={form.maxCorr}
+                      <input className="mono" type="number" min={0} max={1} step="any" disabled={locked} value={form.maxCorr}
                         onChange={(event) => patchForm?.('maxCorr', event.target.value)} />
                     </label>
                     <label>正收益年占比
-                      <input className="mono" type="number" min={0} max={1} step="0.05" disabled={locked} value={form.posYear}
+                      <input className="mono" type="number" min={0} max={1} step="any" disabled={locked} value={form.posYear}
                         onChange={(event) => patchForm?.('posYear', event.target.value)} />
                     </label>
                     <label className="check-label check-align">
@@ -483,7 +483,7 @@ export function MiningConfigBody({
                     <label className="check-label">
                       <input type="checkbox" disabled={locked} checked={form.windowProbe}
                         onChange={(event) => patchForm?.('windowProbe', event.target.checked)} />
-                      启用窗口尺度探测 (5/20/60/120/250)
+                      启用窗口尺度探测{locked && ' (5/20/60/120/250)'}
                     </label>
                     <label className="check-label check-align">
                       <input type="checkbox" disabled={locked} checked={form.allowReplace}
@@ -501,7 +501,7 @@ export function MiningConfigBody({
                         onChange={(event) => patchForm?.('maxRounds', event.target.value)} />
                     </label>
                     <label>Token 上限（可选）
-                      <input className="mono" type="number" min={1000} step={1} placeholder="不限" disabled={locked} value={form.maxTokens}
+                      <input className="mono" type="number" min={1} step={1} placeholder="不限" disabled={locked} value={form.maxTokens}
                         onChange={(event) => patchForm?.('maxTokens', event.target.value)} />
                     </label>
                   </div>
@@ -520,7 +520,7 @@ export function MiningConfigBody({
                         onChange={(event) => patchForm?.('minListDays', event.target.value)} />
                     </label>
                     <label>单票权重上限
-                      <input className="mono" type="number" min={0} max={0.5} step="0.01" disabled={locked} value={form.truncation}
+                      <input className="mono" type="number" min={0} max={0.5} step="any" disabled={locked} value={form.truncation}
                         onChange={(event) => patchForm?.('truncation', event.target.value)} />
                     </label>
                     <label>信号衰减天数
@@ -548,7 +548,7 @@ export function MiningConfigBody({
             )}
           </div>
           {!locked && manualToml !== undefined && (
-            <p className="toml-notice amber">手写 TOML 将原样提交，缺省参数由后端按所选模型补齐。</p>
+            <p className="toml-notice amber">手写 TOML 将原样提交，缺省参数依次使用模型和全站默认值。</p>
           )}
           <textarea id={locked ? 'job-toml-readonly' : 'mining-toml'} className="mono" required={!locked} disabled={locked}
             rows={14} spellCheck={false}

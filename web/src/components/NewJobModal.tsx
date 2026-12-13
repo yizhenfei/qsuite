@@ -8,7 +8,7 @@ import type { ConfigMode, MiningFormState } from './JobConfigForm';
 import { ModelOptions } from './LlmOptions';
 import type { Job } from '../api/types';
 import { DEFAULT_USD_TO_CNY, Dialog, ErrorText, cnyToUsd, decimalInput, errorMessage, isUsd, useQuery } from './ui';
-import { numericParameters } from './llmParameters';
+import { loadMiningSettings } from './miningSettings';
 
 export default function NewJobModal({
   usdToCny = DEFAULT_USD_TO_CNY,
@@ -19,12 +19,13 @@ export default function NewJobModal({
   onClose: () => void;
   onCreated: (job: Job) => void;
 }) {
+  const settings = useQuery(loadMiningSettings);
   const providers = useQuery(api.providers);
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
   const [chosenModel, setChosenModel] = useState<number>();
   const [maxCost, setMaxCost] = useState('');
-  const [minutes, setMinutes] = useState('60');
+  const [customMinutes, setMinutes] = useState<string>();
   const [total, setTotal] = useState('');
   const [maxTotalOutputTokens, setMaxTotalOutputTokens] = useState('');
   const [mode, setMode] = useState<ConfigMode>('ui');
@@ -33,13 +34,24 @@ export default function NewJobModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
+  if (!settings.data) return (
+    <Dialog title="新建持续挖掘任务" wide onClose={onClose}>
+      <div className="dialog-body">
+        {settings.loading && <span className="muted">正在加载挖矿默认配置…</span>}
+        <ErrorText message={settings.error && `挖矿默认配置 · ${settings.error}`} retry={settings.retry} />
+      </div>
+    </Dialog>
+  );
+
+  const { config } = settings.data;
+  const minutes = customMinutes ?? settings.data.minutes;
   const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
-  const form = { ...jobDefaults(selectedModel), ...overrides };
+  const defaults = jobDefaults(config, selectedModel);
+  const form = { ...defaults, ...overrides };
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
   const usdModel = currency ? isUsd(currency) : false;
-  const generatedToml = buildTomlFromForm(form, selectedModel);
-  const toml = manualToml ?? generatedToml;
+  const toml = mode === 'toml' ? manualToml ?? buildTomlFromForm(form, config, selectedModel) : '';
   const maxCostUsdHint = usdModel && decimalInput(maxCost, true) ? `≈ $${cnyToUsd(maxCost, usdToCny, 2)}` : undefined;
   const totalUsdHint = usdModel && total.trim() && decimalInput(total, true) ? `≈ $${cnyToUsd(total, usdToCny, 2)}` : undefined;
 
@@ -47,8 +59,8 @@ export default function NewJobModal({
     setChosenModel(id);
     setOverrides((current) => {
       const next = { ...current };
-      for (const { field } of numericParameters) delete next[field];
-      delete next.reasoningEffort;
+      const model = models.data?.find(item => item.id === id);
+      if (next.reasoningEffort && !model?.reasoning_efforts.includes(next.reasoningEffort)) delete next.reasoningEffort;
       return next;
     });
     setError(undefined);
@@ -71,7 +83,8 @@ export default function NewJobModal({
   }
 
   function resetAll() {
-    setOverrides({});
+    setMinutes(undefined);
+    setOverrides({ extraPrompt: form.extraPrompt });
     setManualToml(undefined);
     setError(undefined);
   }
@@ -96,7 +109,7 @@ export default function NewJobModal({
     if (mode === 'ui') {
       const validationError = validateForm(form, selectedModel);
       if (validationError) return setError(validationError);
-      configToml = generatedToml;
+      configToml = buildTomlFromForm(form, config, selectedModel);
     } else {
       if (!toml.trim()) return setError('请输入 TOML 配置');
       configToml = toml;
@@ -186,6 +199,7 @@ export default function NewJobModal({
             mode={mode}
             onModeChange={switchMode}
             form={form}
+            defaults={defaults}
             patchForm={patchForm}
             onResetAll={resetAll}
             selectedModel={selectedModel}

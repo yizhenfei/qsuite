@@ -174,6 +174,7 @@ async fn scheduler_recovers_both_runs_after_sigkill_then_respawns_after_idle() {
                 model_id: 1,
                 config_toml: Some(
                     CONFIG
+                        .replace("[eval]", "[eval]\nend_date = ''")
                         .replace("max_rounds = 2", "max_rounds = 1")
                         .replace("reasoning_effort = \"medium\"", ""),
                 ),
