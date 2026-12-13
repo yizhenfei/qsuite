@@ -1,14 +1,14 @@
-use crate::{Decimal, SecurityId, TradeDate};
+use crate::{Decimal, SecurityId, TradeDate, index_registry::BROAD_INDICES};
 
-pub const PHASE2_WEIGHT_INDICES: &[&str] = &[
-    "000016.SH",
-    "000300.SH",
-    "000905.SH",
-    "000906.SH",
-    "000852.SH",
-    "399006.SZ",
-    "000688.SH",
-];
+pub const PHASE2_WEIGHT_INDICES: &[&str] = &{
+    let mut ids = [""; BROAD_INDICES.len()];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = BROAD_INDICES[i].id;
+        i += 1;
+    }
+    ids
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexWeight {

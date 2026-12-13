@@ -1220,3 +1220,152 @@ async fn jobs_http_updates_cost_policy_only_for_active_jobs() {
     .await;
     assert_eq!(conflict["error"]["code"], "conflict");
 }
+
+#[tokio::test]
+async fn mining_universes_without_market_preserve_defaults_and_reject_unavailable_jobs() {
+    let (dir, _manager, router) = fixture(None);
+    let options = get(&router, "/api/mining/universes").await;
+    assert_eq!(options.as_array().unwrap().len(), 2);
+    assert_eq!(options[0]["id"], "all-stock");
+    assert_eq!(options[1]["id"], "all-etf");
+
+    let raw = "[llm]\n[eval]\nstart_date='2020-01-01'\nuniverse='000852.SH'";
+    let saved = api(
+        &router,
+        Method::PUT,
+        "/api/settings/mining",
+        Some(json!({"config_toml":raw,"window_secs":60})),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(
+        saved["current"]["config_toml"]
+            .as_str()
+            .unwrap()
+            .contains("000852.SH")
+    );
+    let path = dir.path().join("job.toml");
+    fs::write(&path, raw).unwrap();
+    for body in [
+        json!({"model_id":1,"config_toml":"[llm]"}),
+        json!({"model_id":1,"config_toml":raw}),
+        json!({"model_id":1,"config_path":path}),
+    ] {
+        let reply = api(
+            &router,
+            Method::POST,
+            "/api/jobs",
+            Some(body),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("000852.SH")
+        );
+    }
+    api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='all-stock'"})),
+        StatusCode::CREATED,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mining_universes_use_published_coverage_and_legacy_tables() {
+    use qsuite_core::{
+        Board, CALENDAR_START_DATE, Decimal, IndexConstituent, IndexDailyBar, IndexWeight,
+        SecurityId, SecurityInfo, TradeDate, TradingCalendar,
+    };
+    let (_dir, manager, router) = fixture(None);
+    let store = qsuite_store::DataStore::new(manager.layout().market_dir());
+    let first: TradeDate = "2024-01-31".parse().unwrap();
+    let second: TradeDate = "2024-02-01".parse().unwrap();
+    let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, first, second]).unwrap();
+    let [daily_only, regular, monthly, members_only, stock] = [
+        "000016.SH",
+        "000300.SH",
+        "000852.SH",
+        "000905.SH",
+        "600000.SH",
+    ]
+    .map(|id| id.parse::<SecurityId>().unwrap());
+    store.publish_trading_calendar(&calendar).unwrap();
+    store
+        .publish_security_info(&[
+            SecurityInfo::index(daily_only, "仅日线", first, None).unwrap(),
+            SecurityInfo::index(regular, "本地指数名", first, None).unwrap(),
+            SecurityInfo::index(monthly, "月度指数", first, None).unwrap(),
+            SecurityInfo::index(members_only, "仅成分", first, None).unwrap(),
+            SecurityInfo::stock(stock, Board::Main, "股票", first, None).unwrap(),
+        ])
+        .unwrap();
+    let bar = |id, date| {
+        IndexDailyBar::new(
+            id,
+            date,
+            1.into(),
+            1.into(),
+            1.into(),
+            1.into(),
+            1.into(),
+            100,
+            100.into(),
+        )
+        .unwrap()
+    };
+    store
+        .publish_index_tables(
+            &[
+                bar(daily_only, first),
+                bar(regular, second),
+                bar(monthly, first),
+                bar(monthly, second),
+            ],
+            &[
+                IndexConstituent::new(regular, stock, first, None).unwrap(),
+                IndexConstituent::new(members_only, stock, first, None).unwrap(),
+            ],
+        )
+        .unwrap();
+    store
+        .publish_index_weight(&[IndexWeight {
+            index_id: monthly,
+            trade_date: first,
+            security_id: stock,
+            weight: Decimal::ONE,
+        }])
+        .unwrap();
+    let mut manifest = store.read_manifest().unwrap();
+    assert!(manifest.tables.index_info.take().is_some());
+    let url = "/api/mining/universes";
+    let options = get(&router, url).await;
+    assert_eq!(options.as_array().unwrap().len(), 4);
+    assert_eq!(
+        options[2],
+        json!({"id":"000300.SH","name":"本地指数名","coverage_start":"2024-02-01","monthly_approximation":false})
+    );
+    assert_eq!(
+        options[3],
+        json!({"id":"000852.SH","name":"月度指数","coverage_start":"2024-02-01","monthly_approximation":true})
+    );
+    fs::write(
+        store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(get(&router, url).await, options);
+    api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='000852.SH'"})),
+        StatusCode::CREATED,
+    )
+    .await;
+}

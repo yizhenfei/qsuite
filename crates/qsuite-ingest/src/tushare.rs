@@ -97,6 +97,14 @@ pub struct Completion {
     pub complete: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+struct CacheMarker {
+    #[serde(flatten)]
+    completion: Completion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end_date: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 pub struct FetchOptions {
     pub cutoff: TradeDate,
@@ -133,7 +141,13 @@ pub(crate) fn fetch_slices(
     let total = slices.len();
     for (idx, slice) in slices.into_iter().enumerate() {
         let cached = if slice.frozen && !options.force {
-            completed(cache, &slice.key)?
+            cache_marker(cache, &slice.key)?
+                .filter(|marker| {
+                    !matches!(slice.api, "index_daily" | "index_weight")
+                        || marker.end_date.as_deref()
+                            == slice.params.get("end_date").and_then(Value::as_str)
+                })
+                .map(|marker| marker.completion)
         } else {
             None
         };
@@ -373,7 +387,14 @@ impl TushareClient {
                     complete: offset != 0 || complete_empty,
                 };
                 if completion.complete {
-                    atomic_write_bytes(&marker, &serde_json::to_vec(&completion)?)?;
+                    let done = CacheMarker {
+                        completion,
+                        end_date: params
+                            .get("end_date")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    };
+                    atomic_write_bytes(&marker, &serde_json::to_vec(&done)?)?;
                 }
                 return Ok(completion);
             }
@@ -556,19 +577,24 @@ fn page_rel(key: &str, idx: usize) -> String {
 }
 
 pub(crate) fn completed(cache: &RawCache, key: &str) -> Result<Option<Completion>, IngestError> {
+    Ok(cache_marker(cache, key)?.map(|marker| marker.completion))
+}
+
+fn cache_marker(cache: &RawCache, key: &str) -> Result<Option<CacheMarker>, IngestError> {
     let bytes = match fs::read(cache.data_path(&done_rel(key))) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let done: Completion = serde_json::from_slice(&bytes)?;
+    let marker: CacheMarker = serde_json::from_slice(&bytes)?;
+    let done = marker.completion;
     if !done.complete || !(1..=MAX_PAGES).contains(&done.pages) {
         return Err(api_error(
             "Tushare cache",
             format!("invalid completion marker for {key}"),
         ));
     }
-    Ok(Some(done))
+    Ok(Some(marker))
 }
 
 fn lock_path(cache: &RawCache, key: &str) -> std::path::PathBuf {

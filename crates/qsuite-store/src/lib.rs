@@ -27,7 +27,9 @@ mod security_info;
 pub use security_info::*;
 
 mod index;
+mod index_info;
 pub use index::*;
+pub use index_info::*;
 
 mod market;
 pub use market::*;

@@ -2,7 +2,7 @@ import type {
   AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  MiningSettings, MiningSettingsInput, ServiceStatus, SiteSettings, SourceInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
+  MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -109,6 +109,7 @@ export const api = {
   deleteModel: (id: number) => write<{ id: number; deleted: boolean }>(`/llm/models/${id}`, 'DELETE'),
   parser: (signal: AbortSignal) => request<PricingParserSetting>('/settings/pricing-parser', { signal }),
   updateParser: (input: PricingParserSetting) => write<PricingParserSetting>('/settings/pricing-parser', 'PUT', input),
+  miningUniverses: (signal: AbortSignal) => request<MiningUniverse[]>('/mining/universes', { signal }),
   miningSettings: (signal: AbortSignal) => request<MiningSettings>('/settings/mining', { signal }),
   updateMiningSettings: (input: MiningSettingsInput) => write<MiningSettings>('/settings/mining', 'PUT', input),
   siteSettings: (signal: AbortSignal) => request<SiteSettings>('/settings/site', { signal }),

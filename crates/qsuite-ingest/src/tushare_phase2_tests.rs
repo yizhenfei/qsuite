@@ -751,3 +751,84 @@ fn fund_share_fetch_allows_only_unpublished_tail_and_keeps_it_refreshable() {
             .is_some()
     );
 }
+
+#[test]
+fn index_weight_keeps_members_across_pages_and_refreshes_partial_years() {
+    let mut data = Fixture::new(&["2005-01-31", "2005-02-28", "2006-01-04"]);
+    let mut securities = data.store.read_security_info().unwrap();
+    securities.push(
+        SecurityInfo::stock(
+            "600001.SH".parse().unwrap(),
+            Board::Main,
+            "B",
+            CALENDAR_START_DATE,
+            None,
+        )
+        .unwrap(),
+    );
+    data.store.publish_security_info(&securities).unwrap();
+    let options = FetchOptions {
+        cutoff: date("2005-01-31"),
+        force: false,
+        allow_coverage_lag: false,
+    };
+    let mut partial = client(|_: &Value| Ok(reply(200, page(&[], json!([]), None))));
+    index_weight::fetch(&mut partial, &data.cache, options, |_| {}).unwrap();
+
+    let mut full = client(|request: &Value| {
+        let params = &request["params"];
+        let fields = &["index_code", "con_code", "trade_date", "weight"];
+        let rows = if params["index_code"] == "000852.SH" && params["end_date"] == "20051231" {
+            match params["offset"].as_u64().unwrap() {
+                0 => json!([["000852.SH", "600000.SH", "20050131", "60"]]),
+                1 => json!([
+                    ["000852.SH", "600001.SH", "20050131", "40"],
+                    ["000852.SH", "600000.SH", "20050228", "100"]
+                ]),
+                3 => json!([]),
+                _ => panic!("unexpected offset"),
+            }
+        } else {
+            json!([])
+        };
+        Ok(reply(200, page(fields, rows, None)))
+    });
+    let cutoff = date("2006-01-04");
+    index_weight::fetch(
+        &mut full,
+        &data.cache,
+        FetchOptions { cutoff, ..options },
+        |_| {},
+    )
+    .unwrap();
+    index_weight::build(&data.store, cutoff, &mut data.audit).unwrap();
+    let rows = data.store.read_index_weight().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.trade_date, r.security_id.to_string()))
+            .collect::<Vec<_>>(),
+        [
+            (date("2005-01-31"), "600000.SH".into()),
+            (date("2005-01-31"), "600001.SH".into()),
+            (date("2005-02-28"), "600000.SH".into()),
+        ]
+    );
+}
+
+#[test]
+fn rebuilding_weights_from_partial_cache_keeps_published_months() {
+    let mut data = Fixture::new(&["2024-01-31", "2024-02-29"]);
+    let fields = ["index_code", "con_code", "trade_date", "weight"];
+    for day in ["20240131", "20240229"] {
+        data.seed(
+            "index_weight/000852_SH/2024",
+            &fields,
+            json!([["000852.SH", "600000.SH", day, "0.10"]]),
+        );
+        index_weight::build(&data.store, date("2024-02-29"), &mut data.audit).unwrap();
+    }
+    let rows = data.store.verify_index_weight().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].trade_date, date("2024-01-31"));
+    assert_eq!(rows[1].trade_date, date("2024-02-29"));
+}

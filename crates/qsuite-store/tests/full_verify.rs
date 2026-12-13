@@ -8,7 +8,7 @@ fn full_snapshot_invariants() {
         let result = fixture::snapshot(dir.path(), case).verify_all();
         if case == "healthy" {
             let report = result.unwrap();
-            assert_eq!(report.tables.len(), 7);
+            assert_eq!(report.tables.len(), 8);
             assert!(report.issues.is_empty());
         } else {
             let message = result.unwrap_err().to_string();
@@ -517,4 +517,77 @@ fn exchange_reference_price_reset_in_snapshot_verification() {
     assert_eq!(issues.len(), 1, "{issues:?}");
     assert_eq!(issues[0].table, "corporate_action");
     assert_eq!(issues[0].rule, "parquet");
+}
+
+#[test]
+fn snapshot_derives_from_retained_weights_and_verifies_actual_coverage() {
+    use qsuite_core::{Decimal, IndexWeight, SecurityInfo};
+    use qsuite_store::{SnapshotTables, hash_and_size_file, write_index_info_parquet};
+    let dir = tempfile::tempdir().unwrap();
+    let store = fixture::snapshot(dir.path(), "healthy");
+    let calendar = store.read_trading_calendar().unwrap();
+    let mut securities = store.read_security_info().unwrap();
+    let index_id = "399006.SZ".parse().unwrap();
+    let start = "1996-11-29".parse().unwrap();
+    let mut dates = calendar.dates().to_vec();
+    dates.insert(1, start);
+    let calendar = qsuite_core::TradingCalendar::new(dates).unwrap();
+    store.publish_trading_calendar(&calendar).unwrap();
+    let prior = store
+        .publish_index_weight(&[IndexWeight {
+            index_id,
+            security_id: "600000.SH".parse().unwrap(),
+            trade_date: start,
+            weight: Decimal::ONE,
+        }])
+        .unwrap();
+    assert_eq!(store.read_index_info().unwrap().len(), 1);
+    securities.push(SecurityInfo::index(index_id, "index", start, None).unwrap());
+    securities.sort_by_key(|s| s.security_id);
+    let mut manifest = store
+        .publish_snapshot(
+            &prior,
+            SnapshotTables {
+                calendar: &calendar,
+                securities: &securities,
+                index: None,
+                industry: Some(&store.read_security_industry().unwrap()),
+                actions: &store.read_corporate_action().unwrap(),
+                bars_by_year: &[(1996, store.read_daily_bar_year(1996).unwrap())].into(),
+            },
+            true,
+        )
+        .unwrap();
+    store.verify_all().unwrap();
+    assert_eq!(
+        manifest.tables.index_daily_bar,
+        prior.tables.index_daily_bar
+    );
+    assert_eq!(store.read_index_constituent().unwrap().len(), 2);
+    let mut info = store.read_index_info().unwrap();
+    let row = info.iter_mut().find(|r| r.index_id == index_id).unwrap();
+    assert_eq!(row.daily_source, "tushare");
+    assert_eq!(row.constituent_source, "monthly_weight");
+    assert_eq!((row.daily_start, row.daily_end), (None, None));
+    assert_eq!(row.constituent_start, Some(calendar.dates()[2]));
+    row.constituent_start = Some(start);
+    let entry = manifest.tables.index_info.as_mut().unwrap();
+    let path = dir.path().join(&entry.path);
+    write_index_info_parquet(&path, &info).unwrap();
+    (entry.byte_size, entry.sha256) = hash_and_size_file(&path).unwrap();
+    std::fs::write(
+        store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let report = store.verify_all_report().unwrap();
+    assert_eq!(report.issues.len(), 1);
+    assert_eq!(report.issues[0].table, "index_info");
+    manifest.tables.index_info = None;
+    std::fs::write(
+        store.manifest_path(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    store.verify_all().unwrap();
 }

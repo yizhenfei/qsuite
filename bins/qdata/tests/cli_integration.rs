@@ -312,7 +312,7 @@ fn offline_security_cli_fetch_build_verify_status_and_sync() {
     }
     let verification = run(&["verify", "--only", "security"]);
     assert!(
-        verification.contains("security ok (rows=8)"),
+        verification.contains("security ok (rows=9)"),
         "{verification}"
     );
     assert!(run(&["status"]).contains("security_info: path="));
@@ -388,6 +388,9 @@ impl HttpTransport for AllSources {
         })
     }
 }
+#[path = "support/index_daily.rs"]
+mod index_daily;
+
 #[test]
 fn offline_index_cli_fetch_build_verify_status_and_sync() {
     let tmp = tempdir().unwrap();
@@ -439,11 +442,43 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
         if stage != "verify" {
             args.extend(["--until", until]);
         }
-        assert!(run(&args).contains("bars=20, constituents=5"));
+        let output = run(&args);
+        assert!(output.contains("bars=20, constituents=7"), "{output}");
     }
     assert_eq!(calls.get(), 3);
     let status = run(&["status"]);
-    assert!(status.contains("index_daily_bar:") && status.contains("index_constituent:"));
+    assert!(
+        status.contains("index_daily_bar:")
+            && status.contains("index_constituent:")
+            && status.contains("index_info:")
+    );
+    let store = DataStore::new(tmp.path().join("market"));
+    let cache = qsuite_ingest::RawCache::new(store.raw_dir());
+    index_daily::seed(&cache, date(until), &index::BAR_DATES);
+    assert!(
+        run(&["build", "--only", "index", "--until", until]).contains("bars=23, constituents=7")
+    );
+    let bars = store.read_index_daily_bar().unwrap();
+    let added: Vec<_> = bars
+        .iter()
+        .filter(|b| matches!(b.index_id.code(), "399006" | "000688"))
+        .collect();
+    assert_eq!(added.len(), 3);
+    for bar in added {
+        assert_eq!(bar.volume, 12345);
+        assert_eq!(bar.amount, "98765432123.4567".parse().unwrap());
+        assert_eq!(bar.pre_close, 100.into());
+        assert_eq!(bar.close, "100.1234".parse().unwrap());
+    }
+    fs::rename(
+        cache.root().join("tushare/index_daily"),
+        tmp.path().join("saved"),
+    )
+    .unwrap();
+    assert!(run(&["sync", "--only", "index", "--until", until]).contains("bars=23,"));
+    assert!(run(&["verify", "--only", "index"]).contains("bars=23,"));
+    assert_eq!(store.read_index_daily_bar().unwrap(), bars);
+    assert_eq!(calls.get(), 3);
 }
 
 #[path = "../../../crates/qsuite-ingest/tests/support/industry.rs"]

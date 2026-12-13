@@ -108,6 +108,29 @@ pub fn build(
             Ok(())
         })?;
     }
+    if manifest.tables.index_weight.is_some() {
+        let previous = store.read_index_weight()?;
+        let mut counts = BTreeMap::<_, usize>::new();
+        for &(index, date, _) in weights.keys() {
+            *counts.entry((index, date)).or_default() += 1;
+        }
+        for snapshot in
+            previous.chunk_by(|a, b| (a.index_id, a.trade_date) == (b.index_id, b.trade_date))
+        {
+            let key = (snapshot[0].index_id, snapshot[0].trade_date);
+            if counts.get(&key).copied().unwrap_or_default() < snapshot.len() {
+                if counts.contains_key(&key) {
+                    return Err(IngestError::Parse {
+                        source: API.into(),
+                        detail: format!("incomplete replacement snapshot for {} {}", key.0, key.1),
+                    });
+                }
+                for row in snapshot {
+                    weights.insert((row.index_id, row.trade_date, row.security_id), row.clone());
+                }
+            }
+        }
+    }
     let weights: Vec<_> = weights.into_values().collect();
     DataStore::stage_index_weight(&mut session, &mut manifest, &calendar, &refs, &weights)?;
     manifest.generated_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();

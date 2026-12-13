@@ -9,7 +9,7 @@ use parquet::{
     basic::Compression,
 };
 use qsuite_core::index_registry::{
-    CSI300_INDEX_ID, broad_index_spec, has_index_constituent_sources,
+    CSI300_INDEX_ID, IndexDailySource, broad_index_spec, has_index_constituent_sources,
 };
 use qsuite_core::*;
 use serde::Serialize;
@@ -298,16 +298,17 @@ impl DataStore {
                 );
             }
         }
-        let phase2 = inspect_phase2(root, t, daily_refs, latest, options);
+        let (phase2, weights) = inspect_phase2(root, t, daily_refs, latest, options);
         report.tables.extend(phase2.tables);
         report.issues.extend(phase2.issues);
 
         let index_required = t.index_daily_bar.is_some()
-            || t.index_constituent.is_some()
-            || securities
-                .iter()
-                .flatten()
-                .any(|s| s.security_type == SecurityType::Index && s.list_date <= latest);
+            || securities.iter().flatten().any(|s| {
+                s.security_type == SecurityType::Index
+                    && s.list_date <= latest
+                    && broad_index_spec(s.security_id)
+                        .is_none_or(|spec| spec.daily_source != IndexDailySource::Tushare)
+            });
         let bars = report.read(
             root,
             "index_daily_bar",
@@ -339,6 +340,34 @@ impl DataStore {
             Vec::len,
         );
         if let (Some(c), Some(s)) = (&cal, &securities) {
+            if let Some(entry) = &t.index_info
+                && let Some(info) = report.read(
+                    root,
+                    INDEX_INFO_TABLE_STEM,
+                    Some(entry),
+                    false,
+                    read_index_info_parquet,
+                    Vec::len,
+                )
+            {
+                let actual = members.as_deref().unwrap_or_default();
+                if info != index_metadata(s, bars.as_deref().unwrap_or_default(), actual) {
+                    report.issue(
+                        INDEX_INFO_TABLE_STEM,
+                        "coverage",
+                        "references",
+                        "metadata differs from snapshot",
+                    );
+                }
+                if derive_members(c, s, actual, &weights) != actual {
+                    report.issue(
+                        INDEX_CONSTITUENT_TABLE_STEM,
+                        "derived",
+                        "references",
+                        "derived intervals differ from snapshot",
+                    );
+                }
+            }
             if let Some(rows) = bars {
                 report.check(
                     "index_daily_bar",
@@ -353,18 +382,6 @@ impl DataStore {
                     "references",
                     validate_index_constituents_against_refs(&rows, c, s),
                 );
-                for r in rows {
-                    if let Some(end) = r.out_date
-                        && !c.contains(end)
-                    {
-                        report.issue(
-                            "index_constituent",
-                            format_args!("{} {} {end}", r.index_id, r.security_id),
-                            "out_date",
-                            "outside trading calendar",
-                        );
-                    }
-                }
             }
             if let Some(rows) = &actions {
                 report.check(
@@ -406,7 +423,7 @@ pub(crate) fn inspect_phase2(
     refs: Option<(&TradingCalendar, &SecurityReferences)>,
     latest: TradeDate,
     options: VerifyOptions,
-) -> VerifyReport {
+) -> (VerifyReport, Vec<IndexWeight>) {
     let mut report = VerifyReport {
         latest_trade_date: latest,
         tables: vec![],
@@ -414,7 +431,8 @@ pub(crate) fn inspect_phase2(
     };
     verify_phase2_table::<Forecast>(root, tables.forecast.as_ref(), refs, &mut report);
     verify_phase2_table::<Express>(root, tables.express.as_ref(), refs, &mut report);
-    verify_phase2_table::<IndexWeight>(root, tables.index_weight.as_ref(), refs, &mut report);
+    let weights =
+        verify_phase2_table::<IndexWeight>(root, tables.index_weight.as_ref(), refs, &mut report);
     verify_phase2_table::<ShareFloat>(root, tables.share_float.as_ref(), refs, &mut report);
     verify_phase2_table::<HolderTrade>(root, tables.holder_trade.as_ref(), refs, &mut report);
     verify_phase2_table::<Repurchase>(root, tables.repurchase.as_ref(), refs, &mut report);
@@ -425,7 +443,7 @@ pub(crate) fn inspect_phase2(
     if let Some(table) = &tables.fund_share {
         verify_partitioned_dataset::<FundShare>(root, table, refs, options, &mut report);
     }
-    report
+    (report, weights)
 }
 
 fn verify_phase2_table<T: Phase2Table>(
@@ -433,18 +451,19 @@ fn verify_phase2_table<T: Phase2Table>(
     entry: Option<&TableEntry>,
     refs: Option<(&TradingCalendar, &SecurityReferences)>,
     report: &mut VerifyReport,
-) {
+) -> Vec<T> {
     let Some(entry) = entry else {
-        return;
+        return Vec::new();
     };
     let rows = report.read(root, T::NAME, Some(entry), false, T::read, Vec::len);
-    if let (Some(rows), Some((calendar, securities))) = (rows, refs) {
+    if let (Some(rows), Some((calendar, securities))) = (&rows, refs) {
         report.check(
             T::NAME,
             "references",
-            T::validate_refs(&rows, calendar, securities, report.latest_trade_date),
+            T::validate_refs(rows, calendar, securities, report.latest_trade_date),
         );
     }
+    rows.unwrap_or_default()
 }
 
 fn verify_partitioned_dataset<T: PartitionedDataset>(

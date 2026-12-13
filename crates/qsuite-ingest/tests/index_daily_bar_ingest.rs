@@ -116,14 +116,28 @@ fn broad_index_registry_matches_listings_and_sources() {
             "中证800",
             "2007-01-15",
             CsIndex,
-            IndexConstituentSource::None,
+            IndexConstituentSource::Union,
         ),
         (
             "000852.SH",
             "中证1000",
             "2014-10-17",
             CsIndex,
-            IndexConstituentSource::None,
+            IndexConstituentSource::MonthlyWeight,
+        ),
+        (
+            "399006.SZ",
+            "创业板指",
+            "2010-06-01",
+            IndexDailySource::Tushare,
+            IndexConstituentSource::MonthlyWeight,
+        ),
+        (
+            "000688.SH",
+            "科创50",
+            "2020-07-23",
+            IndexDailySource::Tushare,
+            IndexConstituentSource::MonthlyWeight,
         ),
     ];
     assert_eq!(BROAD_INDICES.len(), expected.len());

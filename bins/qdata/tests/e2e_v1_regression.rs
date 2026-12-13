@@ -10,6 +10,8 @@ mod security;
 use security::xlsx;
 #[path = "../../../crates/qsuite-ingest/tests/support/index.rs"]
 mod index;
+#[path = "support/index_daily.rs"]
+mod index_daily;
 #[path = "../../../crates/qsuite-ingest/tests/support/industry.rs"]
 mod industry;
 #[path = "../../../crates/qsuite-ingest/tests/support/market.rs"]
@@ -92,6 +94,11 @@ fn offline_v1_lifecycle() {
             "自2025年8月25日起进入退市整理期".as_bytes(),
         )
         .unwrap();
+    index_daily::seed(
+        &RawCache::new(store.raw_dir()),
+        date("2026-12-31"),
+        sources::DAYS,
+    );
     run(&["build", "--until", "2026-12-31", "--patch-dir", patch_dir]);
     run(&["verify"]);
     let status = run(&["status"]);
@@ -277,10 +284,16 @@ fn offline_v1_lifecycle() {
             .filter(|b| b.index_id == spec.security_id())
             .map(|b| (b.trade_date, b.close))
             .collect();
+        assert!(secs.iter().any(|s| s.security_id == spec.security_id()));
+        let close = if spec.daily_source == qsuite_ingest::IndexDailySource::Tushare {
+            n("100.1234")
+        } else {
+            100.into()
+        };
         let expected: Vec<_> = sources::DAYS
             .iter()
             .filter(|&&d| d >= spec.list_date && d <= "2026-12-31")
-            .map(|d| (date(d), 100.into()))
+            .map(|d| (date(d), close))
             .collect();
         assert_eq!(actual, expected);
     }
@@ -289,7 +302,7 @@ fn offline_v1_lifecycle() {
         members.iter().map(|row| row.index_id.to_string()).collect();
     assert_eq!(
         indices,
-        ["000016.SH", "000300.SH", "000905.SH"]
+        ["000016.SH", "000300.SH", "000905.SH", "000906.SH"]
             .map(String::from)
             .into()
     );
@@ -348,7 +361,21 @@ fn offline_v1_lifecycle() {
         .is_err()
     );
     assert_eq!(store.read_manifest().unwrap(), before);
+    std::fs::rename(
+        store.raw_dir().join("tushare/index_daily"),
+        tmp.path().join("saved"),
+    )
+    .unwrap();
     run(&["sync", "--until", "2027-01-04", "--patch-dir", patch_dir]);
+    let added = |rows: Vec<IndexDailyBar>| {
+        rows.into_iter()
+            .filter(|b| matches!(b.index_id.code(), "399006" | "000688"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        added(store.read_index_daily_bar().unwrap()),
+        added(index_bars)
+    );
     let after = store.read_manifest().unwrap();
     assert_eq!(after.latest_trade_date, "2027-01-04");
     let action = store

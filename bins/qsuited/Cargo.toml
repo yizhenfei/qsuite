@@ -15,6 +15,7 @@ axum.workspace = true
 clap.workspace = true
 chrono.workspace = true
 qsuite-backtest-store.workspace = true
+qsuite-core.workspace = true
 qsuite-factor-store.workspace = true
 qsuite-jobs.workspace = true
 qsuite-pricing.workspace = true
@@ -33,7 +34,6 @@ tracing-subscriber = "0.3"
 
 [dev-dependencies]
 qsuite-llm.workspace = true
-qsuite-core.workspace = true
 
 [lints]
 workspace = true

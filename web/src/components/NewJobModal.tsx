@@ -1,3 +1,4 @@
+import { parse } from 'smol-toml';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
@@ -21,6 +22,7 @@ export default function NewJobModal({
 }) {
   const settings = useQuery(loadMiningSettings);
   const providers = useQuery(api.providers);
+  const universes = useQuery(api.miningUniverses);
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
   const [chosenModel, setChosenModel] = useState<number>();
@@ -48,6 +50,7 @@ export default function NewJobModal({
   const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
   const defaults = jobDefaults(config, selectedModel);
   const form = { ...defaults, ...overrides };
+  const available = universes.data?.some(item => item.id === form.universe);
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
   const usdModel = currency ? isUsd(currency) : false;
@@ -117,6 +120,12 @@ export default function NewJobModal({
 
     setBusy(true);
     try {
+      const evaluation = parse(configToml, { integersAsBigInt: true, unsafeKeyBehaviour: 'throw' }).eval;
+      const universe = evaluation && typeof evaluation === 'object' && 'universe' in evaluation
+        ? evaluation.universe : config.eval.universe;
+      if (!universes.data?.some(item => item.id === universe)) {
+        return setError('股票池当前不可用，请重新选择');
+      }
       const maxCostInModelCurrency = maxCost.trim()
         ? (usdModel ? cnyToUsd(maxCost.trim(), usdToCny, 4) : maxCost.trim())
         : undefined;
@@ -195,7 +204,9 @@ export default function NewJobModal({
             </label>
           </div>
 
+          <ErrorText message={universes.error} retry={universes.retry} />
           <MiningConfigBody
+            universes={universes.data}
             mode={mode}
             onModeChange={switchMode}
             form={form}
@@ -213,7 +224,7 @@ export default function NewJobModal({
         </div>
         <footer className="dialog-footer">
           <button type="button" className="button muted" onClick={onClose} disabled={busy}>取消</button>
-          <button type="submit" className="button primary" disabled={busy || !selectedModel}>{busy ? '提交中…' : '提交入队'}</button>
+          <button type="submit" className="button primary" disabled={busy || !selectedModel || !universes.data || (mode === 'ui' && !available)}>{busy ? '提交中…' : '提交入队'}</button>
         </footer>
       </form>
     </Dialog>

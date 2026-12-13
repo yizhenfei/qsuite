@@ -1,3 +1,4 @@
+import { UniverseSelect } from './UniverseSelect';
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
@@ -8,6 +9,7 @@ import type { Notify } from './ui';
 
 export default function MiningSettingsCard({ notify }: { notify: Notify }) {
   const query = useQuery(loadMiningSettings);
+  const universes = useQuery(api.miningUniverses);
   const [minutes, setMinutes] = useState<string>();
   const [base, setBase] = useState<MiningConfig>();
   const [edits, setEdits] = useState<Edits>({});
@@ -99,6 +101,7 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
         <h2>因子挖矿默认配置</h2>
         <span className="muted">仅用于新建任务，任务参数优先于模型默认值，模型默认值优先于全站配置</span>
       </div>
+      <ErrorText message={universes.error} retry={universes.retry} />
       <ErrorText message={query.error} retry={query.retry} />
       {query.loading && <span className="muted">正在加载挖矿默认配置…</span>}
       {config && <fieldset disabled={busy} className="form-stack">
@@ -131,7 +134,9 @@ export default function MiningSettingsCard({ notify }: { notify: Notify }) {
                 );
                 return (
                   <label key={key} title={path}>{label}
-                    {options ? (
+                    {path === 'eval.universe' ? (
+                      <UniverseSelect options={universes.data} value={String(value)} onChange={next => change(path, next)} />
+                    ) : options ? (
                       <select value={String(value)} onChange={event => change(path, event.target.value)}>
                         {optional && <option value="">未指定</option>}
                         {value && !Object.hasOwn(options, String(value)) && <option>{String(value)}</option>}

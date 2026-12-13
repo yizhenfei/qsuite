@@ -526,9 +526,25 @@ impl JobManager {
         defaults.fill_missing(&mut config)?;
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
-        qsuite_llm::MineConfig::deserialize_toml(&snapshot)
-            .and_then(|config| config.validate_parameters())
+        let parameters = qsuite_llm::MineConfig::deserialize_toml(&snapshot)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        parameters
+            .validate_parameters()
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        if let Ok(index) = parameters.eval.universe.parse::<qsuite_core::SecurityId>() {
+            let available = match self.inner.market_data.read_index_info() {
+                Ok(rows) => rows
+                    .iter()
+                    .any(|row| row.index_id == index && row.universe_start().is_some()),
+                Err(qsuite_store::StoreError::ManifestNotFound(_)) => false,
+                Err(e) => return Err(JobsError::External(e.to_string())),
+            };
+            if !available {
+                return Err(JobsError::Invalid(format!(
+                    "股票池 {index} 当前不可用，请重新选择"
+                )));
+            }
+        }
         let effort = config["llm"].as_table().and_then(reasoning_effort);
         let job = self
             .store()

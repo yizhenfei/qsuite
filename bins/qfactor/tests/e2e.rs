@@ -477,6 +477,7 @@ fn capabilities_json_with_data_store() {
             "security_industry": true,
             "share_capital": false,
             "corporate_action": true,
+            "index_info": true,
             "index_daily_bar": true,
             "index_constituent": true,
             "daily_bar_years": [2023, 2024],

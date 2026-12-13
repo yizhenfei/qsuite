@@ -331,6 +331,7 @@ function JobConfigTab({
   onSaved: (updated: Job) => void;
 }) {
   const providers = useQuery(api.providers);
+  const universes = useQuery(api.miningUniverses);
   const models = useQuery(api.models);
   const selectedModel = models.data?.find((item) => item.id === job.model_id);
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
@@ -506,10 +507,12 @@ function JobConfigTab({
 
       <ErrorText message={error} />
 
+      <ErrorText message={universes.error} retry={universes.retry} />
       {configLoading && configToml === undefined ? (
         <div className="surface"><Empty>正在加载任务配置…</Empty></div>
       ) : (
         <MiningConfigBody
+          universes={universes.data}
           mode={mode}
           onModeChange={setMode}
           form={parsedForm}

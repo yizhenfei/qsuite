@@ -29,7 +29,7 @@ fn binary_verifies_snapshots_and_audits_failures() {
         let report: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
         assert!(report["issues"].is_array());
         if case == "healthy" {
-            assert_eq!(report["tables"].as_array().unwrap().len(), 7);
+            assert_eq!(report["tables"].as_array().unwrap().len(), 8);
         }
         assert!(
             output.to_lowercase().contains(&expected.to_lowercase()),
@@ -82,7 +82,7 @@ fn read_only_market_can_be_read_without_audit_or_mutation() {
     let verify = run(&["verify"]);
     let report: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
     assert!(verify.status.success(), "{report}");
-    assert_eq!(report["tables"].as_array().unwrap().len(), 7);
+    assert_eq!(report["tables"].as_array().unwrap().len(), 8);
 
     for args in [
         &["gc"][..],

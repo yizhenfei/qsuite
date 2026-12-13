@@ -24,6 +24,7 @@ use crate::error::StoreError;
 use crate::etf_nav::*;
 use crate::financial::*;
 use crate::index::*;
+use crate::index_info::*;
 use crate::industry::*;
 use crate::manifest::{
     CURRENT_SCHEMA_VERSION, Manifest, ManifestTables, PartitionedTableManifest, TableEntry,
@@ -413,6 +414,11 @@ impl DataStore {
             let existing = self.read_manifest()?;
             if existing.tables.has_other_tables_besides_calendar()
                 && calendar.last() != existing.latest_trade_date()?
+                && !(existing.tables.index_weight.is_some()
+                    && !existing.tables.has_non_index_dependencies()
+                    && calendar
+                        .dates()
+                        .starts_with(self.read_calendar_from_manifest(&existing)?.dates()))
             {
                 return Err(StoreError::InvariantViolation(
                     "cannot advance latest_trade_date via calendar-only publish while downstream tables exist".into(),
@@ -575,6 +581,7 @@ impl DataStore {
             validate_financial_refs(&rows, &securities, calendar.last())?;
         }
         crate::verify::inspect_phase2(self.root(), tables, refs, calendar.last(), options)
+            .0
             .into_checked()?;
         Ok(())
     }
@@ -929,14 +936,85 @@ impl DataStore {
         stage_constituents
     );
 
+    pub fn read_index_info(&self) -> Result<Vec<IndexInfo>, StoreError> {
+        let manifest = self.read_manifest()?;
+        let t = &manifest.tables;
+        if let Some(entry) = &t.index_info {
+            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            return read_index_info_parquet(&self.root.join(&entry.path));
+        }
+        let securities = self.read_security_from_manifest(&manifest)?;
+        let path = |entry: &TableEntry| {
+            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            Ok::<_, StoreError>(self.root.join(&entry.path))
+        };
+        let bars = t
+            .index_daily_bar
+            .as_ref()
+            .map(|e| read_index_daily_bar_parquet(&path(e)?))
+            .transpose()?
+            .unwrap_or_default();
+        let members = t
+            .index_constituent
+            .as_ref()
+            .map(|e| read_index_constituent_parquet(&path(e)?))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(index_metadata(&securities, &bars, &members))
+    }
+
     pub fn publish_index_tables(
         &self,
         bars: &[IndexDailyBar],
         constituents: &[IndexConstituent],
     ) -> Result<Manifest, StoreError> {
+        self.publish_index_snapshot(None, &[], bars, constituents)
+    }
+
+    pub fn publish_index_snapshot(
+        &self,
+        previous: Option<&Manifest>,
+        listings: &[SecurityInfo],
+        bars: &[IndexDailyBar],
+        constituents: &[IndexConstituent],
+    ) -> Result<Manifest, StoreError> {
         self.publish_with_refs(|session, manifest, calendar, securities| {
-            Self::stage_bars(session, manifest, calendar, securities, bars)?;
-            Self::stage_constituents(session, manifest, calendar, securities, constituents)
+            if previous.is_some_and(|previous| previous != manifest) {
+                return Err(StoreError::InvariantViolation(
+                    "snapshot changed during index build".into(),
+                ));
+            }
+            let mut expanded;
+            let securities = if listings.is_empty() {
+                securities
+            } else {
+                if listings
+                    .iter()
+                    .any(|s| s.security_type != qsuite_core::SecurityType::Index)
+                {
+                    return Err(StoreError::InvariantViolation(
+                        "expected index listings".into(),
+                    ));
+                }
+                expanded = securities.to_vec();
+                expanded.extend_from_slice(listings);
+                expanded.sort_by_key(|s| s.security_id);
+                validate_security_info_table(&expanded)?;
+                manifest.tables.security_info = Some(session.stage_file(
+                    DATA_DIR,
+                    SECURITY_INFO_TABLE_STEM,
+                    expanded.len() as u64,
+                    |path| write_security_info_parquet(path, &expanded),
+                )?);
+                expanded.as_slice()
+            };
+            if !bars.is_empty() {
+                Self::stage_bars(session, manifest, calendar, securities, bars)?;
+            }
+            if !constituents.is_empty() {
+                Self::stage_constituents(session, manifest, calendar, securities, constituents)?;
+            }
+            Ok(())
         })
     }
 
@@ -1054,12 +1132,99 @@ impl<'a> PublishSession<'a> {
         self.commit_checked(manifest, |_| Ok(()))
     }
 
+    fn sync_indexes(&mut self, manifest: &mut Manifest) -> Result<(), StoreError> {
+        let t = &mut manifest.tables;
+        let (Some(cal), Some(sec)) = (&t.trading_calendar, &t.security_info) else {
+            return Ok(());
+        };
+        let staged = |entry: &TableEntry| {
+            let target = self.store.root.join(&entry.path);
+            self.staged
+                .iter()
+                .find(|(_, p, _)| *p == target)
+                .map(|(path, _, _)| path.clone())
+        };
+        if ![
+            Some(cal),
+            Some(sec),
+            t.index_daily_bar.as_ref(),
+            t.index_constituent.as_ref(),
+            t.index_weight.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|entry| staged(entry).is_some())
+        {
+            return Ok(());
+        }
+        let path = |entry: &TableEntry| {
+            if let Some(path) = staged(entry) {
+                return Ok(path);
+            }
+            verify_file_integrity(
+                &self.store.root,
+                &entry.path,
+                entry.byte_size,
+                &entry.sha256,
+            )?;
+            Ok::<_, StoreError>(self.store.root.join(&entry.path))
+        };
+        let securities = read_security_info_parquet(&path(sec)?)?;
+        let calendar = read_trading_calendar_parquet(&path(cal)?)?;
+        let bars = t
+            .index_daily_bar
+            .as_ref()
+            .map(|e| read_index_daily_bar_parquet(&path(e)?))
+            .transpose()?
+            .unwrap_or_default();
+        let members = t
+            .index_constituent
+            .as_ref()
+            .map(|e| read_index_constituent_parquet(&path(e)?))
+            .transpose()?
+            .unwrap_or_default();
+        if staged(cal).is_some() && !bars.is_empty() {
+            validate_index_daily_bars_against_refs(&bars, &calendar, &securities)?;
+        }
+        let weights = t
+            .index_weight
+            .as_ref()
+            .map(|e| read_index_weight_parquet(&path(e)?))
+            .transpose()?
+            .unwrap_or_default();
+        let derived = derive_members(&calendar, &securities, &members, &weights);
+        if derived == members && staged(cal).is_some() && !members.is_empty() {
+            validate_index_constituents_against_refs(&members, &calendar, &securities)?;
+        }
+        if derived != members {
+            if let Some(old) = t.index_constituent.take() {
+                self.staged
+                    .retain(|(_, target, _)| *target != self.store.root.join(&old.path));
+            }
+            if !derived.is_empty() {
+                DataStore::stage_constituents(self, manifest, &calendar, &securities, &derived)?;
+            }
+        }
+        let info = index_metadata(&securities, &bars, &derived);
+        manifest.tables.index_info = if info.is_empty() {
+            None
+        } else {
+            Some(
+                self.stage_file(DATA_DIR, INDEX_INFO_TABLE_STEM, info.len() as u64, |p| {
+                    write_index_info_parquet(p, &info)
+                })?,
+            )
+        };
+        Ok(())
+    }
+
     fn commit_checked(
         mut self,
-        manifest: Manifest,
+        mut manifest: Manifest,
         validate: impl FnOnce(&Manifest) -> Result<(), StoreError>,
     ) -> Result<Manifest, StoreError> {
         manifest.validate_header()?;
+        self.sync_indexes(&mut manifest)?;
         for (staged_path, target_path, sha256) in &self.staged {
             if let Some(parent) = target_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -1479,11 +1644,11 @@ impl DataStore {
             self.validate_retained_etf_nav(&manifest, calendar, securities)?;
         }
         if let Some((bars, members)) = rows.index {
-            on_stage(&format!("index_daily_bar (rows={})", bars.len()));
-            Self::stage_bars(&mut session, &mut manifest, calendar, securities, bars)?;
-            if members.is_empty() {
-                manifest.tables.index_constituent = None;
-            } else {
+            if !bars.is_empty() {
+                on_stage(&format!("index_daily_bar (rows={})", bars.len()));
+                Self::stage_bars(&mut session, &mut manifest, calendar, securities, bars)?;
+            }
+            if !members.is_empty() {
                 on_stage(&format!("index_constituent (rows={})", members.len()));
                 Self::stage_constituents(
                     &mut session,
@@ -1493,9 +1658,6 @@ impl DataStore {
                     members,
                 )?;
             }
-        } else {
-            manifest.tables.index_daily_bar = None;
-            manifest.tables.index_constituent = None;
         }
         on_stage(&format!("corporate_action (rows={})", rows.actions.len()));
         Self::stage_actions(

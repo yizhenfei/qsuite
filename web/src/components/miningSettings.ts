@@ -35,9 +35,7 @@ export const sections: { name: string; title: string; fields: Field[] }[] = [
   { name: 'eval', title: '评测范围与组合', fields: [
     { key: 'start_date', label: '开始日期', kind: 'date' },
     { key: 'end_date', label: '结束日期（留空至最新）', kind: 'date', optional: true },
-    { key: 'universe', label: '股票池', kind: 'select', options: {
-      'all-stock': '全市场 A 股', '000905.SH': '中证 500', '000300.SH': '沪深 300', '000016.SH': '上证 50', 'all-etf': '场内 ETF',
-    } },
+    { key: 'universe', label: '股票池', kind: 'select' },
     { key: 'neutralize', label: '中性化方式', kind: 'select', options: {
       sector: '一级行业', industry: '细分行业', market: '全市场', none: '不中性化',
     } },
