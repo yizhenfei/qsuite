@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
+import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySegment } from '../api/types';
+import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySeedInput, StudySeedReport, StudySegment } from '../api/types';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
@@ -19,10 +20,24 @@ function range(segment: StudySegment) {
   return `${segment.start_date} ~ ${segment.end_date ?? '最新'}`;
 }
 
-function Overview({ study, onVoid }: { study: StudyRecord; onVoid: () => void }) {
+function Overview({ detail, canSeed, onSeed, onVoid }: {
+  detail: StudyDetail;
+  canSeed: boolean;
+  onSeed: () => void;
+  onVoid: () => void;
+}) {
+  const { study } = detail;
   const fields = [['股票池', study.universe], ['基准指数', study.benchmark],
     ['行业中性化', study.neutralize], ['成交价口径', study.exec_price]];
   return <section className="view" aria-label="概览">
+    {canSeed && (
+      <div className="toolbar">
+        <span className="muted">
+          当前已采纳 <span className="mono">{detail.accepted_expr_count}</span> 个公式因子（共 <span className="mono">{detail.total_factor_count}</span> 项）
+        </span>
+        <button type="button" className="button primary" onClick={onSeed}>导入存量种子</button>
+      </div>
+    )}
     <div className="factor-grid">
       {fields.map(([label, value]) => <dl className="surface factor-card" key={label}>
         <dt className="muted">{label}</dt><dd className="mono">{value}</dd>
@@ -89,6 +104,107 @@ function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess 
   </Dialog>;
 }
 
+function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
+  study: StudyRecord;
+  segment: StudySegment;
+  onClose: () => void;
+  onSuccess: (report: StudySeedReport) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const [maxCorr, setMaxCorr] = useState('0.70');
+  const [minFitness, setMinFitness] = useState('1.0');
+  const [minRankIc, setMinRankIc] = useState('0.02');
+  const [minAutocorr, setMinAutocorr] = useState('');
+  const [autoFlipSign, setAutoFlipSign] = useState(true);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const corr = Number(maxCorr);
+    const fitness = Number(minFitness);
+    const rankIc = Number(minRankIc);
+    if (!Number.isFinite(corr) || corr <= 0 || corr > 1) {
+      setError('相关性上限需在 (0, 1] 区间内');
+      return;
+    }
+    if (!Number.isFinite(fitness) || !Number.isFinite(rankIc) || rankIc < 0) {
+      setError('请输入有效的最低 Fitness 与最低 RankIC 阈值');
+      return;
+    }
+    let autocorr: number | null = null;
+    if (minAutocorr.trim() !== '') {
+      const parsed = Number(minAutocorr);
+      if (!Number.isFinite(parsed) || parsed < -1 || parsed > 1) {
+        setError('日秩自相关下限需在 [-1, 1] 区间内');
+        return;
+      }
+      autocorr = parsed;
+    }
+    const input: StudySeedInput = {
+      auto_curate: true,
+      max_abs_rank_corr: corr,
+      min_fitness: fitness,
+      min_rank_ic_mean: rankIc,
+      min_autocorr: autocorr,
+      auto_flip_sign: autoFlipSign,
+    };
+    setBusy(true);
+    setError(undefined);
+    try {
+      onSuccess(await api.seedStudy(study.id, input));
+    } catch (cause) {
+      setError(errorMessage(cause));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog title="导入存量种子因子" busy={busy} onClose={onClose}>
+      <form className="dialog-form" onSubmit={(event) => void submit(event)}>
+        <div className="dialog-body form-stack">
+          <p className="muted">
+            将从全局代表因子池筛选适配 <span className="mono">{study.universe}</span> 的候选种子，并在「{segment.name}」（<span className="mono">{range(segment)}</span>）内执行正交化回测准入，严禁跨越当前样本段边界。
+          </p>
+          <div className="field-grid two">
+            <label>
+              截面秩相关上限
+              <input className="mono" type="number" step="0.01" min="0.05" max="1"
+                disabled={busy} value={maxCorr} onChange={(e) => setMaxCorr(e.target.value)} />
+            </label>
+            <label>
+              最低 Fitness
+              <input className="mono" type="number" step="0.1"
+                disabled={busy} value={minFitness} onChange={(e) => setMinFitness(e.target.value)} />
+            </label>
+            <label>
+              最低 |RankIC|
+              <input className="mono" type="number" step="0.005" min="0"
+                disabled={busy} value={minRankIc} onChange={(e) => setMinRankIc(e.target.value)} />
+            </label>
+            <label>
+              日秩自相关下限（选填）
+              <input className="mono" type="number" step="0.05" min="-1" max="1" placeholder="如 0.85（控制低换手）"
+                disabled={busy} value={minAutocorr} onChange={(e) => setMinAutocorr(e.target.value)} />
+            </label>
+          </div>
+          <label className="check-label">
+            <input type="checkbox" disabled={busy} checked={autoFlipSign}
+              onChange={(e) => setAutoFlipSign(e.target.checked)} />
+            <span>反向显著信号自动翻转符号后复评导入</span>
+          </label>
+          <ErrorText message={error} />
+        </div>
+        <footer className="dialog-footer">
+          <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
+          <button type="submit" className="button primary" disabled={busy}>
+            {busy ? '筛选回测中…' : '开始导入'}
+          </button>
+        </footer>
+      </form>
+    </Dialog>
+  );
+}
+
 interface Props {
   route: StudyRoute;
   onStudyLoaded: (name: string) => void;
@@ -106,6 +222,8 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   onFactorTabChange, status, pending, openMaintenance, notify, refreshStatus }: Props) {
   const [poll, setPoll] = useState(true);
   const [action, setAction] = useState<Action>();
+  const [seeding, setSeeding] = useState(false);
+  const [seedRevision, setSeedRevision] = useState(0);
   const [expandedPhase, setExpandedPhase] = useState<PhaseKind | null>(null);
   const read = useCallback((signal: AbortSignal) => api.study(route.studyId, signal), [route.studyId]);
   const query = useQuery(read, { interval: poll ? 5000 : undefined });
@@ -126,7 +244,10 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     const parent = phases.find((p) => p.views.length > 1 && p.views.some(([key]) => key === view));
     setExpandedPhase(parent?.kind ?? null);
   }, [view]);
-  useEffect(() => setAction(undefined), [study?.current_segment_seq, study?.status]);
+  useEffect(() => {
+    setAction(undefined);
+    setSeeding(false);
+  }, [study?.current_segment_seq, study?.status]);
 
   if (!study || !detail || !view) return query.loading ? <Empty>正在加载课题…</Empty>
     : <ErrorText message={query.error} retry={query.retry} />;
@@ -144,6 +265,17 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     onSubviewChange(resolveSubview(updated.study), { replace: true });
     notify(updated.study.status === 'voided' ? '课题已作废' : updated.study.status === 'completed'
       ? '课题已完成' : `已推进至 ${next?.name}`);
+  }
+
+  function seeded(report: StudySeedReport) {
+    setSeeding(false);
+    setSeedRevision((v) => v + 1);
+    query.retry();
+    refreshStatus();
+    notify(
+      `已导入 ${report.accepted_count} 个存量种子因子（扫描 ${report.candidates_eligible} 个候选）`,
+      report.accepted_count > 0 ? 'green' : 'muted',
+    );
   }
 
   return <div className="study-workspace">
@@ -186,15 +318,18 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     </aside>
     <div className="study-canvas view">
       <ErrorText message={query.error} retry={query.retry} />
-      {view === 'overview' ? <Overview study={study} onVoid={() => setAction('voided')} />
+      {view === 'overview' ? <Overview detail={detail} canSeed={canCreate} onSeed={() => setSeeding(true)} onVoid={() => setAction('voided')} />
         : view === 'mining-jobs' ? <JobsView study={study} jobCounts={detail.job_counts} canCreate={canCreate}
           tab={route.jobTab} onTabChange={onJobTabChange} onMutated={query.retry} status={status} pending={pending}
           openMaintenance={openMaintenance} refreshStatus={refreshStatus} notify={notify} />
         : view === 'mining-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
-          onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')} notify={notify} onMutated={query.retry} />
+          onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')} onSeed={canCreate ? () => setSeeding(true) : undefined}
+          refreshKey={seedRevision} notify={notify} onMutated={query.retry} />
         : <section className="surface"><Empty>暂未提供 Web 界面，请通过命令行工具执行（后续专项建设）</Empty></section>}
     </div>
     {action && active && <AdvanceStudyDialog detail={detail} current={current} next={next} action={action}
       onClose={() => setAction(undefined)} onSuccess={changed} />}
+    {seeding && canCreate && <SeedStudyDialog study={study} segment={current}
+      onClose={() => setSeeding(false)} onSuccess={seeded} />}
   </div>;
 }

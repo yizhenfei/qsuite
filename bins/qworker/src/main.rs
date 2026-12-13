@@ -1,7 +1,10 @@
 use clap::Parser;
+use qsuite_core::TradeDate;
 use qsuite_data_engine::SharedDataEngine;
 use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
-use qsuite_factor_store::FactorStore;
+use qsuite_factor_store::{
+    CurateOptions, CurationRunMode, FactorStore, FactorStoreError, StudySeedOptions,
+};
 use qsuite_llm::{
     CodexCliClient, LlmError, LlmProvider, MINING_CANDIDATES_JSON_SCHEMA, MineConfig,
     MineOrchestrator, MiningMemory, OpenAiCompatClient, RoundSummary,
@@ -31,12 +34,66 @@ struct Args {
     config: PathBuf,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
 enum Command {
     StartMiningWave(Wave),
+    RunCuration(CurationWave),
+    RunStudySeed(StudySeedWave),
     CancelTask { task_id: u64 },
     Drain { grace_secs: u64 },
+}
+
+fn parse_command(line: &str) -> Result<Command, (Option<u64>, String)> {
+    let value: Value = serde_json::from_str(line).map_err(|e| (None, e.to_string()))?;
+    let task_id = value.get("task_id").and_then(Value::as_u64);
+    let cmd = value
+        .get("cmd")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (task_id, "missing cmd".to_string()))?;
+    let parsed: Result<Command, serde_json::Error> = match cmd {
+        "start_mining_wave" => serde_json::from_value(value).map(Command::StartMiningWave),
+        "run_curation" => serde_json::from_value(value).map(Command::RunCuration),
+        "run_study_seed" => serde_json::from_value(value).map(Command::RunStudySeed),
+        "cancel_task" => value
+            .get("task_id")
+            .and_then(Value::as_u64)
+            .map(|task_id| Command::CancelTask { task_id })
+            .ok_or_else(|| serde::de::Error::custom("missing task_id")),
+        "drain" => value
+            .get("grace_secs")
+            .and_then(Value::as_u64)
+            .map(|grace_secs| Command::Drain { grace_secs })
+            .ok_or_else(|| serde::de::Error::custom("missing grace_secs")),
+        other => Err(serde::de::Error::custom(format!("unknown cmd {other}"))),
+    };
+    parsed.map_err(|e| (task_id, e.to_string()))
+}
+
+fn optional_date<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<TradeDate>, D::Error> {
+    Option::<String>::deserialize(d)?
+        .map(|s| s.parse().map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+#[derive(Deserialize)]
+struct CurationWave {
+    task_id: u64,
+    run_id: i64,
+    mode: CurationRunMode,
+    #[serde(default, deserialize_with = "optional_date")]
+    stock_anchor_start: Option<TradeDate>,
+    #[serde(default, deserialize_with = "optional_date")]
+    stock_anchor_end: Option<TradeDate>,
+    #[serde(default, deserialize_with = "optional_date")]
+    etf_anchor_start: Option<TradeDate>,
+    #[serde(default, deserialize_with = "optional_date")]
+    etf_anchor_end: Option<TradeDate>,
+}
+
+#[derive(Deserialize)]
+struct StudySeedWave {
+    task_id: u64,
+    study_id: i64,
+    options: StudySeedOptions,
 }
 
 fn default_protocol() -> String {
@@ -199,6 +256,70 @@ impl Worker {
         Ok(summary.stop_reason)
     }
 
+    fn factor_task(
+        &self,
+        task_id: u64,
+        run_id: Option<i64>,
+        work: impl FnOnce(&FactorStore) -> Result<Value, FactorStoreError>,
+    ) {
+        let store = FactorStore::with_config(&self.db, &self.sqlite);
+        let outcome = catch_unwind(AssertUnwindSafe(|| work(&store)));
+        let (error, kind) = match outcome {
+            Ok(Ok(progress)) => {
+                self.emit(json!({"event":"task_progress","task_id":task_id,"progress":progress}));
+                (None, None)
+            }
+            Ok(Err(err)) => {
+                let kind = match err {
+                    FactorStoreError::Conflict(_) | FactorStoreError::StudyBoundaryViolation(_) => {
+                        "conflict"
+                    }
+                    FactorStoreError::StudyNotFound(_) | FactorStoreError::NotFound(_) => {
+                        "not_found"
+                    }
+                    FactorStoreError::InvalidInput(_) | FactorStoreError::Factor(_) => "invalid",
+                    _ => "internal",
+                };
+                (Some(err.to_string()), Some(kind))
+            }
+            Err(payload) => (Some(panic_message(payload)), Some("internal")),
+        };
+        if let (Some(id), Some(message)) = (run_id, &error) {
+            let _ = store.fail_curation_run(id, message);
+        }
+        self.emit(json!({"event":"task_finished","task_id":task_id,"exit_code":i32::from(error.is_some()),"interrupted":false,"error":error,"error_kind":kind}));
+    }
+
+    fn curate(&self, wave: CurationWave) {
+        self.factor_task(wave.task_id, Some(wave.run_id), |store| {
+            let options = CurateOptions {
+                mode: wave.mode,
+                existing_run_id: Some(wave.run_id),
+                stock_anchor_start: wave.stock_anchor_start,
+                stock_anchor_end: wave.stock_anchor_end,
+                etf_anchor_start: wave.etf_anchor_start,
+                etf_anchor_end: wave.etf_anchor_end,
+                ..Default::default()
+            };
+            let mut session = self.engine.new_session().into();
+            let run = store.curate_factors(&mut session, Some(&self.pool), &options)?;
+            Ok(json!({"event":"curation_completed","run":run}))
+        });
+    }
+
+    fn seed(&self, wave: StudySeedWave) {
+        self.factor_task(wave.task_id, None, |store| {
+            let mut session = self.engine.new_session().into();
+            let report = store.seed_study(
+                Some(&wave.study_id.to_string()),
+                &mut session,
+                Some(&self.pool),
+                &wave.options,
+            )?;
+            Ok(json!({"event":"study_seed_completed","report":report}))
+        });
+    }
+
     fn execute(self: &Arc<Self>, wave: Wave, control: &Control) {
         let task_id = wave.task_id;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -215,14 +336,7 @@ impl Worker {
                 };
                 (code, None, Some(err.to_string()))
             }
-            Err(payload) => {
-                let detail = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("unknown panic");
-                (3, None, Some(format!("task panicked: {detail}")))
-            }
+            Err(payload) => (3, None, Some(panic_message(payload))),
         };
         let error = error.map(|text| {
             if wave.api_key.is_empty() {
@@ -240,6 +354,15 @@ impl Worker {
             "interrupted":interrupted, "stop_reason":stop_reason, "error":error
         }));
     }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    let detail = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic");
+    format!("task panicked: {detail}")
 }
 
 enum Input {
@@ -277,15 +400,28 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     });
     let (tx, rx) = mpsc::channel();
     let input = tx.clone();
+    let err_worker = worker.clone();
     thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
-            match serde_json::from_str(&line) {
+            match parse_command(&line) {
                 Ok(command) => {
                     if input.send(Input::Command(command)).is_err() {
                         return;
                     }
                 }
-                Err(_) => eprintln!("invalid qworker command"),
+                Err((task_id, err)) => {
+                    eprintln!("invalid qworker command: {err}");
+                    if let Some(id) = task_id {
+                        err_worker.emit(json!({
+                            "event": "task_finished",
+                            "task_id": id,
+                            "exit_code": 1,
+                            "interrupted": false,
+                            "error": format!("invalid qworker command: {err}"),
+                            "error_kind": "invalid",
+                        }));
+                    }
+                }
             }
         }
         let _ = input.send(Input::Eof);
@@ -334,8 +470,11 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     control.cancel();
                 }
             }
-            Some(Input::Command(Command::StartMiningWave(wave))) => {
-                let id = wave.task_id;
+            Some(Input::Command(
+                task @ (Command::StartMiningWave(Wave { task_id: id, .. })
+                | Command::RunCuration(CurationWave { task_id: id, .. })
+                | Command::RunStudySeed(StudySeedWave { task_id: id, .. })),
+            )) => {
                 if active.contains_key(&id) {
                     continue;
                 }
@@ -348,7 +487,12 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 let worker = worker.clone();
                 let tx = tx.clone();
                 thread::spawn(move || {
-                    worker.execute(wave, &control);
+                    match task {
+                        Command::StartMiningWave(wave) => worker.execute(wave, &control),
+                        Command::RunCuration(wave) => worker.curate(wave),
+                        Command::RunStudySeed(wave) => worker.seed(wave),
+                        _ => unreachable!(),
+                    }
                     let _ = tx.send(Input::Done(id));
                 });
             }

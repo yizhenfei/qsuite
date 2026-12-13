@@ -433,7 +433,7 @@ fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
             |r| r.get::<_, i32>(0)
         )
         .unwrap(),
-        9
+        qsuite_factor_store::CURRENT_DB_VERSION
     );
     assert!(db.prepare("SELECT 1 FROM studies s JOIN study_factors sf ON s.id=sf.study_id JOIN factors f ON f.id=sf.factor_id
        WHERE s.id=1 AND s.name='legacy_baseline' AND sf.status='accepted' AND f.id=17 AND f.canonical_hash='canonical'").unwrap().exists([]).unwrap());
@@ -500,6 +500,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 7, "factor_source_model"),
                 ("factor", 8, "factor_canonical_hashes"),
                 ("factor", 9, "research_studies"),
+                ("factor", 10, "factor_curation"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),

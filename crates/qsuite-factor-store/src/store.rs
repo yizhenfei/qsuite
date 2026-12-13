@@ -10,6 +10,7 @@ use std::{
 
 mod study;
 use study::{load_study, require_phase};
+mod curation;
 mod eval;
 mod fingerprint;
 mod lgbm;
@@ -77,6 +78,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "research_studies",
         sql: include_str!("schema_v9.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 10,
+        name: "factor_curation",
+        sql: include_str!("schema_v10.sql"),
     },
 ];
 
@@ -425,7 +432,31 @@ impl FactorStore {
         let spec = FactorSpec::parse_toml(input.expr_toml).map_err(FactorStoreError::Factor)?;
         let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
         let hash = checked.expr_hash;
-        let id = if let Some(id) = reusable(&tx, study_id, &hash, FactorKind::Expr)? {
+        let mut reuse = reusable(&tx, study_id, &hash, FactorKind::Expr)?;
+        if reuse.is_none() && input.source == FactorSource::Llm {
+            let mut stmt=tx.prepare("SELECT f.id,f.expr_toml,sf.factor_id IS NOT NULL
+             FROM factors f LEFT JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1
+             WHERE f.kind='expr' AND f.canonical_hash=?2 ORDER BY (f.source='manual') DESC,f.id ASC")?;
+            let mut rows = stmt.query(params![study_id, checked.canonical_hash])?;
+            while let Some(row) = rows.next()? {
+                let raw: String = row.get(1)?;
+                if FactorSpec::parse_toml(&raw)
+                    .and_then(|s| check_factor(&s))
+                    .is_ok_and(|c| c.oriented_canonical_hash == checked.oriented_canonical_hash)
+                {
+                    let existing_id = row.get(0)?;
+                    if row.get::<_, bool>(2)? {
+                        return Err(FactorStoreError::DuplicateExprHash {
+                            existing_id,
+                            expr_hash: hash,
+                        });
+                    }
+                    reuse = Some(existing_id);
+                    break;
+                }
+            }
+        }
+        let id = if let Some(id) = reuse {
             tx.execute(
                 "UPDATE factors SET canonical_hash=?1 WHERE id=?2 AND canonical_hash IS NULL",
                 params![checked.canonical_hash, id],

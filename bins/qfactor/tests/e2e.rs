@@ -1516,6 +1516,84 @@ fn dedup_json(dir: &Path, subcommand: &str, extra: &[&str], input: &str) -> Valu
 }
 
 #[test]
+fn global_curation_and_study_seed() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    let json_run =
+        |args: &[&str]| -> Value { serde_json::from_str(&run(dir, args, "", 0)).unwrap() };
+    assert_eq!(
+        json_run(&["curate", "stats", "--json"])["total_expr_factors"],
+        0
+    );
+    run(dir, BASELINE, "", 0);
+    run(dir, &["create", "--name", "signal"], SPEC, 0);
+    let initial = json_run(&["curate", "override", "signal", "keep", "--json"]);
+    assert_eq!(initial["manual_override"], "force_keep");
+    assert_eq!(initial["curation_version"], 0);
+    assert_eq!(initial["canonical_factor_id"], initial["factor_id"]);
+    assert!(initial["ast_nodes"].as_u64().unwrap() > 0);
+    assert!(initial["coverage_ratio"].is_null());
+    let id = initial["factor_id"].to_string();
+    assert!(run(dir, &["curate", "inspect", &id], "", 0).contains("force_keep"));
+    assert_eq!(
+        json_run(&["curate", "stats", "--json"])["pending_factors"],
+        1
+    );
+    fixture(&dir.join("market"));
+    let dry = json_run(&[
+        "curate",
+        "--full",
+        "--dry-run",
+        "--anchor-start",
+        "2024-01-02",
+        "--json",
+    ]);
+    assert_eq!(dry["mode"], "full_rebuild");
+    assert_eq!(
+        json_run(&["curate", "stats", "--json"])["pending_factors"],
+        1
+    );
+    let run_result = json_run(&["curate", "--json"]);
+    assert_eq!(run_result["status"], "completed");
+    assert_eq!(run_result["scanned_count"], 1);
+    let detail = json_run(&["curate", "inspect", "signal", "--json"]);
+    assert_eq!(detail["curation"]["manual_override"], "force_keep");
+    assert_eq!(
+        detail["curation"]["curation_version"],
+        run_result["curation_version"]
+    );
+    assert!(run(dir, &["curate", "override", &id, "skip"], "", 0).contains("force_skip"));
+    assert!(
+        json_run(&["curate", "override", "signal", "clear", "--json"])["manual_override"].is_null()
+    );
+    assert_eq!(
+        json_run(&["study", "seed", "--json"])["study_name"],
+        "baseline"
+    );
+    let mut other = BASELINE.to_vec();
+    other[2] = "target";
+    run(dir, &other, "", 0);
+    let result = json_run(&[
+        "study",
+        "seed",
+        "target",
+        "--min-autocorr",
+        "0",
+        "--max-corr",
+        "0.7",
+        "--min-fitness",
+        "0",
+        "--min-rank-ic",
+        "0",
+        "--no-auto-flip",
+        "--no-curate",
+        "--json",
+    ]);
+    assert_eq!(result["study_name"], "target");
+    assert!(result["accepted_factor_ids"].is_array());
+}
+
+#[test]
 fn dedup_build_skips_cached_fingerprints() {
     let tmp = Temp::new();
     let dir = &tmp.0;

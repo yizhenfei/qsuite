@@ -1,5 +1,4 @@
 use super::{JobsConfig, WaveExit, shutdown_requested, wait_deadline};
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -47,8 +46,6 @@ struct Process {
     routes: HashMap<u64, Route>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
 enum Message {
     WorkerReady,
     TaskProgress {
@@ -64,7 +61,39 @@ enum Message {
         exit_code: i32,
         interrupted: bool,
         error: Option<String>,
+        error_kind: Option<String>,
     },
+}
+
+impl Message {
+    fn parse(line: &str) -> Option<Self> {
+        let mut value: Value = serde_json::from_str(line).ok()?;
+        match value.get("event")?.as_str()? {
+            "worker_ready" => Some(Self::WorkerReady),
+            "task_progress" => Some(Self::TaskProgress {
+                task_id: value.get("task_id")?.as_u64()?,
+                progress: value.get_mut("progress")?.take(),
+            }),
+            "task_log" => Some(Self::TaskLog {
+                task_id: value.get("task_id")?.as_u64()?,
+                line: value.get("line")?.as_str()?.to_owned(),
+            }),
+            "task_finished" => Some(Self::TaskFinished {
+                task_id: value.get("task_id")?.as_u64()?,
+                exit_code: i32::try_from(value.get("exit_code")?.as_i64()?).ok()?,
+                interrupted: value.get("interrupted")?.as_bool()?,
+                error: value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                error_kind: value
+                    .get("error_kind")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
@@ -132,6 +161,7 @@ impl Process {
                 exit_code,
                 interrupted,
                 error,
+                error_kind,
             } => {
                 if let Some(route) = self.routes.remove(&task_id) {
                     if let Some(line) = error {
@@ -140,6 +170,7 @@ impl Process {
                     let _ = route.tx.send(Event::Finished(WaveExit {
                         code: exit_code,
                         interrupted,
+                        error_kind,
                     }));
                 }
                 return;
@@ -251,7 +282,7 @@ async fn supervise(
             }
             _ = wait_deadline(deadline), if deadline.is_some() => {}
             line = async { process.as_mut().unwrap().lines.next_line().await }, if process.is_some() => {
-                if let Ok(Some(line)) = line && let Ok(message) = serde_json::from_str(&line) {
+                if let Ok(Some(line)) = line && let Some(message) = Message::parse(&line) {
                     process.as_mut().unwrap().route(message);
                     continue;
                 }
@@ -278,6 +309,7 @@ async fn supervise(
                 let _ = route.tx.send(Event::Finished(WaveExit {
                     code: 3,
                     interrupted: true,
+                    error_kind: None,
                 }));
             }
         }

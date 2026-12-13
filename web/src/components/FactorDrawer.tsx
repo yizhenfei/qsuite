@@ -1,8 +1,11 @@
 import { useCallback, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { api } from '../api/client';
-import type { FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorRecord, FactorSource,
-  FactorStatus, LgbmFactorSpec, QuantileSummary, RelatedFactorSummary, UpdateFactor } from '../api/types';
+import type {
+  CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
+  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorRecord, FactorSource,
+  FactorStatus, LgbmFactorSpec, QuantileSummary, RelatedFactorSummary, UpdateFactor,
+} from '../api/types';
 import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 
@@ -14,6 +17,26 @@ export const factorStatuses = {
 } satisfies Record<FactorStatus, { label: string; tone: string }>;
 
 export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘' };
+
+const curationScopes: Record<CurationAssetScope, string> = {
+  universal: '通用量价',
+  stock_only: '股票专属',
+  etf_only: 'ETF 专属',
+  mixed_invalid: '跨池混用异常',
+};
+
+const curationVerdicts: Record<CurationVerdict, { label: string; tone: string }> = {
+  keep: { label: '全局代表', tone: 'green' },
+  dup_algebraic: { label: '代数等价重复', tone: 'muted' },
+  dup_rank_wrapper: { label: '单调秩等价重复', tone: 'muted' },
+  dup_near_identical: { label: '截面极高相关重复', tone: 'muted' },
+  dup_dense_param: { label: '邻近参数冗余', tone: 'muted' },
+  low_coverage: { label: '有效覆盖率过低', tone: 'amber' },
+  degenerate_ties: { label: '截面退化扎堆', tone: 'amber' },
+  untradable_flicker: { label: '高频闪烁难交易', tone: 'amber' },
+  mixed_invalid: { label: '字段跨资产混用', tone: 'red' },
+  empirical_deadwood: { label: '早期历史死水', tone: 'amber' },
+};
 export const factorName = (name: string | null) => name || '(未命名)';
 export const metric = (value: number | null | undefined, digits = 2) => value == null ? '—' : value.toFixed(digits);
 export const percent = (value: number | null | undefined) => value == null ? '—' : `${metric(value * 100)}%`;
@@ -83,10 +106,81 @@ async function copySource(value: string, button: HTMLButtonElement) {
   }
 }
 
-function Overview({ detail, navigate, busy }: {
+function CurationCard({ curation, navigate, busy, setOverride }: {
+  curation: FactorCurationRecord | null | undefined;
+  navigate: (id: number) => void;
+  busy: boolean;
+  setOverride: (value: CurationOverride | null) => void;
+}) {
+  const override = curation?.manual_override ?? null;
+  const verdict = curation && curation.curation_version > 0 ? curationVerdicts[curation.verdict] : null;
+  const options: [CurationOverride | null, string][] = [
+    [null, '自动'],
+    ['force_keep', '强制保留'],
+    ['force_skip', '强制跳过'],
+  ];
+
+  return (
+    <section className="surface factor-card">
+      <div className="section-heading">
+        <h3>全局治理</h3>
+        <div className="mode-switch" role="group" aria-label="人工治理干预">
+          {options.map(([value, label]) => (
+            <button type="button" key={label} disabled={busy}
+              className={override === value ? 'active' : ''}
+              aria-pressed={override === value}
+              onClick={() => { if (override !== value) setOverride(value); }}>
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      {!curation || curation.curation_version === 0 ? (
+        <p className="muted">待离线治理{override === 'force_keep' ? '（已标记强制保留）' : override === 'force_skip' ? '（已标记强制跳过）' : ''}</p>
+      ) : (
+        <div className="factor-times">
+          {verdict && (
+            <span className={`job-state ${verdict.tone}`}>
+              <span className="dot" aria-hidden="true" />{verdict.label}
+            </span>
+          )}
+          <span className="factor-kind mono muted">{curationScopes[curation.asset_scope]}</span>
+          {curation.verdict === 'keep' && curation.folded_dup_count > 0 && (
+            <span className="muted">已折叠 <span className="mono">{curation.folded_dup_count}</span> 个等价/近邻变体</span>
+          )}
+          {curation.canonical_factor_id != null && (
+            <span className="muted">
+              代表因子{' '}
+              <button type="button" className="text-button mono" disabled={busy}
+                onClick={() => navigate(curation.canonical_factor_id!)}>
+                #{curation.canonical_factor_id}
+              </button>
+              {curation.canonical_corr != null && (
+                <>（corr <span className="mono">{metric(curation.canonical_corr, 3)}</span>）</>
+              )}
+            </span>
+          )}
+          {curation.coverage_ratio != null && (
+            <span className="muted">
+              覆盖率 <span className="mono">{percent(curation.coverage_ratio)}</span>
+              {' · '}同值率 <span className="mono">{percent(curation.max_tie_ratio)}</span>
+              {' · '}日秩自相关 <span className="mono">{metric(curation.rank_autocorr_1d, 3)}</span>
+              {curation.anchor_max_abs_ic != null && (
+                <>{' · '}锚定最大 |IC| <span className="mono">{metric(curation.anchor_max_abs_ic, 4)}</span></>
+              )}
+            </span>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Overview({ detail, navigate, busy, setOverride }: {
   detail: FactorFullDetail;
   navigate: (id: number) => void;
   busy: boolean;
+  setOverride: (value: CurationOverride | null) => void;
 }) {
   const { factor, parents, children, evals } = detail;
   const [copyFeedback, setCopyFeedback] = useState('');
@@ -96,6 +190,9 @@ function Overview({ detail, navigate, busy }: {
         <h3>状态备注</h3>
         <p className="factor-note muted">{factor.status_note || '暂无备注'}</p>
       </section>
+      {factor.kind === 'expr' && (
+        <CurationCard curation={detail.curation} navigate={navigate} busy={busy} setOverride={setOverride} />
+      )}
       <FactGrid items={[
         ['来源', factor.source_model
           ? <>{factorSources[factor.source]} · <span className="mono">{factor.source_model}</span></>
@@ -370,6 +467,25 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
     }
   }
 
+  async function saveOverride(value: CurationOverride | null) {
+    if (busy) return;
+    setBusy(true);
+    setActionError(undefined);
+    setFeedback('');
+    const label = value === 'force_keep' ? '强制保留' : value === 'force_skip' ? '强制跳过' : '自动治理';
+    try {
+      const updated = await api.setCurationOverride(id, value);
+      detail.update((current) => ({ ...current, curation: updated }));
+      const message = `因子 #${id} 已设为${label}`;
+      setFeedback(message);
+      notify(message);
+    } catch (error) {
+      setActionError(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <Dialog drawer busy={busy} onClose={onClose} title={<>
       <span className="drawer-title factor-title">
@@ -416,7 +532,7 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
               {spec && <button type="button" aria-pressed={tab === 'lgbm'} onClick={() => setTab('lgbm')}>LGBM 合成</button>}
             </div>
           </div>
-          {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy} />}
+          {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy} setOverride={(v) => void saveOverride(v)} />}
           {tab === 'evals' && <Evaluations items={data.evals} />}
           {tab === 'lgbm' && spec && <Combination spec={spec} navigate={navigate} busy={busy} />}
         </>}

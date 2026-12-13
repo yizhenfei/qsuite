@@ -688,3 +688,13 @@ fn fill_nan_respects_universe_before_rolling() {
     assert!(mean[1].is_nan());
     assert_eq!(mean[2], 3.);
 }
+
+#[test]
+fn standard_windows_only_inspect_reachable_defaults() {
+    assert!(checked("ts_mean(close, 20)").has_standard_windows);
+    assert!(!checked("ts_mean(close, 19)").has_standard_windows);
+    assert!(!checked("ts_sma(close, 20, 7)").has_standard_windows);
+    let spec =
+        FactorSpec::parse_toml("[steps]\ndead = 'ts_mean(close, 19)'\noutput = 'close'").unwrap();
+    assert!(check_factor(&spec).unwrap().has_standard_windows);
+}

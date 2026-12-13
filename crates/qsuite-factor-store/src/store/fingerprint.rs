@@ -14,6 +14,14 @@ impl FactorStore {
         }
         let mut conn = self.open_rw()?;
         let tx = conn.transaction()?;
+        Self::write_fingerprints(&tx, batch)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(super) fn write_fingerprints(
+        tx: &Connection,
+        batch: &[(i64, &FactorFingerprint)],
+    ) -> Result<()> {
         let mut stmt=tx.prepare("INSERT INTO factor_fingerprints (
                 factor_id, fp_config_hash, data_latest_date, start_date, end_date, universe,
                 neutralize, sample_days, security_count, coverage_ratio, fingerprint_blob, created_at
@@ -54,8 +62,7 @@ impl FactorStore {
                 now(),
             ])?;
         }
-        drop(stmt);
-        tx.commit()?;
+
         Ok(())
     }
 
@@ -206,7 +213,7 @@ impl FactorStore {
     }
 }
 
-fn read_fingerprint(row: &rusqlite::Row<'_>) -> Result<FactorFingerprint> {
+pub(super) fn read_fingerprint(row: &rusqlite::Row<'_>) -> Result<FactorFingerprint> {
     let sample_days: usize = row.get("sample_days")?;
     let security_count: usize = row.get("security_count")?;
     let expected = sample_days.checked_mul(security_count).ok_or_else(|| {

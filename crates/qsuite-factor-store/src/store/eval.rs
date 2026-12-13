@@ -34,6 +34,7 @@ const FACTOR_LIST_FILTERS: &str = r"
 ";
 
 struct FactorDetailParts<E> {
+    curation: Option<FactorCurationRecord>,
     factor: FactorRecord,
     parents: Vec<RelatedFactorSummary>,
     children: Vec<RelatedFactorSummary>,
@@ -234,6 +235,7 @@ impl FactorStore {
             Ok(FactorEvalSummary::from_row(row)?)
         })?;
         Ok(FactorDetail {
+            curation: parts.curation,
             factor: parts.factor,
             parents: parts.parents,
             children: parts.children,
@@ -259,6 +261,7 @@ impl FactorStore {
             })
         })?;
         Ok(FactorFullDetail {
+            curation: parts.curation,
             factor: parts.factor,
             parents: parts.parents,
             children: parts.children,
@@ -302,6 +305,7 @@ impl FactorStore {
             .then(|| lgbm::load_spec(&tx, id))
             .transpose()?;
         Ok(FactorDetailParts {
+            curation: curation::lookup(&tx, id)?,
             factor,
             lgbm_spec,
             parents: related(&tx, &study, id, "child_id", "parent_id")?,

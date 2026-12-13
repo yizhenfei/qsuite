@@ -259,6 +259,162 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
     (parent.id, child.id)
 }
 
+fn curation_market(manager: &JobManager) {
+    use qsuite_core::*;
+    let market = qsuite_store::DataStore::new(manager.layout().market_dir());
+    let dates: Vec<_> = (1..=12)
+        .map(|d| TradeDate::from_ymd(2024, 1, d).unwrap())
+        .collect();
+    market
+        .publish_trading_calendar(
+            &TradingCalendar::new(
+                std::iter::once("1990-12-19".parse().unwrap())
+                    .chain(dates.iter().copied())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let listed = "2010-01-04".parse().unwrap();
+    let mut info =
+        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let mut bars = Vec::new();
+    for i in 0..12u32 {
+        let id = format!("6000{i:02}.SH").parse().unwrap();
+        info.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        for (day, &trade_date) in dates.iter().enumerate() {
+            let close = 10000 + i * 10 + day as u32 * (i + 1);
+            bars.push(DailyBar {
+                security_id: id,
+                trade_date,
+                open: 10000.into(),
+                high: 11000.into(),
+                low: 9000.into(),
+                close: close.into(),
+                pre_close: 10000.into(),
+                volume: 1000,
+                amount: "1000000".parse().unwrap(),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    market.publish_security_info(&info).unwrap();
+    market
+        .publish_market_tables(&[], &[(2024, bars)].into(), true)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn curation_and_seed_http() {
+    let (_dir, manager, router) = fixture(None);
+    let stats = "/api/curation/stats";
+    let runs = "/api/curation/run";
+    let overrides = "/api/factors/parent_factor/curation-override";
+    assert_eq!(get(&router, stats).await["total_expr_factors"], 0);
+    let study = create_study(&router, "baseline").await;
+    let (id, _) = factor_library(&manager);
+    let initial = api(
+        &router,
+        Method::PUT,
+        overrides,
+        Some(json!({"override":"force_keep"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(initial["curation_version"], 0);
+    assert_eq!(initial["factor_id"], id);
+    let store = FactorStore::new(manager.layout().db_path());
+    let busy = store
+        .start_curation_run(qsuite_factor_store::CurationRunMode::Incremental)
+        .unwrap();
+    for (method, path, body) in [
+        (Method::POST, runs, json!({})),
+        (Method::PUT, overrides, json!({"override":null})),
+    ] {
+        let error = api(&router, method, path, Some(body), StatusCode::CONFLICT).await;
+        assert_eq!(error["error"]["code"], "conflict");
+    }
+    store.fail_curation_run(busy.id, "test").unwrap();
+    curation_market(&manager);
+    let run = api(
+        &router,
+        Method::POST,
+        runs,
+        Some(json!({"wait":true,"mode":"full_rebuild"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["mode"], "full_rebuild");
+    assert_eq!(run["scanned_count"], 2);
+    let detail = get(&router, &format!("/api/factors/{id}/curation")).await;
+    assert_eq!(detail["curation"]["manual_override"], "force_keep");
+    assert_eq!(
+        get(&router, "/api/factors/parent_factor").await["curation"],
+        detail["curation"]
+    );
+    let cleared = api(
+        &router,
+        Method::PUT,
+        overrides,
+        Some(json!({"override":null})),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(cleared["manual_override"].is_null());
+    let pending = api(&router, Method::POST, runs, None, StatusCode::ACCEPTED).await;
+    assert_eq!(pending["status"], "running");
+    assert_eq!(pending["mode"], "incremental");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let result = get(&router, stats).await;
+            if result["last_completed_run"]["id"] == pending["id"] {
+                assert!(result["active_run"].is_null());
+                assert_eq!(result["pending_factors"], 0);
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for body in [
+        None,
+        Some(json!({"auto_curate":false,"min_rank_ic_mean":0.01})),
+    ] {
+        let report = api(
+            &router,
+            Method::POST,
+            "/api/studies/baseline/seed",
+            body,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(report["study_id"], study);
+        assert_eq!(report["accepted_count"], 0);
+    }
+    api(
+        &router,
+        Method::POST,
+        "/api/studies/unknown/seed",
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        "/api/studies/baseline/seed",
+        Some(json!({"max_abs_rank_corr":1.5})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
     let (_dir, manager, router) = study_fixture();
@@ -1361,6 +1517,14 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
     )
     .await;
     assert_eq!(advanced["study"]["current_segment_seq"], 2);
+    api(
+        &router,
+        Method::POST,
+        &format!("{url}/seed"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
     assert_eq!(get(&router, &job_url).await["status"], "cancelled");
     assert_eq!(
         get(&router, &format!("/api/jobs/{other_job}")).await["status"],

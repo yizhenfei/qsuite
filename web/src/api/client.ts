@@ -1,9 +1,11 @@
 import type {
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
-  AuthState, EventStatus, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
+  AuthState, CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
+  FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
+  MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
+  StudySeedInput, StudySeedReport, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -80,6 +82,12 @@ export const api = {
   updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
   setDefaultStudy: (id: number) => write<StudyDetail>(`/studies/${id}/set-default`, 'POST'),
   advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
+  seedStudy: (id: number, input?: StudySeedInput) => write<StudySeedReport>(`/studies/${id}/seed`, 'POST', input ?? {}),
+  curationStats: (signal?: AbortSignal) => request<CurationStats>('/curation/stats', { signal }),
+  runCuration: (mode: CurationRunMode = 'incremental') => write<CurationRunRecord>('/curation/run', 'POST', { mode }),
+  factorCuration: (id: number, signal?: AbortSignal) => request<FactorCurationDetail>(`/factors/${id}/curation`, { signal }),
+  setCurationOverride: (id: number, value: CurationOverride | null) =>
+    write<FactorCurationRecord>(`/factors/${id}/curation-override`, 'PUT', { override: value }),
   jobs: (
     status: JobStatusFilter | undefined,
     limit: number,

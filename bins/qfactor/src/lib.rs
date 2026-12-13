@@ -1,5 +1,6 @@
 mod capabilities;
 mod combine;
+mod curate;
 mod dedup;
 mod report;
 mod study;
@@ -44,6 +45,7 @@ pub struct Cli {
 enum Command {
     #[command(subcommand)]
     Study(study::Command),
+    Curate(curate::CurateArgs),
     Check {
         factor_file: Option<String>,
         #[arg(long="param",value_name="KEY=VALUE",value_parser=parameter)]
@@ -368,8 +370,7 @@ fn execute(
         config::resolve_with_settings_lightgbm_and_worker(cli.config)
             .map_err(|e| Failure(1, e.to_string()))?;
     let factors = FactorStore::with_config(layout.db_path(), &SqliteConfig::from(&settings));
-    let market = DataStore::new(layout.market_dir());
-    let mut engine = DataEngine::new(market.clone());
+    let market = || DataStore::new(layout.market_dir());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
     let target_study = cli.study.as_deref();
     let explicit_id = || {
@@ -378,7 +379,18 @@ fn execute(
             .transpose()
     };
     match cli.command {
-        Command::Study(cmd) => study::execute(cmd, target_study, &factors, stdin, tty, out, err)?,
+        Command::Study(cmd) => study::execute(
+            cmd,
+            target_study,
+            &factors,
+            (market, worker.compute_threads),
+            (stdin, tty),
+            out,
+            err,
+        )?,
+        Command::Curate(args) => {
+            curate::execute(args, &factors, market, worker.compute_threads, out)?
+        }
         Command::Check {
             factor_file,
             params,
@@ -422,7 +434,7 @@ fn execute(
             args,
             worker,
             (&factors, &factors.resolve_study(target_study)?),
-            &mut engine,
+            &mut DataEngine::new(market()),
             stdin,
             tty,
             out,
@@ -431,12 +443,13 @@ fn execute(
             args,
             target_study,
             &factors,
-            &mut engine,
+            &mut DataEngine::new(market()),
             &layout,
             lightgbm.library_path.as_deref(),
             out,
         )?,
         Command::Eval(a) => {
+            let mut engine = DataEngine::new(market());
             let started = Instant::now();
             let study = if !a.no_save || target_study.is_some() || a.segment.is_some() {
                 Some(factors.resolve_study(target_study)?)
@@ -596,7 +609,7 @@ fn execute(
             )?;
             report::record(out, &factor)?;
         }
-        Command::Capabilities { json } => capabilities::write(&layout, &market, out, json)?,
+        Command::Capabilities { json } => capabilities::write(&layout, &market(), out, json)?,
     }
     Ok(())
 }
