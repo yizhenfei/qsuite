@@ -1,4 +1,4 @@
-use crate::{BuiltinField, Expr, ExprKind, FactorError, FactorSpec, Op, ParamValue};
+use crate::{BuiltinField, Dataset, Expr, ExprKind, FactorError, FactorSpec, Op, ParamValue};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
@@ -56,6 +56,13 @@ pub struct ExprType {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedFactor {
+    pub asset_scope: AssetScope,
+    pub field_groups: Vec<&'static str>,
+    pub oriented_canonical_hash: String,
+    pub canonical_hash: String,
+    pub rank_equiv_hash: String,
+    pub skeleton_hash: String,
+    pub has_outer_ind_neut: bool,
     pub(crate) fields: crate::FieldSet,
     pub spec: FactorSpec,
     pub step_types: Vec<(String, ExprType)>,
@@ -139,7 +146,7 @@ impl ParamValue {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Instruction {
     Constant(ParamValue),
     Field(BuiltinField),
@@ -530,8 +537,401 @@ impl Program {
         hex
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssetScope {
+    Universal,
+    StockOnly,
+    EtfOnly,
+}
+
+impl AssetScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Universal => "universal",
+            Self::StockOnly => "stock_only",
+            Self::EtfOnly => "etf_only",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Ohlcv,
+    Benchmark,
+    Industry,
+    CapValuation,
+    Fundamental,
+    FlowMargin,
+    Event,
+    Etf,
+}
+
+impl Group {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ohlcv => "ohlcv",
+            Self::Benchmark => "benchmark",
+            Self::Industry => "industry",
+            Self::CapValuation => "cap_valuation",
+            Self::Fundamental => "fundamental",
+            Self::FlowMargin => "flow_margin",
+            Self::Event => "event",
+            Self::Etf => "etf",
+        }
+    }
+
+    fn field(field: BuiltinField) -> Self {
+        use BuiltinField::*;
+        match field {
+            BenchOpen | BenchClose | BenchAmount => Self::Benchmark,
+            EtfShare => Self::Etf,
+            IsSt | Cap | CircCap | FreeCap | TurnoverRateF | Pe | PeTtm | Pb | Ps | PsTtm
+            | DvRatio | DvTtm => Self::CapValuation,
+            _ => match field.dataset() {
+                Some(Dataset::FinancialReport) => Self::Fundamental,
+                Some(Dataset::MarginTrading | Dataset::MoneyFlow) => Self::FlowMargin,
+                Some(
+                    Dataset::Forecast
+                    | Dataset::Express
+                    | Dataset::ShareFloat
+                    | Dataset::HolderTrade
+                    | Dataset::Repurchase
+                    | Dataset::PledgeStat
+                    | Dataset::HolderNumber,
+                ) => Self::Event,
+                _ => Self::Ohlcv,
+            },
+        }
+    }
+}
+
+fn industry(op: Op) -> bool {
+    matches!(
+        op,
+        Op::CsIndNeutralizeSector | Op::CsIndNeutralizeIndustry | Op::CsIndNeutralizeSubindustry
+    )
+}
+
+fn scope(
+    program: &Program,
+    uses: &[usize],
+    spec: &FactorSpec,
+) -> Result<(AssetScope, Vec<&'static str>), FactorError> {
+    let mut groups = std::collections::BTreeSet::new();
+    for (node, &count) in program.nodes.iter().zip(uses) {
+        if count == 0 {
+            continue;
+        }
+        match node.instruction {
+            Instruction::Field(f) => groups.insert(Group::field(f)),
+            Instruction::Call(op, _) if industry(op) => groups.insert(Group::Industry),
+            _ => continue,
+        };
+    }
+    let stock = groups
+        .iter()
+        .any(|g| !matches!(g, Group::Ohlcv | Group::Benchmark | Group::Etf));
+    let scope = match (stock, groups.contains(&Group::Etf)) {
+        (true, true) => {
+            return Err(FactorError::ty(
+                "output",
+                spec.steps.last().map_or(0, |s| s.expr.offset),
+                "cannot mix stock-only fields or operators with ETF-only fields in one expression",
+            ));
+        }
+        (true, false) => AssetScope::StockOnly,
+        (false, true) => AssetScope::EtfOnly,
+        _ => AssetScope::Universal,
+    };
+    Ok((scope, groups.into_iter().map(Group::name).collect()))
+}
+
+type Hash = [u8; 32];
+
+fn hex(hash: Hash) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for byte in hash {
+        write!(s, "{byte:02x}").unwrap();
+    }
+    s
+}
+
+struct CanonNode {
+    instruction: Instruction,
+    hash: Hash,
+    skeleton: Hash,
+}
+
+#[derive(Default)]
+struct Canonical {
+    ids: HashMap<Instruction, usize>,
+    nodes: Vec<CanonNode>,
+}
+
+impl ParamValue {
+    fn is_zero(self) -> bool {
+        match self {
+            Self::Int(i) => i == 0,
+            Self::Float(f) => f.is_zero(),
+        }
+    }
+    fn is_one(self) -> bool {
+        self.number().to_bits() == 1.0f64.to_bits()
+    }
+    fn is_neg_one(self) -> bool {
+        self.number().to_bits() == (-1.0f64).to_bits()
+    }
+}
+
+fn commutative(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Add | Op::Mul | Op::Max | Op::Min | Op::And | Op::Or | Op::TsCorr
+    )
+}
+
+impl Canonical {
+    fn build(program: &Program, uses: &[usize]) -> (Self, usize) {
+        let mut arena = Self::default();
+        let mut memo = vec![usize::MAX; program.nodes.len()];
+        for (i, node) in program.nodes.iter().enumerate() {
+            if uses[i] == 0 {
+                continue;
+            }
+            memo[i] = match &node.instruction {
+                Instruction::Constant(v) => arena.constant(*v),
+                Instruction::Field(_) => arena.intern(node.instruction.clone()),
+                Instruction::Call(op, args) => {
+                    arena.call(*op, args.iter().map(|&id| memo[id]).collect())
+                }
+            };
+        }
+        (arena, memo[program.output])
+    }
+
+    fn intern(&mut self, instruction: Instruction) -> usize {
+        if let Some(&id) = self.ids.get(&instruction) {
+            return id;
+        }
+        let hash = self.digest(&instruction, false);
+        let skeleton = self.digest(&instruction, true);
+        let id = self.nodes.len();
+        self.ids.insert(instruction.clone(), id);
+        self.nodes.push(CanonNode {
+            instruction,
+            hash,
+            skeleton,
+        });
+        id
+    }
+
+    fn digest(&self, instruction: &Instruction, skeleton: bool) -> Hash {
+        let mut h = Sha256::new();
+        match instruction {
+            Instruction::Constant(v)
+                if skeleton && !(v.is_zero() || v.is_one() || v.is_neg_one()) =>
+            {
+                h.update(b"PARAM")
+            }
+            Instruction::Constant(ParamValue::Int(i)) => {
+                h.update([1]);
+                h.update(i.to_le_bytes());
+            }
+            Instruction::Constant(ParamValue::Float(f)) => {
+                h.update([2]);
+                h.update(f.to_bits().to_le_bytes());
+            }
+            Instruction::Field(f) => h.update([3, f.code()]),
+            Instruction::Call(op, args) => {
+                h.update([4, op.code(), args.len() as u8]);
+                let mut children = [[0; 32]; 4];
+                for (i, &id) in args.iter().enumerate() {
+                    let window = if *op == Op::TsSma {
+                        i >= 1
+                    } else {
+                        (op.rolling() || *op == Op::TsRegBetaIf) && i + 1 == args.len()
+                    };
+                    children[i] = if !skeleton {
+                        self.nodes[id].hash
+                    } else if window {
+                        Sha256::digest(b"PARAM").into()
+                    } else {
+                        self.nodes[id].skeleton
+                    };
+                }
+                if skeleton && (commutative(*op) || *op == Op::Sub) && children[0] > children[1] {
+                    children.swap(0, 1);
+                }
+                for child in &children[..args.len()] {
+                    h.update(child);
+                }
+            }
+        }
+        h.finalize().into()
+    }
+
+    fn unary(&self, id: usize, op: Op) -> Option<usize> {
+        match &self.nodes[id].instruction {
+            Instruction::Call(actual, args) if *actual == op => Some(args[0]),
+            _ => None,
+        }
+    }
+
+    fn value(&self, id: usize) -> Option<ParamValue> {
+        match self.nodes[id].instruction {
+            Instruction::Constant(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn constant(&mut self, v: ParamValue) -> usize {
+        self.intern(Instruction::Constant(if v.is_zero() {
+            ParamValue::Int(0)
+        } else {
+            v
+        }))
+    }
+
+    fn neg(&mut self, id: usize) -> usize {
+        if let Some(v) = self.value(id).and_then(ParamValue::negated) {
+            return self.constant(v);
+        }
+        if let Some(inner) = self.unary(id, Op::Neg) {
+            return inner;
+        }
+        self.intern(Instruction::Call(Op::Neg, vec![id]))
+    }
+
+    fn unsigned(&mut self, id: usize) -> (usize, bool) {
+        if let Some(inner) = self.unary(id, Op::Neg) {
+            return (inner, true);
+        }
+        if let Some(v) = self.value(id)
+            && v.number() < 0.0
+            && let Some(pos) = v.negated()
+        {
+            return (self.constant(pos), true);
+        }
+        (id, false)
+    }
+
+    fn binary(&mut self, op: Op, a: usize, b: usize) -> usize {
+        let reversed = self.nodes[a].hash > self.nodes[b].hash;
+        let args = if reversed && (commutative(op) || op == Op::Sub) {
+            vec![b, a]
+        } else {
+            vec![a, b]
+        };
+        let id = self.intern(Instruction::Call(op, args));
+        if op == Op::Sub && reversed {
+            self.neg(id)
+        } else {
+            id
+        }
+    }
+
+    fn sum(&mut self, op: Op, a: usize, b: usize) -> usize {
+        if self.value(b).is_some_and(ParamValue::is_zero) {
+            return a;
+        }
+        if self.value(a).is_some_and(ParamValue::is_zero) {
+            return if op == Op::Sub { self.neg(b) } else { b };
+        }
+        let left = self.unary(a, Op::Neg);
+        let right = self.unary(b, Op::Neg);
+        let (x, y) = (left.unwrap_or(a), right.unwrap_or(b));
+        match (left.is_some(), right.is_some() ^ (op == Op::Sub)) {
+            (false, false) => self.binary(Op::Add, x, y),
+            (true, true) => {
+                let id = self.binary(Op::Add, x, y);
+                self.neg(id)
+            }
+            (true, false) => self.binary(Op::Sub, y, x),
+            (false, true) => self.binary(Op::Sub, x, y),
+        }
+    }
+
+    fn product(&mut self, op: Op, a: usize, b: usize) -> usize {
+        let (x, nx) = self.unsigned(a);
+        let (y, ny) = self.unsigned(b);
+        let id = if self.value(y).is_some_and(ParamValue::is_one) {
+            x
+        } else if op == Op::Mul && self.value(x).is_some_and(ParamValue::is_one) {
+            y
+        } else {
+            self.binary(op, x, y)
+        };
+        if nx ^ ny { self.neg(id) } else { id }
+    }
+
+    fn call(&mut self, mut op: Op, mut args: Vec<usize>) -> usize {
+        use Op::*;
+        let a = args[0];
+        match op {
+            Pos => return a,
+            Neg => return self.neg(a),
+            Not => {
+                if let Some(x) = self.unary(a, Not) {
+                    return x;
+                }
+            }
+            Abs | CsRank | ToRawNumber if self.unary(a, op).is_some() => return a,
+            Abs => args[0] = self.unary(a, Neg).unwrap_or(a),
+            Add | Sub => return self.sum(op, a, args[1]),
+            Mul | SafeDiv => return self.product(op, a, args[1]),
+            Lt | Le => {
+                op = if op == Lt { Gt } else { Ge };
+                args.swap(0, 1);
+            }
+            Where => {
+                if let Some(c) = self.unary(a, Not) {
+                    args[0] = c;
+                    args.swap(1, 2);
+                }
+            }
+            _ if commutative(op) && self.nodes[a].hash > self.nodes[args[1]].hash => {
+                args.swap(0, 1)
+            }
+            _ => {}
+        }
+        self.intern(Instruction::Call(op, args))
+    }
+
+    fn peel(&self, mut id: usize) -> (usize, bool) {
+        use Op::*;
+        let scalar = |i| {
+            self.value(i)
+                .is_some_and(|v| !v.is_zero() && v.number().is_finite())
+        };
+        let mut neutral = false;
+        while let Instruction::Call(op, args) = &self.nodes[id].instruction {
+            id = match *op {
+                Neg | CsRank | CsZscore | CsScale => args[0],
+                op if industry(op) => {
+                    neutral = true;
+                    args[0]
+                }
+                Mul if scalar(args[0]) => args[1],
+                Mul | SafeDiv if scalar(args[1]) => args[0],
+                _ => break,
+            };
+        }
+        (id, neutral)
+    }
+}
+
 pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
     let defaults = Program::compile(spec, &spec.default_params)?;
+    let uses = crate::engine::reachable_uses(&defaults);
+    let (asset_scope, field_groups) = scope(&defaults, &uses, spec)?;
+    let (arena, root) = Canonical::build(&defaults, &uses);
+    debug_assert!(arena.nodes.len() <= defaults.nodes.len() * 4);
+    let unoriented = arena.unary(root, Op::Neg).unwrap_or(root);
+    let (core, has_outer_ind_neut) = arena.peel(root);
+    let rank = Sha256::new()
+        .chain_update(asset_scope.as_str())
+        .chain_update(arena.nodes[core].hash);
     let expr_hash = defaults.hash();
     let program = if spec.default_params == spec.effective_params {
         defaults
@@ -540,6 +940,13 @@ pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
     };
     let node = &program.nodes[program.output];
     Ok(CheckedFactor {
+        asset_scope,
+        field_groups,
+        oriented_canonical_hash: hex(arena.nodes[root].hash),
+        canonical_hash: hex(arena.nodes[unoriented].hash),
+        rank_equiv_hash: format!("{:x}", rank.finalize()),
+        skeleton_hash: hex(arena.nodes[core].skeleton),
+        has_outer_ind_neut,
         fields: crate::engine::program_fields(&program),
         spec: spec.clone(),
         step_types: program.steps,

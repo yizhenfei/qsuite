@@ -459,6 +459,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 5, "factor_lgbm_specs"),
                 ("factor", 6, "rename_mining_outcomes"),
                 ("factor", 7, "factor_source_model"),
+                ("factor", 8, "factor_canonical_hashes"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),

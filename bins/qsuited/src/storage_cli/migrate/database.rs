@@ -165,7 +165,7 @@ impl Sources {
         for (_, schema) in sources {
             conn.execute_batch(&format!("DETACH DATABASE {schema}"))?;
         }
-        sqlite::migrate(conn, "factor", FACTOR_MIGRATIONS)?;
+        qsuite_factor_store::migrate_factor_schema(conn)?;
         sqlite::migrate(conn, "jobs", JOBS_MIGRATIONS)?;
         Ok(summary)
     }

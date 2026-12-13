@@ -24,7 +24,10 @@ mod display_serde {
 
 #[cfg(test)]
 mod fingerprint_tests;
+#[allow(clippy::float_arithmetic)]
+mod health;
 mod metrics;
+pub use health::SignalHealthSummary;
 mod sim;
 mod timing;
 mod universe;

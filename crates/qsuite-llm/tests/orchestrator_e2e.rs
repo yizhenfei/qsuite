@@ -306,17 +306,12 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     assert_eq!(named.id, accepted);
     assert_eq!(named.status, FactorStatus::Accepted);
     assert_eq!(named.description.as_deref(), Some("offline hypothesis"));
+    assert!(attempts[0].canonical_hash.is_none());
+    assert!(attempts[6].canonical_hash.is_none());
+    assert!(attempts[1..6].iter().all(|a| a.canonical_hash.is_some()));
+    assert_eq!(attempts[4].canonical_hash, named.canonical_hash);
     for attempt in &attempts[4..6] {
-        let detail = store
-            .get_factor_detail(&attempt.factor_id.unwrap().to_string())
-            .unwrap();
-        assert_eq!(detail.factor.status, FactorStatus::Rejected);
-        assert_eq!(detail.factor.name, None);
-        assert_eq!(
-            detail.factor.description.as_deref(),
-            Some("offline hypothesis")
-        );
-        assert_eq!(detail.evals.len(), 1);
+        assert_eq!(attempt.factor_id, None);
     }
     let eval = config.eval.to_eval_config().unwrap();
     let mut engine = qsuite_data_engine::DataEngine::new(data.clone());
@@ -458,14 +453,19 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     let attempts = store.list_mining_attempts(resumed.run_id).unwrap();
     assert_eq!(attempts[7].outcome, MiningOutcome::HashDup);
     assert_eq!(attempts[8].outcome, MiningOutcome::TooCorrelated);
-    let derived = store
-        .get_factor(&attempts[8].factor_id.unwrap().to_string())
-        .unwrap();
-    assert!(derived.parent_ids.is_empty());
-    assert_eq!(derived.source, FactorSource::Llm);
+    assert_eq!(attempts[8].factor_id, None);
+    assert!(attempts[8].canonical_hash.is_some());
+    assert_eq!(named.source, FactorSource::Llm);
     assert_eq!(
-        derived.source_model.as_deref(),
+        named.source_model.as_deref(),
         Some(config.llm.model.as_str())
+    );
+    assert_eq!(
+        store
+            .list_factors(&ListFactorsQuery::default())
+            .unwrap()
+            .len(),
+        2
     );
     assert_eq!(
         store.get_mining_run(resumed.run_id).unwrap().status,
@@ -908,15 +908,8 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
         assert!(cache.get(&scope, id).is_none());
         let (result, stat) = mine(&cache, &format!("to_raw_number(volume) * {}", 2 + i));
         assert_eq!(result.outcome, MiningOutcome::TooCorrelated);
-        let saved = store
-            .get_factor(&result.factor_id.unwrap().to_string())
-            .unwrap();
-        assert!(
-            saved
-                .status_note
-                .unwrap()
-                .starts_with(&format!("dup of #{id} "))
-        );
+        assert_eq!(result.factor_id, None);
+        assert!(result.canonical_hash.is_some());
         assert_eq!(stat.history_prefetched, usize::from(same));
         assert_eq!(stat.history_fields_skipped > 0, same);
         assert_eq!(stat.panels_recomputed, usize::from(!same));
@@ -1091,6 +1084,8 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
             );
         } else {
             assert_eq!(attempt.outcome, MiningOutcome::QualityFailed);
+            assert_eq!(record.status, FactorStatus::Rejected);
+            assert_eq!(record.source_model.as_deref(), Some("mock"));
             assert!(diagnostic.get("window_probe").is_none());
             assert_eq!(feedback[0]["outcome"]["kind"], "quality_failed");
         }
@@ -1345,4 +1340,176 @@ fn probe_batch_reuses_immutable_columns_and_return_order() {
         e.top_ops.iter().find(|o| o.op == "TsMean").unwrap().calls,
         3
     );
+}
+
+fn ingress_round(
+    data: &DataStore,
+    store: &FactorStore,
+    expressions: &[&str],
+    flip: bool,
+) -> (Vec<MiningAttemptRecord>, usize) {
+    let raw = CONFIG
+        .replace("max_rounds = 2", "max_rounds = 1")
+        .replace("max_ast_depth = 4", "max_ast_depth = 10")
+        .replace(
+            "auto_flip_sign = false",
+            &format!("auto_flip_sign = {flip}"),
+        )
+        .replace("max_abs_rank_corr = 0.8", "max_abs_rank_corr = 0.70");
+    let mut miner = MineOrchestrator::new(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        store,
+        MineConfig::parse_toml(&raw).unwrap(),
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let candidates: Vec<_> = expressions
+        .iter()
+        .map(|e| candidate(&expr(e), &[]))
+        .collect();
+    let provider = MockProvider::new([json!({"candidates": candidates})]);
+    let mut evaluated = None;
+    let summary = miner
+        .run(
+            &provider,
+            None,
+            Some(&mut |round| {
+                evaluated = Some(
+                    round
+                        .timing
+                        .eval_breakdown
+                        .as_ref()
+                        .unwrap()
+                        .evaluated_candidates,
+                );
+            }),
+        )
+        .unwrap();
+    (
+        store.list_mining_attempts(summary.run_id).unwrap(),
+        evaluated.unwrap(),
+    )
+}
+
+#[test]
+fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let twins = [
+        "ts_corr(close, volume, 3)",
+        "ts_corr(volume, close, 3)",
+        "-(neg(ts_corr(volume, close, 3)))",
+        "-ts_corr(volume, close, 3)",
+    ];
+    let (first, _) = ingress_round(&data, &store, &twins, true);
+    assert_eq!(first[0].outcome, MiningOutcome::QualityFailed);
+    let id = first[0].factor_id.unwrap();
+    let reserve = store.get_factor(&id.to_string()).unwrap();
+    assert_eq!(reserve.status, FactorStatus::Rejected);
+    assert_eq!(reserve.source_model.as_deref(), Some("mock"));
+    let (again, evaluated) = ingress_round(&data, &store, &twins[1..], true);
+    assert_eq!(evaluated, 0);
+    for a in first[1..].iter().chain(&again) {
+        assert_eq!(a.outcome, MiningOutcome::HashDup);
+        assert_eq!(a.factor_id, Some(id));
+        assert_eq!(a.canonical_hash, first[0].canonical_hash);
+    }
+    assert_eq!(
+        store
+            .list_factors(&ListFactorsQuery::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    let avoid = store.list_frequent_rejected_factors(5).unwrap();
+    assert_eq!(avoid.len(), 1);
+    assert_eq!(avoid[0].dup_count, 6);
+
+    let deadwood = ["-to_raw_number(close)", "neg(to_raw_number(close))"];
+    let (failed, _) = ingress_round(&data, &store, &deadwood, false);
+    assert_eq!(failed[0].outcome, MiningOutcome::QualityFailed);
+    assert_eq!(failed[0].factor_id, None);
+    assert_eq!(failed[1].outcome, MiningOutcome::HashDup);
+    assert_eq!(failed[1].factor_id, None);
+    let (suppressed, n) = ingress_round(&data, &store, &["-(neg(-to_raw_number(close)))"], false);
+    assert_eq!(n, 0);
+    assert_eq!(suppressed[0].outcome, MiningOutcome::HashDup);
+    assert_eq!(suppressed[0].factor_id, None);
+    assert!(
+        store
+            .list_frequent_rejected_factors(5)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.expr_toml == failed[0].raw_expr_toml && entry.dup_count == 2)
+    );
+    let (accepted, _) = ingress_round(
+        &data,
+        &store,
+        &["to_raw_number(volume)", "-(neg(to_raw_number(volume)))"],
+        false,
+    );
+    assert_eq!(accepted[0].outcome, MiningOutcome::Accepted);
+    assert_eq!(accepted[1].outcome, MiningOutcome::HashDup);
+    assert_eq!(accepted[1].factor_id, accepted[0].factor_id);
+    let (repeat, n) = ingress_round(&data, &store, &["-to_raw_number(volume)"], true);
+    assert_eq!(n, 0);
+    assert_eq!(repeat[0].factor_id, accepted[0].factor_id);
+    assert_eq!(repeat[0].outcome, MiningOutcome::HashDup);
+}
+
+#[test]
+fn unhealthy_panels_and_clones_only_enter_attempt_history() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let candidates = [
+        "to_raw_number(volume)",
+        "to_raw_number(amount)",
+        "to_raw_number(volume) / where(to_raw_number(volume) > 10899, 1, 0)",
+        "to_raw_number(volume) + 1",
+        "where(to_raw_number(volume) > 10899, 10350, to_raw_number(volume))",
+    ];
+    let (first, _) = ingress_round(&data, &store, &candidates, false);
+    assert_eq!(
+        first.iter().map(|a| a.outcome).collect::<Vec<_>>(),
+        [
+            MiningOutcome::Accepted,
+            MiningOutcome::QualityFailed,
+            MiningOutcome::QualityFailed,
+            MiningOutcome::TooCorrelated,
+            MiningOutcome::TooCorrelated
+        ]
+    );
+    assert!(
+        first[1..4]
+            .iter()
+            .all(|a| a.factor_id.is_none() && a.canonical_hash.is_some())
+    );
+    let reserve = store
+        .get_factor_detail(&first[4].factor_id.unwrap().to_string())
+        .unwrap();
+    assert_eq!(reserve.factor.status, FactorStatus::Rejected);
+    assert_eq!(reserve.factor.source_model.as_deref(), Some("mock"));
+    assert_eq!(reserve.evals.len(), 1);
+    let (again, evaluated) = ingress_round(&data, &store, &candidates[1..4], false);
+    assert_eq!(evaluated, 0);
+    assert!(
+        again
+            .iter()
+            .all(|a| a.outcome == MiningOutcome::HashDup && a.factor_id.is_none())
+    );
+    assert_eq!(
+        store
+            .list_factors(&ListFactorsQuery::default())
+            .unwrap()
+            .len(),
+        2
+    );
+    let avoid = store.list_frequent_rejected_factors(10).unwrap();
+    for a in &first[1..4] {
+        assert!(avoid.iter().any(|item| item.expr_toml == a.raw_expr_toml
+            && item.dup_count == 1
+            && item.reason == a.outcome.to_string()));
+    }
 }

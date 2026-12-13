@@ -64,7 +64,65 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_source_model",
         sql: include_str!("schema_v7.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 8,
+        name: "factor_canonical_hashes",
+        sql: include_str!("schema_v8.sql"),
+    },
 ];
+
+fn needs_backfill(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM factors WHERE kind = 'expr' AND canonical_hash IS NULL)
+         OR EXISTS(SELECT 1 FROM mining_attempts WHERE expr_hash IS NOT NULL AND canonical_hash IS NULL)",
+        [], |row| row.get(0),
+    )?)
+}
+
+pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
+    sqlite::migrate(conn, NAMESPACE, FACTOR_MIGRATIONS)?;
+    if !needs_backfill(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (table, column, predicate) in [
+        ("factors", "expr_toml", "kind = 'expr'"),
+        ("mining_attempts", "raw_expr_toml", "expr_hash IS NOT NULL"),
+    ] {
+        let mut select = tx.prepare(&format!(
+            "SELECT id, {column}, expr_hash FROM {table} WHERE {predicate} AND canonical_hash IS NULL
+             AND id > ?1 ORDER BY id LIMIT 512"
+        ))?;
+        let mut update =
+            tx.prepare(&format!("UPDATE {table} SET canonical_hash=?1 WHERE id=?2"))?;
+        let mut last = i64::MIN;
+        loop {
+            let rows = select
+                .query_map([last], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                break;
+            }
+            for (id, raw, fallback) in rows {
+                let hash = FactorSpec::parse_toml(&raw)
+                    .and_then(|spec| check_factor(&spec))
+                    .map_or(fallback, |checked| checked.canonical_hash);
+                update.execute(params![hash, id])?;
+                last = id;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 
 fn now() -> String {
@@ -126,6 +184,7 @@ fn record_from_row(r: &rusqlite::Row<'_>, parent_ids: Vec<i64>) -> Result<Factor
         description: r.get("description")?,
         expr_toml: r.get("expr_toml")?,
         expr_hash: r.get("expr_hash")?,
+        canonical_hash: r.get("canonical_hash")?,
         status: parse_stored(r.get("status")?)?,
         status_note: r.get("status_note")?,
         source: parse_stored(r.get("source")?)?,
@@ -238,7 +297,7 @@ impl FactorStore {
     }
     fn open_rw(&self) -> Result<Connection> {
         let mut conn = sqlite::open_read_write(&self.path, &self.config)?;
-        sqlite::migrate(&mut conn, NAMESPACE, FACTOR_MIGRATIONS)?;
+        migrate_factor_schema(&mut conn)?;
         Ok(conn)
     }
 
@@ -258,7 +317,7 @@ impl FactorStore {
                     .into(),
             )),
             0 => Ok(None),
-            version if version == i64::from(CURRENT_DB_VERSION) => Ok(Some(conn)),
+            version if version == i64::from(CURRENT_DB_VERSION) && !needs_backfill(&conn)? => Ok(Some(conn)),
             _ => {
                 drop(conn);
                 self.open_rw()?;
@@ -289,9 +348,9 @@ impl FactorStore {
             .map(|p| resolve(&tx, p))
             .collect::<Result<BTreeSet<_>>>()?;
         let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
-        tx.execute("INSERT INTO factors (name,description,expr_toml,expr_hash,status,source,source_model,created_at,updated_at)
-                    VALUES (?1,?2,?3,?4,'draft',?5,?6,?7,?7)",
-                    params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now()])?;
+        tx.execute("INSERT INTO factors (name,description,expr_toml,expr_hash,status,source,source_model,created_at,updated_at,canonical_hash)
+                    VALUES (?1,?2,?3,?4,'draft',?5,?6,?7,?7,?8)",
+                    params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now(),checked.canonical_hash])?;
         let id = tx.last_insert_rowid();
         for parent in parents {
             tx.execute(

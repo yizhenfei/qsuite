@@ -1,5 +1,214 @@
 use super::*;
 
+fn checked(expr: &str) -> CheckedFactor {
+    check_factor(&formula(expr)).unwrap()
+}
+
+fn equivalent(left: &str, right: &str) {
+    let (a, b) = (checked(left), checked(right));
+    assert_eq!(
+        a.oriented_canonical_hash, b.oriented_canonical_hash,
+        "{left} vs {right}"
+    );
+    assert_eq!(a.canonical_hash, b.canonical_hash);
+    assert_eq!(a.rank_equiv_hash, b.rank_equiv_hash);
+    assert_eq!(a.skeleton_hash, b.skeleton_hash);
+}
+
+#[test]
+fn canonical_commutative_calls() {
+    for (a, b) in [
+        ("ts_corr(close,open,20)", "ts_corr(open,close,20)"),
+        ("close+open", "open+close"),
+        ("pe*pb", "pb*pe"),
+        ("max(close,open)", "max(open,close)"),
+        ("min(close,open)", "min(open,close)"),
+        (
+            "where(is_st && has_price_limit,close,0)",
+            "where(has_price_limit && is_st,close,0)",
+        ),
+        (
+            "where(is_st || has_price_limit,close,0)",
+            "where(has_price_limit || is_st,close,0)",
+        ),
+    ] {
+        equivalent(a, b);
+    }
+    assert_ne!(checked("pe+pb").expr_hash, checked("pb+pe").expr_hash);
+}
+
+#[test]
+fn canonical_signs_and_identities() {
+    for (a, b) in [
+        ("-(neg(close))", "close"),
+        ("abs(abs(-close))", "abs(close)"),
+        ("cs_rank(cs_rank(close))", "cs_rank(close)"),
+        (
+            "to_raw_number(to_raw_number(close))",
+            "to_raw_number(close)",
+        ),
+        ("(-pe)*(-pb)", "pe*pb"),
+        ("(-close)/open", "-(close/open)"),
+        ("close/(-open)", "-(close/open)"),
+        ("close/-2.0", "-(close/2.0)"),
+        ("-2.0/pe", "-(2.0/pe)"),
+        ("close * -2.0", "-(close * 2.0)"),
+        ("-close * 2.0", "-(close * 2.0)"),
+        ("-1 * close", "-close"),
+        ("close / -1.0", "-close"),
+        ("0.0 + pe - 0", "pe"),
+        ("0-pe", "-pe"),
+        ("-close + open", "open-close"),
+        ("close + -open", "close-open"),
+        ("-close + -open", "-(close+open)"),
+        ("-close - open", "-(close+open)"),
+        ("close - -open", "close+open"),
+    ] {
+        equivalent(a, b);
+    }
+    assert_ne!(
+        checked("pe*0").canonical_hash,
+        checked("pb*0").canonical_hash
+    );
+    assert_ne!(
+        checked("pe-pe").canonical_hash,
+        checked("pb-pb").canonical_hash
+    );
+}
+
+#[test]
+fn canonical_subtraction_orientation() {
+    let [a, b, c, d] = ["close-open", "open-close", "-(close-open)", "-(open-close)"].map(checked);
+    for other in [&b, &c, &d] {
+        assert_eq!(a.canonical_hash, other.canonical_hash);
+        assert_eq!(a.rank_equiv_hash, other.rank_equiv_hash);
+    }
+    assert_eq!(a.oriented_canonical_hash, d.oriented_canonical_hash);
+    assert_eq!(b.oriented_canonical_hash, c.oriented_canonical_hash);
+    assert_ne!(a.oriented_canonical_hash, b.oriented_canonical_hash);
+}
+
+#[test]
+fn canonical_conditionals() {
+    for (a, b) in [
+        ("close<open", "open>close"),
+        ("close<=open", "open>=close"),
+        ("!!is_st", "is_st"),
+    ] {
+        equivalent(
+            &format!("where({a},close,0)"),
+            &format!("where({b},close,0.0)"),
+        );
+    }
+    equivalent("where(!is_st,open,close)", "where(is_st,close,open)");
+}
+
+#[test]
+fn canonical_outer_peeling_respects_scope() {
+    let a = checked("-cs_rank(cs_ind_neutralize_industry(pe-pb))");
+    let b = checked("cs_zscore(pb-pe)*3.0");
+    assert_eq!(a.rank_equiv_hash, b.rank_equiv_hash);
+    assert!(a.has_outer_ind_neut && !b.has_outer_ind_neut);
+    assert!(!checked("cs_ind_neutralize_sector(close)+pe").has_outer_ind_neut);
+    let base = checked("close");
+    assert_ne!(
+        base.rank_equiv_hash,
+        checked("cs_ind_neutralize_sector(close)").rank_equiv_hash
+    );
+    assert_ne!(
+        base.canonical_hash,
+        checked("cs_rank(close)").canonical_hash
+    );
+    assert_eq!(
+        base.rank_equiv_hash,
+        checked("cs_scale(close)/-3.0").rank_equiv_hash
+    );
+    assert_ne!(base.rank_equiv_hash, checked("close*0").rank_equiv_hash);
+}
+
+#[test]
+fn canonical_skeleton_parameters() {
+    for (a, b) in [
+        ("ts_ret(close,1)", "ts_ret(close,20)"),
+        ("ts_delay(close,1)", "ts_delay(close,5)"),
+        ("ts_sma(close,1,1)", "ts_sma(close,5,2)"),
+        ("ts_corr(close,open,1)", "ts_corr(close,open,20)"),
+        ("where(pe>0.2,pe,0)", "where(pe>0.4,pe,0)"),
+        ("ts_ret(close,1)+pe", "ts_ret(close,10)+pe"),
+    ] {
+        let (x, y) = (checked(a), checked(b));
+        assert_eq!(x.skeleton_hash, y.skeleton_hash);
+        assert_ne!(x.canonical_hash, y.canonical_hash);
+    }
+    assert_ne!(checked("pe+1").skeleton_hash, checked("pe+2").skeleton_hash);
+}
+
+#[test]
+fn reachable_asset_groups_and_mixed_scope() {
+    let base = checked("turnover_rate");
+    assert_eq!(base.asset_scope, AssetScope::Universal);
+    let dead = check_factor(
+        &FactorSpec::parse_toml(
+            "[steps]\na='etf_share'\nb='cs_ind_neutralize_sector(fin_roe)'\noutput='turnover_rate'",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dead.asset_scope, base.asset_scope);
+    assert_eq!(dead.field_groups, ["ohlcv"]);
+    assert_eq!(dead.expr_hash, base.expr_hash);
+    assert_eq!(dead.canonical_hash, base.canonical_hash);
+    assert_eq!(dead.oriented_canonical_hash, base.oriented_canonical_hash);
+    assert_eq!(dead.rank_equiv_hash, base.rank_equiv_hash);
+    assert_eq!(dead.skeleton_hash, base.skeleton_hash);
+    let etf = checked("etf_share+volume");
+    assert_eq!(etf.asset_scope, AssetScope::EtfOnly);
+    assert_eq!(etf.field_groups, ["ohlcv", "etf"]);
+    assert_eq!(
+        checked("turnover_rate_f").asset_scope,
+        AssetScope::StockOnly
+    );
+    let stock = checked(
+        "evt_holder_num + fin_roe + cs_rank(margin_buy) + pe + cs_ind_neutralize_sector(close/bench_close)",
+    );
+    assert_eq!(stock.asset_scope, AssetScope::StockOnly);
+    assert_eq!(
+        stock.field_groups,
+        [
+            "ohlcv",
+            "benchmark",
+            "industry",
+            "cap_valuation",
+            "fundamental",
+            "flow_margin",
+            "event"
+        ]
+    );
+    for expr in [
+        "to_raw_number(etf_share)+fin_roe",
+        "cs_ind_neutralize_sector(to_raw_number(etf_share))",
+    ] {
+        let error = check_factor(&formula(expr)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot mix stock-only fields or operators with ETF-only fields")
+        );
+    }
+}
+
+#[test]
+fn canonical_shared_diamond() {
+    use std::fmt::Write;
+    let mut source = String::from("[steps]\ns0='close'\n");
+    for i in 0..20 {
+        writeln!(source, "s{}='s{i}+s{i}'", i + 1).unwrap();
+    }
+    source.push_str("output='s20'");
+    let spec = FactorSpec::parse_toml(&source).unwrap();
+    assert_eq!(check_factor(&spec).unwrap().canonical_hash.len(), 64);
+}
+
 fn formula(expr: &str) -> FactorSpec {
     FactorSpec::parse_toml(&format!("[steps]\noutput = '{expr}'")).unwrap()
 }

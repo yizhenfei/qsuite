@@ -1094,6 +1094,8 @@ fn v2_migrates_and_persists_mining_audit() {
          DROP TABLE mining_attempts;
          DROP TABLE mining_runs;
          DROP TABLE factor_lgbm_specs;
+         DROP INDEX idx_factors_canonical_hash;
+         ALTER TABLE factors DROP COLUMN canonical_hash;
          ALTER TABLE factors DROP COLUMN source_model;
          ALTER TABLE factors DROP COLUMN kind;
          DELETE FROM schema_migrations WHERE namespace = 'factor' AND version > 2;",
@@ -1142,6 +1144,7 @@ fn v2_migrates_and_persists_mining_audit() {
         candidate_index: 0,
         factor_id: None,
         expr_hash: None,
+        canonical_hash: None,
         hypothesis: Some("test"),
         raw_expr_toml: "invalid TOML",
         repair_count: 2,
@@ -1421,7 +1424,12 @@ fn v3_migration_preserves_runs_with_empty_conversations() {
     let conn = Connection::open(store.path()).unwrap();
     conn.execute_batch(
         "DROP TABLE mining_messages;
+         DROP INDEX idx_mining_attempts_canonical;
+         DROP INDEX idx_mining_attempts_canon_global;
+         ALTER TABLE mining_attempts DROP COLUMN canonical_hash;
          DROP TABLE factor_lgbm_specs;
+         DROP INDEX idx_factors_canonical_hash;
+         ALTER TABLE factors DROP COLUMN canonical_hash;
          ALTER TABLE factors DROP COLUMN source_model;
          ALTER TABLE factors DROP COLUMN kind;
          DELETE FROM schema_migrations WHERE namespace = 'factor' AND version > 3;",
@@ -1524,6 +1532,7 @@ fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
                 candidate_index,
                 factor_id: None,
                 expr_hash: None,
+                canonical_hash: None,
                 hypothesis: None,
                 raw_expr_toml: "[",
                 repair_count: 0,
@@ -1601,8 +1610,9 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
                 run_id,
                 round_no: 1,
                 candidate_index,
-                factor_id: Some(factor.id),
+                factor_id: (candidate_index != 2).then_some(factor.id),
                 expr_hash: Some(&factor.expr_hash),
+                canonical_hash: factor.canonical_hash.as_deref(),
                 hypothesis: None,
                 raw_expr_toml: &factor.expr_toml,
                 repair_count: 0,
@@ -1726,6 +1736,7 @@ fn mining_attempt(
             candidate_index,
             factor_id: Some(factor.id),
             expr_hash: Some(&factor.expr_hash),
+            canonical_hash: factor.canonical_hash.as_deref(),
             hypothesis: None,
             raw_expr_toml: &factor.expr_toml,
             repair_count: 0,
@@ -1798,4 +1809,65 @@ fn crowded_factors_count_only_correlated_conflicts_with_accepted_factors() {
         expected[..1]
     );
     assert!(store.list_crowded_accepted_factors(0).unwrap().is_empty());
+}
+
+#[test]
+fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
+    use qsuite_factor::{FactorSpec, check_factor};
+    use qsuite_storage::sqlite::migrate;
+    for raw in [false, true] {
+        let fixture = Fixture::new();
+        std::fs::create_dir_all(&fixture.dir).unwrap();
+        let store = &fixture.store;
+        let mut db = Connection::open(store.path()).unwrap();
+        migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..7]).unwrap();
+        let a = "[steps]\noutput='ts_corr(close, volume, 3)'";
+        let b = "[steps]\noutput='ts_corr(volume, close, 3)'";
+        let check = |raw| check_factor(&FactorSpec::parse_toml(raw).unwrap()).unwrap();
+        let ca = check(a);
+        let cb = check(b);
+        assert_ne!(ca.expr_hash, cb.expr_hash);
+        assert_eq!(ca.canonical_hash, cb.canonical_hash);
+        db.execute("INSERT INTO factors (id,expr_toml,expr_hash,kind,status,source,created_at,updated_at) VALUES
+            (1,?1,?2,'expr','draft','manual','a','b'),
+            (2,?3,?4,'expr','accepted','llm','a','b'),
+            (3,'model','model-hash','lgbm','draft','manual','a','b'),
+            (4,'[','legacy','expr','draft','manual','a','b')",
+            [a, &ca.expr_hash, b, &cb.expr_hash]).unwrap();
+        db.execute_batch("INSERT INTO mining_runs (id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
+            VALUES (1,'model','endpoint','hash','config','completed','a','b');").unwrap();
+        db.execute("INSERT INTO mining_attempts (run_id,round_no,candidate_index,expr_hash,raw_expr_toml,outcome,diagnostic_json,created_at) VALUES
+            (1,1,0,?1,?2,'quality_failed','{}','a'),
+            (1,1,1,'fallback','[','complexity_exceeded','{}','a'),
+            (1,1,2,NULL,'[','parse_error','{}','a')", [&ca.expr_hash, a]).unwrap();
+        if raw {
+            migrate(&mut db, "factor", FACTOR_MIGRATIONS).unwrap();
+        } else {
+            migrate_factor_schema(&mut db).unwrap();
+        }
+        let history = store
+            .lookup_canonical_history(&[&ca.canonical_hash])
+            .unwrap();
+        assert_eq!(factor_version(&db), 8);
+        assert_eq!(
+            history[&ca.canonical_hash]
+                .iter()
+                .map(|e| e.factor_id)
+                .collect::<Vec<_>>(),
+            [Some(2), Some(1)]
+        );
+        assert_eq!(store.get_factor("3").unwrap().canonical_hash, None);
+        assert_eq!(
+            store.get_factor("4").unwrap().canonical_hash.as_deref(),
+            Some("legacy")
+        );
+        let attempts = store.list_mining_attempts(1).unwrap();
+        assert_eq!(
+            attempts[0].canonical_hash.as_ref(),
+            Some(&ca.canonical_hash)
+        );
+        assert_eq!(attempts[1].canonical_hash.as_deref(), Some("fallback"));
+        assert_eq!(attempts[2].canonical_hash, None);
+        assert!(store.list_frequent_rejected_factors(10).unwrap().is_empty());
+    }
 }

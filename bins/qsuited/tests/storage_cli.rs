@@ -332,6 +332,20 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
         CURRENT_DB_VERSION
     );
     assert_eq!(
+        value::<i64>(
+            &db,
+            "SELECT count(*) FROM factors WHERE kind='expr' AND canonical_hash=expr_hash"
+        ),
+        2
+    );
+    assert_eq!(
+        value::<i64>(
+            &db,
+            "SELECT canonical_hash IS NULL FROM factors WHERE id=12"
+        ),
+        1
+    );
+    assert_eq!(
         value::<String>(&db, "SELECT kind FROM factors WHERE id=10"),
         "expr"
     );

@@ -28,7 +28,7 @@ mining_record! {
 mining_record! {
     MiningAttemptRecord, outcome: MiningOutcome,
     id: i64, run_id: i64, round_no: usize, candidate_index: usize, factor_id: Option<i64>,
-    expr_hash: Option<String>, hypothesis: Option<String>, raw_expr_toml: String,
+    expr_hash: Option<String>, canonical_hash: Option<String>, hypothesis: Option<String>, raw_expr_toml: String,
     repair_count: usize, diagnostic_json: String, created_at: String,
 }
 mining_record! {
@@ -105,6 +105,7 @@ pub struct CreateMiningAttemptInput<'a> {
     pub candidate_index: usize,
     pub factor_id: Option<i64>,
     pub expr_hash: Option<&'a str>,
+    pub canonical_hash: Option<&'a str>,
     pub hypothesis: Option<&'a str>,
     pub raw_expr_toml: &'a str,
     pub repair_count: usize,
@@ -154,11 +155,11 @@ impl FactorStore {
     pub fn record_mining_attempt(&self, input: CreateMiningAttemptInput<'_>) -> Result<MiningAttemptRecord> {
         Ok(self.existing_rw(&format!("mining run #{}", input.run_id))?.query_row(
             "INSERT INTO mining_attempts (run_id,round_no,candidate_index,factor_id,expr_hash,hypothesis,
-             raw_expr_toml,repair_count,outcome,diagnostic_json,created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) RETURNING *",
+             raw_expr_toml,repair_count,outcome,diagnostic_json,created_at,canonical_hash)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING *",
             params![input.run_id, input.round_no, input.candidate_index, input.factor_id, input.expr_hash,
                 input.hypothesis, input.raw_expr_toml, input.repair_count,
-                input.outcome.to_string(), input.diagnostic_json, now()],
+                input.outcome.to_string(), input.diagnostic_json, now(), input.canonical_hash],
             MiningAttemptRecord::read,
         )?)
     }
@@ -226,13 +227,32 @@ impl FactorStore {
         if limit == 0 { return Ok(Vec::new()); }
         let Some(conn) = self.open_ro_if_exists()? else { return Ok(Vec::new()); };
         let mut stmt = conn.prepare(
-            "SELECT f.id, f.expr_toml,
-                    COALESCE(SUM(CASE WHEN ma.outcome = 'hash_dup' THEN 1 ELSE 0 END), 0) AS dup_count,
+            "WITH duplicates AS (
+                SELECT COALESCE(canonical_hash, expr_hash) AS hash, COUNT(*) AS n
+                FROM mining_attempts WHERE outcome='hash_dup' GROUP BY hash
+             ), suppressed AS (
+                SELECT MAX(id) AS id FROM mining_attempts
+                WHERE factor_id IS NULL AND outcome IN ('quality_failed', 'too_correlated')
+                GROUP BY COALESCE(canonical_hash, expr_hash, raw_expr_toml)
+             )
+             SELECT f.id AS id, f.expr_toml,
+                    COALESCE(d.n, 0) + COUNT(CASE WHEN ma.outcome='hash_dup'
+                        AND (ma.canonical_hash IS NULL OR ma.canonical_hash IS NOT f.canonical_hash)
+                        THEN 1 END) AS dup_count,
                     COALESCE(MAX(CASE WHEN ma.outcome IN ('quality_failed', 'too_correlated')
                                       THEN ma.outcome END), 'rejected') AS reason
              FROM factors f LEFT JOIN mining_attempts ma ON ma.factor_id = f.id
+             LEFT JOIN duplicates d ON d.hash = f.canonical_hash
              WHERE f.source = 'llm' AND f.status = 'rejected'
-             GROUP BY f.id ORDER BY dup_count DESC, f.id DESC LIMIT ?1"
+             GROUP BY f.id
+             UNION ALL
+             SELECT ma.id, ma.raw_expr_toml, COALESCE(d.n, 0), ma.outcome
+             FROM suppressed s JOIN mining_attempts ma ON ma.id=s.id
+             LEFT JOIN duplicates d ON d.hash=COALESCE(ma.canonical_hash, ma.expr_hash)
+             WHERE NOT EXISTS (SELECT 1 FROM factors f
+                 WHERE f.canonical_hash=COALESCE(ma.canonical_hash, ma.expr_hash)
+                    OR (f.canonical_hash IS NULL AND f.expr_hash=COALESCE(ma.canonical_hash, ma.expr_hash)))
+             ORDER BY dup_count DESC, id DESC LIMIT ?1"
         )?;
         let fetch_limit = i64::try_from(limit.saturating_mul(8).max(200)).unwrap_or(i64::MAX);
         let entries = stmt.query_map([fetch_limit], |row| {
@@ -261,5 +281,70 @@ impl FactorStore {
             }
         }
         Ok(result)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalHistoryEntry {
+    pub factor_id: Option<i64>,
+    pub status: FactorStatus,
+    pub expr_hash: Option<String>,
+    pub expr_toml: String,
+}
+
+impl FactorStore {
+    pub fn lookup_canonical_history(
+        &self,
+        canonical_hashes: &[&str],
+    ) -> Result<std::collections::HashMap<String, Vec<CanonicalHistoryEntry>>> {
+        let mut found = std::collections::HashMap::<String, Vec<CanonicalHistoryEntry>>::new();
+        if canonical_hashes.is_empty() {
+            return Ok(found);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(found);
+        };
+        let mut hashes = canonical_hashes.to_vec();
+        hashes.sort_unstable();
+        hashes.dedup();
+        for chunk in hashes.chunks(900) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT canonical_hash, id, status, expr_hash, expr_toml FROM factors
+                 WHERE kind='expr' AND canonical_hash IN ({placeholders})
+                 ORDER BY (status='accepted') DESC, (source='manual') DESC, id ASC"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            while let Some(row) = rows.next()? {
+                found
+                    .entry(row.get(0)?)
+                    .or_default()
+                    .push(CanonicalHistoryEntry {
+                        factor_id: Some(row.get(1)?),
+                        status: parse_stored(row.get(2)?)?,
+                        expr_hash: Some(row.get(3)?),
+                        expr_toml: row.get(4)?,
+                    });
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT canonical_hash, expr_hash, raw_expr_toml FROM mining_attempts
+                 WHERE factor_id IS NULL AND outcome IN ('quality_failed','too_correlated')
+                 AND canonical_hash IN ({placeholders}) ORDER BY id ASC"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            while let Some(row) = rows.next()? {
+                let entries = found.entry(row.get(0)?).or_default();
+                let expr_hash = row.get(1)?;
+                if !entries.iter().any(|entry| entry.expr_hash == expr_hash) {
+                    entries.push(CanonicalHistoryEntry {
+                        factor_id: None,
+                        status: FactorStatus::Rejected,
+                        expr_hash,
+                        expr_toml: row.get(2)?,
+                    });
+                }
+            }
+        }
+        Ok(found)
     }
 }

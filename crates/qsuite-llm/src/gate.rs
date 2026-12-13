@@ -202,3 +202,53 @@ pub fn should_replace_existing(
 fn valid_nonnegative(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }
+
+pub const INGRESS_MIN_COVERAGE_RATIO: f64 = 0.20;
+pub const INGRESS_MAX_TIE_RATIO: f64 = 0.85;
+pub const INGRESS_MIN_RANK_AUTOCORR_1D: f64 = -0.25;
+pub const INGRESS_NEAR_MISS_MIN_IC: f64 = 0.015;
+pub const INGRESS_NEAR_MISS_MIN_T_STAT: f64 = 2.0;
+pub const INGRESS_CLONE_CORR_CUTOFF: f64 = 0.92;
+
+pub fn passes_panel_health(health: &qsuite_eval::SignalHealthSummary) -> bool {
+    health.coverage_ratio.is_finite()
+        && health.coverage_ratio >= INGRESS_MIN_COVERAGE_RATIO
+        && health.max_tie_ratio.is_finite()
+        && health.max_tie_ratio <= INGRESS_MAX_TIE_RATIO
+        && health
+            .rank_autocorr_1d
+            .is_none_or(|r| r.is_finite() && r >= INGRESS_MIN_RANK_AUTOCORR_1D)
+}
+
+pub fn should_persist_rejected_quality(
+    report: &FactorEvalReport,
+    universe_avg_size: f64,
+    health: &qsuite_eval::SignalHealthSummary,
+    cfg: &QualityGateConfig,
+) -> bool {
+    if !passes_panel_health(health) {
+        return false;
+    }
+    if passes_signal_gate(
+        &report.rank_ic,
+        report.portfolio.avg_pool_count,
+        universe_avg_size,
+        cfg,
+    ) {
+        return true;
+    }
+    if cfg.auto_flip_sign {
+        health.max_abs_rank_ic >= INGRESS_NEAR_MISS_MIN_IC
+            && health.max_abs_rank_ic_t_stat >= INGRESS_NEAR_MISS_MIN_T_STAT
+    } else {
+        health.max_pos_rank_ic >= INGRESS_NEAR_MISS_MIN_IC
+            && health.max_pos_rank_ic_t_stat >= INGRESS_NEAR_MISS_MIN_T_STAT
+    }
+}
+
+pub fn should_persist_correlated_reserve(
+    corr: f64,
+    health: &qsuite_eval::SignalHealthSummary,
+) -> bool {
+    corr.is_finite() && corr < INGRESS_CLONE_CORR_CUTOFF && passes_panel_health(health)
+}

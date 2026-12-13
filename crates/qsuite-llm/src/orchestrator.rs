@@ -633,6 +633,49 @@ impl RoundPerf {
     }
 }
 
+fn dedup_key(checked: &CheckedFactor, auto_flip_sign: bool) -> &str {
+    if auto_flip_sign {
+        &checked.canonical_hash
+    } else {
+        &checked.oriented_canonical_hash
+    }
+}
+
+type HistoryMatches = HashMap<String, (Option<i64>, FactorStatus)>;
+
+fn lookup_history<'a>(
+    store: &FactorStore,
+    candidates: impl Iterator<Item = &'a CheckedFactor>,
+    auto_flip: bool,
+) -> Result<HistoryMatches, LlmError> {
+    let candidates: Vec<_> = candidates.collect();
+    let hashes: Vec<_> = candidates
+        .iter()
+        .map(|c| c.canonical_hash.as_str())
+        .collect();
+    let history = store.lookup_canonical_history(&hashes)?;
+    let mut matches = HistoryMatches::new();
+    for checked in candidates {
+        let Some(entries) = history.get(&checked.canonical_hash) else {
+            continue;
+        };
+        if let Some(entry) = entries.iter().find(|entry| {
+            auto_flip
+                || entry.expr_hash.as_deref() == Some(checked.expr_hash.as_str())
+                || FactorSpec::parse_toml(&entry.expr_toml)
+                    .ok()
+                    .and_then(|spec| check_factor(&spec).ok())
+                    .is_some_and(|c| c.oriented_canonical_hash == checked.oriented_canonical_hash)
+        }) {
+            matches.insert(
+                dedup_key(checked, auto_flip).to_owned(),
+                (entry.factor_id, entry.status),
+            );
+        }
+    }
+    Ok(matches)
+}
+
 struct MiningSession<'a> {
     perf: RoundPerf,
     pool: &'a ComputePool,
@@ -645,7 +688,7 @@ struct MiningSession<'a> {
     round_panels: HashMap<i64, DedupRankPanel>,
     round_fields: FieldSet,
     accepted: Vec<FactorRecord>,
-    hashes: HashMap<String, (i64, FactorStatus)>,
+    hashes: HistoryMatches,
     round_ids: HashSet<i64>,
 }
 
@@ -655,22 +698,30 @@ enum Precheck {
     Ready(Box<PendingCandidate>),
 }
 
+type AttemptHashes<'a> = Option<(&'a str, &'a str)>;
+
 type AttemptOutcome = (MiningOutcome, RoundFeedbackItem);
 
 struct RejectedCandidate {
     outcome: MiningOutcome,
     factor_id: Option<i64>,
     expr_hash: Option<String>,
+    canonical_hash: Option<String>,
     detail: Value,
     feedback: SanitizedOutcome,
 }
 
 impl RejectedCandidate {
-    fn duplicate((id, status): (i64, FactorStatus), hash: &str) -> Self {
+    fn duplicate(
+        (id, status): (Option<i64>, FactorStatus),
+        hash: &str,
+        canonical_hash: &str,
+    ) -> Self {
         Self {
             outcome: MiningOutcome::HashDup,
-            factor_id: Some(id),
+            factor_id: id,
             expr_hash: Some(hash.into()),
+            canonical_hash: Some(canonical_hash.into()),
             detail: Value::Null,
             feedback: SanitizedOutcome::ExactDuplicate {
                 previous_status: status.to_string(),
@@ -684,23 +735,25 @@ impl RejectedCandidate {
             outcome,
             factor_id: None,
             expr_hash: None,
+            canonical_hash: None,
             detail: json!(error),
             feedback: SanitizedOutcome::SyntaxOrTypeError { error },
         }
     }
 }
 
-type QualityEvaluation = (
-    FactorEvalReport,
-    QualityVerdict,
-    Option<(DedupRankPanel, FactorFingerprint)>,
-);
+struct QualityEvaluation {
+    report: FactorEvalReport,
+    verdict: QualityVerdict,
+    health: qsuite_eval::SignalHealthSummary,
+    universe_avg: f64,
+    panel_and_fp: Option<(DedupRankPanel, FactorFingerprint)>,
+}
 
 struct PendingCandidate {
     spec: FactorSpec,
     checked: CheckedFactor,
     expr_toml: String,
-    flipped_hash: Option<String>,
     unflipped_toml: Option<String>,
     raw_rank_ic_mean: Option<f64>,
     probe_screened_out: bool,
@@ -1104,16 +1157,19 @@ impl<'a> MineOrchestrator<'a> {
                     if failed { break; }
                 }
                 session.round_ids.clear();
-                let hashes: Vec<_> = staged.iter().filter_map(|(_, _, stage)| match stage {
-                    Ok(Precheck::Ready(pending)) => Some(pending.checked.expr_hash.as_str()),
+                let auto_flip = self.config.quality_gate.auto_flip_sign;
+                let checked = staged.iter().filter_map(|(_, _, stage)| match stage {
+                    Ok(Precheck::Ready(pending)) => Some(&pending.checked),
                     _ => None,
-                }).collect();
-                session.hashes = store.lookup_factor_hashes(&hashes)?;
+                });
+                session.hashes = lookup_history(store, checked, auto_flip)?;
                 for (_, _, stage) in &mut staged {
                     if let Ok(Precheck::Ready(pending)) = stage
-                        && let Some(&existing) = session.hashes.get(&pending.checked.expr_hash)
+                        && let Some(&existing) = session.hashes.get(dedup_key(&pending.checked, auto_flip))
                     {
-                        *stage = Ok(Precheck::Rejected(RejectedCandidate::duplicate(existing, &pending.checked.expr_hash)));
+                        *stage = Ok(Precheck::Rejected(RejectedCandidate::duplicate(
+                            existing, &pending.checked.expr_hash, &pending.checked.canonical_hash,
+                        )));
                     }
                 }
                 let warmup = staged.iter().filter_map(|(_, _, stage)| match stage {
@@ -1214,11 +1270,12 @@ impl<'a> MineOrchestrator<'a> {
     fn auditor<'c>(
         &self, candidate: &'c GeneratedCandidate, position: (i64, usize, usize),
         snapshot: &'c ConversationSnapshot<'c>, probe_audit: Option<WindowProbeAudit>,
-    ) -> impl Fn(MiningOutcome, Option<i64>, Option<&str>, Value, SanitizedOutcome)
+    ) -> impl Fn(MiningOutcome, Option<i64>, AttemptHashes<'_>, Value, SanitizedOutcome)
         -> Result<AttemptOutcome, LlmError> + use<'a, 'c> {
         let store = self.factor_store;
         let lock = self.write_lock;
-        move |outcome, factor_id, expr_hash: Option<&str>, detail, feedback| {
+        move |outcome, factor_id, hashes: AttemptHashes<'_>, detail, feedback| {
+            let (expr_hash, canonical_hash) = hashes.unzip();
             let name = candidate
                 .name
                 .as_deref()
@@ -1240,7 +1297,7 @@ impl<'a> MineOrchestrator<'a> {
             let _guard = write_guard(lock);
             store.record_mining_attempt(CreateMiningAttemptInput {
                 run_id: position.0, round_no: position.1, candidate_index: position.2,
-                factor_id, expr_hash, hypothesis: Some(&candidate.hypothesis),
+                factor_id, expr_hash, canonical_hash, hypothesis: Some(&candidate.hypothesis),
                 raw_expr_toml: &candidate.expr_toml, repair_count: 0, outcome,
                 diagnostic_json: &diagnostic.to_string(),
             })?;
@@ -1276,6 +1333,7 @@ impl<'a> MineOrchestrator<'a> {
             let reasons: Vec<_> = failures.iter().map(|failure| format!("{failure:?}")).collect();
             return Ok(Precheck::Rejected(RejectedCandidate {
                 outcome: ComplexityExceeded, factor_id: None, expr_hash: Some(checked.expr_hash),
+                canonical_hash: Some(checked.canonical_hash),
                 detail: json!(reasons), feedback: SanitizedOutcome::TooComplex { reasons },
             }));
         }
@@ -1297,20 +1355,19 @@ impl<'a> MineOrchestrator<'a> {
         };
         let audit = self.auditor(candidate, position, snapshot, probe_audit);
         let audit_rejection = |rejected: RejectedCandidate| {
-            audit(rejected.outcome, rejected.factor_id, rejected.expr_hash.as_deref(), rejected.detail, rejected.feedback)
+            audit(rejected.outcome, rejected.factor_id, rejected.expr_hash.as_deref().zip(rejected.canonical_hash.as_deref()), rejected.detail, rejected.feedback)
         };
-        let PendingCandidate { checked, expr_toml, flipped_hash, evaluation, mut conflicts, .. } = match stage {
+        let PendingCandidate { checked, expr_toml, evaluation, mut conflicts, .. } = match stage {
             Precheck::Evaluating => unreachable!(),
             Precheck::Rejected(rejected) => return audit_rejection(rejected),
             Precheck::Ready(pending) => *pending,
         };
-        for hash in std::iter::once(checked.expr_hash.as_str()).chain(flipped_hash.as_deref()) {
-            if let Some(&existing) = session.hashes.get(hash) {
-                return audit_rejection(RejectedCandidate::duplicate(existing, hash));
-            }
+        let key = dedup_key(&checked, self.config.quality_gate.auto_flip_sign);
+        if let Some(&existing) = session.hashes.get(key) {
+            return audit_rejection(RejectedCandidate::duplicate(existing, &checked.expr_hash, &checked.canonical_hash));
         }
         if let Some(error) = context_error.take() { return Err(error); }
-        let (report, verdict, panel_and_fp) = evaluation.expect("evaluated candidate")?;
+        let QualityEvaluation { report, verdict, panel_and_fp, universe_avg, health } = evaluation.expect("evaluated candidate")?;
         let dedup_gate = &self.config.dedup_gate;
         let mut conflict = None;
         let dedup_start = Instant::now();
@@ -1353,28 +1410,40 @@ impl<'a> MineOrchestrator<'a> {
         let panel_and_fp = panel_and_fp.filter(|_| conflict.is_none() || replace);
         let description = (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
         let guard = write_guard(self.write_lock);
-        let created = match store.create_factor(CreateFactorInput {
-            expr_toml: &expr_toml, name: None, description, parents: &[], source: FactorSource::Llm,
-            source_model: Some(&self.config.llm.model),
-        }) {
-            Ok(record) => record,
-            Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => {
-                drop(guard);
-                let existing = store.get_factor(&existing_id.to_string())?;
-                return audit_rejection(RejectedCandidate::duplicate((existing.id,existing.status), &expr_hash));
-            }
-            Err(error) => return Err(error.into()),
+        let reserve = match &conflict {
+            Some((_, corr, _)) => should_persist_correlated_reserve(*corr, &health),
+            None => should_persist_rejected_quality(&report, universe_avg, &health, &self.config.quality_gate),
         };
-        let id = created.id;
-        store.save_factor_eval(&id.to_string(), &report)?;
+        let persist = panel_and_fp.is_some() || (reserve && !store
+            .lookup_canonical_history(&[&checked.canonical_hash])?
+            .values().flatten().any(|entry| entry.factor_id.is_some()));
+        let factor_id = if persist {
+            let created = match store.create_factor(CreateFactorInput {
+                expr_toml: &expr_toml, name: None, description, parents: &[], source: FactorSource::Llm,
+                source_model: Some(&self.config.llm.model),
+            }) {
+                Ok(record) => record,
+                Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => {
+                    drop(guard);
+                    let existing = store.get_factor(&existing_id.to_string())?;
+                    return audit_rejection(RejectedCandidate::duplicate(
+                        (Some(existing.id), existing.status), &expr_hash, &checked.canonical_hash,
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            store.save_factor_eval(&created.id.to_string(), &report)?;
+            Some(created.id)
+        } else { None };
         let (outcome, detail, feedback) = if let Some((panel, fp)) = panel_and_fp {
+            let id = factor_id.expect("accepted factor persisted");
             timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
             let accepted = accept_factor(store, id, candidate.name.as_deref())?;
             if let Some((old, _, _)) = &conflict {
                 set_status(store, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
                 session.round_ids.remove(old);
                 for (other, status) in session.hashes.values_mut() {
-                    if other == old { *status = FactorStatus::Rejected; }
+                    if *other == Some(*old) { *status = FactorStatus::Rejected; }
                 }
                 session.accepted.retain(|r| r.id != *old);
                 session.fingerprints.retain(|(other, _)| other != old);
@@ -1391,19 +1460,21 @@ impl<'a> MineOrchestrator<'a> {
             let detail = json!({"replaced": conflict.map(|(old, _, _)| old)});
             (Accepted, detail, SanitizedOutcome::Accepted)
         } else if let Some((old, corr, _)) = conflict {
-            set_status(store, id, FactorStatus::Rejected, Some(&format!("dup of #{old} (corr={corr:.3})")))?;
+            if let Some(id) = factor_id {
+                set_status(store, id, FactorStatus::Rejected, Some(&format!("dup of #{old} (corr={corr:.3})")))?;
+            }
             let old_expr = &session.accepted.iter().find(|record| record.id == old).expect("accepted conflict").expr_toml;
             let feedback = SanitizedOutcome::from_correlated_conflict(old_expr.clone(), corr);
             (TooCorrelated, json!({"conflict_id": old, "corr": corr}), feedback)
         } else {
-            set_status(store, id, FactorStatus::Rejected, None)?;
+            if let Some(id) = factor_id { set_status(store, id, FactorStatus::Rejected, None)?; }
             let detail = json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
             (QualityFailed, detail, SanitizedOutcome::from_quality_verdict(&verdict))
         };
-        let status = if session.round_ids.contains(&id) { FactorStatus::Accepted } else { FactorStatus::Rejected };
-        session.hashes.insert(created.expr_hash.clone(), (id, status));
+        let status = if outcome == Accepted { FactorStatus::Accepted } else { FactorStatus::Rejected };
+        session.hashes.insert(key.to_owned(), (factor_id, status));
         drop(guard);
-        audit(outcome, Some(id), Some(&created.expr_hash), detail, feedback)
+        audit(outcome, factor_id, Some((&checked.expr_hash, &checked.canonical_hash)), detail, feedback)
     }
 }
 
@@ -1427,7 +1498,6 @@ impl PendingCandidate {
             spec,
             checked,
             expr_toml,
-            flipped_hash: None,
             unflipped_toml: None,
             raw_rank_ic_mean: None,
             probe_screened_out: false,
@@ -1447,7 +1517,9 @@ impl PendingCandidate {
                 two_sided_turnover: f64::INFINITY,
             });
         }
-        let (report, verdict, _) = self.evaluation.as_ref()?.as_ref().ok()?;
+        let QualityEvaluation {
+            report, verdict, ..
+        } = self.evaluation.as_ref()?.as_ref().ok()?;
         Some(ProbeSample {
             window,
             raw_rank_ic_mean: self.raw_rank_ic_mean.unwrap_or(0.0),
@@ -1491,8 +1563,7 @@ impl MineOrchestrator<'_> {
             let flipped_toml = negate_factor_toml(&pending.expr_toml)?;
             pending.unflipped_toml = Some(std::mem::replace(&mut pending.expr_toml, flipped_toml));
             pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
-            let hash = check_factor(&pending.spec)?.expr_hash;
-            pending.flipped_hash = Some(hash);
+            pending.checked = check_factor(&pending.spec)?;
             for value in &mut signal {
                 *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
             }
@@ -1525,7 +1596,19 @@ impl MineOrchestrator<'_> {
         } else {
             None
         };
-        Ok(Some((report, verdict, panel_and_fp)))
+        let health = ctx.inspect_signal_health(
+            &signal,
+            report.config.warmup_days,
+            eval,
+            Some(&report.rank_ic),
+        )?;
+        Ok(Some(QualityEvaluation {
+            report,
+            verdict,
+            panel_and_fp,
+            universe_avg,
+            health,
+        }))
     }
 
     fn probe_windows(
@@ -1539,7 +1622,9 @@ impl MineOrchestrator<'_> {
             .iter()
             .enumerate()
             .filter_map(|(index, (candidate_index, p))| {
-                let (report, verdict, _) = p.evaluation.as_ref()?.as_ref().ok()?;
+                let QualityEvaluation {
+                    report, verdict, ..
+                } = p.evaluation.as_ref()?.as_ref().ok()?;
                 if !should_trigger_window_probe(verdict, report, quality, cfg) {
                     return None;
                 }
@@ -1558,9 +1643,7 @@ impl MineOrchestrator<'_> {
         let grid = cfg.normalized_grid();
         let mut seen: HashSet<_> = pending
             .iter()
-            .flat_map(|(_, p)| {
-                std::iter::once(p.checked.expr_hash.clone()).chain(p.flipped_hash.clone())
-            })
+            .map(|(_, p)| dedup_key(&p.checked, quality.auto_flip_sign).to_owned())
             .collect();
         seen.extend(session.hashes.keys().cloned());
         for group in &mut groups {
@@ -1579,32 +1662,18 @@ impl MineOrchestrator<'_> {
                 let Precheck::Ready(variant) = self.precheck(&toml)? else {
                     continue;
                 };
-                if seen.insert(variant.checked.expr_hash.clone()) {
+                if seen.insert(dedup_key(&variant.checked, quality.auto_flip_sign).to_owned()) {
                     group.variants.push((w, variant));
                 }
             }
         }
         let promoted = self.evaluate_probe_batch(session, &mut groups)?;
-        let flipped: Vec<_> = groups
-            .iter()
-            .flat_map(|g| {
-                g.variants
-                    .iter()
-                    .filter_map(|(_, p)| p.flipped_hash.as_deref())
-            })
-            .collect();
-        let existing_flips = self.factor_store.lookup_factor_hashes(&flipped)?;
         for group in groups {
             let original = &mut *pending[group.index].1;
             let from = group.param.default_value;
             let mut samples: Vec<_> = group
                 .variants
                 .iter()
-                .filter(|(_, p)| {
-                    p.flipped_hash.as_ref().is_none_or(|hash| {
-                        !existing_flips.contains_key(hash) && seen.insert(hash.clone())
-                    })
-                })
                 .filter_map(|(w, p)| p.probe_sample(*w))
                 .collect();
             samples.push(original.probe_sample(from).expect("eligible default"));
@@ -1650,11 +1719,14 @@ impl MineOrchestrator<'_> {
         groups: &mut [ProbeGroup],
     ) -> Result<Option<PromotedWarmup>, LlmError> {
         let quality = &self.config.quality_gate;
-        let hashes: Vec<_> = groups
+        let variants = groups
             .iter()
-            .flat_map(|g| g.variants.iter().map(|(_, p)| p.checked.expr_hash.as_str()))
-            .collect();
-        let existing = self.factor_store.lookup_factor_hashes(&hashes)?;
+            .flat_map(|g| g.variants.iter().map(|(_, p)| &p.checked));
+        session.hashes.extend(lookup_history(
+            self.factor_store,
+            variants,
+            quality.auto_flip_sign,
+        )?);
         let mut jobs: Vec<_> = groups
             .iter_mut()
             .enumerate()
@@ -1664,7 +1736,11 @@ impl MineOrchestrator<'_> {
                     .into_iter()
                     .map(move |(window, pending)| ((index, window), candidate_index, pending))
             })
-            .filter(|(_, _, p)| !existing.contains_key(&p.checked.expr_hash))
+            .filter(|(_, _, p)| {
+                !session
+                    .hashes
+                    .contains_key(dedup_key(&p.checked, quality.auto_flip_sign))
+            })
             .collect();
         let loaded_warmup = session.context.as_ref().expect("loaded context").0;
         while let Some(probe_warmup) = jobs.iter().map(|(_, _, p)| p.checked.warmup_days).max() {
@@ -1863,7 +1939,11 @@ impl MiningSession<'_> {
             .iter()
             .enumerate()
             .filter_map(|(i, (_, p))| {
-                let Some(Ok((_, _, Some((_, fp))))) = &p.evaluation else {
+                let Some(Ok(QualityEvaluation {
+                    panel_and_fp: Some((_, fp)),
+                    ..
+                })) = &p.evaluation
+                else {
                     return None;
                 };
                 ((fp.security_count, fp.sample_days) != expected).then_some(i)
@@ -1883,7 +1963,10 @@ impl MiningSession<'_> {
                 let candidate = &mut *pending[i].1;
                 let panel = eval.extract_neutralized_panel(&candidate.spec, &self.eval)?;
                 let fp = eval.fingerprint_from_panel(&panel, &self.eval, &self.fp);
-                if let Some(Ok((_, _, slot))) = &mut candidate.evaluation {
+                if let Some(Ok(QualityEvaluation {
+                    panel_and_fp: slot, ..
+                })) = &mut candidate.evaluation
+                {
                     *slot = Some((DedupRankPanel::new(Arc::new(panel)), fp));
                 }
             }
@@ -1921,23 +2004,23 @@ impl MiningSession<'_> {
     ) -> Result<(), LlmError> {
         self.perf.dedup.quality_passed += pending
             .iter()
-            .filter(|p| matches!(&p.evaluation, Some(Ok((_, _, Some(_))))))
+            .filter(|p| {
+                matches!(
+                    &p.evaluation,
+                    Some(Ok(QualityEvaluation {
+                        panel_and_fp: Some(_),
+                        ..
+                    }))
+                )
+            })
             .count();
-        let flipped: Vec<_> = pending
-            .iter()
-            .filter_map(|p| p.flipped_hash.as_deref())
-            .collect();
-        self.hashes.extend(store.lookup_factor_hashes(&flipped)?);
         let mut candidates = Vec::new();
         for candidate in pending {
-            if candidate
-                .flipped_hash
-                .as_ref()
-                .is_some_and(|hash| self.hashes.contains_key(hash))
+            if let Some(Ok(QualityEvaluation {
+                panel_and_fp: Some((panel, fp)),
+                ..
+            })) = &candidate.evaluation
             {
-                continue;
-            }
-            if let Some(Ok((_, _, Some((panel, fp))))) = &candidate.evaluation {
                 candidates.push((panel, fp, &mut candidate.conflicts));
             }
         }

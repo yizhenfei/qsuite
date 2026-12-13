@@ -502,6 +502,7 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         kind: qsuite_factor_store::FactorKind::Expr,
         expr_toml: FORMULA.into(),
         expr_hash: "private-expression-hash".into(),
+        canonical_hash: None,
         status,
         status_note: Some("private-status-note".into()),
         source: FactorSource::Manual,

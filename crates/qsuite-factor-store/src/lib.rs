@@ -5,7 +5,7 @@ mod store;
 
 pub use error::FactorStoreError;
 pub use store::mining::*;
-pub use store::{FACTOR_MIGRATIONS, FactorStore};
+pub use store::{FACTOR_MIGRATIONS, FactorStore, migrate_factor_schema};
 pub use types::*;
 
 #[cfg(test)]
