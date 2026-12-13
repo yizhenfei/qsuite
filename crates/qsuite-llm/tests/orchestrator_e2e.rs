@@ -852,6 +852,79 @@ fn miners_share_panels_only_within_the_same_eval_scope() {
 }
 
 #[test]
+fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
+    use qsuite_eval::{DedupRankPanel, RecomputedPanelSource};
+    use qsuite_factor::FieldSet;
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("factors.db"));
+    let config = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let cfg = MineConfig::parse_toml(&config).unwrap();
+    let mine = |cache: &DedupPanelCache, output: &str| {
+        let mut miner = MineOrchestrator::new(
+            qsuite_data_engine::DataEngine::new(data.clone()),
+            &store,
+            cfg.clone(),
+            config.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_dedup_panel_cache(cache);
+        let provider = MockProvider::new([json!({"candidates":[candidate(&expr(output),&[])]})]);
+        let mut stats = None;
+        let summary = miner
+            .run(
+                &provider,
+                None,
+                Some(&mut |r| stats = r.timing.dedup_breakdown.clone()),
+            )
+            .unwrap();
+        let attempt = store
+            .list_mining_attempts(summary.run_id)
+            .unwrap()
+            .remove(0);
+        (attempt, stats.unwrap())
+    };
+    let (seed, _) = mine(&DedupPanelCache::default(), "to_raw_number(volume)");
+    assert_eq!(seed.outcome, MiningOutcome::Accepted);
+    let id = seed.factor_id.unwrap();
+    let record = store.get_factor(&id.to_string()).unwrap();
+    let spec = FactorSpec::parse_toml(&record.expr_toml).unwrap();
+    let mut engine = qsuite_data_engine::DataEngine::new(data.clone());
+    let eval = cfg.eval.to_eval_config().unwrap();
+    let request = eval
+        .data_request(0, FieldSet::from_factor(&spec).unwrap())
+        .unwrap();
+    let view = engine.prepare_shared(&request).unwrap();
+    let ctx = EvalContext(&view);
+    let scope = ctx.panel_cache_scope(&eval);
+    let packed: DedupRankPanel = ctx.extract_dedup_panel(&spec, &eval).unwrap();
+    assert!(packed.heap_bytes() * 2 <= packed.raw_bytes());
+    for (i, same) in [true, false].into_iter().enumerate() {
+        let cache = DedupPanelCache::new(packed.raw_bytes());
+        let expression = if same { &record.expr_toml } else { "stale" };
+        let source = RecomputedPanelSource::new(engine.manifest_id().unwrap(), &view, expression);
+        cache.insert(&scope, id, packed.clone(), Some(source));
+        cache.insert(&scope, id + 1000, packed.clone(), None);
+        assert!(cache.get(&scope, id).is_none());
+        let (result, stat) = mine(&cache, &format!("to_raw_number(volume) * {}", 2 + i));
+        assert_eq!(result.outcome, MiningOutcome::TooCorrelated);
+        let saved = store
+            .get_factor(&result.factor_id.unwrap().to_string())
+            .unwrap();
+        assert!(
+            saved
+                .status_note
+                .unwrap()
+                .starts_with(&format!("dup of #{id} "))
+        );
+        assert_eq!(stat.history_prefetched, usize::from(same));
+        assert_eq!(stat.history_fields_skipped > 0, same);
+        assert_eq!(stat.panels_recomputed, usize::from(!same));
+        assert!(cache.get(&scope, id).is_some());
+    }
+}
+
+#[test]
 fn disabled_panel_cache_keeps_round_dedup_and_recomputes_history() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));

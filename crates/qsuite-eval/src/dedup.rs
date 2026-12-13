@@ -117,11 +117,19 @@ impl NeutralizedPanel {
         (&self.cols[range.clone()], &self.values[range])
     }
     pub fn heap_bytes(&self) -> usize {
+        Self::storage_size(
+            self.dates.capacity(),
+            self.row_offsets.capacity(),
+            self.cols.capacity(),
+            self.values.capacity(),
+        )
+    }
+    fn storage_size(dates: usize, offsets: usize, cols: usize, values: usize) -> usize {
         size_of::<Self>()
-            + self.dates.capacity() * size_of::<TradeDate>()
-            + self.row_offsets.capacity() * size_of::<u32>()
-            + self.cols.capacity() * size_of::<u32>()
-            + self.values.capacity() * size_of::<f64>()
+            + dates * size_of::<TradeDate>()
+            + offsets * size_of::<u32>()
+            + cols * size_of::<u32>()
+            + values * size_of::<f64>()
     }
 }
 
@@ -384,13 +392,17 @@ fn quantize_row(
         return;
     }
     workspace.rank_into(values, ranks);
+    quantize_ranks(cols.iter().map(|&c| c as usize), ranks, output);
+}
+
+fn quantize_ranks(cols: impl Iterator<Item = usize>, ranks: &[f64], output: &mut [i8]) {
     let variance = ranks.iter().map(|rank| (rank - 0.5).powi(2)).sum::<f64>() / ranks.len() as f64;
     if variance == 0.0 {
         return;
     }
     let scale = 127.0 / (3.0 * variance).sqrt();
-    for (&index, &rank) in cols.iter().zip(ranks.iter()) {
-        output[index as usize] = ((rank - 0.5) * scale).round().clamp(-127.0, 127.0) as i8;
+    for (index, &rank) in cols.zip(ranks.iter()) {
+        output[index] = ((rank - 0.5) * scale).round().clamp(-127.0, 127.0) as i8;
     }
 }
 
@@ -443,10 +455,48 @@ fn day_norms(fp: &FactorFingerprint) -> Vec<i64> {
         .collect()
 }
 
-fn mean_cosine(a: &[i8], b: &[i8], width: usize, norms: &[i64], other: Option<&[i64]>) -> f64 {
-    let mut sum = 0.0;
+#[derive(Default, Debug, Clone, Copy)]
+pub struct CoarseStats {
+    pub pairs: usize,
+    pub pruned: usize,
+    pub skipped_days: usize,
+}
+
+fn bound_excludes(sum: f64, remaining: usize, total: usize, cutoff: f64) -> bool {
+    // Exact RN bound: fold +1.0 k times (not +k) so rounding never
+    // underestimates |sum|; keep low_coverage_fallback for total_cmp.
+    let upper = (0..remaining).fold(sum.abs(), |v, _| v + 1.0);
+    upper / (total as f64) < cutoff
+}
+
+fn mean_cosine(
+    a: &[i8],
+    b: &[i8],
+    width: usize,
+    norms: &[i64],
+    other: Option<&[i64]>,
+    cutoff: f64,
+    stats: &mut CoarseStats,
+) -> Option<f64> {
+    let mut sum = 0.;
     let mut days = 0;
-    for (i, (a_day, b_day)) in a
+    let total = if let Some(other) = other
+        && cutoff > 0.
+        && norms.len() >= 8
+    {
+        norms
+            .iter()
+            .zip(other)
+            .filter(|&(&x, &y)| x != 0 && y != 0)
+            .count()
+    } else {
+        0
+    };
+    // Check 2-3 points after total*(1.0-cutoff) to avoid O(T^2).
+    let skip = (total as f64 * cutoff.min(1.) * 0.9) as usize;
+    let first = total - skip;
+    let second = total - skip / 2;
+    for (i, (x, y)) in a
         .chunks_exact(width.max(1))
         .zip(b.chunks_exact(width.max(1)))
         .enumerate()
@@ -455,14 +505,23 @@ fn mean_cosine(a: &[i8], b: &[i8], width: usize, norms: &[i64], other: Option<&[
         if aa == 0 {
             continue;
         }
-        let bb = other.map_or_else(|| dot(b_day, b_day), |norms| norms[i]);
-        if bb != 0 {
-            let dot = dot(a_day, b_day);
-            sum += (dot as f64 / (aa as f64 * bb as f64).sqrt()).clamp(-1.0, 1.0);
-            days += 1;
+        let bb = other.map_or_else(|| dot(y, y), |other| other[i]);
+        if bb == 0 {
+            continue;
+        }
+        let dot = dot(x, y);
+        sum += (dot as f64 / (aa as f64 * bb as f64).sqrt()).clamp(-1., 1.);
+        days += 1;
+        if (days == first || days == second)
+            && days < total
+            && bound_excludes(sum, total - days, total, cutoff)
+        {
+            stats.pruned += 1;
+            stats.skipped_days += total - days;
+            return None;
         }
     }
-    sum / days.max(1) as f64
+    Some(sum / days.max(1) as f64)
 }
 
 pub fn coarse_screen(
@@ -493,48 +552,129 @@ pub fn screen_prepared<'a>(
     )
 }
 
+struct FingerprintScreen<'a> {
+    candidate: &'a FactorFingerprint,
+    norms: Vec<i64>,
+    cutoff: f64,
+    min_coverage: f64,
+    hits: Vec<CoarseMatch>,
+}
+
+impl<'a> FingerprintScreen<'a> {
+    fn new(
+        candidate: &'a FactorFingerprint,
+        threshold: f64,
+        cfg: &FingerprintConfig,
+    ) -> Result<Self, EvalError> {
+        if candidate.sample_days.checked_mul(candidate.security_count) != Some(candidate.data.len())
+        {
+            return Err(EvalError::InvalidConfig(
+                "candidate fingerprint dimensions do not match its data length".into(),
+            ));
+        }
+        Ok(Self {
+            candidate,
+            norms: Vec::new(),
+            cutoff: threshold - cfg.coarse_margin,
+            min_coverage: cfg.low_coverage_fallback,
+            hits: Vec::new(),
+        })
+    }
+    fn visit(
+        &mut self,
+        id: i64,
+        other: &FactorFingerprint,
+        cached: Option<&[i64]>,
+        stats: &mut CoarseStats,
+    ) -> Result<(), EvalError> {
+        let a = self.candidate;
+        if other.sample_days != a.sample_days
+            || other.security_count != a.security_count
+            || other.data.len() != a.data.len()
+        {
+            return Err(EvalError::InvalidConfig(format!(
+                "fingerprint {id} dimensions or data length do not match the candidate"
+            )));
+        }
+        if self.norms.is_empty() && !a.data.is_empty() {
+            self.norms = day_norms(a);
+        }
+        stats.pairs += 1;
+        let low_coverage_fallback =
+            a.coverage_ratio < self.min_coverage || other.coverage_ratio < self.min_coverage;
+        let cutoff = if low_coverage_fallback {
+            0.
+        } else {
+            self.cutoff
+        };
+        let Some(corr) = mean_cosine(
+            &a.data,
+            &other.data,
+            a.security_count,
+            &self.norms,
+            cached,
+            cutoff,
+            stats,
+        ) else {
+            return Ok(());
+        };
+        let approx_abs_corr = corr.abs();
+        if approx_abs_corr >= self.cutoff || low_coverage_fallback {
+            self.hits.push(CoarseMatch {
+                id,
+                approx_abs_corr,
+                low_coverage_fallback,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Vec<CoarseMatch> {
+        self.hits
+            .sort_by(|a, b| b.approx_abs_corr.total_cmp(&a.approx_abs_corr));
+        self.hits
+    }
+}
+
 fn screen<'a>(
     candidate: &FactorFingerprint,
     existing: impl Iterator<Item = (i64, &'a FactorFingerprint, Option<&'a [i64]>)>,
     threshold: f64,
     cfg: &FingerprintConfig,
 ) -> Result<Vec<CoarseMatch>, EvalError> {
-    let shape = (candidate.sample_days, candidate.security_count);
-    if shape.0.checked_mul(shape.1) != Some(candidate.data.len()) {
-        return Err(EvalError::InvalidConfig(
-            "candidate fingerprint dimensions do not match its data length".into(),
-        ));
+    let mut query = FingerprintScreen::new(candidate, threshold, cfg)?;
+    let mut stats = CoarseStats::default();
+    for (id, fp, cached) in existing {
+        query.visit(id, fp, cached, &mut stats)?;
     }
-    let mut matches = Vec::new();
-    let mut norms = None;
-    for (id, fingerprint, cached) in existing {
-        if (fingerprint.sample_days, fingerprint.security_count) != shape
-            || fingerprint.data.len() != candidate.data.len()
-        {
-            return Err(EvalError::InvalidConfig(format!(
-                "fingerprint {id} dimensions or data length do not match the candidate"
-            )));
-        }
-        let approx_abs_corr = mean_cosine(
-            &candidate.data,
-            &fingerprint.data,
-            shape.1,
-            norms.get_or_insert_with(|| day_norms(candidate)),
-            cached,
-        )
-        .abs();
-        let low_coverage_fallback = candidate.coverage_ratio < cfg.low_coverage_fallback
-            || fingerprint.coverage_ratio < cfg.low_coverage_fallback;
-        if approx_abs_corr >= threshold - cfg.coarse_margin || low_coverage_fallback {
-            matches.push(CoarseMatch {
-                id,
-                approx_abs_corr,
-                low_coverage_fallback,
-            });
+    Ok(query.finish())
+}
+
+pub fn screen_prepared_batch<'a>(
+    candidates: impl Iterator<Item = &'a FactorFingerprint>,
+    existing: &[(i64, Arc<PreparedFingerprint>)],
+    threshold: f64,
+    cfg: &FingerprintConfig,
+) -> (Vec<Result<Vec<CoarseMatch>, EvalError>>, CoarseStats) {
+    let mut screens = candidates
+        .map(|fp| FingerprintScreen::new(fp, threshold, cfg))
+        .collect::<Vec<_>>();
+    let mut stats = CoarseStats::default();
+    for (id, prepared) in existing {
+        for screen in &mut screens {
+            if let Ok(query) = screen
+                && let Err(error) =
+                    query.visit(*id, &prepared.raw, Some(&prepared.norms), &mut stats)
+            {
+                *screen = Err(error);
+            }
         }
     }
-    matches.sort_by(|a, b| b.approx_abs_corr.total_cmp(&a.approx_abs_corr));
-    Ok(matches)
+    let results = screens
+        .into_iter()
+        .map(|screen| screen.map(FingerprintScreen::finish))
+        .collect();
+    (results, stats)
 }
 
 pub fn exact_rank_corr(
@@ -586,6 +726,43 @@ pub fn exact_rank_corr(
         overlap_days,
         avg_overlap_securities: overlap_securities as f64 / days,
     })
+}
+
+fn neutralized_values(
+    obs: &crate::universe::Observation<'_>,
+    mode: NeutralizeMode,
+    means: &mut GroupMeans,
+    values: &mut Vec<f64>,
+) {
+    values.clear();
+    if mode == NeutralizeMode::None {
+        values.extend(obs.members.iter().map(|&i| obs.signal[i]));
+    } else {
+        means.compute(obs, obs.signal, None);
+        values.extend(
+            obs.members
+                .iter()
+                .map(|&i| obs.signal[i] - means.get(obs.groups[i]).unwrap()),
+        );
+    }
+}
+
+struct FingerprintRows {
+    indices: Vec<usize>,
+    cursor: usize,
+    data: Vec<i8>,
+    coverage: f64,
+}
+impl FingerprintRows {
+    fn new(days: usize, width: usize, sample_days: usize) -> Self {
+        let indices = sample_day_indices(days, sample_days);
+        Self {
+            cursor: 0,
+            data: vec![0; indices.len() * width],
+            indices,
+            coverage: 0.,
+        }
+    }
 }
 
 impl EvalContext<'_> {
@@ -676,6 +853,7 @@ impl EvalContext<'_> {
     ) -> NeutralizedPanel {
         let security_count = self.security_count();
         let mut means = GroupMeans::default();
+        let mut values = Vec::new();
         let days = sample.observations.len() - sample.first;
         let mut panel = NeutralizedPanel::empty(Vec::with_capacity(days), security_count, 0.0);
         let observations = &sample.observations[sample.first..];
@@ -687,20 +865,114 @@ impl EvalContext<'_> {
             panel.dates.push(obs.date);
             let mask_count = self.observation_mask_count(sample.first + offset).max(1);
             coverage += obs.members.len() as f64 / mask_count as f64;
-            if self.mode() == NeutralizeMode::None {
-                panel.push_row(obs.members.iter().map(|&i| (i, obs.signal[i])));
-            } else {
-                means.compute(obs, obs.signal, None);
-                panel.push_row(
-                    obs.members
-                        .iter()
-                        .map(|&i| (i, obs.signal[i] - means.get(obs.groups[i]).unwrap())),
-                );
-            }
+            neutralized_values(obs, self.mode(), &mut means, &mut values);
+            panel.push_row(obs.members.iter().copied().zip(values.iter().copied()));
         }
         panel.coverage_ratio = (coverage / days.max(1) as f64).clamp(0.0, 1.0);
         panel.compact();
         panel
+    }
+
+    fn stream_projection(
+        &self,
+        signal: &[f64],
+        mut builder: Option<rank_panel::PanelBuilder>,
+        mut fp: Option<&mut FingerprintRows>,
+    ) -> Option<DedupRankPanel> {
+        let width = self.security_count();
+        let mode = self.mode();
+        let mut means = GroupMeans::default();
+        let mut members = Vec::with_capacity(width);
+        let mut values = Vec::with_capacity(width);
+        let mut workspace = RankWorkspace::default();
+        let mut ranks = Vec::new();
+        for (day, o) in self.sample_observation_range().enumerate() {
+            let obs = self.observation_at(signal, o, members);
+            let out = fp.as_deref_mut().and_then(|f| {
+                f.coverage +=
+                    obs.members.len() as f64 / self.observation_mask_count(o).max(1) as f64;
+                if f.indices.get(f.cursor) != Some(&day) {
+                    return None;
+                }
+                let start = f.cursor * width;
+                f.cursor += 1;
+                Some(&mut f.data[start..start + width])
+            });
+            if builder.is_some() || out.is_some() {
+                neutralized_values(&obs, mode, &mut means, &mut values);
+                let order = workspace.sort(&values);
+                if let Some(builder) = &mut builder {
+                    if values.iter().any(|v| v.is_nan()) {
+                        return None;
+                    }
+                    builder.push(obs.date, &obs.members, &values, order);
+                }
+                // Reuse daily sorted order on sampled days for bit-exact fingerprints.
+                if let Some(output) = out
+                    && values.len() >= 2
+                {
+                    workspace.fill_ranks(&values, &mut ranks);
+                    quantize_ranks(obs.members.iter().copied(), &ranks, output);
+                }
+            }
+            members = obs.members;
+        }
+        builder.and_then(rank_panel::PanelBuilder::finish)
+    }
+
+    pub fn extract_dedup_panel(
+        &self,
+        spec: &FactorSpec,
+        config: &EvalConfig,
+    ) -> Result<DedupRankPanel, EvalError> {
+        self.check_config(config)?;
+        let (_, checked) = prepare_factor(spec, config)?;
+        let (values, _) = self.evaluate_factor_signal(&checked)?;
+        let signal = self.observation_values(&values, checked.warmup_days)?;
+        // Stream signal into Dense codes, avoiding the 60MiB CSR peak.
+        if let Some(builder) = rank_panel::PanelBuilder::new(
+            self.sample_observation_range().len(),
+            self.security_count(),
+        ) && let Some(panel) = self.stream_projection(signal, Some(builder), None)
+        {
+            return Ok(panel);
+        }
+        let raw =
+            self.extract_neutralized_panel_from_signal(signal, checked.warmup_days, config)?;
+        Ok(DedupRankPanel::new(Arc::new(raw)))
+    }
+
+    pub fn dedup_panel_and_fingerprint(
+        &self,
+        values: &[f64],
+        warmup_days: usize,
+        config: &EvalConfig,
+        fp_config: &FingerprintConfig,
+    ) -> Result<(DedupRankPanel, FactorFingerprint), EvalError> {
+        self.check_config(config)?;
+        let signal = self.observation_values(values, warmup_days)?;
+        let days = self.sample_observation_range().len();
+        let width = self.security_count();
+        if let Some(builder) = rank_panel::PanelBuilder::new(days, width) {
+            let mut rows = FingerprintRows::new(days, width, fp_config.sample_days);
+            if let Some(panel) = self.stream_projection(signal, Some(builder), Some(&mut rows)) {
+                return Ok((
+                    panel,
+                    self.finish_fingerprint(
+                        config,
+                        fp_config,
+                        width,
+                        rows.indices.len(),
+                        (rows.coverage / days.max(1) as f64).clamp(0., 1.),
+                        rows.data,
+                    ),
+                ));
+            }
+        }
+        // Fall back to Raw on sparse, wide, NaN, or non-shrinking panels.
+        let raw = self.extract_neutralized_panel_from_signal(values, warmup_days, config)?;
+        let fp = self.fingerprint_from_panel(&raw, config, fp_config);
+        Ok((DedupRankPanel::new(Arc::new(raw)), fp))
     }
 
     pub fn extract_fingerprint(
@@ -709,8 +981,22 @@ impl EvalContext<'_> {
         config: &EvalConfig,
         fp_config: &FingerprintConfig,
     ) -> Result<FactorFingerprint, EvalError> {
-        let panel = self.extract_neutralized_panel(spec, config)?;
-        Ok(self.fingerprint_from_panel(&panel, config, fp_config))
+        self.check_config(config)?;
+        let (_, checked) = prepare_factor(spec, config)?;
+        let (values, _) = self.evaluate_factor_signal(&checked)?;
+        let signal = self.observation_values(&values, checked.warmup_days)?;
+        let days = self.sample_observation_range().len();
+        let width = self.security_count();
+        let mut rows = FingerprintRows::new(days, width, fp_config.sample_days);
+        self.stream_projection(signal, None, Some(&mut rows));
+        Ok(self.finish_fingerprint(
+            config,
+            fp_config,
+            width,
+            rows.indices.len(),
+            (rows.coverage / days.max(1) as f64).clamp(0., 1.),
+            rows.data,
+        ))
     }
 
     pub fn fingerprint_from_panel(
@@ -728,6 +1014,25 @@ impl EvalContext<'_> {
             let (cols, values) = panel.row(index);
             quantize_row(cols, values, output, &mut workspace, &mut ranks);
         }
+        self.finish_fingerprint(
+            config,
+            fp_config,
+            width,
+            indices.len(),
+            panel.coverage_ratio,
+            data,
+        )
+    }
+
+    fn finish_fingerprint(
+        &self,
+        config: &EvalConfig,
+        fp_config: &FingerprintConfig,
+        width: usize,
+        sample_days: usize,
+        coverage_ratio: f64,
+        data: Vec<i8>,
+    ) -> FactorFingerprint {
         FactorFingerprint {
             fp_config_hash: self.fingerprint_config_hash(config, fp_config),
             data_latest_date: self.latest,
@@ -735,9 +1040,9 @@ impl EvalContext<'_> {
             end_date: config.end.unwrap_or(self.latest),
             universe: config.universe.to_string(),
             neutralize: self.mode(),
-            sample_days: indices.len(),
+            sample_days,
             security_count: width,
-            coverage_ratio: panel.coverage_ratio,
+            coverage_ratio,
             data,
         }
     }
@@ -1206,6 +1511,314 @@ mod tests {
         assert!(weak.upgrade().is_none());
         cache.prune_fingerprints();
         assert!(cache.fingerprints.lock().unwrap().is_empty());
+    }
+
+    fn coarse_bits(hits: &[CoarseMatch]) -> Vec<(i64, u64, bool)> {
+        hits.iter()
+            .map(|h| (h.id, h.approx_abs_corr.to_bits(), h.low_coverage_fallback))
+            .collect()
+    }
+
+    #[test]
+    fn batched_screen_keeps_threshold_neighbors_low_coverage_and_ties() {
+        let config = config();
+        let view = EvalContext::fingerprint_fixture(&config);
+        let ctx = EvalContext(&view);
+        let mut cfg = FingerprintConfig {
+            coarse_margin: 0.,
+            ..Default::default()
+        };
+        let mut a =
+            ctx.fingerprint_from_panel(&panel(2, vec![vec![(0, 0.), (1, 1.)]]), &config, &cfg);
+        a.coverage_ratio = 1.;
+        a.security_count = 2;
+        a.sample_days = 60;
+        a.data = [1, 0].repeat(60);
+        let mut perpendicular = a.clone();
+        perpendicular.data = [0, 1].repeat(60);
+        let mut half = perpendicular.clone();
+        half.data[60..].copy_from_slice(&a.data[60..]);
+        let mut negative = half.clone();
+        negative.data.iter_mut().for_each(|v| *v = -*v);
+        let mut low = perpendicular.clone();
+        low.coverage_ratio = 0.49;
+        let mut empty = a.clone();
+        empty.data.fill(0);
+        let mut holes = half.clone();
+        holes.data[..20].fill(0);
+        holes.data[100..].fill(0);
+        let all = [a.clone(), perpendicular, half, negative, low, empty, holes];
+        let refs = all
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (i as i64, x))
+            .collect::<Vec<_>>();
+        let prepared = all
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (i as i64, Arc::new(PreparedFingerprint::new(x.clone()))))
+            .collect::<Vec<_>>();
+        for cutoff in [
+            0.,
+            -0.,
+            f64::NAN,
+            0.5_f64.next_down(),
+            0.5,
+            0.5_f64.next_up(),
+            1.,
+            1.0_f64.next_up(),
+        ] {
+            let (batch, stats) = screen_prepared_batch(all.iter(), &prepared, cutoff, &cfg);
+            let batch = batch.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
+            assert_eq!(stats.pairs, all.len() * all.len());
+            if cutoff == 0.5 {
+                assert!(stats.pruned > 0 && stats.skipped_days > 0);
+                assert_eq!(
+                    batch[0].iter().map(|h| h.id).collect::<Vec<_>>(),
+                    [0, 2, 3, 6, 4]
+                );
+            }
+            for (candidate, result) in all.iter().zip(&batch) {
+                let expected = coarse_screen(candidate, &refs, cutoff, &cfg).unwrap();
+                assert_eq!(coarse_bits(result), coarse_bits(&expected));
+            }
+        }
+        cfg.low_coverage_fallback = 1.;
+        let (_, stats) = screen_prepared_batch(std::iter::once(&all[4]), &prepared, 0.8, &cfg);
+        assert_eq!(stats.pruned, 0);
+        a.data.pop();
+        assert!(screen_prepared_batch(std::iter::once(&a), &prepared, 0.7, &cfg).0[0].is_err());
+        let malformed = vec![(88, Arc::new(PreparedFingerprint::new(a.clone())))];
+        let (results, _) = screen_prepared_batch([&all[0], &a].into_iter(), &malformed, 0.7, &cfg);
+        assert!(
+            results[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("fingerprint 88")
+        );
+        assert!(
+            results[1]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("candidate fingerprint")
+        );
+        let mismatch = FactorFingerprint {
+            sample_days: 30,
+            security_count: 4,
+            ..all[0].clone()
+        };
+        let (results, _) =
+            screen_prepared_batch([&all[0], &mismatch].into_iter(), &prepared, 0.7, &cfg);
+        assert!(results[0].is_ok());
+        assert!(
+            results[1]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("fingerprint 0")
+        );
+    }
+
+    #[test]
+    fn upper_bound_never_prunes_a_match_at_one_ulp() {
+        let config = config();
+        let ctx = EvalContext(&EvalContext::fingerprint_fixture(&config));
+        let cfg = FingerprintConfig {
+            coarse_margin: 0.,
+            ..Default::default()
+        };
+        let mut a =
+            ctx.fingerprint_from_panel(&panel(2, vec![vec![(0, 1.), (1, 2.)]]), &config, &cfg);
+        a.coverage_ratio = 1.;
+        let mut seed = 64782_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 35) as i8
+        };
+        for (width, days) in [
+            (0, 80),
+            (1, 0),
+            (3, 1),
+            (7, 8),
+            (97, 60),
+            (17, 121),
+            (4097, 61),
+        ] {
+            a.sample_days = days;
+            a.security_count = width;
+            a.data = (0..width * days).map(|_| next()).collect();
+            for suffix in [0, 1.min(days), days / 3, days / 2, days] {
+                let mut b = a.clone();
+                for v in &mut b.data[0..(days - suffix) * width] {
+                    *v = next();
+                }
+                for i in (0..days).step_by(13) {
+                    b.data[i * width..(i + 1) * width].fill(0);
+                }
+                for i in (1..days).step_by(11) {
+                    a.data[i * width..(i + 1) * width].fill(0);
+                }
+                let score = coarse_screen(&a, &[(1, &b)], 0., &cfg).unwrap()[0].approx_abs_corr;
+                let history = vec![(1, Arc::new(PreparedFingerprint::new(b.clone())))];
+                for threshold in [score.next_down(), score, score.next_up()] {
+                    let expected = coarse_screen(&a, &[(1, &b)], threshold, &cfg).unwrap();
+                    let (actual, _) =
+                        screen_prepared_batch(std::iter::once(&a), &history, threshold, &cfg);
+                    assert_eq!(
+                        coarse_bits(actual[0].as_ref().unwrap()),
+                        coarse_bits(&expected)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_rank_projection_and_fingerprints_match_raw_panels() {
+        use qsuite_core::RiskStatus;
+        use qsuite_factor::{ColumnBuffer, MISSING_GROUP, UniverseMask};
+        let width = 513;
+        for mode in [
+            NeutralizeMode::Sector,
+            NeutralizeMode::Industry,
+            NeutralizeMode::Market,
+            NeutralizeMode::None,
+        ] {
+            let mut cfg = config();
+            cfg.neutralize = Some(mode);
+            cfg.decay = 2;
+            let mut v = EvalContext::fingerprint_fixture(&cfg);
+            let sec = v.panel.securities[0].clone();
+            v.panel.securities.resize(width, sec);
+            let days = 73;
+            let end = days + v.panel.eval_start_idx + 2;
+            v.panel.dates.resize(end, v.latest);
+            v.obs_dates.resize(days, v.latest);
+            let groups: Vec<_> = (0..width)
+                .map(|i| {
+                    if i % 23 == 0 {
+                        MISSING_GROUP
+                    } else {
+                        (i % 19) as u16
+                    }
+                })
+                .collect();
+            v.obs_groups = vec![groups; days];
+            v.panel.risk_status = ColumnBuffer::contiguous(
+                (0..width * end)
+                    .map(|i| {
+                        Some(if i % 13 == 0 {
+                            RiskStatus::St
+                        } else {
+                            RiskStatus::Normal
+                        })
+                    })
+                    .collect(),
+                width,
+            );
+            v.mask = UniverseMask::new(
+                end,
+                width,
+                (0..end * width)
+                    .map(|i| i % 7 != 0 && i / width != 9)
+                    .collect(),
+            )
+            .unwrap();
+            let ctx = EvalContext(&v);
+            let mut previous = None;
+            for variant in 0..5 {
+                let values = (0..(days + 2) * width)
+                    .map(|i| match variant {
+                        0 => {
+                            if i % 3 == 0 {
+                                -0.0
+                            } else {
+                                0.
+                            }
+                        }
+                        1 => match i % 13 {
+                            0 => f64::NAN,
+                            1 => f64::INFINITY,
+                            2 => -f64::MAX,
+                            _ => ((i * 33) % 17) as f64,
+                        },
+                        2 => {
+                            if i % 31 == 0 {
+                                i as f64
+                            } else {
+                                f64::NAN
+                            }
+                        }
+                        3 => f64::from_bits(1.0_f64.to_bits() + (i % 131) as u64),
+                        _ => {
+                            if i % 3 == 0 {
+                                -1e308
+                            } else {
+                                1e308
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let raw = ctx
+                    .extract_neutralized_panel_from_signal(&values, 1, &cfg)
+                    .unwrap();
+                for k in [0, 1, 7, 60, 90] {
+                    let fp = FingerprintConfig {
+                        sample_days: k,
+                        ..Default::default()
+                    };
+                    let expected = ctx.fingerprint_from_panel(&raw, &cfg, &fp);
+                    let (packed, got) = ctx
+                        .dedup_panel_and_fingerprint(&values, 1, &cfg, &fp)
+                        .unwrap();
+                    assert_eq!(
+                        expected.coverage_ratio.to_bits(),
+                        got.coverage_ratio.to_bits()
+                    );
+                    assert_eq!(expected.data, got.data);
+                    assert_eq!(packed.raw_bytes(), raw.heap_bytes());
+                    assert_eq!(
+                        packed.heap_bytes(),
+                        DedupRankPanel::new(Arc::new(raw.clone())).heap_bytes()
+                    );
+                    let (reference, other) =
+                        previous.as_ref().map_or((&raw, &packed), |(r, p)| (r, p));
+                    let corr = packed.correlate(1, other).unwrap();
+                    let original = exact_rank_corr(1, &raw, reference).unwrap();
+                    assert_eq!(
+                        corr.mean_rank_corr.to_bits(),
+                        original.mean_rank_corr.to_bits()
+                    );
+                    assert_eq!(corr.overlap_days, original.overlap_days);
+                    assert_eq!(
+                        corr.avg_overlap_securities.to_bits(),
+                        original.avg_overlap_securities.to_bits()
+                    );
+                }
+                let prev = DedupRankPanel::new(Arc::new(raw.clone()));
+                previous = Some((raw, prev));
+                assert!(
+                    ctx.dedup_panel_and_fingerprint(
+                        &values[1..],
+                        1,
+                        &cfg,
+                        &FingerprintConfig::default()
+                    )
+                    .is_err()
+                );
+                assert!(
+                    ctx.dedup_panel_and_fingerprint(
+                        &values,
+                        usize::MAX,
+                        &cfg,
+                        &FingerprintConfig::default()
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use qsuite_factor::RankSorter;
 use std::sync::Arc;
 
 const MISSING: u16 = u16::MAX;
+const DOUBLE_RANK_WIDTH: usize = 1 << 15;
 
 #[derive(Clone)]
 pub struct DedupRankPanel(Representation);
@@ -22,7 +23,79 @@ struct Groups {
     dates: Vec<TradeDate>,
     width: usize,
     codes: Vec<u16>,
+    members: Box<[u16]>,
     raw_bytes: usize,
+}
+
+pub(super) struct PanelBuilder {
+    groups: Groups,
+    nnz: usize,
+}
+
+impl PanelBuilder {
+    pub(super) fn new(days: usize, width: usize) -> Option<Self> {
+        let cells = width.checked_mul(days)?;
+        if width == 0 || width > usize::from(MISSING) || cells < 128 || cells > u32::MAX as usize {
+            return None;
+        }
+        Some(Self {
+            groups: Groups {
+                dates: Vec::with_capacity(days),
+                width,
+                codes: vec![MISSING; cells],
+                members: vec![0; days].into_boxed_slice(),
+                raw_bytes: 0,
+            },
+            nnz: 0,
+        })
+    }
+
+    pub(super) fn push(
+        &mut self,
+        date: TradeDate,
+        members: &[usize],
+        values: &[f64],
+        order: &[usize],
+    ) {
+        let start = self.groups.dates.len() * self.groups.width;
+        let row = &mut self.groups.codes[start..start + self.groups.width];
+        encode_row(row, values, order, |i| members[i]);
+        self.groups.members[self.groups.dates.len()] = members.len() as u16;
+        self.groups.dates.push(date);
+        self.nnz += members.len();
+    }
+
+    pub(super) fn finish(mut self) -> Option<DedupRankPanel> {
+        let p = &mut self.groups;
+        let days = p.dates.len();
+        p.raw_bytes = NeutralizedPanel::storage_size(days, days + 1, self.nnz, self.nnz);
+        if p.codes.len() >= self.nnz.saturating_mul(6)
+            || Groups::storage_size(p.dates.capacity(), p.codes.capacity()) >= p.raw_bytes
+        {
+            return None;
+        }
+        Some(DedupRankPanel(Representation::Dense(Arc::new(self.groups))))
+    }
+}
+
+fn encode_row(row: &mut [u16], values: &[f64], order: &[usize], column: impl Fn(usize) -> usize) {
+    // width<=32768: code = start + end - 1 (< MISSING); code and (code >> 1) < width keep order.
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len() && values[order[start]] == values[order[end]] {
+            end += 1;
+        }
+        let code = if row.len() <= DOUBLE_RANK_WIDTH {
+            start + end - 1
+        } else {
+            start
+        };
+        for &i in &order[start..end] {
+            row[column(i)] = code as u16;
+        }
+        start = end;
+    }
 }
 
 impl Groups {
@@ -31,7 +104,9 @@ impl Groups {
     }
 
     fn storage_size(days: usize, cells: usize) -> usize {
-        size_of::<Self>() + days * size_of::<TradeDate>() + cells * size_of::<u16>()
+        size_of::<Self>()
+            + days * (size_of::<TradeDate>() + size_of::<u16>())
+            + cells * size_of::<u16>()
     }
 
     fn build(raw: &NeutralizedPanel) -> Option<Self> {
@@ -52,6 +127,7 @@ impl Groups {
         }
         let mut codes = vec![MISSING; cells];
         let dates = raw.dates.clone();
+        let mut members = vec![0; raw.day_count()].into_boxed_slice();
         if Self::storage_size(dates.capacity(), codes.capacity()) >= raw_bytes {
             return None;
         }
@@ -68,24 +144,17 @@ impl Groups {
             {
                 return None;
             }
+            members[d] = cols.len() as u16;
             order.clear();
             order.extend(0..cols.len());
             sorter.sort(values, &mut order);
-            let mut code = 0u16;
-            let mut prev = values[order[0]];
-            for &i in &order {
-                let v = values[i];
-                if v != prev {
-                    code += 1;
-                    prev = v;
-                }
-                row[cols[i] as usize] = code;
-            }
+            encode_row(row, values, &order, |i| cols[i] as usize);
         }
         Some(Self {
             dates,
             width,
             codes,
+            members,
             raw_bytes,
         })
     }
@@ -157,7 +226,12 @@ impl DedupRankPanel {
                         }
                     }
                     let n = left.indices.len();
-                    (n >= 2).then(|| (n, pearson(left.values(), right.values())))
+                    (n >= 2).then(|| {
+                        (
+                            n,
+                            pearson(left.values(a.members[day]), right.values(b.members[day])),
+                        )
+                    })
                 }))
             }
             (Raw(raw), Dense(dense)) | (Dense(dense), Raw(raw)) => {
@@ -237,15 +311,27 @@ impl Ranks {
         }
     }
     fn reset(&mut self) {
-        self.counts.fill(0);
         self.indices.clear();
     }
     fn push(&mut self, id: u16) {
-        self.counts[id as usize] += 1;
         self.indices.push(id);
     }
-    fn values(&mut self) -> &[f64] {
+    fn values(&mut self, members: u16) -> &[f64] {
         let n = self.indices.len();
+        let compact = self.counts.len() <= DOUBLE_RANK_WIDTH;
+        self.ranks.clear();
+        if compact && n == usize::from(members) {
+            // Exact f64::from(code) / (2.0 * (n - 1)) in column order keeps IEEE-754 bit-identity.
+            let denom = 2. * (n - 1) as f64;
+            self.ranks
+                .extend(self.indices.iter().map(|&code| f64::from(code) / denom));
+            return &self.ranks;
+        }
+        self.counts.fill(0);
+        let shift = usize::from(compact);
+        for &code in &self.indices {
+            self.counts[(code as usize) >> shift] += 1;
+        }
         let mut start = 0;
         for (rank, &count) in self.lookup.iter_mut().zip(&self.counts) {
             if count != 0 {
@@ -255,9 +341,11 @@ impl Ranks {
             }
         }
         // Emit ranks in original security order to preserve IEEE-754 sum order.
-        self.ranks.clear();
-        self.ranks
-            .extend(self.indices.iter().map(|&i| self.lookup[i as usize]));
+        self.ranks.extend(
+            self.indices
+                .iter()
+                .map(|&i| self.lookup[(i as usize) >> shift]),
+        );
         &self.ranks
     }
 }
@@ -349,6 +437,47 @@ mod tests {
             for b in &panels {
                 compare(a, b);
             }
+        }
+    }
+
+    #[test]
+    fn doubled_ranks_cover_tail_ties_mixed_widths_and_one_sided_overlap() {
+        let mut v = Vec::new();
+        for width in [32768, 32769] {
+            v.push(panel(
+                width,
+                vec![(0..width).map(|i| (i, i as f64)).collect()],
+            ));
+            v.push(panel(
+                width,
+                vec![(0..width).map(|i| (i, (i / 2) as f64)).collect()],
+            ));
+            v.push(panel(
+                width,
+                vec![
+                    (0..width)
+                        .filter(|i| i % 7 != 0)
+                        .map(|i| (i, (i % 113) as f64))
+                        .collect(),
+                ],
+            ));
+        }
+        let dense = DedupRankPanel::new(v[0].clone());
+        let Representation::Dense(g) = dense.0 else {
+            panic!("expected dense ranks");
+        };
+        assert_eq!(g.row(0)[32767], u16::MAX - 1);
+        for (l, r) in [
+            (0, 1),
+            (0, 2),
+            (1, 3),
+            (3, 4),
+            (3, 2),
+            (2, 5),
+            (4, 1),
+            (5, 0),
+        ] {
+            compare(&v[l], &v[r]);
         }
     }
 

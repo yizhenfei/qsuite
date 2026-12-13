@@ -102,10 +102,15 @@ pub(crate) struct RankWorkspace {
 
 impl RankWorkspace {
     pub(crate) fn rank_into(&mut self, x: &[f64], result: &mut Vec<f64>) {
+        self.sort(x);
+        self.fill_ranks(x, result);
+    }
+
+    pub(crate) fn sort(&mut self, x: &[f64]) -> &[usize] {
         self.order.clear();
         self.order.extend(0..x.len());
         self.sorter.sort(x, &mut self.order);
-        self.fill_ranks(x, result);
+        &self.order
     }
 
     fn rank_subset(
@@ -123,7 +128,7 @@ impl RankWorkspace {
         self.fill_ranks(values, result);
     }
 
-    fn fill_ranks(&self, x: &[f64], result: &mut Vec<f64>) {
+    pub(crate) fn fill_ranks(&self, x: &[f64], result: &mut Vec<f64>) {
         let order = &self.order;
         debug_assert_eq!(order.len(), x.len());
         result.resize(x.len(), 0.0);

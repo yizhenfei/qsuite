@@ -226,6 +226,10 @@ impl DataEngine {
     pub fn manifest_id(&self) -> Option<&ManifestId> {
         self.session.manifest_id()
     }
+    // Read-only view for pre-prepare L2 check.
+    pub fn resident_view(&self) -> Option<&DataView> {
+        self.session.resident.as_ref().map(|r| r.view.as_ref())
+    }
     pub fn release_idle_data(&mut self, under_pressure: bool) {
         let session = &mut self.session;
         if !under_pressure

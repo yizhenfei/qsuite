@@ -4,7 +4,7 @@ use qsuite_eval::{
     BatchPoolStats, ComputePool, DedupPanelCache, DedupRankPanel, EvalBatch, EvalConfig,
     EvalContext, FactorEvalReport, FactorEvalRunTiming, FactorFingerprint, FingerprintConfig,
     PrepareStats, PreparedFingerprint, RecomputedPanelSource, default_compute_threads,
-    screen_prepared,
+    screen_prepared, screen_prepared_batch,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
@@ -120,6 +120,12 @@ pub struct DedupBreakdownPerf {
     pub quality_passed: usize,
     pub coarse_hits: usize,
     #[serde(default)]
+    pub history_pairs: usize,
+    #[serde(default)]
+    pub history_pruned: usize,
+    #[serde(default)]
+    pub cosine_days_skipped: usize,
+    #[serde(default)]
     pub coarse_ms: u64,
     #[serde(default)]
     pub fingerprint_read_ms: u64,
@@ -135,6 +141,10 @@ pub struct DedupBreakdownPerf {
     pub panel_cache_hits: usize,
     #[serde(default)]
     pub panels_reused: usize,
+    #[serde(default)]
+    pub history_prefetched: usize,
+    #[serde(default)]
+    pub history_fields_skipped: usize,
     #[serde(default)]
     pub rank_panel_raw_bytes: u64,
     #[serde(default)]
@@ -1508,14 +1518,8 @@ impl MineOrchestrator<'_> {
         let verdict = evaluate_quality_gate(&report, universe_avg, quality_gate);
         let panel_and_fp = if verdict.passed {
             let start = Instant::now();
-            let panel = ctx.extract_neutralized_panel_from_signal(
-                &signal,
-                report.config.warmup_days,
-                eval,
-            )?;
-            let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
-            // Build compact `DedupRankPanel` eagerly to drop the raw panel right after fingerprinting.
-            let ranked = DedupRankPanel::new(Arc::new(panel));
+            let (ranked, fingerprint) =
+                ctx.dedup_panel_and_fingerprint(&signal, report.config.warmup_days, eval, fp)?;
             timing.panel_extract = start.elapsed();
             Some((ranked, fingerprint))
         } else {
@@ -1887,6 +1891,27 @@ impl MiningSession<'_> {
         Ok(())
     }
 
+    fn history_sources(
+        &self,
+        manifest: Option<&qsuite_data_engine::ManifestId>,
+        view: &DataView,
+        needed: &HashSet<i64>,
+    ) -> HashMap<i64, RecomputedPanelSource> {
+        let Some(manifest) = manifest else {
+            return HashMap::new();
+        };
+        self.accepted
+            .iter()
+            .filter(|r| needed.contains(&r.id))
+            .map(|r| {
+                (
+                    r.id,
+                    RecomputedPanelSource::new(manifest, view, &r.expr_toml),
+                )
+            })
+            .collect()
+    }
+
     fn prepare_dedup_gate(
         &mut self,
         data: &mut DataEngine,
@@ -1926,11 +1951,19 @@ impl MiningSession<'_> {
         let mut priority_hits = HashMap::new();
         let mut needed = HashSet::new();
         let mut plans = Vec::new();
-        for (panel, fp, conflicts) in candidates {
-            let coarse_start = Instant::now();
-            let cached = self.fingerprints.iter().map(|(id, fp)| (*id, fp.as_ref()));
-            let hits = screen_prepared(fp, cached, gate.max_abs_rank_corr, &self.fp)?;
-            self.perf.coarse += coarse_start.elapsed();
+        let coarse_start = Instant::now();
+        let (matches, stats) = screen_prepared_batch(
+            candidates.iter().map(|(_, fp, _)| *fp),
+            &self.fingerprints,
+            gate.max_abs_rank_corr,
+            &self.fp,
+        );
+        self.perf.coarse += coarse_start.elapsed();
+        self.perf.dedup.history_pairs += stats.pairs;
+        self.perf.dedup.history_pruned += stats.pruned;
+        self.perf.dedup.cosine_days_skipped += stats.skipped_days;
+        for ((panel, _, conflicts), hits) in candidates.into_iter().zip(matches) {
+            let hits = hits?;
             self.perf.dedup.coarse_hits += hits.len();
             let mut missing = Vec::new();
             for hit in hits {
@@ -1969,25 +2002,74 @@ impl MiningSession<'_> {
             .map(|r| FactorSpec::parse_toml(&r.expr_toml).map(|spec| (r.id, spec)))
             .collect::<Result<HashMap<_, _>, _>>()?;
         let warmup = self.context.as_ref().expect("loaded context").0;
-        let ctx = prepare_batch(
+        // Validate specs; prefetch <=192MiB (plans order), no LRU write.
+        let mut prefetched = HashMap::new();
+        let mut retained = 0;
+        let mut sources = HashMap::new();
+        if let Some(view) = data.resident_view()
+            && view.max_warmup_days == warmup
+            && EvalContext(view).panel_cache_scope(&self.eval) == *panel_scope
+        {
+            sources = self.history_sources(data.manifest_id(), view, &needed);
+            for &id in plans.iter().flat_map(|(_, missing, _)| missing) {
+                if priority_hits.contains_key(&id) || prefetched.contains_key(&id) {
+                    continue;
+                }
+                if let Some(hit) = sources
+                    .get(&id)
+                    .and_then(|s| self.panel_cache.reusable(panel_scope, id, s))
+                    && hit.heap_bytes() <= ROUND_MEMO_BYTES - retained
+                {
+                    retained += hit.heap_bytes();
+                    prefetched.insert(id, hit);
+                }
+            }
+        }
+        let mut full = FieldSet::new();
+        let mut required = FieldSet::new();
+        for (id, spec) in &specs {
+            let fields =
+                FieldSet::from_factor(&spec.with_param_overrides(&self.eval.param_overrides)?)?;
+            full = full.union(&fields);
+            if !prefetched.contains_key(id) {
+                required = required.union(&fields);
+            }
+        }
+        let skipped = full.difference(&required).iter().count();
+        let mut ctx = prepare_fields(
             data,
             warmup,
             &self.eval,
-            specs.values(),
+            required,
             &mut self.perf.engine,
             PreparePhase::Dedup,
         )?;
-        let sources: HashMap<_, _> = self
-            .accepted
-            .iter()
-            .filter(|r| needed.contains(&r.id))
-            .filter_map(|r| {
-                Some((
-                    r.id,
-                    RecomputedPanelSource::new(data.manifest_id()?, &ctx, &r.expr_toml),
-                ))
-            })
-            .collect();
+        let current = self.history_sources(data.manifest_id(), &ctx, &needed);
+        if !prefetched.is_empty()
+            && (EvalContext(&ctx).panel_cache_scope(&self.eval) != *panel_scope
+                || prefetched
+                    .keys()
+                    .any(|id| sources.get(id) != current.get(id)))
+        {
+            // Re-prepare all fields on identity/scope drift.
+            prefetched.clear();
+            retained = 0;
+            ctx = prepare_fields(
+                data,
+                warmup,
+                &self.eval,
+                full,
+                &mut self.perf.engine,
+                PreparePhase::Dedup,
+            )?;
+            sources = self.history_sources(data.manifest_id(), &ctx, &needed);
+        } else {
+            sources = current;
+            self.perf.dedup.history_fields_skipped += skipped;
+        }
+        self.perf.dedup.history_prefetched += prefetched.len();
+        self.perf.dedup.history_memo_peak_bytes =
+            self.perf.dedup.history_memo_peak_bytes.max(retained);
         let workers = self.pool.num_threads();
         let specs = Arc::new(specs);
         // Hold Pass-2 refs per chunk; insert each LRU entry once.
@@ -1998,7 +2080,6 @@ impl MiningSession<'_> {
                 last_plan.insert(id, index);
             }
         }
-        let mut retained = 0;
         for (index, (panel, missing, conflicts)) in plans.into_iter().enumerate() {
             for chunk in missing.chunks(workers) {
                 let mut results = HashMap::new();
@@ -2011,10 +2092,11 @@ impl MiningSession<'_> {
                     {
                         continue;
                     }
-                    if let Some(hit) = sources
-                        .get(&id)
-                        .and_then(|origin| self.panel_cache.reusable(panel_scope, id, origin))
-                    {
+                    if let Some(hit) = prefetched.get(&id).cloned().or_else(|| {
+                        sources
+                            .get(&id)
+                            .and_then(|origin| self.panel_cache.reusable(panel_scope, id, origin))
+                    }) {
                         results.insert(id, Ok(hit));
                     } else {
                         jobs.push(id);
@@ -2024,9 +2106,7 @@ impl MiningSession<'_> {
                 let start = Instant::now();
                 let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
                 let (panels, stats) = self.pool.evaluate(jobs, move |id| {
-                    let result = EvalContext(&view)
-                        .extract_neutralized_panel(&specs[&id], &eval)
-                        .map(|p| DedupRankPanel::new(Arc::new(p)));
+                    let result = EvalContext(&view).extract_dedup_panel(&specs[&id], &eval);
                     (id, result)
                 });
                 self.perf.extract += start.elapsed();
@@ -2050,6 +2130,10 @@ impl MiningSession<'_> {
                         );
                     }
                     let bytes = other.heap_bytes();
+                    // Keep until last_plan[id]; avoids unloaded-field recompute.
+                    if prefetched.remove(&id).is_some() {
+                        retained -= bytes;
+                    }
                     if last_plan[&id] > index && bytes <= ROUND_MEMO_BYTES - retained {
                         retained += bytes;
                         priority_hits.insert(id, other);
@@ -2057,7 +2141,8 @@ impl MiningSession<'_> {
                         chunk_panels.insert(id, other);
                     }
                 }
-                self.perf.dedup.history_memo_peak_bytes = retained;
+                self.perf.dedup.history_memo_peak_bytes =
+                    self.perf.dedup.history_memo_peak_bytes.max(retained);
                 self.perf.dedup.history_chunk_peak =
                     self.perf.dedup.history_chunk_peak.max(chunk_panels.len());
                 for &id in chunk {
@@ -2073,6 +2158,20 @@ impl MiningSession<'_> {
                 }
                 if !gate.allow_replace && !conflicts.is_empty() {
                     break;
+                }
+            }
+            // Drop prefetched panels unneeded by later plans so early exits release ROUND_MEMO_BYTES.
+            for &id in &missing {
+                if last_plan[&id] != index {
+                    continue;
+                }
+                if let Some(other) = prefetched.remove(&id) {
+                    retained -= other.heap_bytes();
+                }
+                if let Some(other) = priority_hits.remove(&id)
+                    && inserted.contains(&id)
+                {
+                    retained -= other.heap_bytes();
                 }
             }
         }

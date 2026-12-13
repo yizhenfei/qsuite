@@ -242,11 +242,11 @@ impl<'a> EvalContext<'a> {
         Ok(())
     }
 
-    pub(crate) fn build_sample_from_factor_signal<'s>(
-        &'s self,
+    pub(crate) fn observation_values<'s>(
+        &self,
         values: &'s [f64],
         warmup_days: usize,
-    ) -> Result<Sample<'s>, EvalError> {
+    ) -> Result<&'s [f64], EvalError> {
         self.check_warmup(warmup_days)?;
         let cols = self.security_count();
         let full_len = (self.panel.dates.len() - self.panel.eval_start_idx) * cols;
@@ -255,14 +255,11 @@ impl<'a> EvalContext<'a> {
         } else {
             values
         };
-        self.build_sample_from_values(values, warmup_days)
+        self.check_signal_length(values)?;
+        Ok(values)
     }
 
-    pub(crate) fn build_sample_from_values<'s>(
-        &'s self,
-        signal_values: &'s [f64],
-        warmup_days: usize,
-    ) -> Result<Sample<'s>, EvalError> {
+    fn check_signal_length(&self, signal_values: &[f64]) -> Result<(), EvalError> {
         let n = self.security_count();
         let expected = self.obs_dates.len() * n;
         if signal_values.len() != expected {
@@ -271,29 +268,56 @@ impl<'a> EvalContext<'a> {
                 signal_values.len()
             )));
         }
+        Ok(())
+    }
+
+    pub(crate) fn observation_at<'s>(
+        &'s self,
+        values: &'s [f64],
+        o: usize,
+        mut members: Vec<usize>,
+    ) -> Observation<'s> {
+        let n = self.security_count();
+        let row = self.panel.eval_start_idx + o;
+        let mask = self.mask.row(row);
+        let signal = &values[o * n..(o + 1) * n];
+        let groups = &self.obs_groups[o];
+        let risk = self.panel.risk_status.row(row);
         let mode = self.mode();
-        let observations = self
-            .obs_dates
-            .iter()
-            .zip(&self.obs_groups)
-            .enumerate()
-            .map(|(o, (&date, groups))| {
-                let row = self.panel.eval_start_idx + o;
-                let signal = &signal_values[o * n..(o + 1) * n];
-                let mask = self.mask.row(row);
-                let risk = self.panel.risk_status.row(row);
-                let members = (0..n)
-                    .filter(|&i| investable(mask[i], risk[i], signal[i], mode, groups[i]))
-                    .collect();
-                Observation {
-                    date,
-                    members,
-                    signal,
-                    groups,
-                }
-            })
+        members.clear();
+        members
+            .extend((0..n).filter(|&i| investable(mask[i], risk[i], signal[i], mode, groups[i])));
+        Observation {
+            date: self.obs_dates[o],
+            members,
+            signal,
+            groups,
+        }
+    }
+
+    pub(crate) fn build_sample_from_factor_signal<'s>(
+        &'s self,
+        values: &'s [f64],
+        warmup_days: usize,
+    ) -> Result<Sample<'s>, EvalError> {
+        let values = self.observation_values(values, warmup_days)?;
+        Ok(self.sample_for_values(values, warmup_days))
+    }
+
+    pub(crate) fn build_sample_from_values<'s>(
+        &'s self,
+        signal_values: &'s [f64],
+        warmup_days: usize,
+    ) -> Result<Sample<'s>, EvalError> {
+        self.check_signal_length(signal_values)?;
+        Ok(self.sample_for_values(signal_values, warmup_days))
+    }
+
+    fn sample_for_values<'s>(&'s self, signal_values: &'s [f64], warmup_days: usize) -> Sample<'s> {
+        let observations = (0..self.obs_dates.len().min(self.obs_groups.len()))
+            .map(|o| self.observation_at(signal_values, o, Vec::new()))
             .collect();
-        Ok(Sample {
+        Sample {
             observations,
             first: self.first,
             dates: Cow::Borrowed(&self.eval_dates),
@@ -301,7 +325,7 @@ impl<'a> EvalContext<'a> {
             limits: Cow::Borrowed(&self.limits),
             initial_price_history: &self.initial_price_history,
             load_row: self.panel.eval_start_idx.saturating_sub(warmup_days),
-        })
+        }
     }
 }
 #[cfg(test)]
