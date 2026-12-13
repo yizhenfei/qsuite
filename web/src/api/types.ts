@@ -381,6 +381,13 @@ export interface PricingParserSetting {
   model_id: number | null;
 }
 
+export interface MiningUniverse {
+  id: string;
+  name: string;
+  coverage_start: string | null;
+  monthly_approximation: boolean;
+}
+
 export interface MiningSettingsInput {
   config_toml: string;
   window_secs: number;

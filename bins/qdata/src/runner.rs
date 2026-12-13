@@ -505,6 +505,9 @@ fn fetch_indices(
     out: &mut impl Write,
 ) -> RunResult {
     for (id, list) in indices {
+        if broad_index_spec(id).is_some_and(|spec| spec.daily_source == IndexDailySource::Tushare) {
+            continue;
+        }
         let mut progress = |p: IndexDailyBarFetchProgress<'_>| {
             if !p.skipped {
                 let _ = log_progress(
@@ -533,6 +536,14 @@ fn fetch_indices(
     writeln!(out, "[fetch] index done")?;
     Ok(())
 }
+fn index_constituent_count(manifest: &Manifest) -> u64 {
+    manifest
+        .tables
+        .index_constituent
+        .as_ref()
+        .map_or(0, |entry| entry.row_count)
+}
+
 fn index_build(
     store: &DataStore,
     date: TradeDate,
@@ -540,13 +551,30 @@ fn index_build(
     out: &mut impl Write,
 ) -> RunResult {
     log_progress(out, format_args!("[build] index cutoff={date}"))?;
-    let (bars, rows, _) = build_index_tables(store, date, Some(audit))?;
+    let previous = store.read_manifest()?;
+    let calendar = store.read_trading_calendar()?;
+    let mut securities = store.read_security_info()?;
+    let listings: Vec<_> = broad_based_indices(date)?
+        .into_iter()
+        .filter(|index| {
+            !securities
+                .iter()
+                .any(|s| s.security_id == index.security_id)
+        })
+        .collect();
+    securities.extend_from_slice(&listings);
+    securities.sort_by_key(|s| s.security_id);
+    let bars =
+        prepare_index_daily_bars_with_refs(store, date, &calendar, &securities, Some(audit))?;
+    let members =
+        prepare_index_constituents_with_refs(store, date, &calendar, &securities, Some(audit))?;
+    let manifest = store.publish_index_snapshot(Some(&previous), &listings, &bars, &members)?;
     log_progress(
         out,
         format_args!(
             "[build] index done (bars={}, constituents={})",
             bars.len(),
-            rows.len()
+            index_constituent_count(&manifest)
         ),
     )?;
     Ok(())
@@ -554,6 +582,7 @@ fn index_build(
 fn index_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     log_progress(out, format_args!("[verify] index"))?;
     let bars = store.verify_index_daily_bar()?;
+    store.read_index_info()?;
     let manifest = store.read_manifest()?;
     let latest = manifest.latest_trade_date()?;
     let constituents = if manifest.tables.index_constituent.is_some()
@@ -1112,13 +1141,13 @@ fn advance_snapshot(
             out,
             format_args!("[build] security done (rows={})", securities.len()),
         )?;
-        if let Some((bars, members)) = &index {
+        if let Some((bars, _)) = &index {
             log_progress(
                 out,
                 format_args!(
                     "[build] index done (bars={}, constituents={})",
                     bars.len(),
-                    members.len()
+                    index_constituent_count(&manifest)
                 ),
             )?;
         }
@@ -1164,13 +1193,13 @@ fn advance_snapshot(
                 out,
                 format_args!("[verify] security ok (rows={})", securities.len()),
             )?;
-            if let Some((bars, members)) = index {
+            if let Some((bars, _)) = index {
                 log_progress(
                     out,
                     format_args!(
                         "[verify] index ok (bars={}, constituents={})",
                         bars.len(),
-                        members.len()
+                        index_constituent_count(&manifest)
                     ),
                 )?;
             }
@@ -1230,10 +1259,11 @@ fn dispatch<'a>(
                 config_file.tushare.unwrap_or_default(),
                 now,
             )?;
-            if let Some(extension) = extension {
+            if let Some(mut extension) = extension {
                 if extension.explicit() {
                     return extension.run(&store, out, live_stderr);
                 }
+                extension.fetch_index_daily(&store, out)?;
                 run_command(command, &store, now, client, factory, out, live_stderr)?;
                 return extension.run(&store, out, live_stderr);
             }
@@ -1657,7 +1687,8 @@ mod tests {
                 "000300.SH",
                 "000852.SH",
                 "000905.SH",
-                "000906.SH"
+                "000906.SH",
+                "399006.SZ"
             ],
         );
     }

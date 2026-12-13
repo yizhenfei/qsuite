@@ -609,3 +609,63 @@ fn etf_nav_is_visible_after_close_and_unadjusted_in_history() {
         .unwrap();
     assert_eq!(market.bar(sym).unwrap().unit_nav_opt(), None);
 }
+
+#[test]
+fn monthly_index_changes_reach_the_strategy_only_on_the_next_trading_day() {
+    let dates = ["2024-01-31", "2024-02-01", "2024-02-29", "2024-03-01"].map(day);
+    let index = id("000688.SH");
+    let mut securities: Vec<_> = (0..51)
+        .map(|n| {
+            let code = format!("688{n:03}.SH");
+            SecurityInfo::stock(id(&code), Board::Star, code, dates[0], None).unwrap()
+        })
+        .collect();
+    let weights: Vec<_> = [(dates[0], 0), (dates[1], 1), (dates[2], 1)]
+        .into_iter()
+        .flat_map(|(trade_date, offset)| {
+            securities[offset..offset + 50]
+                .iter()
+                .map(move |s| qsuite_core::IndexWeight {
+                    index_id: index,
+                    trade_date,
+                    security_id: s.security_id,
+                    weight: d("0.02"),
+                })
+        })
+        .collect();
+    let bars = securities
+        .iter()
+        .flat_map(|s| dates.map(|date| bar(s, date, "10", "10")))
+        .collect();
+    securities.push(SecurityInfo::index(index, "科创50", dates[0], None).unwrap());
+    let (_tmp, store) = fixture(&dates, securities, bars, vec![]);
+    let index_bars = dates.map(|date| {
+        IndexDailyBar::new(
+            index,
+            date,
+            d("100"),
+            d("100"),
+            d("100"),
+            d("100"),
+            d("100"),
+            0,
+            Decimal::ZERO,
+        )
+        .unwrap()
+    });
+    store.publish_index_daily_bar(&index_bars).unwrap();
+    store.publish_index_weight(&weights).unwrap();
+    let mut market = MarketView::load(&store, dates[0], dates[3], 0).unwrap();
+    for (i, date) in dates.into_iter().enumerate() {
+        market
+            .set_day_phase(date, TradingPhase::BeforeTrading)
+            .unwrap();
+        let members = market.index_constituents(Symbol::from_str("000688.SH"));
+        assert_eq!(members.len(), if i == 0 { 0 } else { 50 });
+        assert_eq!(
+            members.contains(&Symbol::from_str("688000.SH")),
+            i == 1 || i == 2
+        );
+        assert_eq!(members.contains(&Symbol::from_str("688050.SH")), i == 3);
+    }
+}

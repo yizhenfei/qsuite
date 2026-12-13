@@ -34,6 +34,9 @@ pub fn daily_response(url: &str, headers: &[(&str, &str)], days: &[&str]) -> Opt
             .iter()
             .any(|s| s.security_id().code() == code && date >= s.list_date)
     };
+    if query.contains("399006") || query.contains("000688") {
+        panic!("unexpected legacy index request {url}");
+    }
     let body = if endpoint.ends_with("/index-perf") {
         assert!(headers.contains(&("Referer", CSINDEX_REFERER)));
         let code = param("indexCode").unwrap();
@@ -46,13 +49,6 @@ pub fn daily_response(url: &str, headers: &[(&str, &str)], days: &[&str]) -> Opt
             })
             .collect();
         json!({"code":"200","data":rows})
-    } else if endpoint.ends_with("/kline/get") && param("secid") == Some("0.399006") {
-        assert!(headers.contains(&("Referer", EASTMONEY_REFERER)));
-        let rows: Vec<_> = in_range(param("beg").unwrap(), param("end").unwrap())
-            .into_iter()
-            .map(|d| format!("{d},100,100,100,100,1,10000"))
-            .collect();
-        json!({"data":{"klines":rows}})
     } else if endpoint.ends_with("/hisHq") {
         let code = param("code")?.strip_prefix("zs_")?;
         BROAD_INDICES

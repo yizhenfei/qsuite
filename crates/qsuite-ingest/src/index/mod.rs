@@ -5,6 +5,8 @@ pub use baostock::*;
 pub use constituent::*;
 pub use constituent_sources::*;
 mod daily_bar;
+mod tushare_daily;
+pub use tushare_daily::fetch_tushare_index_daily;
 pub(crate) mod parsers;
 pub mod registry;
 pub use daily_bar::*;
@@ -142,6 +144,7 @@ pub fn fetch_index_daily_bar_raw_with_progress(
     let chunks = match primary {
         IndexDailySource::CsIndex => csindex_chunk_ranges(list_date, cutoff_date),
         IndexDailySource::EastMoney => Vec::new(),
+        IndexDailySource::Tushare => return Err(invalid("index_daily requires TushareClient")),
     };
     let years = list_date.year()..=cutoff_date.year();
     let total = chunks.len().max(1) + 2 * years.clone().count();
@@ -177,6 +180,7 @@ pub fn fetch_index_daily_bar_raw_with_progress(
     let compact = |d: TradeDate| d.as_naive_date().format("%Y%m%d").to_string();
     let code = index_id.code();
     match primary {
+        IndexDailySource::Tushare => unreachable!(),
         IndexDailySource::CsIndex => {
             let mut pre_launch = list_date;
             for _ in 0..CSINDEX_PRE_LAUNCH_DAYS {

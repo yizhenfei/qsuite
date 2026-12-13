@@ -8,12 +8,14 @@ pub const CSI300_LIST_DATE_STR: &str = "2005-04-08";
 pub enum IndexDailySource {
     CsIndex,
     EastMoney,
+    Tushare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexConstituentSource {
     BaoStockCsIndexSina,
-    None,
+    Union,
+    MonthlyWeight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub struct BroadIndexSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub list_date: &'static str,
+    pub sample_size: usize,
     pub daily_source: IndexDailySource,
     pub constituent_source: IndexConstituentSource,
 }
@@ -48,6 +51,7 @@ pub const BROAD_INDICES: &[BroadIndexSpec] = &[
     BroadIndexSpec {
         id: "000016.SH",
         name: "上证50",
+        sample_size: 50,
         list_date: "2004-01-02",
         daily_source: CsIndex,
         constituent_source: BaoStockCsIndexSina,
@@ -55,6 +59,7 @@ pub const BROAD_INDICES: &[BroadIndexSpec] = &[
     BroadIndexSpec {
         id: CSI300_INDEX_ID,
         name: CSI300_INDEX_NAME,
+        sample_size: 300,
         list_date: CSI300_LIST_DATE_STR,
         daily_source: CsIndex,
         constituent_source: BaoStockCsIndexSina,
@@ -62,6 +67,7 @@ pub const BROAD_INDICES: &[BroadIndexSpec] = &[
     BroadIndexSpec {
         id: "000905.SH",
         name: "中证500",
+        sample_size: 500,
         list_date: "2007-01-15",
         daily_source: CsIndex,
         constituent_source: BaoStockCsIndexSina,
@@ -69,16 +75,34 @@ pub const BROAD_INDICES: &[BroadIndexSpec] = &[
     BroadIndexSpec {
         id: "000906.SH",
         name: "中证800",
+        sample_size: 800,
         list_date: "2007-01-15",
         daily_source: CsIndex,
-        constituent_source: IndexConstituentSource::None,
+        constituent_source: IndexConstituentSource::Union,
     },
     BroadIndexSpec {
         id: "000852.SH",
         name: "中证1000",
+        sample_size: 1000,
         list_date: "2014-10-17",
         daily_source: CsIndex,
-        constituent_source: IndexConstituentSource::None,
+        constituent_source: IndexConstituentSource::MonthlyWeight,
+    },
+    BroadIndexSpec {
+        id: "399006.SZ",
+        name: "创业板指",
+        sample_size: 100,
+        list_date: "2010-06-01",
+        daily_source: IndexDailySource::Tushare,
+        constituent_source: IndexConstituentSource::MonthlyWeight,
+    },
+    BroadIndexSpec {
+        id: "000688.SH",
+        name: "科创50",
+        sample_size: 50,
+        list_date: "2020-07-23",
+        daily_source: IndexDailySource::Tushare,
+        constituent_source: IndexConstituentSource::MonthlyWeight,
     },
 ];
 

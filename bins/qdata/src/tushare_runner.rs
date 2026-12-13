@@ -81,12 +81,12 @@ pub(crate) fn extension(
         } => (Operation::Sync, *only, cutoff, *force, *allow_coverage_lag),
         _ => return Ok(None),
     };
-    if only.is_some_and(|dataset| !is_tushare(dataset)) {
+    if only.is_some_and(|dataset| dataset != Dataset::Index && !is_tushare(dataset)) {
         return Ok(None);
     }
     let token = config.resolve_token();
     let configured = token.is_some();
-    if only.is_none() && !configured {
+    if (only.is_none() || only == Some(Dataset::Index)) && !configured {
         return Ok(None);
     }
     let client = match (operation, token) {
@@ -114,7 +114,27 @@ pub(crate) fn extension(
 
 impl Extension {
     pub(crate) fn explicit(&self) -> bool {
-        self.only.is_some()
+        self.only.is_some_and(is_tushare)
+    }
+
+    pub(crate) fn fetch_index_daily(
+        &mut self,
+        store: &DataStore,
+        out: &mut impl Write,
+    ) -> RunResult {
+        if let Some(client) = &mut self.client {
+            qsuite_ingest::fetch_tushare_index_daily(
+                client,
+                &RawCache::new(store.raw_dir()),
+                self.options,
+                |p| {
+                    if p.done == p.total {
+                        let _ = writeln!(out, "[fetch] index_daily rows={}", p.total_rows);
+                    }
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn run(
@@ -123,6 +143,9 @@ impl Extension {
         out: &mut impl Write,
         live_stderr: bool,
     ) -> RunResult {
+        if self.only == Some(Dataset::Index) {
+            return Ok(());
+        }
         let datasets = self.only.as_slice();
         let datasets = if datasets.is_empty() {
             &DATASETS

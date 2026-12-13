@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { api } from '../api/client';
 import type { StudySegmentInput, StudyTemplate } from '../api/types';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
+import { UniverseSelect } from './UniverseSelect';
 import { phases } from './study';
 
 const holdout = ['2025-01-02', null];
@@ -25,6 +26,7 @@ export default function NewStudyModal({ onClose, onCreated }: {
   onCreated: (id: number) => void;
 }) {
   const templates = useQuery(api.studyTemplates);
+  const universes = useQuery(api.miningUniverses);
   const [template, setTemplate] = useState<StudyTemplate>();
   const [segments, setSegments] = useState<StudySegmentInput[]>([]);
   const [universe, setUniverse] = useState('all-stock');
@@ -81,14 +83,11 @@ export default function NewStudyModal({ onClose, onCreated }: {
       <div className="dialog-body form-stack">
         <label>课题名称 *<input required name="name" /></label>
         <div className="field-grid three">
-          <label>股票池<select value={universe} onChange={(e) => {
-            const value = e.target.value;
+          <label>股票池<UniverseSelect options={universes.data} value={universe} onChange={value => {
             setUniverse(value);
-            if (value.endsWith('.SH')) setBenchmark(value);
+            if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
             if (value === 'all-etf') setNeutralize('none');
-          }}>
-            {['all-stock', '000300.SH', '000905.SH', '000852.SH', 'all-etf'].map((u) => <option key={u}>{u}</option>)}
-          </select></label>
+          }} /></label>
           <label>基准指数<input required value={benchmark} onChange={(e) => setBenchmark(e.target.value)} /></label>
           <label>行业中性化<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
             {['sector', 'industry', 'subindustry', 'market', 'none'].map((v) => <option key={v}>{v}</option>)}
@@ -96,6 +95,7 @@ export default function NewStudyModal({ onClose, onCreated }: {
           <label>成交价口径<select name="price"><option>open</option><option>vwap</option></select></label>
           <label>最少上市天数<input name="days" required type="number" min={0} defaultValue={60} /></label>
         </div>
+        <ErrorText message={universes.error} retry={universes.retry} />
         <ErrorText message={templates.error} retry={templates.retry} />
         <div className="field-grid two" role="group" aria-label="工作流模板">
           {templates.data?.map((t) => <button type="button" className="button study-template" key={t.id}

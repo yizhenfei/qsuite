@@ -239,7 +239,7 @@ fn publish_verify_atomic_replacement_and_gc() {
     assert_eq!(store.read_index_daily_bar().unwrap(), bars);
     assert_eq!(store.read_index_constituent().unwrap(), members);
     let report = gc_unreferenced_parquet(store.root(), 0, Duration::ZERO).unwrap();
-    assert_eq!(report.deleted_parquet_files, 2);
+    assert_eq!(report.deleted_parquet_files, 5);
     assert_eq!(store.verify_index_daily_bar().unwrap(), bars);
     assert_eq!(store.verify_index_constituent().unwrap(), members);
 
@@ -310,4 +310,247 @@ fn verification_uses_current_snapshot_references() {
         store.verify_index_constituent(),
         Err(StoreError::InvariantViolation(_))
     ));
+}
+
+#[test]
+fn union_intersects_coverage_and_merges_adjacent_memberships() {
+    let fixture = TestStore::new();
+    let store = &fixture.0;
+    let (calendar, mut securities) = refs();
+    let csi500 = id("000905.SH");
+    let csi800 = id("000906.SH");
+    let a = id("600000.SH");
+    let b = id("600001.SH");
+    for index in [csi500, csi800] {
+        securities.push(SecurityInfo::index(index, "index", day(1), None).unwrap());
+    }
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_trading_calendar(&calendar).unwrap();
+    store.publish_security_info(&securities).unwrap();
+    let raw = [
+        member(1, Some(3)),
+        IndexConstituent::new(id("000300.SH"), b, day(2), None).unwrap(),
+        IndexConstituent::new(csi500, a, day(3), Some(day(5))).unwrap(),
+        IndexConstituent::new(csi500, b, day(2), Some(day(3))).unwrap(),
+        IndexConstituent::new(csi500, b, day(7), None).unwrap(),
+    ];
+    let manifest = store.publish_index_tables(&[bar(1), bar(3)], &raw).unwrap();
+    let actual = store.verify_index_constituent().unwrap();
+    assert_eq!(actual[..raw.len()], raw);
+    assert_eq!(
+        actual[raw.len()..],
+        [
+            IndexConstituent::new(csi800, a, day(2), Some(day(5))).unwrap(),
+            IndexConstituent::new(csi800, b, day(2), Some(day(6))).unwrap(),
+            IndexConstituent::new(csi800, b, day(7), None).unwrap(),
+        ]
+    );
+    let info = store.read_index_info().unwrap();
+    assert_eq!(
+        (info[0].daily_start, info[0].daily_end),
+        (Some(day(1)), Some(day(3)))
+    );
+    assert_eq!(info[2].constituent_start, Some(day(2)));
+    assert_eq!(info[2].daily_start, None);
+    assert!(
+        manifest
+            .referenced_paths()
+            .contains(&manifest.tables.index_info.as_ref().unwrap().path.as_str())
+    );
+    store.gc(Duration::ZERO).unwrap();
+    assert_eq!(store.read_index_info().unwrap(), info);
+    let mut legacy = manifest;
+    legacy.tables.index_info = None;
+    fs::write(store.manifest_path(), serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(store.read_index_info().unwrap(), info);
+    store.publish_index_constituent(&raw[..2]).unwrap();
+    assert_eq!(store.read_index_constituent().unwrap(), raw[..2]);
+    assert_eq!(store.read_index_info().unwrap()[2].constituent_start, None);
+}
+
+#[test]
+fn weights_apply_next_session_and_ignore_incomplete_months() {
+    let fixture = TestStore::new();
+    let store = &fixture.0;
+    let [jan, feb, feb_end, mar, apr, apr_end, may] = [
+        "2024-01-31",
+        "2024-02-01",
+        "2024-02-29",
+        "2024-03-01",
+        "2024-04-01",
+        "2024-04-30",
+        "2024-05-06",
+    ]
+    .map(|s| s.parse::<TradeDate>().unwrap());
+    let mut dates = vec![CALENDAR_START_DATE, jan, feb, feb_end, mar, apr, apr_end];
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .unwrap();
+    let [a, b, c] = ["600000.SH", "600001.SH", "600002.SH"].map(id);
+    let mut securities = vec![
+        SecurityInfo::stock(a, Board::Main, "A", jan, None).unwrap(),
+        SecurityInfo::stock(b, Board::Main, "B", feb_end, Some(apr)).unwrap(),
+        SecurityInfo::stock(c, Board::Main, "C", jan, None).unwrap(),
+    ];
+    let mut weights = vec![];
+    let mut expected = vec![];
+    let mut advanced = vec![];
+    for index in ["000688.SH", "000852.SH", "399006.SZ"].map(id) {
+        securities.push(SecurityInfo::index(index, "index", jan, None).unwrap());
+        for (date, stock) in [(jan, a), (jan, b), (feb_end, c), (apr_end, b), (apr_end, c)] {
+            weights.push(IndexWeight {
+                index_id: index,
+                security_id: stock,
+                trade_date: date,
+                weight: if stock == b {
+                    Decimal::ZERO
+                } else {
+                    Decimal::ONE
+                },
+            });
+        }
+        let clipped = IndexConstituent::new(index, b, feb_end, Some(apr)).unwrap();
+        expected.extend([IndexConstituent::new(index, a, feb, None).unwrap(), clipped]);
+        advanced.extend([
+            IndexConstituent::new(index, a, feb, Some(may)).unwrap(),
+            clipped,
+            IndexConstituent::new(index, c, may, None).unwrap(),
+        ]);
+    }
+    securities.sort_by_key(|s| s.security_id);
+    weights.sort_by_key(|w| (w.index_id, w.trade_date, w.security_id));
+    expected.sort_by_key(|r| (r.index_id, r.security_id));
+    advanced.sort_by_key(|r| (r.index_id, r.security_id));
+    store.publish_security_info(&securities).unwrap();
+    assert!(
+        store
+            .read_index_info()
+            .unwrap()
+            .iter()
+            .all(|r| r.constituent_start.is_none())
+    );
+    let manifest = store.publish_index_weight(&weights).unwrap();
+    assert_eq!(store.verify_index_constituent().unwrap(), expected);
+    assert!(
+        store
+            .read_index_info()
+            .unwrap()
+            .iter()
+            .all(|r| r.constituent_start == Some(feb) && r.daily_start.is_none())
+    );
+    let mut invalid = weights.clone();
+    invalid[0].weight = Decimal::from(2);
+    assert!(store.publish_index_weight(&invalid).is_err());
+    assert_eq!(store.read_manifest().unwrap(), manifest);
+    dates.push(may);
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates).unwrap())
+        .unwrap();
+    assert_eq!(store.verify_index_constituent().unwrap(), advanced);
+    assert_eq!(store.read_index_weight().unwrap(), weights);
+}
+
+#[test]
+fn index_listing_upgrade_switches_together_with_bars() {
+    let fixture = TestStore::new();
+    let store = &fixture.0;
+    let (calendar, securities) = refs();
+    store.publish_trading_calendar(&calendar).unwrap();
+    let old = store.publish_security_info(&securities).unwrap();
+    let listing = SecurityInfo::index(id("399006.SZ"), "创业板指", day(2), None).unwrap();
+    let listings = [listing];
+    let mut added = IndexDailyBar {
+        index_id: id("399006.SZ"),
+        ..bar(1)
+    };
+    assert!(
+        store
+            .publish_index_snapshot(Some(&old), &listings, &[added], &[])
+            .is_err()
+    );
+    assert_eq!(store.read_manifest().unwrap(), old);
+    assert_eq!(store.read_security_info().unwrap(), securities);
+    added.trade_date = day(2);
+    let new = store
+        .publish_index_snapshot(Some(&old), &listings, &[added], &[])
+        .unwrap();
+    assert_eq!(
+        store.read_security_info().unwrap().len(),
+        securities.len() + 1
+    );
+    assert_eq!(store.read_index_daily_bar().unwrap(), vec![added]);
+    assert_eq!(
+        store
+            .read_index_info()
+            .unwrap()
+            .iter()
+            .find(|row| row.index_id == added.index_id)
+            .unwrap()
+            .daily_start,
+        Some(day(2))
+    );
+    assert!(
+        store
+            .publish_index_snapshot(Some(&old), &[], &[bar(2)], &[])
+            .is_err()
+    );
+    assert_eq!(store.read_manifest().unwrap(), new);
+}
+
+#[test]
+fn chinext_before_one_hundred_members_requires_the_complete_eligible_board() {
+    let fixture = TestStore::new();
+    let store = &fixture.0;
+    let days: Vec<TradeDate> = [
+        "2010-06-11",
+        "2010-06-17",
+        "2010-06-18",
+        "2010-06-21",
+        "2010-06-22",
+        "2010-06-23",
+        "2010-06-24",
+        "2010-06-25",
+        "2010-06-28",
+        "2010-06-29",
+        "2010-06-30",
+        "2010-07-01",
+    ]
+    .map(|s| s.parse().unwrap())
+    .to_vec();
+    let calendar = TradingCalendar::new(
+        std::iter::once(CALENDAR_START_DATE)
+            .chain(days.iter().copied())
+            .collect(),
+    )
+    .unwrap();
+    store.publish_trading_calendar(&calendar).unwrap();
+    let index_id = id("399006.SZ");
+    let mut securities = Vec::new();
+    let mut weights = Vec::new();
+    for n in 1..=87 {
+        let security_id = id(&format!("300{n:03}.SZ"));
+        let listed = if n == 87 { days[1] } else { days[0] };
+        securities
+            .push(SecurityInfo::stock(security_id, Board::ChiNext, "stock", listed, None).unwrap());
+        if n <= 86 {
+            weights.push(IndexWeight {
+                index_id,
+                security_id,
+                trade_date: days[10],
+                weight: if n == 86 {
+                    Decimal::new(138, 4)
+                } else {
+                    Decimal::new(116, 4)
+                },
+            });
+        }
+    }
+    securities.push(SecurityInfo::index(index_id, "创业板指", days[0], None).unwrap());
+    store.publish_security_info(&securities).unwrap();
+    let partial = store.publish_index_weight(&weights[..85]).unwrap();
+    assert!(partial.tables.index_constituent.is_none());
+    store.publish_index_weight(&weights).unwrap();
+    let members = store.read_index_constituent().unwrap();
+    assert_eq!(members.len(), 86);
+    assert!(members.iter().all(|m| m.in_date == days[11]));
 }

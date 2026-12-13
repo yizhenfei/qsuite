@@ -24,6 +24,7 @@ export default function NewJobModal({
 }) {
   const settings = useQuery(loadMiningSettings);
   const providers = useQuery(api.providers);
+  const universes = useQuery(api.miningUniverses);
   const models = useQuery(api.models);
   const [title, setTitle] = useState('');
   const [chosenModel, setChosenModel] = useState<number>();
@@ -57,6 +58,7 @@ export default function NewJobModal({
     startDate: mining.start_date, endDate: mining.end_date ?? '', universe: study.universe,
     neutralize: study.neutralize, execPrice: study.exec_price, minListDays: String(study.min_list_days),
   };
+  const available = universes.data?.some(item => item.id === study.universe);
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
   const usdModel = currency ? isUsd(currency) : false;
@@ -120,6 +122,7 @@ export default function NewJobModal({
 
     setBusy(true);
     try {
+      if (!available) return setError('课题股票池当前不可用');
       const maxCostInModelCurrency = maxCost.trim()
         ? (usdModel ? cnyToUsd(maxCost.trim(), usdToCny, 4) : maxCost.trim())
         : undefined;
@@ -199,7 +202,10 @@ export default function NewJobModal({
             </label>
           </div>
 
+          <ErrorText message={universes.error} retry={universes.retry} />
+          {universes.data && !available && <ErrorText message={`课题股票池 ${study.universe} 当前不可用`} />}
           <MiningConfigBody study={study}
+            universes={universes.data}
             mode={mode}
             onModeChange={switchMode}
             form={form}
@@ -217,7 +223,7 @@ export default function NewJobModal({
         </div>
         <footer className="dialog-footer">
           <button type="button" className="button muted" onClick={onClose} disabled={busy}>取消</button>
-          <button type="submit" className="button primary" disabled={busy || !selectedModel}>{busy ? '提交中…' : '提交入队'}</button>
+          <button type="submit" className="button primary" disabled={busy || !selectedModel || !available}>{busy ? '提交中…' : '提交入队'}</button>
         </footer>
       </form>
     </Dialog>

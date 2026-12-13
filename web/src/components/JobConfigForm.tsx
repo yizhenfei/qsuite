@@ -1,10 +1,11 @@
+import { UniverseSelect } from './UniverseSelect';
 import { useState } from 'react';
 import { applyEdits, serializeConfig } from './miningSettings';
 import type { Edits, MiningConfig } from './miningSettings';
 import { modelParameters, numericParameters, validateParameters } from './llmParameters';
 import type { NumericParameters } from './llmParameters';
 import { phaseSeq } from './study';
-import type { LlmModel, StudyRecord } from '../api/types';
+import type { LlmModel, MiningUniverse, StudyRecord } from '../api/types';
 
 export type ConfigMode = 'ui' | 'toml';
 
@@ -299,6 +300,7 @@ export function parseTomlToForm(raw: string | null | undefined): MiningFormState
 export function MiningConfigBody({
   study,
   mode,
+  universes,
   onModeChange,
   form,
   patchForm,
@@ -312,6 +314,7 @@ export function MiningConfigBody({
   busy = false,
 }: {
   study?: StudyRecord;
+  universes?: MiningUniverse[];
   mode: ConfigMode;
   onModeChange: (next: ConfigMode) => void;
   form: MiningFormState;
@@ -401,17 +404,8 @@ export function MiningConfigBody({
             </div>
             <div className="field-grid three">
               <label>股票池
-                <select value={form.universe} disabled={locked}
-                  onChange={(event) => patchForm?.('universe', event.target.value)}>
-                  {!locked && !['all-stock', '000905.SH', '000300.SH', '000016.SH', 'all-etf'].includes(form.universe) &&
-                    <option value={form.universe}>{form.universe}</option>}
-                  <option value="all-stock">全市场 A 股</option>
-                  <option value="000905.SH">中证 500</option>
-                  <option value="000300.SH">沪深 300</option>
-                  <option value="000852.SH">中证 1000</option>
-                  <option value="000016.SH">上证 50</option>
-                  <option value="all-etf">场内 ETF</option>
-                </select>
+                <UniverseSelect options={universes} value={form.universe} locked={locked}
+                  onChange={value => patchForm?.('universe', value)} />
               </label>
               <label>中性化方式
                 <select value={form.neutralize} disabled={locked}

@@ -42,6 +42,8 @@ pub struct ManifestTables {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corporate_action: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_info: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_daily_bar: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_constituent: Option<TableEntry>,
@@ -186,7 +188,7 @@ impl Manifest {
     }
 
     /// Returns metadata tuples `(path, byte_size, sha256)` for every referenced file.
-    pub(crate) fn referenced_files(&self) -> Vec<(&str, u64, &str)> {
+    pub fn referenced_files(&self) -> Vec<(&str, u64, &str)> {
         let mut files = Vec::new();
         for entry in [
             self.tables.trading_calendar.as_ref(),
@@ -195,6 +197,7 @@ impl Manifest {
             self.tables.share_capital.as_ref(),
             self.tables.etf_nav.as_ref(),
             self.tables.corporate_action.as_ref(),
+            self.tables.index_info.as_ref(),
             self.tables.index_daily_bar.as_ref(),
             self.tables.index_constituent.as_ref(),
             self.tables.financial_report.as_ref(),
@@ -251,24 +254,33 @@ impl ManifestTables {
     /// Returns `true` if any table other than `trading_calendar` is already populated.
     pub fn has_other_tables_besides_calendar(&self) -> bool {
         self.security_info.is_some()
-            || self.security_industry.is_some()
+            || self.index_info.is_some()
+            || self.index_daily_bar.is_some()
+            || self.index_constituent.is_some()
+            || self.index_weight.is_some()
+            || self.has_non_index_dependencies()
+    }
+
+    pub(crate) fn has_non_index_dependencies(&self) -> bool {
+        self.security_industry.is_some()
             || self.share_capital.is_some()
             || self.etf_nav.is_some()
             || self.corporate_action.is_some()
-            || self.index_daily_bar.is_some()
-            || self.index_constituent.is_some()
             || self.daily_bar.is_some()
-            || self.has_tushare_tables()
+            || self.has_non_index_tushare_tables()
     }
 
     pub(crate) fn has_tushare_tables(&self) -> bool {
+        self.index_weight.is_some() || self.has_non_index_tushare_tables()
+    }
+
+    fn has_non_index_tushare_tables(&self) -> bool {
         self.daily_basic.is_some()
             || self.margin_trading.is_some()
             || self.money_flow.is_some()
             || self.financial_report.is_some()
             || self.forecast.is_some()
             || self.express.is_some()
-            || self.index_weight.is_some()
             || self.share_float.is_some()
             || self.holder_trade.is_some()
             || self.repurchase.is_some()

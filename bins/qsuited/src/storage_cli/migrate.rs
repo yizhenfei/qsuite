@@ -532,30 +532,8 @@ impl Assets {
             return Err(format!("manifest changed during migration: {}", source.display()).into());
         }
         manifest.validate_header()?;
-        for entry in [
-            &manifest.tables.trading_calendar,
-            &manifest.tables.security_info,
-            &manifest.tables.security_industry,
-            &manifest.tables.share_capital,
-            &manifest.tables.etf_nav,
-            &manifest.tables.corporate_action,
-            &manifest.tables.index_daily_bar,
-            &manifest.tables.index_constituent,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.parquet(market, &entry.path, entry.byte_size, &entry.sha256)?;
-        }
-        if let Some(daily) = manifest.tables.daily_bar {
-            for partition in daily.partitions {
-                self.parquet(
-                    market,
-                    &partition.path,
-                    partition.byte_size,
-                    &partition.sha256,
-                )?;
-            }
+        for (path, size, hash) in manifest.referenced_files() {
+            self.parquet(market, path, size, hash)?;
         }
         Ok(())
     }

@@ -96,6 +96,7 @@ pub fn reconcile_index_daily_bars(
     let label = match primary_daily_source(index_id) {
         IndexDailySource::CsIndex => "csindex",
         IndexDailySource::EastMoney => "eastmoney",
+        IndexDailySource::Tushare => "tushare",
     };
     reconcile_daily_bars(
         index_id,
@@ -286,10 +287,28 @@ pub fn prepare_index_daily_bars_with_refs(
     if indices.peek().is_none() {
         return Err(invalid("no index in SecurityInfo"));
     }
+    let mut existing = BTreeMap::<SecurityId, Vec<IndexDailyBar>>::new();
+    if store.manifest_path().is_file() && store.read_manifest()?.tables.index_daily_bar.is_some() {
+        for bar in store.read_index_daily_bar()? {
+            if primary_daily_source(bar.index_id) == IndexDailySource::Tushare {
+                existing.entry(bar.index_id).or_default().push(bar);
+            }
+        }
+    }
     let mut bars = Vec::new();
     for sec in indices.filter(|s| s.list_date <= cutoff_date) {
         let id = sec.security_id;
         let (label, primary) = match primary_daily_source(id) {
+            IndexDailySource::Tushare => {
+                bars.extend(tushare_daily::read_daily(
+                    &cache,
+                    sec,
+                    cutoff_date,
+                    calendar,
+                    existing.remove(&id).unwrap_or_default(),
+                )?);
+                continue;
+            }
             IndexDailySource::CsIndex => (
                 "csindex",
                 read_csindex_chunks(&cache, id, sec.list_date, cutoff_date)?,
@@ -317,6 +336,11 @@ pub fn prepare_index_daily_bars_with_refs(
             cutoff_date,
             audit.as_deref_mut(),
         )?);
+    }
+    if let Some(id) = existing.keys().next() {
+        return Err(invalid(format!(
+            "missing security for retained index_daily bars of {id}"
+        )));
     }
     bars.sort_by_key(|b| (b.index_id, b.trade_date));
     Ok(bars)
