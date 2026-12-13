@@ -4,7 +4,7 @@ use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
 use qsuite_factor_store::FactorStore;
 use qsuite_llm::{
     CodexCliClient, LlmError, LlmProvider, MINING_CANDIDATES_JSON_SCHEMA, MineConfig,
-    MineOrchestrator, OpenAiCompatClient, RoundSummary,
+    MineOrchestrator, MiningMemory, OpenAiCompatClient, RoundSummary,
 };
 use qsuite_storage::{config, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
@@ -62,6 +62,7 @@ struct Wave {
 struct Worker {
     engine: Arc<SharedDataEngine>,
     pool: Arc<ComputePool>,
+    memory: MiningMemory,
     panel_cache: Arc<DedupPanelCache>,
     db: PathBuf,
     sqlite: SqliteConfig,
@@ -147,6 +148,7 @@ impl Worker {
             control.stop.clone(),
         )
         .with_compute_pool(&self.pool)
+        .with_memory_budget(&self.memory)
         .with_dedup_panel_cache(&self.panel_cache)
         .with_store_write_lock(&self.write_lock)
         .with_drain_flag(control.drain.clone())
@@ -261,6 +263,7 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             config.field_cache_mb.saturating_mul(1024 * 1024),
         )),
         pool: Arc::new(ComputePool::new(threads)),
+        memory: MiningMemory::new(threads),
         panel_cache: Arc::new(DedupPanelCache::new(
             config.dedup_panel_cache_mb.saturating_mul(1024 * 1024),
         )),
@@ -291,11 +294,25 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     }));
     let mut active = HashMap::<u64, Arc<Control>>::new();
     let mut deadline: Option<Instant> = None;
+    let mut next_sample = Instant::now();
     loop {
-        let next = if let Some(end) = deadline {
-            if active.is_empty() || Instant::now() >= end {
-                break;
+        if cfg!(target_os = "linux") && Instant::now() >= next_sample {
+            worker
+                .memory
+                .refresh(&worker.engine, &worker.panel_cache, &worker.pool);
+            next_sample = Instant::now() + Duration::from_secs(1);
+        }
+        if deadline.is_some_and(|end| active.is_empty() || Instant::now() >= end) {
+            break;
+        }
+        let next = if cfg!(target_os = "linux") && !active.is_empty() {
+            let until = deadline.map_or(next_sample, |end| end.min(next_sample));
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(input) => Some(input),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
             }
+        } else if let Some(end) = deadline {
             rx.recv_timeout(end.saturating_duration_since(Instant::now()))
                 .ok()
         } else if active.is_empty() && config.idle_timeout_secs > 0 {

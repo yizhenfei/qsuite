@@ -2536,3 +2536,48 @@ fn partial_restatement_preserves_disclosed_assets() {
         [10.0, 15.0]
     );
 }
+
+#[test]
+fn idle_release_and_budget_changes_rebuild_identical_columns() {
+    use BuiltinField::{AdjLow, AdjOpen};
+    let f = market_fixture();
+    let shared = Arc::new(SharedDataEngine::with_field_cache_bytes(
+        f.store.clone(),
+        1024 * 1024,
+    ));
+    let mut engine = super::DataEngine::from(shared.new_session());
+    let req = request(&f, [AdjOpen, AdjLow]);
+    let bits = |view: &super::DataView| {
+        [AdjOpen, AdjLow].map(|field| {
+            let col = &view.panel.loaded.numeric[&field];
+            (0..col.len() / col.cols())
+                .flat_map(|i| col.row(i))
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        })
+    };
+    let expected = bits(engine.prepare(&req).unwrap());
+    assert!(shared.field_cache_used_bytes() > 0);
+    engine.release_idle_data(false);
+    assert!(engine.session.active_blocks.is_empty());
+    let next = engine.prepare(&req).unwrap();
+    assert!(!next.prepare_stats.grid_rebuilt);
+    assert_eq!(bits(next), expected);
+    let external = engine.prepare_shared(&req).unwrap();
+    engine.release_idle_data(false);
+    assert!(engine.session.resident.is_none());
+    assert_eq!(bits(&external), expected);
+    drop(external);
+    assert_eq!(bits(engine.prepare(&req).unwrap()), expected);
+    shared.set_field_cache_target(0);
+    assert_eq!(shared.field_cache_used_bytes(), 0);
+    assert_eq!(bits(engine.prepare(&req).unwrap()), expected);
+    engine.release_idle_data(true);
+    assert!(engine.session.resident.is_none());
+    assert!(engine.session.active_bases.is_empty());
+    assert_eq!(bits(engine.prepare(&req).unwrap()), expected);
+    assert_eq!(shared.field_cache_used_bytes(), 0);
+    shared.set_field_cache_target(usize::MAX);
+    assert_eq!(bits(engine.prepare(&req).unwrap()), expected);
+    assert!(shared.field_cache_used_bytes() > 0);
+}

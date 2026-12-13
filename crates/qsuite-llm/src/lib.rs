@@ -7,6 +7,8 @@ pub use codex::{
 pub mod error;
 pub mod firewall;
 pub mod gate;
+mod memory;
+pub use memory::{MiningMemory, MiningMemoryStats};
 pub mod orchestrator;
 pub mod parser;
 pub mod policy;

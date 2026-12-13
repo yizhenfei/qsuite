@@ -79,10 +79,20 @@ struct FieldCacheState {
     order: BTreeMap<u64, BlockKey>,
     tick: u64,
     used_bytes: usize,
+    target: Option<usize>,
     manifest_id: Option<ManifestId>,
 }
 
 impl FieldCacheState {
+    fn trim(&mut self, limit: usize, evicted: &mut Vec<Arc<FieldBlock>>) {
+        while self.used_bytes > limit {
+            let (_, oldest) = self.order.pop_first().unwrap();
+            let old = self.blocks.remove(&oldest).unwrap();
+            self.used_bytes -= old.block.heap_bytes();
+            evicted.push(old.block);
+        }
+    }
+
     fn retain_manifest(&mut self, id: &ManifestId, evicted: &mut Vec<Arc<FieldBlock>>) {
         if self.manifest_id.as_ref() != Some(id) {
             evicted.extend(self.blocks.drain().map(|(_, entry)| entry.block));
@@ -211,6 +221,14 @@ impl SharedDataEngine {
     pub fn field_cache_max_bytes(&self) -> usize {
         self.max_field_cache_bytes
     }
+    pub fn set_field_cache_target(&self, bytes: usize) {
+        let target = bytes.min(self.max_field_cache_bytes);
+        let mut evicted = Vec::new();
+        let mut state = self.cache_state();
+        state.target = Some(target);
+        state.trim(target, &mut evicted);
+        drop(state);
+    }
     pub fn field_cache_used_bytes(&self) -> usize {
         self.cache_state().used_bytes
     }
@@ -246,7 +264,8 @@ impl SharedDataEngine {
             state.used_bytes -= old.block.heap_bytes();
             evicted.push(old.block);
         }
-        if bytes > self.max_field_cache_bytes {
+        let target = state.target.unwrap_or(self.max_field_cache_bytes);
+        if bytes > target {
             return;
         }
         state.order.insert(tick, key.clone());
@@ -258,12 +277,7 @@ impl SharedDataEngine {
             },
         );
         state.used_bytes += bytes;
-        while state.used_bytes > self.max_field_cache_bytes {
-            let (_, oldest) = state.order.pop_first().unwrap();
-            let old = state.blocks.remove(&oldest).unwrap();
-            state.used_bytes -= old.block.heap_bytes();
-            evicted.push(old.block);
-        }
+        state.trim(target, &mut evicted);
         drop(state);
         drop(evicted);
     }

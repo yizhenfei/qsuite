@@ -67,9 +67,42 @@ enum Message {
     },
 }
 
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator(cmd: &mut Command, mut defined: impl FnMut(&str) -> bool) {
+    for (key, value) in [
+        ("MALLOC_MMAP_THRESHOLD_", "1048576"),
+        ("MALLOC_ARENA_MAX", "4"),
+        ("MALLOC_TRIM_THRESHOLD_", "131072"),
+    ] {
+        if !defined(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn allocator_settings_only_fill_worker_defaults() {
+    let mut cmd = Command::new("qworker");
+    configure_allocator(&mut cmd, |key| key == "MALLOC_ARENA_MAX");
+    let vars = cmd
+        .as_std()
+        .get_envs()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(vars.len(), 2);
+    assert_eq!(
+        vars[std::ffi::OsStr::new("MALLOC_MMAP_THRESHOLD_")],
+        Some(std::ffi::OsStr::new("1048576"))
+    );
+    assert!(!vars.contains_key(std::ffi::OsStr::new("MALLOC_ARENA_MAX")));
+}
+
 impl Process {
     fn spawn(cfg: &JobsConfig) -> io::Result<Self> {
-        let mut child = Command::new(&cfg.qworker_bin)
+        let mut cmd = Command::new(&cfg.qworker_bin);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        configure_allocator(&mut cmd, |key| std::env::var_os(key).is_some());
+        let mut child = cmd
             .arg("--config")
             .arg(cfg.layout.config_path.as_ref().expect("validated path"))
             .stdin(Stdio::piped())

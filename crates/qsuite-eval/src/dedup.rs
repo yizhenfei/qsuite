@@ -169,6 +169,7 @@ struct CacheState {
     secondary: BTreeMap<u64, PanelKey>,
     tick: u64,
     priority_bytes: usize,
+    target: Option<usize>,
     used_bytes: usize,
 }
 
@@ -195,11 +196,12 @@ impl CacheState {
                 self.used_bytes -= self.entries.remove(&key).unwrap().panel.heap_bytes();
             }
         }
-        while self.used_bytes > limit {
-            let (_, key) = self
-                .secondary
-                .pop_first()
-                .expect("compact panels fit the priority budget");
+        // Shrink only L2 (`secondary`) under memory pressure; keep L1 (`priority`) intact
+        // so pass-1 hits and early-exit `conflict_id` stay bit-for-bit identical.
+        let target = self.target.unwrap_or(limit);
+        while self.used_bytes > target
+            && let Some((_, key)) = self.secondary.pop_first()
+        {
             self.used_bytes -= self.entries.remove(&key).unwrap().panel.heap_bytes();
         }
     }
@@ -230,6 +232,11 @@ impl DedupPanelCache {
     }
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+    pub fn set_resident_target(&self, bytes: usize) {
+        let mut state = self.lock();
+        state.target = Some(bytes.min(self.max_bytes));
+        state.trim(self.max_bytes);
     }
     pub fn used_bytes(&self) -> usize {
         self.lock().used_bytes
@@ -884,6 +891,31 @@ mod tests {
         cache.insert("a", 33, p.clone(), None);
         assert!(cache.reusable("a", 33, &source).is_none());
         assert!(cache.get("a", 33).is_some());
+    }
+
+    #[test]
+    fn memory_pressure_only_sheds_secondary_panels() {
+        let p = DedupRankPanel::new(Arc::new(panel(
+            1024,
+            vec![(0..1024).map(|i| (i, i as f64)).collect()],
+        )));
+        let cache = DedupPanelCache::new(2 * p.raw_bytes());
+        for i in 1..=5 {
+            cache.insert("x", i, p.clone(), Some(panel_source()));
+        }
+        assert_eq!(cache.len(), 5);
+        cache.set_resident_target(0);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.reusable("x", 3, &panel_source()).is_none());
+        assert!(cache.get("x", 4).is_some());
+        cache.insert("x", 6, p.clone(), Some(panel_source()));
+        assert!(cache.get("x", 5).is_none());
+        assert!(cache.get("x", 4).is_some());
+        assert_eq!(cache.len(), 2);
+        cache.set_resident_target(usize::MAX);
+        cache.insert("x", 7, p.clone(), Some(panel_source()));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.used_bytes(), 3 * p.heap_bytes());
     }
 
     #[test]

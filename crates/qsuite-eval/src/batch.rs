@@ -70,6 +70,7 @@ type Work = Box<dyn FnOnce() + Send>;
 struct Queue {
     batches: VecDeque<VecDeque<Work>>,
     closing: bool,
+    worker_limit: Option<usize>,
 }
 
 #[derive(Default)]
@@ -79,10 +80,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn next(&self) -> Option<Work> {
+    fn next(&self, index: usize) -> Option<Work> {
         let mut queue = self.queue.lock().unwrap();
         loop {
-            if let Some(mut batch) = queue.batches.pop_front() {
+            if (queue.closing || queue.worker_limit.is_none_or(|limit| index < limit))
+                && let Some(mut batch) = queue.batches.pop_front()
+            {
                 let item = batch.pop_front();
                 if !batch.is_empty() {
                     queue.batches.push_back(batch);
@@ -113,15 +116,19 @@ impl ComputePool {
             active_returns: Default::default(),
             workers: Vec::with_capacity(threads),
         };
-        for _ in 0..threads {
+        for index in 0..threads {
             let shared = pool.shared.clone();
             pool.workers.push(thread::spawn(move || {
-                while let Some(item) = shared.next() {
+                while let Some(item) = shared.next(index) {
                     let _ = catch_unwind(AssertUnwindSafe(item));
                 }
             }));
         }
         pool
+    }
+    pub fn set_worker_limit(&self, limit: usize) {
+        self.shared.queue.lock().unwrap().worker_limit = Some(limit.clamp(1, self.num_threads()));
+        self.shared.ready.notify_all();
     }
     pub fn num_threads(&self) -> usize {
         self.workers.len()
@@ -206,6 +213,25 @@ impl Drop for ComputePool {
 mod batch_tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn worker_limit_preserves_results_and_can_recover() {
+        let pool = ComputePool::new(4);
+        pool.set_worker_limit(0);
+        let (out, _) = pool.evaluate((0..80).collect(), |i| (i, std::thread::current().id()));
+        assert!(
+            out.iter()
+                .enumerate()
+                .all(|(n, (i, id))| n == *i && *id == out[0].1)
+        );
+        pool.set_worker_limit(4);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let (out, _) = pool.evaluate(vec![(); 4], move |()| {
+            barrier.wait();
+            std::thread::current().id()
+        });
+        assert_eq!(out.iter().collect::<HashSet<_>>().len(), 4);
+    }
 
     #[test]
     fn worker_pool_bounds_threads_and_returns_results_in_job_order() {

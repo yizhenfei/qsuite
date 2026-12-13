@@ -3,15 +3,15 @@ use qsuite_data_engine::{DataEngine, DataView};
 use qsuite_eval::{
     BatchPoolStats, ComputePool, DedupPanelCache, DedupRankPanel, EvalBatch, EvalConfig,
     EvalContext, FactorEvalReport, FactorEvalRunTiming, FactorFingerprint, FingerprintConfig,
-    NeutralizedPanel, PrepareStats, PreparedFingerprint, RecomputedPanelSource,
-    default_compute_threads, screen_prepared,
+    PrepareStats, PreparedFingerprint, RecomputedPanelSource, default_compute_threads,
+    screen_prepared,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 fn write_guard(lock: Option<&Mutex<()>>) -> Option<MutexGuard<'_, ()>> {
@@ -19,6 +19,7 @@ fn write_guard(lock: Option<&Mutex<()>>) -> Option<MutexGuard<'_, ()>> {
 }
 
 const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
+const ROUND_MEMO_BYTES: usize = 192 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DataEnginePerf {
@@ -143,6 +144,10 @@ pub struct DedupBreakdownPerf {
     #[serde(default)]
     pub dedup_panel_cache_mb: u64,
     pub panels_recomputed: usize,
+    #[serde(default)]
+    pub history_chunk_peak: usize,
+    #[serde(default)]
+    pub history_memo_peak_bytes: usize,
     pub early_exits: usize,
     pub prepare_ms: u64,
     pub extract_ms: u64,
@@ -183,6 +188,8 @@ pub struct RoundTiming {
     pub dedup_breakdown: Option<DedupBreakdownPerf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryPerf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_control: Option<MiningMemoryStats>,
 }
 
 impl RoundTiming {
@@ -555,6 +562,7 @@ pub struct MineOrchestrator<'a> {
     stop_flag: Arc<AtomicBool>,
     drain_flag: Arc<AtomicBool>,
     max_eval_concurrency: usize,
+    memory_budget: Option<&'a MiningMemory>,
     pool: Option<&'a ComputePool>,
     panel_cache: Option<&'a DedupPanelCache>,
     write_lock: Option<&'a Mutex<()>>,
@@ -605,11 +613,11 @@ impl RoundPerf {
     fn correlation(
         &mut self,
         id: i64,
-        panel: &CandidatePanel,
+        panel: &DedupRankPanel,
         other: &DedupRankPanel,
     ) -> Result<f64, LlmError> {
         let start = Instant::now();
-        let corr = panel.ranks().correlate(id, other)?.abs_mean_rank_corr;
+        let corr = panel.correlate(id, other)?.abs_mean_rank_corr;
         self.corr += start.elapsed();
         Ok(corr)
     }
@@ -672,32 +680,10 @@ impl RejectedCandidate {
     }
 }
 
-struct CandidatePanel {
-    raw: Arc<NeutralizedPanel>,
-    ranked: OnceLock<DedupRankPanel>,
-}
-impl CandidatePanel {
-    fn new(panel: NeutralizedPanel) -> Self {
-        Self {
-            raw: Arc::new(panel),
-            ranked: OnceLock::new(),
-        }
-    }
-    fn ranks(&self) -> &DedupRankPanel {
-        self.ranked
-            .get_or_init(|| DedupRankPanel::new(self.raw.clone()))
-    }
-    fn into_ranks(self) -> DedupRankPanel {
-        self.ranked
-            .into_inner()
-            .unwrap_or_else(|| DedupRankPanel::new(self.raw))
-    }
-}
-
 type QualityEvaluation = (
     FactorEvalReport,
     QualityVerdict,
-    Option<(CandidatePanel, FactorFingerprint)>,
+    Option<(DedupRankPanel, FactorFingerprint)>,
 );
 
 struct PendingCandidate {
@@ -796,6 +782,7 @@ impl<'a> MineOrchestrator<'a> {
             stop_flag,
             drain_flag: Arc::new(AtomicBool::new(false)),
             max_eval_concurrency: default_compute_threads(),
+            memory_budget: None,
             pool: None,
             panel_cache: None,
             write_lock: None,
@@ -805,6 +792,11 @@ impl<'a> MineOrchestrator<'a> {
 
     pub fn with_dedup_panel_cache(mut self, cache: &'a DedupPanelCache) -> Self {
         self.panel_cache = Some(cache);
+        self
+    }
+
+    pub fn with_memory_budget(mut self, memory: &'a MiningMemory) -> Self {
+        self.memory_budget = Some(memory);
         self
     }
 
@@ -1118,6 +1110,12 @@ impl<'a> MineOrchestrator<'a> {
                     Ok(Precheck::Ready(pending)) => Some(pending.checked.warmup_days),
                     _ => None,
                 }).max();
+                let admission = Instant::now();
+                let permit = if let (Some(_), Some(budget)) = (warmup, self.memory_budget) {
+                    let Some(permit) = budget.acquire(&self.stop_flag) else { return Ok("stop_requested"); };
+                    Some(permit)
+                } else { None };
+                let wait_ms = elapsed_ms(admission);
                 let mut context_error = warmup.and_then(|days| {
                     timed(&mut round.timing.ctx_ms, || session.prepare(&mut self.engine, store, days)).err()
                 });
@@ -1163,6 +1161,13 @@ impl<'a> MineOrchestrator<'a> {
                 }
                 session.round_panels.clear();
                 session.round_fields = FieldSet::new();
+                if let Some(budget) = self.memory_budget {
+                    let mut stats = budget.snapshot();
+                    stats.wait_ms = wait_ms;
+                    self.engine.release_idle_data(stats.pressure > 0);
+                    round.timing.memory_control = Some(stats);
+                }
+                drop(permit);
                 if round.generated > 0 && recorded.feedback.is_empty() && self.stop_flag.load(Ordering::Relaxed) {
                     return Ok("stop_requested");
                 }
@@ -1317,8 +1322,8 @@ impl<'a> MineOrchestrator<'a> {
                 }
             }
             for (id, corr) in conflicts {
-                if session.round_panels.contains_key(&id) && conflict.as_ref().is_none_or(|(_, best, _)| corr > *best) {
-                    let old = session.accepted.iter().find(|r| r.id == id).expect("active conflict");
+                if conflict.as_ref().is_none_or(|(_, best, _)| corr > *best)
+                    && let Some(old) = session.accepted.iter().find(|r| r.id == id) {
                     conflict = Some((id, corr, FactorSpec::parse_toml(&old.expr_toml)?));
                 }
             }
@@ -1335,8 +1340,7 @@ impl<'a> MineOrchestrator<'a> {
             })?.portfolio;
             should_replace_existing(&report, old.fitness, old.two_sided_turnover, dedup_gate)
         } else { false };
-        let panel_and_fp = panel_and_fp.filter(|_| conflict.is_none() || replace)
-            .map(|(panel, fp)| timed(&mut timing.dedup_ms, || (panel.into_ranks(), fp)));
+        let panel_and_fp = panel_and_fp.filter(|_| conflict.is_none() || replace);
         let description = (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
         let guard = write_guard(self.write_lock);
         let created = match store.create_factor(CreateFactorInput {
@@ -1509,9 +1513,11 @@ impl MineOrchestrator<'_> {
                 report.config.warmup_days,
                 eval,
             )?;
-            timing.panel_extract = start.elapsed();
             let fingerprint = ctx.fingerprint_from_panel(&panel, eval, fp);
-            Some((CandidatePanel::new(panel), fingerprint))
+            // Build compact `DedupRankPanel` eagerly to drop the raw panel right after fingerprinting.
+            let ranked = DedupRankPanel::new(Arc::new(panel));
+            timing.panel_extract = start.elapsed();
+            Some((ranked, fingerprint))
         } else {
             None
         };
@@ -1874,7 +1880,7 @@ impl MiningSession<'_> {
                 let panel = eval.extract_neutralized_panel(&candidate.spec, &self.eval)?;
                 let fp = eval.fingerprint_from_panel(&panel, &self.eval, &self.fp);
                 if let Some(Ok((_, _, slot))) = &mut candidate.evaluation {
-                    *slot = Some((CandidatePanel::new(panel), fp));
+                    *slot = Some((DedupRankPanel::new(Arc::new(panel)), fp));
                 }
             }
         }
@@ -1916,6 +1922,8 @@ impl MiningSession<'_> {
         self.sync_accepted(data, store, (fp.security_count, fp.sample_days))?;
         let panel_scope = &self.context.as_ref().expect("loaded context").2;
         self.perf.dedup.historical_fingerprints = self.fingerprints.len();
+        // Keep round_panels for round_ids; check accepted liveness.
+        let mut priority_hits = HashMap::new();
         let mut needed = HashSet::new();
         let mut plans = Vec::new();
         for (panel, fp, conflicts) in candidates {
@@ -1926,13 +1934,12 @@ impl MiningSession<'_> {
             self.perf.dedup.coarse_hits += hits.len();
             let mut missing = Vec::new();
             for hit in hits {
-                if let std::collections::hash_map::Entry::Vacant(slot) =
-                    self.round_panels.entry(hit.id)
+                if let std::collections::hash_map::Entry::Vacant(slot) = priority_hits.entry(hit.id)
                     && let Some(other) = self.panel_cache.get(panel_scope, hit.id)
                 {
                     slot.insert(other);
                 }
-                if let Some(other) = self.round_panels.get(&hit.id) {
+                if let Some(other) = priority_hits.get(&hit.id) {
                     self.perf.dedup.panel_cache_hits += 1;
                     let corr = self.perf.correlation(hit.id, panel, other)?;
                     if corr >= gate.max_abs_rank_corr {
@@ -1954,6 +1961,7 @@ impl MiningSession<'_> {
         if needed.is_empty() {
             return Ok(());
         }
+        priority_hits.retain(|id, _| needed.contains(id));
         let specs = self
             .accepted
             .iter()
@@ -1982,12 +1990,22 @@ impl MiningSession<'_> {
             .collect();
         let workers = self.pool.num_threads();
         let specs = Arc::new(specs);
-        for (panel, missing, conflicts) in plans {
+        // Hold Pass-2 refs per chunk; insert each LRU entry once.
+        let mut inserted = HashSet::new();
+        let mut last_plan = HashMap::new();
+        for (index, (_, missing, _)) in plans.iter().enumerate() {
+            for &id in missing {
+                last_plan.insert(id, index);
+            }
+        }
+        let mut retained = 0;
+        for (index, (panel, missing, conflicts)) in plans.into_iter().enumerate() {
             for chunk in missing.chunks(workers) {
                 let mut results = HashMap::new();
+                let mut chunk_panels = HashMap::new();
                 let mut jobs = Vec::new();
                 for &id in chunk {
-                    if self.round_panels.contains_key(&id)
+                    if priority_hits.contains_key(&id)
                         || results.contains_key(&id)
                         || jobs.contains(&id)
                     {
@@ -2017,22 +2035,34 @@ impl MiningSession<'_> {
                 self.perf.dedup.panels_recomputed += panels.len();
                 results.extend(panels);
                 for &id in chunk {
-                    if self.round_panels.contains_key(&id) {
+                    if priority_hits.contains_key(&id) || chunk_panels.contains_key(&id) {
                         continue;
                     }
                     let other = results.remove(&id).expect("scheduled panel")?;
-                    self.perf.dedup.rank_panel_raw_bytes += other.raw_bytes() as u64;
-                    self.perf.dedup.rank_panel_stored_bytes += other.heap_bytes() as u64;
-                    self.panel_cache.insert(
-                        panel_scope,
-                        id,
-                        other.clone(),
-                        sources.get(&id).cloned(),
-                    );
-                    self.round_panels.insert(id, other);
+                    if inserted.insert(id) {
+                        self.perf.dedup.rank_panel_raw_bytes += other.raw_bytes() as u64;
+                        self.perf.dedup.rank_panel_stored_bytes += other.heap_bytes() as u64;
+                        self.panel_cache.insert(
+                            panel_scope,
+                            id,
+                            other.clone(),
+                            sources.get(&id).cloned(),
+                        );
+                    }
+                    let bytes = other.heap_bytes();
+                    if last_plan[&id] > index && bytes <= ROUND_MEMO_BYTES - retained {
+                        retained += bytes;
+                        priority_hits.insert(id, other);
+                    } else {
+                        chunk_panels.insert(id, other);
+                    }
                 }
+                self.perf.dedup.history_memo_peak_bytes = retained;
+                self.perf.dedup.history_chunk_peak =
+                    self.perf.dedup.history_chunk_peak.max(chunk_panels.len());
                 for &id in chunk {
-                    let corr = self.perf.correlation(id, panel, &self.round_panels[&id])?;
+                    let other = priority_hits.get(&id).unwrap_or_else(|| &chunk_panels[&id]);
+                    let corr = self.perf.correlation(id, panel, other)?;
                     if corr >= gate.max_abs_rank_corr {
                         conflicts.push((id, corr));
                         if !gate.allow_replace {

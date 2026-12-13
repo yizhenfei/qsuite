@@ -226,6 +226,21 @@ impl DataEngine {
     pub fn manifest_id(&self) -> Option<&ManifestId> {
         self.session.manifest_id()
     }
+    pub fn release_idle_data(&mut self, under_pressure: bool) {
+        let session = &mut self.session;
+        if !under_pressure
+            && let Some(r) = &mut session.resident
+            && let Some(view) = Arc::get_mut(&mut r.view)
+        {
+            view.panel.loaded = Default::default();
+        } else {
+            // Drop shared resident view so loaded columns free once external refs drop.
+            session.resident = None;
+            session.active_bases.clear();
+        }
+        session.active_blocks.clear();
+        session.shared.prune();
+    }
     pub fn field_cache_used_bytes(&self) -> usize {
         self.session.shared.field_cache_used_bytes()
     }
