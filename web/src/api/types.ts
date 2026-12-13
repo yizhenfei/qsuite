@@ -357,6 +357,7 @@ export interface JobConversations {
 }
 
 export interface LlmProviderInput {
+  sort_order: number;
   id: string;
   name: string;
   protocol: string;
@@ -436,6 +437,13 @@ export interface ModelSchedule {
 }
 
 export interface LlmModelInput {
+  sort_order: number;
+  default_reasoning_effort: string | null;
+  default_temperature: number | null;
+  default_max_tokens: number | null;
+  default_batch_size: number | null;
+  timeout_secs: number | null;
+  max_retries: number | null;
   provider_id: string;
   api_model: string;
   display_name: string;

@@ -1,14 +1,13 @@
 import { useState } from 'react';
+import { modelParameters, numericParameters, validateParameters } from './llmParameters';
+import type { NumericParameters } from './llmParameters';
 import type { LlmModel } from '../api/types';
 
 export type ConfigMode = 'ui' | 'toml';
 
-export interface MiningFormState {
+export interface MiningFormState extends NumericParameters {
   extraPrompt: string;
-  batchSize: string;
-  temperature: string;
   reasoningEffort: string;
-  maxOutputTokens: string;
   universe: string;
   neutralize: string;
   execPrice: string;
@@ -33,6 +32,8 @@ export interface MiningFormState {
 
 export const DEFAULTS: MiningFormState = {
   extraPrompt: '',
+  timeoutSecs: '300',
+  maxRetries: '3',
   batchSize: '8',
   temperature: '0.7',
   reasoningEffort: '',
@@ -65,11 +66,14 @@ export const ADVANCED_KEYS: (keyof MiningFormState)[] = [
   'minListDays', 'truncation', 'decay', 'icHorizon',
 ];
 
-const PROMPT_PRESETS = [
-  { label: '+ 探索冷门字段', text: '优先组合库内使用次数较少的字段与算子，提升因子池多样性' },
-  { label: '+ 中低换手量价', text: '侧重中低换手（5-20日窗口）量价与波动率结构因子，避免纯短期反转' },
-  { label: '+ 资金承接/流动性', text: '结合换手率、成交额与振幅构造流动性冲击或资金承接类因子' },
-];
+export function jobDefaults(model?: LlmModel): MiningFormState {
+  const defaults = { ...DEFAULTS, reasoningEffort: model?.default_reasoning_effort ?? '' };
+  const parameters = modelParameters(model);
+  for (const { field } of numericParameters) {
+    if (parameters[field] !== '') defaults[field] = parameters[field];
+  }
+  return defaults;
+}
 
 function escapeTomlString(value: string) {
   if (value.includes('\n')) {
@@ -100,15 +104,12 @@ export function countModifiedAdvanced(form: MiningFormState) {
 
 export function buildTomlFromForm(form: MiningFormState, model?: LlmModel) {
   const lines = ['[llm]'];
-  lines.push(`batch_size = ${num(form.batchSize)}`);
-  if (model?.supports_temperature && form.temperature.trim() && differs(form.temperature, DEFAULTS.temperature)) {
-    lines.push(`temperature = ${num(form.temperature)}`);
+  for (const { field, toml } of numericParameters) {
+    if (field === 'temperature' && !model?.supports_temperature) continue;
+    if (form[field].trim()) lines.push(`${toml} = ${num(form[field])}`);
   }
-  if (form.reasoningEffort && model?.reasoning_efforts.includes(form.reasoningEffort)) {
+  if (model?.reasoning_efforts.length) {
     lines.push(`reasoning_effort = ${escapeTomlString(form.reasoningEffort)}`);
-  }
-  if (form.maxOutputTokens.trim()) {
-    lines.push(`max_tokens = ${num(form.maxOutputTokens)}`);
   }
   const prompt = form.extraPrompt.trim();
   if (prompt) lines.push(`extra_prompt = ${escapeTomlString(prompt)}`);
@@ -170,10 +171,10 @@ export function validateForm(form: MiningFormState, model: LlmModel): string | u
 
   if (!form.startDate.trim()) return '请选择评测开始日期';
   if (form.endDate.trim() && form.endDate < form.startDate) return '结束日期不能早于开始日期';
+  if (!form.batchSize.trim()) return '请填写每轮生成因子数';
+  if (form.reasoningEffort && !model.reasoning_efforts.includes(form.reasoningEffort)) return '模型不支持所选推理强度';
   return (
-    intRange(form.batchSize, 1, 128, '每轮生成因子数')
-    ?? (model.supports_temperature && form.temperature.trim() ? floatRange(form.temperature, 0, 2, '采样温度') : undefined)
-    ?? (form.maxOutputTokens.trim() ? intPositive(form.maxOutputTokens, '单次输出上限') : undefined)
+    validateParameters(form, model.supports_temperature)
     ?? finiteNum(form.minIr, '最低 IR')
     ?? finiteNum(form.minFitness, '最低 Fitness')
     ?? floatRange(form.minRankIc, 0, 1, '最低 RankIC')
@@ -264,10 +265,9 @@ export function parseTomlToForm(raw: string | null | undefined): MiningFormState
     }
 
     if (section === 'llm') {
-      if (key === 'batch_size') parsed.batchSize = value;
-      else if (key === 'temperature') parsed.temperature = value;
+      const parameter = numericParameters.find((item) => item.toml === key);
+      if (parameter) parsed[parameter.field] = value;
       else if (key === 'reasoning_effort') parsed.reasoningEffort = value;
-      else if (key === 'max_tokens') parsed.maxOutputTokens = value;
       else if (key === 'extra_prompt') parsed.extraPrompt = value;
     } else if (section === 'eval') {
       if (key === 'start_date') parsed.startDate = value;
@@ -305,7 +305,6 @@ export function MiningConfigBody({
   onModeChange,
   form,
   patchForm,
-  onAppendPreset,
   onResetAll,
   selectedModel,
   toml,
@@ -318,7 +317,6 @@ export function MiningConfigBody({
   onModeChange: (next: ConfigMode) => void;
   form: MiningFormState;
   patchForm?: <K extends keyof MiningFormState>(key: K, value: MiningFormState[K]) => void;
-  onAppendPreset?: (text: string) => void;
   onResetAll?: () => void;
   selectedModel?: LlmModel;
   toml: string;
@@ -367,41 +365,27 @@ export function MiningConfigBody({
         <div className="form-stack">
           <section className="surface job-section">
             <h3>挖掘方向与生成设置</h3>
-            <div className="prompt-header">
-              <label htmlFor={locked ? 'job-extra-prompt' : 'mining-extra-prompt'}>额外提示词（可选）</label>
-              {!locked && onAppendPreset && (
-                <div className="prompt-chips">
-                  {PROMPT_PRESETS.map((preset) => (
-                    <button type="button" key={preset.label} className="prompt-chip"
-                      onClick={() => onAppendPreset(preset.text)}>{preset.label}</button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <label htmlFor={locked ? 'job-extra-prompt' : 'mining-extra-prompt'}>额外提示词（可选）</label>
             <textarea id={locked ? 'job-extra-prompt' : 'mining-extra-prompt'} rows={3} value={form.extraPrompt}
               disabled={locked}
               onChange={(event) => patchForm?.('extraPrompt', event.target.value)}
               placeholder={locked ? '无额外提示词' : '补充研究方向、偏好字段或约束要求，支持多行输入'} />
             <div className="field-grid two">
-              <label>每轮生成因子数
-                <input className="mono" type="number" min={1} max={128} step={1} value={form.batchSize}
-                  disabled={locked}
-                  onChange={(event) => patchForm?.('batchSize', event.target.value)} />
-              </label>
-              <label>单次输出上限（max_tokens，可选）
-                <input className="mono" type="number" min={1} step={1} placeholder="不限" value={form.maxOutputTokens}
-                  disabled={locked}
-                  onChange={(event) => patchForm?.('maxOutputTokens', event.target.value)} />
-              </label>
-              {showTemperature && <label>采样温度
-                <input className="mono" type="number" min={0} max={2} step={0.1} value={form.temperature}
-                  disabled={locked}
-                  onChange={(event) => patchForm?.('temperature', event.target.value)} />
-              </label>}
+              {numericParameters.map(({ field, label, min, max }) => {
+                if (field === 'temperature' && !showTemperature) return null;
+                return (
+                  <label key={field}>{label}
+                    <input className="mono" type="number" min={min} max={max} step={field === 'temperature' ? 'any' : 1}
+                      required={field === 'batchSize'} placeholder={locked ? '未指定' : '使用默认值'}
+                      value={form[field]} disabled={locked}
+                      onChange={(event) => patchForm?.(field, event.target.value)} />
+                  </label>
+                );
+              })}
               {showEffort && <label>Reasoning Effort
                 <select value={form.reasoningEffort} disabled={locked}
                   onChange={(event) => patchForm?.('reasoningEffort', event.target.value)}>
-                  <option value="">默认（不指定）</option>
+                  <option value="">不指定推理强度</option>
                   {mergedEfforts.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
                 </select>
               </label>}
@@ -564,7 +548,7 @@ export function MiningConfigBody({
             )}
           </div>
           {!locked && manualToml !== undefined && (
-            <p className="toml-notice amber">已手动编辑 TOML；提交时将按下方配置原样下发。</p>
+            <p className="toml-notice amber">手写 TOML 将原样提交，缺省参数由后端按所选模型补齐。</p>
           )}
           <textarea id={locked ? 'job-toml-readonly' : 'mining-toml'} className="mono" required={!locked} disabled={locked}
             rows={14} spellCheck={false}

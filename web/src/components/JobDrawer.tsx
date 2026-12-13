@@ -4,7 +4,6 @@ import { api } from '../api/client';
 import type { Job, JobDetail, MiningMessage } from '../api/types';
 import { MiningConfigBody, parseTomlToForm } from './JobConfigForm';
 import type { ConfigMode } from './JobConfigForm';
-import { cleanProviderName } from './LlmOptions';
 import {
   Costs, DEFAULT_USD_TO_CNY, Dialog, Empty, ErrorText, JobState, Pagination, ReasoningBadge, cnyToUsd,
   dateLabel, decimalInput, durationLabel, errorMessage, isJobRetrying, isUsd,
@@ -444,7 +443,7 @@ function JobConfigTab({
         <label>
           <span className="label-row">
             <span>选择模型</span>
-            {provider && <span className="muted">{cleanProviderName(provider.name)}</span>}
+            {provider && <span className="muted">{provider.name}</span>}
           </span>
           <select value={job.pricing_model} disabled>
             <option value={job.pricing_model}>{selectedModel?.display_name ?? job.pricing_model}</option>

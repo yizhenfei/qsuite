@@ -79,6 +79,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "seed_codex_provider",
         sql: include_str!("seed_codex_provider.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 10,
+        name: "llm_defaults",
+        sql: include_str!("llm_defaults.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 const WRITE_QUEUE_CAPACITY: usize = 64;
@@ -310,6 +316,8 @@ pub struct LlmProviderRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmProviderInput {
+    #[serde(default)]
+    pub sort_order: i32,
     pub id: String,
     pub name: String,
     pub protocol: String,
@@ -345,6 +353,14 @@ fn enabled() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LlmModelInput {
+    #[serde(default)]
+    pub sort_order: i32,
+    pub default_reasoning_effort: Option<String>,
+    pub default_temperature: Option<f64>,
+    pub default_max_tokens: Option<u32>,
+    pub default_batch_size: Option<u32>,
+    pub timeout_secs: Option<u32>,
+    pub max_retries: Option<u32>,
     pub provider_id: String,
     pub api_model: String,
     #[serde(default)]
@@ -534,6 +550,7 @@ fn source_row(row: &Row<'_>) -> rusqlite::Result<PricingSource> {
 fn provider_row(row: &Row<'_>) -> rusqlite::Result<LlmProviderRecord> {
     Ok(LlmProviderRecord {
         input: LlmProviderInput {
+            sort_order: row.get("sort_order")?,
             id: row.get("id")?,
             name: row.get("name")?,
             protocol: row.get("protocol")?,
@@ -548,6 +565,13 @@ fn model_row(row: &Row<'_>) -> rusqlite::Result<LlmModelRecord> {
     Ok(LlmModelRecord {
         id: row.get("id")?,
         input: LlmModelInput {
+            sort_order: row.get("sort_order")?,
+            default_reasoning_effort: row.get("default_reasoning_effort")?,
+            default_temperature: row.get("default_temperature")?,
+            default_max_tokens: row.get("default_max_tokens")?,
+            default_batch_size: row.get("default_batch_size")?,
+            timeout_secs: row.get("timeout_secs")?,
+            max_retries: row.get("max_retries")?,
             provider_id: row.get("provider_id")?,
             api_model: row.get("api_model")?,
             display_name: row.get("display_name")?,
@@ -1580,7 +1604,7 @@ impl Store {
     pub fn list_providers(&self) -> Result<Vec<LlmProviderRecord>> {
         many(
             &self.read(),
-            "SELECT * FROM llm_providers ORDER BY id",
+            "SELECT * FROM llm_providers ORDER BY sort_order,name COLLATE NOCASE,id",
             [],
             provider_row,
         )
@@ -1591,8 +1615,8 @@ impl Store {
         let input = input.clone();
         self.write(move |tx| {
             if tx.execute(
-                "INSERT INTO llm_providers VALUES (?1,?2,?3,?4,?5,?5) ON CONFLICT(id) DO NOTHING",
-                params![input.id, input.name, input.protocol, input.endpoint, now()],
+                "INSERT INTO llm_providers(id,name,protocol,endpoint,created_at,updated_at,sort_order) VALUES (?1,?2,?3,?4,?5,?5,?6) ON CONFLICT(id) DO NOTHING",
+                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order],
             )? == 0
             {
                 return Err(JobsError::Conflict("LLM provider already exists".into()));
@@ -1609,9 +1633,9 @@ impl Store {
         let input = input.clone();
         self.write(move |tx| {
             tx.execute(
-                "UPDATE llm_providers SET name=?2, protocol=?3, endpoint=?4, updated_at=?5
+                "UPDATE llm_providers SET name=?2, protocol=?3, endpoint=?4, updated_at=?5, sort_order=?6
                  WHERE id=?1",
-                params![input.id, input.name, input.protocol, input.endpoint, now()],
+                params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order],
             )?;
             find_provider(tx, &input.id)
         })
@@ -1645,7 +1669,8 @@ impl Store {
     pub fn list_models(&self) -> Result<Vec<LlmModelRecord>> {
         many(
             &self.read(),
-            "SELECT * FROM llm_models ORDER BY provider_id,api_model",
+            "SELECT m.* FROM llm_models m JOIN llm_providers p ON p.id=m.provider_id
+             ORDER BY p.sort_order,p.name COLLATE NOCASE,p.id,m.sort_order,m.display_name COLLATE NOCASE,m.id",
             [],
             model_row,
         )
@@ -2026,6 +2051,31 @@ fn write_model(
             efforts.push(effort);
         }
     }
+    if input
+        .default_reasoning_effort
+        .as_ref()
+        .is_some_and(|effort| !efforts.contains(effort))
+    {
+        return Err(JobsError::Invalid(
+            "unsupported default_reasoning_effort".into(),
+        ));
+    }
+    if input
+        .default_temperature
+        .is_some_and(|value| !input.supports_temperature || !(0.0..=2.0).contains(&value))
+    {
+        return Err(JobsError::Invalid("unsupported default_temperature".into()));
+    }
+    if input.default_max_tokens == Some(0)
+        || input
+            .default_batch_size
+            .is_some_and(|size| !(1..=128).contains(&size))
+        || input.timeout_secs == Some(0)
+    {
+        return Err(JobsError::Invalid(
+            "default_max_tokens and timeout_secs must be positive, default_batch_size must be 1..=128".into(),
+        ));
+    }
     let schedule = &mut input.schedule;
     schedule.model.clone_from(&input.api_model);
     schedule.validate()?;
@@ -2050,9 +2100,17 @@ fn write_model(
     }
     let id = db.query_row(
         "INSERT INTO llm_models(id,provider_id,api_model,display_name,supports_temperature,supports_json_object,
-        reasoning_efforts_json,currency,timezone_offset_minutes,tiers_json,pricing_source_id,updated_at)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+        reasoning_efforts_json,currency,timezone_offset_minutes,tiers_json,pricing_source_id,updated_at,
+        sort_order,default_reasoning_effort,default_temperature,default_max_tokens,default_batch_size,timeout_secs,max_retries)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
         ON CONFLICT(id) DO UPDATE SET
+        sort_order=excluded.sort_order,
+        default_reasoning_effort=excluded.default_reasoning_effort,
+        default_temperature=excluded.default_temperature,
+        default_max_tokens=excluded.default_max_tokens,
+        default_batch_size=excluded.default_batch_size,
+        timeout_secs=excluded.timeout_secs,
+        max_retries=excluded.max_retries,
         provider_id=excluded.provider_id, api_model=excluded.api_model, display_name=excluded.display_name,
         supports_temperature=excluded.supports_temperature,supports_json_object=excluded.supports_json_object,
         reasoning_efforts_json=excluded.reasoning_efforts_json, currency=excluded.currency,
@@ -2063,6 +2121,7 @@ fn write_model(
             id, input.provider_id, input.api_model, input.display_name, input.supports_temperature,
             input.supports_json_object, serde_json::to_string(&efforts)?, schedule.currency,
             schedule.timezone_offset_minutes, serde_json::to_string(schedule)?, input.pricing_source_id, now(),
+            input.sort_order, input.default_reasoning_effort, input.default_temperature, input.default_max_tokens, input.default_batch_size, input.timeout_secs, input.max_retries,
         ],
         |row| row.get(0),
     )?;
@@ -2159,6 +2218,13 @@ fn apply_event(tx: &Transaction<'_>, event: &MaintenanceEvent) -> Result<()> {
         let mut input = existing
             .map(|record| record.input)
             .unwrap_or_else(|| LlmModelInput {
+                sort_order: 0,
+                default_reasoning_effort: None,
+                default_temperature: None,
+                default_max_tokens: None,
+                default_batch_size: None,
+                timeout_secs: None,
+                max_retries: None,
                 provider_id: provider_id.clone(),
                 api_model: after.model.clone(),
                 display_name: after.model.clone(),

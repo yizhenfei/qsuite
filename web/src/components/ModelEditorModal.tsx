@@ -1,7 +1,8 @@
 import { useId, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import { ProviderOptions } from './LlmOptions';
+import { modelParameters, numericParameters, optionalNumber, validateParameters } from './llmParameters';
+import { ProviderOptions, SortOrderInput, validSortOrder } from './LlmOptions';
 import type { LlmModel, LlmModelInput, LlmProvider, PricingSource, ModelSchedule, PriceRates, TierRule } from '../api/types';
 import { Dialog, ErrorText, Icon, decimalInput, errorMessage, rateFields, weekdayOrder, weekdays } from './ui';
 
@@ -48,6 +49,10 @@ export default function ModelEditorModal({ providers, sources, initial, onClose,
   const [temperature, setTemperature] = useState(initial?.supports_temperature ?? true);
   const [jsonObject, setJsonObject] = useState(initial?.supports_json_object ?? true);
   const [efforts, setEfforts] = useState(initial?.reasoning_efforts.join(', ') ?? '');
+  const [sortOrder, setSortOrder] = useState(String(initial?.sort_order ?? 0));
+  const [defaultEffort, setDefaultEffort] = useState(initial?.default_reasoning_effort ?? '');
+  const [parameters, setParameters] = useState(() => modelParameters(initial));
+  const effortOptions = [...new Set(efforts.split(/[,，]/).map((value) => value.trim()).filter(Boolean))];
   const providerSources = sources.filter((source) => source.provider_id === providerId);
   const [currency, setCurrency] = useState(initial?.schedule.currency ?? 'CNY');
   const [timezone, setTimezone] = useState(String(initial?.schedule.timezone_offset_minutes ?? 480));
@@ -82,6 +87,10 @@ export default function ModelEditorModal({ providers, sources, initial, onClose,
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(undefined);
+    if (!validSortOrder(sortOrder)) return setError('排序值须为 32 位有符号整数');
+    if (defaultEffort && !effortOptions.includes(defaultEffort)) return setError('默认推理强度须在支持列表中');
+    const parameterError = validateParameters(parameters, temperature);
+    if (parameterError) return setError(parameterError);
     const offset = Number(timezone);
     if (!model.trim() || !currency.trim() || !defaultName.trim()) return setError('请填写模型、币种和默认时段名称');
     if (!/^-?\d+$/.test(timezone) || Math.abs(offset) > 1439) return setError('时区偏移须为 −1439 到 1439 的整数分钟');
@@ -112,7 +121,14 @@ export default function ModelEditorModal({ providers, sources, initial, onClose,
       display_name: displayName.trim() || model.trim(),
       supports_temperature: temperature,
       supports_json_object: jsonObject,
-      reasoning_efforts: [...new Set(efforts.split(/[,，]/).map((value) => value.trim()).filter(Boolean))],
+      sort_order: Number(sortOrder),
+      reasoning_efforts: effortOptions,
+      default_reasoning_effort: defaultEffort || null,
+      default_temperature: temperature ? optionalNumber(parameters.temperature) : null,
+      default_max_tokens: optionalNumber(parameters.maxOutputTokens),
+      default_batch_size: optionalNumber(parameters.batchSize),
+      timeout_secs: optionalNumber(parameters.timeoutSecs),
+      max_retries: optionalNumber(parameters.maxRetries),
       pricing_source_id: sourceId,
       schedule,
     };
@@ -154,6 +170,7 @@ export default function ModelEditorModal({ providers, sources, initial, onClose,
                 {providerSources.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
               </select>
             </label>
+            <SortOrderInput value={sortOrder} onChange={setSortOrder} />
             <label>API 模型名<input className="mono" required value={model} onChange={(event) => setModel(event.target.value)} /></label>
             <label>显示名称（可选）<input value={displayName} placeholder={model} onChange={(event) => setDisplayName(event.target.value)} /></label>
           </div>
@@ -166,6 +183,28 @@ export default function ModelEditorModal({ providers, sources, initial, onClose,
           <label>Reasoning Effort（可选，用逗号分隔）
             <input className="mono" placeholder="low, medium, high" value={efforts} onChange={(event) => setEfforts(event.target.value)} />
           </label>
+          <fieldset className="editor-block form-stack">
+            <legend>模型默认参数（可留空）</legend>
+            <div className="field-grid three">
+              <label>默认推理强度
+                <select value={defaultEffort} onChange={(event) => setDefaultEffort(event.target.value)}>
+                  <option value="">不指定</option>
+                  {defaultEffort && !effortOptions.includes(defaultEffort) && (
+                    <option value={defaultEffort} disabled>{defaultEffort}（不支持）</option>
+                  )}
+                  {effortOptions.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+                </select>
+              </label>
+              {numericParameters.map(({ field, label, min, max }) => (
+                <label key={field}>{label}
+                  <input className="mono" type="number" min={min} max={max} step={field === 'temperature' ? 'any' : 1}
+                    disabled={field === 'temperature' && !temperature}
+                    value={field === 'temperature' && !temperature ? '' : parameters[field]}
+                    onChange={(event) => setParameters({ ...parameters, [field]: event.target.value })} />
+                </label>
+              ))}
+            </div>
+          </fieldset>
           <div className="field-grid two">
             <label>币种<input className="mono" required list={currencyID} value={currency} onChange={(event) => setCurrency(event.target.value)} /></label>
             <datalist id={currencyID}><option value="CNY" /><option value="USD" /></datalist>

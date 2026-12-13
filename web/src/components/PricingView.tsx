@@ -1,7 +1,7 @@
 import { Fragment, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import { ModelOptions, ProviderOptions } from './LlmOptions';
+import { ModelOptions, ProviderOptions, SortOrderInput, validSortOrder } from './LlmOptions';
 import type { LlmProvider, LlmProviderInput, LlmModel, PriceRates, PricingSource, SourceInput } from '../api/types';
 import ModelEditorModal from './ModelEditorModal';
 import {
@@ -30,6 +30,7 @@ function ProviderEditor({ initial, onClose, onSaved }: {
 }) {
   const [id, setId] = useState(initial?.id ?? '');
   const [name, setName] = useState(initial?.name ?? '');
+  const [sortOrder, setSortOrder] = useState(String(initial?.sort_order ?? 0));
   const [protocol, setProtocol] = useState(initial?.protocol ?? 'openai_compat');
   const [endpoint, setEndpoint] = useState(initial?.endpoint ?? '');
   const [busy, setBusy] = useState(false);
@@ -48,7 +49,8 @@ function ProviderEditor({ initial, onClose, onSaved }: {
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const trimmedEndpoint = endpoint.trim() || (isCodexCli ? 'codex' : '');
-    const input: LlmProviderInput = { id: id.trim(), name: name.trim(), endpoint: trimmedEndpoint, protocol };
+    if (!validSortOrder(sortOrder)) return setError('排序值须为 32 位有符号整数');
+    const input: LlmProviderInput = { sort_order: Number(sortOrder), id: id.trim(), name: name.trim(), endpoint: trimmedEndpoint, protocol };
     if (!input.id || !input.name) return setError('请填写供应商 ID 和名称');
     setBusy(true);
     setError(undefined);
@@ -69,6 +71,7 @@ function ProviderEditor({ initial, onClose, onSaved }: {
         <div className="dialog-body form-stack">
           <label>供应商 ID<input className="mono" required readOnly={!!initial} value={id} onChange={(event) => setId(event.target.value)} /></label>
           <label>名称<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
+          <SortOrderInput value={sortOrder} onChange={setSortOrder} />
           <label>协议
             <select className="mono" value={protocol} onChange={(event) => handleProtocolChange(event.target.value)}>
               <option value="openai_compat">openai_compat（HTTP API）</option>
@@ -251,6 +254,7 @@ function ScheduleRows({ model, providerName, separateZones, onEdit, onDelete }: 
           <td className="strong">
             {index === 0 && <>
               <div>{providerName} · {model.display_name}</div>
+              <div className="muted">排序 {model.sort_order}</div>
               {model.display_name !== model.api_model && <div className="muted">{model.api_model}</div>}
               <div className="model-capabilities">
                 {model.supports_temperature && <span className="llm-badge">temp</span>}
@@ -356,7 +360,7 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
                   : (provider.api_key_configured ? `已配置 ${provider.api_key_masked ?? ''}` : '未配置');
                 return (
                 <tr key={provider.id}>
-                  <td className="strong">{provider.name}</td>
+                  <td className="strong">{provider.name}<div className="muted">排序 {provider.sort_order}</div></td>
                   <td className="mono">{provider.id}</td>
                   <td className="mono muted">{provider.protocol}</td>
                   <td className="mono">{provider.endpoint}</td>
@@ -455,6 +459,7 @@ export default function PricingView({ notify, refreshStatus }: { notify: Notify;
         onClose={() => setProviderEditor(undefined)} onSaved={() => {
           setProviderEditor(undefined);
           providers.retry();
+          setModelRevision((value) => value + 1);
           notify('已保存供应商');
         }} />}
       {sourceEditor && <SourceEditor providers={providers.data ?? []} initial={sourceEditor === 'new' ? undefined : sourceEditor}

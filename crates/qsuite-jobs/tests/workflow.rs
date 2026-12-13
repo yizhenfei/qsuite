@@ -154,6 +154,93 @@ async fn terminal(manager: &JobManager, id: i64) -> Job {
 }
 
 #[test]
+fn model_defaults_are_snapshotted_and_task_overrides_win() {
+    let (_dir, config) = fixture("finish(1)");
+    let manager = JobManager::new(config).unwrap();
+    let store = manager.store();
+    let mut model = store.get_model(1).unwrap().input;
+    model.reasoning_efforts = vec!["high".into()];
+    model.default_reasoning_effort = Some("high".into());
+    model.supports_temperature = true;
+    model.default_temperature = Some(0.0);
+    model.default_max_tokens = Some(8000);
+    model.default_batch_size = Some(6);
+    model.timeout_secs = Some(145);
+    model.max_retries = Some(0);
+    store.update_model(1, &model).unwrap();
+    let job = submit(&manager, 3600, None);
+    assert_eq!(job.reasoning_effort.as_deref(), Some("high"));
+    let custom = manager.submit_mining_job(SubmitMiningJobRequest {
+        config_toml: Some(format!("{CONFIG}reasoning_effort = ''\nbatch_size = 3\ntemperature = 0.7\nmax_tokens = 9000\ntimeout_secs = 17\nmax_retries = 1")),
+        ..mining_request(3600, None)
+    }).unwrap();
+    model.default_batch_size = Some(12);
+    store.update_model(1, &model).unwrap();
+    let snapshot = |job: &Job| {
+        toml::from_str::<toml::Table>(&fs::read_to_string(&job.config_toml_path).unwrap()).unwrap()
+            ["llm"]
+            .clone()
+    };
+    let defaults = snapshot(&job);
+    assert_eq!(defaults["reasoning_effort"].as_str(), Some("high"));
+    assert_eq!(defaults["temperature"].as_float(), Some(0.0));
+    let explicit = snapshot(&custom);
+    assert!(explicit.get("reasoning_effort").is_none());
+    assert_eq!(explicit["temperature"].as_float(), Some(0.7));
+    for (key, base, value) in [
+        ("max_tokens", 8000, 9000),
+        ("batch_size", 6, 3),
+        ("timeout_secs", 145, 17),
+        ("max_retries", 0, 1),
+    ] {
+        assert_eq!(defaults[key].as_integer(), Some(base));
+        assert_eq!(explicit[key].as_integer(), Some(value));
+    }
+    assert_eq!(
+        snapshot(&submit(&manager, 3600, None))["batch_size"].as_integer(),
+        Some(12)
+    );
+}
+
+#[test]
+fn model_validation_and_provider_group_order() {
+    let (_dir, config) = fixture("finish(1)");
+    let manager = JobManager::new(config).unwrap();
+    let store = manager.store();
+    let mut provider = store.get_provider("kimi").unwrap().input;
+    provider.sort_order = -5;
+    store.update_provider("kimi", &provider).unwrap();
+    assert_eq!(store.list_providers().unwrap()[0].id, "kimi");
+    let models = store.list_models().unwrap();
+    assert_eq!(models[0].provider_id, "kimi");
+    let id = models[1].id;
+    let mut model = models[1].input.clone();
+    model.sort_order = -9;
+    model.display_name = "Custom (OpenRouter)".into();
+    store.update_model(id, &model).unwrap();
+    let first = &store.list_models().unwrap()[0];
+    assert_eq!(first.id, id);
+    assert_eq!(first.display_name, "Custom (OpenRouter)");
+    let invalid = |input: &qsuite_jobs::LlmModelInput| {
+        assert!(matches!(
+            store.update_model(id, input),
+            Err(JobsError::Invalid(_))
+        ))
+    };
+    model.default_temperature = Some(0.7);
+    invalid(&model);
+    model.supports_temperature = true;
+    model.default_temperature = Some(2.1);
+    invalid(&model);
+    model.default_temperature = None;
+    model.default_reasoning_effort = Some("missing".into());
+    invalid(&model);
+    model.default_reasoning_effort = None;
+    model.timeout_secs = Some(0);
+    invalid(&model);
+}
+
+#[test]
 fn submissions_persist_optional_reasoning_effort() {
     let (_dir, config) = fixture("finish(1)");
     let manager = JobManager::new(config).unwrap();
@@ -348,6 +435,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 7, "max_total_output_tokens"),
                 ("jobs", 8, "job_reasoning_effort"),
                 ("jobs", 9, "seed_codex_provider"),
+                ("jobs", 10, "llm_defaults"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -377,6 +465,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         assert!(!kimi_model.supports_temperature);
         assert!(kimi_model.supports_json_object);
         assert_eq!(kimi_model.reasoning_efforts, vec!["low", "high", "max"]);
+        assert_eq!(kimi_model.default_reasoning_effort.as_deref(), Some("low"));
         assert_eq!(kimi_model.schedule.currency, "CNY");
         assert_eq!(reopened.get_job(job.id).unwrap().status, JobStatus::Queued);
         assert_eq!(factors.get_mining_run(run.id).unwrap(), run);

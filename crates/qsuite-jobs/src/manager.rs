@@ -473,6 +473,24 @@ impl JobManager {
             .and_then(toml::Value::as_table_mut)
             .expect("validated llm table");
         let model = self.store().get_model(req.model_id)?;
+        if let Some(effort) = &model.default_reasoning_effort {
+            llm.entry("reasoning_effort")
+                .or_insert_with(|| toml::Value::String(effort.clone()));
+        }
+        if let Some(value) = model.default_temperature {
+            llm.entry("temperature")
+                .or_insert(toml::Value::Float(value));
+        }
+        for (key, value) in [
+            ("max_tokens", model.default_max_tokens),
+            ("batch_size", model.default_batch_size),
+            ("timeout_secs", model.timeout_secs),
+            ("max_retries", model.max_retries),
+        ] {
+            if let Some(value) = value {
+                llm.entry(key).or_insert(toml::Value::Integer(value.into()));
+            }
+        }
         if let Some(toml::Value::String(value)) = llm.get_mut("reasoning_effort") {
             if value.trim().is_empty() {
                 llm.remove("reasoning_effort");
@@ -978,13 +996,17 @@ impl JobManager {
                 model: model.api_model.clone(),
                 endpoint: provider.endpoint.clone(),
                 supports_json_object: model.supports_json_object,
-                timeout_secs: FETCH_TIMEOUT_SECS,
-                max_retries: 0,
+                reasoning_effort: model.default_reasoning_effort.clone(),
+                timeout_secs: model.timeout_secs.map_or(FETCH_TIMEOUT_SECS, u64::from),
+                max_retries: model.max_retries.unwrap_or(0) as usize,
                 ..LlmConfig::default()
             };
-            if !model.supports_temperature {
-                cfg.temperature = None;
-            }
+            cfg.max_tokens = model.default_max_tokens.or(cfg.max_tokens);
+            cfg.temperature = if model.supports_temperature {
+                model.default_temperature.or(cfg.temperature)
+            } else {
+                None
+            };
             let client: Box<dyn LlmProvider> = if provider.protocol == "codex_cli" {
                 CodexCliClient::from_config(cfg)
                     .map(|client| Box::new(client) as Box<dyn LlmProvider>)
