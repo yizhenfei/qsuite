@@ -13,6 +13,7 @@ pub(super) enum Command {
         json: bool,
     },
     Create(Create),
+    Seed(SeedArgs),
     List {
         #[arg(long)]
         status: Option<StudyStatus>,
@@ -53,6 +54,25 @@ pub(super) enum Command {
         json: bool,
     },
 }
+#[derive(Args)]
+pub(super) struct SeedArgs {
+    study: Option<String>,
+    #[arg(long, allow_negative_numbers = true)]
+    min_autocorr: Option<f64>,
+    #[arg(long, default_value_t = 0.70)]
+    max_corr: f64,
+    #[arg(long, default_value_t = 1.0, allow_negative_numbers = true)]
+    min_fitness: f64,
+    #[arg(long, default_value_t = 0.02)]
+    min_rank_ic: f64,
+    #[arg(long)]
+    no_auto_flip: bool,
+    #[arg(long)]
+    no_curate: bool,
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Args)]
 pub(super) struct Create {
     name: String,
@@ -245,8 +265,8 @@ pub(super) fn execute(
     cmd: Command,
     target: Option<&str>,
     store: &FactorStore,
-    stdin: &mut dyn Read,
-    tty: bool,
+    (market, compute_threads): (impl FnOnce() -> qsuite_store::DataStore, Option<usize>),
+    (stdin, tty): (&mut dyn Read, bool),
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
@@ -261,6 +281,36 @@ pub(super) fn execute(
         )
     };
     let (s, json) = match cmd {
+        Command::Seed(args) => {
+            let options = StudySeedOptions {
+                min_autocorr: args.min_autocorr,
+                max_abs_rank_corr: args.max_corr,
+                min_fitness: args.min_fitness,
+                min_rank_ic_mean: args.min_rank_ic,
+                auto_curate: !args.no_curate,
+                auto_flip_sign: !args.no_auto_flip,
+                compute_threads,
+            };
+            let mut data = qsuite_data_engine::DataEngine::new(market());
+            let result =
+                store.seed_study(args.study.as_deref().or(target), &mut data, None, &options)?;
+            if args.json {
+                report::json(out, &result)?;
+            } else {
+                writeln!(
+                    out,
+                    "Study {} (segment {})  eligible {}  signal passed {}  quality passed {}  correlated {}  accepted {}",
+                    result.study_name,
+                    result.segment_seq,
+                    result.candidates_eligible,
+                    result.signal_passed,
+                    result.quality_passed,
+                    result.corr_rejected,
+                    result.accepted_count
+                )?;
+            }
+            return Ok(());
+        }
         Command::Templates { json } => {
             let templates = store.list_study_templates()?;
             if json {

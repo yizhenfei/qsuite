@@ -225,11 +225,12 @@ CREATE TABLE factor_curations (
     asset_scope         TEXT NOT NULL CHECK (asset_scope IN (
                             'universal', 'stock_only', 'etf_only', 'mixed_invalid'
                         )),
-    field_groups        TEXT NOT NULL DEFAULT '',
-    has_outer_ind_neut  INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0, 1)),
-    ast_nodes           INTEGER NOT NULL,
-    ast_depth           INTEGER NOT NULL,
-    warmup_days         INTEGER NOT NULL,
+    field_groups         TEXT NOT NULL DEFAULT '',
+    has_outer_ind_neut   INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0, 1)),
+    has_standard_windows INTEGER NOT NULL DEFAULT 1 CHECK (has_standard_windows IN (0, 1)),
+    ast_nodes            INTEGER NOT NULL,
+    ast_depth            INTEGER NOT NULL,
+    warmup_days          INTEGER NOT NULL,
 
     -- 参考面板体检指标与时间防火墙证据锚点
     fp_config_hash      TEXT,
@@ -261,6 +262,7 @@ CREATE INDEX idx_factor_curations_canonical ON factor_curations(canonical_factor
 CREATE TABLE factor_curation_runs (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     mode                TEXT NOT NULL CHECK (mode IN ('incremental', 'full_rebuild')),
+    status              TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('running', 'completed', 'failed')),
     curation_version    INTEGER NOT NULL,
     stock_anchor_range  TEXT NOT NULL,  -- 如 'all-stock:2016-01-04..2020-12-31'
     etf_anchor_range    TEXT,           -- 如 'all-etf:2018-01-02..2020-12-31'
@@ -274,6 +276,7 @@ CREATE TABLE factor_curation_runs (
     low_quality_count   INTEGER NOT NULL,
     elapsed_ms          INTEGER NOT NULL,
     detail_json         TEXT NOT NULL,
+    error_message       TEXT,
     started_at          TEXT NOT NULL,
     finished_at         TEXT
 );
@@ -348,19 +351,23 @@ qfactor study seed [<STUDY>] \
   [--min-autocorr <FLOAT>] \
   [--max-corr 0.70] \
   [--min-fitness 1.0] \
+  [--min-rank-ic 0.02] \
+  [--no-auto-flip] \
+  [--no-curate] \
   [--json]
 ```
 
-### 7.2 `qsuited` 后台作业与 HTTP API
+### 7.2 `qsuited` 后台作业编排与 HTTP API
 
-在 `jobs.kind` 中新增纯本地计算作业 `'factor_curate'`（`study_id = NULL`）与 `'study_seed'`（关联目标 `study_id`），统一由单例 `qworker` 在共享 `ComputePool` 与 `SharedDataEngine` 内执行：
+离线治理运行状态由 `factor_curation_runs` 独立追踪（不污染带 LLM 计费必填列的 `jobs` 表），并由 `JobManager` 通过 `WorkerSupervisor` IPC 调度至单例 `qworker`（共享 `ComputePool` 与 `SharedDataEngine`；无驻留 `qworker` 时自动回退至本地 `DataEngine` 计算任务），进程重启时自动回收残留 `running` 记录：
 
 | 方法与路径 | 功能说明 |
 | --- | --- |
-| `GET /api/curation/stats` | 返回全局 `factors` 总量、已治理水位线、各 `verdict` / `asset_scope` 计数及最近一次运行摘要 |
-| `POST /api/curation/run` | 提交后台离线治理作业（`mode: "incremental" \| "full_rebuild"`） |
-| `PUT /api/factors/{target}/curation-override` | 设置或清除单个因子的全局 `manual_override` |
-| `POST /api/studies/{id}/seed` | 在目标课题处于 `factor_mining` 活跃段时，提交后台存量种子筛选与 `Segment 1` 评估入库作业 |
+| `GET /api/curation/stats` | 返回全局 `factors` 总量、已治理水位线、各 `verdict` / `asset_scope` 计数及活跃/最近完成运行摘要 |
+| `POST /api/curation/run` | 提交后台离线治理运行（`mode: "incremental" \| "full_rebuild"`，默认异步返回 `202 Accepted`，支持 `wait: true` 同步等待） |
+| `GET /api/factors/{target}/curation` | 查询单个公式因子的全局治理画像、代表因子源码及折叠在其名下的重复变体列表 |
+| `PUT /api/factors/{target}/curation-override` | 设置或清除单个因子的全局 `manual_override`（支持尚未执行离线治理前的预先标记） |
+| `POST /api/studies/{target}/seed` | 在目标课题处于 `factor_mining` 活跃段时，执行存量种子筛选与活跃样本段正交评估入库 |
 
 ### 7.3 Web 控制台交互要点
 

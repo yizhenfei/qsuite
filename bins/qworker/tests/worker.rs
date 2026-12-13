@@ -15,6 +15,64 @@ async fn launch(server: &Server) -> Worker {
 }
 
 #[tokio::test]
+async fn scheduler_runs_curation_and_seed_without_llm() {
+    use qsuite_factor_store::{CurationRunMode, CurationRunStatus, StudySeedOptions};
+    use qsuite_jobs::{JobManager, JobsConfig, JobsError};
+    let server = Server::new(0).await;
+    let mut cfg =
+        JobsConfig::new(qsuite_storage::config::resolve(Some(server.path.clone())).unwrap());
+    cfg.qworker_bin = env!("CARGO_BIN_EXE_qworker").into();
+    let store = FactorStore::new(cfg.layout.db_path());
+    let study = seed_study(&store, "baseline");
+    let stale = store
+        .start_curation_run(CurationRunMode::Incremental)
+        .unwrap();
+    let manager = JobManager::new(cfg).unwrap();
+    assert_eq!(
+        store.get_curation_run(stale.id).unwrap().status,
+        CurationRunStatus::Failed
+    );
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(rx).await }
+    });
+    tokio::task::yield_now().await;
+    timeout(Duration::from_secs(30), async {
+        let run = manager
+            .trigger_curation(CurationRunMode::Incremental, true)
+            .await
+            .unwrap();
+        assert_eq!(run.status, CurationRunStatus::Completed);
+        assert_eq!(
+            store.get_curation_run(run.id).unwrap().status,
+            CurationRunStatus::Completed
+        );
+        assert!(matches!(
+            manager
+                .seed_study(
+                    study.name.clone(),
+                    StudySeedOptions {
+                        max_abs_rank_corr: 2.0,
+                        ..Default::default()
+                    }
+                )
+                .await,
+            Err(JobsError::Invalid(_))
+        ));
+        let report = manager
+            .seed_study(study.name, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(report.study_id, study.id);
+    })
+    .await
+    .unwrap();
+    tx.send(true).unwrap();
+    scheduler.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_waves_reuse_blocks_and_cancel_only_the_waiting_request() {
     let server = Server::new(0).await;
     let mut worker = launch(&server).await;

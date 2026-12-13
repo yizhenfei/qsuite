@@ -63,6 +63,7 @@ pub struct CheckedFactor {
     pub rank_equiv_hash: String,
     pub skeleton_hash: String,
     pub has_outer_ind_neut: bool,
+    pub has_standard_windows: bool,
     pub(crate) fields: crate::FieldSet,
     pub spec: FactorSpec,
     pub step_types: Vec<(String, ExprType)>,
@@ -924,6 +925,28 @@ impl Canonical {
 pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
     let defaults = Program::compile(spec, &spec.default_params)?;
     let uses = crate::engine::reachable_uses(&defaults);
+    let has_standard_windows = defaults.nodes.iter().zip(&uses).all(|(node, &count)| {
+        let Instruction::Call(op, args) = &node.instruction else {
+            return true;
+        };
+        if count == 0 {
+            return true;
+        }
+        let windows = match op {
+            Op::TsSma => &args[1..=2],
+            Op::TsRegBetaIf => &args[3..=3],
+            op if op.rolling() => &args[args.len() - 1..],
+            _ => return true,
+        };
+        windows.iter().all(|&i| {
+            matches!(
+                defaults.nodes[i].instruction,
+                Instruction::Constant(ParamValue::Int(
+                    1 | 2 | 3 | 5 | 10 | 15 | 20 | 30 | 40 | 60 | 120 | 240
+                ))
+            )
+        })
+    });
     let (asset_scope, field_groups) = scope(&defaults, &uses, spec)?;
     let (arena, root) = Canonical::build(&defaults, &uses);
     debug_assert!(arena.nodes.len() <= defaults.nodes.len() * 4);
@@ -947,6 +970,7 @@ pub fn check_factor(spec: &FactorSpec) -> Result<CheckedFactor, FactorError> {
         rank_equiv_hash: format!("{:x}", rank.finalize()),
         skeleton_hash: hex(arena.nodes[core].skeleton),
         has_outer_ind_neut,
+        has_standard_windows,
         fields: crate::engine::program_fields(&program),
         spec: spec.clone(),
         step_types: program.steps,

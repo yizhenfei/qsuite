@@ -1624,12 +1624,16 @@ dependencies = [
  "flate2",
  "qsuite-combine",
  "qsuite-core",
+ "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-storage",
+ "qsuite-store",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
+ "toml",
 ]
 
 [[package]]
@@ -1659,6 +1663,7 @@ dependencies = [
  "flate2",
  "qsuite-backtest-store",
  "qsuite-core",
+ "qsuite-data-engine",
  "qsuite-factor-store",
  "qsuite-llm",
  "qsuite-pricing",

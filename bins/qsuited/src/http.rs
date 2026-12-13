@@ -5,13 +5,15 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use chrono::{DateTime, Utc};
 use qsuite_factor_store::{
-    AdvanceWarning, CreateStudyInput, FactorFullDetail, FactorKind, FactorPage, FactorSortField,
-    FactorSortOrder, FactorSource, FactorStatus, FactorStore, FactorStoreError, ListFactorsQuery,
-    ListStudiesQuery, MiningMessageRecord, StudyDetail, StudyPage, StudyPhaseBinding, StudyRecord,
+    AdvanceWarning, CreateStudyInput, CurationOverride, CurationRunMode, CurationRunRecord,
+    CurationStats, FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorKind,
+    FactorPage, FactorSortField, FactorSortOrder, FactorSource, FactorStatus, FactorStore,
+    FactorStoreError, ListFactorsQuery, ListStudiesQuery, MiningMessageRecord, StudyDetail,
+    StudyPage, StudyPhaseBinding, StudyRecord, StudySeedOptions, StudySeedReport,
     StudySegmentInput, StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
@@ -46,6 +48,14 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/studies/{target}", get(get_study).put(update_study))
         .route("/studies/{target}/set-default", post(set_default_study))
         .route("/studies/{target}/advance", post(advance_study))
+        .route("/studies/{target}/seed", post(seed_study))
+        .route("/curation/stats", get(curation_stats))
+        .route("/curation/run", post(run_curation))
+        .route("/factors/{target}/curation", get(get_factor_curation))
+        .route(
+            "/factors/{target}/curation-override",
+            put(set_curation_override),
+        )
         .route("/factors", get(list_factors))
         .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/jobs", get(list_jobs).post(submit_job))
@@ -322,7 +332,8 @@ impl From<FactorStoreError> for ApiError {
             FactorStoreError::InvalidInput(_)
             | FactorStoreError::InvalidStatusTransition(_)
             | FactorStoreError::Factor(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-            FactorStoreError::StudyBoundaryViolation(_)
+            FactorStoreError::Conflict(_)
+            | FactorStoreError::StudyBoundaryViolation(_)
             | FactorStoreError::DuplicateName { .. }
             | FactorStoreError::DuplicateExprHash { .. } => (StatusCode::CONFLICT, "conflict"),
             _ => return Self::internal(error, "factor store request failed"),
@@ -342,6 +353,20 @@ impl IntoResponse for ApiError {
 }
 
 struct ApiJson<T>(T);
+struct DefaultJson<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned + Default> FromRequest<S> for DefaultJson<T> {
+    type Rejection = ApiError;
+    async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
+        use axum::body::HttpBody;
+        if request.body().is_end_stream() {
+            return Ok(Self(T::default()));
+        }
+        let ApiJson(value) = ApiJson::<T>::from_request(request, state).await?;
+        Ok(Self(value))
+    }
+}
+
 struct ApiQuery<T>(T);
 struct ApiPath<T>(T);
 
@@ -659,6 +684,70 @@ async fn list_factors(
 #[derive(Deserialize, Default)]
 struct FactorScopeParams {
     study_id: Option<i64>,
+}
+
+#[derive(Default, Deserialize)]
+struct RunCurationBody {
+    mode: Option<CurationRunMode>,
+    #[serde(default)]
+    wait: bool,
+}
+
+#[derive(Deserialize)]
+struct OverrideBody {
+    #[serde(rename = "override", deserialize_with = "Option::deserialize")]
+    value: Option<CurationOverride>,
+}
+
+async fn curation_stats(
+    State(manager): State<JobManager>,
+) -> Result<Json<CurationStats>, ApiError> {
+    Ok(Json(
+        blocking(move || factor_store(&manager).curation_stats()).await?,
+    ))
+}
+
+async fn run_curation(
+    State(manager): State<JobManager>,
+    DefaultJson(body): DefaultJson<RunCurationBody>,
+) -> Result<(StatusCode, Json<CurationRunRecord>), ApiError> {
+    let run = manager
+        .trigger_curation(body.mode.unwrap_or(CurationRunMode::Incremental), body.wait)
+        .await?;
+    let status = if body.wait {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(run)))
+}
+
+async fn get_factor_curation(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<FactorCurationDetail>, ApiError> {
+    Ok(Json(
+        blocking(move || factor_store(&manager).get_factor_curation_detail(&target)).await?,
+    ))
+}
+
+async fn set_curation_override(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<OverrideBody>,
+) -> Result<Json<FactorCurationRecord>, ApiError> {
+    Ok(Json(
+        blocking(move || factor_store(&manager).set_curation_override(&target, body.value)).await?,
+    ))
+}
+
+async fn seed_study(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    DefaultJson(mut options): DefaultJson<StudySeedOptions>,
+) -> Result<Json<StudySeedReport>, ApiError> {
+    options.compute_threads = None;
+    Ok(Json(manager.seed_study(target, options).await?))
 }
 
 async fn get_factor(

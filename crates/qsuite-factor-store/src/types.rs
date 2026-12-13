@@ -24,6 +24,156 @@ macro_rules! controlled_enum {
     };
 }
 controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm");
+use qsuite_core::TradeDate;
+use std::collections::BTreeMap;
+pub const CURATION_VERSION: i32 = 1;
+controlled_enum!(CurationVerdict,"snake_case",Keep => "keep",DupAlgebraic => "dup_algebraic",DupRankWrapper => "dup_rank_wrapper",DupNearIdentical => "dup_near_identical",DupDenseParam => "dup_dense_param",LowCoverage => "low_coverage",DegenerateTies => "degenerate_ties",UntradableFlicker => "untradable_flicker",MixedInvalid => "mixed_invalid",EmpiricalDeadwood => "empirical_deadwood");
+controlled_enum!(CurationOverride,"snake_case",ForceKeep => "force_keep",ForceSkip => "force_skip");
+controlled_enum!(CurationAssetScope,"snake_case",Universal => "universal",StockOnly => "stock_only",EtfOnly => "etf_only",MixedInvalid => "mixed_invalid");
+controlled_enum!(CurationRunMode,"snake_case",Incremental => "incremental",FullRebuild => "full_rebuild");
+controlled_enum!(CurationRunStatus,"lowercase",Running => "running",Completed => "completed",Failed => "failed");
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorCurationRecord {
+    pub factor_id: i64,
+    pub curation_version: i32,
+    pub verdict: CurationVerdict,
+    pub manual_override: Option<CurationOverride>,
+    pub canonical_hash: String,
+    pub rank_equiv_hash: String,
+    pub skeleton_hash: String,
+    pub canonical_factor_id: Option<i64>,
+    pub canonical_corr: Option<f64>,
+    pub asset_scope: CurationAssetScope,
+    pub field_groups: String,
+    pub has_outer_ind_neut: bool,
+    pub has_standard_windows: bool,
+    pub ast_nodes: usize,
+    pub ast_depth: usize,
+    pub warmup_days: usize,
+    pub fp_config_hash: Option<String>,
+    pub evidence_start_date: Option<String>,
+    pub evidence_end_date: Option<String>,
+    pub coverage_ratio: Option<f64>,
+    pub max_tie_ratio: Option<f64>,
+    pub rank_autocorr_1d: Option<f64>,
+    pub anchor_max_abs_ic: Option<f64>,
+    pub curated_at: String,
+    pub folded_dup_count: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurationRunRecord {
+    pub id: i64,
+    pub mode: CurationRunMode,
+    pub status: CurationRunStatus,
+    pub curation_version: i32,
+    pub stock_anchor_range: String,
+    pub etf_anchor_range: Option<String>,
+    pub stock_fp_hash: String,
+    pub etf_fp_hash: Option<String>,
+    pub scanned_from_id: i64,
+    pub scanned_to_id: i64,
+    pub scanned_count: usize,
+    pub kept_count: usize,
+    pub dup_count: usize,
+    pub low_quality_count: usize,
+    pub elapsed_ms: u64,
+    pub detail: BTreeMap<String, usize>,
+    pub error_message: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FoldedVariantSummary {
+    pub factor_id: i64,
+    pub name: Option<String>,
+    pub verdict: CurationVerdict,
+    pub canonical_corr: Option<f64>,
+    pub expr_toml: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorCurationDetail {
+    pub curation: FactorCurationRecord,
+    pub canonical_expr_toml: Option<String>,
+    pub folded_variants: Vec<FoldedVariantSummary>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CurationStats {
+    pub total_expr_factors: usize,
+    pub curated_factors: usize,
+    pub pending_factors: usize,
+    pub kept_count: usize,
+    pub dup_count: usize,
+    pub low_quality_count: usize,
+    pub override_keep_count: usize,
+    pub override_skip_count: usize,
+    pub by_verdict: BTreeMap<String, usize>,
+    pub by_asset_scope: BTreeMap<String, usize>,
+    pub active_run: Option<CurationRunRecord>,
+    pub last_completed_run: Option<CurationRunRecord>,
+}
+#[derive(Debug, Clone)]
+pub struct CurateOptions {
+    pub mode: CurationRunMode,
+    pub stock_anchor_start: Option<TradeDate>,
+    pub stock_anchor_end: Option<TradeDate>,
+    pub etf_anchor_start: Option<TradeDate>,
+    pub etf_anchor_end: Option<TradeDate>,
+    pub dry_run: bool,
+    pub compute_threads: Option<usize>,
+    pub existing_run_id: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StudySeedOptions {
+    pub auto_curate: bool,
+    pub min_autocorr: Option<f64>,
+    pub max_abs_rank_corr: f64,
+    pub min_fitness: f64,
+    pub min_rank_ic_mean: f64,
+    pub auto_flip_sign: bool,
+    pub compute_threads: Option<usize>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StudySeedReport {
+    pub study_id: i64,
+    pub study_name: String,
+    pub segment_seq: i32,
+    pub candidates_eligible: usize,
+    pub eval_cache_hits: usize,
+    pub signal_passed: usize,
+    pub quality_passed: usize,
+    pub corr_rejected: usize,
+    pub accepted_count: usize,
+    pub accepted_factor_ids: Vec<i64>,
+    pub elapsed_ms: u64,
+}
+impl Default for CurateOptions {
+    fn default() -> Self {
+        Self {
+            mode: CurationRunMode::Incremental,
+            stock_anchor_start: None,
+            stock_anchor_end: None,
+            etf_anchor_start: None,
+            etf_anchor_end: None,
+            dry_run: false,
+            compute_threads: None,
+            existing_run_id: None,
+        }
+    }
+}
+impl Default for StudySeedOptions {
+    fn default() -> Self {
+        Self {
+            auto_curate: true,
+            min_autocorr: None,
+            max_abs_rank_corr: 0.70,
+            min_fitness: 1.0,
+            min_rank_ic_mean: 0.02,
+            auto_flip_sign: true,
+            compute_threads: None,
+        }
+    }
+}
 controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
 controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm");
 controlled_enum!(
@@ -227,6 +377,8 @@ pub struct CreateLgbmFactorInput<'a> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorDetail {
+    #[serde(default)]
+    pub curation: Option<FactorCurationRecord>,
     pub factor: FactorRecord,
     pub parents: Vec<RelatedFactorSummary>,
     pub children: Vec<RelatedFactorSummary>,
@@ -245,6 +397,8 @@ pub struct FactorEvalWithDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorFullDetail {
+    #[serde(default)]
+    pub curation: Option<FactorCurationRecord>,
     pub factor: FactorRecord,
     pub parents: Vec<RelatedFactorSummary>,
     pub children: Vec<RelatedFactorSummary>,
@@ -321,7 +475,7 @@ eval_summary! {
 
 controlled_enum!(StudyStatus, "lowercase", Active => "active", Completed => "completed", Voided => "voided");
 controlled_enum!(PhaseKind, "snake_case", FactorMining => "factor_mining", FactorCombine => "factor_combine", StrategyBacktest => "strategy_backtest", HoldoutAudit => "holdout_audit");
-controlled_enum!(StudyFactorOrigin, "lowercase", Mined => "mined", Manual => "manual", Combined => "combined");
+controlled_enum!(StudyFactorOrigin, "lowercase", Mined => "mined", Manual => "manual", Combined => "combined", Seeded => "seeded");
 
 impl PhaseKind {
     pub const ALL: [Self; 4] = [

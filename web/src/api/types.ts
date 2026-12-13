@@ -47,6 +47,7 @@ export interface FactorRecord {
   description: string | null;
   expr_toml: string;
   expr_hash: string;
+  canonical_hash?: string | null;
   status: FactorStatus;
   status_note: string | null;
   source: FactorSource;
@@ -187,6 +188,7 @@ export interface LgbmFactorSpec {
 }
 
 export interface FactorFullDetail {
+  curation?: FactorCurationRecord | null;
   segment_evals?: FactorSegmentEval[];
   factor: FactorRecord;
   parents: RelatedFactorSummary[];
@@ -600,4 +602,123 @@ export interface FactorSegmentEval {
   segment_seq: number;
   segment_name: string;
   eval: FactorEvalSummary;
+}
+
+export type CurationVerdict =
+  | 'keep'
+  | 'dup_algebraic'
+  | 'dup_rank_wrapper'
+  | 'dup_near_identical'
+  | 'dup_dense_param'
+  | 'low_coverage'
+  | 'degenerate_ties'
+  | 'untradable_flicker'
+  | 'mixed_invalid'
+  | 'empirical_deadwood';
+
+export type CurationOverride = 'force_keep' | 'force_skip';
+export type CurationAssetScope = 'universal' | 'stock_only' | 'etf_only' | 'mixed_invalid';
+export type CurationRunMode = 'incremental' | 'full_rebuild';
+export type CurationRunStatus = 'running' | 'completed' | 'failed';
+
+export interface FactorCurationRecord {
+  factor_id: number;
+  curation_version: number;
+  verdict: CurationVerdict;
+  manual_override: CurationOverride | null;
+  canonical_hash: string;
+  rank_equiv_hash: string;
+  skeleton_hash: string;
+  canonical_factor_id: number | null;
+  canonical_corr: number | null;
+  asset_scope: CurationAssetScope;
+  field_groups: string;
+  has_outer_ind_neut: boolean;
+  has_standard_windows: boolean;
+  ast_nodes: number;
+  ast_depth: number;
+  warmup_days: number;
+  fp_config_hash: string | null;
+  evidence_start_date: string | null;
+  evidence_end_date: string | null;
+  coverage_ratio: number | null;
+  max_tie_ratio: number | null;
+  rank_autocorr_1d: number | null;
+  anchor_max_abs_ic: number | null;
+  curated_at: string;
+  folded_dup_count: number;
+}
+
+export interface FoldedVariantSummary {
+  factor_id: number;
+  name: string | null;
+  verdict: CurationVerdict;
+  canonical_corr: number | null;
+  expr_toml: string;
+}
+
+export interface FactorCurationDetail {
+  curation: FactorCurationRecord;
+  canonical_expr_toml: string | null;
+  folded_variants: FoldedVariantSummary[];
+}
+
+export interface CurationRunRecord {
+  id: number;
+  mode: CurationRunMode;
+  status: CurationRunStatus;
+  curation_version: number;
+  stock_anchor_range: string;
+  etf_anchor_range: string | null;
+  stock_fp_hash: string;
+  etf_fp_hash: string | null;
+  scanned_from_id: number;
+  scanned_to_id: number;
+  scanned_count: number;
+  kept_count: number;
+  dup_count: number;
+  low_quality_count: number;
+  elapsed_ms: number;
+  detail: Record<string, number>;
+  error_message: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface CurationStats {
+  total_expr_factors: number;
+  curated_factors: number;
+  pending_factors: number;
+  kept_count: number;
+  dup_count: number;
+  low_quality_count: number;
+  override_keep_count: number;
+  override_skip_count: number;
+  by_verdict: Record<string, number>;
+  by_asset_scope: Record<string, number>;
+  active_run: CurationRunRecord | null;
+  last_completed_run: CurationRunRecord | null;
+}
+
+export interface StudySeedInput {
+  auto_curate?: boolean;
+  min_autocorr?: number | null;
+  max_abs_rank_corr?: number;
+  min_fitness?: number;
+  min_rank_ic_mean?: number;
+  auto_flip_sign?: boolean;
+}
+
+export interface StudySeedReport {
+  study_id: number;
+  study_name: string;
+  segment_seq: number;
+  candidates_eligible: number;
+  eval_cache_hits: number;
+  signal_passed: number;
+  quality_passed: number;
+  corr_rejected: number;
+  accepted_count: number;
+  accepted_factor_ids: number[];
+  elapsed_ms: number;
 }

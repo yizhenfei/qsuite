@@ -25,9 +25,11 @@ const columns: { label: string; numeric?: boolean; sort?: FactorSort; defaultOrd
   { label: '更新时间', sort: 'updated_at', defaultOrder: 'desc' },
 ];
 
-export default function FactorsView({ study, onMutated, statusTab, onStatusTabChange, notify }: {
+export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, statusTab, onStatusTabChange, notify }: {
   study: StudyRecord;
   onMutated?: () => void;
+  onSeed?: () => void;
+  refreshKey?: number;
   statusTab?: FactorStatus;
   onStatusTabChange: (status?: FactorStatus) => void;
   notify: Notify;
@@ -49,7 +51,7 @@ export default function FactorsView({ study, onMutated, statusTab, onStatusTabCh
   const [metadata, setMetadata] = useState<Pick<FactorPage, 'status_counts'>>();
   const readFactors = useCallback((signal: AbortSignal) =>
     api.factors({ ...filters, study_id: study.id, kind: 'expr', limit: pageSize }, signal), [filters, study.id, study.current_segment_seq]);
-  const { data, error, loading, retry } = useQuery(readFactors, { refresh: revision });
+  const { data, error, loading, retry } = useQuery(readFactors, { refresh: revision + refreshKey });
 
   function changeFilters(changes: FactorQuery) {
     setFilters((current) => ({ ...current, ...changes, offset: 0 }));
@@ -104,7 +106,12 @@ export default function FactorsView({ study, onMutated, statusTab, onStatusTabCh
             );
           })}
         </div>
-        <span className="muted" aria-live="polite">符合条件 <span className="mono">{data?.total ?? '—'}</span> 项</span>
+        <div className="toolbar-actions">
+          <span className="muted" aria-live="polite">符合条件 <span className="mono">{data?.total ?? '—'}</span> 项</span>
+          {onSeed && (
+            <button type="button" className="button primary" onClick={onSeed}>导入存量种子</button>
+          )}
+        </div>
       </div>
 
       <div className="surface factor-filters">

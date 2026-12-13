@@ -41,4 +41,19 @@ pub enum JobsError {
     Pricing(#[from] qsuite_pricing::PricingError),
 }
 
+impl From<qsuite_factor_store::FactorStoreError> for JobsError {
+    fn from(error: qsuite_factor_store::FactorStoreError) -> Self {
+        use qsuite_factor_store::FactorStoreError::*;
+        match error {
+            Conflict(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
+            StudyNotFound(_) => Self::NotFound("study"),
+            NotFound(_) => Self::NotFound("factor"),
+            InvalidInput(msg) | InvalidStatusTransition(msg) => Self::Invalid(msg),
+            Factor(err) => Self::Invalid(err.to_string()),
+            DuplicateName { .. } | DuplicateExprHash { .. } => Self::Conflict(error.to_string()),
+            _ => Self::Io(std::io::Error::other(error)),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, JobsError>;

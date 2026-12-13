@@ -21,7 +21,7 @@ use qsuite_store::DataStore;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -34,6 +34,7 @@ use tokio::{
 
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
+mod curation;
 mod supervisor;
 use supervisor::{Event, WorkerSupervisor};
 
@@ -42,11 +43,21 @@ pub struct JobManager {
     inner: Arc<Inner>,
 }
 
+struct SupervisorRegistration<'a>(&'a Mutex<Option<WorkerSupervisor>>);
+
+impl Drop for SupervisorRegistration<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
 struct Inner {
     cfg: JobsConfig,
     runtime: std::sync::RwLock<SiteSettingsValues>,
     store: Store,
     scheduler: tokio::sync::Mutex<()>,
+    supervisor: Mutex<Option<WorkerSupervisor>>,
+    active_seeds: Mutex<HashSet<i64>>,
     wake: Notify,
     cancellation: watch::Sender<()>,
     retry_seq: std::sync::atomic::AtomicU64,
@@ -146,6 +157,7 @@ struct RoundProgress {
 struct WaveExit {
     code: i32,
     interrupted: bool,
+    error_kind: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -223,7 +235,12 @@ impl JobManager {
         {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
-        FactorStore::with_config(cfg.layout.db_path(), &SqliteConfig::from(&cfg.storage))
+        let factors =
+            FactorStore::with_config(cfg.layout.db_path(), &SqliteConfig::from(&cfg.storage));
+        if cfg.layout.db_path().exists() {
+            let _ = factors.recover_stale_curation_runs();
+        }
+        factors
             .list_study_templates()
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
@@ -256,6 +273,8 @@ impl JobManager {
                 codex_probe_cache: Mutex::default(),
                 store,
                 scheduler: tokio::sync::Mutex::new(()),
+                supervisor: Mutex::default(),
+                active_seeds: Mutex::default(),
                 wake: Notify::new(),
                 cancellation: watch::channel(()).0,
                 retry_seq: std::sync::atomic::AtomicU64::new(0),
@@ -714,6 +733,8 @@ impl JobManager {
             .map_err(|_| JobsError::Conflict("scheduler already running".into()))?;
         let (supervisor, worker) =
             WorkerSupervisor::launch(self.inner.cfg.clone(), shutdown.clone());
+        *self.inner.supervisor.lock().unwrap() = Some(supervisor.clone());
+        let registration = SupervisorRegistration(&self.inner.supervisor);
         let mut tasks = JoinSet::new();
         let result = loop {
             if shutting_down(&shutdown) {
@@ -745,6 +766,7 @@ impl JobManager {
         while let Some(result) = tasks.join_next().await {
             report_task(result);
         }
+        drop(registration);
         drop(supervisor);
         let _ = worker.await;
         result
@@ -986,7 +1008,7 @@ impl JobManager {
                         }
                     }
                     Some(Event::Finished(exit)) => return failure.map_or(Ok(exit), Err),
-                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true }), Err),
+                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true, error_kind:None }), Err),
                 }
             }
         }.await;
