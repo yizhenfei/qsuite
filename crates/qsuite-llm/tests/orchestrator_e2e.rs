@@ -1382,7 +1382,11 @@ fn ingress_round(
     );
     let candidates: Vec<_> = expressions
         .iter()
-        .map(|e| candidate(&expr(e), &[]))
+        .map(|e| {
+            let mut item = candidate(&expr(e), &[]);
+            item["name"] = json!("ingress_signal");
+            item
+        })
         .collect();
     let provider = MockProvider::new([json!({"candidates": candidates})]);
     let mut evaluated = None;
@@ -1425,6 +1429,7 @@ fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
     let id = first[0].factor_id.unwrap();
     let reserve = store.get_factor(&id.to_string()).unwrap();
     assert_eq!(reserve.status, FactorStatus::Rejected);
+    assert_eq!(reserve.name.as_deref(), Some("ingress_signal"));
     assert_eq!(reserve.source_model.as_deref(), Some("mock"));
     let (again, evaluated) = ingress_round(&data, &store, &twins[1..], true);
     assert_eq!(evaluated, 0);
@@ -1509,6 +1514,7 @@ fn unhealthy_panels_and_clones_only_enter_attempt_history() {
         .get_factor_detail(&first[4].factor_id.unwrap().to_string())
         .unwrap();
     assert_eq!(reserve.factor.status, FactorStatus::Rejected);
+    assert_eq!(reserve.factor.name.as_deref(), Some("ingress_signal_2"));
     assert_eq!(reserve.factor.source_model.as_deref(), Some("mock"));
     assert_eq!(reserve.evals.len(), 1);
     let (again, evaluated) = ingress_round(&data, &store, &candidates[1..4], false);

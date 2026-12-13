@@ -1481,7 +1481,7 @@ impl<'a> MineOrchestrator<'a> {
         let (outcome, detail, feedback) = if let Some((panel, fp)) = panel_and_fp {
             let id = factor_id.expect("accepted factor persisted");
             timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
-            let accepted = accept_factor(store, session.study_id, id, candidate.name.as_deref())?;
+            let accepted = finalize_factor_status(store, session.study_id, id, FactorStatus::Accepted, None, candidate.name.as_deref())?;
             if let Some((old, _, _)) = &conflict {
                 set_status(store, session.study_id, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
                 session.round_ids.remove(old);
@@ -1504,13 +1504,22 @@ impl<'a> MineOrchestrator<'a> {
             (Accepted, detail, SanitizedOutcome::Accepted)
         } else if let Some((old, corr, _)) = conflict {
             if let Some(id) = factor_id {
-                set_status(store, session.study_id, id, FactorStatus::Rejected, Some(&format!("dup of #{old} (corr={corr:.3})")))?;
+                finalize_factor_status(
+                    store,
+                    session.study_id,
+                    id,
+                    FactorStatus::Rejected,
+                    Some(&format!("dup of #{old} (corr={corr:.3})")),
+                    candidate.name.as_deref(),
+                )?;
             }
             let old_expr = &session.accepted.iter().find(|record| record.id == old).expect("accepted conflict").expr_toml;
             let feedback = SanitizedOutcome::from_correlated_conflict(old_expr.clone(), corr);
             (TooCorrelated, json!({"conflict_id": old, "corr": corr}), feedback)
         } else {
-            if let Some(id) = factor_id { set_status(store, session.study_id, id, FactorStatus::Rejected, None)?; }
+            if let Some(id) = factor_id {
+                finalize_factor_status(store, session.study_id, id, FactorStatus::Rejected, None, candidate.name.as_deref())?;
+            }
             let detail = json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
             (QualityFailed, detail, SanitizedOutcome::from_quality_verdict(&verdict))
         };
@@ -2453,22 +2462,25 @@ fn set_status(store: &FactorStore, study_id: i64, id: i64, new_status: FactorSta
     }).map_err(Into::into)
 }
 
-fn accept_factor(
+fn finalize_factor_status(
     store: &FactorStore,
     study_id: i64,
     id: i64,
+    new_status: FactorStatus,
+    status_note: Option<&str>,
     proposed_name: Option<&str>,
 ) -> Result<FactorRecord, LlmError> {
     let target = id.to_string();
     if let Some(name) = proposed_name.filter(|name| validate_factor_name(name).is_ok()) {
-        let names = std::iter::once(name.to_owned()).chain((2..=99).map(|n| format!("{name}_{n}")));
+        let names =
+            std::iter::once(name.to_owned()).chain((2_usize..).map(|n| format!("{name}_{n}")));
         for name in names {
             match store.update_factor_status_in_study(
                 study_id,
                 UpdateStatusInput {
                     target: &target,
-                    new_status: FactorStatus::Accepted,
-                    status_note: None,
+                    new_status,
+                    status_note,
                     name: Some(&name),
                     description: None,
                 },
@@ -2478,7 +2490,7 @@ fn accept_factor(
             }
         }
     }
-    set_status(store, study_id, id, FactorStatus::Accepted, None)
+    set_status(store, study_id, id, new_status, status_note)
 }
 
 #[cfg(test)]
