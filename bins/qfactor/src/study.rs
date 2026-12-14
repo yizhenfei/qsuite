@@ -290,6 +290,7 @@ pub(super) fn execute(
                 auto_curate: !args.no_curate,
                 auto_flip_sign: !args.no_auto_flip,
                 compute_threads,
+                ..Default::default()
             };
             let mut data = qsuite_data_engine::DataEngine::new(market());
             let result =

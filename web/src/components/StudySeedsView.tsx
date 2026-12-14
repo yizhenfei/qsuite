@@ -88,9 +88,12 @@ function RunState({ run }: { run: StudySeedRunRecord }) {
 
 function formatCriteria(run: StudySeedRunRecord) {
   const parts: string[] = [];
-  if (run.options.max_abs_rank_corr != null) parts.push(`相关≤${run.options.max_abs_rank_corr}`);
+  if (run.options.min_ir != null) parts.push(`IR≥${run.options.min_ir}`);
   if (run.options.min_fitness != null) parts.push(`Fit≥${run.options.min_fitness}`);
   if (run.options.min_rank_ic_mean != null) parts.push(`|IC|≥${run.options.min_rank_ic_mean}`);
+  if (run.options.max_two_sided_turnover != null) parts.push(`换手≤${run.options.max_two_sided_turnover}`);
+  if (run.options.max_abs_rank_corr != null) parts.push(`相关≤${run.options.max_abs_rank_corr}`);
+  if (run.options.min_positive_year_ratio != null) parts.push(`正年≥${run.options.min_positive_year_ratio}`);
   if (run.options.min_autocorr != null) parts.push(`自相关≥${run.options.min_autocorr}`);
   return parts.join(' · ') || '默认阈值';
 }
@@ -172,7 +175,7 @@ export default function StudySeedsView({
   }
 
   return (
-    <section className="view" aria-label="种子导入">
+    <section className="view" aria-label="因子导入">
       <div className="toolbar">
         <span className="muted">
           共 <span className="mono">{runs.length}</span> 条导入任务
@@ -192,10 +195,10 @@ export default function StudySeedsView({
       </div>
 
       <ErrorText message={actionError} />
-      <ErrorText message={query.error && `种子导入列表 · ${query.error}`} retry={query.retry} />
+      <ErrorText message={query.error && `因子导入列表 · ${query.error}`} retry={query.retry} />
 
       <div className="surface table-scroll" aria-busy={query.loading}>
-        <table className="data-table" aria-label="种子导入任务列表">
+        <table className="data-table" aria-label="因子导入任务列表">
           <thead>
             <tr>
               <th scope="col">任务</th>
@@ -211,7 +214,7 @@ export default function StudySeedsView({
               <tr>
                 <td colSpan={6}>
                   <Empty>
-                    {query.loading ? '正在加载导入任务…' : '暂无种子导入任务，可点击右上角「+ 新建导入」从全局代表池导入'}
+                    {query.loading ? '正在加载导入任务…' : '暂无因子导入任务，可点击右上角「+ 新建导入」从全局代表池导入'}
                   </Empty>
                 </td>
               </tr>

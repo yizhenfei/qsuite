@@ -36,7 +36,7 @@ function Overview({ detail, canSeed, onSeed, onVoid }: {
         <span className="muted">
           当前已采纳 <span className="mono">{detail.accepted_expr_count}</span> 个公式因子（共 <span className="mono">{detail.total_factor_count}</span> 项）
         </span>
-        <button type="button" className="button primary" onClick={onSeed}>导入存量种子</button>
+        <button type="button" className="button primary" onClick={onSeed}>导入存量因子</button>
       </div>
     )}
     <div className="factor-grid">
@@ -113,36 +113,58 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const [maxCorr, setMaxCorr] = useState('0.70');
-  const [minFitness, setMinFitness] = useState('1.0');
-  const [minRankIc, setMinRankIc] = useState('0.02');
+  const [minIr, setMinIr] = useState('0.80');
+  const [minFitness, setMinFitness] = useState('0.25');
+  const [minRankIc, setMinRankIc] = useState('0.015');
+  const [maxTurnover, setMaxTurnover] = useState('1.20');
+  const [maxCorr, setMaxCorr] = useState('0.60');
+  const [minPositiveYearRatio, setMinPositiveYearRatio] = useState('0.60');
   const [minAutocorr, setMinAutocorr] = useState('');
   const [autoFlipSign, setAutoFlipSign] = useState(true);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const corr = Number(maxCorr);
+    const optionalNumber = (value: string) => value.trim() ? Number(value) : null;
+    const ir = optionalNumber(minIr);
     const fitness = Number(minFitness);
     const rankIc = Number(minRankIc);
+    const turnover = optionalNumber(maxTurnover);
+    const corr = Number(maxCorr);
+    const ratio = optionalNumber(minPositiveYearRatio);
+    const autocorr = optionalNumber(minAutocorr);
+    if (ir !== null && !Number.isFinite(ir)) {
+      setError('请输入有效的最低 IR');
+      return;
+    }
+    if (!minFitness.trim() || !Number.isFinite(fitness)) {
+      setError('请输入有效的最低 Fitness');
+      return;
+    }
+    if (!minRankIc.trim() || !Number.isFinite(rankIc) || rankIc < 0) {
+      setError('最低 |RankIC| 需为非负数');
+      return;
+    }
+    if (turnover !== null && (!Number.isFinite(turnover) || turnover < 0)) {
+      setError('最大双边换手需为非负数');
+      return;
+    }
     if (!Number.isFinite(corr) || corr <= 0 || corr > 1) {
-      setError('相关性上限需在 (0, 1] 区间内');
+      setError('截面秩相关上限需在 (0, 1] 区间内');
       return;
     }
-    if (!Number.isFinite(fitness) || !Number.isFinite(rankIc) || rankIc < 0) {
-      setError('请输入有效的最低 Fitness 与最低 RankIC 阈值');
+    if (ratio !== null && (!Number.isFinite(ratio) || ratio < 0 || ratio > 1)) {
+      setError('正收益年份占比需在 [0, 1] 区间内');
       return;
     }
-    let autocorr: number | null = null;
-    if (minAutocorr.trim() !== '') {
-      const parsed = Number(minAutocorr);
-      if (!Number.isFinite(parsed) || parsed < -1 || parsed > 1) {
-        setError('日秩自相关下限需在 [-1, 1] 区间内');
-        return;
-      }
-      autocorr = parsed;
+    if (autocorr !== null && (!Number.isFinite(autocorr) || autocorr < -1 || autocorr > 1)) {
+      setError('日秩自相关下限需在 [-1, 1] 区间内');
+      return;
     }
     const input: StudySeedInput = {
       auto_curate: true,
+      min_ir: ir,
+      max_two_sided_turnover: turnover,
+      min_positive_year_ratio: ratio,
       max_abs_rank_corr: corr,
       min_fitness: fitness,
       min_rank_ic_mean: rankIc,
@@ -160,39 +182,54 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
   }
 
   return (
-    <Dialog title="导入存量种子因子" busy={busy} onClose={onClose}>
+    <Dialog title="导入存量因子" busy={busy} onClose={onClose}>
       <form className="dialog-form" onSubmit={(event) => void submit(event)}>
         <div className="dialog-body form-stack">
           <p className="muted">
-            将从全局代表因子池筛选适配 <span className="mono">{study.universe}</span> 的候选种子，并在「{segment.name}」（<span className="mono">{range(segment)}</span>）内执行正交化回测准入，严禁跨越当前样本段边界。
+            将从全局代表因子池筛选适配 <span className="mono">{study.universe}</span> 的候选因子，并在「{segment.name}」（<span className="mono">{range(segment)}</span>）内执行正交化回测准入，严禁跨越当前样本段边界。
           </p>
           <div className="field-grid two">
             <label>
-              截面秩相关上限
-              <input className="mono" type="number" step="0.01" min="0.05" max="1"
-                disabled={busy} value={maxCorr} onChange={(e) => setMaxCorr(e.target.value)} />
+              最低 IR
+              <input className="mono" type="number" step="any"
+                disabled={busy} value={minIr} onChange={(e) => setMinIr(e.target.value)} />
             </label>
             <label>
               最低 Fitness
-              <input className="mono" type="number" step="0.1"
+              <input className="mono" type="number" step="any" required
                 disabled={busy} value={minFitness} onChange={(e) => setMinFitness(e.target.value)} />
             </label>
             <label>
               最低 |RankIC|
-              <input className="mono" type="number" step="0.005" min="0"
+              <input className="mono" type="number" step="any" required min="0"
                 disabled={busy} value={minRankIc} onChange={(e) => setMinRankIc(e.target.value)} />
             </label>
             <label>
-              日秩自相关下限（选填）
-              <input className="mono" type="number" step="0.05" min="-1" max="1" placeholder="如 0.85（控制低换手）"
+              最大双边换手
+              <input className="mono" type="number" step="any" min="0" placeholder="不限"
+                disabled={busy} value={maxTurnover} onChange={(e) => setMaxTurnover(e.target.value)} />
+            </label>
+            <label>
+              截面秩相关上限
+              <input className="mono" type="number" step="any" required min="0" max="1"
+                disabled={busy} value={maxCorr} onChange={(e) => setMaxCorr(e.target.value)} />
+            </label>
+            <label>
+              正收益年份占比
+              <input className="mono" type="number" step="any" min="0" max="1" placeholder="不限"
+                disabled={busy} value={minPositiveYearRatio} onChange={(e) => setMinPositiveYearRatio(e.target.value)} />
+            </label>
+            <label>
+              日秩自相关下限
+              <input className="mono" type="number" step="any" min="-1" max="1" placeholder="如 0.85（不限）"
                 disabled={busy} value={minAutocorr} onChange={(e) => setMinAutocorr(e.target.value)} />
             </label>
+            <label className="check-label">
+              <input type="checkbox" disabled={busy} checked={autoFlipSign}
+                onChange={(e) => setAutoFlipSign(e.target.checked)} />
+              <span>反向显著信号自动翻转符号后复评导入</span>
+            </label>
           </div>
-          <label className="check-label">
-            <input type="checkbox" disabled={busy} checked={autoFlipSign}
-              onChange={(e) => setAutoFlipSign(e.target.checked)} />
-            <span>反向显著信号自动翻转符号后复评导入</span>
-          </label>
           <ErrorText message={error} />
         </div>
         <footer className="dialog-footer">
@@ -274,7 +311,7 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     query.retry();
     refreshStatus();
     onSubviewChange('mining-seeds');
-    notify(`已启动种子导入任务 #${run.id}，可在「种子导入」查看实时进度`, 'green');
+    notify(`已启动因子导入任务 #${run.id}，可在「因子导入」查看实时进度`, 'green');
   }
 
   return <div className="study-workspace">

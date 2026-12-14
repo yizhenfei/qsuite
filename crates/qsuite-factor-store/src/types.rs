@@ -142,6 +142,12 @@ pub struct CurateOptions {
 #[serde(default)]
 pub struct StudySeedOptions {
     pub auto_curate: bool,
+    #[serde(default)]
+    pub min_ir: Option<f64>,
+    #[serde(default)]
+    pub max_two_sided_turnover: Option<f64>,
+    #[serde(default)]
+    pub min_positive_year_ratio: Option<f64>,
     pub min_autocorr: Option<f64>,
     pub max_abs_rank_corr: f64,
     pub min_fitness: f64,
@@ -226,6 +232,9 @@ impl Default for StudySeedOptions {
     fn default() -> Self {
         Self {
             auto_curate: true,
+            min_ir: None,
+            max_two_sided_turnover: None,
+            min_positive_year_ratio: None,
             min_autocorr: None,
             max_abs_rank_corr: 0.70,
             min_fitness: 1.0,

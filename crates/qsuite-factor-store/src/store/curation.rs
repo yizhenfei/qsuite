@@ -1162,10 +1162,19 @@ enum SeedEval {
     Cached(i64),
     New(Box<FactorEvalReport>),
 }
+fn positive_year_ratio(yearly: &[YearlyMetrics]) -> Option<f64> {
+    if yearly.is_empty() || yearly.iter().any(|y| !y.excess_pnl.is_finite()) {
+        return None;
+    }
+    Some(yearly.iter().filter(|y| y.excess_pnl > 0.0).count() as f64 / yearly.len() as f64)
+}
+
 struct Score {
     mean: Option<f64>,
     fitness: Option<f64>,
     ir: Option<f64>,
+    two_sided_turnover: Option<f64>,
+    positive_year_ratio: Option<f64>,
     eval: SeedEval,
 }
 impl Score {
@@ -1174,6 +1183,8 @@ impl Score {
             mean: report.rank_ic.mean,
             fitness: report.portfolio.fitness,
             ir: report.portfolio.ir,
+            two_sided_turnover: report.portfolio.two_sided_turnover,
+            positive_year_ratio: positive_year_ratio(&report.yearly_breakdown),
             eval: SeedEval::New(Box::new(report)),
         }
     }
@@ -1244,7 +1255,18 @@ fn score_seed(
     let (Some(fitness), Some(ir)) = (score.fitness, score.ir) else {
         return Ok((true, None));
     };
-    if fitness < opts.min_fitness || ir <= 0.0 {
+    let ir_passes = opts.min_ir.map_or(ir > 0.0, |min| ir >= min);
+    if fitness < opts.min_fitness
+        || !ir_passes
+        || opts.max_two_sided_turnover.is_some_and(|max| {
+            !score
+                .two_sided_turnover
+                .is_some_and(|t| t.is_finite() && t <= max)
+        })
+        || opts
+            .min_positive_year_ratio
+            .is_some_and(|min| !score.positive_year_ratio.is_some_and(|r| r >= min))
+    {
         return Ok((true, None));
     }
     Ok((
@@ -1399,7 +1421,10 @@ impl SeedExecution<'_> {
             let batch = EvalBatch::new(pool, view, cfg.clone(), chunk.len())
                 .with_shared_expressions(chunk.iter().map(|s| &s.checked));
             let mut jobs = Vec::new();
-            let mut cache=db.prepare_cached("SELECT id,rank_ic_mean,fitness,ir FROM factor_evals WHERE factor_id=? AND eval_config_hash=?")?;
+            let mut cache = db.prepare_cached(
+                "SELECT id,rank_ic_mean,fitness,ir,two_sided_turnover,detail_json
+                 FROM factor_evals WHERE factor_id=? AND eval_config_hash=?",
+            )?;
             for seed in chunk {
                 let cached = cache
                     .query_row(params![seed.id, hash], |r| {
@@ -1407,6 +1432,16 @@ impl SeedExecution<'_> {
                             mean: r.get(1)?,
                             fitness: r.get(2)?,
                             ir: r.get(3)?,
+                            two_sided_turnover: r.get(4)?,
+                            positive_year_ratio: if self.opts.min_positive_year_ratio.is_some() {
+                                serde_json::from_str::<StoredEvalDetail>(&r.get::<_, String>(5)?)
+                                    .ok()
+                                    .and_then(|detail| {
+                                        positive_year_ratio(&detail.yearly_breakdown)
+                                    })
+                            } else {
+                                None
+                            },
                             eval: SeedEval::Cached(r.get(0)?),
                         })
                     })

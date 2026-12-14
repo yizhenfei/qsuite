@@ -716,6 +716,9 @@ export interface CurationStats {
 }
 
 export interface StudySeedInput {
+  min_ir?: number | null;
+  max_two_sided_turnover?: number | null;
+  min_positive_year_ratio?: number | null;
   auto_curate?: boolean;
   min_autocorr?: number | null;
   max_abs_rank_corr?: number;
