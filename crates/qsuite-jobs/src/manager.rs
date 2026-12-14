@@ -408,6 +408,17 @@ impl JobManager {
             .usd_to_cny
     }
 
+    pub fn get_factor_import_defaults(&self) -> Result<crate::FactorImportDefaults> {
+        self.store().factor_import_defaults()
+    }
+
+    pub fn update_factor_import_defaults(
+        &self,
+        input: crate::FactorImportDefaults,
+    ) -> Result<crate::FactorImportDefaults> {
+        self.store().set_factor_import_defaults(input)
+    }
+
     pub fn get_mining_defaults(&self) -> Result<crate::MiningDefaults> {
         self.store().mining_defaults()
     }

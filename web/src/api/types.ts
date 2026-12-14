@@ -398,6 +398,22 @@ export interface MiningBenchmark {
   daily_end: string;
 }
 
+export interface FactorImportDefaults {
+  min_ir: number | null;
+  min_fitness: number;
+  min_rank_ic_mean: number;
+  max_two_sided_turnover: number | null;
+  max_abs_rank_corr: number;
+  min_positive_year_ratio: number | null;
+  min_autocorr: number | null;
+  auto_flip_sign: boolean;
+}
+
+export interface FactorImportSettings {
+  current: FactorImportDefaults;
+  defaults: FactorImportDefaults;
+}
+
 export interface MiningSettingsInput {
   config_toml: string;
   window_secs: number;

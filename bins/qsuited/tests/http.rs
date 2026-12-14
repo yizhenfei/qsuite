@@ -828,6 +828,59 @@ async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
 }
 
 #[tokio::test]
+async fn factor_import_settings_persist_only_valid_updates() {
+    let (_dir, _manager, router) = fixture(None);
+    let url = "/api/settings/factor-import";
+    let defaults = json!({
+        "min_ir": 1.25, "min_fitness": 1.0, "min_rank_ic_mean": 0.02,
+        "max_two_sided_turnover": 1.40, "max_abs_rank_corr": 0.70,
+        "min_positive_year_ratio": 0.70, "min_autocorr": null, "auto_flip_sign": true
+    });
+    let initial = get(&router, url).await;
+    assert_eq!(initial["current"], defaults);
+    assert_eq!(initial["defaults"], defaults);
+
+    let input = json!({
+        "min_ir": null, "min_fitness": 0.5, "min_rank_ic_mean": 0.0,
+        "max_two_sided_turnover": null, "max_abs_rank_corr": 1.0,
+        "min_positive_year_ratio": null, "min_autocorr": -1.0, "auto_flip_sign": false
+    });
+    let saved = api(
+        &router,
+        Method::PUT,
+        url,
+        Some(input.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(saved["current"], input);
+    assert_eq!(saved["defaults"], defaults);
+    assert_eq!(get(&router, url).await, saved);
+
+    for (field, value) in [
+        ("max_two_sided_turnover", -0.1),
+        ("min_positive_year_ratio", 1.5),
+        ("min_rank_ic_mean", 1.01),
+        ("max_abs_rank_corr", 0.0),
+        ("min_autocorr", -1.01),
+    ] {
+        let mut invalid = input.clone();
+        invalid[field] = json!(value);
+        api(
+            &router,
+            Method::PUT,
+            url,
+            Some(invalid),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(get(&router, url).await, saved);
+    }
+    api(&router, Method::PUT, url, Some(defaults), StatusCode::OK).await;
+    assert_eq!(get(&router, url).await, initial);
+}
+
+#[tokio::test]
 async fn mining_settings_apply_to_new_jobs_only() {
     let (_dir, manager, router) = fixture(None);
     let url = "/api/settings/mining";
