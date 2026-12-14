@@ -27,6 +27,7 @@ toml.workspace = true
 toml.features = ["display"]
 
 [dev-dependencies]
+qsuite-strategy-compiler.workspace = true
 tempfile = "3"
 
 [lints]

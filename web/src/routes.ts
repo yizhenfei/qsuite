@@ -9,9 +9,12 @@ const studySubviews = ['overview', 'mining-jobs', 'mining-seeds', 'mining-factor
   'combine-importance', 'backtest-runs', 'backtest-compare', 'audit'] as const;
 export type StudySubview = typeof studySubviews[number];
 export type StudyFilter = StudyStatus | 'all';
-export type StudyRoute = { view: 'study'; studyId: number; subview?: StudySubview; jobTab: JobTab; factorTab: FactorTab };
+export type StrategyFilter = 'all' | 'ready' | 'failed' | 'never';
+export type StudyRoute = { view: 'study'; studyId: number; subview?: StudySubview; jobTab: JobTab; factorTab: FactorTab; compareIds?: number[] };
 
 export type AppRoute =
+  | { view: 'strategies'; status: StrategyFilter }
+  | { view: 'strategy'; strategyId: number }
   | { view: 'studies'; status: StudyFilter }
   | StudyRoute
   | { view: 'tasks'; tab: TaskTab }
@@ -30,6 +33,11 @@ export function parseRoute(pathname: string): AppRoute {
   const parts = pathname.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
   const [head, sub, page] = parts;
   switch (head) {
+    case 'strategies':
+      if (/^[1-9]\d*$/.test(sub) && Number.isSafeInteger(Number(sub))) {
+        return { view: 'strategy', strategyId: Number(sub) };
+      }
+      return { view: 'strategies', status: sub === 'ready' || sub === 'failed' || sub === 'never' ? sub : 'all' };
     case 'studies':
       if (/^[1-9][0-9]*$/.test(sub) && Number.isSafeInteger(Number(sub))) {
         return { view: 'study', studyId: Number(sub), subview: studySubviews.find((item) => item === page),
@@ -57,6 +65,8 @@ export function parseRoute(pathname: string): AppRoute {
 
 export function routePath(route: AppRoute): string {
   switch (route.view) {
+    case 'strategies': return route.status === 'all' ? '/strategies' : '/strategies/' + route.status;
+    case 'strategy': return '/strategies/' + route.strategyId;
     case 'studies':
       return route.status === 'active' ? '/studies' : `/studies/${route.status}`;
     case 'study':
@@ -74,6 +84,8 @@ export function routePath(route: AppRoute): string {
 
 export function defaultRouteForView(view: View): AppRoute {
   switch (view) {
+    case 'strategy':
+    case 'strategies': return { view: 'strategies', status: 'all' };
     case 'study':
     case 'studies': return { view: 'studies', status: 'active' };
     case 'tasks': return { view: 'tasks', tab: 'all' };

@@ -1,3 +1,5 @@
+mod backtests;
+mod strategies;
 mod universes;
 
 use crate::auth::{AuthService, LoginError};
@@ -45,6 +47,8 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
 
 pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthService) -> Router {
     let api = Router::new()
+        .merge(strategies::routes())
+        .merge(backtests::routes())
         .route("/status", get(status))
         .route("/study-templates", get(study_templates))
         .route("/studies", get(list_studies).post(create_study))
@@ -330,7 +334,9 @@ impl From<JobsError> for ApiError {
     fn from(error: JobsError) -> Self {
         let (status, code) = match &error {
             JobsError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-            JobsError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            JobsError::NotFound(_) | JobsError::NotFoundOwned(_) => {
+                (StatusCode::NOT_FOUND, "not_found")
+            }
             JobsError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             JobsError::External(_)
             | JobsError::Pricing(
@@ -565,13 +571,13 @@ fn study_detail(
     let job_counts = manager.job_counts_in_study(Some(detail.study.id))?;
     let active_jobs = job_counts.get(&JobStatus::Queued).copied().unwrap_or(0)
         + job_counts.get(&JobStatus::Running).copied().unwrap_or(0);
-    if detail.study.status == StudyStatus::Active
+    let active_bt = manager.active_backtest_tasks_in_study(detail.study.id)?;
+    let can_advance = detail.study.status == StudyStatus::Active
         && detail
             .study
             .segment(detail.study.current_segment_seq + 1)
-            .is_some()
-        && active_jobs > 0
-    {
+            .is_some();
+    if can_advance && active_jobs > 0 {
         detail.advance_warnings.insert(
             0,
             AdvanceWarning {
@@ -581,6 +587,14 @@ fn study_detail(
                 ),
             },
         );
+    }
+    if can_advance && active_bt > 0 {
+        detail.advance_warnings.push(AdvanceWarning {
+            code: "active_backtest_tasks".into(),
+            message: format!(
+                "当前课题仍有 {active_bt} 个运行或排队中的策略回测任务，确认推进后将自动取消。"
+            ),
+        });
     }
     Ok(Json(StudyDetailResponse { detail, job_counts }))
 }
@@ -613,6 +627,7 @@ async fn update_study(
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
         let store = factor_store(&manager);
+        let _transition = manager.lock_study_transition();
         let updated = store.update_study(
             &target,
             UpdateStudyInput {
@@ -629,6 +644,7 @@ async fn update_study(
             },
         )?;
         if updated.status != StudyStatus::Active {
+            manager.cancel_study_backtest_tasks(updated.id)?;
             manager.stop_cancelled_seed_tasks(updated.id)?;
         }
         if body.status == Some(StudyStatus::Voided) {
@@ -657,8 +673,10 @@ async fn advance_study(
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
         let store = factor_store(&manager);
+        let _transition = manager.lock_study_transition();
         let study = store.resolve_study(Some(&target))?;
         manager.cancel_study_jobs(study.id)?;
+        manager.cancel_study_backtest_tasks(study.id)?;
         let advanced = store.advance_study(&study.id.to_string())?;
         manager.stop_cancelled_seed_tasks(study.id)?;
         study_detail(&manager, &store, &advanced.id.to_string())

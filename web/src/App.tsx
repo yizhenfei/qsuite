@@ -3,6 +3,8 @@ import LoginView from './components/LoginView';
 import type { AuthState } from './api/types';
 import { api, setUnauthorizedHandler } from './api/client';
 import StudiesView from './components/StudiesView';
+import StrategiesView from './components/StrategiesView';
+import StrategyWorkspaceView from './components/StrategyWorkspaceView';
 import StudyWorkspaceView from './components/StudyWorkspaceView';
 import BackgroundTasksView from './components/BackgroundTasksView';
 import MaintenanceView from './components/MaintenanceView';
@@ -14,6 +16,8 @@ import { defaultRouteForView, parseRoute, routePath } from './routes';
 import type { AppRoute, View } from './routes';
 
 const views: Record<View, string> = {
+  strategies: '策略库',
+  strategy: '策略库',
   studies: '研究课题',
   study: '研究课题',
   tasks: '后台任务',
@@ -24,13 +28,19 @@ const views: Record<View, string> = {
 
 type NavGroup = 'research' | 'maintenance';
 const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
-  { id: 'research', label: '研究', items: ['studies'] },
+  { id: 'research', label: '研究', items: ['studies', 'strategies'] },
   { id: 'maintenance', label: '维护任务', items: ['tasks', 'maintenance', 'pricing', 'settings'] },
 ];
 
 export default function App() {
   const [route, setRoute] = useState<AppRoute>(() => parseRoute(window.location.pathname));
   const view = route.view;
+  const [loadedStrategy, setLoadedStrategy] = useState<{ id: number; name: string }>();
+  const strategyId = route.view === 'strategy' ? route.strategyId : undefined;
+  const strategyName = loadedStrategy && loadedStrategy.id === strategyId ? loadedStrategy.name : '#' + strategyId;
+  const onStrategyLoaded = useCallback((name: string) => {
+    if (strategyId) setLoadedStrategy({ id: strategyId, name });
+  }, [strategyId]);
   const [loaded, setLoaded] = useState<{ id: number; name: string }>();
   const studyId = route.view === 'study' ? route.studyId : undefined;
   const studyName = loaded && loaded.id === studyId ? loaded.name : `#${studyId}`;
@@ -97,7 +107,8 @@ export default function App() {
 
   const status = useQuery(api.status, { enabled, refresh: revision, interval: view === 'study' ? 3000 : 15000 });
   const pending = status.data?.pending_maintenance_events ?? 0;
-  const activeGroup = navGroups.find((group) => group.items.includes(view === 'study' ? 'studies' : view));
+  const openLibrary = () => navigate(defaultRouteForView('strategies'));
+  const activeGroup = navGroups.find((group) => group.items.includes(defaultRouteForView(view).view));
   const pendingBadge = pending > 0 && (
     <span className="pending-badge mono" aria-label={`${pending} 条待确认`}>{pending}</span>
   );
@@ -206,7 +217,11 @@ export default function App() {
         <div className={activeGroup?.id === 'research' ? 'topbar-breadcrumb research-path' : 'topbar-breadcrumb'}>
           <span className="muted">{activeGroup?.label}</span>
           <span className="muted" aria-hidden="true">/</span>
-          {view === 'study' ? <>
+          {view === 'strategy' ? <>
+            <button className="breadcrumb-link" onClick={openLibrary}>策略库</button>
+            <span className="muted" aria-hidden="true">/</span>
+            <span className="truncate" title={strategyName}>{strategyName}</span>
+          </> : view === 'study' ? <>
             <button type="button" className="breadcrumb-link" onClick={() => navigate({ view: 'studies', status: 'active' })}>研究课题</button>
             <span className="muted" aria-hidden="true">/</span>
             <span className="truncate" title={studyName}>{studyName}</span>
@@ -224,7 +239,13 @@ export default function App() {
         {route.view === 'studies' && <StudiesView status={route.status}
           onStatusChange={(status) => navigate({ view: 'studies', status })}
           onOpen={(studyId) => navigate({ view: 'study', studyId, jobTab: 'running', factorTab: 'all' })} />}
+        {route.view === 'strategies' && <StrategiesView status={route.status}
+          onStatusChange={(status) => navigate({ view: 'strategies', status })}
+          onOpen={(strategyId) => navigate({ view: 'strategy', strategyId })} />}
+        {route.view === 'strategy' && <StrategyWorkspaceView key={route.strategyId} id={route.strategyId}
+          onLoaded={onStrategyLoaded} onDeleted={openLibrary} />}
         {route.view === 'study' && <StudyWorkspaceView key={route.studyId} route={route}
+          openLibrary={openLibrary} onCompare={(compareIds) => navigate({ ...route, subview: 'backtest-compare', compareIds })}
           onStudyLoaded={onStudyLoaded} onSubviewChange={(subview, options) => navigate({ ...route, subview }, options)}
           onJobTabChange={(jobTab) => navigate({ ...route, jobTab })}
           onFactorTabChange={(factorTab) => navigate({ ...route, factorTab })}

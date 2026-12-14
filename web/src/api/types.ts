@@ -831,3 +831,293 @@ export interface StudySeedRunRecord {
   updated_at: string;
   finished_at: string | null;
 }
+
+export interface StrategyFactorSlot {
+  slot: string;
+  description: string;
+  required: boolean;
+}
+
+export interface StrategyParamSpec {
+  key: string;
+  default_value: string;
+  description: string;
+}
+
+export interface CompilerDiagnostic {
+  level: string;
+  message: string;
+  line: number | null;
+  column: number | null;
+  rendered: string;
+}
+
+export interface StrategyBuildSummary {
+  id: number;
+  strategy_id: number;
+  build_seq: number;
+  source_sha256: string;
+  plugin_sha256: string;
+  artifact_rel_path: string;
+  abi_version: number;
+  meta_name: string;
+  meta_version: string;
+  meta_description: string;
+  factor_slots: StrategyFactorSlot[];
+  param_specs: StrategyParamSpec[];
+  compile_duration_ms: number;
+  created_at: string;
+}
+
+export interface StrategyBuildRecord extends StrategyBuildSummary {
+  source_code: string;
+  compiler_output: string;
+}
+
+export interface StrategySummary {
+  id: number;
+  name: string;
+  description: string;
+  factor_slots: StrategyFactorSlot[];
+  param_specs: StrategyParamSpec[];
+  last_compile_status: StrategyCompileStatus;
+  last_compiled_at: string | null;
+  latest_build: StrategyBuildSummary | null;
+  run_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StrategyRecord extends StrategySummary {
+  source_code: string;
+  last_compile_output: string;
+  last_diagnostics: CompilerDiagnostic[];
+}
+
+export interface StrategyDetail {
+  strategy: StrategyRecord;
+  latest_build: StrategyBuildRecord | null;
+  builds: StrategyBuildSummary[];
+  run_count: number;
+}
+
+export interface StrategyStatusCounts {
+  total: number;
+  ready: number;
+  failed: number;
+  never: number;
+}
+
+export interface StrategyPage {
+  items: StrategySummary[];
+  total: number;
+  counts: StrategyStatusCounts;
+}
+
+export interface UpdateStrategyInput {
+  name?: string;
+  description?: string;
+  factor_slots?: StrategyFactorSlot[];
+  param_specs?: StrategyParamSpec[];
+  source_code?: string;
+}
+
+export interface BacktestFactorBinding {
+  slot: string;
+  factor_id: number;
+  factor_name: string | null;
+  factor_kind: string;
+}
+
+export interface BacktestRunDetail extends BacktestCompareItem {
+  trade_count: number;
+  frozen_source_code: string | null;
+}
+
+export interface BacktestCompareItem {
+  summary: BacktestRunSummary;
+  equity_curve: DailyEquityRow[];
+  build_seq: number | null;
+}
+
+export interface BacktestRunPage {
+  items: BacktestRunSummary[];
+  total: number;
+}
+
+export interface BacktestTradePage {
+  items: StoredBacktestTrade[];
+  total: number;
+}
+
+export interface BacktestTaskRequest {
+  start_date?: string | null;
+  end_date?: string | null;
+  initial_cash?: string | null;
+  commission_rate?: string | null;
+  min_commission?: string | null;
+  etf_min_commission?: string | null;
+  stamp_duty?: string | null;
+  dividend_tax?: string | null;
+  transfer_fee_rate?: string | null;
+  slippage_bps?: string | null;
+  max_volume_ratio?: string | null;
+  factor_bindings: BacktestFactorBinding[];
+  params: Record<string, string>;
+}
+
+export interface BacktestTaskRecord {
+  id: number;
+  study_id: number;
+  segment_seq: number;
+  name: string | null;
+  strategy_id: number;
+  strategy_name: string;
+  strategy_build_id: number;
+  build_seq: number;
+  artifact_rel_path: string;
+  status: BacktestTaskStatus;
+  request: BacktestTaskRequest;
+  run_id: number | null;
+  error_message: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export type StrategyCompileStatus = 'never' | 'building' | 'succeeded' | 'failed';
+export type StrategyFilterStatus = 'ready' | 'failed' | 'never';
+export type BacktestTaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export interface CreateStrategyInput extends UpdateStrategyInput {
+  name: string;
+  template_key?: string;
+}
+
+export interface SubmitBacktestTaskInput {
+  strategy_id: number;
+  strategy_build_id?: number;
+  name?: string;
+  request: BacktestTaskRequest;
+}
+
+export interface StrategyTemplate {
+  key: string;
+  name: string;
+  description: string;
+  is_default: boolean;
+  source_code: string;
+  factor_slots: StrategyFactorSlot[];
+  param_specs: StrategyParamSpec[];
+}
+
+export interface RejectStats {
+  not_listed_or_delisted: number;
+  suspended: number;
+  invalid_lot_size: number;
+  insufficient_sellable_qty: number;
+  insufficient_cash: number;
+  limit_up_blocked: number;
+  limit_down_blocked: number;
+  price_out_of_limit: number;
+  zero_volume: number;
+  invalid_phase: number;
+  total_rejected: number;
+  partial_fill_count: number;
+}
+
+export interface PeriodMetrics {
+  trading_days: number;
+  start_date: string;
+  end_date: string;
+  initial_cash: Decimal;
+  final_equity: Decimal;
+  total_return: number | null;
+  annualized_return: number | null;
+  benchmark_total_return: number | null;
+  benchmark_annualized_return: number | null;
+  excess_return: number | null;
+  annualized_excess_return: number | null;
+  annualized_volatility: number | null;
+  sharpe_ratio: number | null;
+  sortino_ratio: number | null;
+  max_drawdown: number;
+  max_drawdown_peak_date: string | null;
+  max_drawdown_trough_date: string | null;
+  max_drawdown_recovery_date: string | null;
+  max_drawdown_days: number;
+  calmar_ratio: number | null;
+  information_ratio: number | null;
+  daily_win_rate: number | null;
+  total_fills: number;
+  closed_trades: number;
+  trade_win_rate: number | null;
+  profit_loss_ratio: number | null;
+  avg_daily_turnover: number | null;
+  annualized_turnover: number | null;
+  total_commission: Decimal;
+  total_stamp_duty: Decimal;
+  total_dividend_tax: Decimal;
+  total_transfer_fee: Decimal;
+  total_slippage_cost: Decimal;
+  reject_stats: RejectStats;
+}
+
+export interface YearlyMetrics extends PeriodMetrics {
+  year: number;
+}
+
+export interface BacktestMetrics extends PeriodMetrics {
+  yearly: YearlyMetrics[];
+}
+
+export interface DailyEquityRow {
+  trade_date: string;
+  cash: Decimal;
+  market_value: Decimal;
+  total_equity: Decimal;
+  daily_return: number | null;
+  benchmark_close: Decimal | null;
+  benchmark_nav: number | null;
+  drawdown: number;
+  position_count: number;
+  turnover_amount: Decimal;
+}
+
+export interface BacktestRunSummary {
+  id: number;
+  study_id: number | null;
+  segment_seq: number | null;
+  name: string | null;
+  strategy_id: number | null;
+  strategy_build_id: number | null;
+  factor_bindings: BacktestFactorBinding[];
+  strategy_name: string;
+  strategy_version: string;
+  strategy_description: string;
+  plugin_sha256: string;
+  start_date: string;
+  end_date: string;
+  data_latest_date: string;
+  benchmark: string | null;
+  initial_cash: Decimal;
+  final_equity: Decimal;
+  params: Record<string, string>;
+  config: Record<string, unknown>;
+  metrics: BacktestMetrics;
+  created_at: string;
+}
+
+export interface StoredBacktestTrade {
+  order_id: number;
+  trade_date: string;
+  security_id: string;
+  side: string;
+  qty: number;
+  price: Decimal;
+  amount: Decimal;
+  commission: Decimal;
+  stamp_duty: Decimal;
+  transfer_fee: Decimal;
+  slippage_cost: Decimal;
+}

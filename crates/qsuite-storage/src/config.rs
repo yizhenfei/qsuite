@@ -223,6 +223,8 @@ pub struct ServerConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct BinariesConfig {
     pub qworker: Option<PathBuf>,
+    pub qbacktest: Option<PathBuf>,
+    pub cargo: Option<PathBuf>,
 }
 
 #[derive(Default, Deserialize)]

@@ -88,7 +88,7 @@ fn price_view(value: Option<Decimal>) -> Price {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyEquityRow {
     #[serde(with = "crate::metrics::iso_date")]
     pub trade_date: TradeDate,

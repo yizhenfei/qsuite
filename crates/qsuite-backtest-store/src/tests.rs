@@ -20,6 +20,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 
 use super::*;
+mod workbench_tests;
 
 fn date(value: &str) -> TradeDate {
     value.parse().unwrap()
@@ -430,15 +431,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 3 WHERE namespace = 'backtest' AND version = 2",
+        "UPDATE schema_migrations SET version = 4 WHERE namespace = 'backtest' AND version = 3",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 3,
-            supported: 2
+            found: 4,
+            supported: 3
         })
     ));
 }

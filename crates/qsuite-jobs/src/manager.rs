@@ -35,6 +35,8 @@ use tokio::{
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
 mod background;
+mod backtests;
+mod strategies;
 use background::ActiveBgHandle;
 mod curation;
 mod seed_runs;
@@ -51,6 +53,7 @@ struct SupervisorRegistration<'a>(&'a Inner);
 impl Drop for SupervisorRegistration<'_> {
     fn drop(&mut self) {
         self.0.seed_shutdown.send_replace(true);
+        self.0.bt_shutdown.send_replace(false);
         *self.0.supervisor.lock().unwrap() = None;
         *self.0.bg_shutdown.lock().unwrap() = None;
     }
@@ -65,6 +68,11 @@ struct Inner {
     bg_runner_lock: Arc<tokio::sync::Mutex<()>>,
     bg_shutdown: Mutex<Option<watch::Receiver<bool>>>,
     active_bg_task: Mutex<Option<ActiveBgHandle>>,
+    bt_runner_lock: Arc<tokio::sync::Mutex<()>>,
+    bt_shutdown: watch::Sender<bool>,
+    active_bt_task: Mutex<Option<backtests::ActiveBtHandle>>,
+    compile_lock: tokio::sync::Mutex<()>,
+    study_transition: Mutex<()>,
     active_seed_tasks: Mutex<HashMap<i64, u64>>,
     seed_runner: tokio::sync::Mutex<()>,
     seed_wake: Arc<Notify>,
@@ -258,6 +266,7 @@ impl JobManager {
             .list_study_templates()
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
+        backtests::recover_tasks(&cfg)?;
         let efforts = store
             .jobs_missing_effort()?
             .into_iter()
@@ -291,6 +300,11 @@ impl JobManager {
                 bg_runner_lock: Arc::default(),
                 bg_shutdown: Mutex::default(),
                 active_bg_task: Mutex::default(),
+                bt_runner_lock: Arc::default(),
+                bt_shutdown: watch::channel(false).0,
+                active_bt_task: Mutex::default(),
+                compile_lock: Default::default(),
+                study_transition: Mutex::default(),
                 active_seed_tasks: Mutex::default(),
                 seed_runner: Default::default(),
                 seed_wake: Default::default(),
@@ -729,6 +743,7 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
+        backtests::recover_tasks(&self.inner.cfg)?;
         self.recover_background_tasks()?;
         let paths = self.store().recover_running_jobs()?;
         for (id, path) in &paths {
@@ -779,6 +794,7 @@ impl JobManager {
         let registration = SupervisorRegistration(&self.inner);
         drop(runner);
         self.ensure_bg_runner();
+        self.ensure_bt_runner();
         self.inner.seed_wake.notify_one();
         self.inner.seed_shutdown.send_replace(false);
         let mut seeds = JoinSet::new();
@@ -812,10 +828,12 @@ impl JobManager {
                 Some(result) = tasks.join_next() => report_task(result),
             }
         };
+        self.inner.bt_shutdown.send_replace(true);
         while let Some(result) = tasks.join_next().await {
             report_task(result);
         }
         let _drained = self.inner.bg_runner_lock.lock().await;
+        let _bt_drained = self.inner.bt_runner_lock.lock().await;
         if let Some(result) = seeds.join_next().await {
             report_task(result);
         }

@@ -1,4 +1,7 @@
 import type {
+  StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
+  CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
+  BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
   CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
@@ -69,7 +72,41 @@ function write<T>(path: string, method: 'POST' | 'PUT' | 'DELETE', body?: object
 
 const providerPath = (id: string) => `/llm/providers/${encodeURIComponent(id)}`;
 
+type PageQuery = { q?: string; limit?: number; offset?: number };
+type RunQuery = PageQuery & { segment_seq?: number };
+const runs = (id: number) => `/studies/${id}/backtests`;
+const tasks = (id: number) => `/studies/${id}/backtest-tasks`;
+
 export const api = {
+  strategyTemplates: (signal?: AbortSignal) => request<StrategyTemplate[]>('/strategy-templates', { signal }),
+  strategies: (params: PageQuery & { status?: StrategyFilterStatus }, signal?: AbortSignal) =>
+    request<StrategyPage>('/strategies' + queryString(params), { signal }),
+  createStrategy: (input: CreateStrategyInput) => write<StrategyDetail>('/strategies', 'POST', input),
+  strategy: (id: number, signal?: AbortSignal) => request<StrategyDetail>(`/strategies/${id}`, { signal }),
+  updateStrategy: (id: number, input: UpdateStrategyInput) => write<StrategyDetail>(`/strategies/${id}`, 'PUT', input),
+  deleteStrategy: (id: number) => write<{ deleted: boolean }>(`/strategies/${id}`, 'DELETE'),
+  compileStrategy: (id: number, input: UpdateStrategyInput = {}) =>
+    write<StrategyDetail>(`/strategies/${id}/compile`, 'POST', input),
+  strategyBuild: (id: number, buildId: number, signal?: AbortSignal) =>
+    request<StrategyBuildRecord>(`/strategies/${id}/builds/${buildId}`, { signal }),
+  studyBacktestTasks: (id: number, params: RunQuery, signal?: AbortSignal) =>
+    request<BacktestTaskRecord[]>(tasks(id) + queryString(params), { signal }),
+  submitStudyBacktestTask: (id: number, input: SubmitBacktestTaskInput) =>
+    write<BacktestTaskRecord>(tasks(id), 'POST', input),
+  cancelStudyBacktestTask: (id: number, task: number) =>
+    write<BacktestTaskRecord>(`${tasks(id)}/${task}/cancel`, 'POST'),
+  studyBacktestTaskLogs: (id: number, task: number, offset: number, signal?: AbortSignal) =>
+    request<LogChunk>(`${tasks(id)}/${task}/logs${queryString({ offset })}`, { signal }),
+  studyBacktests: (id: number, params: RunQuery, signal?: AbortSignal) =>
+    request<BacktestRunPage>(runs(id) + queryString(params), { signal }),
+  studyBacktest: (id: number, run: number, signal?: AbortSignal) =>
+    request<BacktestRunDetail>(`${runs(id)}/${run}`, { signal }),
+  deleteStudyBacktest: (id: number, run: number) =>
+    write<{ deleted: boolean; id: number }>(`${runs(id)}/${run}`, 'DELETE'),
+  studyBacktestTrades: (id: number, run: number, params: PageQuery & { side?: string }, signal?: AbortSignal) =>
+    request<BacktestTradePage>(`${runs(id)}/${run}/trades${queryString(params)}`, { signal }),
+  compareStudyBacktests: (id: number, ids: number[], signal?: AbortSignal) =>
+    request<BacktestCompareItem[]>(runs(id) + '/compare' + queryString({ ids: ids.join(',') }), { signal }),
   authMe: (signal?: AbortSignal) => request<AuthState>('/auth/me', { signal, cache: 'no-store' }),
   login: (username: string, password: string) =>
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),

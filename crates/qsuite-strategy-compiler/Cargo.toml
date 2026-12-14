@@ -1,0 +1,19 @@
+[package]
+name = "qsuite-strategy-compiler"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-backtest-store.workspace = true
+qsuite-storage.workspace = true
+qsuite-strategy-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

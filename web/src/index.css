@@ -654,3 +654,38 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .seed-progress-fill.red { background: var(--red); }
 .seed-resume-tag { margin-left: 6px; font-size: 11px; color: var(--amber); }
 .seed-error-note { max-width: 240px; font-size: 12px; margin-top: 2px; }
+
+.work-title { display: block; max-width: clamp(180px, 26vw, 420px); }
+.work-pill { display: inline-block; margin: 2px 5px 0 0; background: var(--raised); border-radius: 4px; padding: 1px 6px; }
+select.work-select, input.work-select:not([type='checkbox']) { width: auto; max-width: 100%; }
+.work-layout { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr) minmax(320px, 30%); }
+.work-editor { display: grid; grid-template-columns: auto minmax(0, 1fr); min-width: 0; overflow: hidden; height: clamp(380px, 65dvh, 900px); }
+.work-editor > .mono { padding: 12px 0; line-height: 21px; font-size: 13px; min-height: 0; }
+.work-editor > div { overflow: hidden; text-align: right; border-right: 1px solid var(--border); padding-bottom: 24px; }
+.work-editor > div > div { padding: 0 12px; }
+.work-editor .error { color: var(--red); background: rgb(253 75 78 / 14%); }
+.work-editor .warning { color: var(--amber); background: rgb(245 166 35 / 14%); }
+.work-editor textarea.mono { border: 0; resize: none; padding-inline: 14px; background: transparent; white-space: pre; tab-size: 4; }
+.work-contract { align-content: start; max-height: clamp(380px, 65dvh, 900px); overflow-y: auto; min-width: 0; }
+.work-contract details { padding: 12px; overflow-wrap: anywhere; }
+.work-contract strong { display: block; }
+.work-contract details strong { margin: 12px 0 4px; }
+.work-contract summary, .form-stack summary, .factor-card summary { cursor: pointer; }
+.form-stack details[open] summary { margin-bottom: 10px; }
+.work-fields { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 4px 8px; }
+.work-fields > * { min-width: 0; overflow-wrap: anywhere; }
+.work-fields > :nth-child(4) { grid-column: 1 / -1; }
+.work-diagnostic.text-button { display: block; text-align: left; white-space: normal; overflow-wrap: anywhere; padding: 3px 0; }
+.work-options { max-height: 240px; overflow-y: auto; }
+.work-options button { display: grid; grid-template-columns: 6ch 1fr auto; gap: 12px; width: 100%; text-align: left; padding: 7px; }
+.work-options button:hover, .work-options button[aria-pressed='true'] { background: var(--raised); }
+.work-options button[aria-pressed='true'] { color: var(--blue); }
+.work-chart { width: 100%; fill: var(--muted); touch-action: pan-y; cursor: crosshair; }
+.work-tabs { max-width: 100%; overflow-x: auto; }
+.work-compare :is(td, th):not(:first-child) { text-align: right; min-width: 130px; overflow-wrap: anywhere; white-space: normal; }
+.work-compare .work-diff { background: rgb(245 166 35 / 6%); }
+.work-diff th { color: var(--amber); }
+@media (max-width: 900px) {
+  .work-layout { grid-template-columns: minmax(0, 1fr); }
+  .work-contract { max-height: none; }
+}

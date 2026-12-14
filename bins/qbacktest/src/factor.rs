@@ -5,12 +5,14 @@ use std::{
 };
 
 use qsuite_backtest::BacktestConfig;
+use qsuite_backtest_store::{BacktestFactorBinding, valid_strategy_slot};
 use qsuite_combine::{
     FoldModelSnapshot, StoredModelArtifact, compute_factor_signals, predict_combo_signals,
 };
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_eval::UniverseSpec;
 use qsuite_factor::FactorSpec;
+use qsuite_factor_store::StudyRecord;
 use qsuite_factor_store::{FactorDetail, FactorKind, FactorStore, TargetRef};
 use qsuite_storage::{StorageLayout, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
@@ -44,52 +46,86 @@ pub fn resolve_factors(
     library_path: Option<&Path>,
 ) -> Result<BTreeMap<String, DailyFactors>, FactorError> {
     resolve_in_study(None, targets, layout, sqlite, market, config, library_path)
+        .map(|(map, _)| map)
 }
-pub(super) fn resolve_in_study(
-    study_id: Option<i64>,
+type MountedFactors = (BTreeMap<String, DailyFactors>, Vec<BacktestFactorBinding>);
+pub fn resolve_in_study(
+    study: Option<&StudyRecord>,
     targets: &[String],
     layout: &StorageLayout,
     sqlite: &SqliteConfig,
     market: &DataStore,
     config: &BacktestConfig,
     library_path: Option<&Path>,
-) -> Result<BTreeMap<String, DailyFactors>, FactorError> {
+) -> Result<MountedFactors, FactorError> {
     let mut seen = BTreeSet::new();
-    for target in targets {
-        let reference = TargetRef::parse(target).map_err(|error| {
-            FactorError::InvalidTarget(format!("invalid --factor {target:?}: {error}"))
-        })?;
+    let mut parsed = Vec::new();
+    for raw in targets {
+        let (slot, target) = match raw.split_once('=') {
+            Some((slot, target)) if valid_strategy_slot(slot) => (Some(slot), target),
+            Some(_) => {
+                return Err(FactorError::InvalidTarget(format!(
+                    "invalid --factor slot {raw:?}"
+                )));
+            }
+            None => (None, raw.as_str()),
+        };
+        let reference = TargetRef::parse(target)
+            .map_err(|e| FactorError::InvalidTarget(format!("invalid --factor {raw:?}: {e}")))?;
         let key = match reference {
             TargetRef::Id(id) => id.to_string(),
-            TargetRef::Name(name) => name,
+            TargetRef::Name(n) => n,
         };
-        if !seen.insert(key) {
+        if !seen.insert(slot.unwrap_or(&key).to_owned()) {
             return Err(FactorError::InvalidTarget(format!(
-                "duplicate --factor target {target:?}"
+                "duplicate --factor target {raw:?}"
             )));
         }
+        parsed.push((slot, target));
     }
-
+    let mut bindings = Vec::new();
+    let mut resolved = BTreeSet::new();
     let store = FactorStore::with_config(layout.db_path(), sqlite);
     let models_dir = layout.models_artifacts_dir();
     let mut engine = qsuite_data_engine::DataEngine::new(market.clone());
     let mut factors = BTreeMap::new();
-    for target in targets {
+    for (slot, target) in parsed {
         let load_error =
             |error: &dyn fmt::Display| FactorError::Load(format!("--factor {target}: {error}"));
         let detail = store
-            .get_factor_detail_in_study(study_id, target)
+            .get_factor_detail_in_study(study.map(|s| s.id), target)
             .map_err(|error| load_error(&error))?;
-        let daily = resolve_source(&detail, &models_dir, &mut engine, config, library_path)
-            .map_err(|error| load_error(error.as_ref()))?;
-        if let Some(name) = detail.factor.name
-            && name != *target
+        let factor = &detail.factor;
+        let key = slot.unwrap_or(target);
+        let name = factor.name.as_deref().unwrap_or(target);
+        if factors.contains_key(key)
+            || (slot.is_none() && (!resolved.insert(factor.id) || factors.contains_key(name)))
         {
-            factors.entry(name).or_insert_with(|| daily.clone());
+            return Err(FactorError::InvalidTarget(format!(
+                "duplicate --factor target {key:?}"
+            )));
         }
-        factors.insert(target.clone(), daily);
+        let daily = resolve_source(
+            &detail,
+            &models_dir,
+            &mut engine,
+            config,
+            library_path,
+            study,
+        )
+        .map_err(|e| load_error(e.as_ref()))?;
+        if slot.is_none() && name != target {
+            factors.insert(name.to_owned(), daily.clone());
+        }
+        factors.insert(key.to_owned(), daily);
+        bindings.push(BacktestFactorBinding {
+            slot: slot.unwrap_or(name).into(),
+            factor_id: factor.id,
+            factor_name: factor.name.clone(),
+            factor_kind: factor.kind.to_string(),
+        });
     }
-    Ok(factors)
+    Ok((factors, bindings))
 }
 
 fn resolve_source(
@@ -98,6 +134,7 @@ fn resolve_source(
     market: &mut qsuite_data_engine::DataEngine,
     config: &BacktestConfig,
     library_path: Option<&Path>,
+    study: Option<&StudyRecord>,
 ) -> Result<DailyFactors, Box<dyn std::error::Error>> {
     let start = config.start_date;
     let end = config.end_date;
@@ -134,7 +171,15 @@ fn resolve_source(
         }
         FactorKind::Expr => {
             let spec = FactorSpec::parse_toml(&detail.factor.expr_toml)?;
-            compute_factor_signals(market, start, end, &UniverseSpec::AllStock, None, 60, &spec)?
+            let (universe, benchmark, min_days) = match study {
+                Some(s) => (
+                    s.universe.parse()?,
+                    Some(s.benchmark.parse()?),
+                    s.min_list_days,
+                ),
+                None => (UniverseSpec::AllStock, None, 60),
+            };
+            compute_factor_signals(market, start, end, &universe, benchmark, min_days, &spec)?
         }
     };
     rows.into_iter()

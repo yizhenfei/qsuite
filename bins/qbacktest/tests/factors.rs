@@ -96,7 +96,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
         .create_study(CreateStudyInput {
             name: "baseline",
             description: "",
-            universe: "all-stock",
+            universe: "000300.SH",
             benchmark: "000300.SH",
             min_list_days: 2,
             neutralize: "market",
@@ -313,6 +313,72 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
         );
     }
 
+    let standalone = Command::new(env!("CARGO_BIN_EXE_qbacktest"))
+        .current_dir(home.path().join("plugin"))
+        .args(["inspect", "--format", "json"])
+        .arg(&plugin)
+        .output()
+        .unwrap();
+    assert!(
+        standalone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&standalone.stderr)
+    );
+    let inspection: serde_json::Value = serde_json::from_slice(&standalone.stdout).unwrap();
+    assert_eq!(inspection["metadata"]["name"], "factor-trader");
+    use qsuite_backtest_store::{BacktestStore, CreateStrategyInput, RecordBuildSuccessInput};
+    let store = BacktestStore::open(layout.db_path()).unwrap();
+    let source = include_str!("fixtures/factor_trader.rs");
+    let strategy = store
+        .create_strategy(&CreateStrategyInput {
+            name: "demo".into(),
+            source_code: source.into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .strategy;
+    let build = store
+        .record_strategy_build_success(
+            strategy.id,
+            &RecordBuildSuccessInput {
+                source_code: source.into(),
+                plugin_sha256: inspection["sha256"].as_str().unwrap().into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (code, error) = factor_cli(
+        &layout,
+        &plugin,
+        dates[start],
+        dates[end],
+        &["signal=price", "mom_20d"],
+        &[
+            "--study",
+            "baseline",
+            "--save",
+            "--strategy-id",
+            &strategy.id.to_string(),
+            "--strategy-build-id",
+            &build.id.to_string(),
+            "--cash",
+            "10000000",
+        ],
+    );
+    assert_eq!(code, 0, "{error}");
+    let saved = store.list_runs(None).unwrap().remove(0);
+    assert_eq!(saved.strategy_id, Some(strategy.id));
+    assert_eq!(saved.strategy_build_id, Some(build.id));
+    assert_eq!(saved.factor_bindings[0].slot, "signal");
+    assert_eq!(saved.factor_bindings[0].factor_id, records[0].id);
+    assert_eq!(
+        saved.factor_bindings[0].factor_name.as_deref(),
+        Some("price")
+    );
+    assert_eq!(saved.factor_bindings[0].factor_kind, "expr");
+    let trades = store.get_run(&saved.id.to_string()).unwrap().trades;
+    assert!(!trades.is_empty());
+    assert!(trades.iter().all(|t| t.security_id == RECENTLY_LISTED));
     let model = &artifacts.last().unwrap().model_path;
     fs::write(models_dir.join(model), b"tampered model").unwrap();
     let error = resolve_factors(&entries, &layout, &sqlite, &market, &config, None)
@@ -346,54 +412,22 @@ fn top_factor(factors: &[FactorView]) -> Symbol {
 }
 
 fn build_factor_plugin(root: &Path) -> PathBuf {
-    let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/qsuite-strategy-sdk");
-    fs::create_dir_all(root.join("src")).unwrap();
-    let manifest = root.join("Cargo.toml");
-    fs::write(
-        &manifest,
-        format!(
-            r#"
-[package]
-name = "factor-trader"
-version = "0.1.0"
-edition = "2024"
-
-[workspace]
-
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
-qsuite-strategy-sdk = {{ path = {sdk:?} }}
-"#
-        ),
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/lib.rs"),
-        include_str!("fixtures/factor_trader.rs"),
-    )
-    .unwrap();
-    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let target = workspace.join("target");
-    let output = Command::new(env!("CARGO"))
-        .args(["build", "--offline", "--manifest-path"])
-        .arg(&manifest)
-        .current_dir(workspace)
-        .arg("--target-dir")
-        .arg(&target)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    use qsuite_strategy_compiler::{CompileOutcome, StrategyCompiler};
+    let compiler = StrategyCompiler::new(
+        StorageLayout::new(root.into(), PathSource::Cli),
+        env!("CARGO"),
+        env!("CARGO_BIN_EXE_qbacktest"),
     );
-    target.join("debug").join(format!(
-        "{}factor_trader{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX,
-    ))
+    let outcome = compiler
+        .compile(include_str!("fixtures/factor_trader.rs"))
+        .unwrap();
+    let CompileOutcome::Succeeded {
+        artifact_rel_path, ..
+    } = outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    root.join(artifact_rel_path)
 }
 
 fn factor_cli(
@@ -436,6 +470,11 @@ fn malformed_and_duplicate_factor_flags_exit_with_usage_error() {
     for (factors, message) in [
         (&[""][..], "invalid --factor"),
         (&["alpha=combo:blend"][..], "invalid --factor"),
+        (&["1bad=price"][..], "invalid --factor"),
+        (
+            &["signal=price", "signal=mom_20d"][..],
+            "duplicate --factor",
+        ),
         (&["0"][..], "invalid --factor"),
         (&["lgbm_v1", "lgbm_v1"][..], "duplicate --factor target"),
         (&["01", "1"][..], "duplicate --factor target"),

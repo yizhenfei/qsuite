@@ -1476,6 +1476,7 @@ dependencies = [
  "qsuite-plugin-loader",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-strategy-compiler",
  "qsuite-strategy-sdk",
  "rust_decimal",
  "serde",
@@ -1669,6 +1670,7 @@ dependencies = [
  "qsuite-pricing",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-strategy-compiler",
  "rusqlite",
  "rust_decimal",
  "serde",
@@ -1772,6 +1774,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qsuite-strategy-compiler"
+version = "0.1.0"
+dependencies = [
+ "qsuite-backtest-store",
+ "qsuite-storage",
+ "qsuite-strategy-sdk",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "qsuite-strategy-sdk"
 version = "0.1.0"
 
@@ -1793,6 +1809,7 @@ dependencies = [
  "qsuite-pricing",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-strategy-compiler",
  "rpassword",
  "rusqlite",
  "serde",

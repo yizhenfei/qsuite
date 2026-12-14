@@ -61,7 +61,8 @@ fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
 impl Store {
     pub(crate) fn active_background_tasks(&self) -> Result<u64> {
         Ok(self.read().query_row(
-            "SELECT count(*) FROM background_tasks WHERE status IN ('queued','running')",
+            "SELECT (SELECT count(*) FROM background_tasks WHERE status IN ('queued','running'))
+                  + (SELECT count(*) FROM backtest_tasks WHERE status IN ('queued','running'))",
             [],
             |r| r.get(0),
         )?)
