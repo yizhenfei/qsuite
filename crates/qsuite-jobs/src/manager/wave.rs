@@ -178,7 +178,6 @@ impl JobManager {
             .with_compute_backend(backend)
             .with_shared_fingerprint_index(&self.inner.fingerprint_index)
             .with_optional_study_id(job.study_id)
-            .with_store_write_lock(&self.inner.factor_write_lock)
             .with_drain_flag(control.drain.clone())
             .with_log(&logger);
             let run_id = Cell::new(0);

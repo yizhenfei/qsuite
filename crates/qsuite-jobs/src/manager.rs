@@ -6,7 +6,9 @@ use crate::{
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
-use qsuite_factor_store::{FactorStore, FactorStoreError, PhaseKind, StudyRecord};
+use qsuite_factor_store::{
+    FactorStore, FactorStoreError, PhaseKind, StudyRecord, StudyStatus, UpdateStudyInput,
+};
 use qsuite_llm_client::{
     CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
     probe_codex_login_status,
@@ -15,7 +17,7 @@ use qsuite_pricing::{
     ModelPriceSchedule, PricingError, checked_calculate_cost, fetch_url_text,
     parse_pricing_with_known_models, select_rates,
 };
-use qsuite_storage::sqlite::SqliteConfig;
+use qsuite_storage::sqlite::SqlitePool;
 use qsuite_storage::{StorageLayout, StorageSettings};
 use qsuite_store::DataStore;
 use rust_decimal::Decimal;
@@ -54,7 +56,6 @@ struct Inner {
     scheduler: tokio::sync::Mutex<()>,
     cluster: Arc<crate::cluster::WorkerCluster>,
     fingerprint_index: Arc<qsuite_mining::FingerprintIndex>,
-    factor_write_lock: Arc<Mutex<()>>,
     engine: Arc<qsuite_data_engine::SharedDataEngine>,
     pool: std::sync::OnceLock<qsuite_eval::ComputePool>,
     wake: Arc<Notify>,
@@ -230,6 +231,15 @@ async fn write_wave_log(log: &RollingLog, wave: &WaveCommand, text: &str) -> Res
     log.write(line).await
 }
 
+fn jobs_err_to_factor_store_err(error: JobsError) -> FactorStoreError {
+    match error {
+        JobsError::Invalid(message) => FactorStoreError::InvalidInput(message),
+        JobsError::Conflict(message) => FactorStoreError::Conflict(message),
+        JobsError::NotFound(_) => FactorStoreError::NotFound(error.to_string()),
+        other => FactorStoreError::Storage(other.to_string()),
+    }
+}
+
 impl JobManager {
     pub fn new(cfg: JobsConfig) -> Result<Self> {
         if cfg.storage.job_log_max_bytes == 0 {
@@ -254,15 +264,12 @@ impl JobManager {
         {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
-        let factors =
-            FactorStore::with_config(cfg.layout.db_path(), &SqliteConfig::from(&cfg.storage));
-        if cfg.layout.db_path().exists() {
-            let _ = factors.recover_stale_curation_runs();
-        }
+        let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
+        let factors = FactorStore::from_pool(store.pool().clone());
+        let _ = factors.recover_stale_curation_runs();
         factors
             .list_study_templates()
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
-        let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
         let efforts = store
             .jobs_missing_effort()?
             .into_iter()
@@ -306,7 +313,6 @@ impl JobManager {
                 engine,
                 pool: Default::default(),
                 fingerprint_index: Default::default(),
-                factor_write_lock: Default::default(),
                 wake,
                 bg_runner_lock: Arc::default(),
                 bg_shutdown: Mutex::default(),
@@ -331,6 +337,14 @@ impl JobManager {
 
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    pub fn db_pool(&self) -> &SqlitePool {
+        self.store().pool()
+    }
+
+    pub fn factor_store(&self) -> FactorStore {
+        FactorStore::from_pool(self.db_pool().clone())
     }
 
     async fn blocking<T: Send + 'static>(
@@ -625,12 +639,8 @@ impl JobManager {
     }
 
     fn mining_study(&self, id: Option<i64>) -> Result<Option<StudyRecord>> {
-        let store = FactorStore::with_config(
-            self.layout().db_path(),
-            &SqliteConfig::from(&self.inner.cfg.storage),
-        );
         let target = id.map(|id| id.to_string());
-        match store.resolve_study(target.as_deref()) {
+        match self.factor_store().resolve_study(target.as_deref()) {
             Ok(study) if !study.is_phase_active(PhaseKind::FactorMining) => {
                 Err(JobsError::Conflict(format!(
                     "factor_mining is not active in study {}",
@@ -802,6 +812,48 @@ impl JobManager {
 
     pub fn job_counts_in_study(&self, study_id: Option<i64>) -> Result<BTreeMap<JobStatus, u64>> {
         self.store().job_counts_in_study(study_id)
+    }
+
+    pub fn advance_study(
+        &self,
+        target: &str,
+    ) -> std::result::Result<StudyRecord, FactorStoreError> {
+        let (advanced, cancelled) = self.db_pool().write_tx(|tx| {
+            let advanced = FactorStore::advance_study_in(tx, target)?;
+            let cancelled = Store::cancel_study_jobs_in(tx, advanced.id)
+                .map_err(jobs_err_to_factor_store_err)?;
+            Ok::<_, FactorStoreError>((advanced, cancelled))
+        })?;
+        if !cancelled.is_empty() {
+            self.inner.cancellation.send_replace(());
+        }
+        self.stop_cancelled_seed_tasks(advanced.id)
+            .map_err(jobs_err_to_factor_store_err)?;
+        Ok(advanced)
+    }
+
+    pub fn update_study(
+        &self,
+        target: &str,
+        input: UpdateStudyInput<'_>,
+    ) -> std::result::Result<StudyRecord, FactorStoreError> {
+        let (updated, cancelled) = self.db_pool().write_tx(|tx| {
+            let updated = FactorStore::update_study_in(tx, target, input)?;
+            let cancelled = if input.status == Some(StudyStatus::Voided) {
+                Store::cancel_study_jobs_in(tx, updated.id).map_err(jobs_err_to_factor_store_err)?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, FactorStoreError>((updated, cancelled))
+        })?;
+        if !cancelled.is_empty() {
+            self.inner.cancellation.send_replace(());
+        }
+        if updated.status != StudyStatus::Active {
+            self.stop_cancelled_seed_tasks(updated.id)
+                .map_err(jobs_err_to_factor_store_err)?;
+        }
+        Ok(updated)
     }
 
     pub fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {

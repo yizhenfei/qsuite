@@ -26,7 +26,7 @@ use qsuite_jobs::{
     UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
-use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
+use qsuite_storage::fs::disk_usage;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -460,10 +460,7 @@ async fn blocking<T: Send + 'static, E: Into<ApiError> + Send + 'static>(
 }
 
 fn factor_store(manager: &JobManager) -> FactorStore {
-    FactorStore::with_config(
-        manager.layout().db_path(),
-        &SqliteConfig::from(manager.storage_settings()),
-    )
+    manager.factor_store()
 }
 
 fn page_limit(limit: Option<usize>) -> Result<usize, ApiError> {
@@ -624,8 +621,7 @@ async fn update_study(
     ApiJson(body): ApiJson<UpdateStudyBody>,
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
-        let store = factor_store(&manager);
-        let updated = store.update_study(
+        let updated = manager.update_study(
             &target,
             UpdateStudyInput {
                 name: body.name.as_deref(),
@@ -640,13 +636,7 @@ async fn update_study(
                 phases: body.phases.as_deref(),
             },
         )?;
-        if updated.status != StudyStatus::Active {
-            manager.stop_cancelled_seed_tasks(updated.id)?;
-        }
-        if body.status == Some(StudyStatus::Voided) {
-            manager.cancel_study_jobs(updated.id)?;
-        }
-        study_detail(&manager, &store, &updated.id.to_string())
+        study_detail(&manager, &manager.factor_store(), &updated.id.to_string())
     })
     .await
 }
@@ -668,12 +658,8 @@ async fn advance_study(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
-        let store = factor_store(&manager);
-        let study = store.resolve_study(Some(&target))?;
-        manager.cancel_study_jobs(study.id)?;
-        let advanced = store.advance_study(&study.id.to_string())?;
-        manager.stop_cancelled_seed_tasks(study.id)?;
-        study_detail(&manager, &store, &advanced.id.to_string())
+        let advanced = manager.advance_study(&target)?;
+        study_detail(&manager, &manager.factor_store(), &advanced.id.to_string())
     })
     .await
 }

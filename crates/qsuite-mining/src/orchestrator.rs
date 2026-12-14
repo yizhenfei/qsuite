@@ -22,12 +22,8 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-
-fn write_guard(lock: Option<&Mutex<()>>) -> Option<MutexGuard<'_, ()>> {
-    lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
-}
 
 const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -273,7 +269,6 @@ pub struct MineOrchestrator<'a> {
     memory_budget: Option<&'a MiningMemory>,
     pool: Option<&'a ComputePool>,
     panel_cache: Option<&'a DedupPanelCache>,
-    write_lock: Option<&'a Mutex<()>>,
     log: Option<&'a dyn Fn(String)>,
 }
 
@@ -371,7 +366,6 @@ struct MiningSession<'a> {
     corrs: HashMap<(usize, usize), f64>,
     invalidated: Vec<i64>,
     cleanup: HashMap<(String, usize), Vec<String>>,
-    write_lock: Option<&'a Mutex<()>>,
     eval: EvalConfig,
     fp: FingerprintConfig,
     context: Option<ContextMeta>,
@@ -549,7 +543,6 @@ impl<'a> MineOrchestrator<'a> {
             memory_budget: None,
             pool: None,
             panel_cache: None,
-            write_lock: None,
             log: None,
         }
     }
@@ -586,10 +579,6 @@ impl<'a> MineOrchestrator<'a> {
 
     pub fn with_compute_pool(mut self, pool: &'a ComputePool) -> Self {
         self.pool = Some(pool);
-        self
-    }
-    pub fn with_store_write_lock(mut self, lock: &'a Mutex<()>) -> Self {
-        self.write_lock = Some(lock);
         self
     }
     pub fn with_log(mut self, log: &'a dyn Fn(String)) -> Self {
@@ -750,9 +739,7 @@ impl<'a> MineOrchestrator<'a> {
         let mut backend = self.backend.borrow_mut();
         let mut data = self.engine.borrow_mut();
         let stash = EphemeralPanelStash::default();
-        let lock = self.write_lock;
         let config_hash = self.config.config_hash();
-        let guard = write_guard(lock);
         let mut run = match existing {
             Some(run) => run,
             None => store.create_mining_run_in_study(
@@ -765,7 +752,6 @@ impl<'a> MineOrchestrator<'a> {
                 },
             )?,
         };
-        drop(guard);
         if run.config_hash != config_hash {
             return Err(LlmError::Config("resume config hash mismatch".into()));
         }
@@ -782,7 +768,7 @@ impl<'a> MineOrchestrator<'a> {
         };
         let mut run_timing = RoundTiming::default();
         let result: Result<&str, LlmError> = (|| {
-            save_run(store, &run, usage, lock)?;
+            save_run(store, &run, usage)?;
             let dedup_gate = &self.config.dedup_gate;
             let local_pool;
             let local_cache;
@@ -826,7 +812,6 @@ impl<'a> MineOrchestrator<'a> {
                 corrs: Default::default(),
                 cleanup: Default::default(),
                 invalidated: vec![],
-                write_lock: lock,
                 eval: self.config.eval.to_eval_config()?,
                 fp: FingerprintConfig {
                     sample_days: dedup_gate.sample_days,
@@ -892,7 +877,6 @@ impl<'a> MineOrchestrator<'a> {
                 &self.config.eval.universe,
             );
             let record_prompt = |round_no, seq, role, content: &str| {
-                let _guard = write_guard(lock);
                 store.record_mining_message(CreateMiningMessageInput {
                     run_id: run.id,
                     round_no,
@@ -965,7 +949,6 @@ impl<'a> MineOrchestrator<'a> {
                 usage.add_assign(response.usage);
                 let parsed = parse_candidates_response(&response.content);
                 let parse_error = parsed.as_ref().err().map(ToString::to_string);
-                let guard = write_guard(lock);
                 store.record_mining_message(CreateMiningMessageInput {
                     run_id: run.id,
                     round_no: round.round_no,
@@ -979,7 +962,6 @@ impl<'a> MineOrchestrator<'a> {
                     completion_tokens: Some(response.usage.completion_tokens),
                     llm_ms: Some(round.timing.llm_ms),
                 })?;
-                drop(guard);
                 next_seq += 1;
                 let candidates = match parsed {
                     Ok(candidates) => {
@@ -1009,7 +991,7 @@ impl<'a> MineOrchestrator<'a> {
                             return Err(error);
                         }
                         run.rounds_completed = round.round_no;
-                        save_run(store, &run, usage, lock)?;
+                        save_run(store, &run, usage)?;
                         if let Some(callback) = on_round.as_deref_mut() {
                             callback(&round);
                         }
@@ -1167,7 +1149,7 @@ impl<'a> MineOrchestrator<'a> {
                 next_seq += 1;
                 messages.push(ChatMessage::user(followup));
                 run.rounds_completed = round.round_no;
-                save_run(store, &run, usage, lock)?;
+                save_run(store, &run, usage)?;
                 round.timing.total_ms = elapsed_ms(round_start);
                 std::mem::take(&mut session.perf)
                     .finish(&mut round.timing, session.backend.telemetry());
@@ -1189,7 +1171,7 @@ impl<'a> MineOrchestrator<'a> {
             Ok(_) => MiningRunStatus::Completed,
             Err(_) => MiningRunStatus::Failed,
         };
-        let saved = save_run(store, &run, usage, lock);
+        let saved = save_run(store, &run, usage);
         let stop_reason = result?.into();
         saved?;
         Ok(MineRunSummary {
@@ -1219,7 +1201,6 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Result<AttemptOutcome, LlmError>
     + use<'a, 'c> {
         let store = self.factor_store;
-        let lock = self.write_lock;
         move |outcome, factor_id, hashes: AttemptHashes<'_>, detail, feedback| {
             let (expr_hash, canonical_hash) = hashes.unzip();
             let name = candidate
@@ -1240,7 +1221,6 @@ impl<'a> MineOrchestrator<'a> {
             if let Some(probe) = &probe_audit {
                 diagnostic["window_probe"] = json!(probe);
             }
-            let _guard = write_guard(lock);
             store.record_mining_attempt(CreateMiningAttemptInput {
                 run_id: position.0,
                 round_no: position.1,
@@ -1375,14 +1355,13 @@ impl<'a> MineOrchestrator<'a> {
         let dedup_start = Instant::now();
         let index = session.index.clone();
         let mut seen = session.seen_epoch;
-        let (guard, mut state) = loop {
-            let guard = write_guard(self.write_lock);
+        let mut state = loop {
             let state = index.lock().unwrap_or_else(|e| e.into_inner());
             let Some(fp) = &fingerprint else {
-                break (guard, state);
+                break state;
             };
             if state.epoch == seen {
-                break (guard, state);
+                break state;
             }
             let delta = state
                 .since(seen)
@@ -1390,11 +1369,10 @@ impl<'a> MineOrchestrator<'a> {
                 .cloned()
                 .collect::<Vec<_>>();
             if delta.is_empty() {
-                break (guard, state);
+                break state;
             }
             seen = state.epoch;
             drop(state);
-            drop(guard);
             let spec = DedupCandidateSpec {
                 candidate_pos: position.2,
                 expr_toml: expr_toml.clone(),
@@ -1480,7 +1458,6 @@ impl<'a> MineOrchestrator<'a> {
                     expr_hash,
                 }) => {
                     drop(state);
-                    drop(guard);
                     let existing = store
                         .get_factor_in_study(Some(session.study_id), &existing_id.to_string())?;
                     return audit_rejection(RejectedCandidate::duplicate(
@@ -1591,7 +1568,6 @@ impl<'a> MineOrchestrator<'a> {
         };
         session.hashes.insert(key.to_owned(), (factor_id, status));
         drop(state);
-        drop(guard);
         audit(
             outcome,
             factor_id,
@@ -1926,14 +1902,12 @@ impl MiningSession<'_> {
             {
                 return Err(LlmError::Parse("invalid fingerprint response".into()));
             }
-            let guard = write_guard(self.write_lock);
             store.upsert_fingerprints(
                 &computed
                     .iter()
                     .map(|(id, fp)| (*id, fp))
                     .collect::<Vec<_>>(),
             )?;
-            drop(guard);
             self.perf.dedup.fingerprints_computed += computed.len();
             for (id, fp) in computed {
                 cached.insert(id, Arc::new(PreparedFingerprint::new(fp)));
@@ -1956,7 +1930,6 @@ impl MiningSession<'_> {
     }
     fn sync_history(&mut self, store: &FactorStore) -> Result<(), LlmError> {
         let records = {
-            let _guard = write_guard(self.write_lock);
             let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
             let records = store.list_accepted_expressions_in_study(self.study_id)?;
             self.invalidated.extend(state.sync(&records));
@@ -2324,13 +2297,7 @@ impl MiningSession<'_> {
     }
 }
 
-fn save_run(
-    store: &FactorStore,
-    run: &MiningRunRecord,
-    usage: TokenUsage,
-    lock: Option<&Mutex<()>>,
-) -> Result<(), LlmError> {
-    let _guard = write_guard(lock);
+fn save_run(store: &FactorStore, run: &MiningRunRecord, usage: TokenUsage) -> Result<(), LlmError> {
     store
         .update_mining_run(UpdateMiningRunInput {
             run_id: run.id,

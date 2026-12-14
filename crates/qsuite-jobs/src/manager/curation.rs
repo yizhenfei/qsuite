@@ -1,4 +1,4 @@
-use super::{Arc, FactorStore, JobManager, JobsError, Result, SqliteConfig, watch};
+use super::{Arc, JobManager, JobsError, Result, watch};
 use crate::cluster::{ClusterComputeBackend, WorkloadId};
 use qsuite_factor_store::{
     CurateOptions, CurationRunMode, CurationRunRecord, StudySeedOptions, StudySeedReport,
@@ -39,12 +39,6 @@ impl JobManager {
             let mut data = self.inner.engine.new_session().into();
             KernelSession::with_local_cache(&mut data, self.pool(), |session| run(session))
         }
-    }
-    pub(super) fn factor_store(&self) -> FactorStore {
-        FactorStore::with_config(
-            self.layout().db_path(),
-            &SqliteConfig::from(&self.inner.cfg.storage),
-        )
     }
 
     pub async fn trigger_curation(

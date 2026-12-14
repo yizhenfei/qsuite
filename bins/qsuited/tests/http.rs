@@ -2089,6 +2089,79 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
 }
 
 #[tokio::test]
+async fn advancing_past_the_final_segment_keeps_mining_queued() {
+    let (_dir, _manager, router) = study_fixture();
+    let study = api(
+        &router,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name":"single","universe":"000905.SH","neutralize":"sector","set_default":true,
+            "segments":[{"name":"训练","start_date":"2020-01-02","end_date":"2025-01-02"}],
+            "phases":[{"phase_kind":"factor_mining","segment_seq":1}]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let job = submit(&router).await;
+    let error = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{}/advance", study["id"]),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(
+        error["error"]["message"],
+        "already at final segment; mark study completed instead"
+    );
+    let queued = get(&router, &format!("/api/jobs/{job}")).await;
+    assert_eq!(queued["study_id"], study["id"]);
+    assert_eq!(queued["status"], "queued");
+    assert!(queued["stop_reason"].is_null());
+}
+
+#[tokio::test]
+async fn failed_job_cancellation_rolls_back_study_transitions() {
+    let (_dir, manager, router) = study_fixture();
+    let id = create_study(&router, "rollback").await;
+    let url = format!("/api/studies/{id}");
+    let job = submit(&router).await;
+    manager
+        .db_pool()
+        .with_writer(|db| {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER reject_cancel BEFORE UPDATE OF stop_reason ON jobs
+                 WHEN NEW.stop_reason='user_stopped'
+                 BEGIN SELECT RAISE(ABORT, 'cancellation failed'); END;",
+            )
+        })
+        .unwrap();
+    for (method, path, body) in [
+        (Method::POST, format!("{url}/advance"), None),
+        (Method::PUT, url.clone(), Some(json!({"status":"voided"}))),
+    ] {
+        api(
+            &router,
+            method,
+            &path,
+            body,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        let detail = get(&router, &url).await;
+        assert_eq!(detail["study"]["status"], "active");
+        assert_eq!(detail["study"]["current_segment_seq"], 1);
+        assert_eq!(
+            get(&router, &format!("/api/jobs/{job}")).await["status"],
+            "queued"
+        );
+    }
+}
+
+#[tokio::test]
 async fn voiding_study_cancels_its_jobs() {
     let (_dir, _manager, router) = study_fixture();
     create_study(&router, "甲").await;

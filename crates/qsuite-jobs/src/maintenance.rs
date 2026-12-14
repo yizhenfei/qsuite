@@ -208,11 +208,12 @@ impl StorageMaintenanceWorker {
         let path = self.manager.layout().db_path();
         let checkpoint = (|| -> Result<_> {
             fs::metadata(&path)?;
-            let connection = sqlite::open_read_write(&path, &SqliteConfig::from(&self.settings))?;
-            if let Err(error) = sqlite::optimize(&connection) {
-                tracing::warn!(%error, "SQLite optimize failed");
-            }
-            Ok(sqlite::wal_checkpoint_truncate(&connection)?)
+            self.manager.db_pool().with_writer(|connection| {
+                if let Err(error) = sqlite::optimize(connection) {
+                    tracing::warn!(%error, "SQLite optimize failed");
+                }
+                Ok(sqlite::wal_checkpoint_truncate(connection)?)
+            })
         })();
 
         let failure = match checkpoint {

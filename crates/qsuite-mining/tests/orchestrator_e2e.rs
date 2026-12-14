@@ -3,6 +3,7 @@ use qsuite_eval::{DedupPanelCache, EvalContext, FingerprintConfig};
 use qsuite_factor::{FactorSpec, check_factor};
 use qsuite_factor_store::*;
 use qsuite_mining::*;
+use qsuite_storage::sqlite::{SqliteConfig, SqlitePool};
 use qsuite_store::DataStore;
 use serde_json::{Value, json};
 use std::{
@@ -33,6 +34,12 @@ impl Drop for Temp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn pooled_store(path: PathBuf) -> FactorStore {
+    let pool = SqlitePool::open_with_init(path, &SqliteConfig::default(), 4, migrate_factor_schema)
+        .unwrap();
+    FactorStore::from_pool(pool)
 }
 
 fn calendar_start() -> TradeDate {
@@ -1048,9 +1055,8 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
     let original = "[params]\nwin = 1\n[steps]\noutput = '-ts_ret(close, win)'";
     let shared = Arc::new(qsuite_data_engine::SharedDataEngine::new(data));
     let pool = qsuite_eval::ComputePool::new(2);
-    let write_lock = std::sync::Mutex::new(());
     for enabled in [true, false] {
-        let store = FactorStore::new(tmp.0.join(format!("probe-{enabled}.db")));
+        let store = pooled_store(tmp.0.join(format!("probe-{enabled}.db")));
         seed_study(&store, "default");
         let raw = format!("{CONFIG}\n[window_probe]\nenabled = {enabled}\ngrid = [3, 1, 2, 2]\n")
             .replace("auto_flip_sign = false", "auto_flip_sign = true")
@@ -1062,8 +1068,7 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
             raw,
             Arc::new(AtomicBool::new(false)),
         )
-        .with_compute_pool(&pool)
-        .with_store_write_lock(&write_lock);
+        .with_compute_pool(&pool);
         let provider = MockProvider::new([
             json!({"candidates":[candidate(original,&[])]}),
             json!({"candidates":[]}),
@@ -1921,10 +1926,9 @@ fn concurrent_epoch_advance_catches_cross_worker_correlated_factor() {
     }
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::new(tmp.0.join("epoch.db"));
+    let store = pooled_store(tmp.0.join("epoch.db"));
     let study = seed_study(&store, "default");
     let index = Arc::new(FingerprintIndex::default());
-    let lock = std::sync::Mutex::new(());
     let checks = Arc::new(AtomicUsize::new(0));
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let miner = || {
@@ -1936,7 +1940,6 @@ fn concurrent_epoch_advance_catches_cross_worker_correlated_factor() {
             Arc::new(AtomicBool::new(false)),
         )
         .with_fingerprint_index(index.clone())
-        .with_store_write_lock(&lock)
     };
     let provider = |s: &str| MockProvider::new([json!({"candidates":[candidate(&expr(s),&[])]})]);
     let peer = || {
