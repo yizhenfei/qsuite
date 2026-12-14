@@ -27,8 +27,8 @@ services:
     environment:
       RUST_LOG: info
     ports:
-      # 公网 Web 控制台与管理 API（若宿主机前置 Caddy/Nginx 反代，可改为 "127.0.0.1:7878:7878"）
-      - "0.0.0.0:7878:7878"
+      # 公网 Web 控制台与管理 API（若宿主机前置 Caddy/Nginx 反代，在 .env 中加 QSUITE_HTTP_BIND=127.0.0.1）
+      - "${QSUITE_HTTP_BIND:-0.0.0.0}:7878:7878"
       # 内网 Worker WebSocket RPC + CAS 行情分发端口：仅绑定主节点 VPC 私网网卡，与公网物理隔离
       - "${MASTER_PRIVATE_IP}:7879:7879"
     volumes:
