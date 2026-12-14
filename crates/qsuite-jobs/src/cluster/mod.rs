@@ -82,7 +82,29 @@ impl Node {
         (self.hello.compute_threads.saturating_mul(100) / (self.pending.len() + 1)).max(1)
     }
 }
+#[derive(Default)]
+struct JobWorkers {
+    batch: u64,
+    ids: Vec<u64>,
+}
+
+pub(crate) struct WaveWorkers<'a> {
+    cluster: &'a WorkerCluster,
+    job: i64,
+}
+
+impl Drop for WaveWorkers<'_> {
+    fn drop(&mut self) {
+        self.cluster
+            .last_job_workers
+            .lock()
+            .unwrap()
+            .remove(&self.job);
+    }
+}
+
 pub(crate) struct WorkerCluster {
+    last_job_workers: Mutex<HashMap<i64, JobWorkers>>,
     nodes: Mutex<BTreeMap<u64, Node>>,
     seq: AtomicU64,
     limit: AtomicUsize,
@@ -122,6 +144,7 @@ impl WorkerCluster {
         });
         Ok(Arc::new(Self {
             nodes: Mutex::default(),
+            last_job_workers: Mutex::default(),
             seq: AtomicU64::new(1),
             limit: AtomicUsize::new(limit),
             wake,
@@ -179,25 +202,73 @@ impl WorkerCluster {
         self.local_limit()
             .saturating_add(Self::remote_capacity(&self.nodes.lock().unwrap()))
     }
+    pub(crate) fn track_wave(&self, job: i64) -> WaveWorkers<'_> {
+        self.last_job_workers
+            .lock()
+            .unwrap()
+            .insert(job, JobWorkers::default());
+        WaveWorkers { cluster: self, job }
+    }
+
+    pub(crate) fn active_workers(&self, job: i64) -> Vec<String> {
+        let nodes = self.nodes.lock().unwrap();
+        let mut names: Vec<_> = nodes
+            .values()
+            .filter(|node| node.pending.values().any(|p| p.job == job))
+            .map(|node| node.hello.name.clone())
+            .collect();
+        if names.is_empty()
+            && let Some(last) = self.last_job_workers.lock().unwrap().get(&job)
+        {
+            names.extend(
+                last.ids
+                    .iter()
+                    .filter_map(|id| nodes.get(id))
+                    .map(|node| node.hello.name.clone()),
+            );
+        }
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     pub(crate) fn snapshot(&self) -> ClusterStatusSnapshot {
         let nodes = self.nodes.lock().unwrap();
-        let workers = nodes
+        let mut workers: BTreeMap<_, _> = nodes
             .iter()
-            .map(|(&id, n)| WorkerNodeSnapshot {
-                worker_id: id,
-                hello: n.hello.clone(),
-                peer_addr: n.peer,
-                connected_at: n.connected_at,
-                state: n.state,
-                active_batches: n.pending.len(),
-                telemetry: n.telemetry.clone(),
-                active_jobs: n.pending.values().map(|p| p.job).collect(),
+            .map(|(&id, n)| {
+                (
+                    id,
+                    WorkerNodeSnapshot {
+                        worker_id: id,
+                        hello: n.hello.clone(),
+                        peer_addr: n.peer,
+                        connected_at: n.connected_at,
+                        state: n.state,
+                        active_batches: n.pending.len(),
+                        telemetry: n.telemetry.clone(),
+                        active_jobs: n.pending.values().map(|p| p.job).collect(),
+                    },
+                )
             })
             .collect();
+        let in_flight: HashSet<_> = workers
+            .values()
+            .flat_map(|w| w.active_jobs.iter().copied())
+            .collect();
+        for (&job, last) in self.last_job_workers.lock().unwrap().iter() {
+            if !in_flight.contains(&job) {
+                for id in &last.ids {
+                    if let Some(worker) = workers.get_mut(id) {
+                        worker.active_jobs.insert(job);
+                    }
+                }
+            }
+        }
         let remote_capacity = Self::remote_capacity(&nodes);
         let local_max_concurrent_jobs = self.local_limit();
         ClusterStatusSnapshot {
-            workers,
+            workers: workers.into_values().collect(),
             remote_capacity,
             local_max_concurrent_jobs,
             cluster_max_concurrent_jobs: local_max_concurrent_jobs.saturating_add(remote_capacity),

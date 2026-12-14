@@ -1823,6 +1823,7 @@ dependencies = [
  "qsuite-pricing",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-worker-proto",
  "rpassword",
  "rusqlite",
  "serde",

@@ -4,7 +4,7 @@ import type {
   FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
+  MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput, WorkerNode,
   StudySeedInput, StudySeedReport, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
@@ -74,6 +74,7 @@ export const api = {
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
   logout: () => write<{ authenticated: false }>('/auth/logout', 'POST'),
   status: (signal?: AbortSignal) => request<ServiceStatus>('/status', { signal }),
+  workers: (signal?: AbortSignal) => request<WorkerNode[]>('/workers', { signal }),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
   studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
     request<StudyPage>(`/studies${queryString(params)}`, { signal }),

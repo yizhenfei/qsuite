@@ -107,6 +107,10 @@ pub struct ServiceStatus {
     pub uptime_secs: u64,
     pub job_counts: BTreeMap<JobStatus, u64>,
     pub max_concurrent_jobs: usize,
+    pub local_max_concurrent_jobs: usize,
+    pub cluster_max_concurrent_jobs: usize,
+    pub online_remote_workers: usize,
+    pub total_compute_threads: usize,
     pub running_jobs: u64,
     pub pending_maintenance_events: u64,
     pub qworker_available: bool,
@@ -391,12 +395,7 @@ impl JobManager {
         self.inner.cluster.snapshot()
     }
     pub fn active_workers(&self, job_id: i64) -> Vec<String> {
-        self.cluster_status()
-            .workers
-            .into_iter()
-            .filter(|w| w.active_jobs.contains(&job_id))
-            .map(|w| w.hello.name)
-            .collect()
+        self.inner.cluster.active_workers(job_id)
     }
     pub fn max_concurrent_jobs(&self) -> usize {
         self.inner
@@ -488,14 +487,32 @@ impl JobManager {
             .read()
             .expect("site settings lock")
             .clone();
+        let cluster = self.cluster_status();
+        let active = cluster
+            .workers
+            .iter()
+            .filter(|w| w.state == crate::WorkerState::Active);
+        let online_remote_workers = active
+            .clone()
+            .filter(|w| w.hello.kind == qsuite_worker_proto::WorkerKind::Remote)
+            .count();
+        let total_compute_threads = active.fold(0usize, |total, w| {
+            total.saturating_add(w.hello.compute_threads)
+        });
         Ok(ServiceStatus {
             version: env!("CARGO_PKG_VERSION"),
             uptime_secs: self.inner.started.elapsed().as_secs(),
             running_jobs: job_counts[&JobStatus::Running],
             job_counts,
-            max_concurrent_jobs: runtime.max_concurrent_jobs,
+            max_concurrent_jobs: cluster.cluster_max_concurrent_jobs,
+            local_max_concurrent_jobs: cluster.local_max_concurrent_jobs,
+            cluster_max_concurrent_jobs: cluster.cluster_max_concurrent_jobs,
+            online_remote_workers,
+            total_compute_threads,
             pending_maintenance_events: self.store().pending_count()?,
-            qworker_available: executable_available(&self.inner.cfg.qworker_bin),
+            qworker_available: (cluster.local_max_concurrent_jobs == 0
+                && online_remote_workers > 0)
+                || executable_available(&self.inner.cfg.qworker_bin),
             usd_to_cny: runtime.usd_to_cny,
         })
     }

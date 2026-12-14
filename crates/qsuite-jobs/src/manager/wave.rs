@@ -51,6 +51,7 @@ impl JobManager {
     ) -> Result<WaveExit> {
         let start = Instant::now();
         let id = job.id;
+        let _workers = self.inner.cluster.track_wave(id);
         let control = Arc::new(Control::default());
         let _guard = CancelOnDrop(control.clone());
         self.blocking(move |m| m.store().set_pid(id, Some(std::process::id())))

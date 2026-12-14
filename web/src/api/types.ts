@@ -225,11 +225,36 @@ export interface StorageStatus {
   active_alerts?: JsonValue[];
 }
 
+export interface WorkerNode {
+  worker_id: number;
+  name: string;
+  kind: 'local' | 'remote';
+  peer_addr: string;
+  connected_at: string;
+  state: 'active' | 'draining';
+  cpu_cores: number;
+  compute_threads: number;
+  total_memory_mb: number;
+  active_batches: number;
+  active_jobs: number[];
+  field_cache_used_mb: number;
+  field_cache_limit_mb: number;
+  dedup_cache_used_mb: number;
+  dedup_cache_limit_mb: number;
+  cas_disk_used_mb: number;
+  cas_disk_limit_mb: number;
+  warm_scopes_count: number;
+}
+
 export interface ServiceStatus {
   version: string;
   uptime_secs: number;
   job_counts: Record<JobStatus, number>;
   max_concurrent_jobs: number;
+  local_max_concurrent_jobs: number;
+  cluster_max_concurrent_jobs: number;
+  online_remote_workers: number;
+  total_compute_threads: number;
   running_jobs: number;
   pending_maintenance_events: number;
   qworker_available: boolean;
@@ -256,6 +281,7 @@ export interface SubmitJobInput {
 }
 
 export interface Job extends CostPolicy {
+  active_workers?: string[];
   study_id?: number | null;
   id: number;
   model_id: number;

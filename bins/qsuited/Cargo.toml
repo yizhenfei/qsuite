@@ -18,6 +18,7 @@ chrono.workspace = true
 qsuite-backtest-store.workspace = true
 qsuite-factor-store.workspace = true
 qsuite-jobs.workspace = true
+qsuite-worker-proto.workspace = true
 qsuite-pricing.workspace = true
 qsuite-storage = { workspace = true, features = ["sqlite"] }
 qsuite-store.workspace = true

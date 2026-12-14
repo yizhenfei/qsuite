@@ -280,6 +280,7 @@ async fn remote_fanout_cas_and_capacity() {
         m.read_logs(id, 0, 64000).await.unwrap().content
     );
     assert_eq!(job.total_generated, 4);
+    assert!(m.active_workers(id).is_empty());
     let metrics = m.store().metrics(id, None, None, 10, 0).unwrap();
     assert_eq!(
         (

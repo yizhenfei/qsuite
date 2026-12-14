@@ -42,6 +42,7 @@ impl WorkerCluster {
         self: &Arc<Self>,
         id: u64,
         job: i64,
+        batch: u64,
         payload: &ComputeRequest,
         manifest_id: &Option<String>,
     ) -> Result<Option<ComputeResponse>, LlmError> {
@@ -88,6 +89,15 @@ impl WorkerCluster {
                         .unwrap()
                         .pending
                         .insert(req_id, Pending { job, reply });
+                    if let Some(last) = self.last_job_workers.lock().unwrap().get_mut(&job) {
+                        if last.batch != batch {
+                            last.batch = batch;
+                            last.ids.clear();
+                        }
+                        if !last.ids.contains(&id) {
+                            last.ids.push(id);
+                        }
+                    }
                     break;
                 }
             }
@@ -110,6 +120,7 @@ impl WorkerCluster {
 struct Dispatch {
     cluster: Arc<WorkerCluster>,
     job: i64,
+    batch: u64,
     manifest: Option<String>,
     scope: String,
     affinity: Option<u64>,
@@ -131,7 +142,7 @@ impl Dispatch {
             }) {
                 if let Some(out) = self
                     .cluster
-                    .request(id, self.job, &req, &self.manifest)
+                    .request(id, self.job, self.batch, &req, &self.manifest)
                     .await?
                 {
                     return Ok((id, out));
@@ -164,6 +175,7 @@ impl ClusterComputeBackend {
             dispatch: Dispatch {
                 cluster,
                 job,
+                batch: 0,
                 manifest: None,
                 scope: String::new(),
                 affinity: None,
@@ -200,7 +212,13 @@ impl ClusterComputeBackend {
             let d = self.dispatch.clone();
             tasks.spawn(async move {
                 d.cluster
-                    .request(id, d.job, &ComputeRequest::FinalizeRound(req), &d.manifest)
+                    .request(
+                        id,
+                        d.job,
+                        d.batch,
+                        &ComputeRequest::FinalizeRound(req),
+                        &d.manifest,
+                    )
                     .await
             });
         }
@@ -212,6 +230,7 @@ impl ClusterComputeBackend {
         Ok(ComputeResponse::RoundFinalized)
     }
     async fn compute(&mut self, req: ComputeRequest) -> Result<ComputeResponse, LlmError> {
+        self.dispatch.batch = self.dispatch.cluster.next_id();
         if let ComputeRequest::FinalizeRound(batch) = req {
             return self.finalize(batch).await;
         }

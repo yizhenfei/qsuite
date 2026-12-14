@@ -23,6 +23,9 @@ use tokio::{
 };
 use tower::ServiceExt as _;
 
+#[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
+mod mining;
+
 fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
     let configuration = dir.path().join("qsuited.toml");
@@ -656,6 +659,143 @@ async fn submit(router: &Router) -> i64 {
     assert_eq!(job["status"], "queued");
     assert_eq!(job["total_cost"], "0");
     job["id"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn site_settings_allow_control_plane_only() {
+    let (_dir, _manager, router) = fixture(None);
+    let uri = "/api/settings/site";
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"max_concurrent_jobs":0})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["local_max_concurrent_jobs"], 0);
+    assert_eq!(status["cluster_max_concurrent_jobs"], 0);
+    assert_eq!(status["total_compute_threads"], 0);
+    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"max_concurrent_jobs":65})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+}
+
+#[tokio::test]
+async fn remote_worker_serves_job_between_model_requests() {
+    let server = mining::Server::new(0).await;
+    let layout = config::resolve(Some(server.path.clone())).unwrap();
+    mining::seed_study(&FactorStore::new(layout.db_path()), "default");
+    let mut cfg = JobsConfig::new(layout);
+    cfg.max_concurrent_jobs = 0;
+    cfg.qworker_bin = server.dir.path().join("missing-local-worker");
+    cfg.worker_server = Some(config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        ..Default::default()
+    });
+    let manager = JobManager::new(cfg).unwrap();
+    let mut provider = manager.store().get_provider("deepseek").unwrap().input;
+    provider.endpoint.clone_from(&server.endpoint);
+    manager
+        .store()
+        .update_provider("deepseek", &provider)
+        .unwrap();
+    let router = build_router(manager.clone(), server.dir.path().join("web"));
+    assert_eq!(
+        get(&router, "/api/status").await["qworker_available"],
+        false
+    );
+    let (shutdown, rx) = watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(rx).await }
+    });
+    let addr = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(addr) = manager.cluster_status().worker_server_addr {
+                break addr;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let path = server.dir.path().join("remote.toml");
+    fs::write(&path, format!("[node]\nmaster='{addr}'\nname='spot'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=2\n",server.dir.path().join("cache").display())).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let target = exe
+        .ancestors()
+        .find(|p| p.ends_with("deps") || p.ends_with("build"))
+        .unwrap()
+        .parent()
+        .unwrap();
+    let mut worker = tokio::process::Command::new(target.join("qworker"))
+        .arg("--config")
+        .arg(path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let job = api(&router, Method::POST, "/api/jobs", Some(json!({
+        "model_id":1,
+        "config_toml": mining::CONFIG.replace("[eval]", "[eval]\nend_date = ''").replace("reasoning_effort = \"medium\"", ""),
+        "cost_policy":{"max_cost_per_factor":"1","window_secs":3600}
+    })), StatusCode::CREATED).await;
+    let id = job["id"].as_i64().unwrap();
+    assert_eq!(job["active_workers"], json!([]));
+    mining::respond(server.request().await.0, &["to_raw_number(volume)"]).await;
+    let (_waiting, _) = server.request().await;
+    let workers = get(&router, "/api/workers").await;
+    assert_eq!(workers.as_array().unwrap().len(), 1);
+    let node = &workers[0];
+    assert_eq!(node["kind"], "remote");
+    assert_eq!(node["state"], "active");
+    assert_eq!(node["compute_threads"], 2);
+    assert!(node["cpu_cores"].as_u64().unwrap() > 0);
+    assert_eq!(node["active_batches"], 0);
+    assert_eq!(node["active_jobs"], json!([id]));
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["online_remote_workers"], 1);
+    assert_eq!(status["cluster_max_concurrent_jobs"], 1);
+    assert_eq!(status["max_concurrent_jobs"], 1);
+    assert_eq!(status["total_compute_threads"], 2);
+    assert_eq!(status["qworker_available"], true);
+    let detail = format!("/api/jobs/{id}");
+    assert_eq!(
+        get(&router, "/api/jobs").await[0]["active_workers"],
+        json!(["spot"])
+    );
+    assert_eq!(
+        get(&router, &detail).await["active_workers"],
+        json!(["spot"])
+    );
+    worker.kill().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !manager.cluster_status().workers.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let job = get(&router, &detail).await;
+    assert_eq!(job["status"], "running");
+    assert_eq!(job["active_workers"], json!([]));
+    manager.cancel_job(id).unwrap();
+    shutdown.send_replace(true);
+    timeout(Duration::from_secs(10), scheduler)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
