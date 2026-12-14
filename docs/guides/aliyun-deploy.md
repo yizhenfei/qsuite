@@ -1,398 +1,299 @@
-# 阿里云 ECS 部署与 Mac 协同开发指南
+# 阿里云 ECS 容器化部署、弹性 Spot 算力集群与 Mac 协同指南
 
-本文档整理 QSuite 将生产常驻服务（`qsuited`）迁移至阿里云 Linux（x86_64）主机、同时继续在本地 Mac 进行日常开发的完整部署方案、磁盘规划与发布流程。
+本文档整理 QSuite 在阿里云 Linux（`x86_64`）环境下采用**「轻量常驻主节点（`qsuited` + 自建私网 `registry:2`） + 按需弹性抢占式（Spot）无状态算力集群（`qworker`） + 本地 Mac 日常开发」**的完整部署拓扑、磁盘规划、自动化发版、存量迁移与运维速查方案。
 
-## 1. 整体架构与目录规划
+---
 
-### 1.1 职责分工
+## 1. 整体架构与机型规划
 
-- **阿里云主机（生产常驻）**：运行 `qsuited` 后台调度与 Web 控制台、执行高 CPU/内存消耗的 `qfactor mine` / `qfactor eval` / `qdata` / `qbacktest` 任务、保存主数据库与历史行情、对外提供带内置 `[auth]` 鉴权的公网访问。
-- **本机 Mac（日常开发）**：编写代码、运行离线单测与本地隔离沙盒调试（`scripts/init-dev-home.sh`），完成后合并至 `main` 并触发一键远程发布。
+### 1.1 职责分工与推荐机型
 
-### 1.2 磁盘与目录布局（40G 系统盘 + 100G 数据盘）
+将有状态控制面与重计算彻底解耦、并将编译构建完全移至 GitHub Actions 后，云端成本结构大幅优化：
 
-为避免 Rust 编译缓存（`target/` 与 Cargo 缓存）和持续增长的行情/备份撑爆 40G 系统盘，将 100G 云盘统一挂载至 **`/data`**，所有大文件全部落在数据盘上：
+| 节点角色 | 运行组件 | 推荐阿里云规格 | 网络与磁盘建议 |
+| --- | --- | --- | --- |
+| **常驻主节点**（包年包月，7×24 在线） | `qsuited` 容器 + 私网 `registry:2` 容器（日常常驻内存 `< 1 GB`） | **`2 核 8 GB`** 或 **`4 核 8 GB`**（极限纯控制面可降至 `2 核 4 GB` + Swap；选常规 `u1` / `g7` / `g8i` 等自带千兆内网机型，避开 `t5`/`t6` 突发实例） | 分配公网 IP（放行 `22` 与 `7878`；前置 HTTPS 反代后改放行 `80`/`443`）；`40G` 系统盘 + `100G` `/data` 数据盘 |
+| **弹性算力机**（抢占式 Spot，随开随毁 `1~N` 台） | 无状态 `qworker` 容器（内置本地磁盘 CAS 行情按需缓存，零业务密钥） | **`1 : 2` 计算型 `x86_64`** 甜点规格：**`16 核 32 GB`**（如 `ecs.c8a.4xlarge` / `c8i.4xlarge`）或 **`32 核 64 GB`**（`.8xlarge`）；**严禁选 ARM64（如 `c8y`）** | **不分配公网 IP（`0 Mbps`）**，仅与主节点处于同一地域同一 VPC 私网；**仅保留最小 `40G` 系统盘**（不买数据盘） |
+| **本机 Mac**（日常开发） | 原生 Cargo 工具链 + `scripts/init-dev-home.sh` 隔离沙盒 | Apple Silicon / Intel Mac | 无需运行 Docker；合并 `main` 并 `git push` 即可触发云端全自动构建更新 |
+
+### 1.2 主节点磁盘目录布局（防止 40G 系统盘爆满）
+
+主节点所有镜像层、容器运行时数据、私有仓库与 QSuite 持久化资产统一落在挂载于 **`/data`** 的 100G 数据盘上：
 
 ```text
 /data/
-├── app/                    # 发布产物（不占系统盘）
-│   ├── bin/                # 可执行文件：qsuited、qdata、qfactor、qbacktest
-│   └── web/dist/           # 前端静态资源
-├── qsuite/                 # QSuite 生产数据与配置根目录（paths.home_dir）
-│   ├── qsuited.toml        # 生产主配置（同时软链到 ~/.config/qsuite/qsuited.toml，CLI 免输 --config）
-│   ├── db/qsuite.db        # 主 SQLite 数据库
-│   ├── market/             # 不可变 Parquet 行情快照（含 manifest.json 与 patches/）
-│   ├── cache/              # qdata 数据源原始抓取缓存（增量同步必备，避免重抓多年历史数据）
-│   ├── artifacts/          # 长期产物（模型、策略、因子/回测导出）
-│   ├── jobs/               # 挖掘任务配置快照与历史日志
-│   ├── logs/               # 守护进程日志
-│   ├── backups/            # 每日/每周在线热备（daily/、weekly/）
-│   └── auth_session.key    # 自动生成的 Cookie 签名密钥（0600，重启不掉登录）
-├── src/
-│   ├── qsuite/             # Git 仓库（跟踪 main，仅用于发布编译）
-│   └── .qsuite-release-build/ # scripts/deploy-local.sh 使用的独立编译 worktree 与 target/
-├── cargo/                  # Cargo 依赖缓存（通过 CARGO_HOME=/data/cargo 指定）
-└── swapfile                # 可选：8G Swap 文件，防止大面板计算瞬间 OOM
+├── docker/                 # Docker 引擎 data-root (/etc/docker/daemon.json 重定向至此，保护 40G 系统盘)
+├── registry/               # 私网 registry:2 镜像仓库分层存储目录
+├── codex-home/             # 持久化 Codex CLI 登录态 (挂载至 qsuited 容器 /root/.codex，发版重建不掉线)
+└── qsuite/                 # QSuite 业务持久化数据根目录 (原样挂载至 qsuited 容器 /data/qsuite)
+    ├── .env                # 记录 MASTER_PRIVATE_IP=<主节点VPC私网IP>
+    ├── docker-compose.yml  # 由部署流同步自 deploy/docker-compose.master.yml
+    ├── qsuited.toml        # 0600 生产主配置
+    ├── db/qsuite.db        # 唯一 SQLite 数据库 (直接落宿主机 ext4 云盘，零 overlay2 损耗)
+    ├── market/             # 不可变 Parquet 行情快照 (供内网 CAS 流式分发及本机直读)
+    ├── cache/              # qdata 增量同步原始抓取缓存
+    ├── artifacts/          # 模型、策略与导出报表
+    ├── jobs/               # 挖掘任务配置快照与滚动日志
+    ├── backups/            # SQLite 每日/每周在线一致性热备
+    └── auth_session.key    # 自动生成的 Cookie 签名密钥
 ```
-
-40G 系统盘只保留操作系统与基础软件；整套 QSuite（程序、前端、配置、数据、源码与编译缓存）全部落在 `/data` 数据盘上，后续即使重装系统盘也只需重新挂载 `/data` 即可恢复。
 
 ---
 
-## 2. 阿里云主机首次初始化
+## 2. 主节点首次初始化（Debian / Ubuntu `x86_64`）
 
-### 2.1 挂载 100G 数据盘至 `/data`
+### 2.1 挂载 100G 数据盘至 `/data` 并安装 Docker
 
-先通过 `lsblk -f` 确认未格式化的 100G 云盘设备名（通常为 `/dev/vdb`，操作前请务必核对设备名）：
+确认未格式化的数据盘设备名（通常为 `/dev/vdb`，执行前先通过 `lsblk -f` 核对）：
 
 ```bash
-# 1. 仅限全新空盘执行格式化
+# 1. 仅限全新空盘执行格式化并挂载至 /data
 sudo mkfs.ext4 -F /dev/vdb
-
-# 2. 创建挂载点并挂载
 sudo mkdir -p /data
 sudo mount /dev/vdb /data
-
-# 3. 写入 /etc/fstab（使用 UUID + nofail，重启自动挂载且不阻塞开机）
 UUID=$(sudo blkid -s UUID -o value /dev/vdb)
 echo "UUID=${UUID} /data ext4 defaults,noatime,nofail 0 2" | sudo tee -a /etc/fstab
-sudo mount -a
 
-# 4. 初始化目录并授权给当前运行用户
-sudo mkdir -p /data/app/bin /data/app/web /data/qsuite /data/src /data/cargo
-sudo chown -R "$USER:$USER" /data/app /data/qsuite /data/src /data/cargo
-df -h /data
-```
-
-可选：在数据盘创建 8G Swap 兜底：
-
-```bash
-sudo fallocate -l 8G /data/swapfile
-sudo chmod 600 /data/swapfile
-sudo mkswap /data/swapfile
-sudo swapon /data/swapfile
+# 2. 可选：若主节点为 2C4G / 2C8G 小内存规格，创建 8G Swap 兜底盘后 qdata 同步峰值
+sudo fallocate -l 8G /data/swapfile && sudo chmod 600 /data/swapfile
+sudo mkswap /data/swapfile && sudo swapon /data/swapfile
 echo "/data/swapfile none swap sw,nofail 0 0" | sudo tee -a /etc/fstab
-```
 
-### 2.2 安装基础编译与运行环境（Debian）
+# 3. 创建持久化目录
+sudo mkdir -p /data/docker /data/registry /data/codex-home /data/qsuite
+sudo chown -R "$USER:$USER" /data/codex-home /data/qsuite
 
-```bash
-# 1. 系统编译工具与基础依赖
-sudo apt update
-sudo apt install -y build-essential pkg-config git curl rsync cmake ca-certificates
+# 4. 安装 Docker Engine 与 Compose 插件，并将 Docker data-root 指向 /data/docker
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl docker.io docker-compose-v2 python3
+sudo usermod -aG docker "$USER"
 
-# 2. 配置环境变量指向数据盘（写入 ~/.bashrc）
-cat <<'EOF' >> ~/.bashrc
-export CARGO_HOME=/data/cargo
-export QSUITE_BIN_DIR=/data/app/bin
-export QSUITE_WEB_DIR=/data/app/web/dist
-export PATH="/data/app/bin:$CARGO_HOME/bin:$PATH"
+sudo mkdir -p /etc/docker
+cat <<'EOF' | sudo tee /etc/docker/daemon.json
+{
+  "data-root": "/data/docker",
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" }
+}
 EOF
-source ~/.bashrc
-
-# 3. 安装 Rust stable 工具链（>= 1.89）
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-source "$CARGO_HOME/env"
-
-# 4. 安装 Node.js LTS（用于构建 web/ 控制台）
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt install -y nodejs
+sudo systemctl enable --now docker
+sudo systemctl restart docker
 ```
 
-> 若在云端使用 LightGBM 因子组合功能，需一并安装或编译 `lib_lightgbm.so`，并在 `prod.toml` 的 `[lightgbm].library_path` 中指定其路径。
+### 2.2 配置主节点 `.env`、`/data/qsuite/qsuited.toml` 与安全组
 
-### 2.3 拉取代码并完成首次编译安装
+1. **查看主节点 VPC 私网 IP**（如 `ip -4 addr show eth0`，假设为 `172.16.0.10`），写入 `/data/qsuite/.env`：
+   ```bash
+   echo "MASTER_PRIVATE_IP=172.16.0.10" > /data/qsuite/.env
+   ```
+2. **生成高熵 `worker_server.auth_token` 与管理员登录密码哈希**：
+   ```bash
+   python3 -c 'import secrets; print(secrets.token_hex(32))'
+   ```
+3. **编写 `/data/qsuite/qsuited.toml` 并收紧权限为 `0600`**：
+   ```toml
+   [server]
+   bind = "0.0.0.0:7878"
+   web_dir = "/app/web/dist"
+
+   [auth]
+   username = "admin"
+   password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+   session_ttl_days = 30
+   cookie_secure = "auto"
+   max_failed_attempts = 5
+   lockout_secs = 900
+   trust_proxy_headers = false
+
+   [paths]
+   home_dir = "/data/qsuite"
+   market_read_only = false
+
+   [binaries]
+   qworker = "/usr/local/bin/qworker"
+
+   [worker_server]
+   # 容器内监听 0.0.0.0:7879，由 docker-compose.yml 严格绑定至宿主机 ${MASTER_PRIVATE_IP}:7879
+   bind = "0.0.0.0:7879"
+   auth_token = "替换为上方生成的64位随机十六进制字符串"
+   heartbeat_interval_secs = 10
+   heartbeat_timeout_secs = 30
+
+   [worker]
+   # 本机按需兜底 Worker 缓存预算（若主节点降配为 2C4G 且在网页将本机并发设为 0，不会启动本机 Worker）
+   idle_timeout_secs = 300
+   field_cache_mb = 1024
+   dedup_panel_cache_mb = 1024
+
+   [lightgbm]
+   library_path = "/usr/local/lib/lib_lightgbm.so"
+
+   [llm.api_keys]
+   deepseek = "sk-..."
+
+   [tushare]
+   token = "..."
+
+   [scheduler]
+   cancel_grace_secs = 15
+   shutdown_grace_secs = 300
+   retry_backoff_secs = [30, 60, 120, 300, 600]
+   seed_defaults = true
+
+   [storage]
+   sqlite_busy_timeout_ms = 10000
+   sqlite_cache_size_kb = 65536
+   maintenance_hour_utc = 19
+   quick_check_interval_days = 7
+   backup_enabled = true
+   backup_keep_daily = 7
+   backup_keep_weekly = 4
+   job_log_max_bytes = 52428800
+   job_log_compress_after_days = 3
+   job_log_retain_days = 90
+   market_snapshots_keep = 5
+   disk_warn_free_bytes = 10737418240
+   disk_warn_free_percent = 15
+   ```
+   ```bash
+   chmod 600 /data/qsuite/qsuited.toml
+   ```
+4. **安全组规则核对**：
+   - **公网入方向**：仅放行 `TCP 22`（SSH）与 `TCP 7878`（Web 控制台；若后续启用宿主机 Caddy HTTPS 反代，关闭 `7878` 改放行 `80`/`443`）；
+   - **VPC 内网入方向**：同一安全组内默认互通；若算力机使用独立安全组，仅对 VPC 私网网段放行主节点的 **`TCP 5000`**（内网镜像拉取）与 **`TCP 7879`**（Worker RPC 与 CAS 行情拉取），**严禁将 `5000` 和 `7879` 暴露至 `0.0.0.0/0` 公网**。
+
+### 2.3 安装宿主机透明 CLI 转发脚本与登录 Codex CLI（可选）
+
+执行仓库内的 [deploy/install-host-clis.sh](../../deploy/install-host-clis.sh)（`sudo bash deploy/install-host-clis.sh`）后，平时 SSH 登录主节点可直接像裸机一样运行 `qdata`、`qfactor`、`qbacktest`、`qsuited storage check` 或 `qsuited auth hash-password`。
+
+如需接入 OpenAI Codex 套餐额度跑因子挖掘（仅需在主节点登录一次，远程算力机完全不接触 Codex 与任何模型密钥）：
 
 ```bash
-git clone <你的仓库地址> /data/src/qsuite
-cd /data/src/qsuite
-
-# 首次拉取 Cargo 依赖（后续 deploy-local.sh 默认离线编译，新增依赖前执行一次 cargo fetch 即可）
-cargo fetch
-
-# 编译并原子安装至 /data/app/bin 与 /data/app/web/dist（由 QSUITE_BIN_DIR / QSUITE_WEB_DIR 控制）
-scripts/deploy-local.sh
+docker exec -it qsuited codex login --device-auth
+docker exec -it qsuited codex login status
 ```
 
-### 2.4 生成生产配置 `/data/qsuite/qsuited.toml`
-
-云端专用于生产，不需要像 Mac 开发机那样改名避让，直接放在 `/data/qsuite/qsuited.toml` 并软链到默认查找路径 `~/.config/qsuite/qsuited.toml`——这样既保证配置随数据盘持久化，在云端运行 `qsuited` / `qdata` / `qfactor` / `qbacktest` 时也无需每次手打 `--config`。
-
-先使用内置命令生成登录密码哈希：
-
-```bash
-qsuited auth hash-password
-```
-
-参考以下模板写入 `/data/qsuite/qsuited.toml`，收紧权限并建立默认路径软链：
-
-```bash
-chmod 600 /data/qsuite/qsuited.toml
-mkdir -p ~/.config/qsuite
-ln -sfn /data/qsuite/qsuited.toml ~/.config/qsuite/qsuited.toml
-```
-
-```toml
-[server]
-# 当前使用公网 IP 直连；后续若前置 Caddy/Nginx 反代可改为 127.0.0.1:7878
-bind = "0.0.0.0:7878"
-web_dir = "/data/app/web/dist"
-
-[auth]
-username = "admin"
-# 替换为 `qsuited auth hash-password` 输出的 Argon2id 哈希
-password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
-session_ttl_days = 30
-cookie_secure = "auto"
-max_failed_attempts = 5
-lockout_secs = 900
-# 直连模式保持 false；后续前置 Caddy/Nginx 反代时再改为 true
-trust_proxy_headers = false
-
-[paths]
-home_dir = "/data/qsuite"
-market_read_only = false
-
-[binaries]
-qfactor = "/data/app/bin/qfactor"
-
-[factor]
-# 建议设为 vCPU 核数 - 1（如 8 核设 6 或 7），避免评测打满 CPU 时影响 Web 响应
-max_eval_concurrency = 6
-
-[llm.api_keys]
-deepseek = "sk-..."
-# bedrock = "ABSK..."
-
-[tushare]
-token = "..."
-
-[scheduler]
-cancel_grace_secs = 15
-retry_backoff_secs = [30, 60, 120, 300, 600]
-seed_defaults = true
-
-[storage]
-sqlite_busy_timeout_ms = 10000
-sqlite_cache_size_kb = 65536
-maintenance_hour_utc = 19
-quick_check_interval_days = 7
-backup_enabled = true
-backup_keep_daily = 7
-backup_keep_weekly = 4
-job_log_max_bytes = 52428800
-job_log_compress_after_days = 3
-job_log_retain_days = 90
-market_snapshots_keep = 5
-disk_warn_free_bytes = 10737418240
-disk_warn_free_percent = 15
-```
-
-### 2.5 接入 OpenAI Codex CLI 套餐额度（可选）
-
-如果希望在云端使用个人或团队 ChatGPT / Codex 套餐额度跑因子挖掘（前提是主机已具备访问 OpenAI / `chatgpt.com` 的出网环境），只需以运行 `qsuited` 的同一系统用户安装并登录官方 `codex` CLI：
-
-```bash
-# 1. 全局安装官方 Codex CLI（或将预编译二进制放到 /data/app/bin/codex）
-sudo npm install -g @openai/codex
-
-# 2. 使用设备码方式完成无头登录（终端会打印验证码与验证链接，在本地浏览器授权即可）
-codex login --device-auth
-
-# 3. 确认登录态就绪（期望输出 Logged in using ChatGPT 且退出码为 0）
-codex login status
-```
-
-登录完成后打开 Web 控制台 **「模型与定价」**：
-
-1. 系统已默认预置 **`OpenAI Codex`** 供应商（协议 `codex_cli`，CLI 路径默认为 `codex`；若安装在非标准路径，可点「编辑」填写绝对路径如 `/data/app/bin/codex`），凭据状态列会自动显示 **`CLI 已登录`**。
-2. 点击 **「手动新增模型」**，选择 `OpenAI Codex` 供应商，按当前套餐支持的模型标识（如 `gpt-5.5`、`gpt-6.2-sol`、`gpt-6.3-astra` 等，可通过 `codex debug models` 查看）填写 API 模型名与 `Reasoning Effort`（推荐配置 `low, medium, high`，日常挖掘选 `medium` 或 `low`），并按等价 API 参考价填写每百万 Tokens 影子单价——任务将直接复用现有的单因子边际成本熔断与跨模型性价比对比。
-3. **运行与保护机制**：
-   - `qsuited` 对 `codex_cli` 协议自动限制**最多同时运行 1 个挖掘任务**（其余 Codex 任务自动在队列中等候接力，不影响 DeepSeek / Kimi 等 HTTP API 任务并发），避免单账号并发触发限流；
-   - 一旦撞上套餐 5 小时滑窗或周配额上限（Usage limit / 429）或登录态过期，任务会立即停止并记录原因，不会在后台死循环重试；
-   - 每轮挖掘在隔离只读空目录运行，Wave 结束时自动执行 `codex delete --force <thread_id>` 清理会话文件，不会挤占 40G 系统盘空间。
+凭证直接持久化在宿主机 `/data/codex-home`，后续容器发版升级永久保留登录态。
 
 ---
 
-## 3. 本机存量数据迁移上云（可选）
+## 3. GitHub Actions 免翻墙容器化自动发布
 
-如需将 Mac 上现有的行情数据与因子库无缝迁入阿里云，按以下步骤操作（禁止直接拷贝正在写入的 WAL 数据库文件）：
-
-1. **在 Mac 上生成一致性热备**：
-   ```bash
-   qsuited storage backup --config ~/.config/qsuite/prod.toml
-   ```
-   在本地 `backups/daily/` 目录找到刚生成的最新 `.db` 备份文件。
-
-2. **通过 `rsync` 同步至阿里云 `/data/qsuite`**：
-   ```bash
-   # 确保云端 db/ 目录存在
-   ssh aliyun "mkdir -p /data/qsuite/db"
-
-   # 1) 同步数据库热备为云端主库（注意在 db/ 子目录下）
-   rsync -avz --progress /path/to/latest-backup.db aliyun:/data/qsuite/db/qsuite.db
-
-   # 2) 同步已发布的 Parquet 行情目录
-   rsync -avz --progress /path/to/local/market/ aliyun:/data/qsuite/market/
-
-   # 3) 强烈建议同步数据源原始缓存 cache/（否则云端首次跑 qdata sync/build 会重抓多年历史数据、消耗 Tushare 额度）
-   rsync -avz --progress /path/to/local/cache/ aliyun:/data/qsuite/cache/
-
-   # 4) 按需同步长期产物与历史任务日志（如果想在 Web 控制台继续看旧任务日志与已训练模型）
-   rsync -avz --progress /path/to/local/artifacts/ aliyun:/data/qsuite/artifacts/
-   rsync -avz --progress /path/to/local/jobs/ aliyun:/data/qsuite/jobs/
-   ```
-
-3. **在阿里云上执行完整性校验**：
-   ```bash
-   qsuited storage check
-   ```
-   确认数据库完整性、Schema 版本与 Parquet 校验和均通过后再启动服务。
-
----
-
-## 4. 常驻服务托管与公网访问
-
-### 4.1 `systemd` 托管 `qsuited`
-
-使用用户级 `systemd` 服务（与 `scripts/deploy-local.sh` 中的 `systemctl --user restart qsuited.service` 无缝衔接）：
-
-```bash
-# 允许当前用户在退出 SSH 后继续保持用户级 systemd 服务运行
-sudo loginctl enable-linger "$USER"
-
-mkdir -p ~/.config/systemd/user
-cat <<'EOF' > ~/.config/systemd/user/qsuited.service
-[Unit]
-Description=QSuite Daemon and Web Console
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/data/app/bin/qsuited --config /data/qsuite/qsuited.toml
-KillMode=mixed
-TimeoutStopSec=330
-Restart=always
-RestartSec=5
-Environment=RUST_LOG=info
-LimitNOFILE=65536
-
-[Install]
-WantedBy=default.target
-EOF
-
-systemctl --user daemon-reload
-systemctl --user enable --now qsuited.service
-systemctl --user status qsuited.service
-```
-
-验证本机探活：
-
-```bash
-curl -s http://127.0.0.1:7878/api/health
-# 期望返回: {"status":"ok"}
-```
-
-### 4.2 公网访问配置
-
-#### 当前方式：公网 IP 直接访问
-
-- 上述 `/data/qsuite/qsuited.toml` 已默认配置为 `bind = "0.0.0.0:7878"`、`trust_proxy_headers = false`、`cookie_secure = "auto"`；
-- 在阿里云控制台「安全组 → 入方向」放行 **TCP `7878`** 端口（以及 SSH `22` 端口；若常用固定网络，可顺手限制来源 IP 段进一步降低扫描噪音）；
-- 启动后直接通过浏览器访问 `http://<阿里云公网IP>:7878`，使用 `[auth]` 配置的用户名与密码登录即可。
-
-#### 后续升级（可选）：绑定已备案域名 + Caddy 自动 HTTPS
-
-若后续准备了已备案域名，想升级为 HTTPS 加密访问，只需三步切换：
-1. 将 `/data/qsuite/qsuited.toml` 中 `[server].bind` 改为 `"127.0.0.1:7878"`、`[auth].trust_proxy_headers` 改为 `true`，重启 `qsuited.service`；
-2. 安装 Caddy 并配置 `/etc/caddy/Caddyfile`：
-   ```caddyfile
-   qsuite.your-domain.com {
-       reverse_proxy 127.0.0.1:7878
-   }
-   ```
-   执行 `sudo systemctl reload caddy` 自动签发并续期 Let's Encrypt 证书；
-3. 在阿里云安全组关闭 `7878`，改为仅放行 `80`、`443`（与 `22`）。
-
----
-
-## 5. 开发与部署解耦：GitHub Actions 自动推送发布
-
-开发者与生产服务器完全解耦：开发机（Mac 或任意协作者环境）**只执行标准的 Git 流程**，无需持有服务器 SSH 权限；当 `main` 有新提交时，由 GitHub Actions（[.github/workflows/deploy.yml](../../.github/workflows/deploy.yml)）从海外 Runner 通过 SSH 直接把最新 `main` 推送至阿里云 `/data/src/qsuite`，并触发云端编译与平滑重启（完全不依赖阿里云直连 GitHub，编译依赖全走 `rsproxy.cn` 与 `npmmirror.com` 国内镜像）。
+配置仓库 `Settings → Secrets and variables → Actions` 中的 `DEPLOY_HOST`（主节点公网 IP）、`DEPLOY_USER`、`DEPLOY_SSH_KEY`（可选 `DEPLOY_COMPOSE_DIR`，默认 `/data/qsuite`）后，每次合并推送 `main` 将自动完成闭环（见 [.github/workflows/deploy.yml](../../.github/workflows/deploy.yml)）：
 
 ```mermaid
 flowchart LR
-    A["Mac 本地开发 / 单测 / 沙盒调试"] --> B["合并 main 并 git push"]
-    B --> C["GitHub Actions (push main)"]
-    C --> D["SSH git push -> 阿里云 /data/src/qsuite"]
-    D --> E["云端 cargo fetch + scripts/deploy-local.sh"]
-    E --> F["原子替换 + Drain 平滑重启 + /api/health 探活"]
+    A["Mac 本地开发 / 离线单测"] --> B["合并 main 并 git push"]
+    B --> C["GitHub Actions 构建统一镜像\n(嵌入精确 QSUITE_BUILD_ID)"]
+    C --> D["SSH 端口转发 (-L 5000:127.0.0.1:5000)\n增量 docker push 至主节点 registry:2"]
+    D --> E["主节点平滑重启 qsuited + 健康探活\n自动清理历史旧镜像层"]
+    E --> F["在线远程算力机重连遇 426 (exit 75)\n自动从私网 :5000 拉新镜像无缝对齐"]
 ```
 
-### 5.1 本机日常开发
+- **国内网络零海外镜像源依赖**：首次部署若主节点尚无 `registry:2` 镜像，Workflow 会直接在海外 Runner 拉取并经 SSH 流式导入主节点；底层 Debian / Python / `lib_lightgbm.so` / `@openai/codex` 环境层仅首次传输一次，日常改代码发版只增量传输顶层 `~15–25 MiB` 二进制与前端资源。
 
-- 保持现有节奏不变：在 Mac 上开发、`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`；需要连库或看界面时使用 `scripts/init-dev-home.sh` 隔离沙盒。
-- 完成后合并进 `main` 并 `git push origin main` 即可，开发侧工作到此结束。
+---
 
-### 5.2 配置阿里云接收推送与 GitHub Secrets
+## 4. 弹性开启按量 / Spot 算力机（`qworker`）
 
-1. **允许阿里云 `/data/src/qsuite` 接收非裸仓库推送，并生成专用部署密钥**：
+当有大批量因子挖掘任务需要冲刺时，在同地域同 VPC 内开启 `1~N` 台 **抢占式（Spot）`x86_64` 计算型实例**（如 `16C32G` 或 `32C64G`，`40G` 系统盘，**不勾公网 IP**）：
+
+### 4.1 算力机一次性初始化（可固化为自定义镜像或开机 UserData 脚本）
+
+将以下 `<主节点私网IP>`（如 `172.16.0.10`）与 `<预共享auth_token>` 替换后执行：
+
+```bash
+MASTER_IP="172.16.0.10"
+WORKER_TOKEN="与主节点 [worker_server].auth_token 相同的密钥"
+
+# 1. 安装 Docker 并信任主节点私网镜像仓库（仅限 VPC 内网）
+sudo apt-get update && sudo apt-get install -y docker.io
+sudo mkdir -p /etc/docker /etc/qsuite /var/cache/qworker
+cat <<EOF | sudo tee /etc/docker/daemon.json
+{
+  "insecure-registries": ["${MASTER_IP}:5000"],
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" }
+}
+EOF
+sudo systemctl enable --now docker
+sudo systemctl restart docker
+
+# 2. 写入机型无关的极简 qworker.toml（自动探测全部 CPU 核数与内存，无需手工填槽位数）
+cat <<EOF | sudo tee /etc/qsuite/qworker.toml
+[node]
+master = "${MASTER_IP}:7879"
+auth_token = "${WORKER_TOKEN}"
+
+[cas]
+cache_dir = "/var/cache/qworker/cas"
+max_cache_gb = 20
+EOF
+sudo chmod 600 /etc/qsuite/qworker.toml
+```
+
+### 4.2 启动算力守护服务（支持开机自启、发版自动热升级与关机优雅排空）
+
+将仓库 [deploy/run-remote-worker.sh](../../deploy/run-remote-worker.sh) 放置于 `/usr/local/bin/run-remote-worker.sh`（`chmod 755`），并注册 `systemd` 服务：
+
+```bash
+cat <<EOF | sudo tee /etc/systemd/system/qworker.service
+[Unit]
+Description=QSuite Stateless Compute Worker
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+Environment=MASTER_PRIVATE_IP=172.16.0.10
+ExecStart=/usr/local/bin/run-remote-worker.sh
+TimeoutStopSec=320
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now qworker.service
+```
+
+### 4.3 日常扩缩容体验
+
+- **开机自动扩容与接管**：算力机启动后秒级出现在 Web 控制台 **「全站配置 → 算力节点」** 列表中，按上报核数自动扩大集群并发上限并优先接管所有新计算批次（主节点若原本有本机 `qworker` 在跑，空闲 300 秒后会自动退出释放内存）。
+- **随时停机释放不丢进度**：任务跑完或想省钱关机时，直接执行 `sudo systemctl stop qworker` 或在阿里云控制台直接停止/释放实例——即便 Spot 实例在计算中途被瞬间回收，`qsuited` 也会将未完子批次自动重派给其他存活节点或主节点本机，**0 Token 浪费、0 任务报错**。
+
+---
+
+## 5. 从旧版裸机 `systemd` 迁移至容器化并降配主节点
+
+若主节点此前按旧版裸机方式运行在 `/data` 上，按以下 4 步可零数据丢失平滑切换：
+
+1. **停用旧裸机服务**：
    ```bash
-   git -C /data/src/qsuite config receive.denyCurrentBranch updateInstead
-   ssh-keygen -t ed25519 -N "" -C "qsuite-github-deploy" -f ~/.ssh/qsuite_deploy_ed25519
-   cat ~/.ssh/qsuite_deploy_ed25519.pub >> ~/.ssh/authorized_keys
-   chmod 600 ~/.ssh/authorized_keys
+   systemctl --user disable --now qsuited.service
    ```
-2. **在 GitHub 仓库 `Settings → Secrets and variables → Actions` 新增 3 个 Repository Secrets**（未配置时 Workflow 会自动跳过，不影响开源 fork）：
-   - `DEPLOY_HOST`：阿里云公网 IP
-   - `DEPLOY_USER`：阿里云运行用户名（如 `yizhenfei`）
-   - `DEPLOY_SSH_KEY`：`~/.ssh/qsuite_deploy_ed25519` 私钥内容（建议在 Mac 上执行 `ssh aliyun 'cat ~/.ssh/qsuite_deploy_ed25519' | pbcopy` 直接进剪贴板粘贴，贴完后删除阿里云上的临时私钥文件，仅保留公钥在 `authorized_keys`）
-
-> - `qsuited` 升级重启时采用 `SIGUSR1` Drain 机制（最长等待 `shutdown_grace_secs = 300s`），会等当前正在跑的挖掘轮完整落盘后再重启，期间 Web 控制台保持在线；
-> - 如需在无 GitHub Actions 环境下自托管，仓库仍保留了通用的 `scripts/pull-deploy.sh` 可配合 `systemd timer` 做拉取式更新。
-
-### 5.3 从阿里云同步最新数据回 Mac（按需调试）
-
-当 Mac 本地开发需要云端最新因子库或行情时，**拉取云端 `backups/` 下的热备文件**（不触碰正在运行的 `qsuite.db`）：
-
-```bash
-# 查看云端最新热备文件名后拉回本地
-ssh aliyun "ls -t /data/qsuite/backups/daily/*.db | head -n 1"
-rsync -avz --progress aliyun:/data/qsuite/backups/daily/<最新热备>.db /path/to/mac-dev/db/qsuite.db
-
-# 按需增量同步最新行情快照
-rsync -avz --progress aliyun:/data/qsuite/market/ /path/to/mac-dev/market/
-```
+2. **调整目录与 `/data/qsuite/qsuited.toml`**：
+   - 将 Docker `data-root` 迁入 `/data/docker`（见 `2.1`）；若宿主机已有 `~/.codex` 登录态，执行 `mv ~/.codex/* /data/codex-home/`；
+   - 将 `/data/qsuite/qsuited.toml` 中的 `web_dir` 改为 `"/app/web/dist"`、`[binaries].qworker` 改为 `"/usr/local/bin/qworker"`、`[lightgbm].library_path` 改为 `"/usr/local/lib/lib_lightgbm.so"`，并加上 `[worker_server]` 段与 `/data/qsuite/.env`。
+3. **触发一次 GitHub Actions 部署并安装透明 CLI 包装脚本**：
+   - 在 GitHub Actions 页面手动点一次 `Run workflow`（或推送 `main`），等待 `qsuite-registry` 与 `qsuited` 容器自动拉起并通过探活；
+   - 执行 `sudo bash deploy/install-host-clis.sh` 并运行 `qsuited storage check` 核验数据库与行情快照完整无误。
+4. **清理旧编译缓存并按需降配主节点**：
+   - 确认运行正常后，可删除旧版云端编译目录 `rm -rf /data/src /data/cargo /data/rustup /data/app` 释放数十 GB 数据盘空间；
+   - 若计划将主节点降配至 `2C4G` 纯控制面规格，先在 Web「全站配置」将「本机挖掘并发上限」设为 `0` 保存，随后在阿里云控制台直接执行实例变配降级即可。
 
 ---
 
-## 6. 迁移后清理本机 Mac 旧常驻与自动构建（可选）
+## 6. 日常运维速查
 
-如果此前在 Mac 上配置过本机常驻 `qsuited` 与 Git 自动编译钩子，迁移至阿里云后建议清理掉本机触发项，避免开发机提交代码时仍在后台占用 CPU/内存：
-
-```bash
-# 1. 移除本机 Git 自动部署钩子
-rm -f .git/hooks/post-commit .git/hooks/post-merge
-
-# 2. 停止并移除 macOS launchd 开机自启
-launchctl bootout "gui/$(id -u)/com.qsuite.qsuited" 2>/dev/null || true
-rm -f ~/Library/LaunchAgents/com.qsuite.qsuited.plist
-
-# 3. 清理本机独立 release 编译 worktree（释放磁盘空间）
-git worktree remove --force ../.qsuite-release-build
-```
-
-> 建议保留本机的历史数据目录（如 `../qsuite-home`）直至阿里云稳定运行并完成对账，后续也可留作 `scripts/init-dev-home.sh` 本地开发沙盒的只读行情源。
-
----
-
-## 7. 日常运维速查
-
-- **查看 `qsuited` 实时日志**：`journalctl --user -u qsuited.service -f`
-- **查看自动发布日志**：`journalctl --user -u qsuite-deploy.service -n 50 --no-pager`
-- **手动触发一次拉取发布**：`systemctl --user start qsuite-deploy.service`
-- **手动重启服务**：`systemctl --user restart qsuited.service`
-- **修改登录密码并强制踢出全部旧登录**：重新执行 `qsuited auth hash-password`，替换 `/data/qsuite/qsuited.toml` 中的 `password_hash` 后重启 `qsuited.service`，所有旧浏览器 Cookie 立即失效。
-- **检查或续期 Codex CLI 登录态**：`codex login status`；若凭证过期，重新执行 `codex login --device-auth` 即可恢复，无需重启 `qsuited.service`。
-- **巡检数据库与磁盘**：`qsuited storage check` 与 `df -h / /data`。
+- **查看主节点容器状态与实时日志**：`docker ps`、`docker logs -f qsuited`
+- **巡检数据库与行情快照完整性**：`qsuited storage check`
+- **手动生成一致性数据库热备并拉回 Mac 调试**：
+  ```bash
+  ssh aliyun "qsuited storage backup && ls -t /data/qsuite/backups/daily/*.db | head -n 1"
+  rsync -avz --progress aliyun:/data/qsuite/backups/daily/<最新热备>.db /path/to/mac-dev/db/qsuite.db
+  ```
+- **检查或续期主节点 Codex 登录态**：`docker exec -it qsuited codex login status`
+- **查看远程算力机日志**：在算力机执行 `journalctl -u qworker.service -f` 或直接查看 Web 控制台「全站配置 → 算力节点」面板。

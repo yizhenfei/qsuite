@@ -1,221 +1,136 @@
-# `qworker` 统一计算工作进程架构设计
+# `qworker` 无状态纯算力节点与分布式算力集群设计
 
-## 1. 背景与设计目标
-
-在完成 `qsuite-data-engine` 声明式列裁剪与结构化性能日志后，单个 `qfactor mine` 进程的内存峰值已从 16.5 GiB 降至 ~2.0~3.6 GiB。但在 `qsuited` 多任务生产运行（如阿里云 8 vCPU / 30 GiB 环境同时运行多个挖掘任务）下，现有的**「每个任务独立拉起一个 `qfactor` 子进程 + 静态划分线程数」**模型仍存在四个核心瓶颈：
-
-1. **多任务静态切核导致大量 CPU 空转**：每轮挖掘约有 50% 时间处于等待 LLM API 响应的纯网络 I/O 阶段。为防止多进程同时计算时超卖抢核，只能将单进程的 `max_eval_concurrency` 静态设为 `4`；一旦某个任务在等 LLM，另一半 CPU 核心就处于闲置状态。
-2. **跨进程无法共享已加载市场数据**：多个 `qfactor` 子进程各自维护独立的 `DataEngine`，相同分片与字段的 Parquet 被重复校验、解压并在内存中驻留多份。
-
-### 核心目标
-
-引入全机唯一的后台计算工作进程 **`qworker`**，与控制面 **`qsuited`** 解耦，同时实现：
-1. **CPU 利用率最大化**：LLM 等待走异步非阻塞 I/O（0 占用计算核）；所有活跃任务共享同一个固定大小为 `compute_threads`（默认 `CPU核数 - 1`）的全局计算线程池——单任务计算时吃满全部计算核，多任务同时计算时按因子粒度公平共享线程、绝不超卖抢核；同时记录批次尾声长尾空等日志，为后续是否需要算子级工作窃取提供真实数据依据。
-2. **内存占用最小化**：跨任务、跨股票池、跨时间窗在 `SharedDataEngine` 内按「统一标的轴 + 时间分区块 `(TimePartition, Field)`」零拷贝共享，静态特征数据全机只存一份；同时由全局固定大小的 `ComputePool`（`compute_threads`）天然约束同一时刻并发执行的线程上限，避免多进程重复分配中间态内存。
-3. **控制面高可用与零额外运维负担**：由 `qsuited` 按需拉起并托管单个 `qworker` 子进程，无需额外部署第二个系统服务；单任务异常不拖垮其他任务，`qworker` 极端崩溃或重启不影响 `qsuited` Web/API 在线且可自动断点续跑。
-4. **100% 数值无损（bit-exact）**：所有因子计算、回测指标、去重指纹与单进程 `qfactor` 逐位一致。
+本文档定义 QSuite 计算面（`bins/qworker` 与 `crates/qsuite-worker-proto`）与控制面（`bins/qsuited` / `crates/qsuite-jobs`）彻底解耦后的正式架构设计，涵盖职责边界、跨任务三维增量共享数据引擎（`SharedDataEngine`）、全局线程池（`ComputePool`）、两阶段分布式挖掘与严格去重流水线、内网双通道协议（WebSocket 多路复用 RPC + HTTP 流式 CAS 缓存）、硬件自省弹性调度与断线零损耗容错机制。
 
 ---
 
-## 2. 总体架构
+## 1. 设计目标与架构原则
 
-### 2.1 控制面与计算面分离拓扑
+在单机阶段，`qsuited` 只能通过本地匿名管道拉起单个同机 `qworker` 子进程，且 `qworker` 直接读写本地 SQLite 数据库（`db/qsuite.db`）并持有明文外部模型密钥，导致常驻主节点必须长期租用高规格 CPU/内存机型，无法按需横向接入多台廉价按量或抢占式（Spot）实例叠加算力。
+
+正式分布式算力架构遵循以下 6 条核心原则：
+
+1. **编排大脑与纯计算肌肉彻底分离**：
+   - **`qsuited`（唯一有状态控制面）**：独占本地 SSD 上的单库 SQLite（`db/qsuite.db`）、独占全部外部凭证（`[llm.api_keys]`、本机 `codex` CLI 登录态、Tushare Token）、独占挖掘对话编排（Prompt 构建、异步等待大模型推理响应、边际成本熔断、最终事务落盘）。
+   - **`qworker`（100% 无状态纯函数算力节点）**：不链接 SQLite、不持有任何业务 API Key、不需要公网出网带宽，仅常驻 `SharedDataEngine`、`DedupPanelCache`、`EphemeralPanelStash` 与 `ComputePool` 执行确定性纯计算原语。
+2. **零外部中间件与零云厂商增值绑定**：
+   - 不引入 PostgreSQL（唯一控制面串行落库，单库 SQLite WAL 吞吐余量超过 3 个数量级）；
+   - 不引入外部 Message Queue（由 `qsuited` 内置 `WorkerCluster` 基于全局缓存亲和度与实时空闲核数精准点对点调度）；
+   - 不依赖宿主机 NFS 或云厂商托管 ACR/NAS。
+3. **子批次（Sub-batch）跨机扇出与 Spot 抢占零损耗容错**：
+   - LLM 生成的候选先持久化至 `qsuited` 本地库，再将高 CPU 消耗的求值与窗口探测按各在线节点可用核数权重拆分为多个子批次并发扇出（单任务亦可吃满多台算力机）；
+   - 任意 Spot 实例中途被回收或断连时，`WorkerCluster` 毫秒级将未完子批次改派至存活节点重算，**已消耗的大模型响应 0 Token 丢失，且无任何半事务脏状态**。
+4. **内容寻址（CAS）本地高速行情缓存**：
+   - 依托 `market/` 现有的 `manifest.json` + `sha256` 不可变 Parquet 分片，远程 `qworker` 在本地磁盘维护带容量上限（LRU）的 `CasMarketStore`，通过独立 HTTP 流按需拉取（Pull-on-Miss）并做流式 `SHA-256` 强校验原子落盘。
+5. **本机与远程 100% 协议同构**：
+   - 主节点按需托管的本机 `qworker` 子进程同样通过回环 WebSocket 接入 `WorkerCluster`（仅行情直指本地 `market/` 目录免去二次磁盘缓存），彻底消除双轨通信代码。
+6. **100% 数值无损（Bit-Exact）与分布式严格去重**：
+   - 多节点分片求值、窗口探测、符号翻转与竞争替换结果与单节点逐位一致；通过控制面内存 `FingerprintIndex` 粗筛 + 课题级 `accepted_epoch` 乐观并发复核，确保多机并发提交绝不漏进高相关重复因子。
+
+---
+
+## 2. 总体拓扑与模块职责
 
 ```mermaid
 flowchart LR
-    subgraph Control["控制面: qsuited (轻量常驻)"]
-        HTTP["HTTP API / Web UI / Auth"]
-        JM["JobManager + WorkerSupervisor"]
-        JDB["SQLite (jobs / pricing / logs)"]
-        HTTP --> JM
-        JM --> JDB
+    subgraph Master["常驻主节点 (轻量控制面, 本地 SSD /data)"]
+        subgraph QSuited["qsuited 守护进程"]
+            Web["公网 Web & 管理 API (:7878)"]
+            Orch["挖掘编排器 (MineOrchestrator / LLM & Codex I/O)"]
+            Cluster["内存亲和调度器 (WorkerCluster + FingerprintIndex)"]
+            WServer["内网 Worker 服务 (:7879 WS RPC + HTTP CAS)"]
+            Web --> Orch --> Cluster <--> WServer
+        end
+        DB[("SQLite (db/qsuite.db)")]
+        Market[("主行情目录 (market/ Parquet)")]
+        LocalW["本机按需托管 qworker (并发上限 0..=64)"]
+
+        Orch --> DB
+        WServer --> Market
+        LocalW <-->|"127.0.0.1 回环 WS"| WServer
+        LocalW -->|"直读只读目录"| Market
     end
 
-    subgraph Compute["计算面: qworker (由 qsuited 按需托管的单例进程)"]
-        IPC["IPC 编排层 (tokio: stdin/stdout JSON Lines)"]
-        LLM["异步 LLM 客户端 (等待期 0 占核)"]
-        subgraph Pool["ComputePool (全局固定 compute_threads 线程池)"]
-            Queue["跨任务共享因子级作业队列"]
-            Workers["常驻计算线程 (默认 CPU核数 - 1)"]
-            Queue --> Workers
+    subgraph SpotPool["弹性算力池 (同 VPC 按量/Spot Linux + Docker, 免公网 IP)"]
+        subgraph RemoteW["远程算力机 1..N: qworker 容器"]
+            RPC["WS 多路复用客户端"]
+            Kernel["ComputeKernel (ComputePool + SharedDataEngine + DedupPanelCache)"]
+            CAS[("本地磁盘 CAS 缓存 (<sha256>.parquet)")]
+            RPC --> Kernel --> CAS
         end
-        subgraph SDE["SharedDataEngine (跨任务三维增量共享)"]
-            Sess["JobDataSession (每任务活跃工作集 Diff)"]
-            Reg["全局块注册表 (ManifestId, Partition, Field) -> Weak"]
-            SF["按 (Dataset, TimePartition) Single-Flight 加载锁"]
-            Sess --> Reg --> SF
-        end
-        IPC --> LLM
-        IPC --> Pool
-        Pool --> SDE
     end
 
-    Store["qsuite-store (只读 Parquet)"]
-    FDB["qsuite-factor-store (SQLite WAL)"]
-
-    JM <-->|"双向匿名管道 JSON Lines"| IPC
-    SF --> Store
-    IPC --> FDB
+    LLM["外部 LLM API / 主节点 Codex CLI"]
+    Orch <-->|"仅主节点出网"| LLM
+    RemoteW <-->|"私网 :7879 WS RPC + HTTP CAS 流"| WServer
 ```
 
-### 2.2 为什么采用「`qsuited` 托管单例 `qworker` 子进程」
-- **运维极简**：无需在 Linux `systemd` 或 macOS `launchd` 新增守护服务、端口或 socket 权限配置；`qsuited` 启动或收到首个任务时自动 `spawn` 唯一一个 `qworker`，通过私密 `stdin/stdout` 管道通信。
-- **故障边界清晰**：
-  - Web 服务与重计算物理隔离在两个 OS 进程中；即使 `qworker` 遭遇极端外部 `SIGKILL` 或 OOM，`qsuited` 毫发无损，立即感知管道 EOF，将活跃任务按既有退避策略重新入队，拉起新 `qworker` 通过 `--resume` 自动续跑。
-  - 所有任务完成后若空闲超过 `idle_timeout_secs`（默认 300s），`qworker` 可主动优雅退出，将全部物理内存归还 OS，下次有任务时秒级唤醒。
-- **挖掘入口唯一收口，`qfactor` 回归纯粹的研究 CLI**：移除 `qfactor mine` 子命令与 CLI 挖掘入口（`bins/qfactor` 剥离 `qsuite-llm` / `ctrlc` 依赖，仅保留 `check` / `create` / `eval` / `combine` / `dedup` / `list` / `show` / `status` / `capabilities` 等同步研究管理命令）；后台因子挖掘统一收口至 `qsuited` → `qworker`。
+| Crate / Binary | 核心职责与依赖边界 |
+| --- | --- |
+| `crates/qsuite-worker-proto` | 定义编译期 `QSUITE_BUILD_ID`、纯 Rust RFC 6455 WebSocket 编解码（`ws`）、`QSW1` `zstd` + JSON + 二进制附件帧协议（`frame`）、硬件自省探测（`hw`）、五类纯计算请求/响应模型及无状态执行内核 `ComputeKernel`（含 `EphemeralPanelStash`）。**零 `rusqlite`、`qsuite-factor-store`、`ureq` 依赖。** |
+| `crates/qsuite-data-engine` | 提供跨会话三维增量共享的 `SharedDataEngine`（按 `(ManifestId, AssetAxis, TimePartition, BuiltinField)` 切块缓存与 Single-Flight 合并加载）。 |
+| `crates/qsuite-store` | 管理不可变 Parquet 快照与 `MarketFileResolver` 按需解析钩子，支撑远程节点透明触发 CAS 拉取。 |
+| `crates/qsuite-llm` | 维护 LLM 客户端、`ComputeBackend` 抽象、按研究课题隔离的内存 `FingerprintIndex`（含 `accepted_epoch` 乐观版本控制）及两阶段 `MineOrchestrator`。 |
+| `crates/qsuite-jobs` | 实现 `WorkerCluster`（节点注册、本机子进程按需启停、远程优先三级亲和路由、加权子批次切分、断线重派）及内网 Axum WS/CAS 服务端。 |
+| `bins/qworker` | 纯无状态计算守护进程，仅接收 `--config <qworker.toml>` 单一配置入口，彻底不含任何数据库或外部大模型调用逻辑。 |
 
 ---
 
-## 3. `SharedDataEngine`：跨任务三维增量共享设计
+## 3. `SharedDataEngine` 与 `ComputePool`：单节点内资源共享
 
-单进程 `DataEngine` 采用 `&mut self` 单槽位原地替换，无法同时服务多个时间窗、股票池或字段集不同的并行任务。在 `crates/qsuite-data-engine` 中新增线程安全的 **`SharedDataEngine`**。
+在每台 `qworker` 节点内部，所有并发到达的计算批次共享同一套内存行情块与固定大小线程池：
 
-### 基本共享单元：`TimePartition` 与 `FieldBlock`（单分区单字段数据块）
-
-过去把“全时间窗 × 全字段”拼成整块大矩阵，只要起止时间或股票池稍有不同就无法共享。同时考虑到系统未来除日频外还会接入分钟级甚至 Tick 级数据（不同频率下物理 Parquet 分区粒度不同，单年 1 分钟线全市场单列高达 ~2.4 GiB，不可能按年做整块缓存），`SharedDataEngine` 将时间分片抽象为**与数据频率解耦的 `TimePartition`**，将内存共享的最小原子单元定义为 **`FieldBlock`（单个时间分区 × 单个字段 × 标准标的轴）**：
-
-```rust
-pub enum TimePartition {
-    Year(i32),              // 日频/低频数据 (全市场股票单列 ~243 行 × 5568 股 ≈ 10.3 MiB)
-    YearMonth(i32, u8),     // 5m/15m 等中频数据
-    TradeDate(TradeDate),   // 1m/Tick 高频数据 (如 1m 线单日 240 行 × 5568 股 ≈ 10.2 MiB)
-}
-
-pub struct BlockKey {
-    pub manifest_id: ManifestId,   // latest_trade_date + manifest 文件指纹
-    pub asset_axis: AssetAxis,     // Stock 或 Etf 标准标的轴
-    pub partition: TimePartition,  // 对齐存储层物理分区，使单块体积稳定在 ~10~32 MiB 量级
-    pub field: BuiltinField,       // 单个因子字段（如 close、turnover_rate）
-}
-
-pub enum FieldBlock {
-    Numeric(Arc<[f64]>),     // partition_rows * axis_cols
-    Boolean(Arc<[BoolVal]>), // partition_rows * axis_cols
-    Series(Arc<[f64]>),      // 指数基准序列 (bench_*，Key 中含 benchmark_id)
-}
-```
-
-> 通过 `TimePartition` 抽象，日频按年切块（~10.3 MiB/块）与未来 1 分钟线按交易日切块（~10.2 MiB/块）天然落在同一个 ~10 MiB 最佳内存粒度上，底层的引用计数注册表、Single-Flight 加载锁以及上层行切片视图无需为高频数据重写。
-
-基于这个最小原子块，三个维度的动态变化都可以做到零浪费共享：
-
-### 3.1 维度一：字段增删 ——「每任务会话工作集 + 全局 `Weak` 注册表 + 延迟释放 LRU 保活池」
-
-结合精确引用计数与有界延迟释放队列，兼顾内存安全上限与高频特征列零读盘复用：
-1. **全局块注册表**：`RwLock<HashMap<BlockKey, Weak<FieldBlock>>>`（锁仅保护微秒级哈希查表，**绝不在锁内读盘**）。
-2. **每任务会话（`JobDataSession`）**：每个运行中的任务持有一个自己的 `JobDataSession`（内部保存该任务当前阶段所需的 `Arc<FieldBlock>` 集合）：
-   - **同轮跨阶段列保留**：单轮内 `window_probe` 窗口探测阶段保留当轮初始候选已加载的 `FieldSet`，避免同轮内刚读即卸；
-   - **跨阶段 / 跨轮次精确 Diff**：请求新 `FieldSet` 时，`JobDataSession` 释放当前任务不再引用的旧列 `Arc`；
-   - **跨任务 100% 物理页共享**：任务 A 和任务 B 请求同一列时，通过 `Weak::upgrade()` 直接拿到同一份 `Arc<FieldBlock>`。
-3. **进程级有界延迟释放保活池（`field_cache_mb`）**：`SharedDataEngine` 维护字节级强引用 LRU 保活队列（在 `qworker` 中默认 `2048` MiB；单次 CLI 调用与设为 `0` 时关闭保活、即用即放）：
-   - 当所有活跃任务松开某列引用后，其 `FieldBlock` 留在保活池中延迟释放，后续轮次或其他任务再次访问时 $O(1)$ 内存命中、零磁盘 I/O；
-   - 保活池超过 `field_cache_mb` 上限时按 LRU 淘汰最久未访问的数据块；日终行情 `ManifestId` 更新时旧世代保活块自动清空。
-
-### 3.2 维度二：时间范围与 `warmup` 变化 ——「按分区增量拼接 + 零拷贝时间步切片」
-
-- **时间窗扩展零浪费**：例如日频下任务 A 已加载 `2018..=2026`，任务 B 请求 `2015..=2026`（或更大的 `warmup` 跨入更早分区）时，重叠的 `FieldBlock` 直接 `Arc::clone` 复用，**仅增量读取缺失的时间分区**（未来分钟线跨日/跨月扩展同理）。
-- **求值引擎零拷贝寻址（`RowTableView`）**：
-  - 在 `qsuite-factor` 中，输入特征列不再要求跨分区拼成一块连续 `Vec<f64>`（避免拼接拷贝整列），而是构建一张极轻量的**时间步行切片表** `Vec<&'a [f64]>`（例如 2,220 个时间步仅占 **35 KB**），第 `t` 项直接指向对应 `FieldBlock` 中该时间步的那一行 `&[f64]`（首尾 warmup 边界直接截取子范围）；
-  - 计算引擎完全不感知底层 `FieldBlock` 是按年、按月还是按日分片的：横截面算子按时间步取 `row(t)` 连续切片计算，时序算子通过 `row_slices[t][i]` 直接 $O(1)$ 访问；
-  - AST 中间节点输出仍复用现有的连续内存池 `Pool`，算子实现改动极小且 100% bit-exact。
-
-### 3.3 维度三：标的池切换 ——「统一标准标的轴 + 窄视图按需投影」
-
-- **底层共享统一标准轴**：在一个 `ManifestId` 世代内，全市场 `Stock`（~5,568 只）和 `Etf`（~900 只）的排序列表完全固定。所有 Parquet 读取统一加载到标准轴 `FieldBlock` 中，从而让 `all_stock`、`000300.SH`、`000905.SH` 在缓存层 **100% 共享同一套数据块，绝不重复读盘**。
-- **计算视图兼顾速度与指纹兼容**：
-  - 对 `UniverseSpec::AllStock` / `AllEtf`：计算轴与标准轴完全一致，直接零拷贝构建 `RowTableView`；
-  - 对 `UniverseSpec::Index(id)`（如沪深 300，仅 ~500 只历史成分股）：从已缓存的标准轴 `FieldBlock` 内存投影出仅包含这 ~500 列的窄视图（仅几 MiB，毫秒级内存拷贝，0 磁盘 I/O）——既保证了 `000300.SH` 求值速度比跑 5,500 列快 10 倍，又保证 `FactorFingerprint.security_count` 与现有 SQLite 因子库 **100% 向后兼容**。
-- **日终行情热更新（Manifest 世代平滑切换）**：收盘后 `qdata` 发布新 `manifest.json` 时，`SharedDataEngine` 检测到 `ManifestId` 变更，新启动的轮次/任务自动绑定新一代 `ManifestId`；正在跑的旧轮次继续用完手里的旧世代 `Arc` 后自动释放，**无需重启 `qworker`**。
-
-### 3.4 写路径并发去重：按 `(Dataset, TimePartition)` 的 Single-Flight 锁
-
-当多个任务同时未命中缓存时，按 `(ManifestId, Dataset, TimePartition)` 粒度加 Single-Flight 协调锁：
-- 任务 A 加载 `daily_basic`，任务 B 加载 `money_flow`（或同一数据集的不同时间分区）→ **完全并行读盘，互不阻塞**；
-- 任务 A 和任务 B 同一时刻都需要同一个 `(Dataset, TimePartition)` → 首个线程执行一次 Parquet 列裁剪流式读取，合并双方请求的字段集，其余线程等待该分区块完成后直接共享 `Arc`。
+1. **`SharedDataEngine` 三维增量共享**：
+   - **最小共享原子块 `FieldBlock`**：以 `(ManifestId, AssetAxis, TimePartition, BuiltinField)` 为键存储 `Arc` 列切片（日频按年切块，单块约 `10.3 MiB`），天然兼容未来分钟线按月/按日切块；
+   - **字段级 `Weak` 注册表 + 有界 LRU 保活池（`field_cache_mb`）**：跨批次 100% 共享相同物理内存页；空闲块在 `field_cache_mb` 预算内按 LRU 延迟释放，日终 `ManifestId` 切换时自动淘汰旧世代缓存；
+   - **零拷贝时间步视图与统一标的轴**：不同时间窗或 `warmup` 仅增量加载缺失分区；`AllStock` 与宽基指数（如 `000300.SH`）在底层共享同一套全市场标准轴数据块，指数股票池仅做毫秒级内存窄投影，0 重复读盘；
+   - **Single-Flight 读盘锁**：按 `(ManifestId, DatasetKey, TimePartition)` 合并并发未命中请求，不同数据集或不同年份分区完全并行加载。
+2. **`ComputePool` 固定线程预算与拖尾遥测**：
+   - 远程纯算力节点默认开启 `compute_threads = cpu_cores`（100% 吃满可见核心，自动识别 Linux 容器 `cgroup` 配额）；本机托管节点默认开启 `max(cpu_cores - 1, 1)`；
+   - 批次内每个候选因子求值、采样指纹提取与历史去重面板重算均拆为单因子工作项投入全局队列公平执行，并在 `eval_breakdown` 中持续输出 `worker_busy_sum_ms` 与 `tail_idle_ms` 拖尾观测指标。
 
 ---
 
-## 4. `ComputePool`：按 `compute_threads` 全局共享任务并发与拖尾日志
+## 4. 两阶段分布式挖掘与严格去重流水线
 
-### 4.1 全局固定大小因子级工作池（零第三方并行库依赖）
+单轮因子挖掘拆分为控制面与计算面协同的两阶段纯函数流水线：
 
-本次不做算子内部拆分与工作窃取（保持算子求值代码完全不动），直接在标准库之上建立全进程共享的 **`ComputePool`**：
-- **线程规模**：常驻 `compute_threads` 个工作线程，默认 `available_parallelism().saturating_sub(1).max(1)`（预留 1 个核心给 `qsuited` Web/API、SSH 等交互式与异步 I/O 进程）。
-- **跨任务因子级并发调度**：
-  - 每个挖掘任务的批次工作（如一批 50 个候选因子评测、指纹批量补算、Gate 2 历史因子面板提取）拆分为独立的**单因子级工作项（Work Item）**投入全局 `ComputePool` 队列；
-  - 当只有任务 A 处于计算阶段（任务 B 在等 LLM）时，任务 A 的工作项立即占满全部 `compute_threads` 个核心；
-  - 当任务 A 与任务 B 同时进入计算阶段时，两边的工作项在同一个池中公平排队交替执行，全机总活跃计算线程严格恒等于 `compute_threads`（既无静态切核闲置，也无多进程超卖抢核，同时锁死全机中间态缓冲最多只有 `compute_threads` 份）。
-
-### 4.2 预留批次拖尾观测日志（用数据决定后续是否引入工作窃取）
-
-为量化评估“因子级粗粒度并行是否存在明显的尾声单核长尾”，在 `RoundTiming.eval_breakdown` 中补充两个零开销统计字段：
-- `worker_busy_sum_ms`：本批所有候选因子实际占用的线程墙钟耗时总和；
-- `tail_idle_ms`：本批评测阶段因长尾因子不均衡导致的线程等待空转时间（即 `eval_wall_ms * active_workers - worker_busy_sum_ms`，下限为 `0`）。
-
-上线后直接观察生产环境 `tail_idle_ms / (eval_wall_ms * active_workers)` 比例：若空转占比很低说明因子级并发已完全够用；若后续确实观察到显著长尾，再按需开启算子级工作窃取（已记入 `TODO.md`）。
-
-### 4.3 异步 LLM 等待与 CPU 计算流水线交错
-
-- 在 `qworker` 中，每个挖掘任务作为一个轻量异步控制流运行在 `tokio` 上：
-  - **LLM 生成阶段**：发起 HTTP 请求等待模型输出时，完全不占用任何 `ComputePool` 线程；
-  - **本地计算阶段（`prepare` / `eval` / `dedup`）**：将批次工作项提交到全局 `ComputePool`，异步等待本批完成通知（`oneshot` / `Notify`）。
-- 多个并发任务自然形成**「A 等网络时 B 吃满 `compute_threads`，B 等网络时 A 吃满 `compute_threads`，同时算时公平分核且共享同一份内存数据」**的流水线。
+1. **阶段 0：控制面轻量前置拦截与历史指纹同步**
+   - `qsuited` 收到大模型响应后立即写入 `mining_messages`，在本地微秒级完成 TOML 解析、强类型量纲检查（`check_factor`）、复杂度门控与课题内 `canonical_hash` 历史查重；
+   - `qsuited` 检查内存 `FingerprintIndex`：若当前课题在目标 `(fp_config_hash, expected_dims)` 下存在尚未生成采样指纹的历史 `Accepted` 因子，先通过 `ComputeFingerprints` 分片扇出至 `qworker` 补算并落库。
+2. **阶段 1：候选求值与窗口探测跨机子批次扇出（`EvalCandidates`）**
+   - **初始求值扇出**：`WorkerCluster` 按在线节点有效空闲核数权重将待测候选切分为多个子批次并发下发；各节点完成求值、自动符号翻转（`sign_flip`）、质量门控与信号健康度检查；对通过质量门控的候选提取约 `80 KB` 的 `WireFingerprint` 回传，并将体积较大的 `DedupRankPanel` 暂存于节点本地有界 **`EphemeralPanelStash`**（默认上限 `512 MiB`、TTL `180s`）；
+   - **窗口探测扇出**：若开启 `window_probe`，`qsuited` 统一生成主窗口网格变体并完成跨候选及历史哈希去重后，按候选分组边界（保持同候选变体落在同一节点以共享公共子表达式缓存）再次扇出求值；若更大窗口触发 `warmup` 抬升导致极短日历下采样维度变化，通过 `RefreshFingerprints` 对齐维度。
+3. **阶段 2：控制面粗筛 + 亲和节点精算（`ExactDedup`）+ `accepted_epoch` 乐观并发闭环**
+   - `qsuited` 记录当前课题 `seen_epoch = accepted_epoch`，在内存 `FingerprintIndex` 上对本轮通过质量门控的优胜候选做微秒级 `screen_prepared_batch` 粗筛（若与历史库及同轮优胜候选均 0 粗筛命中，直接跳过精算判定无冲突）；
+   - 若存在疑似冲突，`qsuited` 将优胜候选与疑似冲突因子表达式发往暂存面板命中率最高的亲和 `qworker` 执行 `ExactDedup`（复用 `EphemeralPanelStash` 与 `DedupPanelCache` 算出精确截面秩相关系数、同轮两两精确相关性，以及 `allow_replace` 模式下冲突旧因子的组合指标）；
+   - `qsuited` 按候选原始顺序串行决议入库与竞争替换：提交前校验 `accepted_epoch` 是否被同课题并发任务推进；若期间有新入库因子 $\Delta F$，立即对 $\Delta F$ 补做粗筛与按需精算复核，消除并发漏网；
+   - 轮次结束下发 `FinalizeRound`（将新入库候选暂存面板晋升至亲和节点 `DedupPanelCache`，并向集群广播被替换旧因子的缓存失效指令 `InvalidateFactors`）。
 
 ---
 
-## 5. `qsuited` ↔ `qworker` 协议与可靠性设计
+## 5. 内网双通道协议、版本硬拦截与本地 CAS 缓存
 
-### 5.1 双向管道 IPC 协议（JSON Lines）
+`qsuited` 在内部专用端口（`[worker_server].bind`，外加供本机子进程使用的 `127.0.0.1:0` 随机回环端口）提供统一的内部 Axum 服务：
 
-`qsuited` 启动 `qworker --config <path>`，通过 `stdin` 下发指令、`stdout` 接收事件（每行一个紧凑 JSON 对象）：
-
-- **控制指令（`qsuited` → `qworker`）**
-  - `StartMiningWave`：`{ "cmd": "start_mining_wave", "task_id": 1, "job_id": 18, "mine_config": "...", "model": "...", "endpoint": "...", "api_key": "...", "resume_run_id": 111, "supports_temperature": true, "supports_json_object": true }`
-  - `CancelTask`：`{ "cmd": "cancel_task", "task_id": 1 }`（触发该任务的 `stop_flag`，中断正在等待的 LLM 请求或在当前因子边界立即退出）
-  - `Drain`：`{ "cmd": "drain", "grace_secs": 60 }`（`qsuited` 停机/发版时通知所有运行中任务在当前轮次完成后停止）
-- **上报事件（`qworker` → `qsuited`）**
-  - `WorkerReady`：`{ "event": "worker_ready", "pid": 41020, "compute_threads": 7, "field_cache_mb": 2048, "dedup_panel_cache_mb": 2048 }`
-  - `TaskProgress`：封装既有 `run_started` 与 `round_completed`（含完整 `RoundTiming` 结构化遥测），`qsuited` 现有的计费、成本风控止损、`mining_round_metrics` 落库代码**零改动直接复用**；
-  - `TaskLog`：`{ "event": "task_log", "task_id": 1, "line": "..." }`，由 `qsuited` 经既有密钥脱敏后写入对应任务的 `RollingLog`（`/data/qsuite/jobs/<id>/run.log`）；
-  - `TaskFinished`：`{ "event": "task_finished", "task_id": 1, "exit_code": 0, "stop_reason": "...", "error": null }`（保持与原 `qfactor` 退出码 `0 / 1 / 2 / 3` 完全一致的错误分类语义）。
-
-### 5.2 故障隔离、SQLite 协调与配置
-
-1. **单任务 Panic 隔离**：每个提交到 `ComputePool` 的工作项与任务主循环均由 `std::panic::catch_unwind` 包裹；单个任务若触发意外 panic，仅将该 `task_id` 以 `exit_code = 3` 上报失败，不影响同进程其他任务及 `SharedDataEngine`。
-2. **进程内 `FactorStore` 协调**：`qworker` 内所有任务共享协调的 `FactorStore` 访问，写事务（创建因子、保存评估、更新指纹）经短互斥锁串行提交，彻底消除多进程争抢 SQLite WAL 写锁的 `SQLITE_BUSY` 抖动。
-3. **Gate 2 去重历史因子面板进程级共享缓存（`DedupPanelCache`）**：`NeutralizedPanel` 采用扁平连续 CSR 数组存储，并在 `qworker` 进程内由所有并发任务按评测作用域哈希共享 `Arc<NeutralizedPanel>`，总内存受 `dedup_panel_cache_mb` 字节级 LRU 上限约束（因子替换或下线时自动失效清理），避免单任务无界驻留历史面板。
-4. **系统配置收口（`qsuited.toml`）**：
-   ```toml
-   [worker]
-   # 全局计算线程池大小（默认 = max(CPU 核心数 - 1, 1)，预留 1 核给交互式进程与控制面）
-   compute_threads = 7
-   # 所有任务结束后的空闲自动休眠秒数（默认 300，设为 0 则常驻不退出）
-   idle_timeout_secs = 300
-   # 行情与特征列 FieldBlock 的进程级延迟释放 LRU 保活上限（默认 2048 MiB，设为 0 则无空闲保活）
-   field_cache_mb = 2048
-   # Gate 2 去重历史因子中性化面板的进程级公共 LRU 缓存上限（默认 2048 MiB，设为 0 则仅当轮内复用）
-   dedup_panel_cache_mb = 2048
-   ```
-   同时移除过渡性的 `[factor].max_eval_concurrency` 配置段；`[binaries]` 中的可执行路径覆写项由 `qfactor` 切换为 `qworker`（`ServiceStatus` 对应更新为 `qworker_available`）。
+1. **安全鉴权与版本硬拦截**：
+   - 所有 `/internal/v1/*` 请求强制通过 `subtle::ConstantTimeEq` 恒定时间校验 `Authorization: Bearer <auth_token>`（失败返回 `401`）；
+   - 强制校验 `X-QSuite-Build-Id` 与主节点编译期 `QSUITE_BUILD_ID` 逐字符一致：若不一致，固定返回 HTTP **`426 Upgrade Required`**，`qworker` 捕获后立即以退出码 **`75`（`EX_TEMPFAIL`）** 退出，由宿主机守护脚本自动拉取最新容器镜像重启对齐。
+2. **双通道解耦防队头阻塞**：
+   - **`GET /internal/v1/ws`（WebSocket 二进制多路复用帧）**：采用 `QSW1` 帧格式（`zstd` Level 1 实时压缩的 `serde_json` 信封 + 原始二进制指纹附件段，零 Base64 膨胀且 100% 兼容 `Decimal` 与复杂 Serde 标签），承载 `WorkerHello`、并发 `req_id` 请求/响应、`Cancel` 协作中断、`Draining` 排空通知与周期 `Ping/Pong` 保活；
+   - **`GET /internal/v1/cas/manifest` 与 `GET /internal/v1/cas/blobs/{sha256}`**：基于主节点 `manifest.json`（含 `manifest.history/`）建立合法 `.parquet` 哈希白名单并以异步文件流零拷贝输出，彻底避免几十 MB 行情分片传输阻塞 WebSocket 心跳与取消指令。
+3. **`CasMarketStore` 按需拉取与磁盘 LRU**：
+   - 远程 `qworker` 接到请求后先对齐 `manifest.json`，仅在 `DataStore` 实际读取某张表或年份分区且本地缺失时，通过每哈希 Single-Flight 锁流式拉取一次，边收边算 `SHA-256` 与字节长度，校验无误后原子落盘；总缓存超出 `max_cache_gb`（默认 `20 GiB`）时自动按 LRU 清理未锁定旧分片。
 
 ---
 
-## 6. 分阶段实施与验收计划
+## 6. 硬件自省弹性容量与调度容错（`WorkerCluster`）
 
-收敛后的方案零新第三方并行库依赖、完全不改动算子内部计算代码，拆分为两个清晰阶段落地：
-
-### Phase 1：`SharedDataEngine` 三维增量共享与时间分片块（`qsuite-data-engine` + `qsuite-factor`）
-- 实现按 `BlockKey(ManifestId, AssetAxis, TimePartition, BuiltinField)` 分块的 `SharedDataEngine`、`JobDataSession`（先释后载 Diff + `Weak` 跨会话共享）、Single-Flight `(Dataset, TimePartition)` 加载锁、以及 `Index` 股票池窄视图内存投影；
-- `qsuite-factor` 接入与分区粒度解耦的零拷贝时间步行切片表 `RowTableView`；
-- **验收**：
-  - 并发多会话单测验证：同字段跨会话物理共享（`Arc::ptr_eq`）、时间窗扩展仅增量读缺失分区、`Index` 与 `AllStock` 交叉运行 0 重复读盘、会话释放后独占块引用归零回收、`ManifestId` 变更平滑切换；
-  - 8 个全路径真实行情因子 Golden Diff **100% bit-exact**。
-
-### Phase 2：全局 `ComputePool`（含拖尾日志）、`bins/qworker` 与 `qsuited` 托管集成
-- 实现固定 `compute_threads` 线程数的跨任务因子级 `ComputePool`，并在 `RoundTiming.eval_breakdown` 补齐 `worker_busy_sum_ms` 与 `tail_idle_ms` 拖尾观测指标；
-- 新增 `bins/qworker` 可执行程序，实现双向 JSON Lines IPC、异步 LLM 调度 + 共享 `SharedDataEngine` & `ComputePool`、`catch_unwind` 隔离、任务级协作取消、优雅 `Drain` 与空闲自动休眠；
-- `qsuite-jobs::JobManager` 切换为通过 `WorkerSupervisor` 复用单例 `qworker` 执行挖掘波次，`deploy-local.sh` 纳入 `qworker` 构建发布；同步从 `bins/qfactor` 中移除 `mine` 子命令与相关过渡配置；
-- **验收**：
-  - 端到端集成测试覆盖：双任务并发共享数据与 `ComputePool`（单任务等 LLM 时同伴任务吃满 `compute_threads`）、单任务取消不影响同伴任务、单任务模拟 panic 隔离、`qworker` 进程被强杀后 `qsuited` 自动拉起新进程并 `--resume` 恢复、停机 `Drain` 优雅收尾；
-  - 全量通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`。
+1. **硬件自省与零机型参数配置**：
+   - `qworker` 启动自动探测可见 CPU 核数（`cpu_cores`）与物理内存（`total_memory_mb`）并在 `WorkerHello` 上报；远程算力机的 `qworker.toml` 无需配置任何与机型规格绑定的并发槽位数，同一份配置在 16 核、32 核、64 核实例上通用。
+2. **本机 `0..=64` 可调兜底与集群动态容量**：
+   - Web「全站配置」的「本机挖掘并发上限」控制主节点本机容量（支持 `0..=64`）：设为 `0` 时主节点彻底禁用本机计算（化身纯控制面，可安全降配至 `2C4G` / `2C8G`）；大于 `0` 时无远程算力机将按需自动唤醒本机 `qworker`，空闲满 `idle_timeout_secs`（默认 `300s`）或被远程算力机接管后自动退出归还内存；
+   - 每台活跃远程节点按 $\max(\lfloor \text{compute\_threads} / 4 \rfloor, 1)$ 自动向集群叠加并发任务容量。
+3. **三级路由与无损恢复**：
+   - 派单严格遵循：**远程活跃节点绝对优先（本机仅在无远程节点时兜底） → `panel_scope` 已热缓存软亲和 → 可用核数权重 $\text{compute\_threads} / (\text{active\_batches} + 1)$ 均衡/切分**；
+   - 算力机收到 `SIGTERM`（`docker stop`）立即上报 `Draining` 停止接新单，算完在途批次后 `0` 码优雅退出；若遭遇 Spot 强杀或心跳超时断连，在途子批次自动透明重派至其他存活节点，零任务报错、零退避等待。

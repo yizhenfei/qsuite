@@ -144,6 +144,10 @@ impl Config {
 
 #[test]
 fn defaults_and_strict_sections() {
+    let example = Config::parse(include_str!("../../../qworker.toml.example")).unwrap();
+    assert_eq!(example.master, "172.16.0.10:7879");
+    assert_eq!(example.hello.cas_disk_limit_mb, 20 * 1024);
+
     let node = "[node]\nmaster='http://localhost:7879'\nauth_token='secret'\n";
     let remote = Config::parse(&format!("{node}[cas]\ncache_dir='cache'")).unwrap();
     assert_eq!(remote.hello.compute_threads, detect_cpu_cores());
