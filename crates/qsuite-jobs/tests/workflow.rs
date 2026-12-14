@@ -1,12 +1,12 @@
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use qsuite_backtest_store::BacktestStore;
 use qsuite_factor_store::{CreateMiningRunInput, FactorStore};
+use qsuite_factor_types::mining::MineConfig;
 use qsuite_jobs::{
     CostPolicy, JOBS_MIGRATIONS, Job, JobManager, JobStatus, JobsConfig, JobsError,
     PricingSourceInput, Store, SubmitMiningJobRequest, maintain_job_logs,
 };
 use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
-use qsuite_mining::MineConfig;
 use qsuite_pricing::{ModelPriceSchedule, default_deepseek_schedules};
 use qsuite_storage::{StorageSettings, config, sqlite};
 use rusqlite::{Connection, params};

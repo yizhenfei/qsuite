@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use qsuite_core::{RiskStatus, SecurityId, TradeDate};
 use qsuite_data_engine::{DataEngine, DataRequest, DataView};
-use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec};
+use qsuite_eval::{EvalConfig, EvalConfigExt, EvalContext, NeutralizeMode, UniverseSpec};
 use qsuite_factor::{CheckedFactor, FieldSet};
 use qsuite_factor::{FactorSpec, MarketPanel, UniverseMask, check_factor, evaluate_on_panel_from};
 use qsuite_lgbm::{Booster, ImportanceType, LgbmLibrary};
@@ -646,7 +646,7 @@ mod tests {
             ..CombineConfig::default()
         };
         assert!(matches!(
-            invalid.validate(),
+            invalid.validate().map_err(CombineError::from),
             Err(CombineError::InvalidConfig(_))
         ));
     }

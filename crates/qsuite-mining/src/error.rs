@@ -44,6 +44,7 @@ impl From<qsuite_llm_client::LlmError> for MiningError {
         use qsuite_llm_client::LlmError as ClientError;
         match error {
             ClientError::Io(e) => Self::Io(e),
+            ClientError::ConfigValue(e) => Self::Eval(EvalError::InvalidConfig(e)),
             ClientError::Config(e) => Self::Config(e),
             ClientError::Quota(e) => Self::Quota(e),
             ClientError::Http(e) => Self::Http(e),

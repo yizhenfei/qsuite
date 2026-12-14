@@ -1,5 +1,5 @@
 use crate::FactorStoreError;
-use qsuite_combine::{
+use qsuite_factor_types::combine::{
     CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary, StoredModelArtifact,
 };
 use serde::{Deserialize, Serialize};
@@ -376,8 +376,8 @@ impl Default for ListFactorsQuery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEvalDetail {
-    pub yearly_breakdown: Vec<qsuite_eval::YearlyMetrics>,
-    pub quantiles: Option<qsuite_eval::QuantileSummary>,
+    pub yearly_breakdown: Vec<qsuite_factor_types::eval::YearlyMetrics>,
+    pub quantiles: Option<qsuite_factor_types::eval::QuantileSummary>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorListItem {

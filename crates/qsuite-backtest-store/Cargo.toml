@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 chrono.workspace = true
-qsuite-backtest.workspace = true
+qsuite-factor-types.workspace = true
 qsuite-core.workspace = true
 qsuite-storage.workspace = true
 rusqlite.workspace = true
@@ -17,6 +17,7 @@ serde_json.workspace = true
 serde_json.features = ["float_roundtrip"]
 
 [dev-dependencies]
+qsuite-backtest.workspace = true
 qsuite-factor-store.workspace = true
 qsuite-jobs.workspace = true
 qsuite-strategy-sdk.workspace = true

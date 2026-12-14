@@ -4,6 +4,7 @@ use std::{error::Error, fmt, io};
 pub enum LlmError {
     Io(io::Error),
     Config(String),
+    ConfigValue(String),
     Quota(String),
     Http(String),
     Parse(String),
@@ -13,6 +14,7 @@ impl fmt::Display for LlmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => fmt::Display::fmt(e, f),
+            Self::ConfigValue(text) => f.write_str(text),
             Self::Config(text) => write!(f, "invalid mining config: {text}"),
             Self::Quota(text) => write!(f, "LLM quota exceeded: {text}"),
             Self::Http(text) => write!(f, "HTTP error: {text}"),

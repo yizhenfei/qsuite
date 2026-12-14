@@ -1,8 +1,8 @@
 use std::{collections::BTreeMap, fs, io};
 
 use qsuite_backtest::{
-    BacktestConfig, BacktestEngine, BacktestError, BacktestMetrics, BacktestResult, StampDutyMode,
-    export_report_dir, render_text_report,
+    BacktestConfig, BacktestEngine, BacktestError, BacktestMetrics, BacktestResult, RejectStatsExt,
+    StampDutyMode, export_report_dir, render_text_report,
 };
 use qsuite_core::{
     Board, CALENDAR_START_DATE, DailyBar, RiskStatus, SecurityInfo, SettlementCycle, TradeDate,

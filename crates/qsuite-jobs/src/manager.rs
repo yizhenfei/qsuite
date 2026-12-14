@@ -7,11 +7,11 @@ use crate::{
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
 use qsuite_factor_store::{FactorStore, FactorStoreError, PhaseKind, StudyRecord};
+use qsuite_factor_types::mining::MineConfig;
 use qsuite_llm_client::{
     CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
     probe_codex_login_status,
 };
-use qsuite_mining::MineConfig;
 use qsuite_pricing::{
     ModelPriceSchedule, PricingError, checked_calculate_cost, fetch_url_text,
     parse_pricing_with_known_models, select_rates,

@@ -207,28 +207,6 @@ pub fn export_report_dir(result: &BacktestResult, dir: &Path) -> Result<(), Back
     Ok(())
 }
 
-pub fn export_equity_csv(equity: &[crate::DailyEquityRow], dir: &Path) -> io::Result<()> {
-    write_csv(
-        dir,
-        "equity.csv",
-        "trade_date,cash,market_value,total_equity,daily_return,benchmark_close,benchmark_nav,drawdown,position_count,turnover_amount",
-        equity.iter().map(|row| {
-            [
-                row.trade_date.to_string(),
-                fixed(row.cash),
-                fixed(row.market_value),
-                fixed(row.total_equity),
-                display(row.daily_return, ""),
-                row.benchmark_close.map_or_else(String::new, fixed),
-                display(row.benchmark_nav, ""),
-                row.drawdown.to_string(),
-                row.position_count.to_string(),
-                fixed(row.turnover_amount),
-            ]
-        }),
-    )
-}
-
 pub fn report_summary(result: &BacktestResult) -> serde_json::Value {
     let meta = &result.strategy_meta;
     json!({
@@ -273,34 +251,52 @@ fn write_summary(result: &BacktestResult, dir: &Path) -> io::Result<()> {
     file.flush()
 }
 
-pub fn write_csv<const N: usize>(
-    dir: &Path,
-    name: &str,
-    header: &str,
-    rows: impl IntoIterator<Item = [String; N]>,
-) -> io::Result<()> {
-    let mut file = BufWriter::new(File::create(dir.join(name))?);
-    writeln!(file, "{header}")?;
-    for row in rows {
-        for (index, field) in row.iter().enumerate() {
-            if index > 0 {
-                file.write_all(b",")?;
-            }
-            if field.contains([',', '"', '\n', '\r']) {
-                write!(file, "\"{}\"", field.replace('"', "\"\""))?;
-            } else {
-                file.write_all(field.as_bytes())?;
-            }
-        }
-        writeln!(file)?;
-    }
-    file.flush()
-}
-
 fn display(value: Option<impl ToString>, missing: &str) -> String {
     value.map_or_else(|| missing.to_owned(), |value| value.to_string())
 }
 
 fn fixed(value: Decimal) -> String {
     format!("{value:.4}")
+}
+
+use crate::RejectStatsExt;
+use qsuite_factor_types::backtest::{BacktestRunInput, StoredTradeInput};
+pub use qsuite_factor_types::backtest::{export_equity_csv, write_csv};
+
+impl From<&BacktestResult> for BacktestRunInput {
+    fn from(result: &BacktestResult) -> Self {
+        let meta = &result.strategy_meta;
+        let config = &result.config;
+        Self {
+            strategy_name: meta.name.clone(),
+            strategy_version: meta.version.clone(),
+            strategy_description: meta.description.clone(),
+            start_date: config.start_date,
+            end_date: config.end_date,
+            data_latest_date: result.data_latest_date,
+            benchmark: config.benchmark.map(|id| id.to_string()),
+            initial_cash: config.initial_cash,
+            config_json: report_config(config),
+            params: result.params.clone(),
+            metrics: result.metrics.clone(),
+            equity_curve: result.equity_curve.clone(),
+            trades: result
+                .fills
+                .iter()
+                .map(|trade| StoredTradeInput {
+                    order_id: trade.order_id,
+                    trade_date: trade.trade_date,
+                    security_id: trade.symbol.to_string(),
+                    side: format!("{:?}", trade.side),
+                    qty: trade.qty,
+                    price: trade.price,
+                    amount: trade.amount,
+                    commission: trade.commission,
+                    stamp_duty: trade.stamp_duty,
+                    transfer_fee: trade.transfer_fee,
+                    slippage_cost: trade.slippage_cost,
+                })
+                .collect(),
+        }
+    }
 }

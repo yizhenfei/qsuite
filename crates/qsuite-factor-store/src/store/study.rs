@@ -3,7 +3,7 @@ use FactorStoreError::{
     InvalidInput, InvalidStatusTransition, StudyBoundaryViolation, StudyNotFound,
 };
 use qsuite_core::{SecurityId, TradeDate};
-use qsuite_eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
+use qsuite_factor_types::eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
 
 const DEFAULT_MISSING: &str =
     "default (no default study configured; create one with 'qfactor study create')";

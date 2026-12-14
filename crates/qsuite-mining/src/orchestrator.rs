@@ -2,9 +2,9 @@ use crate::*;
 use qsuite_data_engine::{DataEngine, DataView};
 use qsuite_eval::{
     BatchPoolStats, ComputePool, DedupPanelCache, DedupRankPanel, EvalBatch, EvalConfig,
-    EvalContext, FactorEvalReport, FactorEvalRunTiming, FactorFingerprint, FingerprintConfig,
-    PrepareStats, PreparedFingerprint, RecomputedPanelSource, default_compute_threads,
-    screen_prepared, screen_prepared_batch,
+    EvalConfigExt, EvalContext, FactorEvalReport, FactorEvalRunTiming, FactorFingerprint,
+    FingerprintConfig, PrepareStats, PreparedFingerprint, RecomputedPanelSource,
+    default_compute_threads, screen_prepared, screen_prepared_batch,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;

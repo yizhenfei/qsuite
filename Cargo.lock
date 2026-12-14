@@ -1528,6 +1528,7 @@ name = "qsuite-backtest"
 version = "0.1.0"
 dependencies = [
  "qsuite-core",
+ "qsuite-factor-types",
  "qsuite-store",
  "qsuite-strategy-sdk",
  "rust_decimal",
@@ -1544,6 +1545,7 @@ dependencies = [
  "qsuite-backtest",
  "qsuite-core",
  "qsuite-factor-store",
+ "qsuite-factor-types",
  "qsuite-jobs",
  "qsuite-storage",
  "qsuite-strategy-sdk",
@@ -1562,9 +1564,9 @@ dependencies = [
  "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
+ "qsuite-factor-types",
  "qsuite-lgbm",
  "qsuite-store",
- "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1587,6 +1589,7 @@ dependencies = [
  "parquet",
  "qsuite-core",
  "qsuite-factor",
+ "qsuite-factor-types",
  "qsuite-store",
  "serde",
  "serde_json",
@@ -1601,8 +1604,8 @@ dependencies = [
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-factor",
+ "qsuite-factor-types",
  "qsuite-store",
- "serde",
  "serde_json",
  "sha2",
 ]
@@ -1622,17 +1625,32 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "flate2",
- "qsuite-combine",
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
+ "qsuite-factor-types",
  "qsuite-storage",
  "qsuite-store",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "toml",
+]
+
+[[package]]
+name = "qsuite-factor-types"
+version = "0.1.0"
+dependencies = [
+ "qsuite-core",
+ "qsuite-factor",
+ "qsuite-llm-client",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
  "toml",
 ]
 
@@ -1665,8 +1683,8 @@ dependencies = [
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-factor-store",
+ "qsuite-factor-types",
  "qsuite-llm-client",
- "qsuite-mining",
  "qsuite-pricing",
  "qsuite-storage",
  "qsuite-store",
@@ -1687,7 +1705,7 @@ name = "qsuite-lgbm"
 version = "0.1.0"
 dependencies = [
  "libloading",
- "serde",
+ "qsuite-factor-types",
  "thiserror",
 ]
 
@@ -1695,6 +1713,7 @@ dependencies = [
 name = "qsuite-llm-client"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "log",
  "rust_decimal",
  "serde",
@@ -1715,6 +1734,7 @@ dependencies = [
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-store",
+ "qsuite-factor-types",
  "qsuite-llm-client",
  "qsuite-store",
  "rust_decimal",

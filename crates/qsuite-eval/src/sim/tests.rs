@@ -1,5 +1,6 @@
 use super::*;
 use crate::{ExecPriceMode, metrics};
+use qsuite_core::TradeDate;
 fn sample<'a>(signals: &'a [Vec<f64>], prices: Vec<Vec<f64>>, groups: &'a [u16]) -> Sample<'a> {
     let dates: Vec<TradeDate> = [
         "2023-12-28",

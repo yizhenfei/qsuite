@@ -265,11 +265,8 @@ pub(crate) fn normalize_endpoint(endpoint: &str) -> String {
     }
 }
 
-fn unix_time_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
+fn retry_timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 impl LlmProvider for OpenAiCompatClient {
@@ -299,8 +296,8 @@ impl LlmProvider for OpenAiCompatClient {
                     Ok(completion) => return Ok(completion),
                     Err((error, true)) if attempt < self.cfg.max_retries => {
                         self.retry(format!(
-                            "[qsuite-llm] timestamp_ms={} model={} attempt {}/{} failed: {error}; retrying in {delay_ms}ms",
-                            unix_time_ms(),
+                            "[qsuite-llm] timestamp={} model={} attempt {}/{} failed: {error}; retrying in {delay_ms}ms",
+                            retry_timestamp(),
                             self.cfg.model,
                             attempt + 1,
                             max_attempts,
@@ -312,8 +309,8 @@ impl LlmProvider for OpenAiCompatClient {
                 Err(error) if attempt < self.cfg.max_retries && error.is_transient() => {
                     let detail = error.into_llm_error();
                     self.retry(format!(
-                        "[qsuite-llm] timestamp_ms={} model={} attempt {}/{} failed (timeout={}s): {detail}; retrying in {delay_ms}ms",
-                        unix_time_ms(),
+                        "[qsuite-llm] timestamp={} model={} attempt {}/{} failed (timeout={}s): {detail}; retrying in {delay_ms}ms",
+                        retry_timestamp(),
                         self.cfg.model,
                         attempt + 1,
                         max_attempts,

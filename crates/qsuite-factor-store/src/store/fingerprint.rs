@@ -1,6 +1,6 @@
 use super::*;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use qsuite_eval::FactorFingerprint;
+use qsuite_factor_types::eval::FactorFingerprint;
 use std::io::{Read, Write};
 
 impl FactorStore {

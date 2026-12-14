@@ -4,10 +4,7 @@ use std::{
     path::Path,
 };
 
-use qsuite_backtest::{
-    BacktestResult,
-    report::{export_equity_csv, report_config, write_csv},
-};
+use qsuite_factor_types::backtest::{BacktestRunInput, export_equity_csv, write_csv};
 use qsuite_storage::sqlite::{self, Migration, SqliteConfig};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -53,7 +50,7 @@ impl BacktestStore {
         &self,
         name: Option<&str>,
         plugin_sha256: &str,
-        result: &BacktestResult,
+        result: impl Into<BacktestRunInput>,
     ) -> Result<BacktestRunSummary> {
         self.save_run_in_study(None, None, name, plugin_sha256, result)
     }
@@ -64,11 +61,10 @@ impl BacktestStore {
         segment_seq: Option<i32>,
         name: Option<&str>,
         plugin_sha256: &str,
-        result: &BacktestResult,
+        result: impl Into<BacktestRunInput>,
     ) -> Result<BacktestRunSummary> {
-        let config = &result.config;
-        let meta = &result.strategy_meta;
-        let config_json = serde_json::to_string(&report_config(config))?;
+        let result = result.into();
+        let config_json = serde_json::to_string(&result.config_json)?;
         let params_json = serde_json::to_string(&result.params)?;
         let metrics_json = serde_json::to_string(&result.metrics)?;
         let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
@@ -83,15 +79,15 @@ impl BacktestStore {
              ON CONFLICT(name) DO NOTHING",
             params![
                 name,
-                meta.name,
-                meta.version,
-                meta.description,
+                result.strategy_name,
+                result.strategy_version,
+                result.strategy_description,
                 plugin_sha256,
-                config.start_date.to_string(),
-                config.end_date.to_string(),
+                result.start_date.to_string(),
+                result.end_date.to_string(),
                 result.data_latest_date.to_string(),
-                config.benchmark.map(|id| id.to_string()),
-                config.initial_cash.to_string(),
+                result.benchmark,
+                result.initial_cash.to_string(),
                 result.metrics.final_equity.to_string(),
                 config_json,
                 params_json,
@@ -138,13 +134,13 @@ impl BacktestStore {
                     commission, stamp_duty, transfer_fee, slippage_cost
                  ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             )?;
-            for trade in &result.fills {
+            for trade in &result.trades {
                 insert.execute(params![
                     id,
                     trade.order_id,
                     trade.trade_date.to_string(),
-                    trade.symbol.to_string(),
-                    format!("{:?}", trade.side),
+                    trade.security_id,
+                    trade.side,
                     trade.qty,
                     trade.price.to_string(),
                     trade.amount.to_string(),

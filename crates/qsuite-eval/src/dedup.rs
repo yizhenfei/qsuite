@@ -11,7 +11,7 @@ use crate::{
 };
 use qsuite_core::TradeDate;
 use qsuite_factor::FactorSpec;
-use serde::{Deserialize, Serialize};
+
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
@@ -19,40 +19,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-#[derive(Debug, Clone)]
-pub struct FingerprintConfig {
-    pub sample_days: usize,
-    pub coarse_margin: f64,
-    pub low_coverage_fallback: f64,
-}
-
-impl Default for FingerprintConfig {
-    fn default() -> Self {
-        Self {
-            sample_days: 60,
-            coarse_margin: 0.10,
-            low_coverage_fallback: 0.50,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FactorFingerprint {
-    pub fp_config_hash: String,
-    #[serde(with = "crate::display_serde")]
-    pub data_latest_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
-    pub start_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
-    pub end_date: TradeDate,
-    pub universe: String,
-    pub neutralize: NeutralizeMode,
-    pub sample_days: usize,
-    pub security_count: usize,
-    pub coverage_ratio: f64,
-    pub data: Vec<i8>,
-}
-
+pub use qsuite_factor_types::eval::{FactorFingerprint, FingerprintConfig};
 #[derive(Debug, Clone)]
 pub struct NeutralizedPanel {
     pub dates: Vec<TradeDate>,

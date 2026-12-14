@@ -105,7 +105,10 @@ fn config_rejects_malformed_and_out_of_range_settings() {
         "[llm]\nendpoint = 'example.invalid'\nmodel = 'm'\ntemperature = nan\n[eval]\nstart_date = '2020-01-01'",
     ] {
         assert!(
-            matches!(MineConfig::parse_toml(invalid), Err(LlmError::Config(_))),
+            matches!(
+                MineConfig::parse_toml(invalid),
+                Err(qsuite_llm_client::LlmError::Config(_))
+            ),
             "{invalid}"
         );
     }
@@ -130,23 +133,21 @@ fn config_rejects_malformed_and_out_of_range_settings() {
         assert!(
             matches!(
                 MineConfig::parse_toml(&format!("{CONFIG}{extra}")),
-                Err(LlmError::Config(_))
+                Err(qsuite_llm_client::LlmError::Config(_))
             ),
             "{extra}"
         );
     }
-    for extra in [
-        "universe = 'invalid'",
-        "neutralize = 'invalid'",
-        "exec_price = 'invalid'",
+    for (extra, expected) in [
+        ("universe = 'invalid'", "invalid universe invalid"),
+        ("neutralize = 'invalid'", "invalid NeutralizeMode invalid"),
+        ("exec_price = 'invalid'", "invalid ExecPriceMode invalid"),
     ] {
-        assert!(
-            matches!(
-                MineConfig::parse_toml(&format!("{CONFIG}{extra}")),
-                Err(LlmError::Eval(_))
-            ),
-            "{extra}"
-        );
+        let error = MineConfig::parse_toml(&format!("{CONFIG}{extra}")).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let error = MiningError::from(error);
+        assert!(matches!(error, MiningError::Eval(_)));
+        assert_eq!(error.to_string(), expected);
     }
 }
 
@@ -1432,6 +1433,6 @@ fn benchmark_changes_config_hash_and_rejects_invalid_ids() {
     );
     config.eval.benchmark = Some("invalid".into());
     assert!(
-        matches!(config.validate(), Err(LlmError::Config(msg)) if msg.starts_with("eval.benchmark:"))
+        matches!(config.validate(), Err(qsuite_llm_client::LlmError::Config(msg)) if msg.starts_with("eval.benchmark:"))
     );
 }

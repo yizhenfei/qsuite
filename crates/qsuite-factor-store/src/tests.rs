@@ -1696,7 +1696,7 @@ fn v2_migrates_and_persists_mining_audit() {
 
 #[test]
 fn migrates_v4_and_archives_lgbm_factor() {
-    use qsuite_combine::{
+    use qsuite_factor_types::combine::{
         CombineConfig, CombineFactorMeta, CombineReport, FeatureImportanceRow, FoldSummary,
         StoredModelArtifact,
     };
@@ -2841,7 +2841,7 @@ fn segment_visibility_and_production_locks() {
     assert_eq!(before.items[0].segment_evals.len(), 1);
     assert_eq!(before.items[0].eval.as_ref().unwrap().id, first_id);
     assert_eq!(before.universes, ["first"]);
-    let mut combo = qsuite_combine::CombineReport {
+    let mut combo = qsuite_factor_types::combine::CombineReport {
         combo_hash: "combo".into(),
         factors: vec![],
         combine_config: Default::default(),

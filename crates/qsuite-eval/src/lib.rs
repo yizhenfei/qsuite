@@ -6,22 +6,6 @@ mod forward;
 pub use eval_batch::{EvalBatch, ScreenedEvaluation};
 use forward::ForwardReturns;
 mod dedup;
-mod display_serde {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::{fmt::Display, str::FromStr};
-    pub fn serialize<T: Display, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(v)
-    }
-    pub fn deserialize<'de, T: FromStr, D: Deserializer<'de>>(d: D) -> Result<T, D::Error>
-    where
-        T::Err: Display,
-    {
-        String::deserialize(d)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
 #[cfg(test)]
 mod fingerprint_tests;
 #[allow(clippy::float_arithmetic)]
@@ -37,11 +21,11 @@ pub use dedup::*;
 pub use metrics::{
     IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
-use qsuite_core::TradeDate;
+
 use qsuite_data_engine::DataEngine;
 pub use qsuite_data_engine::{DataEngineError as EvalError, PrepareStats};
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, ParamValue, check_factor};
-use serde::{Deserialize, Serialize};
+
 use sha2::{Digest, Sha256};
 pub use sim::{ConstraintStats, DailyEvalRow};
 use std::collections::BTreeMap;
@@ -53,47 +37,7 @@ pub use timing::{
 };
 pub use universe::EvalContext;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvalSummaryConfig {
-    #[serde(with = "crate::display_serde")]
-    pub start_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
-    pub end_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
-    pub data_latest_date: TradeDate,
-    pub trading_days: usize,
-    pub warmup_days: usize,
-    pub universe: String,
-    #[serde(default = "default_benchmark_string")]
-    pub benchmark: String,
-    pub min_list_days: i32,
-    pub neutralize: NeutralizeMode,
-    pub exec_price: ExecPriceMode,
-    pub truncation: f64,
-    pub decay: usize,
-    pub booksize: f64,
-    pub ic_horizon: usize,
-    pub quantiles: bool,
-}
-fn default_benchmark_string() -> String {
-    qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FactorEvalReport {
-    pub expr_hash: String,
-    pub eval_config_hash: String,
-    pub param_overrides_json: String,
-    pub config: EvalSummaryConfig,
-    pub ic: IcSummary,
-    pub rank_ic: IcSummary,
-    pub portfolio: PortfolioMetrics,
-    pub constraints: ConstraintStats,
-    pub yearly_breakdown: Vec<YearlyMetrics>,
-    pub quantiles: Option<QuantileSummary>,
-    pub daily: Vec<DailyEvalRow>,
-    pub ic_series: Vec<IcPeriodRow>,
-}
+pub use qsuite_factor_types::eval::{EvalSummaryConfig, FactorEvalReport};
 fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Value>) -> String {
     let bytes = serde_json::to_vec(&(
         c.start_date.to_string(),
@@ -128,7 +72,7 @@ pub fn evaluate_factor_report_with_timing(
     config: &EvalConfig,
 ) -> Result<(FactorEvalReport, EvalTiming), EvalError> {
     let started = Instant::now();
-    config.mode()?;
+    config.validate_mode()?;
     let (effective, checked) = prepare_factor(spec, config)?;
     let check_factor_us = dur_us(started.elapsed());
     let (ctx, load) = EvalContext::load_with_timing(

@@ -1,0 +1,454 @@
+use qsuite_core::SecurityId;
+use qsuite_core::TradeDate;
+use qsuite_factor::ExprEvalTiming;
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use std::{fmt, str::FromStr};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UniverseSpec {
+    Index(#[serde(with = "crate::display_serde")] SecurityId),
+    AllStock,
+    AllEtf,
+}
+impl FromStr for UniverseSpec {
+    type Err = EvalTypeError;
+    fn from_str(s: &str) -> Result<Self, EvalTypeError> {
+        match s {
+            "all-stock" => Ok(Self::AllStock),
+            "all-etf" => Ok(Self::AllEtf),
+            _ => s
+                .parse()
+                .map(Self::Index)
+                .map_err(|_| EvalTypeError::InvalidConfig(format!("invalid universe {s}"))),
+        }
+    }
+}
+impl fmt::Display for UniverseSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AllStock => f.write_str("all-stock"),
+            Self::AllEtf => f.write_str("all-etf"),
+            Self::Index(id) => id.fmt(f),
+        }
+    }
+}
+macro_rules! modes {
+    ($name:ident { $($variant:ident => $label:literal),+ })=>{
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all="lowercase")]
+        pub enum $name { $($variant),+ }
+        impl fmt::Display for $name {
+            fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
+                f.write_str(match self {$(Self::$variant => $label),+})
+            }
+        }
+        impl FromStr for $name {
+            type Err=EvalTypeError;
+            fn from_str(s:&str)->Result<Self,EvalTypeError>{
+                match s {$($label=>Ok(Self::$variant),)+ _=>Err(EvalTypeError::InvalidConfig(format!("invalid {} {s}",stringify!($name))))}
+            }
+        }
+    }
+}
+modes!(NeutralizeMode {Sector=>"sector",Industry=>"industry",Market=>"market",None=>"none"});
+modes!(ExecPriceMode {Open=>"open",Vwap=>"vwap"});
+impl NeutralizeMode {
+    pub fn default_for(u: &UniverseSpec) -> Self {
+        if matches!(u, UniverseSpec::AllEtf) {
+            Self::Market
+        } else {
+            Self::Sector
+        }
+    }
+    pub fn grouped(self) -> bool {
+        matches!(self, Self::Sector | Self::Industry)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EvalTypeError {
+    #[error("{0}")]
+    InvalidConfig(String),
+}
+#[derive(Debug, Clone)]
+pub struct EvalConfig {
+    pub start: TradeDate,
+    pub end: Option<TradeDate>,
+    pub universe: UniverseSpec,
+    pub benchmark: Option<SecurityId>,
+    pub min_list_days: i32,
+    pub neutralize: Option<NeutralizeMode>,
+    pub exec_price: ExecPriceMode,
+    pub truncation: f64,
+    pub decay: usize,
+    pub booksize: f64,
+    pub ic_horizon: usize,
+    pub quantiles: bool,
+    pub param_overrides: Vec<(String, String)>,
+}
+impl EvalConfig {
+    pub fn new(start: TradeDate) -> Self {
+        Self {
+            start,
+            end: None,
+            universe: "000300.SH".parse().expect("valid index"),
+            benchmark: None,
+            min_list_days: 60,
+            neutralize: None,
+            exec_price: ExecPriceMode::Open,
+            truncation: 0.08,
+            decay: 0,
+            booksize: 10_000_000.0,
+            ic_horizon: 1,
+            quantiles: true,
+            param_overrides: vec![],
+        }
+    }
+    pub fn resolved_benchmark(&self) -> SecurityId {
+        self.benchmark.unwrap_or_else(|| self.default_benchmark())
+    }
+    pub fn default_benchmark(&self) -> SecurityId {
+        match self.universe {
+            UniverseSpec::Index(id) => id,
+            _ => qsuite_factor::DEFAULT_BENCHMARK_INDEX
+                .parse()
+                .expect("valid default benchmark"),
+        }
+    }
+    pub fn validate_mode(&self) -> Result<NeutralizeMode, EvalTypeError> {
+        let mode = self
+            .neutralize
+            .unwrap_or_else(|| NeutralizeMode::default_for(&self.universe));
+        for (invalid, field) in [
+            (self.min_list_days < 0, "min_list_days"),
+            (!(0.0..=0.5).contains(&self.truncation), "truncation"),
+            (self.decay > 60, "decay"),
+            (
+                !self.booksize.is_finite() || self.booksize <= 0.0,
+                "booksize",
+            ),
+            (!(1..=60).contains(&self.ic_horizon), "ic_horizon"),
+            (
+                matches!(self.universe, UniverseSpec::AllEtf) && mode.grouped(),
+                "neutralize for all-etf",
+            ),
+        ] {
+            if invalid {
+                return Err(EvalTypeError::InvalidConfig(format!("invalid {field}")));
+            }
+        }
+        Ok(mode)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PanelLoadTimingSummary {
+    pub total_us: u64,
+    pub init_and_meta_us: u64,
+    pub read_corporate_action_us: u64,
+    pub read_daily_bar_us: u64,
+    pub read_index_bar_us: u64,
+    pub populate_matrix_us: u64,
+    pub rows: usize,
+    pub cols: usize,
+    pub daily_bar_rows: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextLoadTiming {
+    pub total_us: u64,
+    pub load_metadata_us: u64,
+    pub panel_load: PanelLoadTimingSummary,
+    pub build_universe_mask_us: u64,
+    pub read_industry_us: u64,
+    pub build_prices_limits_us: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpTimingSummary {
+    pub op: String,
+    pub calls: usize,
+    pub duration_us: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExprEvalTimingSummary {
+    pub total_us: u64,
+    pub compile_us: u64,
+    pub execute_us: u64,
+    pub slice_output_us: u64,
+    pub executed_nodes: usize,
+    #[serde(default)]
+    pub shared_hits: usize,
+    #[serde(default)]
+    pub shared_builds: usize,
+    pub op_timings: Vec<OpTimingSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SampleBuildTimingSummary {
+    pub total_us: u64,
+    pub read_industry_us: u64,
+    pub build_observations_us: u64,
+    pub build_prices_limits_us: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SimTimingSummary {
+    pub total_us: u64,
+    pub weights_and_neutralize_us: u64,
+    pub ic_us: u64,
+    pub portfolio_exec_us: u64,
+    pub quantiles_us: u64,
+    pub observation_days: usize,
+    #[serde(default)]
+    pub forward_rows_built: usize,
+    #[serde(default)]
+    pub forward_rows_reused: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FactorEvalRunTiming {
+    pub total_us: u64,
+    pub check_factor_us: u64,
+    pub expr_eval: ExprEvalTimingSummary,
+    pub build_observations_us: u64,
+    pub simulate: SimTimingSummary,
+    pub compute_metrics_us: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvalTiming {
+    pub total_us: u64,
+    pub check_factor_us: u64,
+    pub load_metadata_us: u64,
+    pub panel_load: PanelLoadTimingSummary,
+    pub build_universe_mask_us: u64,
+    pub expr_eval: ExprEvalTimingSummary,
+    pub sample_build: SampleBuildTimingSummary,
+    pub simulate: SimTimingSummary,
+    pub compute_metrics_us: u64,
+}
+
+fn dur_us(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+impl From<ExprEvalTiming> for ExprEvalTimingSummary {
+    fn from(timing: ExprEvalTiming) -> Self {
+        Self {
+            total_us: dur_us(timing.total),
+            compile_us: dur_us(timing.compile),
+            execute_us: dur_us(timing.execute),
+            slice_output_us: dur_us(timing.slice_output),
+            executed_nodes: timing.executed_nodes,
+            shared_hits: timing.shared_hits,
+            shared_builds: timing.shared_builds,
+            op_timings: timing
+                .op_timings
+                .into_iter()
+                .map(|op| OpTimingSummary {
+                    op: format!("{:?}", op.op),
+                    calls: op.calls,
+                    duration_us: dur_us(op.total),
+                })
+                .collect(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IcPeriodRow {
+    #[serde(with = "crate::display_serde")]
+    pub obs_date: TradeDate,
+    pub sample_count: usize,
+    pub ic: f64,
+    pub rank_ic: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IcSummary {
+    pub periods: usize,
+    pub mean: Option<f64>,
+    pub std: Option<f64>,
+    pub ir: Option<f64>,
+    pub annualized_ir: Option<f64>,
+    pub t_stat: Option<f64>,
+    pub win_rate: Option<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortfolioMetrics {
+    pub excess_pnl: f64,
+    pub total_excess_return: f64,
+    pub ann_excess_return: f64,
+    pub ann_raw_return: f64,
+    pub ann_excess_vol: Option<f64>,
+    pub ir: Option<f64>,
+    pub max_drawdown: f64,
+    pub max_dd_days: usize,
+    pub calmar: Option<f64>,
+    pub win_days_ratio: f64,
+    pub avg_long_count: f64,
+    pub avg_pool_count: f64,
+    pub one_sided_turnover: Option<f64>,
+    pub two_sided_turnover: Option<f64>,
+    pub margin_bps: Option<f64>,
+    pub fitness: Option<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YearlyMetrics {
+    pub year: i32,
+    pub trading_days: usize,
+    #[serde(flatten, deserialize_with = "deserialize_yearly_portfolio")]
+    pub metrics: PortfolioMetrics,
+}
+
+fn deserialize_yearly_portfolio<'de, D>(deserializer: D) -> Result<PortfolioMetrics, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let metrics = serde_json::Value::deserialize(deserializer)?;
+    serde_json::from_value(metrics).map_err(serde::de::Error::custom)
+}
+
+impl std::ops::Deref for YearlyMetrics {
+    type Target = PortfolioMetrics;
+    fn deref(&self) -> &Self::Target {
+        &self.metrics
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuantileBucketMetrics {
+    pub label: String,
+    pub ann_excess_return: f64,
+    pub ir: Option<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuantileSummary {
+    pub buckets: [QuantileBucketMetrics; 5],
+    pub top_bottom_spread_ann: f64,
+    pub monotonicity_corr: Option<f64>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SignalHealthSummary {
+    pub valid_days: usize,
+    pub coverage_ratio: f64,
+    pub max_tie_ratio: f64,
+    pub rank_autocorr_1d: Option<f64>,
+    pub max_pos_rank_ic: f64,
+    pub max_pos_rank_ic_t_stat: f64,
+    pub max_abs_rank_ic: f64,
+    pub max_abs_rank_ic_t_stat: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyEvalRow {
+    #[serde(with = "crate::display_serde")]
+    pub date: TradeDate,
+    pub excess_pnl: f64,
+    pub cum_excess_pnl: f64,
+    pub raw_pnl: f64,
+    pub one_sided_turnover: f64,
+    pub two_sided_turnover: f64,
+    pub long_count: usize,
+    pub pool_count: usize,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConstraintStats {
+    pub limit_up_blocked_count: usize,
+    pub limit_down_blocked_count: usize,
+    pub suspended_blocked_count: usize,
+    pub blocked_buy_amt: f64,
+    pub intended_buy_amt: f64,
+    pub limit_up_blocked_ratio: f64,
+}
+#[derive(Debug, Clone)]
+pub struct FingerprintConfig {
+    pub sample_days: usize,
+    pub coarse_margin: f64,
+    pub low_coverage_fallback: f64,
+}
+
+impl Default for FingerprintConfig {
+    fn default() -> Self {
+        Self {
+            sample_days: 60,
+            coarse_margin: 0.10,
+            low_coverage_fallback: 0.50,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorFingerprint {
+    pub fp_config_hash: String,
+    #[serde(with = "crate::display_serde")]
+    pub data_latest_date: TradeDate,
+    #[serde(with = "crate::display_serde")]
+    pub start_date: TradeDate,
+    #[serde(with = "crate::display_serde")]
+    pub end_date: TradeDate,
+    pub universe: String,
+    pub neutralize: NeutralizeMode,
+    pub sample_days: usize,
+    pub security_count: usize,
+    pub coverage_ratio: f64,
+    pub data: Vec<i8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSummaryConfig {
+    #[serde(with = "crate::display_serde")]
+    pub start_date: TradeDate,
+    #[serde(with = "crate::display_serde")]
+    pub end_date: TradeDate,
+    #[serde(with = "crate::display_serde")]
+    pub data_latest_date: TradeDate,
+    pub trading_days: usize,
+    pub warmup_days: usize,
+    pub universe: String,
+    #[serde(default = "default_benchmark_string")]
+    pub benchmark: String,
+    pub min_list_days: i32,
+    pub neutralize: NeutralizeMode,
+    pub exec_price: ExecPriceMode,
+    pub truncation: f64,
+    pub decay: usize,
+    pub booksize: f64,
+    pub ic_horizon: usize,
+    pub quantiles: bool,
+}
+fn default_benchmark_string() -> String {
+    qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorEvalReport {
+    pub expr_hash: String,
+    pub eval_config_hash: String,
+    pub param_overrides_json: String,
+    pub config: EvalSummaryConfig,
+    pub ic: IcSummary,
+    pub rank_ic: IcSummary,
+    pub portfolio: PortfolioMetrics,
+    pub constraints: ConstraintStats,
+    pub yearly_breakdown: Vec<YearlyMetrics>,
+    pub quantiles: Option<QuantileSummary>,
+    pub daily: Vec<DailyEvalRow>,
+    pub ic_series: Vec<IcPeriodRow>,
+}
+impl SignalHealthSummary {
+    pub fn record_ic(&mut self, ic: &IcSummary, min_periods: usize) {
+        if ic.periods >= min_periods
+            && let (Some(mean), Some(t)) = (ic.mean, ic.t_stat)
+            && mean.is_finite()
+            && t.is_finite()
+        {
+            if mean > 0.0 {
+                self.max_pos_rank_ic = self.max_pos_rank_ic.max(mean);
+                self.max_pos_rank_ic_t_stat = self.max_pos_rank_ic_t_stat.max(t);
+            }
+            self.max_abs_rank_ic = self.max_abs_rank_ic.max(mean.abs());
+            self.max_abs_rank_ic_t_stat = self.max_abs_rank_ic_t_stat.max(t.abs());
+        }
+    }
+}

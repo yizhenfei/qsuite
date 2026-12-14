@@ -1,5 +1,5 @@
 use super::*;
-use qsuite_eval::FactorEvalReport;
+use qsuite_factor_types::eval::FactorEvalReport;
 
 // Keep each archive column beside its report value. The same column list drives
 // both the insert and the update, so refreshing a report replaces every field.

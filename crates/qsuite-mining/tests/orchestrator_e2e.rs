@@ -868,7 +868,7 @@ fn miners_share_panels_only_within_the_same_eval_scope() {
 
 #[test]
 fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
-    use qsuite_eval::{DedupRankPanel, RecomputedPanelSource};
+    use qsuite_eval::{DedupRankPanel, EvalConfigExt, RecomputedPanelSource};
     use qsuite_factor::FieldSet;
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));

@@ -174,7 +174,9 @@ pub(super) fn execute(
         args.status = Some(FactorStatus::Accepted);
     }
     let config = args.config();
-    config.validate()?;
+    config
+        .validate()
+        .map_err(qsuite_combine::CombineError::from)?;
     let factors = if args.targets.is_empty() {
         store
             .list_factors(&ListFactorsQuery {

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+chrono.workspace = true
 log = { version = "0.4", features = ["max_level_debug"] }
 rust_decimal.workspace = true
 serde.workspace = true

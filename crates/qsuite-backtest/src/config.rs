@@ -4,7 +4,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::collections::BTreeMap;
 
-use crate::metrics::{exact_decimal, iso_date, optional_string};
+use qsuite_factor_types::backtest::{exact_decimal, iso_date, optional_string};
 
 use crate::{BacktestError, sdk_raw};
 
