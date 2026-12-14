@@ -914,6 +914,19 @@ pub enum JobSortOrder {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoscalerSettingsOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_instances: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_shutdown_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_pay_as_you_go_fallback: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SiteSettingsOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_jobs: Option<usize>,
@@ -1892,25 +1905,41 @@ impl Store {
     }
 
     pub fn get_site_settings(&self) -> Result<SiteSettingsOverride> {
+        self.get_settings("site_settings")
+    }
+
+    pub fn set_site_settings(&self, value: &SiteSettingsOverride) -> Result<()> {
+        self.set_settings("site_settings", value)
+    }
+
+    pub fn get_autoscaler_settings(&self) -> Result<AutoscalerSettingsOverride> {
+        self.get_settings("autoscaler_settings")
+    }
+
+    pub fn set_autoscaler_settings(&self, value: &AutoscalerSettingsOverride) -> Result<()> {
+        self.set_settings("autoscaler_settings", value)
+    }
+
+    fn get_settings<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
         Ok(self
             .read()
             .query_row(
-                "SELECT value_json FROM settings WHERE key='site_settings'",
-                [],
+                "SELECT value_json FROM settings WHERE key=?1",
+                [key],
                 |row| json_field(row, "value_json"),
             )
             .optional()?
             .unwrap_or_default())
     }
 
-    pub fn set_site_settings(&self, value: &SiteSettingsOverride) -> Result<()> {
+    fn set_settings(&self, key: &'static str, value: &impl Serialize) -> Result<()> {
         let raw = serde_json::to_string(value)?;
         self.write(move |tx| {
             tx.execute(
                 "INSERT INTO settings(key,value_json,updated_at)
-                VALUES ('site_settings',?1,?2)
+                VALUES (?1,?2,?3)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
-                params![raw, now()],
+                params![key, raw, now()],
             )?;
             Ok(())
         })

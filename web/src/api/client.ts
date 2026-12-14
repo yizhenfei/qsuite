@@ -1,4 +1,5 @@
 import type {
+  AutoscalerSnapshot, UpdateAutoscalerSettingsInput,
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
   CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
@@ -76,6 +77,10 @@ export const api = {
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
   logout: () => write<{ authenticated: false }>('/auth/logout', 'POST'),
   status: (signal?: AbortSignal) => request<ServiceStatus>('/status', { signal }),
+  autoscaler: (signal?: AbortSignal) => request<AutoscalerSnapshot>('/autoscaler', { signal }),
+  updateAutoscalerSettings: (input: UpdateAutoscalerSettingsInput) =>
+    write<AutoscalerSnapshot>('/autoscaler/settings', 'PUT', input),
+  releaseAllAutoscalerInstances: () => write<AutoscalerSnapshot>('/autoscaler/release-all', 'POST'),
   workers: (signal?: AbortSignal) => request<WorkerNode[]>('/workers', { signal }),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
   studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>

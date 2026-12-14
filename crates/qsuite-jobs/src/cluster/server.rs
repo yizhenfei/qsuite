@@ -307,7 +307,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             node.telemetry = telemetry;
                             if let Some(pending) = node.pending.remove(&req_id) {
                                 let _ = pending.reply.send(result);
-                                if !node.remote() {
+                                if !node.remote() || (!node.active() && node.pending.is_empty()) {
                                     cluster.updates.send_replace(());
                                 }
                             }

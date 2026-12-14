@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { ServiceStatus } from '../api/types';
+import type { AutoscalerRuntimeSettings, ServiceStatus } from '../api/types';
 import { Empty, ErrorText, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import FactorImportSettingsCard from './FactorImportSettingsCard';
@@ -17,6 +17,143 @@ function bytesLabel(bytes: number | null | undefined) {
     index += 1;
   }
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[index]}`;
+}
+
+function autoscalerFields(settings: AutoscalerRuntimeSettings) {
+  return {
+    enabled: settings.enabled,
+    fallback: settings.allow_pay_as_you_go_fallback,
+    maximum: String(settings.max_instances),
+    minutes: String(Number((settings.idle_shutdown_secs / 60).toFixed(3))),
+  };
+}
+
+function AutoscalerCard({ notify }: { notify: Notify }) {
+  const [poll, setPoll] = useState(false);
+  const query = useQuery(api.autoscaler, { interval: poll ? 5000 : undefined });
+  const { data } = query;
+  const [draft, setDraft] = useState<ReturnType<typeof autoscalerFields>>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    if (data) setPoll(data.configured);
+  }, [data?.configured]);
+
+  const provider = data?.provider;
+  const current = data && autoscalerFields(data.settings);
+  const fields = draft ?? current;
+  const dirty = fields && current && (fields.enabled !== current.enabled || fields.fallback !== current.fallback
+    || fields.maximum !== current.maximum || fields.minutes !== current.minutes);
+
+  async function submit(release: boolean) {
+    if (!fields) return;
+    setError(undefined);
+    const maxLimit = Number(fields.maximum.trim());
+    const mins = Number(fields.minutes.trim());
+    if (!release) {
+      if (!/^\d+$/.test(fields.maximum.trim()) || !Number.isSafeInteger(maxLimit) || maxLimit < 0 || maxLimit > 16) {
+        return setError('最大云算力机台数须为 0–16 之间的整数');
+      }
+      if (!Number.isFinite(mins) || mins < 1 || mins > 1440) {
+        return setError('空闲自动释放等待须为 1–1440 分钟');
+      }
+    } else if (!window.confirm('将暂停自动扩缩容，等当前批次完成后释放全部托管云实例。确定继续吗？')) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const updated = release ? await api.releaseAllAutoscalerInstances() : await api.updateAutoscalerSettings({
+        enabled: fields.enabled,
+        allow_pay_as_you_go_fallback: fields.fallback,
+        max_instances: maxLimit,
+        idle_shutdown_secs: Math.round(mins * 60),
+      });
+      query.update(() => updated);
+      query.retry();
+      setDraft(undefined);
+      notify(release ? '已暂停自动扩缩容，正在排空云实例' : '弹性云算力配置已保存');
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="surface settings-card">
+      <div className="panel-heading">
+        <h2>弹性云算力</h2>
+        {provider && <span className="muted">{provider.region_id} · {provider.instance_types.join(' / ')}</span>}
+      </div>
+      <ErrorText message={query.error} retry={query.retry} />
+      {data && !data.configured && (
+        <div className="muted">未在 qsuited.toml 配置 [autoscaler.aliyun]，当前仅使用手动接入或本机算力节点</div>
+      )}
+      {data?.configured && fields && (
+        <form className="form-stack" onSubmit={(event) => { event.preventDefault(); void submit(false); }}>
+          <div className="field-grid two">
+            <label className="check-label">
+              <input type="checkbox" disabled={busy} checked={fields.enabled}
+                onChange={e => setDraft({ ...fields, enabled: e.target.checked })} />
+              启用按需自动扩缩容
+            </label>
+            <label className="check-label">
+              <input type="checkbox" disabled={busy} checked={fields.fallback}
+                onChange={e => setDraft({ ...fields, fallback: e.target.checked })} />
+              抢占式缺货时允许回退按量付费
+            </label>
+            <label>最大云算力机台数
+              <input className="mono" type="number" min={0} max={16} step={1} required disabled={busy} value={fields.maximum}
+                onChange={e => setDraft({ ...fields, maximum: e.target.value })} />
+            </label>
+            <label>空闲自动释放等待（分钟）
+              <input className="mono" type="number" min={1} max={1440} step="any" required disabled={busy} value={fields.minutes}
+                onChange={e => setDraft({ ...fields, minutes: e.target.value })} />
+            </label>
+          </div>
+          <ErrorText message={error} />
+          <ErrorText message={data.last_error ?? undefined} />
+          {data.last_action && <div className="muted">{data.last_action}</div>}
+          <div className="settings-actions">
+            {(data.instances.length > 0 || data.settings.enabled) && (
+              <button type="button" className="button" disabled={busy} onClick={() => void submit(true)}>
+                排空并释放全部云实例
+              </button>
+            )}
+            <button type="button" className="button muted" disabled={busy}
+              onClick={() => { setDraft(autoscalerFields(data.defaults)); setError(undefined); }}>
+              填入默认值
+            </button>
+            <button type="submit" className="button primary" disabled={!dirty || busy}>
+              {busy ? '保存中…' : '保存配置'}
+            </button>
+          </div>
+          {data.instances.length > 0 && (
+            <div className="table-scroll">
+              <table className="data-table compact" aria-label="托管云实例">
+                <thead><tr>
+                  {['实例', '规格 / 可用区', '计费', '状态', '节点连接', '空闲计时'].map(label =>
+                    <th key={label} scope="col">{label}</th>)}
+                </tr></thead>
+                <tbody>{data.instances.map(instance => (
+                  <tr key={instance.instance_id}>
+                    <td className="mono">{instance.name || instance.instance_id}
+                      {instance.private_ip && <div className="muted">{instance.private_ip}</div>}
+                    </td>
+                    <td className="mono">{instance.instance_type} / {instance.zone_id || '—'}</td>
+                    <td>{instance.billing === 'spot' ? '抢占式' : '按量付费'}</td>
+                    <td>{{ booting: '启动中', running: '运行中', draining: '排空释放中' }[instance.lifecycle]}</td>
+                    <td>{instance.worker_connected ? `已接入（在途 ${instance.active_batches}）` : '等待握手'}</td>
+                    <td className="mono">{instance.idle_secs == null ? '—' : durationLabel(instance.idle_secs)}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          )}
+        </form>
+      )}
+    </section>
+  );
 }
 
 function WorkersCard({ localLimit }: { localLimit?: number }) {
@@ -205,6 +342,7 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
           </dl>
         </section>
       </div>
+      <AutoscalerCard notify={notify} />
       <WorkersCard localLimit={status?.local_max_concurrent_jobs ?? query.data?.max_concurrent_jobs} />
       <MiningSettingsCard notify={notify} />
       <FactorImportSettingsCard notify={notify} />

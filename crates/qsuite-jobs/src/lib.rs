@@ -1,3 +1,5 @@
+mod autoscaler;
+pub use autoscaler::*;
 mod background;
 pub use background::*;
 mod cluster;

@@ -187,6 +187,7 @@ impl JobManager {
                 }
             };
             m.ensure_bg_runner();
+            m.inner.autoscaler.wake.notify_one();
             Ok(task)
         })
         .await
@@ -198,6 +199,7 @@ impl JobManager {
                 .store()
                 .transition_background_task(id, BackgroundTaskStatus::Queued)?;
             m.ensure_bg_runner();
+            m.inner.autoscaler.wake.notify_one();
             Ok(task)
         })
         .await

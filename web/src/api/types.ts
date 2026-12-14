@@ -450,6 +450,54 @@ export interface MiningSettings {
   defaults: MiningSettingsInput;
 }
 
+export interface AutoscalerRuntimeSettings {
+  enabled: boolean;
+  max_instances: number;
+  idle_shutdown_secs: number;
+  allow_pay_as_you_go_fallback: boolean;
+}
+
+export type UpdateAutoscalerSettingsInput = Partial<AutoscalerRuntimeSettings>;
+
+export interface AutoscalerProviderInfo {
+  region_id: string;
+  instance_types: string[];
+  vswitch_count: number;
+  custom_image_id: string | null;
+  cluster_id: string;
+}
+
+export type CloudBillingKind = 'spot' | 'pay_as_you_go';
+export type ManagedInstanceLifecycle = 'booting' | 'running' | 'draining';
+
+export interface ManagedInstanceView {
+  instance_id: string;
+  name: string;
+  instance_type: string;
+  zone_id: string;
+  private_ip: string | null;
+  billing: CloudBillingKind;
+  lifecycle: ManagedInstanceLifecycle;
+  vcpus: number;
+  memory_mb: number;
+  worker_connected: boolean;
+  active_batches: number;
+  idle_secs: number | null;
+  created_at: string | null;
+}
+
+export interface AutoscalerSnapshot {
+  configured: boolean;
+  settings: AutoscalerRuntimeSettings;
+  defaults: AutoscalerRuntimeSettings;
+  provider: AutoscalerProviderInfo | null;
+  desired_instances: number;
+  active_demand_slots: number;
+  instances: ManagedInstanceView[];
+  last_action: string | null;
+  last_error: string | null;
+}
+
 export interface SiteSettings {
   max_concurrent_jobs: number;
   usd_to_cny: Decimal;

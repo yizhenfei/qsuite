@@ -19,11 +19,11 @@ use qsuite_factor_store::{
     StudySegmentInput, StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
-    BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage, CostPolicy,
-    FactorImportDefaults, JobManager, JobSortField, JobSortOrder, JobStatus, JobStatusFilter,
-    JobsError, MiningDefaults, PricingSourceInput, ServiceStatus, SiteSettings,
-    SubmitBackgroundTaskInput, SubmitMiningJobRequest, UpdateSiteSettingsInput,
-    maintenance::maintenance_timestamps,
+    AutoscalerSnapshot, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind,
+    BackgroundTaskPage, CostPolicy, FactorImportDefaults, JobManager, JobSortField, JobSortOrder,
+    JobStatus, JobStatusFilter, JobsError, MiningDefaults, PricingSourceInput, ServiceStatus,
+    SiteSettings, SubmitBackgroundTaskInput, SubmitMiningJobRequest, UpdateAutoscalerSettingsInput,
+    UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
@@ -48,6 +48,12 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
     let api = Router::new()
         .route("/status", get(status))
         .route("/workers", get(list_workers))
+        .route("/autoscaler", get(autoscaler))
+        .route("/autoscaler/settings", put(update_autoscaler_settings))
+        .route(
+            "/autoscaler/release-all",
+            post(release_all_autoscaler_instances),
+        )
         .route("/study-templates", get(study_templates))
         .route("/studies", get(list_studies).post(create_study))
         .route("/studies/{target}", get(get_study).put(update_study))
@@ -1455,6 +1461,23 @@ async fn update_factor_import_defaults(
         current: blocking(move || manager.update_factor_import_defaults(body)).await?,
         defaults: FactorImportDefaults::factory(),
     }))
+}
+
+async fn autoscaler(State(manager): State<JobManager>) -> Json<AutoscalerSnapshot> {
+    Json(manager.autoscaler_snapshot().await)
+}
+
+async fn update_autoscaler_settings(
+    State(manager): State<JobManager>,
+    ApiJson(input): ApiJson<UpdateAutoscalerSettingsInput>,
+) -> Result<Json<AutoscalerSnapshot>, ApiError> {
+    Ok(Json(manager.update_autoscaler_settings(input).await?))
+}
+
+async fn release_all_autoscaler_instances(
+    State(manager): State<JobManager>,
+) -> Result<Json<AutoscalerSnapshot>, ApiError> {
+    Ok(Json(manager.release_all_autoscaler_instances().await?))
 }
 
 async fn get_site_settings(State(manager): State<JobManager>) -> Json<SiteSettings> {
