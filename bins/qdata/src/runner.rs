@@ -634,6 +634,9 @@ fn market_fetch(
         format_args!("[fetch] market cutoff={date} securities={}", seeds.len()),
     )?;
     let mut config = BatchConfig::default();
+    if http.config().min_domain_interval.is_zero() {
+        config.source_intervals.clear();
+    }
     let host = qsuite_ingest::BAOSTOCK_HOST;
     let limit = config.source_limits.get(host).copied().unwrap_or(1);
     let total_seeds = seeds.len();
