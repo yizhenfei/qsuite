@@ -1,5 +1,5 @@
 use super::*;
-use qsuite_llm::{ComputeBackend, merge_compute_responses, split_compute_request};
+use qsuite_llm::ComputeBackend;
 use sha2::{Digest, Sha256};
 
 struct InFlight {
@@ -41,15 +41,15 @@ impl WorkerCluster {
     async fn request(
         self: &Arc<Self>,
         id: u64,
-        job: i64,
-        batch: u64,
+        dispatch: &Dispatch,
         payload: &ComputeRequest,
-        manifest_id: &Option<String>,
-    ) -> Result<Option<ComputeResponse>, LlmError> {
+    ) -> Result<Option<ComputeResponse>, ProtoError> {
         let req_id = self.next_id();
+        let workload = dispatch.workload;
+        let batch = dispatch.batch;
         let msg = MasterToWorker::Request {
             req_id,
-            manifest_id: manifest_id.clone(),
+            manifest_id: dispatch.manifest.clone(),
             payload: payload.clone(),
         };
         let frame = encode_frame(&msg, &[])?;
@@ -69,12 +69,11 @@ impl WorkerCluster {
                 {
                     return Ok(None);
                 }
-                let full = !matches!(payload, ComputeRequest::FinalizeRound(_))
-                    && !n.remote()
-                    && !n.pending.values().any(|p| p.job == job)
+                let full = !n.remote()
+                    && !n.pending.values().any(|p| p.workload == workload)
                     && n.pending
                         .values()
-                        .map(|p| p.job)
+                        .map(|p| p.workload)
                         .collect::<HashSet<_>>()
                         .len()
                         >= self.local_limit();
@@ -88,8 +87,10 @@ impl WorkerCluster {
                         .get_mut(&id)
                         .unwrap()
                         .pending
-                        .insert(req_id, Pending { job, reply });
-                    if let Some(last) = self.last_job_workers.lock().unwrap().get_mut(&job) {
+                        .insert(req_id, Pending { workload, reply });
+                    if let WorkloadId::MiningJob(job) = workload
+                        && let Some(last) = self.last_job_workers.lock().unwrap().get_mut(&job)
+                    {
                         if last.batch != batch {
                             last.batch = batch;
                             last.ids.clear();
@@ -101,7 +102,9 @@ impl WorkerCluster {
                     break;
                 }
             }
+            dispatch.check_drain()?;
             let _ = updates.changed().await;
+            dispatch.check_drain()?;
         }
         let _flight = InFlight {
             cluster: self.clone(),
@@ -111,27 +114,35 @@ impl WorkerCluster {
         match rx.await {
             Err(_) => Ok(None),
             Ok(Ok(out)) => Ok(Some(out)),
-            Ok(Err(e)) if e.cancelled => Err(ProtoError::Cancelled.into()),
-            Ok(Err(e)) => Err(LlmError::Config(e.message)),
+            Ok(Err(e)) if e.cancelled => Err(ProtoError::Cancelled),
+            Ok(Err(e)) => Err(ProtoError::Config(e.message)),
         }
     }
 }
 #[derive(Clone)]
 struct Dispatch {
     cluster: Arc<WorkerCluster>,
-    job: i64,
+    workload: WorkloadId,
     batch: u64,
     manifest: Option<String>,
     scope: String,
     affinity: Option<u64>,
-    drain: Arc<std::sync::atomic::AtomicBool>,
+    on_waiting: Option<Arc<dyn Fn() + Send + Sync>>,
+    drain: Arc<AtomicBool>,
 }
 impl Dispatch {
+    fn check_drain(&self) -> Result<(), ProtoError> {
+        if self.drain.load(Ordering::Acquire) || *self.cluster.closing.borrow() {
+            Err(ProtoError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
     async fn run(
         self,
         mut target: Option<u64>,
         req: ComputeRequest,
-    ) -> Result<(u64, ComputeResponse), LlmError> {
+    ) -> Result<(u64, ComputeResponse), ProtoError> {
         let mut updates = self.cluster.updates.subscribe();
         loop {
             if let Some(id) = target.take().or_else(|| {
@@ -140,20 +151,20 @@ impl Dispatch {
                     .first()
                     .map(|r| r.0)
             }) {
-                if let Some(out) = self
-                    .cluster
-                    .request(id, self.job, self.batch, &req, &self.manifest)
-                    .await?
-                {
+                if let Some(out) = self.cluster.request(id, &self, &req).await? {
                     return Ok((id, out));
                 }
             } else if self.cluster.local_limit() > 0 {
-                self.cluster.ensure_local().await?;
-            } else if self.drain.load(Ordering::Acquire) || *self.cluster.closing.borrow() {
-                return Err(ProtoError::Cancelled.into());
+                self.cluster.ensure_local(&self.drain).await?;
+                continue;
             } else {
+                self.check_drain()?;
+                if let Some(on_waiting) = &self.on_waiting {
+                    on_waiting();
+                }
                 let _ = updates.changed().await;
             }
+            self.check_drain()?;
         }
     }
 }
@@ -167,14 +178,15 @@ pub(crate) struct ClusterComputeBackend {
 impl ClusterComputeBackend {
     pub(crate) fn new(
         cluster: Arc<WorkerCluster>,
-        job: i64,
+        workload: WorkloadId,
         cancel: watch::Receiver<bool>,
-        drain: Arc<std::sync::atomic::AtomicBool>,
+        drain: Arc<AtomicBool>,
     ) -> Self {
         Self {
             dispatch: Dispatch {
                 cluster,
-                job,
+                workload,
+                on_waiting: None,
                 batch: 0,
                 manifest: None,
                 scope: String::new(),
@@ -187,7 +199,11 @@ impl ClusterComputeBackend {
             telemetry: Default::default(),
         }
     }
-    async fn finalize(&mut self, batch: FinalizeRoundBatch) -> Result<ComputeResponse, LlmError> {
+    pub(crate) fn with_on_waiting(mut self, callback: Box<dyn Fn() + Send + Sync>) -> Self {
+        self.dispatch.on_waiting = Some(callback.into());
+        self
+    }
+    async fn finalize(&mut self, batch: FinalizeRoundBatch) -> Result<ComputeResponse, ProtoError> {
         let cluster = &self.dispatch.cluster;
         let primary = cluster
             .routes(self.dispatch.affinity, &batch.panel_scope)
@@ -212,13 +228,7 @@ impl ClusterComputeBackend {
             let d = self.dispatch.clone();
             tasks.spawn(async move {
                 d.cluster
-                    .request(
-                        id,
-                        d.job,
-                        d.batch,
-                        &ComputeRequest::FinalizeRound(req),
-                        &d.manifest,
-                    )
+                    .request(id, &d, &ComputeRequest::FinalizeRound(req))
                     .await
             });
         }
@@ -229,7 +239,7 @@ impl ClusterComputeBackend {
         self.dispatch.affinity = None;
         Ok(ComputeResponse::RoundFinalized)
     }
-    async fn compute(&mut self, req: ComputeRequest) -> Result<ComputeResponse, LlmError> {
+    async fn compute(&mut self, req: ComputeRequest) -> Result<ComputeResponse, ProtoError> {
         self.dispatch.batch = self.dispatch.cluster.next_id();
         if let ComputeRequest::FinalizeRound(batch) = req {
             return self.finalize(batch).await;
@@ -251,6 +261,8 @@ impl ClusterComputeBackend {
                 .windows(2)
                 .any(|pair| !batch.probe || pair[0].candidate_index != pair[1].candidate_index),
             ComputeRequest::ComputeFingerprints(batch) => batch.items.len() > 1,
+            ComputeRequest::CurateInspect(batch) => batch.items.len() > 1,
+            ComputeRequest::EvalSeeds(batch) => batch.items.len() > 1,
             _ => false,
         };
         if split {
@@ -274,6 +286,18 @@ impl ClusterComputeBackend {
         for (id, out) in results.into_values() {
             self.touched.insert(id);
             match &out {
+                ComputeResponse::CurationPrepared(v) => {
+                    self.dispatch.scope.clone_from(&v.stock_panel_scope)
+                }
+                ComputeResponse::CurationInspected(v) => {
+                    self.dispatch.scope.clone_from(&v.meta.panel_scope)
+                }
+                ComputeResponse::SeedEvalPrepared(v) => {
+                    self.dispatch.scope.clone_from(&v.panel_scope)
+                }
+                ComputeResponse::SeedsEvaluated(v) => {
+                    self.dispatch.scope.clone_from(&v.panel_scope)
+                }
                 ComputeResponse::CandidatesEvaluated(v) => {
                     let passed = v
                         .items
@@ -300,14 +324,14 @@ impl ClusterComputeBackend {
         merge_compute_responses(responses)
     }
 }
-impl ComputeBackend for ClusterComputeBackend {
-    fn execute(
+impl KernelBackend for ClusterComputeBackend {
+    fn execute_request(
         &mut self,
         req: ComputeRequest,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> Result<ComputeResponse, LlmError> {
+        stop: &AtomicBool,
+    ) -> Result<ComputeResponse, ProtoError> {
         if stop.load(Ordering::Acquire) {
-            return Err(ProtoError::Cancelled.into());
+            return Err(ProtoError::Cancelled);
         }
         if !matches!(req, ComputeRequest::FinalizeRound(_)) {
             self.dispatch.manifest =
@@ -320,10 +344,20 @@ impl ComputeBackend for ClusterComputeBackend {
         let mut cancel = self.cancel.clone();
         tokio::runtime::Handle::current().block_on(async {
             tokio::select! {
-                _=cancel.wait_for(|v|*v)=>Err(ProtoError::Cancelled.into()),
+                biased;
+                Ok(_)=cancel.wait_for(|v|*v)=>Err(ProtoError::Cancelled),
                 result=self.compute(req)=>result
             }
         })
+    }
+}
+impl ComputeBackend for ClusterComputeBackend {
+    fn execute(
+        &mut self,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<ComputeResponse, qsuite_llm::LlmError> {
+        Ok(self.execute_request(req, stop)?)
     }
     fn telemetry(&self) -> WorkerTelemetry {
         self.telemetry.clone()
@@ -336,4 +370,94 @@ impl ComputeBackend for ClusterComputeBackend {
             .map(|r| r.1)
             .collect()
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_capacity_distinguishes_equal_ids_and_drains_waiters() {
+    use qsuite_storage::{PathSource, StorageLayout};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
+    let cluster = WorkerCluster::new(&cfg, 1, Arc::default()).unwrap();
+    let (tx, mut messages) = mpsc::unbounded_channel();
+    cluster.nodes.lock().unwrap().insert(
+        1,
+        Node {
+            hello: WorkerHello {
+                name: "local".into(),
+                kind: WorkerKind::Local,
+                build_id: QSUITE_BUILD_ID.into(),
+                protocol_version: PROTOCOL_VERSION,
+                pid: 1,
+                cpu_cores: 2,
+                compute_threads: 2,
+                total_memory_mb: 1024,
+                field_cache_limit_mb: 128,
+                dedup_cache_limit_mb: 128,
+                cas_disk_limit_mb: 0,
+            },
+            peer: "127.0.0.1:1".parse().unwrap(),
+            connected_at: Utc::now(),
+            state: WorkerState::Active,
+            telemetry: Default::default(),
+            pending: Default::default(),
+            tx,
+        },
+    );
+    let (_cancel, rx) = watch::channel(false);
+    let dispatch = |workload| {
+        ClusterComputeBackend::new(cluster.clone(), workload, rx.clone(), Arc::default()).dispatch
+    };
+    let req = ComputeRequest::PrepareCuration(Default::default());
+    let background = dispatch(WorkloadId::BackgroundTask(1));
+    let running = cluster.request(1, &background, &req);
+    tokio::pin!(running);
+    tokio::select! {
+        _=&mut running=>panic!("missing worker response"),
+        frame=messages.recv()=>assert!(matches!(frame,Some(WsMessage::Binary(_)))),
+    }
+    assert!(cluster.snapshot().workers[0].active_jobs.is_empty());
+    assert!(cluster.active_workers(1).is_empty());
+    for workload in [
+        WorkloadId::MiningJob(1),
+        WorkloadId::SeedRun(1),
+        WorkloadId::CurationRun(1),
+    ] {
+        let waiting = dispatch(workload);
+        let request = cluster.request(1, &waiting, &req);
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _=&mut request=>panic!("local slot was busy"),
+            _=tokio::task::yield_now()=>{}
+        }
+        assert!(messages.is_empty());
+        waiting.drain.store(true, Ordering::Release);
+        cluster.changed();
+        assert!(matches!(
+            timeout(Duration::from_secs(1), request).await.unwrap(),
+            Err(ProtoError::Cancelled)
+        ));
+    }
+    background.drain.store(true, Ordering::Release);
+    cluster.changed();
+    let (_, pending) = cluster
+        .nodes
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .pending
+        .drain()
+        .next()
+        .unwrap();
+    pending
+        .reply
+        .send(Ok(ComputeResponse::RoundFinalized))
+        .unwrap();
+    assert!(matches!(
+        running.await,
+        Ok(Some(ComputeResponse::RoundFinalized))
+    ));
+    assert!(messages.is_empty());
 }

@@ -1,7 +1,9 @@
 use crate::{ProtoError, WireFingerprint, decode_frame, encode_frame};
 pub use crate::{gate::*, memory::*, perf::*};
+use qsuite_core::{SecurityId, TradeDate};
 use qsuite_eval::{
-    BatchPoolStats, EvalConfig, FactorEvalReport, FingerprintConfig, SignalHealthSummary,
+    BatchPoolStats, EvalConfig, ExecPriceMode, FactorEvalReport, FingerprintConfig, NeutralizeMode,
+    SignalHealthSummary, UniverseSpec,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -42,7 +44,10 @@ pub struct ComputeErrorWire {
 impl From<ProtoError> for ComputeErrorWire {
     fn from(e: ProtoError) -> Self {
         Self {
-            message: e.to_string(),
+            message: match &e {
+                ProtoError::Config(message) | ProtoError::Parse(message) => message.clone(),
+                _ => e.to_string(),
+            },
             cancelled: matches!(e, ProtoError::Cancelled),
         }
     }
@@ -83,6 +88,10 @@ pub enum WorkerToMaster {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeRequest {
+    PrepareCuration(PrepareCurationRequest),
+    CurateInspect(CurateInspectBatch),
+    PrepareSeedEval(PrepareSeedEvalRequest),
+    EvalSeeds(EvalSeedBatch),
     ComputeFingerprints(ComputeFingerprintsBatch),
     EvalCandidates(EvalCandidatesBatch),
     RefreshFingerprints(RefreshFingerprintsBatch),
@@ -91,6 +100,10 @@ pub enum ComputeRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeResponse {
+    CurationPrepared(PrepareCurationOutput),
+    CurationInspected(CurateInspectOutput),
+    SeedEvalPrepared(PrepareSeedEvalOutput),
+    SeedsEvaluated(EvalSeedOutput),
     FingerprintsComputed(ComputeFingerprintsOutput),
     CandidatesEvaluated(EvalCandidatesOutput),
     FingerprintsRefreshed(RefreshFingerprintsOutput),
@@ -218,6 +231,7 @@ impl WorkerToMaster {
             match response {
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
+                ComputeResponse::CurationInspected(o) => Some(&mut o.blobs),
                 ComputeResponse::CandidatesEvaluated(o) => Some(&mut o.blobs),
                 _ => None,
             }
@@ -238,4 +252,129 @@ impl WorkerToMaster {
         }
         Ok(msg)
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrepareCurationRequest {
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub stock_anchor_start: Option<TradeDate>,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub stock_anchor_end: Option<TradeDate>,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub etf_anchor_start: Option<TradeDate>,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub etf_anchor_end: Option<TradeDate>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepareCurationOutput {
+    pub stock_cfg: EvalConfig,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub stock_start: TradeDate,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub stock_end: TradeDate,
+    pub stock_fp_hash: String,
+    pub stock_panel_scope: String,
+    pub etf_cfg: EvalConfig,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub etf_start: TradeDate,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub etf_end: TradeDate,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurateInspectBatch {
+    pub eval: EvalConfig,
+    pub fp: FingerprintConfig,
+    pub warmup_days: usize,
+    pub items: Vec<CurateInspectItem>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurateInspectItem {
+    pub factor_id: i64,
+    pub expr_toml: String,
+    pub forced: bool,
+    pub shortcut: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurateInspectOutput {
+    pub meta: ContextMeta,
+    pub resolved_eval: EvalConfig,
+    pub items: Vec<CurateInspectResult>,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CurateHealthVerdict {
+    Keep,
+    LowCoverage,
+    DegenerateTies,
+    UntradableFlicker,
+    EmpiricalDeadwood,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurateInspectResult {
+    pub factor_id: i64,
+    pub verdict: CurateHealthVerdict,
+    pub coverage_ratio: f64,
+    pub max_tie_ratio: f64,
+    pub rank_autocorr_1d: Option<f64>,
+    pub anchor_max_abs_ic: f64,
+    pub fingerprint: Option<WireFingerprint>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepareSeedEvalRequest {
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub segment_start: TradeDate,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub segment_end: Option<TradeDate>,
+    pub universe: UniverseSpec,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub benchmark: SecurityId,
+    pub min_list_days: usize,
+    pub neutralize: NeutralizeMode,
+    pub exec_price: ExecPriceMode,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrepareSeedEvalOutput {
+    pub eval: EvalConfig,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub resolved_end: TradeDate,
+    pub eval_config_hash: String,
+    pub fp_config_hash: String,
+    pub panel_scope: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSeedBatch {
+    pub eval: EvalConfig,
+    pub warmup_days: usize,
+    #[serde(default)]
+    pub shared_exprs: Vec<String>,
+    pub min_rank_ic_mean: f64,
+    pub min_fitness: f64,
+    pub auto_flip_sign: bool,
+    pub items: Vec<EvalSeedItem>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSeedItem {
+    pub factor_id: i64,
+    pub expr_toml: String,
+    pub flip_only: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSeedOutput {
+    pub panel_scope: String,
+    pub items: Vec<EvalSeedResult>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSeedResult {
+    pub factor_id: i64,
+    pub signal_passed: bool,
+    pub winner: Option<EvalSeedWinner>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSeedWinner {
+    pub flipped: bool,
+    pub expr_toml: String,
+    pub fitness: f64,
+    pub ir: f64,
+    pub report: FactorEvalReport,
 }

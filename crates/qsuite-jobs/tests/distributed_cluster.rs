@@ -21,6 +21,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 fn binary() -> PathBuf {
+    if let Some(path) = option_env!("CARGO_BIN_EXE_qworker") {
+        return PathBuf::from(path);
+    }
     let exe = std::env::current_exe().unwrap();
     exe.ancestors()
         .skip(1)
@@ -106,7 +109,13 @@ async fn wait(mut condition: impl FnMut() -> bool) {
 impl Cluster {
     async fn start(server: &Server, local: usize) -> Self {
         let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
-        seed_study(&FactorStore::new(layout.db_path()), "default");
+        let store = FactorStore::new(layout.db_path());
+        if matches!(
+            store.resolve_study(Some("default")),
+            Err(qsuite_factor_store::FactorStoreError::StudyNotFound(_))
+        ) {
+            seed_study(&store, "default");
+        }
         let mut cfg = JobsConfig::new(layout);
         cfg.worker_server = Some(WorkerServerConfig {
             bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -644,4 +653,369 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":55,"cached_input_tokens
         [(30, 25, 10), (50, 20, 14)]
     );
     cluster.finish().await;
+}
+
+use qsuite_factor_store::{
+    CreateFactorInput, CurateOptions, CurationRunMode, CurationRunStatus, FactorSource,
+    StudySeedOptions, StudySeedRunStatus,
+};
+use qsuite_jobs::{
+    BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus as BgStatus, SubmitBackgroundTaskInput,
+};
+
+fn add_expressions(store: &FactorStore, count: usize) {
+    for n in 1..=count {
+        let expr = match n {
+            1 => "close".to_owned(),
+            2 => "-close".to_owned(),
+            3 => "to_raw_number(volume)".to_owned(),
+            _ => format!("to_raw_number(volume) + {n} * ts_ret(close, {})", 1 + n % 5),
+        };
+        store
+            .create_factor(CreateFactorInput {
+                name: None,
+                description: None,
+                expr_toml: &format!("[steps]\noutput='{expr}'"),
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            })
+            .unwrap();
+    }
+}
+
+fn curation_input() -> SubmitBackgroundTaskInput {
+    SubmitBackgroundTaskInput {
+        kind: BackgroundTaskKind::FactorCuration,
+        params: serde_json::json!({"mode":"full_rebuild","batch_size":4}),
+    }
+}
+async fn wait_background(
+    m: &JobManager,
+    id: i64,
+    condition: impl Fn(&BackgroundTask) -> bool,
+) -> BackgroundTask {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let task = m.get_background_task(id).await.unwrap();
+            assert_ne!(task.status, BgStatus::Failed, "{task:?}");
+            if condition(&task) {
+                break task;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+fn waiting(task: &BackgroundTask) -> bool {
+    task.status == BgStatus::Running && task.stage == "等待算力节点接入"
+}
+fn check_cache(manager: &JobManager, names: [&str; 2]) {
+    let home = &manager.layout().home_dir;
+    assert!(!home.join(".local-qworker.toml").exists());
+    for name in names {
+        let cache = home.join(name);
+        let manifest = qsuite_store::DataStore::new(&cache)
+            .read_manifest()
+            .unwrap();
+        assert!(
+            cache
+                .join(&manifest.tables.daily_bar.unwrap().partitions[0].path)
+                .exists()
+        );
+    }
+}
+
+#[tokio::test]
+async fn background_zero_slots_drain_while_waiting() {
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = cluster.manager.clone();
+    let id = m.submit_background_task(curation_input()).await.unwrap().id;
+    wait_background(&m, id, waiting).await;
+    cluster.finish().await;
+    let task = m.get_background_task(id).await.unwrap();
+    assert_eq!(task.status, BgStatus::Queued);
+    assert_eq!(task.stage, "服务重启待自动续跑");
+    let store = FactorStore::new(m.layout().db_path());
+    let partial = &store.list_curation_runs(1).unwrap()[0];
+    assert_eq!(partial.status, CurationRunStatus::Failed);
+    assert_eq!(partial.error_message.as_deref(), Some("drain_requested"));
+    assert_eq!(partial.scanned_count, 0);
+}
+
+#[tokio::test]
+async fn distributed_background_curation_wait_pause_drain_and_resume() {
+    const TOTAL: usize = 64;
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = cluster.manager.clone();
+    let store = FactorStore::new(m.layout().db_path());
+    add_expressions(&store, TOTAL);
+    let id = m.submit_background_task(curation_input()).await.unwrap().id;
+    wait_background(&m, id, waiting).await;
+    assert_eq!(
+        timeout(Duration::from_secs(5), m.pause_background_task(id))
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BgStatus::Paused
+    );
+    m.resume_background_task(id).await.unwrap();
+    wait_background(&m, id, waiting).await;
+    let (mut a, mut b) = tokio::join!(cluster.remote("bg-a", 2), cluster.remote("bg-b", 2));
+    wait_background(&m, id, |t| {
+        t.progress_done > 0 && t.stage == "评估股票域因子"
+    })
+    .await;
+    assert!(
+        m.cluster_status()
+            .workers
+            .iter()
+            .all(|w| w.active_jobs.is_empty())
+    );
+    cluster.finish().await;
+    let drained = m.get_background_task(id).await.unwrap();
+    assert_eq!(drained.status, BgStatus::Queued);
+    assert_eq!(drained.stage, "服务重启待自动续跑");
+    assert!((1..TOTAL).contains(&drained.progress_done));
+    let partial = &store.list_curation_runs(1).unwrap()[0];
+    assert_eq!(partial.status, CurationRunStatus::Failed);
+    assert_eq!(partial.error_message.as_deref(), Some("drain_requested"));
+    assert_eq!(partial.scanned_count, drained.progress_done);
+    a.kill().await.unwrap();
+    b.kill().await.unwrap();
+    drop(m);
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    assert_eq!(
+        wait_background(m, id, waiting).await.progress_done,
+        drained.progress_done
+    );
+    let (_a, _b) = tokio::join!(cluster.remote("resume-a", 2), cluster.remote("resume-b", 2));
+    let completed = wait_background(m, id, |t| t.status == BgStatus::Completed).await;
+    assert_eq!(
+        (completed.progress_done, completed.progress_total),
+        (TOTAL, TOTAL)
+    );
+    assert_eq!(store.curation_stats().unwrap().pending_factors, 0);
+    assert_eq!(
+        store.list_curation_runs(1).unwrap()[0].scanned_count,
+        TOTAL - drained.progress_done
+    );
+    check_cache(m, ["resume-a", "resume-b"]);
+    let reference = FactorStore::new(server.dir.path().join("single.db"));
+    seed_study(&reference, "default");
+    add_expressions(&reference, TOTAL);
+    let mut data =
+        qsuite_data_engine::DataEngine::new(qsuite_store::DataStore::new(m.layout().market_dir()));
+    let single = reference
+        .curate_factors(
+            &mut data,
+            None,
+            &CurateOptions {
+                mode: CurationRunMode::FullRebuild,
+                batch_size: Some(4),
+                compute_threads: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        completed.summary["detail"],
+        serde_json::to_value(&single.detail).unwrap()
+    );
+    for n in 1..=TOTAL {
+        let get = |s: &FactorStore| s.get_factor_curation(&n.to_string()).unwrap().unwrap();
+        let actual = get(&store);
+        let expected = get(&reference);
+        assert_eq!(actual.verdict, expected.verdict, "factor {n}");
+        assert_eq!(actual.canonical_factor_id, expected.canonical_factor_id);
+        assert_eq!(actual.fp_config_hash, expected.fp_config_hash);
+    }
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn distributed_seed_fanout_and_spot_disconnect() {
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = FactorStore::new(m.layout().db_path());
+    const TOTAL: usize = 48;
+    add_expressions(&store, TOTAL);
+    seed_study(&store, "destination");
+    let (mut a, _b) = tokio::join!(cluster.remote("seed-a", 2), cluster.remote("seed-b", 2));
+    let run = m
+        .start_study_seed(
+            "destination".into(),
+            StudySeedOptions {
+                auto_curate: false,
+                min_fitness: 0.0,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    wait(|| {
+        m.cluster_status()
+            .workers
+            .iter()
+            .all(|w| !w.telemetry.warm_scopes.is_empty())
+    })
+    .await;
+    check_cache(m, ["seed-a", "seed-b"]);
+    assert!(
+        m.cluster_status()
+            .workers
+            .iter()
+            .all(|w| w.active_jobs.is_empty())
+    );
+    a.kill().await.unwrap();
+    wait(|| {
+        matches!(
+            store.get_study_seed_run(run.id).unwrap().status,
+            StudySeedRunStatus::Completed | StudySeedRunStatus::Failed
+        )
+    })
+    .await;
+    let saved = store.get_study_seed_run(run.id).unwrap();
+    assert_eq!(saved.status, StudySeedRunStatus::Completed, "{saved:?}");
+    assert!(saved.accepted_count > 0, "{saved:?}");
+    assert_eq!(saved.evaluated_count, TOTAL);
+    assert_eq!(saved.consecutive_failures, 0);
+    let rows: usize = rusqlite::Connection::open(store.path())
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM study_seed_run_items WHERE run_id=?",
+            [run.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, TOTAL);
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn cached_seed_scores_dispatch_only_flips_and_misses() {
+    use qsuite_eval::{ComputePool, DedupPanelCache, EvalConfig, NeutralizeMode, UniverseSpec};
+    use qsuite_factor_store::StudySeedExecutionOutcome;
+    use qsuite_llm::ShardedComputeBackend;
+    struct Recording {
+        inner: ShardedComputeBackend,
+        batches: Vec<EvalSeedBatch>,
+        finalized: bool,
+    }
+    impl KernelBackend for Recording {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match &req {
+                ComputeRequest::EvalSeeds(batch) => self.batches.push(batch.clone()),
+                ComputeRequest::FinalizeRound(batch) => {
+                    self.finalized |= !batch.clear_stash_hashes.is_empty()
+                }
+                _ => {}
+            }
+            self.inner.execute_request(req, stop)
+        }
+    }
+
+    let server = Server::with_stocks(0, 40).await;
+    let store = FactorStore::new(server.dir.path().join("cache.db"));
+    seed_study(&store, "source");
+    add_expressions(&store, 4);
+    let worker = || {
+        ComputeKernel::new(
+            Arc::new(qsuite_data_engine::SharedDataEngine::new(
+                qsuite_store::DataStore::new(server.dir.path().join("market")),
+            )),
+            Arc::new(ComputePool::new(2)),
+            Arc::new(DedupPanelCache::new(1024 * 1024)),
+        )
+    };
+    let mut backend = Recording {
+        inner: ShardedComputeBackend::new(vec![(1, worker()), (1, worker())]),
+        batches: Vec::new(),
+        finalized: false,
+    };
+    let mut eval = EvalConfig::new("2024-01-05".parse().unwrap());
+    eval.universe = UniverseSpec::AllStock;
+    eval.neutralize = Some(NeutralizeMode::None);
+    let request = EvalCandidatesBatch {
+        eval,
+        fp: Default::default(),
+        quality_gate: QualityGateConfig {
+            auto_flip_sign: false,
+            ..Default::default()
+        },
+        warmup_days: 0,
+        probe: false,
+        extra_fields: vec![],
+        items: ["close", "-close"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, expr)| EvalCandidateItem {
+                key_id: i + 1,
+                candidate_index: i,
+                expr_toml: format!("[steps]\noutput='{expr}'"),
+                unflipped_toml: None,
+            })
+            .collect(),
+    };
+    let ComputeResponse::CandidatesEvaluated(scores) = backend
+        .execute_request(
+            ComputeRequest::EvalCandidates(request),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    for score in scores.items {
+        let report = score.evaluation.unwrap().unwrap().report;
+        store
+            .save_factor_eval(&score.key_id.to_string(), &report)
+            .unwrap();
+    }
+    seed_study(&store, "target");
+    let run = store
+        .create_study_seed_run(
+            Some("target"),
+            &StudySeedOptions {
+                auto_curate: false,
+                min_fitness: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let StudySeedExecutionOutcome::Completed(done) = store
+        .execute_study_seed_run_with_backend(run.id, &mut backend, None)
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(done.eval_cache_hits, 2);
+    assert_eq!(done.evaluated_count, 4);
+    assert_eq!(backend.batches.len(), 1);
+    let batch = &backend.batches[0];
+    assert_eq!(batch.shared_exprs.len(), 4);
+    assert_eq!(batch.warmup_days, 5);
+    assert_eq!(
+        batch
+            .items
+            .iter()
+            .map(|i| (i.factor_id, i.flip_only))
+            .collect::<Vec<_>>(),
+        [(2, true), (3, false), (4, false)]
+    );
+    assert!(backend.finalized);
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=1 AND eval_cache_hit AND cached_eval_id IS NOT NULL AND eval_report_json IS NULL").unwrap().exists([run.id]).unwrap());
+    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=2 AND eval_cache_hit AND flipped AND cached_eval_id IS NULL AND eval_report_json IS NOT NULL").unwrap().exists([run.id]).unwrap());
 }

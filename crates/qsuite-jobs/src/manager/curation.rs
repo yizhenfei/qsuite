@@ -1,24 +1,10 @@
-use super::{FactorStore, JobManager, JobsError, PhaseKind, Result, SqliteConfig};
-
+use super::{Arc, FactorStore, JobManager, JobsError, Result, SqliteConfig, watch};
+use crate::cluster::{ClusterComputeBackend, WorkloadId};
 use qsuite_factor_store::{
     CurateOptions, CurationRunMode, CurationRunRecord, StudySeedOptions, StudySeedReport,
 };
-
-struct ActiveSeed {
-    manager: JobManager,
-    id: i64,
-}
-
-impl Drop for ActiveSeed {
-    fn drop(&mut self) {
-        self.manager
-            .inner
-            .active_seeds
-            .lock()
-            .unwrap()
-            .remove(&self.id);
-    }
-}
+use qsuite_worker_proto::{KernelBackend, KernelSession};
+use std::sync::atomic::AtomicBool;
 
 impl JobManager {
     fn pool(&self) -> &qsuite_eval::ComputePool {
@@ -32,6 +18,27 @@ impl JobManager {
             )
         })
     }
+
+    pub(super) fn with_backend<T>(
+        &self,
+        workload: WorkloadId,
+        cancel: watch::Receiver<bool>,
+        drain: Arc<AtomicBool>,
+        on_waiting: Option<Box<dyn Fn() + Send + Sync>>,
+        run: impl FnOnce(&mut dyn KernelBackend) -> Result<T>,
+    ) -> Result<T> {
+        if self.inner.cluster.is_serving() {
+            let mut backend =
+                ClusterComputeBackend::new(self.inner.cluster.clone(), workload, cancel, drain);
+            if let Some(callback) = on_waiting {
+                backend = backend.with_on_waiting(callback);
+            }
+            run(&mut backend)
+        } else {
+            let mut data = self.inner.engine.new_session().into();
+            KernelSession::with_local_cache(&mut data, self.pool(), |session| run(session))
+        }
+    }
     pub(super) fn factor_store(&self) -> FactorStore {
         FactorStore::with_config(
             self.layout().db_path(),
@@ -44,28 +51,44 @@ impl JobManager {
         mode: CurationRunMode,
         wait: bool,
     ) -> Result<CurationRunRecord> {
+        let guard = self
+            .inner
+            .direct_runner
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| JobsError::Conflict("curation is already running".into()))?;
         let (run, task) = self
             .blocking(move |manager| {
-                let run = {
-                    let _lock = manager
-                        .inner
-                        .factor_write_lock
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    manager.factor_store().start_curation_run(mode)?
-                };
+                let run = manager.store().start_direct_curation(mode)?;
                 let id = run.id;
                 let task = tokio::spawn(async move {
-                    let result = manager.run_curation(id, mode).await;
+                    let _guard = guard;
+                    let result = manager
+                        .blocking(move |m| {
+                            let drain = m.inner.direct_drain.clone();
+                            let opts = CurateOptions {
+                                mode,
+                                existing_run_id: Some(id),
+                                drain: Some(drain.clone()),
+                                ..Default::default()
+                            };
+                            let (_cancel, rx) = watch::channel(false);
+                            m.with_backend(
+                                WorkloadId::CurationRun(id),
+                                rx,
+                                drain,
+                                None,
+                                |backend| {
+                                    Ok(m.factor_store()
+                                        .curate_factors_with_backend(backend, &opts, None)?)
+                                },
+                            )
+                        })
+                        .await;
                     if let Err(err) = &result {
                         let message = err.to_string();
                         manager
                             .blocking(move |m| {
-                                let _lock = m
-                                    .inner
-                                    .factor_write_lock
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
                                 Ok(m.factor_store().fail_curation_run(id, &message)?)
                             })
                             .await?;
@@ -81,68 +104,17 @@ impl JobManager {
             Ok(run)
         }
     }
-
-    async fn run_curation(&self, id: i64, mode: CurationRunMode) -> Result<CurationRunRecord> {
-        self.blocking(move |m| {
-            let _lock = m
-                .inner
-                .factor_write_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut data = m.inner.engine.new_session().into();
-            let opts = CurateOptions {
-                mode,
-                existing_run_id: Some(id),
-                ..Default::default()
-            };
-            Ok(m.factor_store()
-                .curate_factors(&mut data, Some(m.pool()), &opts)?)
-        })
-        .await
-    }
-
     pub async fn seed_study(
         &self,
         target: String,
         options: StudySeedOptions,
     ) -> Result<StudySeedReport> {
-        let study = self
-            .blocking(move |m| Ok(m.factor_store().resolve_study(Some(&target))?))
-            .await?;
-        if !study.is_phase_active(PhaseKind::FactorMining) {
-            return Err(JobsError::Conflict(format!(
-                "factor_mining is not active in study {}",
-                study.name
-            )));
-        }
-        let id = study.id;
-        if !self.inner.active_seeds.lock().unwrap().insert(id) {
-            return Err(JobsError::Conflict("study seed already in progress".into()));
-        }
-        let guard = ActiveSeed {
-            manager: self.clone(),
-            id,
-        };
-        tokio::spawn(async move {
-            guard
-                .manager
-                .blocking(move |m| {
-                    let _lock = m
-                        .inner
-                        .factor_write_lock
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let mut data = m.inner.engine.new_session().into();
-                    Ok(m.factor_store().seed_study(
-                        Some(&id.to_string()),
-                        &mut data,
-                        Some(m.pool()),
-                        &options,
-                    )?)
-                })
-                .await
+        let run = self.start_study_seed(target, options, true).await?;
+        run.report.ok_or_else(|| {
+            JobsError::External(
+                run.error_message
+                    .unwrap_or_else(|| "study seed interrupted".into()),
+            )
         })
-        .await
-        .map_err(std::io::Error::other)?
     }
 }

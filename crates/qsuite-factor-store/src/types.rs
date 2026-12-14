@@ -111,8 +111,24 @@ pub struct CurationStats {
     pub active_run: Option<CurationRunRecord>,
     pub last_completed_run: Option<CurationRunRecord>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurationProgress {
+    pub stage: String,
+    pub batch_scanned: usize,
+    pub batch_kept: usize,
+    pub batch_dup: usize,
+    pub batch_low_quality: usize,
+    pub total_remaining_at_start: usize,
+    pub stock_anchor_range: String,
+    pub etf_anchor_range: Option<String>,
+    pub detail_delta: BTreeMap<String, usize>,
+}
 #[derive(Debug, Clone)]
 pub struct CurateOptions {
+    pub reset_before_run: Option<bool>,
+    pub batch_size: Option<usize>,
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub mode: CurationRunMode,
     pub stock_anchor_start: Option<TradeDate>,
     pub stock_anchor_end: Option<TradeDate>,
@@ -147,6 +163,47 @@ pub struct StudySeedReport {
     pub accepted_factor_ids: Vec<i64>,
     pub elapsed_ms: u64,
 }
+controlled_enum!(StudySeedRunStatus, "snake_case", Queued => "queued", Running => "running",
+    Completed => "completed", Cancelled => "cancelled", Failed => "failed");
+controlled_enum!(StudySeedRunPhase, "snake_case", Queued => "queued", Curating => "curating",
+    Selecting => "selecting", Evaluating => "evaluating", Deduping => "deduping", Admitting => "admitting",
+    Completed => "completed", Cancelled => "cancelled", Failed => "failed");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudySeedRunRecord {
+    pub id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub status: StudySeedRunStatus,
+    pub phase: StudySeedRunPhase,
+    pub options: StudySeedOptions,
+    pub candidates_total: usize,
+    pub evaluated_count: usize,
+    pub eval_cache_hits: usize,
+    pub signal_passed_count: usize,
+    pub quality_passed_count: usize,
+    pub deduped_count: usize,
+    pub corr_rejected_count: usize,
+    pub accepted_count: usize,
+    pub flipped_count: usize,
+    pub already_in_study_count: usize,
+    pub consecutive_failures: usize,
+    pub resume_count: usize,
+    pub report: Option<StudySeedReport>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum StudySeedExecutionOutcome {
+    Completed(StudySeedRunRecord),
+    Interrupted,
+}
+
 impl Default for CurateOptions {
     fn default() -> Self {
         Self {
@@ -158,6 +215,10 @@ impl Default for CurateOptions {
             dry_run: false,
             compute_threads: None,
             existing_run_id: None,
+            reset_before_run: None,
+            batch_size: None,
+            stop: None,
+            drain: None,
         }
     }
 }

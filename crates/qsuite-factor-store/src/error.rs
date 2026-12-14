@@ -4,6 +4,7 @@ use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactorStoreError {
+    Interrupted(String),
     Conflict(String),
     InvalidInput(String),
     NotFound(String),
@@ -36,6 +37,7 @@ impl FactorStoreError {
         match self {
             Self::StudyNotFound(_)
             | Self::StudyBoundaryViolation(_)
+            | Self::Interrupted(_)
             | Self::Conflict(_)
             | Self::InvalidInput(_)
             | Self::NotFound(_)
@@ -53,6 +55,7 @@ impl fmt::Display for FactorStoreError {
         match self {
             Self::StudyNotFound(s) => write!(f, "study {s:?} not found"),
             Self::StudyBoundaryViolation(s)
+            | Self::Interrupted(s)
             | Self::Conflict(s)
             | Self::InvalidInput(s)
             | Self::InvalidStatusTransition(s)

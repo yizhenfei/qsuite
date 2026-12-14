@@ -164,7 +164,7 @@ impl JobManager {
             let store = self.factor_store();
             let backend = crate::cluster::ClusterComputeBackend::new(
                 self.inner.cluster.clone(),
-                job.id,
+                crate::cluster::WorkloadId::MiningJob(job.id),
                 control.cancel.subscribe(),
                 control.drain.clone(),
             );

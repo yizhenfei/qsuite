@@ -1,3 +1,4 @@
+mod background;
 use crate::{JobsError, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use qsuite_pricing::{
@@ -90,6 +91,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "job_study_binding",
         sql: include_str!("job_study_binding.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 12,
+        name: "background_tasks",
+        sql: include_str!("background_tasks.sql"),
     },
 ];
 const READ_CONNECTIONS: usize = 4;

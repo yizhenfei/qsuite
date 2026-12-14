@@ -101,6 +101,7 @@ impl WorkerCluster {
                 .into_make_service_with_connect_info::<SocketAddr>();
             tasks.spawn(async move { axum::serve(listener, service).await });
         }
+        self.serving.store(true, Ordering::Release);
         Ok(tasks)
     }
 }

@@ -67,11 +67,12 @@ flowchart LR
 
 | Crate / Binary | 核心职责与依赖边界 |
 | --- | --- |
-| `crates/qsuite-worker-proto` | 定义编译期 `QSUITE_BUILD_ID`、纯 Rust RFC 6455 WebSocket 编解码（`ws`）、`QSW1` `zstd` + JSON + 二进制附件帧协议（`frame`）、硬件自省探测（`hw`）、五类纯计算请求/响应模型及无状态执行内核 `ComputeKernel`（含 `EphemeralPanelStash`）。**零 `rusqlite`、`qsuite-factor-store`、`ureq` 依赖。** |
+| `crates/qsuite-worker-proto` | 定义编译期 `QSUITE_BUILD_ID`、纯 Rust RFC 6455 WebSocket 编解码（`ws`）、`QSW1` `zstd` + JSON + 二进制附件帧协议（`frame`）、硬件自省探测（`hw`）、`KernelBackend` 统一同步计算抽象（含子批次切分与合并）、九类无状态纯计算原语（覆盖因子挖掘、全局因子治理与课题种子筛选）及无状态执行内核 `ComputeKernel`（含 `EphemeralPanelStash`）。**零 `rusqlite`、`qsuite-factor-store`、`ureq` 依赖。** |
 | `crates/qsuite-data-engine` | 提供跨会话三维增量共享的 `SharedDataEngine`（按 `(ManifestId, AssetAxis, TimePartition, BuiltinField)` 切块缓存与 Single-Flight 合并加载）。 |
 | `crates/qsuite-store` | 管理不可变 Parquet 快照与 `MarketFileResolver` 按需解析钩子，支撑远程节点透明触发 CAS 拉取。 |
+| `crates/qsuite-factor-store` | 管理研究课题、因子库、因子治理与种子筛选的 SQLite 持久化状态机及批次检查点事务，通过 `KernelBackend` 将全市场行情面板计算卸载至无状态算力节点。 |
 | `crates/qsuite-llm` | 维护 LLM 客户端、`ComputeBackend` 抽象、按研究课题隔离的内存 `FingerprintIndex`（含 `accepted_epoch` 乐观版本控制）及两阶段 `MineOrchestrator`。 |
-| `crates/qsuite-jobs` | 实现 `WorkerCluster`（节点注册、本机子进程按需启停、远程优先三级亲和路由、加权子批次切分、断线重派）及内网 Axum WS/CAS 服务端。 |
+| `crates/qsuite-jobs` | 实现 `WorkerCluster`（节点注册、本机子进程按需启停、远程优先三级亲和路由、按 `WorkloadId` 共享本机槽位、加权子批次切分、断线重派）、后台维护任务与课题种子异步运行器，以及内网 Axum WS/CAS 服务端。 |
 | `bins/qworker` | 纯无状态计算守护进程，仅接收 `--config <qworker.toml>` 单一配置入口，彻底不含任何数据库或外部大模型调用逻辑。 |
 
 ---
@@ -106,6 +107,20 @@ flowchart LR
    - 若存在疑似冲突，`qsuited` 将优胜候选与疑似冲突因子表达式发往暂存面板命中率最高的亲和 `qworker` 执行 `ExactDedup`（复用 `EphemeralPanelStash` 与 `DedupPanelCache` 算出精确截面秩相关系数、同轮两两精确相关性，以及 `allow_replace` 模式下冲突旧因子的组合指标）；
    - `qsuited` 按候选原始顺序串行决议入库与竞争替换：提交前校验 `accepted_epoch` 是否被同课题并发任务推进；若期间有新入库因子 $\Delta F$，立即对 $\Delta F$ 补做粗筛与按需精算复核，消除并发漏网；
    - 轮次结束下发 `FinalizeRound`（将新入库候选暂存面板晋升至亲和节点 `DedupPanelCache`，并向集群广播被替换旧因子的缓存失效指令 `InvalidateFactors`）。
+
+### 4.1 后台因子库治理与课题种子筛选的无状态卸载
+
+除因子挖掘外，所有涉及多年全市场行情面板（`DataView`）的后台批处理任务同样遵循「**控制面管 SQLite 检查点事务、计算面跑无状态行情求值**」的统一范式，经 `KernelBackend` 接入 `WorkerCluster`：
+
+1. **后台因子库治理（`BackgroundTaskKind::FactorCuration`）**：
+   - `qsuited` 扫描待治理表达式、执行静态公式编译与代数/秩等价哈希折叠、查询 `factor_evals` 历史评估短路命中，并维护 `Representatives` 确定性优先级聚类与每批 SQLite 检查点（`background_tasks` / `factor_curation_runs`）；
+   - 锚定窗初始化（`PrepareCuration`，含缺失行业数据时的 `NeutralizeMode::None` 自动降级）与每批健康度及采样指纹探查（`CurateInspect`）按固定 `warmup_days` 跨在线 `qworker` 加权拆批扇出，回传结果与单机治理 `100%` 一致。
+2. **课题种子筛选（`StudySeedRun`）**：
+   - `qsuited` 驱动 `study_seed_runs` 状态机与分块检查点（`study_seed_run_items`）：样本内求值阶段先通过 `PrepareSeedEval` 解析评估配置哈希，在主节点本地直接复用 `factor_evals` 命中记录，仅将缓存未命中或需翻转重评（`flip_only`）的候选打包为 `EvalSeeds` 扇出至 `qworker`；
+   - 正交去重阶段复用 `ComputeFingerprints`、`RefreshFingerprints`、`ExactDedup` 与 `FinalizeRound` 完成粗筛与精确截面秩相关复核，最终在 `qsuited` 单事务内写入课题种子。
+3. **本机槽位共享与 `0` 槽位挂起保护**：
+   - `WorkerCluster` 按 `WorkloadId`（`MiningJob` / `BackgroundTask` / `CurationRun` / `SeedRun`）统一计量本机节点并发度：走本机 `qworker` 时后台治理与种子筛选同挖掘任务共享 `local_max_concurrent_jobs` 上限，杜绝本机多套全市场面板并发撑爆内存；同时 `/api/workers` 的 `active_jobs` 仅暴露挖掘任务 ID，保持算力归属视图干净；
+   - 当主节点本机槽位设为 `0` 且暂无远程算力机在线时，`qsuited` **绝不在进程内回退加载全市场行情**，任务自动挂起等待算力（后台任务阶段展示 `等待算力节点接入`，期间随时响应暂停、取消与优雅停机排空），远程节点接入或调大本机槽位后毫秒级自动恢复推进。
 
 ---
 

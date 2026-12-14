@@ -508,6 +508,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 8, "factor_canonical_hashes"),
                 ("factor", 9, "research_studies"),
                 ("factor", 10, "factor_curation"),
+                ("factor", 11, "study_seed_runs"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -519,6 +520,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 9, "seed_codex_provider"),
                 ("jobs", 10, "llm_defaults"),
                 ("jobs", 11, "job_study_binding"),
+                ("jobs", 12, "background_tasks"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -1736,4 +1738,231 @@ fn study_jobs_snapshot_filter_and_cancel() {
         )
         .unwrap();
     assert!(store.resolve_study(None).is_err());
+}
+
+use qsuite_factor_store::{StudySeedRunRecord, StudySeedRunStatus};
+use qsuite_worker_proto::{
+    ws::{WebSocket, WsMessage},
+    *,
+};
+use tokio::net::TcpStream;
+
+fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
+    let (dir, mut cfg) = fixture(|_| panic!("unexpected mining wave"));
+    cfg.max_concurrent_jobs = 0;
+    cfg.worker_server = Some(config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        heartbeat_interval_secs: 1,
+        heartbeat_timeout_secs: 8,
+    });
+    let store = FactorStore::new(cfg.layout.db_path());
+    seed_study(&store, "seed");
+    let run = store
+        .create_study_seed_run(Some("seed"), &Default::default())
+        .unwrap();
+    store.mark_study_seed_run_running(run.id, false).unwrap();
+    (dir, JobManager::new(cfg).unwrap(), store, run.id)
+}
+
+async fn seed_worker(manager: &JobManager) -> WebSocket<TcpStream> {
+    let addr = timeout(JOB_TIMEOUT, async {
+        loop {
+            if let Some(addr) = manager.cluster_status().worker_server_addr {
+                break addr;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut ws = WebSocket::client_with_headers(
+        TcpStream::connect(addr).await.unwrap(),
+        &addr.to_string(),
+        "/internal/v1/ws",
+        &[
+            ("Authorization", "Bearer secret"),
+            ("X-QSuite-Build-Id", QSUITE_BUILD_ID),
+        ],
+    )
+    .await
+    .unwrap();
+    let hello = WorkerHello {
+        name: "seed-worker".into(),
+        kind: WorkerKind::Remote,
+        build_id: QSUITE_BUILD_ID.into(),
+        protocol_version: PROTOCOL_VERSION,
+        pid: 1,
+        cpu_cores: 2,
+        compute_threads: 2,
+        total_memory_mb: 1024,
+        field_cache_limit_mb: 128,
+        dedup_cache_limit_mb: 128,
+        cas_disk_limit_mb: 1024,
+    };
+    ws.send(WsMessage::Binary(
+        WorkerToMaster::Hello(hello).encode().unwrap(),
+    ))
+    .await
+    .unwrap();
+    ws
+}
+
+async fn seed_message(ws: &mut WebSocket<TcpStream>) -> MasterToWorker {
+    timeout(JOB_TIMEOUT, async {
+        loop {
+            match ws.recv().await.unwrap() {
+                WsMessage::Ping(bytes) => ws.send(WsMessage::Pong(bytes)).await.unwrap(),
+                WsMessage::Binary(bytes) => break decode_frame(&bytes).unwrap().0,
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+async fn seed_request(ws: &mut WebSocket<TcpStream>) -> u64 {
+    let MasterToWorker::Request {
+        req_id,
+        payload: ComputeRequest::PrepareSeedEval(_),
+        ..
+    } = seed_message(ws).await
+    else {
+        panic!("expected seed preparation")
+    };
+    req_id
+}
+async fn seed_reply(ws: &mut WebSocket<TcpStream>, req_id: u64, success: bool) {
+    let result = if success {
+        Ok(ComputeResponse::SeedEvalPrepared(PrepareSeedEvalOutput {
+            eval: qsuite_eval::EvalConfig::new("2024-01-05".parse().unwrap()),
+            resolved_end: "2024-01-24".parse().unwrap(),
+            eval_config_hash: "eval".into(),
+            fp_config_hash: "fp".into(),
+            panel_scope: "scope".into(),
+        }))
+    } else {
+        Err(ComputeErrorWire {
+            message: "evaluation failed".into(),
+            cancelled: false,
+        })
+    };
+    let reply = WorkerToMaster::Response {
+        req_id,
+        result,
+        telemetry: Default::default(),
+    };
+    ws.send(WsMessage::Binary(reply.encode().unwrap()))
+        .await
+        .unwrap();
+}
+
+async fn wait_seed(
+    store: &FactorStore,
+    id: i64,
+    condition: impl Fn(&StudySeedRunRecord) -> bool,
+) -> StudySeedRunRecord {
+    timeout(JOB_TIMEOUT, async {
+        loop {
+            let run = store.get_study_seed_run(id).unwrap();
+            if condition(&run) {
+                break run;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn scheduler_resumes_running_seed_on_startup_then_recovers_from_drain_and_crash() {
+    let (_dir, manager, store, id) = seed_fixture();
+    let first = store.get_study_seed_run(id).unwrap();
+    let (stop, mut task) = scheduler(&manager);
+    let mut ws = seed_worker(&manager).await;
+    let request = seed_request(&mut ws).await;
+    let running = store.get_study_seed_run(id).unwrap();
+    assert_eq!(running.resume_count, 1);
+    assert_eq!(running.started_at, first.started_at);
+    assert!(manager.cluster_status().workers[0].active_jobs.is_empty());
+    stop.send_replace(true);
+    assert!(
+        timeout(Duration::from_millis(100), &mut task)
+            .await
+            .is_err()
+    );
+    seed_reply(&mut ws, request, true).await;
+    stop_scheduler(stop, task).await;
+    let drained = store.get_study_seed_run(id).unwrap();
+    assert_eq!(drained.status, StudySeedRunStatus::Running);
+    assert_eq!(drained.consecutive_failures, 0);
+    drop(ws);
+    let (stop, task) = scheduler(&manager);
+    let mut ws = seed_worker(&manager).await;
+    let request = seed_request(&mut ws).await;
+    assert_eq!(store.get_study_seed_run(id).unwrap().resume_count, 2);
+    let failed_at = Instant::now();
+    seed_reply(&mut ws, request, false).await;
+    let retrying = wait_seed(&store, id, |r| r.consecutive_failures == 1).await;
+    assert_eq!(retrying.status, StudySeedRunStatus::Running);
+    let request = seed_request(&mut ws).await;
+    assert!(failed_at.elapsed() >= Duration::from_secs(3));
+    seed_reply(&mut ws, request, true).await;
+    let completed = wait_seed(&store, id, |r| r.status == StudySeedRunStatus::Completed).await;
+    assert_eq!(first.started_at, completed.started_at);
+    assert_eq!(completed.resume_count, 3);
+    assert_eq!(completed.consecutive_failures, 0);
+    stop_scheduler(stop, task).await;
+}
+
+#[tokio::test]
+async fn seed_worker_fifth_failure_manual_retry_and_active_cancellation() {
+    let (_dir, manager, store, id) = seed_fixture();
+    for _ in 0..4 {
+        store
+            .record_study_seed_run_failure(id, "crash", false)
+            .unwrap();
+    }
+    let (stop, task) = scheduler(&manager);
+    let mut ws = seed_worker(&manager).await;
+    let request = seed_request(&mut ws).await;
+    seed_reply(&mut ws, request, false).await;
+    let failed = wait_seed(&store, id, |r| r.status == StudySeedRunStatus::Failed).await;
+    assert_eq!(failed.consecutive_failures, 5);
+    assert!(failed.error_message.unwrap().contains("evaluation failed"));
+    assert!(failed.finished_at.is_some());
+    let queued = manager
+        .retry_study_seed_run("seed".into(), id)
+        .await
+        .unwrap();
+    assert_eq!(queued.consecutive_failures, 0);
+    assert!(queued.finished_at.is_none());
+    let request = seed_request(&mut ws).await;
+    let cancelled = manager
+        .cancel_study_seed_run("seed".into(), id)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, StudySeedRunStatus::Cancelled);
+    assert!(
+        matches!(seed_message(&mut ws).await,MasterToWorker::Cancel{req_id} if req_id==request)
+    );
+    stop_scheduler(stop, task).await;
+    let run = store.get_study_seed_run(id).unwrap();
+    assert_eq!(run.status, StudySeedRunStatus::Cancelled);
+    assert_eq!(run.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn seed_zero_capacity_shutdown_preserves_running_attempt() {
+    let (_dir, manager, store, id) = seed_fixture();
+    let (stop, task) = scheduler(&manager);
+    wait_seed(&store, id, |r| {
+        r.resume_count == 1 && r.phase == qsuite_factor_store::StudySeedRunPhase::Selecting
+    })
+    .await;
+    stop_scheduler(stop, task).await;
+    let run = store.get_study_seed_run(id).unwrap();
+    assert_eq!(run.status, StudySeedRunStatus::Running);
+    assert_eq!(run.consecutive_failures, 0);
 }

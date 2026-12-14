@@ -1,4 +1,6 @@
+mod curation;
 use crate::*;
+pub use curation::*;
 use qsuite_data_engine::{DataEngine, DataView, SharedDataEngine};
 use qsuite_eval::{
     ComputePool, DedupPanelCache, DedupRankPanel, EvalBatch, EvalConfig, EvalContext,
@@ -231,6 +233,21 @@ struct QualityEvaluation {
 }
 
 impl KernelSession<'_> {
+    pub fn with_local_cache<T>(
+        data: &mut DataEngine,
+        pool: &ComputePool,
+        run: impl FnOnce(&mut KernelSession<'_>) -> T,
+    ) -> T {
+        const LIMIT: usize = 64 * 1024 * 1024;
+        run(&mut KernelSession {
+            data,
+            pool,
+            panel_cache: &DedupPanelCache::new(LIMIT),
+            stash: &EphemeralPanelStash::new(LIMIT, Duration::from_secs(180)),
+            memory: None,
+        })
+    }
+
     pub fn execute(
         &mut self,
         request: ComputeRequest,
@@ -241,6 +258,12 @@ impl KernelSession<'_> {
             check_stop(stop)?
         }
         Ok(match request {
+            ComputeRequest::PrepareCuration(req) => CurationPrepared(self.prepare_curation(req)?),
+            ComputeRequest::CurateInspect(req) => {
+                CurationInspected(self.curate_inspect(req, stop)?)
+            }
+            ComputeRequest::PrepareSeedEval(req) => SeedEvalPrepared(self.prepare_seed_eval(req)?),
+            ComputeRequest::EvalSeeds(req) => SeedsEvaluated(self.eval_seeds(req, stop)?),
             ComputeRequest::ComputeFingerprints(req) => {
                 FingerprintsComputed(self.fingerprints(req, false, stop)?)
             }

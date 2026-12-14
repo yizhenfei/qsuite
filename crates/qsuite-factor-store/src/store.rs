@@ -85,6 +85,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_curation",
         sql: include_str!("schema_v10.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 11,
+        name: "study_seed_runs",
+        sql: include_str!("schema_v11.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -387,6 +393,9 @@ impl FactorStore {
     }
 
     fn open_ro_if_exists(&self) -> Result<Option<Connection>> {
+        self.open_reader(true)
+    }
+    fn open_reader(&self, allow_migration: bool) -> Result<Option<Connection>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
@@ -404,7 +413,11 @@ impl FactorStore {
                     .into(),
             )),
             0 => Ok(None),
-            version if version == i64::from(CURRENT_DB_VERSION) && !needs_backfill(&conn)? => Ok(Some(conn)),
+            version if version == i64::from(CURRENT_DB_VERSION)
+                && (!allow_migration || !needs_backfill(&conn)?) => Ok(Some(conn)),
+            _ if !allow_migration => Err(FactorStoreError::InvalidInput(
+                "dry run requires the current factor schema".into(),
+            )),
             _ => {
                 drop(conn);
                 self.open_rw()?;

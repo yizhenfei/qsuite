@@ -66,8 +66,56 @@ fn load(manager: &JobManager) -> Result<Vec<Universe>, ApiError> {
     Ok(options)
 }
 
+#[derive(Serialize)]
+pub(super) struct Benchmark {
+    id: String,
+    name: String,
+    daily_start: String,
+    daily_end: String,
+}
+
+fn load_benchmarks(manager: &JobManager) -> Result<Vec<Benchmark>, ApiError> {
+    let store = DataStore::new(manager.layout().market_dir());
+    let error = |e| ApiError::internal(e, "failed to read mining benchmarks");
+    let tables = match store.read_manifest() {
+        Ok(manifest) => manifest.tables,
+        Err(StoreError::ManifestNotFound(_)) => return Ok(Vec::new()),
+        Err(e) => return Err(error(e)),
+    };
+    if tables.security_info.is_none() || tables.index_daily_bar.is_none() {
+        return Ok(Vec::new());
+    }
+    let ranges: BTreeMap<_, _> = store
+        .read_index_info()
+        .map_err(error)?
+        .into_iter()
+        .filter_map(|row| Some((row.index_id, (row.daily_start?, row.daily_end?))))
+        .collect();
+    let mut options = Vec::new();
+    for security in store.read_security_info().map_err(error)? {
+        let id = security.security_id;
+        if security.security_type == SecurityType::Index
+            && let Some((start, end)) = ranges.get(&id)
+        {
+            options.push(Benchmark {
+                id: id.to_string(),
+                name: security.display_name,
+                daily_start: start.to_string(),
+                daily_end: end.to_string(),
+            });
+        }
+    }
+    Ok(options)
+}
+
 pub(super) async fn list(
     State(manager): State<JobManager>,
 ) -> Result<Json<Vec<Universe>>, ApiError> {
     blocking(move || load(&manager).map(Json)).await
+}
+
+pub(super) async fn benchmarks(
+    State(manager): State<JobManager>,
+) -> Result<Json<Vec<Benchmark>>, ApiError> {
+    blocking(move || load_benchmarks(&manager).map(Json)).await
 }

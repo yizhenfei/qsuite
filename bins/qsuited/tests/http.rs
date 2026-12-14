@@ -275,12 +275,26 @@ fn curation_market(manager: &JobManager) {
         )
         .unwrap();
     let listed = "2010-01-04".parse().unwrap();
-    let mut info =
-        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let index = "000905.SH".parse().unwrap();
+    let mut info = vec![
+        SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap(),
+        SecurityInfo::index(index, "CSI 500", listed, None).unwrap(),
+    ];
+    let mut members = Vec::new();
+    let mut industries = Vec::new();
     let mut bars = Vec::new();
     for i in 0..12u32 {
         let id = format!("6000{i:02}.SH").parse().unwrap();
         info.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        industries.push(SecurityIndustry {
+            security_id: id,
+            in_date: dates[0],
+            out_date: None,
+            sector: "Industry".into(),
+            industry: "Industry".into(),
+            subindustry: "Industry".into(),
+        });
         for (day, &trade_date) in dates.iter().enumerate() {
             let close = 10000 + i * 10 + day as u32 * (i + 1);
             bars.push(DailyBar {
@@ -302,9 +316,246 @@ fn curation_market(manager: &JobManager) {
         }
     }
     market.publish_security_info(&info).unwrap();
+    let index_bars = dates
+        .into_iter()
+        .map(|day| {
+            IndexDailyBar::new(
+                index,
+                day,
+                1.into(),
+                1.into(),
+                1.into(),
+                1.into(),
+                1.into(),
+                100,
+                100.into(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    market.publish_index_tables(&index_bars, &members).unwrap();
+    market.publish_security_industry(&industries).unwrap();
     market
         .publish_market_tables(&[], &[(2024, bars)].into(), true)
         .unwrap();
+}
+
+#[tokio::test]
+async fn background_tasks_lifecycle_http() {
+    let (_dir, manager, router) = fixture(None);
+    curation_market(&manager);
+    let base = "/api/background-tasks";
+    let body = json!({"kind":"factor_curation","params":{"mode":"full_rebuild","batch_size":1}});
+    api(
+        &router,
+        Method::GET,
+        &format!("{base}/99"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        base,
+        Some(json!({"kind":"factor_curation","params":{"batch_size":0}})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let conn = Connection::open(manager.layout().db_path()).unwrap();
+    for n in 1..=64 {
+        conn.execute(
+            "INSERT INTO factors(expr_toml,expr_hash,source,created_at,updated_at,canonical_hash)
+            VALUES (?1,?2,'manual','now','now',?2)",
+            params![
+                format!("[steps]\noutput='ts_mean(close,{n})'"),
+                format!("h{n}")
+            ],
+        )
+        .unwrap();
+    }
+    let task = api(
+        &router,
+        Method::POST,
+        base,
+        Some(body.clone()),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(task["status"], "queued");
+    assert_eq!(task["progress_total"], 64);
+    let path = format!("{base}/{}", task["id"]);
+    api(
+        &router,
+        Method::POST,
+        base,
+        Some(body.clone()),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        "/api/curation/run",
+        Some(json!({})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let page = get(
+        &router,
+        &format!("{base}?kind=factor_curation&status=active&limit=1&offset=1"),
+    )
+    .await;
+    assert_eq!(page["counts"]["active"], 1);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"], json!([]));
+    assert_eq!(manager.status().unwrap().active_background_tasks, 1);
+    let paused = api(
+        &router,
+        Method::POST,
+        &format!("{path}/pause"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(get(&router, &path).await, paused);
+    assert_eq!(manager.status().unwrap().active_background_tasks, 0);
+    api(
+        &router,
+        Method::POST,
+        base,
+        Some(body),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let resumed = api(
+        &router,
+        Method::POST,
+        &format!("{path}/resume"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(resumed["status"], "queued");
+    let completed = timeout(Duration::from_secs(30), async {
+        loop {
+            let task = get(&router, &path).await;
+            assert_ne!(task["status"], "failed", "{task}");
+            if task["status"] == "completed" {
+                break task;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed["progress_done"], 64);
+    assert_eq!(completed["progress_total"], 64);
+    assert!(completed["finished_at"].is_string());
+    assert!(completed["summary"]["stock_anchor_range"].is_string());
+    api(
+        &router,
+        Method::POST,
+        &format!("{path}/cancel"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let second = api(
+        &router,
+        Method::POST,
+        base,
+        Some(json!({"kind":"factor_curation","params":{"mode":"full_rebuild","batch_size":1}})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let cancel = format!("{base}/{}/cancel", second["id"]);
+    let cancelled = api(&router, Method::POST, &cancel, None, StatusCode::OK).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled["finished_at"].is_string());
+    let page = get(&router, &format!("{base}?status=completed&limit=1")).await;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["id"], task["id"]);
+    assert_eq!(page["counts"]["total"], 2);
+    assert_eq!(page["counts"]["cancelled"], 1);
+    assert_eq!(page["counts"]["completed"], 1);
+}
+
+#[tokio::test]
+async fn background_recovery_reconciles_unreported_commits_and_preserves_pause() {
+    use qsuite_factor_store::{CurationRunMode, CurationRunStatus};
+    use qsuite_jobs::BackgroundTaskStatus;
+    let (_dir, manager, router) = fixture(None);
+    curation_market(&manager);
+    create_study(&router, "recovery").await;
+    factor_library(&manager);
+    let run = manager
+        .trigger_curation(CurationRunMode::Incremental, true)
+        .await
+        .unwrap();
+    let store = FactorStore::new(manager.layout().db_path());
+    store
+        .create_factor(CreateFactorInput {
+            name: None,
+            description: None,
+            expr_toml: "[steps]\noutput='volume'",
+            parents: &[],
+            source: FactorSource::Manual,
+            source_model: None,
+        })
+        .unwrap();
+    let conn = Connection::open(store.path()).unwrap();
+    conn.execute(
+        "UPDATE factor_curation_runs SET status='running',finished_at=NULL WHERE id=?",
+        [run.id],
+    )
+    .unwrap();
+    let summary = json!({"mode":"full_rebuild","kept_count":0,"low_quality_count":0,"dup_count":0,"detail":{}});
+    let checkpoint = json!({"initialized":true,"wave":{"run_id":run.id,"done":0,"active_ms":0,"summary":summary}});
+    conn.execute("INSERT INTO background_tasks(kind,title,status,params_json,checkpoint_json,summary_json,progress_total,created_at,updated_at)
+        VALUES ('factor_curation','recovery','running',?1,?2,?3,3,'now','now')",
+        params![json!({"mode":"full_rebuild","batch_size":1}).to_string(), checkpoint.to_string(), summary.to_string()]).unwrap();
+    let id = conn.last_insert_rowid();
+    manager.recover_running_jobs().unwrap();
+    assert_eq!(
+        store.get_curation_run(run.id).unwrap().status,
+        CurationRunStatus::Failed
+    );
+    assert_eq!(
+        manager.get_background_task(id).await.unwrap().status,
+        BackgroundTaskStatus::Queued
+    );
+    manager.pause_background_task(id).await.unwrap();
+    manager.recover_running_jobs().unwrap();
+    assert_eq!(
+        manager.get_background_task(id).await.unwrap().status,
+        BackgroundTaskStatus::Paused
+    );
+    manager.resume_background_task(id).await.unwrap();
+    let task = timeout(Duration::from_secs(15), async {
+        loop {
+            let task = manager.get_background_task(id).await.unwrap();
+            assert_ne!(task.status, BackgroundTaskStatus::Failed, "{task:?}");
+            if task.status == BackgroundTaskStatus::Completed {
+                break task;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!((task.progress_done, task.progress_total), (3, 3));
+    assert_eq!(
+        task.summary["detail"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum::<u64>(),
+        3
+    );
+    assert_eq!(store.list_curation_runs(1).unwrap()[0].scanned_count, 1);
 }
 
 #[tokio::test]
@@ -338,6 +589,72 @@ async fn curation_and_seed_http() {
         assert_eq!(error["error"]["code"], "conflict");
     }
     store.fail_curation_run(busy.id, "test").unwrap();
+    let seed = format!("/api/studies/{study}/seed");
+    let history = format!("{seed}-runs");
+    let queued = api(
+        &router,
+        Method::POST,
+        &seed,
+        Some(json!({"auto_curate":false})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["study_id"], study);
+    let id = queued["id"].as_i64().unwrap();
+    let action = format!("{history}/{id}");
+    api(&router, Method::POST, &seed, None, StatusCode::CONFLICT).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let list = get(&router, &history).await;
+            assert_eq!(list[0]["id"], id);
+            if list[0]["consecutive_failures"] == 1 {
+                assert!(list[0]["error_message"].is_string());
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let retry = api(
+        &router,
+        Method::POST,
+        &format!("{action}/retry"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(retry["id"], id);
+    assert_eq!(retry["consecutive_failures"], 0);
+    assert_eq!(retry["status"], "queued");
+    let other = create_study(&router, "unrelated").await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{other}/seed-runs/{id}/cancel"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let cancelled = api(
+        &router,
+        Method::POST,
+        &format!("{action}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["phase"], "cancelled");
+    api(
+        &router,
+        Method::POST,
+        &format!("{action}/retry"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
     curation_market(&manager);
     let run = api(
         &router,
@@ -388,14 +705,28 @@ async fn curation_and_seed_http() {
         let report = api(
             &router,
             Method::POST,
-            "/api/studies/baseline/seed",
+            "/api/studies/baseline/seed?wait=true",
             body,
             StatusCode::OK,
         )
         .await;
         assert_eq!(report["study_id"], study);
-        assert_eq!(report["accepted_count"], 0);
+        assert_eq!(report["status"], "completed");
+        assert_eq!(report["report"]["accepted_count"], 0);
+        assert_eq!(report["evaluated_count"], report["candidates_total"]);
     }
+    let list = get(&router, &history).await;
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    assert!(
+        !manager
+            .layout()
+            .home_dir
+            .join(".local-qworker.toml")
+            .exists()
+    );
+    assert_eq!(list[0]["status"], "completed");
+    assert_eq!(list[2]["status"], "cancelled");
     api(
         &router,
         Method::POST,
@@ -731,7 +1062,7 @@ async fn remote_worker_serves_job_between_model_requests() {
     .await
     .unwrap();
     let path = server.dir.path().join("remote.toml");
-    fs::write(&path, format!("[node]\nmaster='{addr}'\nname='spot'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=2\n",server.dir.path().join("cache").display())).unwrap();
+    qsuite_storage::fs::atomic_write_str(&path, &format!("[node]\nmaster='{addr}'\nname='spot'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=2\n",server.dir.path().join("cache").display())).unwrap();
     let exe = std::env::current_exe().unwrap();
     let target = exe
         .ancestors()

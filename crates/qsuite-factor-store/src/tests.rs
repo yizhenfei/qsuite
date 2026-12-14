@@ -16,6 +16,7 @@ fn v9_to_v10_migration_preserves_study_factors_and_segment_evals_and_supports_se
     verify(&db);
     migrate_factor_schema(&mut db).unwrap();
     verify(&db);
+    assert!(db.prepare("SELECT 1 FROM schema_migrations WHERE namespace='factor' AND version=11 AND name='study_seed_runs'").unwrap().exists([]).unwrap());
     assert_eq!(
         db.execute("UPDATE study_factors SET origin='seeded'", [])
             .unwrap(),
@@ -109,6 +110,159 @@ fn curation_market(f: &Fixture) -> qsuite_data_engine::DataEngine {
 fn curated(store: &FactorStore, id: i64) -> FactorCurationRecord {
     store.get_factor_curation(&id.to_string()).unwrap().unwrap()
 }
+#[test]
+fn curation_checkpoints_survive_pause_and_resume_with_flat_pointers() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(2);
+    let ids = [
+        "close",
+        "high",
+        "cs_rank(close)",
+        "close + low",
+        "cs_rank(cs_rank(close))",
+    ]
+    .map(|raw| expression(s, raw, FactorSource::Manual));
+    let snapshot = || {
+        ids.map(|id| {
+            let record = curated(s, id);
+            if let Some(rep) = record.canonical_factor_id {
+                assert_eq!(curated(s, rep).canonical_factor_id, Some(rep));
+            }
+            (
+                record.verdict,
+                record.canonical_factor_id,
+                record.canonical_corr.map(f64::to_bits),
+            )
+        })
+    };
+    let full = CurateOptions {
+        mode: CurationRunMode::FullRebuild,
+        ..Default::default()
+    };
+    s.curate_factors(&mut data, Some(&pool), &full).unwrap();
+    let expected = snapshot();
+    let stop = Arc::new(AtomicBool::new(false));
+    let options = CurateOptions {
+        batch_size: Some(2),
+        stop: Some(stop.clone()),
+        ..full.clone()
+    };
+    let error = s
+        .curate_factors_with_progress(
+            &mut data,
+            Some(&pool),
+            &options,
+            Some(&mut |p| {
+                assert_eq!(p.batch_scanned, 2);
+                assert_eq!(p.total_remaining_at_start, 5);
+                let run = s.curation_stats().unwrap().active_run.unwrap();
+                assert_eq!(run.scanned_count, 2);
+                assert_eq!(run.detail, p.detail_delta);
+                assert!(!run.stock_fp_hash.is_empty());
+                stop.store(true, Ordering::Release);
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(error, FactorStoreError::Interrupted("paused".into()));
+    let stats = s.curation_stats().unwrap();
+    assert_eq!((stats.curated_factors, stats.pending_factors), (2, 3));
+    assert!(stats.active_run.is_none());
+    let failed = &s.list_curation_runs(1).unwrap()[0];
+    assert_eq!(failed.status, CurationRunStatus::Failed);
+    assert_eq!(failed.scanned_count, 2);
+    let resumed = s
+        .curate_factors(&mut data, Some(&pool), &CurateOptions::default())
+        .unwrap();
+    assert_eq!(resumed.scanned_count, 3);
+    assert_eq!(snapshot(), expected);
+    let dry = CurateOptions {
+        dry_run: true,
+        drain: Some(Arc::new(AtomicBool::new(true))),
+        batch_size: Some(1),
+        ..full
+    };
+    assert_eq!(
+        s.curate_factors(&mut data, Some(&pool), &dry).unwrap_err(),
+        FactorStoreError::Interrupted("drain_requested".into())
+    );
+    assert_eq!(snapshot(), expected);
+    assert_eq!(s.list_curation_runs(1).unwrap()[0].id, resumed.id);
+}
+
+#[test]
+fn curation_drain_after_static_rejections_preserves_pending_overrides() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(1);
+    let kept = expression(s, "close", FactorSource::Manual);
+    let invalid = expression(s, "high", FactorSource::Manual);
+    s.set_curation_override(&kept.to_string(), Some(CurationOverride::ForceKeep))
+        .unwrap();
+    s.curate_factors(&mut data, Some(&pool), &CurateOptions::default())
+        .unwrap();
+    let db = Connection::open(s.path()).unwrap();
+    db.execute(
+        "UPDATE factors SET expr_toml='broken' WHERE id=?",
+        [invalid],
+    )
+    .unwrap();
+    let options = CurateOptions {
+        mode: CurationRunMode::FullRebuild,
+        drain: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+    let err = s
+        .curate_factors_with_progress(
+            &mut data,
+            Some(&pool),
+            &options,
+            Some(&mut |p| {
+                assert_eq!(p.stage, "校验公式静态结构");
+                assert_eq!((p.batch_scanned, p.batch_low_quality), (1, 1));
+                assert_eq!(p.detail_delta["mixed_invalid"], 1);
+                assert_eq!(curated(s, invalid).verdict, CurationVerdict::MixedInvalid);
+                let pending = curated(s, kept);
+                assert_eq!(pending.manual_override, Some(CurationOverride::ForceKeep));
+                assert_eq!(pending.curation_version, 0);
+                assert!(pending.fp_config_hash.is_none());
+                assert!(
+                    !db.prepare("SELECT 1 FROM factor_fingerprints WHERE factor_id=?")
+                        .unwrap()
+                        .exists([kept])
+                        .unwrap()
+                );
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err, FactorStoreError::Interrupted("drain_requested".into()));
+    let partial = &s.list_curation_runs(1).unwrap()[0];
+    assert_eq!(partial.scanned_from_id, invalid);
+    assert_eq!(partial.scanned_to_id, invalid);
+    assert_eq!(partial.low_quality_count, 1);
+    let resumed = s
+        .curate_factors(
+            &mut data,
+            Some(&pool),
+            &CurateOptions {
+                reset_before_run: Some(false),
+                drain: None,
+                ..options
+            },
+        )
+        .unwrap();
+    assert_eq!(resumed.scanned_count, 1);
+    assert_eq!(resumed.kept_count, 1);
+    assert_eq!(s.curation_stats().unwrap().pending_factors, 0);
+}
+
 #[test]
 fn curate_factors_four_stage_funnel_promotion_and_flat_pointers() {
     use CurationVerdict::*;
@@ -516,6 +670,10 @@ fn lazy_creation_and_version_checks() {
         ("table", "mining_messages"),
         ("index", "idx_mining_messages_run"),
         ("table", "factor_lgbm_specs"),
+        ("table", "study_seed_runs"),
+        ("table", "study_seed_run_items"),
+        ("index", "idx_study_seed_runs_study"),
+        ("index", "idx_study_seed_runs_active"),
     ] {
         assert!(
             conn.query_row(
@@ -2922,4 +3080,125 @@ fn shared_formula_has_independent_reviews_fingerprints_and_mining_memory() {
         s.list_frequent_rejected_factors_in_study(b, 5).unwrap()[0].dup_count,
         2
     );
+}
+
+#[test]
+fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twice() {
+    use StudySeedExecutionOutcome::*;
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new();
+    let store = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(2);
+    let original = expression(store, "-close", FactorSource::Manual);
+    for n in 1..=18 {
+        expression(store, &format!("high * {n}"), FactorSource::Manual);
+    }
+    let segments = [StudySegmentInput {
+        name: "train".into(),
+        start_date: "2024-01-03".into(),
+        end_date: None,
+    }];
+    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let mut input = study_input("resume", &segments, &phases);
+    input.min_list_days = 0;
+    input.neutralize = "none";
+    let study = store.create_study(input).unwrap();
+    let opts = StudySeedOptions {
+        auto_curate: false,
+        min_fitness: 0.0,
+        ..Default::default()
+    };
+    let run = store.create_study_seed_run(Some("resume"), &opts).unwrap();
+    assert!(matches!(
+        store.create_study_seed_run(Some("resume"), &opts),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER take_over_after_chunk AFTER UPDATE OF evaluated_count ON study_seed_runs
+        WHEN NEW.evaluated_count > 0 BEGIN
+        UPDATE study_seed_runs SET resume_count=resume_count+1 WHERE id=NEW.id;
+        END;",
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let execute = |data: &mut qsuite_data_engine::DataEngine| {
+        store
+            .execute_study_seed_run(run.id, data, Some(&pool), Some(&stop))
+            .unwrap()
+    };
+    assert!(matches!(execute(&mut data), Interrupted));
+    let partial = store.get_study_seed_run(run.id).unwrap();
+    assert_eq!(partial.phase, StudySeedRunPhase::Evaluating);
+    assert_eq!(partial.evaluated_count, 16);
+    assert_eq!(partial.candidates_total, 19);
+    assert_eq!(partial.quality_passed_count, 1);
+    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=? AND flipped AND eval_report_json IS NOT NULL").unwrap().exists([run.id,original]).unwrap());
+    db.execute_batch("DROP TRIGGER take_over_after_chunk;
+        UPDATE study_seed_run_items SET updated_at='checkpoint';
+        CREATE TRIGGER reject_replay BEFORE INSERT ON study_seed_run_items
+        WHEN EXISTS(SELECT 1 FROM study_seed_run_items WHERE run_id=NEW.run_id AND factor_id=NEW.factor_id)
+        BEGIN SELECT RAISE(ABORT,'checkpoint replay'); END;").unwrap();
+    store
+        .record_study_seed_run_failure(run.id, "test", true)
+        .unwrap();
+    let queued = store.retry_study_seed_run(run.id).unwrap();
+    assert_eq!(queued.evaluated_count, 16);
+    stop.store(true, Ordering::Relaxed);
+    assert!(matches!(execute(&mut data), Interrupted));
+    stop.store(false, Ordering::Relaxed);
+    let Completed(done) = execute(&mut data) else {
+        panic!("interrupted")
+    };
+    assert_eq!(done.status, StudySeedRunStatus::Completed);
+    assert_eq!(done.evaluated_count, 19);
+    assert_eq!(done.deduped_count, 1);
+    assert_eq!(done.flipped_count, 1);
+    assert_eq!(done.report.unwrap().accepted_count, 1);
+    assert!(matches!(execute(&mut data), Completed(_)));
+    let counts: (usize, usize) = db
+        .query_row(
+            "SELECT count(*),sum(updated_at='checkpoint') FROM study_seed_run_items WHERE run_id=?",
+            [run.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (19, 16));
+    assert_eq!(db.query_row("SELECT count(*) FROM study_factors JOIN study_segment_evals USING(study_id,factor_id) WHERE study_id=?",[study.id],|r|r.get::<_,usize>(0)).unwrap(),1);
+    assert_fk(&db);
+}
+
+#[test]
+fn seed_run_cancellation_survives_late_failure_and_study_transitions() {
+    let f = Fixture::new();
+    let store = &f.store;
+    for (name, advance) in [("advance_seed", true), ("void_seed", false)] {
+        seed_test_study(store, name, true);
+        let id = store
+            .create_study_seed_run(Some(name), &Default::default())
+            .unwrap()
+            .id;
+        store.mark_study_seed_run_running(id, false).unwrap();
+        if advance {
+            store.advance_study(name).unwrap();
+        } else {
+            store
+                .update_study(
+                    name,
+                    UpdateStudyInput {
+                        status: Some(StudyStatus::Voided),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let run = store
+            .record_study_seed_run_failure(id, "late exit", true)
+            .unwrap();
+        assert_eq!(run.status, StudySeedRunStatus::Cancelled);
+        assert_eq!(run.consecutive_failures, 0);
+        assert!(store.retry_study_seed_run(id).is_err());
+    }
+    assert!(store.list_active_study_seed_runs().unwrap().is_empty());
 }

@@ -562,6 +562,8 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .factor-bars .numeric { text-align: right; white-space: nowrap; }
 .factor-bar { display: block; height: 6px; overflow: hidden; border-radius: 4px; background: rgb(255 255 255 / 6%); }
 .factor-bar > span { display: block; height: 100%; border-radius: inherit; background: currentColor; }
+.task-progress { display: grid; gap: 5px; min-width: 176px; }
+.task-progress-meta { display: flex; justify-content: space-between; gap: 10px; font-size: 11.5px; }
 
 @media (max-width: 1023px) {
   .pricing-cards, .settings-grid { grid-template-columns: minmax(0, 1fr); }
@@ -644,3 +646,11 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
   .study-tools select { flex: 1; }
   .study-footer { flex-wrap: wrap; }
 }
+
+.seed-progress-cell { min-width: 170px; }
+.seed-progress-track { height: 5px; border-radius: 999px; background: var(--border); overflow: hidden; margin-bottom: 5px; }
+.seed-progress-fill { height: 100%; border-radius: 999px; background: var(--blue); transition: width 0.25s ease; }
+.seed-progress-fill.green { background: var(--green); }
+.seed-progress-fill.red { background: var(--red); }
+.seed-resume-tag { margin-left: 6px; font-size: 11px; color: var(--amber); }
+.seed-error-note { max-width: 240px; font-size: 12px; margin-top: 2px; }

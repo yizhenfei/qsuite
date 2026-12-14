@@ -357,22 +357,31 @@ qfactor study seed [<STUDY>] \
   [--json]
 ```
 
-### 7.2 `qsuited` 后台作业编排与 HTTP API
+### 7.2 `qsuited` 维护类后台任务编排与 HTTP API
 
-离线治理运行状态由 `factor_curation_runs` 独立追踪（不污染带 LLM 计费必填列的 `jobs` 表），并由 `JobManager` 通过 `WorkerSupervisor` IPC 调度至单例 `qworker`（共享 `ComputePool` 与 `SharedDataEngine`；无驻留 `qworker` 时自动回退至本地 `DataEngine` 计算任务），进程重启时自动回收残留 `running` 记录：
+长耗时维护计算统一纳入 `background_tasks` 表（`qsuite-jobs` Schema `v12`）进行生命周期、实时批次进度与中断恢复管理，底层治理波次审计由 `factor_curation_runs` 记录，并由 `JobManager` 通过 `WorkerSupervisor` IPC 调度至单例 `qworker` 执行：
+
+- **按批次原子检查点（Batch Checkpoint）**：治理引擎每完成一个批次（默认 `128` 条公式）即以单事务原子落库 `factor_curations`、`factor_fingerprints` 与进度计数，并发出 `curation_progress` 实时进度事件；
+- **区分发版重启与人工暂停的恢复机制**：服务发版/重启（`drain` 或进程中断）后，未完成的运行中任务自动转回 `queued` 并从已提交批次断点无缝续跑；人工点击「暂停」的任务保持 `paused` 状态与已完成进度，待人工点击「继续」后从断点恢复。
 
 | 方法与路径 | 功能说明 |
 | --- | --- |
+| `GET /api/background-tasks` | 分页查询维护类后台任务列表与各状态计数（支持按 `status` / `kind` 筛选） |
+| `POST /api/background-tasks` | 提交维护类后台任务（如 `{"kind": "factor_curation", "params": {"mode": "incremental" \| "full_rebuild"}}`），返回 `202 Accepted` |
+| `GET /api/background-tasks/{id}` | 查询单个后台任务的实时批次进度、阶段与治理产出汇总 |
+| `POST /api/background-tasks/{id}/pause` | 协作式暂停正在运行的后台任务，保留已提交批次检查点 |
+| `POST /api/background-tasks/{id}/resume` | 从已提交批次检查点继续执行已暂停（`paused`）或异常中断（`failed`）的后台任务 |
+| `POST /api/background-tasks/{id}/cancel` | 取消排队中、运行中或已暂停的后台任务 |
 | `GET /api/curation/stats` | 返回全局 `factors` 总量、已治理水位线、各 `verdict` / `asset_scope` 计数及活跃/最近完成运行摘要 |
-| `POST /api/curation/run` | 提交后台离线治理运行（`mode: "incremental" \| "full_rebuild"`，默认异步返回 `202 Accepted`，支持 `wait: true` 同步等待） |
+| `POST /api/curation/run` | 兼容直调治理接口（`mode: "incremental" \| "full_rebuild"`，支持 `wait: true`） |
 | `GET /api/factors/{target}/curation` | 查询单个公式因子的全局治理画像、代表因子源码及折叠在其名下的重复变体列表 |
 | `PUT /api/factors/{target}/curation-override` | 设置或清除单个因子的全局 `manual_override`（支持尚未执行离线治理前的预先标记） |
 | `POST /api/studies/{target}/seed` | 在目标课题处于 `factor_mining` 活跃段时，执行存量种子筛选与活跃样本段正交评估入库 |
 
 ### 7.3 Web 控制台交互要点
 
-1. **「维护任务」模块**：新增紧凑的**「因子库全局治理」**状态卡片，一行展示全局资产总数、`keep` 代表数、已折叠重复数、历史死水/病态数与待处理增量数，提供 `增量治理` 与 `全量重刷` 按钮。
-2. **「研究 -> 课题概览 / 因子库」模块**：处于 `Segment 1` 的活跃课题在概览页提供 **`导入存量种子`** 按钮；因子详情抽屉以单行弱化标签展示全局画像（如 `通用量价 · 代表因子 (折叠 4 个变体)`），不干扰主指标阅读。
+1. **「维护任务 -> 后台任务」专门页面**：作为顶栏「维护任务」下拉菜单首项（与纯审核类的「维护事件」解耦），顶部展示全局因子库治理概览卡片与 `增量治理` / `全量重刷` 发起入口，下方采用面向百/千条规模的状态筛选与分页任务列表，实时展示批次进度条、代表/重复/低质累计产出、累计耗时，以及 `暂停` / `继续` / `取消` 操作。
+2. **「研究 -> 课题概览 / 因子库」模块**：处于活跃挖掘阶段的课题提供 **`导入存量种子`** 按钮；因子详情抽屉展示全局治理画像与人工强制保留/跳过开关。
 
 ---
 

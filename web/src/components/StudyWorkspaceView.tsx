@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySeedInput, StudySeedReport, StudySegment } from '../api/types';
+import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySeedInput, StudySeedRunRecord, StudySegment } from '../api/types';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import { currentStep, phaseLabels, phases, phaseSeq, resolveSubview } from './study';
 import JobsView from './JobsView';
 import FactorsView from './FactorsView';
+import StudySeedsView from './StudySeedsView';
 
 function Lock() {
   return <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
@@ -108,7 +109,7 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
   study: StudyRecord;
   segment: StudySegment;
   onClose: () => void;
-  onSuccess: (report: StudySeedReport) => void;
+  onSuccess: (run: StudySeedRunRecord) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -197,7 +198,7 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
         <footer className="dialog-footer">
           <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
           <button type="submit" className="button primary" disabled={busy}>
-            {busy ? '筛选回测中…' : '开始导入'}
+            {busy ? '正在提交…' : '开始导入'}
           </button>
         </footer>
       </form>
@@ -267,15 +268,13 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
       ? '课题已完成' : `已推进至 ${next?.name}`);
   }
 
-  function seeded(report: StudySeedReport) {
+  function seeded(run: StudySeedRunRecord) {
     setSeeding(false);
     setSeedRevision((v) => v + 1);
     query.retry();
     refreshStatus();
-    notify(
-      `已导入 ${report.accepted_count} 个存量种子因子（扫描 ${report.candidates_eligible} 个候选）`,
-      report.accepted_count > 0 ? 'green' : 'muted',
-    );
+    onSubviewChange('mining-seeds');
+    notify(`已启动种子导入任务 #${run.id}，可在「种子导入」查看实时进度`, 'green');
   }
 
   return <div className="study-workspace">
@@ -322,6 +321,9 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
         : view === 'mining-jobs' ? <JobsView study={study} jobCounts={detail.job_counts} canCreate={canCreate}
           tab={route.jobTab} onTabChange={onJobTabChange} onMutated={query.retry} status={status} pending={pending}
           openMaintenance={openMaintenance} refreshStatus={refreshStatus} notify={notify} />
+        : view === 'mining-seeds' ? <StudySeedsView study={study} canCreate={canCreate} refreshKey={seedRevision}
+          onStartSeed={() => setSeeding(true)} onMutated={() => { setSeedRevision((v) => v + 1); query.retry(); refreshStatus(); }}
+          notify={notify} />
         : view === 'mining-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
           onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')} onSeed={canCreate ? () => setSeeding(true) : undefined}
           refreshKey={seedRevision} notify={notify} onMutated={query.retry} />

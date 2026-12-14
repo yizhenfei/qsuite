@@ -3,7 +3,7 @@ mod server;
 use crate::{JobsConfig, JobsError};
 pub(crate) use backend::ClusterComputeBackend;
 use chrono::{DateTime, Utc};
-use qsuite_llm::LlmError;
+
 use qsuite_storage::config::{WorkerConfig, WorkerServerConfig};
 use qsuite_worker_proto::{ws::WsMessage, *};
 use serde::Serialize;
@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -49,8 +49,16 @@ pub struct ClusterStatusSnapshot {
     pub worker_server_addr: Option<SocketAddr>,
 }
 type Reply = Result<ComputeResponse, ComputeErrorWire>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WorkloadId {
+    MiningJob(i64),
+    BackgroundTask(i64),
+    CurationRun(i64),
+    SeedRun(i64),
+}
+
 struct Pending {
-    job: i64,
+    workload: WorkloadId,
     reply: oneshot::Sender<Reply>,
 }
 struct Node {
@@ -120,6 +128,7 @@ pub(crate) struct WorkerCluster {
     bin: PathBuf,
     grace: u64,
     child: tokio::sync::Mutex<JoinSet<std::io::Result<std::process::ExitStatus>>>,
+    serving: AtomicBool,
     closing: watch::Sender<bool>,
 }
 impl WorkerCluster {
@@ -159,8 +168,12 @@ impl WorkerCluster {
             local_addr: Mutex::default(),
             remote_addr: Mutex::default(),
             child: Default::default(),
+            serving: AtomicBool::new(false),
             closing: watch::channel(false).0,
         }))
+    }
+    pub(crate) fn is_serving(&self) -> bool {
+        self.serving.load(Ordering::Acquire)
     }
     fn next_id(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::Relaxed)
@@ -214,7 +227,11 @@ impl WorkerCluster {
         let nodes = self.nodes.lock().unwrap();
         let mut names: Vec<_> = nodes
             .values()
-            .filter(|node| node.pending.values().any(|p| p.job == job))
+            .filter(|node| {
+                node.pending
+                    .values()
+                    .any(|p| p.workload == WorkloadId::MiningJob(job))
+            })
             .map(|node| node.hello.name.clone())
             .collect();
         if names.is_empty()
@@ -247,7 +264,14 @@ impl WorkerCluster {
                         state: n.state,
                         active_batches: n.pending.len(),
                         telemetry: n.telemetry.clone(),
-                        active_jobs: n.pending.values().map(|p| p.job).collect(),
+                        active_jobs: n
+                            .pending
+                            .values()
+                            .filter_map(|p| match p.workload {
+                                WorkloadId::MiningJob(id) => Some(id),
+                                _ => None,
+                            })
+                            .collect(),
                     },
                 )
             })
@@ -285,18 +309,19 @@ impl WorkerCluster {
         {
             child.shutdown().await;
         }
+        self.serving.store(false, Ordering::Release);
         self.closing.send_replace(true);
         self.nodes.lock().unwrap().clear();
         self.limit.store(limit, Ordering::Release);
         *self.remote_addr.lock().unwrap() = None;
         self.changed()
     }
-    fn spawn(&self) -> Result<Child, LlmError> {
+    fn spawn(&self) -> Result<Child, ProtoError> {
         let addr = self
             .local_addr
             .lock()
             .unwrap()
-            .ok_or_else(|| LlmError::Config("local worker listener unavailable".into()))?;
+            .ok_or_else(|| ProtoError::Config("local worker listener unavailable".into()))?;
         let path = self.home.join(".local-qworker.toml");
         #[derive(Serialize)]
         struct LocalConfig<'a> {
@@ -323,7 +348,7 @@ impl WorkerCluster {
             market: LocalMarket { dir: &self.root },
             worker: self.worker,
         })
-        .map_err(|_| LlmError::Config("invalid local worker configuration".into()))?;
+        .map_err(|_| ProtoError::Config("invalid local worker configuration".into()))?;
         qsuite_storage::fs::atomic_write_str(&path, &settings).map_err(std::io::Error::other)?;
         let mut cmd = Command::new(&self.bin);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -335,7 +360,8 @@ impl WorkerCluster {
             .kill_on_drop(true)
             .spawn()?)
     }
-    async fn ensure_local(&self) -> Result<(), LlmError> {
+    async fn ensure_local(&self, drain: &AtomicBool) -> Result<(), ProtoError> {
+        let finishing_round = drain.load(Ordering::Acquire);
         let mut updates = self.updates.subscribe();
         let mut child = self.child.lock().await;
         if self.local_limit() == 0 || self.nodes.lock().unwrap().values().any(Node::active) {
@@ -349,6 +375,9 @@ impl WorkerCluster {
         }
         let registration = async {
             loop {
+                if *self.closing.borrow() || (!finishing_round && drain.load(Ordering::Acquire)) {
+                    return Err(ProtoError::Cancelled);
+                }
                 if self.local_limit() == 0 || self.nodes.lock().unwrap().values().any(Node::active)
                 {
                     return Ok(());
@@ -357,7 +386,7 @@ impl WorkerCluster {
                     Some(status) = child.join_next() => {
                         let status = status.map_err(std::io::Error::other)??;
                         if started && !status.success() {
-                            return Err(LlmError::Config(format!("local worker exited: {status}")));
+                            return Err(ProtoError::Config(format!("local worker exited: {status}")));
                         }
                         return Ok(());
                     }
@@ -371,7 +400,10 @@ impl WorkerCluster {
             Ok(r) => r,
             Err(_) => {
                 child.shutdown().await;
-                Err(LlmError::Http("local worker registration timeout".into()))
+                Err(ProtoError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "local worker registration timeout",
+                )))
             }
         }
     }

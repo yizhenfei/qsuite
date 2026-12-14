@@ -16,7 +16,7 @@ fn calendar_start() -> TradeDate {
     "1990-12-19".parse().unwrap()
 }
 
-fn fixture(path: &Path) -> DataStore {
+fn fixture(path: &Path, stocks: usize) -> DataStore {
     let store = DataStore::new(path);
     let dates = (1..=24)
         .map(|day| format!("2024-01-{day:02}").parse::<TradeDate>().unwrap())
@@ -29,8 +29,8 @@ fn fixture(path: &Path) -> DataStore {
     let index_id = "000300.SH".parse().unwrap();
     let mut info = vec![SecurityInfo::index(index_id, "CSI 300", calendar_start(), None).unwrap()];
     let mut bars = Vec::new();
-    for stock in 0..10 {
-        let code = format!("60000{stock}.SH");
+    for stock in 0..stocks {
+        let code = format!("6000{stock:02}.SH");
         let security_id = code.parse().unwrap();
         info.push(
             SecurityInfo::stock(
@@ -150,10 +150,13 @@ pub struct Server {
 
 impl Server {
     pub async fn new(idle: u64) -> Self {
+        Self::with_stocks(idle, 10).await
+    }
+    pub async fn with_stocks(idle: u64, stocks: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path,format!("[paths]\nhome_dir='home'\nmarket_dir='market'\n[worker]\ncompute_threads=2\nidle_timeout_secs={idle}\n[llm.api_keys]\ndeepseek='mock-cli-key'\n")).unwrap();
-        fixture(&dir.path().join("market"));
+        qsuite_storage::fs::atomic_write_str(&path,&format!("[paths]\nhome_dir='home'\nmarket_dir='market'\n[worker]\ncompute_threads=2\nidle_timeout_secs={idle}\n[llm.api_keys]\ndeepseek='mock-cli-key'\n")).unwrap();
+        fixture(&dir.path().join("market"), stocks);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         Self {

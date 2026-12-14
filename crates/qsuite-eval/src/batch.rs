@@ -3,7 +3,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -139,6 +139,26 @@ impl ComputePool {
         jobs: Vec<T>,
         evaluate: impl Fn(T) -> U + Send + Sync + 'static,
     ) -> (Vec<U>, BatchPoolStats) {
+        self.run_batch(jobs, evaluate, None)
+    }
+
+    pub fn evaluate_cancellable<T: Send + 'static, U: Send + 'static>(
+        &self,
+        jobs: Vec<T>,
+        stop: &AtomicBool,
+        evaluate: impl Fn(T, &AtomicBool) -> U + Send + Sync + 'static,
+    ) -> (Vec<U>, BatchPoolStats) {
+        let flag = Arc::new(AtomicBool::new(stop.load(Ordering::Acquire)));
+        let shared = flag.clone();
+        self.run_batch(jobs, move |job| evaluate(job, &shared), Some((stop, &flag)))
+    }
+
+    fn run_batch<T: Send + 'static, U: Send + 'static>(
+        &self,
+        jobs: Vec<T>,
+        evaluate: impl Fn(T) -> U + Send + Sync + 'static,
+        cancellation: Option<(&AtomicBool, &AtomicBool)>,
+    ) -> (Vec<U>, BatchPoolStats) {
         let count = jobs.len();
         if count == 0 {
             return (vec![], BatchPoolStats::default());
@@ -167,7 +187,20 @@ impl ComputePool {
         let mut queue_wait = Duration::ZERO;
         let mut max_wait = Duration::ZERO;
         let mut results = Vec::with_capacity(count);
-        for (index, result, started, elapsed) in rx {
+        while results.len() < count {
+            let (index, result, started, elapsed) = if let Some((stop, flag)) = cancellation {
+                if stop.load(Ordering::Acquire) {
+                    flag.store(true, Ordering::Release);
+                }
+                match rx.recv_timeout(Duration::from_millis(5)) {
+                    Ok(result) => result,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                let Ok(result) = rx.recv() else { break };
+                result
+            };
             let wait = started.saturating_duration_since(start);
             queue_wait += wait;
             max_wait = max_wait.max(wait);

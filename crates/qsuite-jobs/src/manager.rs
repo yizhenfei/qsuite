@@ -21,7 +21,7 @@ use qsuite_store::DataStore;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -34,8 +34,12 @@ use tokio::{
 
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
+mod background;
+use background::ActiveBgHandle;
 mod curation;
+mod seed_runs;
 mod wave;
+use seed_runs::ActiveSeedHandle;
 
 #[derive(Clone)]
 pub struct JobManager {
@@ -52,8 +56,17 @@ struct Inner {
     factor_write_lock: Arc<Mutex<()>>,
     engine: Arc<qsuite_data_engine::SharedDataEngine>,
     pool: std::sync::OnceLock<qsuite_eval::ComputePool>,
-    active_seeds: Mutex<HashSet<i64>>,
     wake: Arc<Notify>,
+    bg_runner_lock: Arc<tokio::sync::Mutex<()>>,
+    bg_shutdown: Mutex<Option<watch::Receiver<bool>>>,
+    active_bg_task: Mutex<Option<ActiveBgHandle>>,
+    active_seed_tasks: Mutex<HashMap<i64, ActiveSeedHandle>>,
+    seed_runner: tokio::sync::Mutex<()>,
+    seed_wake: Arc<Notify>,
+    seed_retry_wakeup: Arc<Notify>,
+    seed_shutdown: watch::Sender<bool>,
+    direct_runner: Arc<tokio::sync::Mutex<()>>,
+    direct_drain: Arc<std::sync::atomic::AtomicBool>,
     cancellation: watch::Sender<()>,
     retry_seq: std::sync::atomic::AtomicU64,
     retry_signal: watch::Sender<(i64, u64)>,
@@ -112,6 +125,7 @@ pub struct ServiceStatus {
     pub online_remote_workers: usize,
     pub total_compute_threads: usize,
     pub running_jobs: u64,
+    pub active_background_tasks: u64,
     pub pending_maintenance_events: u64,
     pub qworker_available: bool,
     #[serde(with = "rust_decimal::serde::str")]
@@ -291,8 +305,17 @@ impl JobManager {
                 pool: Default::default(),
                 fingerprint_index: Default::default(),
                 factor_write_lock: Default::default(),
-                active_seeds: Mutex::default(),
                 wake,
+                bg_runner_lock: Arc::default(),
+                bg_shutdown: Mutex::default(),
+                active_bg_task: Mutex::default(),
+                active_seed_tasks: Mutex::default(),
+                seed_runner: Default::default(),
+                seed_wake: Default::default(),
+                seed_retry_wakeup: Default::default(),
+                seed_shutdown: watch::channel(false).0,
+                direct_runner: Default::default(),
+                direct_drain: Default::default(),
                 cancellation: watch::channel(()).0,
                 retry_seq: std::sync::atomic::AtomicU64::new(0),
                 retry_signal: watch::channel((0, 0)).0,
@@ -503,6 +526,7 @@ impl JobManager {
             version: env!("CARGO_PKG_VERSION"),
             uptime_secs: self.inner.started.elapsed().as_secs(),
             running_jobs: job_counts[&JobStatus::Running],
+            active_background_tasks: self.store().active_background_tasks()?,
             job_counts,
             max_concurrent_jobs: cluster.cluster_max_concurrent_jobs,
             local_max_concurrent_jobs: cluster.local_max_concurrent_jobs,
@@ -751,6 +775,7 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
+        self.recover_background_tasks()?;
         let paths = self.store().recover_running_jobs()?;
         for (id, path) in &paths {
             let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
@@ -792,6 +817,26 @@ impl JobManager {
             .try_lock()
             .map_err(|_| JobsError::Conflict("scheduler already running".into()))?;
         let mut listeners = self.inner.cluster.serve().await?;
+
+        let runner = self.inner.bg_runner_lock.lock().await;
+        self.inner
+            .direct_drain
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.inner.seed_shutdown.send_replace(false);
+        let seed_shutdown = self.inner.seed_shutdown.subscribe();
+        *self.inner.bg_shutdown.lock().unwrap() = Some(seed_shutdown.clone());
+        if let Err(error) = self.recover_background_tasks() {
+            self.inner.cluster.shutdown().await;
+            listeners.shutdown().await;
+            *self.inner.bg_shutdown.lock().unwrap() = None;
+            return Err(error);
+        }
+        drop(runner);
+        self.ensure_bg_runner();
+        self.inner.seed_wake.notify_one();
+        let mut seeds = JoinSet::new();
+        let manager = self.clone();
+        seeds.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
         let mut tasks = JoinSet::new();
         let result = 'scheduler: loop {
             if shutting_down(&shutdown) {
@@ -819,11 +864,23 @@ impl JobManager {
                 Some(result) = tasks.join_next() => report_task(result),
             }
         };
+        self.inner.seed_shutdown.send_replace(true);
+        self.inner
+            .direct_drain
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.drain_background();
+        self.inner.cluster.changed();
         while let Some(result) = tasks.join_next().await {
             report_task(result);
         }
+        let _drained = self.inner.bg_runner_lock.lock().await;
+        if let Some(result) = seeds.join_next().await {
+            report_task(result);
+        }
+        let _direct = self.inner.direct_runner.lock().await;
         self.inner.cluster.shutdown().await;
         listeners.shutdown().await;
+        *self.inner.bg_shutdown.lock().unwrap() = None;
         result
     }
 

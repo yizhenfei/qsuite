@@ -1629,6 +1629,7 @@ dependencies = [
  "qsuite-factor",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-worker-proto",
  "rusqlite",
  "serde",
  "serde_json",

@@ -100,7 +100,7 @@ impl EvalConfig {
     }
 }
 
-mod optional_display {
+pub mod optional_display {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use std::{fmt::Display, str::FromStr};
     pub fn serialize<T: Display, S: Serializer>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
