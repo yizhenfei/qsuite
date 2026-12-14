@@ -1515,6 +1515,7 @@ dependencies = [
  "qsuite-factor",
  "qsuite-factor-store",
  "qsuite-lgbm",
+ "qsuite-research",
  "qsuite-storage",
  "qsuite-store",
  "rusqlite",
@@ -1626,12 +1627,9 @@ dependencies = [
  "chrono",
  "flate2",
  "qsuite-core",
- "qsuite-data-engine",
- "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-types",
  "qsuite-storage",
- "qsuite-store",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1686,6 +1684,7 @@ dependencies = [
  "qsuite-factor-types",
  "qsuite-llm-client",
  "qsuite-pricing",
+ "qsuite-research",
  "qsuite-storage",
  "qsuite-store",
  "rusqlite",
@@ -1772,6 +1771,25 @@ dependencies = [
  "serde_json",
  "thiserror",
  "ureq",
+]
+
+[[package]]
+name = "qsuite-research"
+version = "0.1.0"
+dependencies = [
+ "qsuite-core",
+ "qsuite-data-engine",
+ "qsuite-eval",
+ "qsuite-factor",
+ "qsuite-factor-store",
+ "qsuite-factor-types",
+ "qsuite-storage",
+ "qsuite-store",
+ "rusqlite",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1872,6 +1890,7 @@ dependencies = [
  "qsuite-factor-store",
  "qsuite-jobs",
  "qsuite-mining",
+ "qsuite-research",
  "qsuite-storage",
  "qsuite-store",
  "rust_decimal",

@@ -9,6 +9,7 @@ use qsuite_mining::{
     CodexCliClient, LlmError, LlmProvider, MINING_CANDIDATES_JSON_SCHEMA, MineConfig,
     MineOrchestrator, MiningMemory, OpenAiCompatClient, RoundSummary,
 };
+use qsuite_research::FactorResearchExt;
 use qsuite_storage::{config, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
 use serde::Deserialize;

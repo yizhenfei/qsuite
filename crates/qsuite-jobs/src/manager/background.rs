@@ -6,6 +6,7 @@ use crate::{
 };
 use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::{CurateOptions, CurationProgress, CurationRunMode, CurationRunStatus};
+use qsuite_research::FactorResearchExt;
 use serde_json::json;
 use std::{
     sync::{

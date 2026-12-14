@@ -3,6 +3,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use qsuite_core::TradeDate;
 use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::*;
+use qsuite_research::FactorResearchExt;
 use qsuite_store::DataStore;
 use report::Align::{Left, Right};
 use std::io::{self, Write};

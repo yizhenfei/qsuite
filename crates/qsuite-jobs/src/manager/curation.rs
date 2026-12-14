@@ -1,6 +1,7 @@
 use super::{Event, FactorStore, JobManager, JobsError, Result, SqliteConfig, WorkerSupervisor};
 use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::{CurateOptions, CurationRunMode, CurationRunRecord};
+use qsuite_research::FactorResearchExt;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 

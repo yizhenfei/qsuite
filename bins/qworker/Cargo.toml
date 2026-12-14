@@ -12,6 +12,7 @@ chrono.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-eval.workspace = true
 qsuite-factor-store.workspace = true
+qsuite-research.workspace = true
 qsuite-mining.workspace = true
 qsuite-storage.workspace = true
 qsuite-store.workspace = true

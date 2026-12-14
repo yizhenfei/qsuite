@@ -1,0 +1,26 @@
+[package]
+name = "qsuite-research"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-core.workspace = true
+qsuite-data-engine.workspace = true
+qsuite-eval.workspace = true
+qsuite-factor.workspace = true
+qsuite-factor-store.workspace = true
+qsuite-factor-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+qsuite-storage.workspace = true
+qsuite-store.workspace = true
+rusqlite.workspace = true
+rust_decimal.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

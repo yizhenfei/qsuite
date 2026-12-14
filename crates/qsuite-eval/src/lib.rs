@@ -39,6 +39,13 @@ pub use universe::EvalContext;
 
 pub use qsuite_factor_types::eval::{EvalSummaryConfig, FactorEvalReport};
 fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Value>) -> String {
+    config_hash(c, params).expect("serializable eval config")
+}
+
+fn config_hash(
+    c: &EvalSummaryConfig,
+    params: &BTreeMap<String, serde_json::Value>,
+) -> Result<String, serde_json::Error> {
     let bytes = serde_json::to_vec(&(
         c.start_date.to_string(),
         c.end_date.to_string(),
@@ -54,10 +61,34 @@ fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Valu
         c.ic_horizon,
         c.quantiles,
         params,
-    ))
-    .expect("serializable eval config");
-    format!("{:x}", Sha256::digest(bytes))
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
+
+pub fn seed_config_hash(
+    view: &qsuite_data_engine::DataView,
+    c: &EvalConfig,
+) -> Result<String, serde_json::Error> {
+    let summary = EvalSummaryConfig {
+        start_date: view.eval_dates[0],
+        end_date: *view.eval_dates.last().unwrap(),
+        data_latest_date: view.latest,
+        trading_days: view.eval_dates.len(),
+        warmup_days: 0,
+        universe: c.universe.to_string(),
+        benchmark: view.benchmark.to_string(),
+        min_list_days: c.min_list_days,
+        neutralize: c.neutralize.unwrap(),
+        exec_price: c.exec_price,
+        truncation: c.truncation,
+        decay: c.decay,
+        booksize: c.booksize,
+        ic_horizon: c.ic_horizon,
+        quantiles: c.quantiles,
+    };
+    config_hash(&summary, &BTreeMap::new())
+}
+
 pub fn evaluate_factor_report(
     store: &mut DataEngine,
     spec: &FactorSpec,

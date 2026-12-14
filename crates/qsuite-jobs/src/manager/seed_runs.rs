@@ -1,6 +1,7 @@
 use super::*;
 use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::{StudySeedOptions, StudySeedRunRecord, StudySeedRunStatus as Status};
+use qsuite_research::FactorResearchExt;
 use serde_json::json;
 
 const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];

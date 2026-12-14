@@ -10,7 +10,7 @@ use std::{
 
 mod study;
 use study::{load_study, require_phase};
-mod curation;
+pub mod curation;
 mod eval;
 mod fingerprint;
 mod lgbm;
