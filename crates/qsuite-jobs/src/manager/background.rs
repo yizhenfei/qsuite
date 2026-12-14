@@ -1,11 +1,12 @@
-use super::{Event, JobManager, JobsError, Result, WorkerSupervisor, shutting_down};
+use super::{JobManager, JobsError, Result, shutting_down};
+use crate::cluster::WorkloadId;
 use crate::{
     BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
     BackgroundTaskStatus, Checkpoint, CurationParams, CurationSummary, SubmitBackgroundTaskInput,
     WaveBase,
 };
 use qsuite_factor_store::{CurateOptions, CurationProgress, CurationRunMode, CurationRunStatus};
-use serde_json::json;
+use qsuite_research::FactorResearchExt;
 use std::{
     sync::{
         Arc,
@@ -24,7 +25,8 @@ enum BgStopIntent {
 pub(super) struct ActiveBgHandle {
     task_id: i64,
     stop: Arc<AtomicBool>,
-    worker_task_id: Option<u64>,
+    cancel: watch::Sender<bool>,
+    drain: Arc<AtomicBool>,
     intent: Option<BgStopIntent>,
     done: watch::Sender<bool>,
 }
@@ -47,6 +49,8 @@ struct Claim {
     task: BackgroundTask,
     checkpoint: Checkpoint,
     stop: Arc<AtomicBool>,
+    cancel: watch::Receiver<bool>,
+    drain: Arc<AtomicBool>,
     _guard: ActiveGuard,
 }
 
@@ -81,30 +85,51 @@ impl Wave {
         Ok(())
     }
 
-    fn run_local(mut self, manager: JobManager) -> Result<()> {
-        let executor = manager.local_research()?;
+    fn run(
+        mut self,
+        manager: JobManager,
+        cancel: watch::Receiver<bool>,
+        drain: Arc<AtomicBool>,
+    ) -> Result<()> {
+        let id = self.task.id;
+        let waiting = {
+            let m = manager.clone();
+            Box::new(move || {
+                if let Err(error) = m.mark_background_waiting(id) {
+                    tracing::error!(%error,"could not update background task stage");
+                }
+            })
+        };
         let opts = CurateOptions {
             existing_run_id: Some(self.run_id),
             reset_before_run: Some(false),
             batch_size: self.batch_size,
             stop: Some(self.stop.clone()),
+            drain: Some(drain.clone()),
             ..Default::default()
         };
         let mut failure = None;
-        let result = executor.curate_factors_with_progress(
-            &manager.factor_store(),
-            manager.inner.market_data.clone(),
-            &opts,
-            Some(&mut |progress| {
-                if let Err(error) = self.advance(progress).and_then(|()| {
-                    manager
-                        .store()
-                        .save_background_task(self.task.clone(), None)
-                }) {
-                    failure = Some(error);
-                    self.stop.store(true, Ordering::Release);
-                }
-            }),
+        let result = manager.with_backend(
+            WorkloadId::BackgroundTask(id),
+            cancel,
+            drain,
+            Some(waiting),
+            |backend| {
+                Ok(manager.factor_store().curate_factors_with_backend(
+                    backend,
+                    &opts,
+                    Some(&mut |progress| {
+                        if let Err(error) = self.advance(progress).and_then(|()| {
+                            manager
+                                .store()
+                                .save_background_task(self.task.clone(), None)
+                        }) {
+                            failure = Some(error);
+                            self.stop.store(true, Ordering::Release);
+                        }
+                    }),
+                )?)
+            },
         );
         if let Some(err) = failure {
             return Err(err);
@@ -112,72 +137,24 @@ impl Wave {
         result?;
         Ok(())
     }
-
-    async fn run_worker(
-        mut self,
-        manager: &JobManager,
-        supervisor: WorkerSupervisor,
-    ) -> Result<bool> {
-        let (wid, mut events) = supervisor.start(json!({
-            "cmd":"run_curation", "mode":"incremental", "run_id":self.run_id,
-            "reset_before_run":false, "batch_size":self.batch_size
-        }));
-        {
-            let mut active = manager.inner.active_bg_task.lock().unwrap();
-            let handle = active.as_mut().unwrap();
-            handle.worker_task_id = Some(wid);
-            if handle.intent.is_some() {
-                supervisor.cancel(wid);
-            }
-        }
-        let mut message = None;
-        let mut failure = None;
-        while let Some(event) = events.recv().await {
-            match event {
-                Event::Started(_) => {}
-                Event::Log(line) => message = Some(line),
-                Event::Progress(mut value)
-                    if value["event"] == "curation_progress" && failure.is_none() =>
-                {
-                    let update = async {
-                        self.advance(serde_json::from_value(value["progress"].take())?)?;
-                        let snapshot = self.task.clone();
-                        manager
-                            .blocking(move |m| m.store().save_background_task(snapshot, None))
-                            .await
-                    }
-                    .await;
-                    if let Err(err) = update {
-                        supervisor.cancel(wid);
-                        failure = Some(err);
-                    }
-                }
-                Event::Progress(_) => {}
-                Event::Finished(exit) => {
-                    if let Some(error) = failure {
-                        return Err(error);
-                    }
-                    if exit.code == 0 && exit.stop_reason.as_deref() == Some("drain_requested") {
-                        return Ok(true);
-                    }
-                    if exit.code != 0 || exit.interrupted {
-                        return Err(JobsError::External(
-                            message.or(exit.stop_reason).unwrap_or_else(|| {
-                                format!("qworker failed with code {}", exit.code)
-                            }),
-                        ));
-                    }
-                    return Ok(false);
-                }
-            }
-        }
-        Err(JobsError::External(
-            message.unwrap_or_else(|| "qworker disconnected".into()),
-        ))
-    }
 }
 
 impl JobManager {
+    pub(super) fn drain_background(&self) {
+        if let Some(active) = self.inner.active_bg_task.lock().unwrap().as_ref() {
+            active.drain.store(true, Ordering::Release);
+        }
+    }
+    fn mark_background_waiting(&self, id: i64) -> Result<()> {
+        let mut task = self.store().get_background_task(id)?;
+        if task.status == BackgroundTaskStatus::Running && task.stage != "等待算力节点接入"
+        {
+            task.stage = "等待算力节点接入".into();
+            self.store().save_background_task(task, None)?;
+        }
+        Ok(())
+    }
+
     pub async fn list_background_tasks(
         &self,
         filter: Option<BackgroundTaskFilter>,
@@ -246,11 +223,7 @@ impl JobManager {
                     }
                     handle.intent = Some(intent);
                     handle.stop.store(true, Ordering::Release);
-                    if let Some(wid) = handle.worker_task_id
-                        && let Some(sup) = m.inner.supervisor.lock().unwrap().as_ref()
-                    {
-                        sup.cancel(wid);
-                    }
+                    handle.cancel.send_replace(true);
                     Ok(Some(handle.done.subscribe()))
                 } else {
                     let next = match intent {
@@ -294,14 +267,27 @@ impl JobManager {
 
     fn claim_background(&self) -> Result<Option<Claim>> {
         let mut active = self.inner.active_bg_task.lock().unwrap();
+        if self
+            .inner
+            .bg_shutdown
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(shutting_down)
+        {
+            return Ok(None);
+        }
         let Some((task, checkpoint)) = self.store().claim_background_task()? else {
             return Ok(None);
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let (cancel, rx) = watch::channel(false);
+        let drain = Arc::new(AtomicBool::new(false));
         *active = Some(ActiveBgHandle {
             task_id: task.id,
             stop: stop.clone(),
-            worker_task_id: None,
+            cancel,
+            drain: drain.clone(),
             intent: None,
             done: watch::channel(false).0,
         });
@@ -309,6 +295,8 @@ impl JobManager {
             task,
             checkpoint,
             stop,
+            cancel: rx,
+            drain,
             _guard: ActiveGuard(self.clone()),
         }))
     }
@@ -375,6 +363,8 @@ impl JobManager {
             task,
             checkpoint,
             stop,
+            cancel,
+            drain,
             _guard,
         }) = self.blocking(|m| m.claim_background()).await?
         else {
@@ -389,14 +379,7 @@ impl JobManager {
             Err(error) => Err(error),
             Ok(wave) => {
                 timing = Some((wave.start, wave.base_ms));
-                let supervisor = self.inner.supervisor.lock().unwrap().clone();
-                if let Some(sup) = supervisor {
-                    wave.run_worker(self, sup).await
-                } else {
-                    self.blocking(move |m| wave.run_local(m))
-                        .await
-                        .map(|()| false)
-                }
+                self.blocking(move |m| wave.run(m, cancel, drain)).await
             }
         };
         self.blocking(move |m| m.finish_background(id, timing, result))
@@ -407,7 +390,7 @@ impl JobManager {
         &self,
         id: i64,
         timing: Option<(Instant, u64)>,
-        result: Result<bool>,
+        result: Result<()>,
     ) -> Result<bool> {
         use BackgroundTaskStatus::*;
         let mut task = self.store().get_background_task(id)?;
@@ -429,7 +412,9 @@ impl JobManager {
         }
         let mut active = self.inner.active_bg_task.lock().unwrap();
         let intent = active.as_ref().and_then(|h| h.intent);
-        let drain = matches!(result, Ok(true))
+        let drain = active
+            .as_ref()
+            .is_some_and(|h| h.drain.load(Ordering::Acquire))
             || self
                 .inner
                 .bg_shutdown

@@ -1607,6 +1607,7 @@ dependencies = [
  "qsuite-factor",
  "qsuite-factor-types",
  "qsuite-store",
+ "serde",
  "serde_json",
  "sha2",
 ]
@@ -1675,23 +1676,35 @@ dependencies = [
 name = "qsuite-jobs"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64",
  "chrono",
  "flate2",
+ "getrandom 0.3.4",
+ "hyper",
+ "hyper-util",
  "qsuite-backtest-store",
  "qsuite-core",
+ "qsuite-data-engine",
+ "qsuite-eval",
  "qsuite-factor-store",
  "qsuite-factor-types",
  "qsuite-llm-client",
+ "qsuite-mining",
  "qsuite-pricing",
+ "qsuite-research",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-worker-proto",
  "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "ureq",
@@ -1734,6 +1747,7 @@ dependencies = [
  "qsuite-factor-types",
  "qsuite-llm-client",
  "qsuite-store",
+ "qsuite-worker-proto",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -1783,6 +1797,7 @@ dependencies = [
  "qsuite-factor-types",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-worker-proto",
  "rusqlite",
  "rust_decimal",
  "serde",
@@ -1826,6 +1841,27 @@ name = "qsuite-strategy-sdk"
 version = "0.1.0"
 
 [[package]]
+name = "qsuite-worker-proto"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "qsuite-core",
+ "qsuite-data-engine",
+ "qsuite-eval",
+ "qsuite-factor",
+ "qsuite-factor-types",
+ "qsuite-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "toml",
+ "zstd",
+]
+
+[[package]]
 name = "qsuited"
 version = "0.1.0"
 dependencies = [
@@ -1837,14 +1873,13 @@ dependencies = [
  "hmac",
  "qsuite-backtest-store",
  "qsuite-core",
- "qsuite-data-engine",
  "qsuite-factor-store",
  "qsuite-jobs",
  "qsuite-llm-client",
  "qsuite-pricing",
- "qsuite-research",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-worker-proto",
  "rpassword",
  "rusqlite",
  "serde",
@@ -1882,22 +1917,18 @@ dependencies = [
 name = "qworker"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "clap",
- "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
- "qsuite-factor-store",
- "qsuite-jobs",
- "qsuite-mining",
- "qsuite-research",
  "qsuite-storage",
  "qsuite-store",
- "rust_decimal",
+ "qsuite-worker-proto",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

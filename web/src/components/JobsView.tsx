@@ -375,6 +375,7 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
                     {job.title.trim() !== job.pricing_model.trim() && <>{job.pricing_model} · </>}
                     <time dateTime={job.created_at} title={job.created_at}>{dateLabel(job.created_at)}</time>
                     {job.active_secs > 0 && <> · {durationLabel(job.active_secs)}</>}
+                    {job.status === 'running' && !!job.active_workers?.length && <> · {job.active_workers.join(', ')}</>}
                   </div>
                 </td>
                 {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric' : undefined}>{renderCell(job, key, usdToCny)}</td>)}

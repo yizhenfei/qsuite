@@ -687,3 +687,36 @@ fn seed_quality_thresholds_apply_to_fresh_and_cached_evaluations() {
     run("missing-turnover", Some(0.0), Some(1.2), None, 1, 0);
     run("missing-years", Some(0.0), None, Some(0.0), 1, 0);
 }
+
+#[test]
+fn seed_thresholds_default_for_legacy_options_and_reject_invalid_values() {
+    let f = Fixture::new();
+    let legacy: StudySeedOptions = serde_json::from_str(r#"{"min_fitness":0.25}"#).unwrap();
+    assert_eq!(
+        (
+            legacy.min_ir,
+            legacy.max_two_sided_turnover,
+            legacy.min_positive_year_ratio
+        ),
+        (None, None, None)
+    );
+    for (ir, turnover, ratio) in [
+        (f64::NAN, 1.0, 0.6),
+        (0.8, -0.1, 0.6),
+        (0.8, f64::INFINITY, 0.6),
+        (0.8, 1.0, 1.1),
+        (0.8, 1.0, -0.1),
+        (0.8, 1.0, f64::NAN),
+    ] {
+        let options = StudySeedOptions {
+            min_ir: Some(ir),
+            max_two_sided_turnover: Some(turnover),
+            min_positive_year_ratio: Some(ratio),
+            ..legacy.clone()
+        };
+        assert!(matches!(
+            f.store.create_study_seed_run(Some("test"), &options),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+}

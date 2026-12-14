@@ -1657,3 +1657,416 @@ fn study_libraries_and_mining_boundaries_are_independent() {
         );
     }
 }
+
+fn isolated_kernel(data: &DataStore, threads: usize) -> qsuite_worker_proto::ComputeKernel {
+    qsuite_worker_proto::ComputeKernel::new(
+        Arc::new(qsuite_data_engine::SharedDataEngine::new(data.clone())),
+        Arc::new(qsuite_eval::ComputePool::new(threads)),
+        Arc::new(DedupPanelCache::default()),
+    )
+}
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Trace {
+    reports: Vec<Vec<u8>>,
+    fingerprints: Vec<Vec<u8>>,
+    pairs: usize,
+    historical: usize,
+    probes: usize,
+}
+struct TracedBackend<'a, B> {
+    backend: B,
+    trace: &'a mut Trace,
+    wire: bool,
+}
+impl<B: ComputeBackend> ComputeBackend for TracedBackend<'_, B> {
+    fn execute(
+        &mut self,
+        req: qsuite_worker_proto::ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<qsuite_worker_proto::ComputeResponse, LlmError> {
+        use qsuite_worker_proto::{
+            ComputeRequest, ComputeResponse, WorkerToMaster, decode_frame, encode_frame,
+        };
+        if let ComputeRequest::ExactDedup(r) = &req {
+            self.trace.pairs += r.intra_round_pairs.len();
+            self.trace.historical += r.historical_factors.len();
+        }
+        if let ComputeRequest::EvalCandidates(r) = &req
+            && r.probe
+        {
+            self.trace.probes += r
+                .items
+                .iter()
+                .map(|i| i.candidate_index)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+        }
+        let req = if self.wire {
+            decode_frame(&encode_frame(&req, &[])?)?.0
+        } else {
+            req
+        };
+        let mut result = self.backend.execute(req, stop)?;
+        if self.wire {
+            let msg = WorkerToMaster::Response {
+                req_id: 7,
+                result: Ok(result),
+                telemetry: self.backend.telemetry(),
+            };
+            let WorkerToMaster::Response {
+                result: Ok(value), ..
+            } = WorkerToMaster::decode(&msg.encode()?)?
+            else {
+                unreachable!()
+            };
+            result = value;
+        }
+        match &result {
+            ComputeResponse::CandidatesEvaluated(out) => {
+                for item in &out.items {
+                    if let Ok(Some(q)) = &item.evaluation {
+                        self.trace
+                            .reports
+                            .push(serde_json::to_vec(&q.report).unwrap());
+                        if let Some(fp) = &q.fingerprint {
+                            self.trace
+                                .fingerprints
+                                .push(serde_json::to_vec(&fp.clone().unpack(&out.blobs)?).unwrap());
+                        }
+                    }
+                }
+            }
+            ComputeResponse::FingerprintsComputed(out)
+            | ComputeResponse::FingerprintsRefreshed(out) => {
+                for (_, fp) in &out.fingerprints {
+                    self.trace
+                        .fingerprints
+                        .push(serde_json::to_vec(&fp.clone().unpack(&out.blobs)?).unwrap());
+                }
+            }
+            _ => {}
+        }
+        Ok(result)
+    }
+}
+#[test]
+fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let raw = format!("{CONFIG}\n[window_probe]\nenabled=true\ngrid=[1,2,3]\n")
+        .replace("auto_flip_sign = false", "auto_flip_sign = true")
+        .replace("min_fitness = -100.0", "min_fitness = 100.0")
+        .replace(
+            "[dedup_gate]",
+            "[dedup_gate]\nallow_replace=true\nreplace_min_fitness_gain=0.0",
+        );
+    let cfg = MineConfig::parse_toml(&raw).unwrap();
+    let run = |sharded: bool| {
+        let store = FactorStore::new(tmp.0.join(format!("gold-{sharded}.db")));
+        seed_study(&store, "default");
+        let mut seed = cfg.clone();
+        seed.budget.max_rounds = 1;
+        let seed_run = MineOrchestrator::new(
+            qsuite_data_engine::DataEngine::new(data.clone()),
+            &store,
+            seed,
+            raw.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .run(
+            &MockProvider::new([json!({"candidates":[candidate(&expr("ts_ret(low, 2)"),&[])]})]),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(seed_run.total_accepted, 1);
+        let probe = |field: &str| {
+            candidate(
+                &format!("[params]\nwin=1\n[steps]\noutput='-ts_ret({field}, win)'"),
+                &[],
+            )
+        };
+        let provider = MockProvider::new([
+            json!({"candidates":[probe("close"),probe("open"),probe("high"),candidate(&expr("ts_ret(low, 1)"),&[]),candidate(&expr("to_raw_number(amount)"),&[]),candidate(&expr("-ts_ret(close, 2) * 2"),&[]),candidate(&expr("ts_ret(open, 3)"),&[])]}),
+            json!({"candidates":[candidate(&expr("ts_ret(close, 2) * 3"),&[]),candidate(&expr("ts_ret(high, 2) * 4"),&[]),candidate(&expr("ts_ret(low, 2) * 5"),&[])]}),
+        ]);
+        let mut trace = Trace::default();
+        let miner = MineOrchestrator::new(
+            qsuite_data_engine::DataEngine::new(data.clone()),
+            &store,
+            cfg.clone(),
+            raw.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut miner = if sharded {
+            miner.with_compute_backend(TracedBackend {
+                backend: ShardedComputeBackend::new(
+                    [4, 2, 1].map(|n| (n, isolated_kernel(&data, n))).into(),
+                ),
+                trace: &mut trace,
+                wire: true,
+            })
+        } else {
+            miner.with_compute_backend(TracedBackend {
+                backend: LocalComputeBackend::new(isolated_kernel(&data, 4)),
+                trace: &mut trace,
+                wire: false,
+            })
+        };
+        let mut flips = 0;
+        let summary = miner
+            .run(
+                &provider,
+                None,
+                Some(&mut |r| flips += r.timing.eval_breakdown.as_ref().unwrap().sign_flips),
+            )
+            .unwrap();
+        drop(miner);
+        assert_eq!(summary.rounds_completed, 2);
+        assert!(flips > 0 && trace.probes >= 2 && trace.pairs > 0 && trace.historical > 0);
+        let mut attempts = store.list_mining_attempts(seed_run.run_id).unwrap();
+        attempts.extend(store.list_mining_attempts(summary.run_id).unwrap());
+        assert!(
+            attempts
+                .iter()
+                .any(|a| a.outcome == MiningOutcome::QualityFailed && a.factor_id.is_some()),
+            "{attempts:?}"
+        );
+        assert!(
+            attempts
+                .iter()
+                .any(|a| a.diagnostic_json.contains("\"replaced\":1")),
+            "{attempts:?}"
+        );
+        let mut factors = BTreeMap::new();
+        for a in &attempts {
+            if let Some(id) = a.factor_id {
+                let detail = store.get_factor_full_detail(&id.to_string()).unwrap();
+                let mut v = json!(detail);
+                for k in ["created_at", "updated_at"] {
+                    v["factor"].as_object_mut().unwrap().remove(k);
+                }
+                for eval in v["evals"].as_array_mut().unwrap() {
+                    eval.as_object_mut().unwrap().remove("evaluated_at");
+                }
+                for segment in v["segment_evals"].as_array_mut().unwrap() {
+                    segment["eval"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("evaluated_at");
+                }
+                factors.insert(id, serde_json::to_vec(&v).unwrap());
+            }
+        }
+        for attempt in &mut attempts {
+            attempt.created_at.clear();
+        }
+        let mut messages = store.list_mining_messages(seed_run.run_id).unwrap();
+        messages.extend(store.list_mining_messages(summary.run_id).unwrap());
+        for message in &mut messages {
+            message.created_at.clear();
+            message.llm_ms = None;
+        }
+        let eval = cfg.eval.to_eval_config().unwrap();
+        let mut engine = qsuite_data_engine::DataEngine::new(data.clone());
+        let ctx = EvalContext::load(&mut engine, &eval, 3).unwrap();
+        let fps = store
+            .list_accepted_fingerprints(
+                &ctx.fingerprint_config_hash(&eval, &FingerprintConfig::default()),
+            )
+            .unwrap();
+        assert!(!fps.is_empty());
+        (
+            trace,
+            factors,
+            attempts,
+            messages,
+            serde_json::to_vec(&fps).unwrap(),
+        )
+    };
+    let local = run(false);
+    let multi = run(true);
+    assert_eq!(local.2, multi.2);
+    assert_eq!(local.3, multi.3);
+    assert_eq!(local.0, multi.0);
+    assert_eq!(local.1, multi.1);
+    assert_eq!(local.4, multi.4);
+}
+
+#[test]
+fn concurrent_epoch_advance_catches_cross_worker_correlated_factor() {
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse};
+    struct Interleave<F> {
+        backend: LocalComputeBackend,
+        inject: Option<F>,
+        checks: Arc<AtomicUsize>,
+    }
+    impl<F: FnOnce()> ComputeBackend for Interleave<F> {
+        fn execute(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, LlmError> {
+            let exact = matches!(&req, ComputeRequest::ExactDedup(_));
+            if let ComputeRequest::ExactDedup(r) = &req {
+                let i = self.checks.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(r.historical_factors.len(), i);
+            }
+            let out = self.backend.execute(req, stop)?;
+            if exact && let Some(f) = self.inject.take() {
+                f();
+            }
+            Ok(out)
+        }
+    }
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorStore::new(tmp.0.join("epoch.db"));
+    let study = seed_study(&store, "default");
+    let index = Arc::new(FingerprintIndex::default());
+    let lock = std::sync::Mutex::new(());
+    let checks = Arc::new(AtomicUsize::new(0));
+    let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
+    let miner = || {
+        MineOrchestrator::new(
+            qsuite_data_engine::DataEngine::new(data.clone()),
+            &store,
+            MineConfig::parse_toml(&raw).unwrap(),
+            raw.clone(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .with_fingerprint_index(index.clone())
+        .with_store_write_lock(&lock)
+    };
+    let provider = |s: &str| MockProvider::new([json!({"candidates":[candidate(&expr(s),&[])]})]);
+    let peer = || {
+        let result = miner()
+            .run(&provider("to_raw_number(volume)"), None, None)
+            .unwrap();
+        assert_eq!(result.total_accepted, 1);
+    };
+    let run = miner()
+        .with_compute_backend(Interleave {
+            backend: LocalComputeBackend::new(isolated_kernel(&data, 2)),
+            inject: Some(peer),
+            checks: checks.clone(),
+        })
+        .run(&provider("to_raw_number(volume) * 2"), None, None)
+        .unwrap();
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert_eq!(run.total_accepted, 0);
+    assert_eq!(index.accepted_epoch(study.id), 1);
+    assert_eq!(
+        store
+            .list_accepted_expressions_in_study(study.id)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store.list_mining_attempts(run.run_id).unwrap()[0].outcome,
+        MiningOutcome::TooCorrelated
+    );
+}
+
+#[test]
+fn exact_dedup_reuses_stashed_panels_and_recovers_from_eviction() {
+    use qsuite_worker_proto::{
+        ComputeRequest::*, ComputeResponse::*, DedupCandidateSpec, EphemeralPanelStash,
+        EvalCandidateItem, EvalCandidatesBatch, ExactDedupBatch, FinalizeRoundBatch,
+    };
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let config = MineConfig::parse_toml(CONFIG).unwrap();
+    let eval = config.eval.to_eval_config().unwrap();
+    let stop = AtomicBool::new(false);
+    let items = ["to_raw_number(volume)", "to_raw_number(volume)*2"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| EvalCandidateItem {
+            key_id: i,
+            candidate_index: i,
+            expr_toml: expr(s),
+            unflipped_toml: None,
+        })
+        .collect::<Vec<_>>();
+    let candidates = items
+        .iter()
+        .map(|item| DedupCandidateSpec {
+            candidate_pos: item.key_id,
+            expr_hash: check_factor(&FactorSpec::parse_toml(&item.expr_toml).unwrap())
+                .unwrap()
+                .expr_hash,
+            expr_toml: item.expr_toml.clone(),
+            historical_suspect_ids: vec![],
+        })
+        .collect::<Vec<_>>();
+    let mut expected = None;
+    for (stash, prepares, promoted) in [
+        (EphemeralPanelStash::default(), 0, 1),
+        (EphemeralPanelStash::new(0, std::time::Duration::MAX), 1, 0),
+        (
+            EphemeralPanelStash::new(1 << 20, std::time::Duration::ZERO),
+            1,
+            0,
+        ),
+    ] {
+        let mut kernel = isolated_kernel(&data, 2);
+        kernel.stash = stash;
+        let CandidatesEvaluated(out) = kernel
+            .execute(
+                EvalCandidates(EvalCandidatesBatch {
+                    eval: eval.clone(),
+                    fp: Default::default(),
+                    quality_gate: config.quality_gate.clone(),
+                    warmup_days: 0,
+                    probe: false,
+                    extra_fields: vec![],
+                    items: items.clone(),
+                }),
+                &stop,
+            )
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let scope = out.meta.panel_scope;
+        let request = ExactDedup(ExactDedupBatch {
+            eval: eval.clone(),
+            fp: Default::default(),
+            dedup_gate: config.dedup_gate.clone(),
+            warmup_days: 0,
+            panel_scope: scope.clone(),
+            candidates: candidates.clone(),
+            historical_factors: vec![],
+            intra_round_pairs: vec![(0, 1)],
+        });
+        let DedupCompleted(result) = kernel.execute(request.clone(), &stop).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(result.perf.prepare_calls, prepares);
+        let corr = result.intra_round_corrs[0].2.to_bits();
+        assert_eq!(corr, *expected.get_or_insert(corr));
+        let mut finalize = FinalizeRoundBatch {
+            panel_scope: scope.clone(),
+            warmup_days: 0,
+            accepted_promotions: vec![(candidates[0].expr_hash.clone(), 9)],
+            clear_stash_hashes: candidates.iter().map(|c| c.expr_hash.clone()).collect(),
+            ..Default::default()
+        };
+        kernel
+            .execute(FinalizeRound(finalize.clone()), &stop)
+            .unwrap();
+        assert_eq!(kernel.panel_cache.len(), promoted);
+        finalize.accepted_promotions.clear();
+        finalize.invalidated_factor_ids.push(9);
+        kernel
+            .execute(FinalizeRound(finalize), &AtomicBool::new(true))
+            .unwrap();
+        assert!(kernel.panel_cache.is_empty());
+        let DedupCompleted(result) = kernel.execute(request, &stop).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(result.perf.prepare_calls, 1);
+    }
+}

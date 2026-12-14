@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 qsuite-factor-types = { workspace = true, features = ["mining-config"] }
+qsuite-worker-proto.workspace = true
 chrono.workspace = true
 log = { version = "0.4", features = ["max_level_debug"] }
 qsuite-llm-client.workspace = true
@@ -20,8 +21,9 @@ serde.workspace = true
 serde_json.workspace = true
 toml = { workspace = true, features = ["display"] }
 
-[dev-dependencies]
 sha2.workspace = true
+
+[dev-dependencies]
 tempfile.workspace = true
 qsuite-store.workspace = true
 

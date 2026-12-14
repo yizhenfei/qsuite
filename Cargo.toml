@@ -17,6 +17,7 @@ members = [
     "crates/qsuite-plugin-loader",
     "crates/qsuite-llm-client",
     "crates/qsuite-mining",
+    "crates/qsuite-worker-proto",
     "crates/qsuite-pricing",
     "crates/qsuite-jobs",
     "crates/qsuite-lgbm",
@@ -36,6 +37,9 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
+subtle = { version = "2.6", default-features = false }
+zstd = { version = "0.14", default-features = false }
+qsuite-worker-proto = { path = "crates/qsuite-worker-proto" }
 argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.23"
 hmac = "0.12"
@@ -59,7 +63,11 @@ toml = { version = "0.8", default-features = false, features = ["parse", "preser
 rusqlite = { version = "0.34", features = ["bundled"] }
 ureq = { version = "3", features = ["gzip","platform-verifier"] }
 qsuite-core = { path = "crates/qsuite-core" }
-qsuite-storage = { path = "crates/qsuite-storage" }
+qsuite-storage = { path = "crates/qsuite-storage", default-features = false }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-util = { version = "0.7", features = ["io"] }
+getrandom = "0.3"
 qsuite-store = { path = "crates/qsuite-store" }
 qsuite-ingest = { path = "crates/qsuite-ingest" }
 qsuite-data-engine = { path = "crates/qsuite-data-engine" }

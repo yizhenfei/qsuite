@@ -4,29 +4,18 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::{
-    CreateFactorInput, CreateMiningMessageInput, CreateMiningRunInput, CurateOptions,
-    CurationProgress, CurationRunRecord, FactorSource, FactorStatus, FactorStore, FactorStoreError,
-    MiningMessageRole, StudySeedExecutionOutcome, UpdateStatusInput,
+    CreateFactorInput, CreateMiningMessageInput, CreateMiningRunInput, FactorSource, FactorStatus,
+    FactorStore, MiningMessageRole, UpdateStatusInput,
 };
-use qsuite_jobs::{
-    JobManager, JobsConfig, LocalResearchExecutor, maintain_job_logs, maintenance::backup_now,
-};
+use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
 use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::default_deepseek_schedules;
-use qsuite_research::FactorResearchExt;
 use qsuite_storage::{StorageSettings, config};
-use qsuite_store::DataStore;
 use qsuited::http::build_router;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 use tempfile::TempDir;
 use tokio::{
     sync::watch,
@@ -34,37 +23,11 @@ use tokio::{
 };
 use tower::ServiceExt as _;
 
-struct TestLocalResearch;
+#[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
+mod mining;
 
-impl LocalResearchExecutor for TestLocalResearch {
-    fn curate_factors_with_progress(
-        &self,
-        store: &FactorStore,
-        market: DataStore,
-        opts: &CurateOptions,
-        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
-    ) -> Result<CurationRunRecord, FactorStoreError> {
-        store.curate_factors_with_progress(&mut DataEngine::new(market), None, opts, on_progress)
-    }
-
-    fn execute_study_seed_run(
-        &self,
-        store: &FactorStore,
-        market: DataStore,
-        run_id: i64,
-        stop: Option<&AtomicBool>,
-    ) -> Result<StudySeedExecutionOutcome, FactorStoreError> {
-        store.execute_study_seed_run(run_id, &mut DataEngine::new(market), None, stop)
-    }
-}
-
-fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
+fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("qworker");
-    if let Some(script) = script {
-        fs::write(&binary, format!("#!/usr/bin/env python3\n{script}\n")).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    }
     let configuration = dir.path().join("qsuited.toml");
     fs::write(
         &configuration,
@@ -73,12 +36,12 @@ fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
     .unwrap();
     let layout = config::resolve(Some(configuration)).unwrap();
     let manager = JobManager::new(JobsConfig {
-        qworker_bin: binary,
+        wave_hook: hook,
+        qworker_bin: std::env::current_exe().unwrap(),
         cancel_grace_secs: 1,
         ..JobsConfig::new(layout)
     })
-    .unwrap()
-    .with_local_research(Arc::new(TestLocalResearch));
+    .unwrap();
     let router = build_router(manager.clone(), dir.path().join("web"));
     (dir, manager, router)
 }
@@ -312,12 +275,26 @@ fn curation_market(manager: &JobManager) {
         )
         .unwrap();
     let listed = "2010-01-04".parse().unwrap();
-    let mut info =
-        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let index = "000905.SH".parse().unwrap();
+    let mut info = vec![
+        SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap(),
+        SecurityInfo::index(index, "CSI 500", listed, None).unwrap(),
+    ];
+    let mut members = Vec::new();
+    let mut industries = Vec::new();
     let mut bars = Vec::new();
     for i in 0..12u32 {
         let id = format!("6000{i:02}.SH").parse().unwrap();
         info.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        industries.push(SecurityIndustry {
+            security_id: id,
+            in_date: dates[0],
+            out_date: None,
+            sector: "Industry".into(),
+            industry: "Industry".into(),
+            subindustry: "Industry".into(),
+        });
         for (day, &trade_date) in dates.iter().enumerate() {
             let close = 10000 + i * 10 + day as u32 * (i + 1);
             bars.push(DailyBar {
@@ -339,6 +316,25 @@ fn curation_market(manager: &JobManager) {
         }
     }
     market.publish_security_info(&info).unwrap();
+    let index_bars = dates
+        .into_iter()
+        .map(|day| {
+            IndexDailyBar::new(
+                index,
+                day,
+                1.into(),
+                1.into(),
+                1.into(),
+                1.into(),
+                1.into(),
+                100,
+                100.into(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    market.publish_index_tables(&index_bars, &members).unwrap();
+    market.publish_security_industry(&industries).unwrap();
     market
         .publish_market_tables(&[], &[(2024, bars)].into(), true)
         .unwrap();
@@ -721,6 +717,14 @@ async fn curation_and_seed_http() {
     }
     let list = get(&router, &history).await;
     assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    assert!(
+        !manager
+            .layout()
+            .home_dir
+            .join(".local-qworker.toml")
+            .exists()
+    );
     assert_eq!(list[0]["status"], "completed");
     assert_eq!(list[2]["status"], "cancelled");
     api(
@@ -1042,25 +1046,157 @@ async fn submit(router: &Router) -> i64 {
 }
 
 #[tokio::test]
+async fn site_settings_allow_control_plane_only() {
+    let (_dir, _manager, router) = fixture(None);
+    let uri = "/api/settings/site";
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"max_concurrent_jobs":0})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["local_max_concurrent_jobs"], 0);
+    assert_eq!(status["cluster_max_concurrent_jobs"], 0);
+    assert_eq!(status["total_compute_threads"], 0);
+    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"max_concurrent_jobs":65})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+}
+
+#[tokio::test]
+async fn remote_worker_serves_job_between_model_requests() {
+    let server = mining::Server::new(0).await;
+    let layout = config::resolve(Some(server.path.clone())).unwrap();
+    mining::seed_study(&FactorStore::new(layout.db_path()), "default");
+    let mut cfg = JobsConfig::new(layout);
+    cfg.max_concurrent_jobs = 0;
+    cfg.qworker_bin = server.dir.path().join("missing-local-worker");
+    cfg.worker_server = Some(config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        ..Default::default()
+    });
+    let manager = JobManager::new(cfg).unwrap();
+    let mut provider = manager.store().get_provider("deepseek").unwrap().input;
+    provider.endpoint.clone_from(&server.endpoint);
+    manager
+        .store()
+        .update_provider("deepseek", &provider)
+        .unwrap();
+    let router = build_router(manager.clone(), server.dir.path().join("web"));
+    assert_eq!(
+        get(&router, "/api/status").await["qworker_available"],
+        false
+    );
+    let (shutdown, rx) = watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(rx).await }
+    });
+    let addr = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(addr) = manager.cluster_status().worker_server_addr {
+                break addr;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let path = server.dir.path().join("remote.toml");
+    qsuite_storage::fs::atomic_write_str(&path, &format!("[node]\nmaster='{addr}'\nname='spot'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=2\n",server.dir.path().join("cache").display())).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let target = exe
+        .ancestors()
+        .find(|p| p.ends_with("deps") || p.ends_with("build"))
+        .unwrap()
+        .parent()
+        .unwrap();
+    let mut worker = tokio::process::Command::new(target.join("qworker"))
+        .arg("--config")
+        .arg(path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let job = api(&router, Method::POST, "/api/jobs", Some(json!({
+        "model_id":1,
+        "config_toml": mining::CONFIG.replace("[eval]", "[eval]\nend_date = ''").replace("reasoning_effort = \"medium\"", ""),
+        "cost_policy":{"max_cost_per_factor":"1","window_secs":3600}
+    })), StatusCode::CREATED).await;
+    let id = job["id"].as_i64().unwrap();
+    assert_eq!(job["active_workers"], json!([]));
+    mining::respond(server.request().await.0, &["to_raw_number(volume)"]).await;
+    let (_waiting, _) = server.request().await;
+    let workers = get(&router, "/api/workers").await;
+    assert_eq!(workers.as_array().unwrap().len(), 1);
+    let node = &workers[0];
+    assert_eq!(node["kind"], "remote");
+    assert_eq!(node["state"], "active");
+    assert_eq!(node["compute_threads"], 2);
+    assert!(node["cpu_cores"].as_u64().unwrap() > 0);
+    assert_eq!(node["active_batches"], 0);
+    assert_eq!(node["active_jobs"], json!([id]));
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["online_remote_workers"], 1);
+    assert_eq!(status["cluster_max_concurrent_jobs"], 1);
+    assert_eq!(status["max_concurrent_jobs"], 1);
+    assert_eq!(status["total_compute_threads"], 2);
+    assert_eq!(status["qworker_available"], true);
+    let detail = format!("/api/jobs/{id}");
+    assert_eq!(
+        get(&router, "/api/jobs").await[0]["active_workers"],
+        json!(["spot"])
+    );
+    assert_eq!(
+        get(&router, &detail).await["active_workers"],
+        json!(["spot"])
+    );
+    worker.kill().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !manager.cluster_status().workers.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let job = get(&router, &detail).await;
+    assert_eq!(job["status"], "running");
+    assert_eq!(job["active_workers"], json!([]));
+    manager.cancel_job(id).unwrap();
+    shutdown.send_replace(true);
+    timeout(Duration::from_secs(10), scheduler)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
-    let (_dir, manager, router) = fixture(Some(
-        r#"
-import json, os, sys
-print(json.dumps(dict(event="worker_ready",pid=os.getpid(),compute_threads=1)),flush=True)
-for line in sys.stdin:
-    cmd=json.loads(line)
-    if cmd["cmd"]=="drain":
-        break
-    def emit(event,**data):
-        print(json.dumps(dict(event=event,task_id=cmd["task_id"],**data)),flush=True)
-    if cmd["cmd"]=="cancel_task":
-        emit("task_log",line="stopped-via-cancel")
-        emit("task_finished",exit_code=0,interrupted=True,error=None,stop_reason="stop_requested")
-    else:
-        emit("task_progress",progress={"event":"run_started","run_id":100,"model":"deepseek-flash"})
-        emit("task_progress",progress={"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":4,"accepted":1,"quality_failed":2,"too_correlated":1,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}})
-    "#,
-    ));
+    let (_dir, manager, router) = fixture(Some(std::sync::Arc::new(|w| {
+        (w.progress)(json!({"event":"run_started","run_id":100,"model":"deepseek-flash"}));
+        (w.progress)(
+            json!({"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":4,"accepted":1,"quality_failed":2,"too_correlated":1,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}}),
+        );
+        while !w.stop.load(std::sync::atomic::Ordering::Acquire)
+            && !w.drain.load(std::sync::atomic::Ordering::Acquire)
+        {
+            std::thread::sleep(Duration::from_millis(10))
+        }
+        (w.log)("stopped-via-cancel".into());
+        0
+    })));
     assert_eq!(get(&router, "/api/health").await, json!({"status":"ok"}));
     let first = submit(&router).await;
     let second = submit(&router).await;

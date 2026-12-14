@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-research.workspace = true
+qsuite-mining.workspace = true
+qsuite-data-engine.workspace = true
 qsuite-factor-store.workspace = true
 chrono.workspace = true
 flate2.workspace = true
@@ -13,7 +16,16 @@ qsuite-core.workspace = true
 qsuite-llm-client.workspace = true
 qsuite-factor-types = { workspace = true, features = ["mining-config"] }
 qsuite-pricing.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { workspace = true, features = ["sqlite"] }
+qsuite-worker-proto.workspace = true
+qsuite-eval.workspace = true
+getrandom.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio-util.workspace = true
+sha2.workspace = true
+base64.workspace = true
 qsuite-store.workspace = true
 rusqlite.workspace = true
 rust_decimal.workspace = true

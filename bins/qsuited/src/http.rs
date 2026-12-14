@@ -47,6 +47,7 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
 pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthService) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/workers", get(list_workers))
         .route("/study-templates", get(study_templates))
         .route("/studies", get(list_studies).post(create_study))
         .route("/studies/{target}", get(get_study).put(update_study))
@@ -1087,31 +1088,127 @@ fn file_size(path: &FsPath, missing: Option<u64>) -> Option<u64> {
     }
 }
 
+#[derive(Serialize)]
+pub struct WorkerView {
+    pub worker_id: u64,
+    pub name: String,
+    pub kind: &'static str,
+    pub peer_addr: String,
+    pub connected_at: String,
+    pub state: &'static str,
+    pub cpu_cores: usize,
+    pub compute_threads: usize,
+    pub total_memory_mb: u64,
+    pub active_batches: usize,
+    pub active_jobs: Vec<i64>,
+    pub field_cache_used_mb: u64,
+    pub field_cache_limit_mb: u64,
+    pub dedup_cache_used_mb: u64,
+    pub dedup_cache_limit_mb: u64,
+    pub cas_disk_used_mb: u64,
+    pub cas_disk_limit_mb: u64,
+    pub warm_scopes_count: usize,
+}
+
+impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
+    fn from(node: qsuite_jobs::WorkerNodeSnapshot) -> Self {
+        use qsuite_jobs::WorkerState;
+        use qsuite_worker_proto::WorkerKind;
+        let hello = node.hello;
+        let telemetry = node.telemetry;
+        let mut active_jobs: Vec<_> = node.active_jobs.into_iter().collect();
+        active_jobs.sort_unstable();
+        Self {
+            worker_id: node.worker_id,
+            name: hello.name,
+            kind: match hello.kind {
+                WorkerKind::Local => "local",
+                WorkerKind::Remote => "remote",
+            },
+            peer_addr: node.peer_addr.to_string(),
+            connected_at: node.connected_at.to_rfc3339(),
+            state: match node.state {
+                WorkerState::Active => "active",
+                WorkerState::Draining => "draining",
+            },
+            cpu_cores: hello.cpu_cores,
+            compute_threads: hello.compute_threads,
+            total_memory_mb: hello.total_memory_mb,
+            active_batches: node.active_batches,
+            active_jobs,
+            field_cache_used_mb: telemetry.field_cache_used_mb,
+            field_cache_limit_mb: hello.field_cache_limit_mb,
+            dedup_cache_used_mb: telemetry.dedup_cache_used_mb,
+            dedup_cache_limit_mb: hello.dedup_cache_limit_mb,
+            cas_disk_used_mb: telemetry.cas_disk_used_mb,
+            cas_disk_limit_mb: hello.cas_disk_limit_mb,
+            warm_scopes_count: telemetry.warm_scopes.len(),
+        }
+    }
+}
+
+async fn list_workers(State(manager): State<JobManager>) -> Json<Vec<WorkerView>> {
+    let mut workers = manager.cluster_status().workers;
+    workers.sort_unstable_by_key(|w| {
+        (
+            w.hello.kind == qsuite_worker_proto::WorkerKind::Local,
+            w.worker_id,
+        )
+    });
+    Json(workers.into_iter().map(WorkerView::from).collect())
+}
+
+#[derive(Serialize)]
+struct JobResponse {
+    #[serde(flatten)]
+    job: qsuite_jobs::Job,
+    active_workers: Vec<String>,
+}
+
+impl JobResponse {
+    fn new(manager: &JobManager, job: qsuite_jobs::Job) -> Self {
+        let active_workers = if job.status == JobStatus::Running {
+            manager.active_workers(job.id)
+        } else {
+            Vec::new()
+        };
+        Self {
+            job,
+            active_workers,
+        }
+    }
+}
+
 async fn list_jobs(
     State(manager): State<JobManager>,
     ApiQuery(query): ApiQuery<JobsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let sort = query.sort.unwrap_or(JobSortField::Id);
     Ok(Json(
-        blocking(move || {
-            if query.study_id.is_some() {
-                return manager.list_jobs_in_study(
+        blocking(move || -> qsuite_jobs::Result<_> {
+            let jobs = if query.study_id.is_some() {
+                manager.list_jobs_in_study(
                     query.study_id,
                     query.status,
                     sort,
                     query.order,
                     query.limit,
                     query.offset,
-                );
-            }
-            manager.store().list_jobs_filtered(
-                query.status,
-                sort,
-                query.order,
-                manager.usd_to_cny(),
-                query.limit,
-                query.offset,
-            )
+                )
+            } else {
+                manager.store().list_jobs_filtered(
+                    query.status,
+                    sort,
+                    query.order,
+                    manager.usd_to_cny(),
+                    query.limit,
+                    query.offset,
+                )
+            }?;
+            Ok(jobs
+                .into_iter()
+                .map(|job| JobResponse::new(&manager, job))
+                .collect::<Vec<_>>())
         })
         .await?,
     ))
@@ -1129,7 +1226,9 @@ async fn submit_job(
         } else {
             body.window_secs
         };
-        manager.submit_mining_job_with_window(req, window)
+        manager
+            .submit_mining_job_with_window(req, window)
+            .map(|job| JobResponse::new(&manager, job))
     })
     .await?;
     Ok((StatusCode::CREATED, Json(job)))
@@ -1142,14 +1241,17 @@ async fn get_job(
     #[derive(serde::Serialize)]
     struct Detail {
         #[serde(flatten)]
-        job: qsuite_jobs::Job,
+        job: JobResponse,
         config_toml: Option<String>,
     }
     Ok(Json(
         blocking(move || -> qsuite_jobs::Result<_> {
             let job = manager.store().get_job(id)?;
             let config_toml = manager.public_mining_config(&job);
-            Ok(Detail { job, config_toml })
+            Ok(Detail {
+                job: JobResponse::new(&manager, job),
+                config_toml,
+            })
         })
         .await?,
     ))
@@ -1228,14 +1330,28 @@ async fn cancel(
     State(manager): State<JobManager>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(blocking(move || manager.cancel_job(id)).await?))
+    Ok(Json(
+        blocking(move || {
+            manager
+                .cancel_job(id)
+                .map(|job| JobResponse::new(&manager, job))
+        })
+        .await?,
+    ))
 }
 
 async fn retry_job(
     State(manager): State<JobManager>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(blocking(move || manager.retry_job(id)).await?))
+    Ok(Json(
+        blocking(move || {
+            manager
+                .retry_job(id)
+                .map(|job| JobResponse::new(&manager, job))
+        })
+        .await?,
+    ))
 }
 
 async fn update_cost_policy(
@@ -1244,7 +1360,12 @@ async fn update_cost_policy(
     ApiJson(policy): ApiJson<CostPolicy>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(
-        blocking(move || manager.update_job_cost_policy(id, policy)).await?,
+        blocking(move || {
+            manager
+                .update_job_cost_policy(id, policy)
+                .map(|job| JobResponse::new(&manager, job))
+        })
+        .await?,
     ))
 }
 

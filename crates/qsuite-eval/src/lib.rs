@@ -1,11 +1,13 @@
 mod batch;
 pub use batch::{BatchPoolStats, ComputePool, default_compute_threads, evaluate_batch};
+use qsuite_core::TradeDate;
 mod config;
 mod eval_batch;
 mod forward;
 pub use eval_batch::{EvalBatch, ScreenedEvaluation};
 use forward::ForwardReturns;
 mod dedup;
+pub use qsuite_factor_types::display_serde;
 #[cfg(test)]
 mod fingerprint_tests;
 #[allow(clippy::float_arithmetic)]
@@ -388,20 +390,18 @@ fn report_params(
     params
 }
 
-fn build_report(
+fn summary_config(
     context: &EvalContext,
-    sample: &universe::Sample<'_>,
-    sim: sim::Simulation,
-    expr_hash: String,
-    warmup_days: usize,
-    params: BTreeMap<String, serde_json::Value>,
     config: &EvalConfig,
-) -> FactorEvalReport {
-    let summary = EvalSummaryConfig {
-        start_date: sample.dates[0],
-        end_date: *sample.dates.last().expect("settlement date"),
+    dates: &[TradeDate],
+    trading_days: usize,
+    warmup_days: usize,
+) -> EvalSummaryConfig {
+    EvalSummaryConfig {
+        start_date: dates[0],
+        end_date: *dates.last().expect("settlement date"),
         data_latest_date: context.latest,
-        trading_days: sim.daily.len(),
+        trading_days,
         warmup_days,
         universe: config.universe.to_string(),
         benchmark: context.benchmark.to_string(),
@@ -413,7 +413,32 @@ fn build_report(
         booksize: config.booksize,
         ic_horizon: config.ic_horizon,
         quantiles: config.quantiles,
-    };
+    }
+}
+
+impl EvalContext<'_> {
+    pub fn base_eval_config_hash(&self, config: &EvalConfig) -> String {
+        let summary = summary_config(
+            self,
+            config,
+            &self.eval_dates,
+            self.obs_dates.len(),
+            self.max_warmup_days,
+        );
+        fingerprint(&summary, &BTreeMap::new())
+    }
+}
+
+fn build_report(
+    context: &EvalContext,
+    sample: &universe::Sample<'_>,
+    sim: sim::Simulation,
+    expr_hash: String,
+    warmup_days: usize,
+    params: BTreeMap<String, serde_json::Value>,
+    config: &EvalConfig,
+) -> FactorEvalReport {
+    let summary = summary_config(context, config, &sample.dates, sim.daily.len(), warmup_days);
     FactorEvalReport {
         expr_hash,
         eval_config_hash: fingerprint(&summary, &params),

@@ -16,7 +16,7 @@
 | `crates/qsuite-factor-types` | Library | `qsuite-core`, `qsuite-factor`（可选 `qsuite-llm-client`） | 因子评测报告、去重指纹、LightGBM 组合规格、挖掘策略配置（`MineConfig`）及回测存储输入的纯数据契约层，切断存储层对重计算引擎的反向依赖。 |
 | `crates/qsuite-eval` | Library | `qsuite-core`, `qsuite-data-engine`, `qsuite-factor`, `qsuite-factor-types` | 股票池过滤、WorldQuant 六步多头超额模拟、五分组对照、Rank 指纹相关性去重及 IC/IR 与组合绩效统计（见[因子评测设计](factor-eval.md)）。 |
 | `crates/qsuite-factor-store` | Library | `qsuite-core`, `qsuite-factor`, `qsuite-factor-types`, `qsuite-storage` | 纯 SQLite 持久化层（`rusqlite` 启用 `bundled`），管理因子定义、父子演化谱系、研究课题（Study）边界、精选元数据与历次评测成绩记录，零计算引擎与 Parquet 依赖。 |
-| `crates/qsuite-research` | Library | `qsuite-core`, `qsuite-data-engine`, `qsuite-factor`, `qsuite-eval`, `qsuite-factor-types`, `qsuite-factor-store` | 编排依赖行情面板与并发计算池的因子库全局精选（Curation）与研究课题种子批跑（Study Seed）工作流。 |
+| `crates/qsuite-research` | Library | `qsuite-core`, `qsuite-data-engine`, `qsuite-factor`, `qsuite-eval`, `qsuite-factor-types`, `qsuite-factor-store`, `qsuite-worker-proto` | 编排基于 `KernelBackend`（远程无状态 `qworker` 集群或本地离线会话）的因子库全局精选（Curation）与研究课题种子批跑（Study Seed）工作流。 |
 | `bins/qfactor` | Binary | `qsuite-core`, `qsuite-store`, `qsuite-data-engine`, `qsuite-factor`, `qsuite-eval`, `qsuite-combine`, `qsuite-factor-store`, `qsuite-research` | 基于 `clap` 解析命令行参数与配置，编排静态检查、因子创建、课题管理、精选批跑、回测评测、模型组合及排行榜查询。 |
 
 ## 2. SQLite 存储规范与表结构

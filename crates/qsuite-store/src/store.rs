@@ -71,10 +71,21 @@ pub struct LegacyGcReport {
     pub reclaimed_bytes: u64,
 }
 
+pub trait MarketFileResolver: Send + Sync + std::fmt::Debug {
+    fn ensure_file(
+        &self,
+        root: &Path,
+        rel_path: &str,
+        expected_size: u64,
+        expected_sha256: &str,
+    ) -> Result<(), StoreError>;
+}
+
 /// Handle to a `<data_root>` directory managing atomic snapshot reads, writes, and GC.
 #[derive(Debug, Clone)]
 pub struct DataStore {
     root: PathBuf,
+    resolver: Option<std::sync::Arc<dyn MarketFileResolver>>,
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
@@ -141,7 +152,7 @@ macro_rules! referenced_table_methods {
         pub fn $read(&self) -> Result<Vec<$row>, StoreError> {
             let manifest = self.read_manifest()?;
             let entry = manifest.tables.$field.ok_or_else(|| missing_table($stem))?;
-            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
             $decode(&self.root.join(entry.path))
         }
 
@@ -244,7 +255,25 @@ fn missing_table(name: &str) -> StoreError {
 impl DataStore {
     /// Creates a `DataStore` handle rooted at `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            resolver: None,
+        }
+    }
+    pub fn with_resolver(
+        root: impl Into<PathBuf>,
+        resolver: std::sync::Arc<dyn MarketFileResolver>,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            resolver: Some(resolver),
+        }
+    }
+    fn ensure_and_verify_file(&self, rel: &str, size: u64, sha: &str) -> Result<(), StoreError> {
+        if let Some(resolver) = &self.resolver {
+            resolver.ensure_file(&self.root, rel, size, sha)?;
+        }
+        verify_file_integrity(&self.root, rel, size, sha)
     }
 
     pub fn root(&self) -> &Path {
@@ -335,7 +364,7 @@ impl DataStore {
     pub fn verify_manifest_files(&self) -> Result<Manifest, StoreError> {
         let manifest = self.read_manifest()?;
         for (rel_path, byte_size, sha256) in manifest.referenced_files() {
-            verify_file_integrity(&self.root, rel_path, byte_size, sha256)?;
+            self.ensure_and_verify_file(rel_path, byte_size, sha256)?;
         }
         Ok(manifest)
     }
@@ -377,7 +406,7 @@ impl DataStore {
         let entry = manifest.tables.trading_calendar.as_ref().ok_or_else(|| {
             StoreError::InvariantViolation("trading_calendar missing from manifest".into())
         })?;
-        verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+        self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
         read_trading_calendar_parquet(&self.root.join(&entry.path))
     }
 
@@ -468,7 +497,7 @@ impl DataStore {
         manifest: &Manifest,
     ) -> Result<Vec<SecurityInfo>, StoreError> {
         let entry = security_info_entry(manifest)?;
-        verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+        self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
         read_security_info_parquet(&self.root.join(&entry.path))
     }
 
@@ -492,12 +521,7 @@ impl DataStore {
         securities: &[SecurityInfo],
     ) -> Result<(), StoreError> {
         if let Some(industry) = &manifest.tables.security_industry {
-            verify_file_integrity(
-                &self.root,
-                &industry.path,
-                industry.byte_size,
-                &industry.sha256,
-            )?;
+            self.ensure_and_verify_file(&industry.path, industry.byte_size, &industry.sha256)?;
             let existing = read_security_industry_parquet(&self.root.join(&industry.path))?;
             validate_security_industry_against_refs(&existing, securities)?;
         }
@@ -511,7 +535,7 @@ impl DataStore {
         latest_trade_date: TradeDate,
     ) -> Result<(), StoreError> {
         if let Some(entry) = &manifest.tables.share_capital {
-            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
             let rows = read_share_capital_parquet(&self.root.join(&entry.path))?;
             validate_share_capital_against_refs(&rows, securities, latest_trade_date)?;
         }
@@ -525,7 +549,7 @@ impl DataStore {
         securities: &[SecurityInfo],
     ) -> Result<(), StoreError> {
         if let Some(entry) = &manifest.tables.etf_nav {
-            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
             let rows = read_etf_nav_parquet(&self.root.join(&entry.path))?;
             validate_etf_nav_against_refs(&rows, calendar, securities)?;
         }
@@ -576,7 +600,7 @@ impl DataStore {
             )?;
         }
         if let Some(entry) = &tables.financial_report {
-            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
             let rows = read_financial_report_parquet(&self.root.join(&entry.path))?;
             validate_financial_refs(&rows, &securities, calendar.last())?;
         }
@@ -826,7 +850,7 @@ impl DataStore {
             }
         }
         for part in partitions.iter().filter(|part| years.contains(&part.year)) {
-            verify_file_integrity(&self.root, &part.path, part.byte_size, &part.sha256)?;
+            self.ensure_and_verify_file(&part.path, part.byte_size, &part.sha256)?;
             let file = File::open(self.root.join(&part.path))?;
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
             let indices = required
@@ -873,7 +897,7 @@ impl DataStore {
             .iter()
             .filter(|part| years.contains(&part.year))
         {
-            verify_file_integrity(&self.root, &part.path, part.byte_size, &part.sha256)?;
+            self.ensure_and_verify_file(&part.path, part.byte_size, &part.sha256)?;
             rows.extend(read_dataset_partition::<T>(&self.root, part)?);
         }
         Ok(rows)
@@ -940,12 +964,12 @@ impl DataStore {
         let manifest = self.read_manifest()?;
         let t = &manifest.tables;
         if let Some(entry) = &t.index_info {
-            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
             return read_index_info_parquet(&self.root.join(&entry.path));
         }
         let securities = self.read_security_from_manifest(&manifest)?;
         let path = |entry: &TableEntry| {
-            verify_file_integrity(&self.root, &entry.path, entry.byte_size, &entry.sha256)?;
+            self.ensure_and_verify_file(&entry.path, entry.byte_size, &entry.sha256)?;
             Ok::<_, StoreError>(self.root.join(&entry.path))
         };
         let bars = t
@@ -1325,7 +1349,7 @@ impl DataStore {
     );
 
     fn read_partition(&self, p: &YearPartition) -> Result<Vec<DailyBar>, StoreError> {
-        verify_file_integrity(&self.root, &p.path, p.byte_size, &p.sha256)?;
+        self.ensure_and_verify_file(&p.path, p.byte_size, &p.sha256)?;
         let rows = read_bar_partition(&self.root.join(&p.path), p.year)?;
         if rows.len() as u64 != p.row_count {
             return Err(StoreError::InvariantViolation(format!(
@@ -1531,7 +1555,7 @@ impl DataStore {
                     continue;
                 }
                 let part = if p.year < calendar.last().year() {
-                    verify_file_integrity(&self.root, &p.path, p.byte_size, &p.sha256)?;
+                    self.ensure_and_verify_file(&p.path, p.byte_size, &p.sha256)?;
                     on_stage(&format!(
                         "daily_bar/{} (frozen, rows={})",
                         p.year, p.row_count

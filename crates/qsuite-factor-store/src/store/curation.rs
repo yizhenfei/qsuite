@@ -405,7 +405,7 @@ fn reset_curations(tx: &rusqlite::Transaction<'_>) -> Result<()> {
 }
 
 pub fn check_stop(stop: Option<&AtomicBool>) -> Result<()> {
-    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+    if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(FactorStoreError::Interrupted("paused".into()));
     }
     Ok(())
@@ -492,7 +492,7 @@ impl ResearchSession {
         &self,
         full: bool,
         opts: &CurateOptions,
-        mut visit: impl FnMut(FactorCurationRecord, Option<(CheckedFactor, FactorSource)>),
+        mut visit: impl FnMut(FactorCurationRecord, Option<(String, FactorSource)>),
     ) -> Result<()> {
         let db = &self.0;
         let mut stmt=db.prepare("SELECT f.id,f.expr_hash,f.expr_toml,f.source,c.manual_override FROM factors f LEFT JOIN factor_curations c ON f.id=c.factor_id WHERE f.kind='expr' AND (?1 OR c.factor_id IS NULL OR c.curation_version<?2) ORDER BY f.id")?;
@@ -509,7 +509,7 @@ impl ResearchSession {
             let (c, checked) = static_record(id, hash, &raw, manual_override)?;
 
             let target = match checked {
-                Some(checked) => Some((checked, parse_stored(row.get(3)?)?)),
+                Some(_) => Some((raw, parse_stored(row.get(3)?)?)),
                 None => None,
             };
             visit(c, target);
@@ -722,7 +722,7 @@ impl ResearchSession {
         ])?;
         let mut seeds = Vec::new();
         while let Some(r) = rows.next()? {
-            if execution.stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            if execution.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                 break;
             }
             let raw: String = r.get(1)?;
@@ -773,7 +773,7 @@ impl ResearchSession {
 }
 impl SeedExecution<'_> {
     fn should_stop(&self, db: &Connection) -> Result<bool> {
-        Ok(self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) || !self.is_current(db)?)
+        Ok(self.stop.is_some_and(|s| s.load(Ordering::Acquire)) || !self.is_current(db)?)
     }
 
     fn is_current(&self, db: &Connection) -> Result<bool> {
@@ -785,7 +785,7 @@ impl SeedExecution<'_> {
     }
 
     pub fn phase(&self, db: &ResearchSession, phase: StudySeedRunPhase) -> Result<bool> {
-        Ok(!self.stop.is_some_and(|s| s.load(Ordering::Relaxed))
+        Ok(!self.stop.is_some_and(|s| s.load(Ordering::Acquire))
             && db.0.execute(
                 "UPDATE study_seed_runs SET phase=?,updated_at=?
             WHERE id=? AND status='running' AND resume_count=?",
@@ -875,8 +875,8 @@ impl SeedExecution<'_> {
         db: &ResearchSession,
         done: usize,
         report: &StudySeedReport,
-    ) -> Result<()> {
-        db.0.execute(
+    ) -> Result<bool> {
+        let changed = db.0.execute(
             "UPDATE study_seed_runs SET deduped_count=?,corr_rejected_count=?,updated_at=?
                 WHERE id=? AND status='running' AND resume_count=?",
             params![
@@ -888,7 +888,7 @@ impl SeedExecution<'_> {
             ],
         )?;
 
-        Ok(())
+        Ok(changed == 1)
     }
     pub fn complete(
         &self,

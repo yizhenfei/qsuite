@@ -5,10 +5,27 @@ use std::path::PathBuf;
 
 pub const DEFAULT_USD_TO_CNY: Decimal = Decimal::from_parts(668, 0, 0, false, 2);
 
+pub struct WaveContext<'a> {
+    pub job: &'a crate::Job,
+    pub protocol: &'a str,
+    pub endpoint: &'a str,
+    pub api_key: &'a str,
+    pub model: &'a str,
+    pub supports_temperature: bool,
+    pub supports_json_object: bool,
+    pub progress: &'a dyn Fn(serde_json::Value),
+    pub log: &'a dyn Fn(String),
+    pub stop: &'a std::sync::atomic::AtomicBool,
+    pub drain: &'a std::sync::atomic::AtomicBool,
+}
+pub type WaveHook = std::sync::Arc<dyn Fn(WaveContext<'_>) -> i32 + Send + Sync>;
 #[derive(Clone)]
 pub struct JobsConfig {
     pub layout: StorageLayout,
     pub storage: StorageSettings,
+    pub wave_hook: Option<WaveHook>,
+    pub worker_server: Option<qsuite_storage::config::WorkerServerConfig>,
+    pub worker: qsuite_storage::config::WorkerConfig,
     pub qworker_bin: PathBuf,
     pub max_concurrent_jobs: usize,
     pub cancel_grace_secs: u64,
@@ -24,6 +41,9 @@ impl JobsConfig {
         Self {
             layout,
             storage: StorageSettings::default(),
+            wave_hook: None,
+            worker_server: None,
+            worker: Default::default(),
             qworker_bin: std::env::current_exe()
                 .ok()
                 .map(|p| p.with_file_name(format!("qworker{}", std::env::consts::EXE_SUFFIX)))

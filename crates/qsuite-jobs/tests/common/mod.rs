@@ -4,13 +4,11 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    process::{Child, ChildStdout, Command},
     time::timeout,
 };
 
@@ -18,7 +16,7 @@ fn calendar_start() -> TradeDate {
     "1990-12-19".parse().unwrap()
 }
 
-fn fixture(path: &Path) -> DataStore {
+fn fixture(path: &Path, stocks: usize) -> DataStore {
     let store = DataStore::new(path);
     let dates = (1..=24)
         .map(|day| format!("2024-01-{day:02}").parse::<TradeDate>().unwrap())
@@ -31,8 +29,8 @@ fn fixture(path: &Path) -> DataStore {
     let index_id = "000300.SH".parse().unwrap();
     let mut info = vec![SecurityInfo::index(index_id, "CSI 300", calendar_start(), None).unwrap()];
     let mut bars = Vec::new();
-    for stock in 0..10 {
-        let code = format!("60000{stock}.SH");
+    for stock in 0..stocks {
+        let code = format!("6000{stock:02}.SH");
         let security_id = code.parse().unwrap();
         info.push(
             SecurityInfo::stock(
@@ -147,15 +145,18 @@ pub struct Server {
     pub dir: tempfile::TempDir,
     pub path: PathBuf,
     pub endpoint: String,
-    listener: TcpListener,
+    pub listener: TcpListener,
 }
 
 impl Server {
     pub async fn new(idle: u64) -> Self {
+        Self::with_stocks(idle, 10).await
+    }
+    pub async fn with_stocks(idle: u64, stocks: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path,format!("[paths]\nhome_dir='home'\nmarket_dir='market'\n[worker]\ncompute_threads=2\nidle_timeout_secs={idle}\n[llm.api_keys]\ndeepseek='mock-cli-key'\n")).unwrap();
-        fixture(&dir.path().join("market"));
+        qsuite_storage::fs::atomic_write_str(&path,&format!("[paths]\nhome_dir='home'\nmarket_dir='market'\n[worker]\ncompute_threads=2\nidle_timeout_secs={idle}\n[llm.api_keys]\ndeepseek='mock-cli-key'\n")).unwrap();
+        fixture(&dir.path().join("market"), stocks);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         Self {
@@ -192,77 +193,13 @@ impl Server {
         reader.read_exact(&mut body).await.unwrap();
         (reader.into_inner(), serde_json::from_slice(&body).unwrap())
     }
-    pub fn wave(&self, id: u64) -> Value {
-        json!({"cmd":"start_mining_wave","task_id":id,"job_id":id,"model":"override-model","endpoint":self.endpoint,"api_key":"mock-cli-key","mine_config":CONFIG,"resume_run_id":null,"supports_temperature":false,"supports_json_object":false})
-    }
 }
 
 pub async fn respond(mut socket: TcpStream, expressions: &[&str]) {
-    let candidates=expressions.iter().map(|expr|json!({"hypothesis":"offline","expr_toml":format!("[steps]\noutput = '{expr}'")})).collect::<Vec<_>>();
+    let candidates=expressions.iter().map(|expr|json!({"hypothesis":"offline","expr_toml":if expr.starts_with("[params]"){expr.to_string()}else{format!("[steps]\noutput = '{expr}'")}})).collect::<Vec<_>>();
     let content = json!({"candidates":candidates}).to_string();
     let response=json!({"choices":[{"message":{"content":content}}],"usage":{"prompt_tokens":80,"prompt_cache_hit_tokens":30,"prompt_cache_miss_tokens":25,"completion_tokens":10,"cost":"1.25"}}).to_string();
     socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await.unwrap();
-}
-
-pub struct Worker {
-    pub child: Child,
-    lines: Lines<BufReader<ChildStdout>>,
-}
-impl Worker {
-    pub async fn launch(mut command: Command) -> Self {
-        let mut child = command
-            .env("NO_PROXY", "*")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut worker = Self { child, lines };
-        let ready = worker.event().await;
-        assert_eq!(ready["event"], "worker_ready");
-        assert_eq!(ready["compute_threads"], 2);
-        assert_eq!(ready["pid"], worker.child.id().unwrap());
-        worker
-    }
-    pub async fn send(&mut self, cmd: Value) {
-        self.child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(format!("{cmd}\n").as_bytes())
-            .await
-            .unwrap();
-    }
-    pub async fn event(&mut self) -> Value {
-        loop {
-            let line = timeout(Duration::from_secs(10), self.lines.next_line())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            if cfg!(test) && !line.starts_with('{') && line.contains("running 1 test") {
-                continue;
-            }
-            if line.is_empty() {
-                continue;
-            }
-            assert!(!line.contains("mock-cli-key"));
-            let event: Value = serde_json::from_str(&line).unwrap();
-            if event["event"] != "task_log" {
-                return event;
-            }
-        }
-    }
-    pub async fn exit(&mut self) {
-        assert!(
-            timeout(Duration::from_secs(5), self.child.wait())
-                .await
-                .unwrap()
-                .unwrap()
-                .success()
-        );
-    }
 }
 
 pub fn seed_study(

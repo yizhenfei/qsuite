@@ -4,7 +4,8 @@ pub mod eval;
 #[cfg(feature = "mining-config")]
 pub mod mining;
 
-mod display_serde {
+pub mod gate;
+pub mod display_serde {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::{fmt::Display, str::FromStr};
     pub fn serialize<T: Display, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {

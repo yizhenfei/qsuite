@@ -1,0 +1,37 @@
+# 主节点（控制面 + 私网私有镜像库）编排文件
+# 使用前在同目录创建 .env 并填写主节点 VPC 私网 IP：
+#   MASTER_PRIVATE_IP=172.16.0.10
+
+services:
+  registry:
+    image: registry:2
+    container_name: qsuite-registry
+    restart: always
+    environment:
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    ports:
+      # 仅绑定本机回环（供 GitHub Actions SSH 隧道推送）与主节点 VPC 私网网卡（供内网算力机拉取），严禁对公网开放
+      - "127.0.0.1:5000:5000"
+      - "${MASTER_PRIVATE_IP:?请设置主节点私网 IP MASTER_PRIVATE_IP}:5000:5000"
+    volumes:
+      - /data/registry:/var/lib/registry
+
+  qsuited:
+    image: 127.0.0.1:5000/qsuite:latest
+    container_name: qsuited
+    restart: always
+    depends_on:
+      - registry
+    # 必须大于 qsuited.toml 中 [scheduler].shutdown_grace_secs（默认 300s），避免重启时被 Docker 提前 SIGKILL
+    stop_grace_period: 330s
+    environment:
+      RUST_LOG: info
+    ports:
+      # 公网 Web 控制台与管理 API（若宿主机前置 Caddy/Nginx 反代，在 .env 中加 QSUITE_HTTP_BIND=127.0.0.1）
+      - "${QSUITE_HTTP_BIND:-0.0.0.0}:7878:7878"
+      # 内网 Worker WebSocket RPC + CAS 行情分发端口：仅绑定主节点 VPC 私网网卡，与公网物理隔离
+      - "${MASTER_PRIVATE_IP}:7879:7879"
+    volumes:
+      - /data/qsuite:/data/qsuite
+      - /data/codex-home:/root/.codex
+    command: ["qsuited", "--config", "/data/qsuite/qsuited.toml"]

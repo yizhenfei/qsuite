@@ -1,13 +1,19 @@
 use super::*;
+use crate::cluster::WorkloadId;
 use qsuite_factor_store::{StudySeedOptions, StudySeedRunRecord, StudySeedRunStatus as Status};
-use serde_json::json;
+use qsuite_research::FactorResearchExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+pub(super) struct ActiveSeedHandle {
+    stop: Arc<AtomicBool>,
+    cancel: watch::Sender<bool>,
+}
 
 const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
 
 impl JobManager {
     fn wake_seed_runner(&self) {
         self.inner.seed_wake.notify_one();
-        if self.inner.supervisor.lock().unwrap().is_none() && !*self.inner.seed_shutdown.borrow() {
+        if !self.inner.cluster.is_serving() && !*self.inner.seed_shutdown.borrow() {
             let manager = self.clone();
             tokio::spawn(async move { manager.seed_loop(None).await });
         }
@@ -61,17 +67,9 @@ impl JobManager {
     }
 
     fn stop_seed_task(&self, id: i64) {
-        let task = self
-            .inner
-            .active_seed_tasks
-            .lock()
-            .unwrap()
-            .get(&id)
-            .copied();
-        if let Some(task) = task
-            && let Some(supervisor) = self.inner.supervisor.lock().unwrap().as_ref()
-        {
-            supervisor.cancel(task);
+        if let Some(handle) = self.inner.active_seed_tasks.lock().unwrap().get(&id) {
+            handle.stop.store(true, Ordering::Release);
+            handle.cancel.send_replace(true);
         }
         self.inner.seed_retry_wakeup.notify_one();
     }
@@ -134,7 +132,7 @@ impl JobManager {
         let _runner = self.inner.seed_runner.lock().await;
         let mut retries = HashMap::<i64, Instant>::new();
         while !shutting_down(&shutdown) {
-            if fallback && self.inner.supervisor.lock().unwrap().is_some() {
+            if fallback && self.inner.cluster.is_serving() {
                 return;
             }
             let next = self
@@ -197,22 +195,41 @@ impl JobManager {
         if run.status != Status::Running || shutting_down(shutdown) {
             return Ok(None);
         }
-        let supervisor = self.inner.supervisor.lock().unwrap().clone();
-        let result = if let Some(supervisor) = supervisor {
-            self.dispatch_seed(&supervisor, id).await
-        } else {
-            self.blocking(move |m| {
-                let executor = m.local_research()?;
-                executor.execute_study_seed_run(
-                    &m.factor_store(),
-                    m.inner.market_data.clone(),
-                    id,
-                    None,
-                )?;
-                Ok(())
-            })
-            .await
+        let stop = Arc::new(AtomicBool::new(false));
+        let drain = Arc::new(AtomicBool::new(false));
+        let (cancel, rx) = watch::channel(false);
+        self.inner.active_seed_tasks.lock().unwrap().insert(
+            id,
+            ActiveSeedHandle {
+                stop: stop.clone(),
+                cancel,
+            },
+        );
+        let work = self.blocking({
+            let stop = stop.clone();
+            let drain = drain.clone();
+            move |m| {
+                m.with_backend(WorkloadId::SeedRun(id), rx, drain, None, |backend| {
+                    Ok(m.factor_store().execute_study_seed_run_with_backend(
+                        id,
+                        backend,
+                        Some(&stop),
+                    )?)
+                })
+            }
+        });
+        tokio::pin!(work);
+        let mut signal = shutdown.clone();
+        let result = tokio::select! {
+            result=&mut work=>result,
+            _=shutdown_requested(&mut signal)=>{
+                drain.store(true,Ordering::Release);
+                stop.store(true,Ordering::Release);
+                self.inner.cluster.changed();
+                work.await
+            }
         };
+        self.inner.active_seed_tasks.lock().unwrap().remove(&id);
         if shutting_down(shutdown) {
             return Ok(None);
         }
@@ -231,46 +248,5 @@ impl JobManager {
                 .map(Duration::from_secs))
         })
         .await
-    }
-
-    async fn dispatch_seed(&self, supervisor: &WorkerSupervisor, id: i64) -> Result<()> {
-        let (task_id, mut events) = supervisor.start(json!({"cmd":"run_study_seed","run_id":id}));
-        self.inner
-            .active_seed_tasks
-            .lock()
-            .unwrap()
-            .insert(id, task_id);
-        let mut error = None;
-        let mut drained = false;
-        while let Some(event) = events.recv().await {
-            match event {
-                Event::Started(_) | Event::Progress(_) => {}
-                Event::Log(line) => error = Some(line),
-                Event::Finished(exit) => {
-                    drained =
-                        exit.interrupted && exit.stop_reason.as_deref() == Some("drain_requested");
-                    error.get_or_insert_with(|| {
-                        format!(
-                            "worker exited with code {} before committing seed run",
-                            exit.code
-                        )
-                    });
-                    break;
-                }
-            }
-        }
-        self.inner.active_seed_tasks.lock().unwrap().remove(&id);
-        if drained {
-            return Ok(());
-        }
-        let run = self
-            .blocking(move |m| Ok(m.factor_store().get_study_seed_run(id)?))
-            .await?;
-        if run.status == Status::Running {
-            return Err(JobsError::External(
-                error.unwrap_or_else(|| "qworker disconnected".into()),
-            ));
-        }
-        Ok(())
     }
 }

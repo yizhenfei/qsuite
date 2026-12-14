@@ -1,5 +1,7 @@
 mod background;
 pub use background::*;
+mod cluster;
+pub use cluster::{ClusterStatusSnapshot, WorkerNodeSnapshot, WorkerState};
 pub mod config;
 mod job_logs;
 pub mod maintenance;
@@ -11,8 +13,8 @@ pub use mining_defaults::MiningDefaults;
 pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};
 pub use manager::{
-    JobManager, LocalResearchExecutor, LogChunk, ProviderKeyStatus, ServiceStatus, SiteSettings,
-    SiteSettingsValues, UpdateSiteSettingsInput,
+    JobManager, LogChunk, ProviderKeyStatus, ServiceStatus, SiteSettings, SiteSettingsValues,
+    UpdateSiteSettingsInput,
 };
 pub use store::{
     CostPolicy, EventPayload, FactorImportDefaults, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField,

@@ -13,6 +13,13 @@ market_read_only = false
 [binaries]
 qworker = "/usr/local/bin/qworker"
 
+# 可选：开启内网专用远程 qworker 集群接入与 CAS 行情分发服务（严禁对公网开放此端口）
+# [worker_server]
+# bind = "172.16.0.10:7879"
+# auth_token = "replace-with-64-hex-random-token"
+# heartbeat_interval_secs = 10
+# heartbeat_timeout_secs = 30
+
 [worker]
 # compute_threads = 7
 idle_timeout_secs = 300
