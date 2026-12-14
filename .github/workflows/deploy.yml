@@ -104,7 +104,12 @@ jobs:
           # Establish temporary SSH local port forward to master's loopback registry
           ssh $SSH_OPTS -fN -M -S ~/.ssh/registry_tunnel.sock \
             -L 5000:127.0.0.1:5000 "${DEPLOY_USER}@${DEPLOY_HOST}"
+          progress_pid=""
           cleanup_tunnel() {
+            if [ -n "${progress_pid}" ]; then
+              kill "${progress_pid}" >/dev/null 2>&1 || true
+              wait "${progress_pid}" 2>/dev/null || true
+            fi
             ssh -S ~/.ssh/registry_tunnel.sock -O exit "${DEPLOY_USER}@${DEPLOY_HOST}" >/dev/null 2>&1 || true
           }
           trap cleanup_tunnel EXIT
@@ -114,9 +119,25 @@ jobs:
             sleep 1
           done
 
+          # Print live received bytes every 10s so non-TTY Actions logs show transfer progress
+          (
+            start_ts=$(date +%s)
+            while sleep 10; do
+              elapsed=$(( $(date +%s) - start_ts ))
+              stats="$(ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" \
+                'total=$(du -sh /data/registry 2>/dev/null | cut -f1); inflight=$(du -skc /data/registry/docker/registry/v2/repositories/qsuite/_uploads/*/data 2>/dev/null | tail -n1 | awk "{printf \"%.1fM\", \$1/1024}"); printf "registry_total=%s in_flight_upload=%s" "${total:-0}" "${inflight:-0.0M}"' 2>/dev/null || echo "sampling...")"
+              printf '[push +%ds] %s\n' "${elapsed}" "${stats}"
+            done
+          ) &
+          progress_pid=$!
+
           # Incremental layer push over SSH tunnel
           docker push "127.0.0.1:5000/qsuite:${BUILD_SHA}"
           docker push "127.0.0.1:5000/qsuite:latest"
+
+          kill "${progress_pid}" >/dev/null 2>&1 || true
+          wait "${progress_pid}" 2>/dev/null || true
+          progress_pid=""
 
           # Pull & smoothly restart qsuited on master, verify health, and GC old registry layers
           ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" bash -s -- "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" <<'REMOTE'
