@@ -24,7 +24,7 @@ pub const MINING_CANDIDATES_JSON_SCHEMA: &str = r#"{
   }}}
 }"#;
 
-const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
+const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(25);
 
 pub fn resolve_codex_binary(endpoint: &str) -> PathBuf {
