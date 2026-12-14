@@ -55,7 +55,7 @@ pub fn default_compute_threads() -> usize {
         .max(1)
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct BatchPoolStats {
     pub active_workers: usize,
     pub wall_ms: u64,

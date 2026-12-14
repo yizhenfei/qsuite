@@ -1,0 +1,951 @@
+use crate::*;
+use qsuite_data_engine::{DataEngine, DataView, SharedDataEngine};
+use qsuite_eval::{
+    ComputePool, DedupPanelCache, DedupRankPanel, EvalBatch, EvalConfig, EvalContext,
+    FactorEvalReport, FactorFingerprint, FingerprintConfig, RecomputedPanelSource,
+};
+use qsuite_factor::{BuiltinField, CheckedFactor, FactorSpec, FieldSet, check_factor};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+const ROUND_MEMO_BYTES: usize = 192 * 1024 * 1024;
+type PanelKey = (String, usize, String);
+pub struct EphemeralPanelStash {
+    limit: usize,
+    ttl: Duration,
+    used: usize,
+    entries: HashMap<PanelKey, (Instant, DedupRankPanel)>,
+}
+impl Default for EphemeralPanelStash {
+    fn default() -> Self {
+        Self::new(512 * 1024 * 1024, Duration::from_secs(180))
+    }
+}
+impl EphemeralPanelStash {
+    pub fn new(limit: usize, ttl: Duration) -> Self {
+        Self {
+            limit,
+            ttl,
+            used: 0,
+            entries: HashMap::new(),
+        }
+    }
+    fn expire(&mut self) {
+        self.entries.retain(|_, (last, panel)| {
+            if last.elapsed() >= self.ttl {
+                self.used -= panel.heap_bytes();
+                false
+            } else {
+                true
+            }
+        })
+    }
+    fn remove(&mut self, key: &PanelKey) -> Option<DedupRankPanel> {
+        let (_, panel) = self.entries.remove(key)?;
+        self.used -= panel.heap_bytes();
+        Some(panel)
+    }
+    fn get(&mut self, key: &PanelKey) -> Option<DedupRankPanel> {
+        self.expire();
+        let (last, p) = self.entries.get_mut(key)?;
+        *last = Instant::now();
+        Some(p.clone())
+    }
+    fn put(&mut self, key: PanelKey, panel: DedupRankPanel) {
+        self.expire();
+        self.remove(&key);
+        let size = panel.heap_bytes();
+        if size > self.limit {
+            return;
+        }
+        while size > self.limit - self.used {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.0)
+                .unwrap()
+                .0
+                .clone();
+            self.remove(&oldest);
+        }
+        self.used += size;
+        self.entries.insert(key, (Instant::now(), panel));
+    }
+}
+pub struct ComputeKernel {
+    pub engine: Arc<SharedDataEngine>,
+    pub pool: Arc<ComputePool>,
+    pub memory: MiningMemory,
+    pub panel_cache: Arc<DedupPanelCache>,
+    pub stash: EphemeralPanelStash,
+    data: DataEngine,
+}
+impl ComputeKernel {
+    pub fn new(
+        engine: Arc<SharedDataEngine>,
+        pool: Arc<ComputePool>,
+        panel_cache: Arc<DedupPanelCache>,
+    ) -> Self {
+        Self {
+            data: engine.new_session().into(),
+            engine,
+            memory: MiningMemory::new(pool.num_threads()),
+            pool,
+            panel_cache,
+            stash: Default::default(),
+        }
+    }
+    pub fn execute(
+        &mut self,
+        request: ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<ComputeResponse, ProtoError> {
+        let finalize = matches!(request, ComputeRequest::FinalizeRound(_));
+        let _permit = if finalize {
+            None
+        } else {
+            self.memory
+                .refresh(&self.engine, &self.panel_cache, &self.pool);
+            Some(self.memory.acquire(stop).ok_or(ProtoError::Cancelled)?)
+        };
+        let mut session = KernelSession {
+            data: &mut self.data,
+            pool: &self.pool,
+            panel_cache: &self.panel_cache,
+            stash: &mut self.stash,
+            memory: Some(&self.memory),
+        };
+        let result = session.execute(request, stop);
+        if finalize {
+            self.data
+                .release_idle_data(self.memory.snapshot().pressure > 0);
+        }
+        result
+    }
+    pub fn telemetry(&self) -> WorkerTelemetry {
+        telemetry(&self.data, &self.panel_cache)
+    }
+}
+pub fn telemetry(data: &DataEngine, cache: &DedupPanelCache) -> WorkerTelemetry {
+    WorkerTelemetry {
+        field_cache_used_mb: data.field_cache_used_bytes() as u64 / 1048576,
+        field_cache_blocks: data.field_cache_len(),
+        dedup_cache_used_mb: cache.used_bytes() as u64 / 1048576,
+        dedup_cache_entries: cache.len(),
+        ..Default::default()
+    }
+}
+pub struct KernelSession<'a> {
+    pub data: &'a mut DataEngine,
+    pub pool: &'a ComputePool,
+    pub panel_cache: &'a DedupPanelCache,
+    pub stash: &'a mut EphemeralPanelStash,
+    pub memory: Option<&'a MiningMemory>,
+}
+fn check_stop(stop: &AtomicBool) -> Result<(), ProtoError> {
+    if stop.load(Ordering::Relaxed) {
+        Err(ProtoError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+fn meta(view: &DataView, eval: &EvalConfig, fp: &FingerprintConfig) -> ContextMeta {
+    let ctx = EvalContext(view);
+    ContextMeta {
+        warmup_days: view.max_warmup_days,
+        panel_scope: ctx.panel_cache_scope(eval),
+        fp_config_hash: ctx.fingerprint_config_hash(eval, fp),
+        expected_dims: ctx.fingerprint_dimensions(fp),
+    }
+}
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+fn prepare_batch<'b>(
+    engine: &mut DataEngine,
+    warmup: usize,
+    config: &EvalConfig,
+    specs: impl IntoIterator<Item = &'b FactorSpec>,
+    perf: &mut DataEnginePerf,
+    phase: PreparePhase,
+) -> Result<Arc<DataView>, ProtoError> {
+    let fields = batch_fields(config, specs)?;
+    prepare_fields(engine, warmup, config, fields, perf, phase)
+}
+
+fn batch_fields<'b>(
+    config: &EvalConfig,
+    specs: impl IntoIterator<Item = &'b FactorSpec>,
+) -> Result<FieldSet, ProtoError> {
+    let mut fields = FieldSet::new();
+    for spec in specs {
+        fields = fields.union(&FieldSet::from_factor(
+            &spec.with_param_overrides(&config.param_overrides)?,
+        )?);
+    }
+    Ok(fields)
+}
+
+fn prepare_fields(
+    engine: &mut DataEngine,
+    warmup: usize,
+    config: &EvalConfig,
+    fields: FieldSet,
+    perf: &mut DataEnginePerf,
+    phase: PreparePhase,
+) -> Result<Arc<DataView>, ProtoError> {
+    let ctx = engine.prepare_shared(&config.data_request(warmup, fields)?)?;
+    perf.record(phase, ctx.last_prepare_stats());
+    Ok(ctx)
+}
+
+struct PendingCandidate {
+    spec: FactorSpec,
+    checked: CheckedFactor,
+    expr_toml: String,
+    unflipped_toml: Option<String>,
+    raw_rank_ic_mean: Option<f64>,
+    probe_screened_out: bool,
+}
+struct QualityEvaluation {
+    report: FactorEvalReport,
+    verdict: QualityVerdict,
+    health: qsuite_eval::SignalHealthSummary,
+    universe_avg: f64,
+    panel_and_fp: Option<(DedupRankPanel, FactorFingerprint)>,
+}
+
+impl KernelSession<'_> {
+    pub fn execute(
+        &mut self,
+        request: ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<ComputeResponse, ProtoError> {
+        use ComputeResponse::*;
+        if !matches!(request, ComputeRequest::FinalizeRound(_)) {
+            check_stop(stop)?
+        }
+        Ok(match request {
+            ComputeRequest::ComputeFingerprints(req) => {
+                FingerprintsComputed(self.fingerprints(req, false, stop)?)
+            }
+            ComputeRequest::RefreshFingerprints(req) => {
+                FingerprintsRefreshed(self.fingerprints(req, true, stop)?)
+            }
+            ComputeRequest::EvalCandidates(req) => {
+                CandidatesEvaluated(self.eval_candidates(req, stop)?)
+            }
+            ComputeRequest::ExactDedup(req) => DedupCompleted(self.exact(req, stop)?),
+            ComputeRequest::FinalizeRound(req) => {
+                self.stash.expire();
+                for id in req.invalidated_factor_ids {
+                    self.panel_cache.invalidate_factor(id);
+                }
+                for (hash, id) in req.accepted_promotions {
+                    if let Some(panel) =
+                        self.stash
+                            .get(&(req.panel_scope.clone(), req.warmup_days, hash))
+                    {
+                        self.panel_cache.insert(&req.panel_scope, id, panel, None);
+                    }
+                }
+                for hash in req.clear_stash_hashes {
+                    self.stash
+                        .remove(&(req.panel_scope.clone(), req.warmup_days, hash));
+                }
+                RoundFinalized
+            }
+        })
+    }
+    fn fingerprints(
+        &mut self,
+        req: ComputeFingerprintsBatch,
+        refresh: bool,
+        stop: &AtomicBool,
+    ) -> Result<ComputeFingerprintsOutput, ProtoError> {
+        let ComputeFingerprintsBatch {
+            eval,
+            fp,
+            warmup_days,
+            items,
+        } = req;
+        let jobs = items
+            .into_iter()
+            .map(|(id, t)| Ok((id, FactorSpec::parse_toml(&t)?)))
+            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let mut perf = DataEnginePerf::default();
+        let view = prepare_batch(
+            self.data,
+            warmup_days,
+            &eval,
+            jobs.iter().map(|(_, s)| s),
+            &mut perf,
+            PreparePhase::Sync,
+        )?;
+        let meta = meta(&view, &eval, &fp);
+        let (results, _) = self
+            .pool
+            .evaluate(jobs, move |(id, s)| -> Result<_, ProtoError> {
+                let ctx = EvalContext(&view);
+                if refresh {
+                    let panel = ctx.extract_neutralized_panel(&s, &eval)?;
+                    let fingerprint = ctx.fingerprint_from_panel(&panel, &eval, &fp);
+                    Ok((
+                        id,
+                        fingerprint,
+                        Some((
+                            check_factor(&s)?.expr_hash,
+                            DedupRankPanel::new(Arc::new(panel)),
+                        )),
+                    ))
+                } else {
+                    Ok((id, ctx.extract_fingerprint(&s, &eval, &fp)?, None))
+                }
+            });
+        let mut blobs = Vec::new();
+        let mut fingerprints = Vec::new();
+        for result in results {
+            check_stop(stop)?;
+            let (id, fp, panel) = result?;
+            if let Some((hash, p)) = panel {
+                self.stash
+                    .put((meta.panel_scope.clone(), warmup_days, hash), p);
+            }
+            fingerprints.push((id, WireFingerprint::attach(fp, &mut blobs)?));
+        }
+        Ok(ComputeFingerprintsOutput {
+            meta,
+            perf,
+            fingerprints,
+            blobs,
+        })
+    }
+    fn evaluate_candidate(
+        pending: &mut PendingCandidate,
+        batch: &EvalBatch,
+        fp: &FingerprintConfig,
+        quality_gate: &QualityGateConfig,
+        universe_avg: f64,
+        timing: &mut CandidateTiming,
+        probe: bool,
+    ) -> Result<Option<QualityEvaluation>, ProtoError> {
+        let ctx = batch.context();
+        let eval = batch.config();
+        let passes = |ic: &qsuite_eval::IcSummary, pool| {
+            gate::passes_signal_gate(ic, pool, universe_avg, quality_gate)
+        };
+        let (mut report, mut signal) = if probe {
+            let run = batch.evaluate_screened(&pending.spec, None, |ic, pool| {
+                !gate::should_flip_mean(ic.mean, quality_gate) && passes(ic, pool)
+            })?;
+            timing.initial = run.timing;
+            timing.probe_screen_us = run.screen_us;
+            pending.raw_rank_ic_mean = run.rank_ic.mean;
+            (run.report, run.signal)
+        } else {
+            let (report, signal, initial) = batch.evaluate_with_signal_and_timing(&pending.spec)?;
+            timing.initial = initial;
+            pending.raw_rank_ic_mean = report.rank_ic.mean;
+            (Some(report), signal)
+        };
+        if gate::should_flip_mean(pending.raw_rank_ic_mean, quality_gate) {
+            let flipped_toml = negate_factor_toml(&pending.expr_toml)?;
+            pending.unflipped_toml = Some(std::mem::replace(&mut pending.expr_toml, flipped_toml));
+            pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
+            pending.checked = check_factor(&pending.spec)?;
+            for value in &mut signal {
+                *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
+            }
+            if probe {
+                let flipped = batch.evaluate_screened(&pending.spec, Some(signal), passes)?;
+                timing.flipped = Some(flipped.timing);
+                timing.probe_screen_us += flipped.screen_us;
+                signal = flipped.signal;
+                report = flipped.report;
+            } else {
+                let (flipped, run) =
+                    batch.evaluate_signal_for_spec_with_timing(&pending.spec, &signal)?;
+                report = Some(flipped);
+                timing.flipped = Some(run);
+            }
+        }
+        let Some(report) = report else {
+            pending.probe_screened_out = true;
+            timing.probe_screened_out = true;
+            return Ok(None);
+        };
+        timing.probe_simulated = probe;
+        let verdict = evaluate_quality_gate(&report, universe_avg, quality_gate);
+        let panel_and_fp = if verdict.passed {
+            let start = Instant::now();
+            let (ranked, fingerprint) =
+                ctx.dedup_panel_and_fingerprint(&signal, report.config.warmup_days, eval, fp)?;
+            timing.panel_extract = start.elapsed();
+            Some((ranked, fingerprint))
+        } else {
+            None
+        };
+        let health = ctx.inspect_signal_health(
+            &signal,
+            report.config.warmup_days,
+            eval,
+            Some(&report.rank_ic),
+        )?;
+        Ok(Some(QualityEvaluation {
+            report,
+            verdict,
+            panel_and_fp,
+            universe_avg,
+            health,
+        }))
+    }
+
+    fn eval_candidates(
+        &mut self,
+        req: EvalCandidatesBatch,
+        stop: &AtomicBool,
+    ) -> Result<EvalCandidatesOutput, ProtoError> {
+        let EvalCandidatesBatch {
+            eval,
+            fp,
+            quality_gate,
+            warmup_days,
+            probe,
+            extra_fields,
+            items,
+        } = req;
+        let jobs = items
+            .into_iter()
+            .map(|item| {
+                let spec = FactorSpec::parse_toml(&item.expr_toml)?;
+                Ok((
+                    item.key_id,
+                    item.candidate_index,
+                    PendingCandidate {
+                        checked: check_factor(&spec)?,
+                        spec,
+                        expr_toml: item.expr_toml,
+                        unflipped_toml: item.unflipped_toml,
+                        raw_rank_ic_mean: None,
+                        probe_screened_out: false,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, ProtoError>>()?;
+        let mut fields = batch_fields(&eval, jobs.iter().map(|(_, _, p)| &p.spec))?;
+        for name in extra_fields {
+            fields.insert(
+                BuiltinField::from_ident(&name)
+                    .ok_or(ProtoError::Invalid("unknown extra field"))?,
+            );
+        }
+        let mut perf = DataEnginePerf::default();
+        let view = prepare_fields(
+            self.data,
+            warmup_days,
+            &eval,
+            fields,
+            &mut perf,
+            PreparePhase::Eval,
+        )?;
+        let meta = meta(&view, &eval, &fp);
+        let universe_avg = EvalContext(&view).avg_universe_size();
+        let start = Instant::now();
+        let mut batch = EvalBatch::new(self.pool, view, eval, jobs.len());
+        let forward_shared_batches = usize::from(batch.shared_forward_returns());
+        let forward_prepare_ms = elapsed_ms(start);
+        if probe && jobs.len() >= 2 {
+            batch = batch.with_shared_expressions(jobs.iter().map(|(_, _, p)| &p.checked));
+        }
+        let peak_reserved_bytes = batch.reserved_bytes();
+        check_stop(stop)?;
+        let (results, stats) = self
+            .pool
+            .evaluate(jobs, move |(key_id, candidate_index, mut p)| {
+                let start = Instant::now();
+                let mut timing = CandidateTiming {
+                    candidate_index,
+                    ..Default::default()
+                };
+                let result = Self::evaluate_candidate(
+                    &mut p,
+                    &batch,
+                    &fp,
+                    &quality_gate,
+                    universe_avg,
+                    &mut timing,
+                    probe,
+                );
+                timing.total_ms = elapsed_ms(start);
+                (key_id, p, timing, result)
+            });
+        let mut items = Vec::new();
+        let mut blobs = Vec::new();
+        let mut timings = Vec::new();
+        for (key_id, p, timing, result) in results {
+            check_stop(stop)?;
+            timings.push(timing);
+            let evaluation = match result {
+                Ok(Some(q)) => {
+                    let fingerprint = if let Some((panel, fp)) = q.panel_and_fp {
+                        self.stash.put(
+                            (meta.panel_scope.clone(), warmup_days, p.checked.expr_hash),
+                            panel,
+                        );
+                        Some(WireFingerprint::attach(fp, &mut blobs)?)
+                    } else {
+                        None
+                    };
+                    Ok(Some(CandidateEvaluation {
+                        report: q.report,
+                        verdict: q.verdict,
+                        health: q.health,
+                        universe_avg: q.universe_avg,
+                        fingerprint,
+                    }))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e.into()),
+            };
+            items.push(EvalCandidateResult {
+                key_id,
+                expr_toml: p.expr_toml,
+                unflipped_toml: p.unflipped_toml,
+                raw_rank_ic_mean: p.raw_rank_ic_mean,
+                evaluation,
+            });
+        }
+        Ok(EvalCandidatesOutput {
+            meta,
+            perf,
+            items,
+            blobs,
+            memory: self.memory.map(MiningMemory::snapshot),
+            batch: EvalBatchPerf {
+                timings,
+                stats,
+                forward_shared_batches,
+                forward_prepare_ms,
+                peak_reserved_bytes,
+            },
+        })
+    }
+    fn exact(
+        &mut self,
+        req: ExactDedupBatch,
+        stop: &AtomicBool,
+    ) -> Result<ExactDedupOutput, ProtoError> {
+        let mut panels = HashMap::new();
+        let mut missing = vec![];
+        for c in &req.candidates {
+            let key = (
+                req.panel_scope.clone(),
+                req.warmup_days,
+                c.expr_hash.clone(),
+            );
+            if let Some(p) = self.stash.get(&key) {
+                panels.insert(c.candidate_pos, p);
+            } else {
+                let spec = FactorSpec::parse_toml(&c.expr_toml)?;
+                if check_factor(&spec)?.expr_hash != c.expr_hash {
+                    return Err(ProtoError::Invalid("candidate hash"));
+                }
+                missing.push((c.candidate_pos, key, spec));
+            }
+        }
+        let mut work = DedupWork {
+            pool: self.pool,
+            panel_cache: self.panel_cache,
+            eval: &req.eval,
+            accepted: req
+                .historical_factors
+                .iter()
+                .map(|(id, s)| (*id, s.as_str()))
+                .collect(),
+            perf: Default::default(),
+        };
+        if !missing.is_empty() {
+            let ctx = prepare_batch(
+                self.data,
+                req.warmup_days,
+                &req.eval,
+                missing.iter().map(|(_, _, s)| s),
+                &mut work.perf.engine,
+                PreparePhase::Dedup,
+            )?;
+            if EvalContext(&ctx).panel_cache_scope(&req.eval) != req.panel_scope {
+                return Err(ProtoError::Invalid("panel scope"));
+            }
+            let eval = req.eval.clone();
+            for (pos, key, result) in self
+                .pool
+                .evaluate(missing, move |(pos, key, s)| {
+                    (pos, key, EvalContext(&ctx).extract_dedup_panel(&s, &eval))
+                })
+                .0
+            {
+                let p = result?;
+                self.stash.put(key, p.clone());
+                panels.insert(pos, p);
+            }
+        }
+        if panels.len() != req.candidates.len() {
+            return Err(ProtoError::Invalid("duplicate candidate position"));
+        }
+        let mut conflicts = vec![Vec::new(); req.candidates.len()];
+        work.history(self.data, &req, &panels, &mut conflicts, stop)?;
+        let mut out = ExactDedupOutput {
+            historical_conflicts_by_pos: req
+                .candidates
+                .iter()
+                .map(|c| c.candidate_pos)
+                .zip(conflicts)
+                .collect(),
+            ..Default::default()
+        };
+        for (a, b) in req.intra_round_pairs {
+            check_stop(stop)?;
+            let panel = |pos| panels.get(&pos).ok_or(ProtoError::Invalid("pair position"));
+            out.intra_round_corrs.push((
+                a,
+                b,
+                work.perf.correlation(a as i64, panel(b)?, panel(a)?)?,
+            ));
+        }
+        if req.dedup_gate.allow_replace {
+            let ids = out
+                .historical_conflicts_by_pos
+                .values()
+                .flatten()
+                .map(|v| v.0)
+                .collect::<std::collections::BTreeSet<_>>();
+            if !ids.is_empty() {
+                check_stop(stop)?;
+                let jobs = ids
+                    .into_iter()
+                    .map(|id| {
+                        let raw = work
+                            .accepted
+                            .get(&id)
+                            .ok_or(ProtoError::Invalid("missing replacement expression"))?;
+                        Ok((id, FactorSpec::parse_toml(raw)?))
+                    })
+                    .collect::<Result<Vec<_>, ProtoError>>()?;
+                let view = prepare_batch(
+                    self.data,
+                    req.warmup_days,
+                    &req.eval,
+                    jobs.iter().map(|(_, s)| s),
+                    &mut work.perf.engine,
+                    PreparePhase::Dedup,
+                )?;
+                let eval = req.eval.clone();
+                for (id, r) in self
+                    .pool
+                    .evaluate(jobs, move |(id, s)| {
+                        (id, EvalContext(&view).evaluate(&s, &eval))
+                    })
+                    .0
+                {
+                    let p = r?.portfolio;
+                    out.replacement_portfolios
+                        .insert(id, (p.fitness, p.two_sided_turnover));
+                }
+            }
+        }
+        out.perf = work.perf.engine;
+        out.dedup = work.perf.dedup;
+        out.dedup.corr_ms = work.perf.corr.as_millis() as u64;
+        out.dedup.extract_ms = work.perf.extract.as_millis() as u64;
+        Ok(out)
+    }
+}
+#[derive(Default)]
+struct DedupPerf {
+    engine: DataEnginePerf,
+    dedup: DedupWorkerPerf,
+    extract: Duration,
+    corr: Duration,
+}
+impl DedupPerf {
+    fn correlation(
+        &mut self,
+        id: i64,
+        panel: &DedupRankPanel,
+        other: &DedupRankPanel,
+    ) -> Result<f64, ProtoError> {
+        let start = Instant::now();
+        let corr = panel.correlate(id, other)?.abs_mean_rank_corr;
+        self.corr += start.elapsed();
+        Ok(corr)
+    }
+}
+
+struct DedupWork<'a> {
+    pool: &'a ComputePool,
+    panel_cache: &'a DedupPanelCache,
+    eval: &'a EvalConfig,
+    accepted: BTreeMap<i64, &'a str>,
+    perf: DedupPerf,
+}
+impl DedupWork<'_> {
+    fn history_sources(
+        &self,
+        manifest: Option<&qsuite_data_engine::ManifestId>,
+        view: &DataView,
+        needed: &HashSet<i64>,
+    ) -> HashMap<i64, RecomputedPanelSource> {
+        let Some(manifest) = manifest else {
+            return HashMap::new();
+        };
+        needed
+            .iter()
+            .map(|&id| {
+                (
+                    id,
+                    RecomputedPanelSource::new(manifest, view, self.accepted[&id]),
+                )
+            })
+            .collect()
+    }
+    fn history(
+        &mut self,
+        data: &mut DataEngine,
+        req: &ExactDedupBatch,
+        panels: &HashMap<usize, DedupRankPanel>,
+        conflicts: &mut [Vec<(i64, f64)>],
+        stop: &AtomicBool,
+    ) -> Result<(), ProtoError> {
+        let panel_scope = &req.panel_scope;
+        let gate = &req.dedup_gate;
+        let mut priority_hits = HashMap::new();
+        let mut needed = HashSet::new();
+        let mut plans = Vec::new();
+        for (c, conflicts) in req.candidates.iter().zip(conflicts) {
+            check_stop(stop)?;
+            let panel = &panels[&c.candidate_pos];
+            let hits = &c.historical_suspect_ids;
+            let mut missing = Vec::new();
+            for &id in hits {
+                if let std::collections::hash_map::Entry::Vacant(slot) = priority_hits.entry(id)
+                    && let Some(other) = self.panel_cache.get(panel_scope, id)
+                {
+                    slot.insert(other);
+                }
+                if let Some(other) = priority_hits.get(&id) {
+                    self.perf.dedup.panel_cache_hits += 1;
+                    let corr = self.perf.correlation(id, panel, other)?;
+                    if corr >= gate.max_abs_rank_corr {
+                        conflicts.push((id, corr));
+                        if !gate.allow_replace {
+                            self.perf.dedup.early_exits += 1;
+                            break;
+                        }
+                    }
+                } else {
+                    missing.push(id);
+                }
+            }
+            if !missing.is_empty() && (gate.allow_replace || conflicts.is_empty()) {
+                needed.extend(missing.iter().copied());
+                plans.push((panel, missing, conflicts));
+            }
+        }
+        if needed.is_empty() {
+            return Ok(());
+        }
+        priority_hits.retain(|id, _| needed.contains(id));
+
+        let specs = needed
+            .iter()
+            .map(|&id| {
+                let toml = self
+                    .accepted
+                    .get(&id)
+                    .ok_or(ProtoError::Invalid("missing historical expression"))?;
+                Ok((id, FactorSpec::parse_toml(toml)?))
+            })
+            .collect::<Result<HashMap<_, _>, ProtoError>>()?;
+        let warmup = req.warmup_days;
+        // Validate specs; prefetch <=192MiB (plans order), no LRU write.
+        let mut prefetched = HashMap::new();
+        let mut retained = 0;
+        let mut sources = HashMap::new();
+        if let Some(view) = data.resident_view()
+            && view.max_warmup_days == warmup
+            && EvalContext(view).panel_cache_scope(self.eval) == *panel_scope
+        {
+            sources = self.history_sources(data.manifest_id(), view, &needed);
+            for &id in plans.iter().flat_map(|(_, missing, _)| missing) {
+                if priority_hits.contains_key(&id) || prefetched.contains_key(&id) {
+                    continue;
+                }
+                if let Some(hit) = sources
+                    .get(&id)
+                    .and_then(|s| self.panel_cache.reusable(panel_scope, id, s))
+                    && hit.heap_bytes() <= ROUND_MEMO_BYTES - retained
+                {
+                    retained += hit.heap_bytes();
+                    prefetched.insert(id, hit);
+                }
+            }
+        }
+        let mut full = FieldSet::new();
+        let mut required = FieldSet::new();
+        for (id, spec) in &specs {
+            let fields =
+                FieldSet::from_factor(&spec.with_param_overrides(&self.eval.param_overrides)?)?;
+            full = full.union(&fields);
+            if !prefetched.contains_key(id) {
+                required = required.union(&fields);
+            }
+        }
+        let skipped = full.difference(&required).iter().count();
+        let mut ctx = prepare_fields(
+            data,
+            warmup,
+            self.eval,
+            required,
+            &mut self.perf.engine,
+            PreparePhase::Dedup,
+        )?;
+        let current = self.history_sources(data.manifest_id(), &ctx, &needed);
+        if !prefetched.is_empty()
+            && (EvalContext(&ctx).panel_cache_scope(self.eval) != *panel_scope
+                || prefetched
+                    .keys()
+                    .any(|id| sources.get(id) != current.get(id)))
+        {
+            // Re-prepare all fields on identity/scope drift.
+            prefetched.clear();
+            retained = 0;
+            ctx = prepare_fields(
+                data,
+                warmup,
+                self.eval,
+                full,
+                &mut self.perf.engine,
+                PreparePhase::Dedup,
+            )?;
+            sources = self.history_sources(data.manifest_id(), &ctx, &needed);
+        } else {
+            sources = current;
+            self.perf.dedup.history_fields_skipped += skipped;
+        }
+        self.perf.dedup.history_prefetched += prefetched.len();
+        self.perf.dedup.history_memo_peak_bytes =
+            self.perf.dedup.history_memo_peak_bytes.max(retained);
+        let workers = self.pool.num_threads();
+        let specs = Arc::new(specs);
+        // Hold Pass-2 refs per chunk; insert each LRU entry once.
+        let mut inserted = HashSet::new();
+        let mut last_plan = HashMap::new();
+        for (index, (_, missing, _)) in plans.iter().enumerate() {
+            for &id in missing {
+                last_plan.insert(id, index);
+            }
+        }
+        for (index, (panel, missing, conflicts)) in plans.into_iter().enumerate() {
+            for chunk in missing.chunks(workers) {
+                check_stop(stop)?;
+                let mut results = HashMap::new();
+                let mut chunk_panels = HashMap::new();
+                let mut jobs = Vec::new();
+                for &id in chunk {
+                    if priority_hits.contains_key(&id)
+                        || results.contains_key(&id)
+                        || jobs.contains(&id)
+                    {
+                        continue;
+                    }
+                    if let Some(hit) = prefetched.get(&id).cloned().or_else(|| {
+                        sources
+                            .get(&id)
+                            .and_then(|origin| self.panel_cache.reusable(panel_scope, id, origin))
+                    }) {
+                        results.insert(id, Ok(hit));
+                    } else {
+                        jobs.push(id);
+                    }
+                }
+                self.perf.dedup.panels_reused += results.len();
+                let start = Instant::now();
+                let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
+                let (panels, stats) = self.pool.evaluate(jobs, move |id| {
+                    let result = EvalContext(&view).extract_dedup_panel(&specs[&id], &eval);
+                    (id, result)
+                });
+                self.perf.extract += start.elapsed();
+                self.perf.dedup.extract_busy_sum_ms += stats.worker_busy_sum_ms;
+                self.perf.dedup.extract_queue_wait_sum_ms += stats.queue_wait_sum_ms;
+                self.perf.dedup.panels_recomputed += panels.len();
+                results.extend(panels);
+                for &id in chunk {
+                    if priority_hits.contains_key(&id) || chunk_panels.contains_key(&id) {
+                        continue;
+                    }
+                    let other = results.remove(&id).expect("scheduled panel")?;
+                    if inserted.insert(id) {
+                        self.perf.dedup.rank_panel_raw_bytes += other.raw_bytes() as u64;
+                        self.perf.dedup.rank_panel_stored_bytes += other.heap_bytes() as u64;
+                        self.panel_cache.insert(
+                            panel_scope,
+                            id,
+                            other.clone(),
+                            sources.get(&id).cloned(),
+                        );
+                    }
+                    let bytes = other.heap_bytes();
+                    // Keep until last_plan[id]; avoids unloaded-field recompute.
+                    if prefetched.remove(&id).is_some() {
+                        retained -= bytes;
+                    }
+                    if last_plan[&id] > index && bytes <= ROUND_MEMO_BYTES - retained {
+                        retained += bytes;
+                        priority_hits.insert(id, other);
+                    } else {
+                        chunk_panels.insert(id, other);
+                    }
+                }
+                self.perf.dedup.history_memo_peak_bytes =
+                    self.perf.dedup.history_memo_peak_bytes.max(retained);
+                self.perf.dedup.history_chunk_peak =
+                    self.perf.dedup.history_chunk_peak.max(chunk_panels.len());
+                for &id in chunk {
+                    let other = priority_hits.get(&id).unwrap_or_else(|| &chunk_panels[&id]);
+                    let corr = self.perf.correlation(id, panel, other)?;
+                    if corr >= gate.max_abs_rank_corr {
+                        conflicts.push((id, corr));
+                        if !gate.allow_replace {
+                            self.perf.dedup.early_exits += 1;
+                            break;
+                        }
+                    }
+                }
+                if !gate.allow_replace && !conflicts.is_empty() {
+                    break;
+                }
+            }
+            // Drop prefetched panels unneeded by later plans so early exits release ROUND_MEMO_BYTES.
+            for &id in &missing {
+                if last_plan[&id] != index {
+                    continue;
+                }
+                if let Some(other) = prefetched.remove(&id) {
+                    retained -= other.heap_bytes();
+                }
+                if let Some(other) = priority_hits.remove(&id)
+                    && inserted.contains(&id)
+                {
+                    retained -= other.heap_bytes();
+                }
+            }
+        }
+        Ok(())
+    }
+}

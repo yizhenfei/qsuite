@@ -195,7 +195,7 @@ impl MiningMemory {
     }
 
     // Cap concurrent compute phases only; LLM I/O remains concurrent and cancel-responsive.
-    pub(crate) fn acquire(&self, stop: &AtomicBool) -> Option<RoundPermit<'_>> {
+    pub fn acquire(&self, stop: &AtomicBool) -> Option<RoundPermit<'_>> {
         let mut state = self.lock();
         let ticket = state.next;
         state.next = state.next.wrapping_add(1);
@@ -222,12 +222,12 @@ impl MiningMemory {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> MiningMemoryStats {
+    pub fn snapshot(&self) -> MiningMemoryStats {
         self.lock().stats.clone()
     }
 }
 
-pub(crate) struct RoundPermit<'a>(&'a MiningMemory);
+pub struct RoundPermit<'a>(&'a MiningMemory);
 impl Drop for RoundPermit<'_> {
     fn drop(&mut self) {
         self.0.lock().stats.active_rounds -= 1;
@@ -273,8 +273,7 @@ mod tests {
     }
     #[test]
     fn adjusts_active_rounds_and_recovers_after_memory_pressure() {
-        let temp = tempfile::tempdir().unwrap();
-        let fields = SharedDataEngine::new(qsuite_store::DataStore::new(temp.path()));
+        let fields = SharedDataEngine::new(qsuite_store::DataStore::new("unused"));
         let panels = DedupPanelCache::new(0);
         let workers = ComputePool::new(3);
         let governor = MiningMemory::new(3);

@@ -4,11 +4,12 @@ pub use codex::{
     CodexCliClient, CodexLoginProbe, MINING_CANDIDATES_JSON_SCHEMA, probe_codex_login_status,
     resolve_codex_binary,
 };
+mod backend;
 pub mod error;
 pub mod firewall;
 pub mod gate;
-mod memory;
-pub use memory::{MiningMemory, MiningMemoryStats};
+pub use backend::*;
+pub use qsuite_worker_proto::{MiningMemory, MiningMemoryStats};
 pub mod orchestrator;
 pub mod parser;
 pub mod policy;
@@ -31,3 +32,6 @@ pub use prompt::{build_followup_user_prompt, build_opening_user_prompt, build_sy
 
 #[cfg(test)]
 mod tests;
+
+mod index;
+pub use index::FingerprintIndex;

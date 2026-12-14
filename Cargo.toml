@@ -13,6 +13,7 @@ members = [
     "crates/qsuite-backtest",
     "crates/qsuite-backtest-store",
     "crates/qsuite-plugin-loader",
+    "crates/qsuite-worker-proto",
     "crates/qsuite-llm",
     "crates/qsuite-pricing",
     "crates/qsuite-jobs",
@@ -33,6 +34,9 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
+subtle = { version = "2.6", default-features = false }
+zstd = { version = "0.14", default-features = false }
+qsuite-worker-proto = { path = "crates/qsuite-worker-proto" }
 argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.23"
 hmac = "0.12"

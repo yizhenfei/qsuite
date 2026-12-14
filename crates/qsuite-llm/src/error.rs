@@ -41,3 +41,17 @@ impl From<ureq::Error> for LlmError {
         Self::Http(error.to_string())
     }
 }
+
+impl From<qsuite_worker_proto::ProtoError> for LlmError {
+    fn from(err: qsuite_worker_proto::ProtoError) -> Self {
+        use qsuite_worker_proto::ProtoError::*;
+        match err {
+            Factor(e) => Self::Factor(e),
+            Eval(e) => Self::Eval(e),
+            Config(e) => Self::Config(e),
+            Parse(e) => Self::Parse(e),
+            Io(e) => Self::Io(e),
+            other => Self::Parse(other.to_string()),
+        }
+    }
+}

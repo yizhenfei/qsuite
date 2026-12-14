@@ -35,6 +35,7 @@ pub enum StorageError {
     DiskQuery { path: PathBuf, status: ExitStatus },
     #[error("invalid df -Pk output for {}", path.display())]
     DiskOutput { path: PathBuf },
+    #[cfg(feature = "sqlite")]
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error("{0} exceeds SQLite's range")]

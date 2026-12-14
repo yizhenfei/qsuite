@@ -1,14 +1,25 @@
+use crate::index::StudyIndex;
 use crate::*;
-use qsuite_data_engine::{DataEngine, DataView};
+use qsuite_data_engine::DataEngine;
+#[cfg(test)]
+use qsuite_eval::FactorEvalRunTiming;
 use qsuite_eval::{
-    BatchPoolStats, ComputePool, DedupPanelCache, DedupRankPanel, EvalBatch, EvalConfig,
-    EvalContext, FactorEvalReport, FactorEvalRunTiming, FactorFingerprint, FingerprintConfig,
-    PrepareStats, PreparedFingerprint, RecomputedPanelSource, default_compute_threads,
-    screen_prepared, screen_prepared_batch,
+    BatchPoolStats, ComputePool, DedupPanelCache, EvalConfig, FactorEvalReport, FactorFingerprint,
+    FingerprintConfig, PreparedFingerprint, default_compute_threads, screen_prepared,
+    screen_prepared_batch,
 };
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
 use qsuite_factor_store::*;
+use qsuite_worker_proto::{
+    CandidateTiming, ComputeFingerprintsBatch, ContextMeta, DedupCandidateSpec,
+    EphemeralPanelStash, EvalCandidateItem, EvalCandidatesBatch, ExactDedupBatch, ExactDedupOutput,
+    FinalizeRoundBatch, KernelSession, PortfolioPair, WorkerTelemetry,
+};
+pub use qsuite_worker_proto::{
+    DataEnginePerf, DedupBreakdownPerf, EvalBreakdownPerf, OpPerf, SlowCandidatePerf,
+};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -19,155 +30,6 @@ fn write_guard(lock: Option<&Mutex<()>>) -> Option<MutexGuard<'_, ()>> {
 }
 
 const MAX_CONSECUTIVE_PARSE_ERRORS: usize = 3;
-const ROUND_MEMO_BYTES: usize = 192 * 1024 * 1024;
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DataEnginePerf {
-    #[serde(default)]
-    pub field_cache_mb: u64,
-    #[serde(default)]
-    pub field_cache_blocks: usize,
-    pub prepare_calls: usize,
-    pub grid_rebuilds: usize,
-    pub sim_rebuilds: usize,
-    pub fields_loaded: Vec<String>,
-    pub fields_reused: usize,
-    pub fields_dropped: usize,
-    pub eval_prepare_ms: u64,
-    pub dedup_prepare_ms: u64,
-    pub sync_prepare_ms: u64,
-    #[serde(default)]
-    pub panel_load_ms: u64,
-    #[serde(default)]
-    pub sim_build_ms: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct OpPerf {
-    pub op: String,
-    pub calls: usize,
-    pub cpu_ms: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct SlowCandidatePerf {
-    pub candidate_index: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_window: Option<i64>,
-    pub total_ms: u64,
-    pub expr_ms: u64,
-    pub sim_ms: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct EvalBreakdownPerf {
-    pub workers: usize,
-    #[serde(default)]
-    pub worker_busy_sum_ms: u64,
-    #[serde(default)]
-    pub queue_wait_sum_ms: u64,
-    #[serde(default)]
-    pub queue_wait_max_ms: u64,
-    #[serde(default)]
-    pub probe_busy_sum_ms: u64,
-    #[serde(default)]
-    pub tail_idle_ms: u64,
-    #[serde(default)]
-    pub probe_wall_ms: u64,
-    pub evaluated_candidates: usize,
-    #[serde(default)]
-    pub probe_variants: usize,
-    #[serde(default)]
-    pub probe_screened_out: usize,
-    #[serde(default)]
-    pub probe_full_simulations: usize,
-    #[serde(default)]
-    pub probe_screen_cpu_ms: u64,
-    pub sign_flips: usize,
-    pub expr_eval_cpu_ms: u64,
-    #[serde(default)]
-    pub shared_expr_hits: usize,
-    #[serde(default)]
-    pub shared_expr_builds: usize,
-    #[serde(default)]
-    pub batch_cache_peak_reserved_bytes: usize,
-    #[serde(default)]
-    pub forward_shared_batches: usize,
-    #[serde(default)]
-    pub forward_prepare_ms: u64,
-    #[serde(default)]
-    pub forward_rows_built: usize,
-    #[serde(default)]
-    pub forward_rows_reused: usize,
-    pub sample_build_cpu_ms: u64,
-    pub simulate_cpu_ms: u64,
-    #[serde(default)]
-    pub weights_and_neutralize_cpu_ms: u64,
-    #[serde(default)]
-    pub ic_cpu_ms: u64,
-    #[serde(default)]
-    pub portfolio_exec_cpu_ms: u64,
-    #[serde(default)]
-    pub quantiles_cpu_ms: u64,
-    pub metrics_cpu_ms: u64,
-    pub panel_extract_cpu_ms: u64,
-    pub top_ops: Vec<OpPerf>,
-    pub slowest_candidates: Vec<SlowCandidatePerf>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DedupBreakdownPerf {
-    pub quality_passed: usize,
-    pub coarse_hits: usize,
-    #[serde(default)]
-    pub history_pairs: usize,
-    #[serde(default)]
-    pub history_pruned: usize,
-    #[serde(default)]
-    pub cosine_days_skipped: usize,
-    #[serde(default)]
-    pub coarse_ms: u64,
-    #[serde(default)]
-    pub fingerprint_read_ms: u64,
-    #[serde(default)]
-    pub fingerprints_read: usize,
-    #[serde(default)]
-    pub fingerprints_shared: usize,
-    #[serde(default)]
-    pub fingerprints_computed: usize,
-    #[serde(default)]
-    pub historical_fingerprints: usize,
-    #[serde(default)]
-    pub panel_cache_hits: usize,
-    #[serde(default)]
-    pub panels_reused: usize,
-    #[serde(default)]
-    pub history_prefetched: usize,
-    #[serde(default)]
-    pub history_fields_skipped: usize,
-    #[serde(default)]
-    pub rank_panel_raw_bytes: u64,
-    #[serde(default)]
-    pub rank_panel_stored_bytes: u64,
-    #[serde(default)]
-    pub dedup_panel_cache_entries: usize,
-    #[serde(default)]
-    pub dedup_panel_cache_mb: u64,
-    pub panels_recomputed: usize,
-    #[serde(default)]
-    pub history_chunk_peak: usize,
-    #[serde(default)]
-    pub history_memo_peak_bytes: usize,
-    pub early_exits: usize,
-    pub prepare_ms: u64,
-    pub extract_ms: u64,
-    #[serde(default)]
-    pub extract_busy_sum_ms: u64,
-    #[serde(default)]
-    pub extract_queue_wait_sum_ms: u64,
-    pub corr_ms: u64,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryPerf {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,44 +105,6 @@ fn sample_process_memory() -> Option<MemoryPerf> {
     None
 }
 
-enum PreparePhase {
-    Eval,
-    Dedup,
-    Sync,
-}
-
-impl DataEnginePerf {
-    fn record(&mut self, phase: PreparePhase, stats: &PrepareStats) {
-        self.prepare_calls += 1;
-        self.grid_rebuilds += usize::from(stats.grid_rebuilt);
-        self.sim_rebuilds += usize::from(stats.sim_rebuilt);
-        self.fields_loaded.extend_from_slice(&stats.fields_loaded);
-        self.fields_reused += stats.fields_reused;
-        self.fields_dropped += stats.fields_dropped;
-        self.panel_load_ms += stats.panel_load_ms;
-        self.sim_build_ms += stats.sim_build_ms;
-        let ms = match phase {
-            PreparePhase::Eval => &mut self.eval_prepare_ms,
-            PreparePhase::Dedup => &mut self.dedup_prepare_ms,
-            PreparePhase::Sync => &mut self.sync_prepare_ms,
-        };
-        *ms += stats.elapsed_ms;
-    }
-}
-
-#[derive(Default)]
-struct CandidateTiming {
-    candidate_index: usize,
-    probe_window: Option<i64>,
-    initial: FactorEvalRunTiming,
-    flipped: Option<FactorEvalRunTiming>,
-    probe_screen_us: u64,
-    probe_screened_out: bool,
-    probe_simulated: bool,
-    panel_extract: std::time::Duration,
-    total_ms: u64,
-}
-
 #[derive(Default)]
 struct EvalPerfAcc {
     timings: Vec<CandidateTiming>,
@@ -331,110 +155,6 @@ impl EvalPerfAcc {
     }
 }
 
-impl EvalBreakdownPerf {
-    #[cfg(test)]
-    fn aggregate(candidates: Vec<CandidateTiming>, stats: BatchPoolStats) -> Self {
-        let evaluated = candidates
-            .iter()
-            .filter(|c| c.probe_window.is_none())
-            .count();
-        let probes = candidates.len() - evaluated;
-        Self::aggregate_with_probes(candidates, stats, evaluated, probes)
-    }
-
-    fn aggregate_with_probes(
-        candidates: Vec<CandidateTiming>,
-        stats: BatchPoolStats,
-        evaluated_candidates: usize,
-        probe_variants: usize,
-    ) -> Self {
-        let mut result = Self {
-            workers: stats.active_workers,
-            worker_busy_sum_ms: stats.worker_busy_sum_ms,
-            queue_wait_sum_ms: stats.queue_wait_sum_ms,
-            queue_wait_max_ms: stats.queue_wait_max_ms,
-            tail_idle_ms: stats.tail_idle_ms,
-            evaluated_candidates,
-            probe_variants,
-            ..Self::default()
-        };
-        let mut ops = HashMap::<String, (usize, u64)>::new();
-        let (mut expr, mut sample, mut sim, mut metrics) = (0, 0, 0, 0);
-        let (mut weights, mut ic, mut portfolio, mut quantiles) = (0, 0, 0, 0);
-        let mut screen_us = 0;
-        let mut panel = std::time::Duration::ZERO;
-        for candidate in candidates {
-            result.sign_flips += usize::from(candidate.flipped.is_some());
-            result.probe_screened_out += usize::from(candidate.probe_screened_out);
-            result.probe_full_simulations += usize::from(candidate.probe_simulated);
-            screen_us += candidate.probe_screen_us;
-            panel += candidate.panel_extract;
-            let mut slow = SlowCandidatePerf {
-                candidate_index: candidate.candidate_index,
-                probe_window: candidate.probe_window,
-                total_ms: candidate.total_ms,
-                ..Default::default()
-            };
-            let (mut expr_us, mut sim_us) = (0, 0);
-            for run in std::iter::once(candidate.initial).chain(candidate.flipped) {
-                expr_us += run.expr_eval.total_us;
-                result.shared_expr_hits += run.expr_eval.shared_hits;
-                result.shared_expr_builds += run.expr_eval.shared_builds;
-                sim_us += run.simulate.total_us;
-                result.forward_rows_built += run.simulate.forward_rows_built;
-                result.forward_rows_reused += run.simulate.forward_rows_reused;
-                weights += run.simulate.weights_and_neutralize_us;
-                ic += run.simulate.ic_us;
-                portfolio += run.simulate.portfolio_exec_us;
-                quantiles += run.simulate.quantiles_us;
-                sample += run.build_observations_us;
-                metrics += run.compute_metrics_us;
-                for op in run.expr_eval.op_timings {
-                    let entry = ops.entry(op.op).or_default();
-                    entry.0 += op.calls;
-                    entry.1 += op.duration_us;
-                }
-            }
-            expr += expr_us;
-            sim += sim_us;
-            slow.expr_ms = expr_us / 1000;
-            slow.sim_ms = sim_us / 1000;
-            result.slowest_candidates.push(slow);
-        }
-        result.expr_eval_cpu_ms = expr / 1000;
-        result.probe_screen_cpu_ms = screen_us / 1000;
-        result.sample_build_cpu_ms = sample / 1000;
-        result.simulate_cpu_ms = sim / 1000;
-        result.weights_and_neutralize_cpu_ms = weights / 1000;
-        result.ic_cpu_ms = ic / 1000;
-        result.portfolio_exec_cpu_ms = portfolio / 1000;
-        result.quantiles_cpu_ms = quantiles / 1000;
-        result.metrics_cpu_ms = metrics / 1000;
-        result.panel_extract_cpu_ms = duration_ms(panel);
-        result.top_ops = ops
-            .into_iter()
-            .map(|(op, (calls, us))| OpPerf {
-                op,
-                calls,
-                cpu_ms: us / 1000,
-            })
-            .collect();
-        result
-            .top_ops
-            .sort_unstable_by(|a, b| b.cpu_ms.cmp(&a.cpu_ms).then_with(|| a.op.cmp(&b.op)));
-        result.top_ops.truncate(5);
-        result.slowest_candidates.sort_unstable_by_key(|c| {
-            (
-                std::cmp::Reverse(c.total_ms),
-                c.candidate_index,
-                c.probe_window,
-            )
-        });
-        result.slowest_candidates.truncate(3);
-        result
-    }
-}
-
 fn duration_ms(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -450,18 +170,6 @@ fn timed<T>(ms: &mut u64, work: impl FnOnce() -> T) -> T {
     result
 }
 
-fn prepare_batch<'b>(
-    engine: &mut DataEngine,
-    warmup: usize,
-    config: &EvalConfig,
-    specs: impl IntoIterator<Item = &'b FactorSpec>,
-    perf: &mut DataEnginePerf,
-    phase: PreparePhase,
-) -> Result<Arc<DataView>, LlmError> {
-    let fields = batch_fields(config, specs)?;
-    prepare_fields(engine, warmup, config, fields, perf, phase)
-}
-
 fn batch_fields<'b>(
     config: &EvalConfig,
     specs: impl IntoIterator<Item = &'b FactorSpec>,
@@ -473,19 +181,6 @@ fn batch_fields<'b>(
         )?);
     }
     Ok(fields)
-}
-
-fn prepare_fields(
-    engine: &mut DataEngine,
-    warmup: usize,
-    config: &EvalConfig,
-    fields: FieldSet,
-    perf: &mut DataEnginePerf,
-    phase: PreparePhase,
-) -> Result<Arc<DataView>, LlmError> {
-    let ctx = engine.prepare_shared(&config.data_request(warmup, fields)?)?;
-    perf.record(phase, ctx.last_prepare_stats());
-    Ok(ctx)
 }
 
 #[derive(Debug, Default)]
@@ -566,7 +261,9 @@ pub struct MineRunSummary {
 
 pub struct MineOrchestrator<'a> {
     study_id: Option<i64>,
-    engine: DataEngine,
+    engine: RefCell<DataEngine>,
+    backend: RefCell<Option<Box<dyn ComputeBackend + 'a>>>,
+    index: Arc<FingerprintIndex>,
     factor_store: &'a FactorStore,
     config: MineConfig,
     raw_config_toml: String,
@@ -586,28 +283,25 @@ struct RoundPerf {
     dedup: DedupBreakdownPerf,
     eval: EvalPerfAcc,
     coarse: std::time::Duration,
-    corr: std::time::Duration,
-    extract: std::time::Duration,
+    memory: Option<MiningMemoryStats>,
 }
 
 impl RoundPerf {
-    fn finish(
-        mut self,
-        timing: &mut RoundTiming,
-        panel_cache: &DedupPanelCache,
-        engine: &DataEngine,
-    ) {
-        let field_cache_mb = engine.field_cache_used_bytes() as u64 / (1024 * 1024);
+    fn finish(mut self, timing: &mut RoundTiming, telemetry: WorkerTelemetry) {
+        let field_cache_mb = telemetry.field_cache_used_mb;
         self.engine.field_cache_mb = field_cache_mb;
-        self.engine.field_cache_blocks = engine.field_cache_len();
-        let cache_entries = panel_cache.len();
-        let cache_mb = (panel_cache.used_bytes() as u64) / (1024 * 1024);
+        self.engine.field_cache_blocks = telemetry.field_cache_blocks;
+        let cache_entries = telemetry.dedup_cache_entries;
+        let cache_mb = telemetry.dedup_cache_used_mb;
+        if timing.memory_control.is_none() {
+            timing.memory_control = self.memory;
+        }
         self.engine.fields_loaded.sort_unstable();
         self.engine.fields_loaded.dedup();
         self.dedup.prepare_ms = self.engine.dedup_prepare_ms;
-        self.dedup.corr_ms = duration_ms(self.corr);
+
         self.dedup.coarse_ms = duration_ms(self.coarse);
-        self.dedup.extract_ms = duration_ms(self.extract);
+
         self.dedup.dedup_panel_cache_entries = cache_entries;
         self.dedup.dedup_panel_cache_mb = cache_mb;
         timing.data_engine = Some(self.engine);
@@ -620,20 +314,7 @@ impl RoundPerf {
             mem
         });
     }
-
-    fn correlation(
-        &mut self,
-        id: i64,
-        panel: &DedupRankPanel,
-        other: &DedupRankPanel,
-    ) -> Result<f64, LlmError> {
-        let start = Instant::now();
-        let corr = panel.correlate(id, other)?.abs_mean_rank_corr;
-        self.corr += start.elapsed();
-        Ok(corr)
-    }
 }
-
 fn dedup_key(checked: &CheckedFactor, auto_flip_sign: bool) -> &str {
     if auto_flip_sign {
         &checked.canonical_hash
@@ -682,22 +363,26 @@ struct MiningSession<'a> {
     study_id: i64,
     segment_seq: i32,
     perf: RoundPerf,
-    pool: &'a ComputePool,
-    panel_cache: &'a DedupPanelCache,
+    backend: &'a mut dyn ComputeBackend,
+    stop: &'a AtomicBool,
+    index: Arc<Mutex<StudyIndex>>,
+    seen_epoch: u64,
+    portfolios: BTreeMap<i64, PortfolioPair>,
+    corrs: HashMap<(usize, usize), f64>,
+    invalidated: Vec<i64>,
+    cleanup: HashMap<(String, usize), Vec<String>>,
     write_lock: Option<&'a Mutex<()>>,
     eval: EvalConfig,
     fp: FingerprintConfig,
-    context: Option<(usize, String, String)>,
+    context: Option<ContextMeta>,
     fingerprints: Vec<(i64, Arc<PreparedFingerprint>)>,
-    round_panels: HashMap<i64, DedupRankPanel>,
+    round_accepted: HashMap<usize, (String, i64)>,
     round_fields: FieldSet,
     accepted: Vec<FactorRecord>,
     hashes: HistoryMatches,
-    round_ids: HashSet<i64>,
 }
 
 enum Precheck {
-    Evaluating,
     Rejected(RejectedCandidate),
     Ready(Box<PendingCandidate>),
 }
@@ -751,7 +436,7 @@ struct QualityEvaluation {
     verdict: QualityVerdict,
     health: qsuite_eval::SignalHealthSummary,
     universe_avg: f64,
-    panel_and_fp: Option<(DedupRankPanel, FactorFingerprint)>,
+    fingerprint: Option<FactorFingerprint>,
 }
 
 struct PendingCandidate {
@@ -764,6 +449,7 @@ struct PendingCandidate {
     probe_audit: Option<WindowProbeAudit>,
     evaluation: Option<Result<QualityEvaluation, LlmError>>,
     conflicts: Vec<(i64, f64)>,
+    earlier: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -851,7 +537,9 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             study_id: None,
-            engine: engine.into(),
+            engine: RefCell::new(engine.into()),
+            backend: RefCell::new(None),
+            index: Arc::new(FingerprintIndex::default()),
             factor_store,
             config,
             raw_config_toml,
@@ -866,6 +554,14 @@ impl<'a> MineOrchestrator<'a> {
         }
     }
 
+    pub fn with_compute_backend(mut self, backend: impl ComputeBackend + 'a) -> Self {
+        self.backend = RefCell::new(Some(Box::new(backend)));
+        self
+    }
+    pub fn with_fingerprint_index(mut self, index: Arc<FingerprintIndex>) -> Self {
+        self.index = index;
+        self
+    }
     pub fn with_study_id(self, study_id: i64) -> Self {
         self.with_optional_study_id(Some(study_id))
     }
@@ -909,14 +605,16 @@ impl<'a> MineOrchestrator<'a> {
     }
 }
 
-#[rustfmt::skip]
 impl<'a> MineOrchestrator<'a> {
     fn audit_config_toml(&self) -> String {
         let Ok(mut raw) = self.raw_config_toml.parse::<toml::Table>() else {
             return self.raw_config_toml.clone();
         };
-        if raw.get_mut("llm").and_then(toml::Value::as_table_mut)
-            .and_then(|llm| llm.remove("api_key")).is_some()
+        if raw
+            .get_mut("llm")
+            .and_then(toml::Value::as_table_mut)
+            .and_then(|llm| llm.remove("api_key"))
+            .is_some()
         {
             return toml::to_string(&raw).expect("serializable TOML table");
         }
@@ -924,25 +622,48 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     fn accepted(&self, study_id: i64) -> Result<Vec<FactorRecord>, LlmError> {
-        Ok(self.factor_store.list_accepted_expressions_in_study(study_id)?)
+        Ok(self
+            .factor_store
+            .list_accepted_expressions_in_study(study_id)?)
     }
     fn crowded_list(&self, study_id: i64) -> Result<Vec<SanitizedCrowdedEntry>, LlmError> {
-        Ok(self.factor_store.list_crowded_accepted_factors_in_study(study_id, self.config.llm.crowded_library_limit)?
-            .into_iter().map(|entry| SanitizedCrowdedEntry {
-                expr_preview: entry.expr_toml, blocked_count: entry.blocked_count,
-            }).collect())
+        Ok(self
+            .factor_store
+            .list_crowded_accepted_factors_in_study(
+                study_id,
+                self.config.llm.crowded_library_limit,
+            )?
+            .into_iter()
+            .map(|entry| SanitizedCrowdedEntry {
+                expr_preview: entry.expr_toml,
+                blocked_count: entry.blocked_count,
+            })
+            .collect())
     }
 
     fn avoid_list(&self, study_id: i64) -> Result<Vec<SanitizedAvoidEntry>, LlmError> {
-        Ok(self.factor_store.list_frequent_rejected_factors_in_study(study_id, self.config.llm.rejected_avoid_limit)?
-            .into_iter().map(|entry| SanitizedAvoidEntry {
-                expr_preview: entry.expr_toml, reason: entry.reason, repeat_count: entry.dup_count,
-            }).collect())
+        Ok(self
+            .factor_store
+            .list_frequent_rejected_factors_in_study(
+                study_id,
+                self.config.llm.rejected_avoid_limit,
+            )?
+            .into_iter()
+            .map(|entry| SanitizedAvoidEntry {
+                expr_preview: entry.expr_toml,
+                reason: entry.reason,
+                repeat_count: entry.dup_count,
+            })
+            .collect())
     }
 
     fn opening_prompt(&self, study_id: i64, accepted: &[FactorRecord]) -> Result<String, LlmError> {
         let llm = &self.config.llm;
-        let coverage = LibraryCoverageStats::build_for_universe(accepted, llm.exclude_market_specific_fields, &self.config.eval.universe);
+        let coverage = LibraryCoverageStats::build_for_universe(
+            accepted,
+            llm.exclude_market_specific_fields,
+            &self.config.eval.universe,
+        );
         Ok(build_opening_user_prompt(
             llm.batch_size,
             llm.extra_prompt.as_deref(),
@@ -953,7 +674,9 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     pub fn build_dry_run_prompt(&self) -> Result<(String, String), LlmError> {
-        let study = self.factor_store.resolve_study(self.study_id.map(|id| id.to_string()).as_deref())?;
+        let study = self
+            .factor_store
+            .resolve_study(self.study_id.map(|id| id.to_string()).as_deref())?;
         Ok((
             build_system_prompt(
                 &self.config.llm,
@@ -966,67 +689,86 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     pub fn run(
-        &mut self, provider: &dyn LlmProvider, resume_run_id: Option<i64>,
+        &mut self,
+        provider: &dyn LlmProvider,
+        resume_run_id: Option<i64>,
         on_round: Option<&mut dyn FnMut(&RoundSummary)>,
     ) -> Result<MineRunSummary, LlmError> {
         self.run_with_hooks(provider, resume_run_id, None, on_round)
     }
 
     pub fn run_with_hooks(
-        &mut self, provider: &dyn LlmProvider, resume_run_id: Option<i64>,
+        &mut self,
+        provider: &dyn LlmProvider,
+        resume_run_id: Option<i64>,
         on_start: Option<&mut dyn FnMut(i64)>,
         mut on_round: Option<&mut dyn FnMut(&RoundSummary)>,
     ) -> Result<MineRunSummary, LlmError> {
         let store = self.factor_store;
-        let existing = resume_run_id.map(|id| store.get_mining_run(id)).transpose()?;
+        let existing = resume_run_id
+            .map(|id| store.get_mining_run(id))
+            .transpose()?;
         let previous = existing.as_ref().map(|run| run.study_id);
-        if self.study_id.zip(previous).is_some_and(|(selected, original)| selected != original) {
-            return Err(LlmError::Config("resume_run_id belongs to a different study".into()));
+        if self
+            .study_id
+            .zip(previous)
+            .is_some_and(|(selected, original)| selected != original)
+        {
+            return Err(LlmError::Config(
+                "resume_run_id belongs to a different study".into(),
+            ));
         }
         let target = self.study_id.or(previous).map(|id| id.to_string());
         let study = store.resolve_study(target.as_deref())?;
         if !study.is_phase_active(PhaseKind::FactorMining) {
             return Err(FactorStoreError::StudyBoundaryViolation(format!(
-                "factor_mining is not active in study {:?}", study.name
-            )).into());
+                "factor_mining is not active in study {:?}",
+                study.name
+            ))
+            .into());
         }
-        if let Some(seg_end) = &study.current_segment().expect("validated current segment").end_date
-            && !self.config.eval.end_date.as_deref().is_some_and(|end| end <= seg_end.as_str())
+        if let Some(seg_end) = &study
+            .current_segment()
+            .expect("validated current segment")
+            .end_date
+            && !self
+                .config
+                .eval
+                .end_date
+                .as_deref()
+                .is_some_and(|end| end <= seg_end.as_str())
         {
             return Err(FactorStoreError::StudyBoundaryViolation(format!(
                 "eval.end_date exceeds active segment end_date {seg_end}"
-            )).into());
+            ))
+            .into());
         }
         self.config.validate()?;
-        let local_pool;
-        let pool = match self.pool {
-            Some(pool) => pool,
-            None => {
-                local_pool = ComputePool::new(self.max_eval_concurrency);
-                &local_pool
-            }
-        };
-        let local_cache;
-        let panel_cache = match self.panel_cache {
-            Some(cache) => cache,
-            None => {
-                local_cache = DedupPanelCache::default();
-                &local_cache
-            }
-        };
+        let mut backend = self.backend.borrow_mut();
+        let mut data = self.engine.borrow_mut();
+        let mut stash = EphemeralPanelStash::default();
         let lock = self.write_lock;
         let config_hash = self.config.config_hash();
         let guard = write_guard(lock);
         let mut run = match existing {
             Some(run) => run,
-            None => store.create_mining_run_in_study(study.id, CreateMiningRunInput {
-                model: &self.config.llm.model, endpoint: &self.config.llm.endpoint,
-                config_hash: &config_hash, config_toml: &self.audit_config_toml(),
-            })?,
+            None => store.create_mining_run_in_study(
+                study.id,
+                CreateMiningRunInput {
+                    model: &self.config.llm.model,
+                    endpoint: &self.config.llm.endpoint,
+                    config_hash: &config_hash,
+                    config_toml: &self.audit_config_toml(),
+                },
+            )?,
         };
         drop(guard);
-        if run.config_hash != config_hash { return Err(LlmError::Config("resume config hash mismatch".into())); }
-        if let Some(callback) = on_start { callback(run.id); }
+        if run.config_hash != config_hash {
+            return Err(LlmError::Config("resume config hash mismatch".into()));
+        }
+        if let Some(callback) = on_start {
+            callback(run.id);
+        }
         run.status = MiningRunStatus::Running;
         let mut usage = TokenUsage {
             prompt_tokens: run.prompt_tokens,
@@ -1039,32 +781,81 @@ impl<'a> MineOrchestrator<'a> {
         let result: Result<&str, LlmError> = (|| {
             save_run(store, &run, usage, lock)?;
             let dedup_gate = &self.config.dedup_gate;
+            let local_pool;
+            let local_cache;
+            let mut local;
+            let compute: &mut dyn ComputeBackend = match &mut *backend {
+                Some(b) => b.as_mut(),
+                None => {
+                    let pool = match self.pool {
+                        Some(pool) => pool,
+                        None => {
+                            local_pool = ComputePool::new(self.max_eval_concurrency);
+                            &local_pool
+                        }
+                    };
+                    let panel_cache = match self.panel_cache {
+                        Some(cache) => cache,
+                        None => {
+                            local_cache = DedupPanelCache::default();
+                            &local_cache
+                        }
+                    };
+                    local = KernelSession {
+                        data: &mut data,
+                        pool,
+                        panel_cache,
+                        stash: &mut stash,
+                        memory: self.memory_budget,
+                    };
+                    &mut local
+                }
+            };
             let mut session = MiningSession {
-                study_id: study.id, segment_seq: study.current_segment_seq,
+                study_id: study.id,
+                segment_seq: study.current_segment_seq,
                 perf: RoundPerf::default(),
-                pool, panel_cache, write_lock: lock,
+                backend: compute,
+                stop: &self.stop_flag,
+                index: self.index.study(study.id),
+                seen_epoch: 0,
+                portfolios: Default::default(),
+                corrs: Default::default(),
+                cleanup: Default::default(),
+                invalidated: vec![],
+                write_lock: lock,
                 eval: self.config.eval.to_eval_config()?,
                 fp: FingerprintConfig {
-                    sample_days: dedup_gate.sample_days, coarse_margin: dedup_gate.coarse_margin,
+                    sample_days: dedup_gate.sample_days,
+                    coarse_margin: dedup_gate.coarse_margin,
                     low_coverage_fallback: dedup_gate.low_coverage_fallback,
                 },
-                context: None, fingerprints: Vec::new(), accepted: self.accepted(study.id)?,
-                round_panels: HashMap::new(), round_fields: FieldSet::new(), hashes:HashMap::new(),round_ids:HashSet::new(),
+                context: None,
+                fingerprints: Vec::new(),
+                accepted: self.accepted(study.id)?,
+                round_accepted: HashMap::new(),
+                round_fields: FieldSet::new(),
+                hashes: HashMap::new(),
             };
             let llm = &self.config.llm;
             let mut rounds: BTreeMap<_, RecordedRound> = BTreeMap::new();
             let mut persisted_opening = None;
             if resume_run_id.is_some() {
                 for attempt in store.list_mining_attempts(run.id)? {
-                    let diagnostic: Value = serde_json::from_str(&attempt.diagnostic_json).unwrap_or_default();
+                    let diagnostic: Value =
+                        serde_json::from_str(&attempt.diagnostic_json).unwrap_or_default();
                     if let Some(opening) = diagnostic["conversation"]["opening_prompt"].as_str() {
                         persisted_opening.get_or_insert_with(|| opening.to_owned());
                     }
                     let round = rounds.entry(attempt.round_no).or_default();
-                    if let Some(response) = diagnostic["conversation"]["assistant_response"].as_str() {
+                    if let Some(response) =
+                        diagnostic["conversation"]["assistant_response"].as_str()
+                    {
                         round.assistant_response = Some(response.to_owned());
                     }
-                    let feedback = match serde_json::from_value::<RoundFeedbackItem>(diagnostic["feedback"].clone()) {
+                    let feedback = match serde_json::from_value::<RoundFeedbackItem>(
+                        diagnostic["feedback"].clone(),
+                    ) {
                         Ok(item) => item,
                         Err(_) => RoundFeedbackItem {
                             candidate_index: attempt.candidate_index,
@@ -1100,13 +891,24 @@ impl<'a> MineOrchestrator<'a> {
             let record_prompt = |round_no, seq, role, content: &str| {
                 let _guard = write_guard(lock);
                 store.record_mining_message(CreateMiningMessageInput {
-                    run_id: run.id, round_no, seq, role, content,
-                    reasoning_content: None, parse_error: None, prompt_tokens: None,
-                    cached_tokens: None, completion_tokens: None, llm_ms: None,
+                    run_id: run.id,
+                    round_no,
+                    seq,
+                    role,
+                    content,
+                    reasoning_content: None,
+                    parse_error: None,
+                    prompt_tokens: None,
+                    cached_tokens: None,
+                    completion_tokens: None,
+                    llm_ms: None,
                 })
             };
             let mut next_seq = if resume_run_id.is_some() {
-                store.list_mining_messages(run.id)?.last().map_or(1, |message| message.seq + 1)
+                store
+                    .list_mining_messages(run.id)?
+                    .last()
+                    .map_or(1, |message| message.seq + 1)
             } else {
                 record_prompt(0, 1, MiningMessageRole::System, &system)?;
                 record_prompt(0, 2, MiningMessageRole::User, &opening)?;
@@ -1114,9 +916,15 @@ impl<'a> MineOrchestrator<'a> {
             };
             let mut messages = vec![ChatMessage::system(system), ChatMessage::user(opening)];
             for round_no in 1..=run.rounds_completed {
-                let Some(round) = rounds.remove(&round_no) else { continue; };
+                let Some(round) = rounds.remove(&round_no) else {
+                    continue;
+                };
                 messages.push(ChatMessage::assistant(round.assistant_content()));
-                messages.push(ChatMessage::user(build_followup_user_prompt(round_no, batch_size, &round.feedback)));
+                messages.push(ChatMessage::user(build_followup_user_prompt(
+                    round_no,
+                    batch_size,
+                    &round.feedback,
+                )));
             }
             let mut consecutive_parse_errors = 0usize;
             loop {
@@ -1124,16 +932,31 @@ impl<'a> MineOrchestrator<'a> {
                     _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
                     _ if self.drain_flag.load(Ordering::Relaxed) => "drain_requested",
                     _ if run.rounds_completed >= self.config.budget.max_rounds => "max_rounds",
-                    _ if self.config.budget.max_total_tokens.is_some_and(|limit| usage.total() >= limit) => "max_total_tokens",
+                    _ if self
+                        .config
+                        .budget
+                        .max_total_tokens
+                        .is_some_and(|limit| usage.total() >= limit) =>
+                    {
+                        "max_total_tokens"
+                    }
                     _ => "",
                 };
-                if !reason.is_empty() { return Ok(reason); }
-                session.round_panels.clear();
+                if !reason.is_empty() {
+                    return Ok(reason);
+                }
                 session.round_fields = FieldSet::new();
                 let round_start = Instant::now();
-                let mut round = RoundSummary { round_no: run.rounds_completed + 1, ..Default::default() };
-                let response = match timed(&mut round.timing.llm_ms, || provider.complete_messages(&messages)) {
-                    Err(_) if self.stop_flag.load(Ordering::Relaxed) => return Ok("stop_requested"),
+                let mut round = RoundSummary {
+                    round_no: run.rounds_completed + 1,
+                    ..Default::default()
+                };
+                let response = match timed(&mut round.timing.llm_ms, || {
+                    provider.complete_messages(&messages)
+                }) {
+                    Err(_) if self.stop_flag.load(Ordering::Relaxed) => {
+                        return Ok("stop_requested");
+                    }
                     result => result?,
                 };
                 usage.add_assign(response.usage);
@@ -1141,11 +964,17 @@ impl<'a> MineOrchestrator<'a> {
                 let parse_error = parsed.as_ref().err().map(ToString::to_string);
                 let guard = write_guard(lock);
                 store.record_mining_message(CreateMiningMessageInput {
-                    run_id: run.id, round_no: round.round_no, seq: next_seq,
-                    role: MiningMessageRole::Assistant, content: &response.content,
-                    reasoning_content: response.reasoning_content.as_deref(), parse_error: parse_error.as_deref(),
-                    prompt_tokens: Some(response.usage.prompt_tokens), cached_tokens: Some(response.usage.cached_tokens),
-                    completion_tokens: Some(response.usage.completion_tokens), llm_ms: Some(round.timing.llm_ms),
+                    run_id: run.id,
+                    round_no: round.round_no,
+                    seq: next_seq,
+                    role: MiningMessageRole::Assistant,
+                    content: &response.content,
+                    reasoning_content: response.reasoning_content.as_deref(),
+                    parse_error: parse_error.as_deref(),
+                    prompt_tokens: Some(response.usage.prompt_tokens),
+                    cached_tokens: Some(response.usage.cached_tokens),
+                    completion_tokens: Some(response.usage.completion_tokens),
+                    llm_ms: Some(round.timing.llm_ms),
                 })?;
                 drop(guard);
                 next_seq += 1;
@@ -1160,24 +989,36 @@ impl<'a> MineOrchestrator<'a> {
                             "[qworker] round {} parse error ({}/{}): {error}",
                             round.round_no, consecutive_parse_errors, MAX_CONSECUTIVE_PARSE_ERRORS
                         );
-                        if let Some(log) = self.log { log(line); } else { eprintln!("{line}"); }
+                        if let Some(log) = self.log {
+                            log(line);
+                        } else {
+                            eprintln!("{line}");
+                        }
                         round.usage = response.usage;
                         round.timing.total_ms = elapsed_ms(round_start);
-                        std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache, &self.engine);
+                        std::mem::take(&mut session.perf)
+                            .finish(&mut round.timing, session.backend.telemetry());
                         run_timing.add_assign(&round.timing);
                         if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
-                            if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
+                            if let Some(callback) = on_round.as_deref_mut() {
+                                callback(&round);
+                            }
                             return Err(error);
                         }
                         run.rounds_completed = round.round_no;
                         save_run(store, &run, usage, lock)?;
-                        if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
+                        if let Some(callback) = on_round.as_deref_mut() {
+                            callback(&round);
+                        }
                         continue;
                     }
                 };
                 (round.generated, round.usage) = (candidates.len(), response.usage);
                 let mut recorded = rounds.remove(&round.round_no).unwrap_or_default();
-                let offset = recorded.feedback.last().map_or(0, |item| item.candidate_index + 1);
+                let offset = recorded
+                    .feedback
+                    .last()
+                    .map_or(0, |item| item.candidate_index + 1);
                 let assistant = if offset > 0 {
                     recorded.candidates.extend(candidates.iter().cloned());
                     json!({"candidates": recorded.candidates}).to_string()
@@ -1193,13 +1034,17 @@ impl<'a> MineOrchestrator<'a> {
                 run.total_generated += round.generated;
                 let mut staged = Vec::with_capacity(round.generated);
                 for (index, candidate) in candidates.iter().enumerate() {
-                    if self.stop_flag.load(Ordering::Relaxed) { break; }
+                    if self.stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let stage = self.precheck(&candidate.expr_toml);
                     let failed = stage.is_err();
                     staged.push((index, candidate, stage));
-                    if failed { break; }
+                    if failed {
+                        break;
+                    }
                 }
-                session.round_ids.clear();
+
                 let auto_flip = self.config.quality_gate.auto_flip_sign;
                 let checked = staged.iter().filter_map(|(_, _, stage)| match stage {
                     Ok(Precheck::Ready(pending)) => Some(&pending.checked),
@@ -1208,52 +1053,81 @@ impl<'a> MineOrchestrator<'a> {
                 session.hashes = lookup_history(store, session.study_id, checked, auto_flip)?;
                 for (_, _, stage) in &mut staged {
                     if let Ok(Precheck::Ready(pending)) = stage
-                        && let Some(&existing) = session.hashes.get(dedup_key(&pending.checked, auto_flip))
+                        && let Some(&existing) =
+                            session.hashes.get(dedup_key(&pending.checked, auto_flip))
                     {
                         *stage = Ok(Precheck::Rejected(RejectedCandidate::duplicate(
-                            existing, &pending.checked.expr_hash, &pending.checked.canonical_hash,
+                            existing,
+                            &pending.checked.expr_hash,
+                            &pending.checked.canonical_hash,
                         )));
                     }
                 }
-                let warmup = staged.iter().filter_map(|(_, _, stage)| match stage {
-                    Ok(Precheck::Ready(pending)) => Some(pending.checked.warmup_days),
-                    _ => None,
-                }).max();
+                let warmup = staged
+                    .iter()
+                    .filter_map(|(_, _, stage)| match stage {
+                        Ok(Precheck::Ready(pending)) => Some(pending.checked.warmup_days),
+                        _ => None,
+                    })
+                    .max();
                 let admission = Instant::now();
                 let permit = if let (Some(_), Some(budget)) = (warmup, self.memory_budget) {
-                    let Some(permit) = budget.acquire(&self.stop_flag) else { return Ok("stop_requested"); };
+                    let Some(permit) = budget.acquire(&self.stop_flag) else {
+                        return Ok("stop_requested");
+                    };
                     Some(permit)
-                } else { None };
+                } else {
+                    None
+                };
                 let wait_ms = elapsed_ms(admission);
                 let mut context_error = warmup.and_then(|days| {
-                    timed(&mut round.timing.ctx_ms, || session.prepare(&mut self.engine, store, days)).err()
+                    timed(&mut round.timing.ctx_ms, || session.prepare(store, days)).err()
                 });
                 if warmup.is_some() && context_error.is_none() {
                     context_error = timed(&mut round.timing.eval_ms, || {
-                        session.evaluate_candidates(&mut self.engine, &mut staged, offset,
-                            &self.config.quality_gate, self.stop_flag.clone())
-                    }).err();
+                        session.evaluate_candidates(&mut staged, offset, &self.config.quality_gate)
+                    })
+                    .err();
                 }
-                if self.stop_flag.load(Ordering::Relaxed) { return Ok("stop_requested"); }
+                if self.stop_flag.load(Ordering::Relaxed) {
+                    return Ok("stop_requested");
+                }
                 if context_error.is_none() {
-                    let mut pending: Vec<_> = staged.iter_mut().filter_map(|(index, _, stage)| match stage {
-                        Ok(Precheck::Ready(pending)) => Some((*index + offset, pending.as_mut())),
-                        _ => None,
-                    }).collect();
+                    let mut pending: Vec<_> = staged
+                        .iter_mut()
+                        .filter_map(|(index, _, stage)| match stage {
+                            Ok(Precheck::Ready(pending)) => {
+                                Some((*index + offset, pending.as_mut()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
                     if self.config.window_probe.enabled {
                         let mut probe_ms = 0;
-                        timed(&mut probe_ms, || self.probe_windows(&mut session, &mut pending))?;
+                        timed(&mut probe_ms, || {
+                            self.probe_windows(&mut session, &mut pending)
+                        })?;
                         round.timing.eval_ms = round.timing.eval_ms.saturating_add(probe_ms);
-                        session.perf.eval.probe_wall_ms = session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
+                        session.perf.eval.probe_wall_ms =
+                            session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
                     }
-                    let pending = pending.into_iter().map(|(_, p)| p).collect();
-                    timed(&mut round.timing.dedup_ms, || session.prepare_dedup_gate(&mut self.engine, store, &self.config.dedup_gate, pending))?;
+
+                    timed(&mut round.timing.dedup_ms, || {
+                        session.prepare_dedup_gate(store, &self.config.dedup_gate, pending)
+                    })?;
                 }
                 for (index, candidate, stage) in staged {
-                    if self.stop_flag.load(Ordering::Relaxed) { break; }
-                    let (outcome, item) = self.process(&mut session, candidate,
-                        (run.id, round.round_no, index + offset), (stage?, &mut context_error), &mut round.timing,
-                        &snapshot)?;
+                    if self.stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let (outcome, item) = self.process(
+                        &mut session,
+                        candidate,
+                        (run.id, round.round_no, index + offset),
+                        (stage?, &mut context_error),
+                        &mut round.timing,
+                        &snapshot,
+                    )?;
                     snapshot = ConversationSnapshot::default();
                     save_opening = false;
                     match outcome {
@@ -1268,34 +1142,45 @@ impl<'a> MineOrchestrator<'a> {
                     }
                     recorded.feedback.push(item);
                 }
-                session.round_panels.clear();
                 session.round_fields = FieldSet::new();
+                session.finalize()?;
                 if let Some(budget) = self.memory_budget {
                     let mut stats = budget.snapshot();
                     stats.wait_ms = wait_ms;
-                    self.engine.release_idle_data(stats.pressure > 0);
+
                     round.timing.memory_control = Some(stats);
                 }
                 drop(permit);
-                if round.generated > 0 && recorded.feedback.is_empty() && self.stop_flag.load(Ordering::Relaxed) {
+                if round.generated > 0
+                    && recorded.feedback.is_empty()
+                    && self.stop_flag.load(Ordering::Relaxed)
+                {
                     return Ok("stop_requested");
                 }
                 messages.push(ChatMessage::assistant(assistant));
-                let followup = build_followup_user_prompt(round.round_no, batch_size, &recorded.feedback);
+                let followup =
+                    build_followup_user_prompt(round.round_no, batch_size, &recorded.feedback);
                 record_prompt(round.round_no, next_seq, MiningMessageRole::User, &followup)?;
                 next_seq += 1;
                 messages.push(ChatMessage::user(followup));
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage, lock)?;
                 round.timing.total_ms = elapsed_ms(round_start);
-                std::mem::take(&mut session.perf).finish(&mut round.timing, session.panel_cache, &self.engine);
+                std::mem::take(&mut session.perf)
+                    .finish(&mut round.timing, session.backend.telemetry());
                 run_timing.add_assign(&round.timing);
                 if let Some(log) = self.log {
                     log(round.format_log_line());
                 }
-                if let Some(callback) = on_round.as_deref_mut() { callback(&round); }
+                if let Some(callback) = on_round.as_deref_mut() {
+                    callback(&round);
+                }
             }
         })();
+        let result = match result {
+            Err(_) if self.stop_flag.load(Ordering::Relaxed) => Ok("stop_requested"),
+            other => other,
+        };
         run.status = match &result {
             Ok("stop_requested" | "drain_requested") => MiningRunStatus::Stopped,
             Ok(_) => MiningRunStatus::Completed,
@@ -1305,16 +1190,31 @@ impl<'a> MineOrchestrator<'a> {
         let stop_reason = result?.into();
         saved?;
         Ok(MineRunSummary {
-            run_id: run.id, status: run.status, rounds_completed: run.rounds_completed,
-            total_generated: run.total_generated, total_accepted: run.total_accepted, usage, stop_reason, timing: run_timing,
+            run_id: run.id,
+            status: run.status,
+            rounds_completed: run.rounds_completed,
+            total_generated: run.total_generated,
+            total_accepted: run.total_accepted,
+            usage,
+            stop_reason,
+            timing: run_timing,
         })
     }
 
     fn auditor<'c>(
-        &self, candidate: &'c GeneratedCandidate, position: (i64, usize, usize),
-        snapshot: &'c ConversationSnapshot<'c>, probe_audit: Option<WindowProbeAudit>,
-    ) -> impl Fn(MiningOutcome, Option<i64>, AttemptHashes<'_>, Value, SanitizedOutcome)
-        -> Result<AttemptOutcome, LlmError> + use<'a, 'c> {
+        &self,
+        candidate: &'c GeneratedCandidate,
+        position: (i64, usize, usize),
+        snapshot: &'c ConversationSnapshot<'c>,
+        probe_audit: Option<WindowProbeAudit>,
+    ) -> impl Fn(
+        MiningOutcome,
+        Option<i64>,
+        AttemptHashes<'_>,
+        Value,
+        SanitizedOutcome,
+    ) -> Result<AttemptOutcome, LlmError>
+    + use<'a, 'c> {
         let store = self.factor_store;
         let lock = self.write_lock;
         move |outcome, factor_id, hashes: AttemptHashes<'_>, detail, feedback| {
@@ -1339,9 +1239,16 @@ impl<'a> MineOrchestrator<'a> {
             }
             let _guard = write_guard(lock);
             store.record_mining_attempt(CreateMiningAttemptInput {
-                run_id: position.0, round_no: position.1, candidate_index: position.2,
-                factor_id, expr_hash, canonical_hash, hypothesis: Some(&candidate.hypothesis),
-                raw_expr_toml: &candidate.expr_toml, repair_count: 0, outcome,
+                run_id: position.0,
+                round_no: position.1,
+                candidate_index: position.2,
+                factor_id,
+                expr_hash,
+                canonical_hash,
+                hypothesis: Some(&candidate.hypothesis),
+                raw_expr_toml: &candidate.expr_toml,
+                repair_count: 0,
+                outcome,
                 diagnostic_json: &diagnostic.to_string(),
             })?;
             Ok((outcome, feedback))
@@ -1363,146 +1270,281 @@ impl<'a> MineOrchestrator<'a> {
                         expr_toml = normalized;
                         spec
                     }
-                    None => return Ok(Precheck::Rejected(RejectedCandidate::invalid(ParseError, error))),
+                    None => {
+                        return Ok(Precheck::Rejected(RejectedCandidate::invalid(
+                            ParseError, error,
+                        )));
+                    }
                 }
             }
-            Err(error) => return Ok(Precheck::Rejected(RejectedCandidate::invalid(ParseError, error))),
+            Err(error) => {
+                return Ok(Precheck::Rejected(RejectedCandidate::invalid(
+                    ParseError, error,
+                )));
+            }
         };
         let checked = match check_factor(&spec) {
             Ok(checked) => checked,
-            Err(error) => return Ok(Precheck::Rejected(RejectedCandidate::invalid(TypeError, error))),
+            Err(error) => {
+                return Ok(Precheck::Rejected(RejectedCandidate::invalid(
+                    TypeError, error,
+                )));
+            }
         };
         if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
-            let reasons: Vec<_> = failures.iter().map(|failure| format!("{failure:?}")).collect();
+            let reasons: Vec<_> = failures
+                .iter()
+                .map(|failure| format!("{failure:?}"))
+                .collect();
             return Ok(Precheck::Rejected(RejectedCandidate {
-                outcome: ComplexityExceeded, factor_id: None, expr_hash: Some(checked.expr_hash),
+                outcome: ComplexityExceeded,
+                factor_id: None,
+                expr_hash: Some(checked.expr_hash),
                 canonical_hash: Some(checked.canonical_hash),
-                detail: json!(reasons), feedback: SanitizedOutcome::TooComplex { reasons },
+                detail: json!(reasons),
+                feedback: SanitizedOutcome::TooComplex { reasons },
             }));
         }
-        Ok(Precheck::Ready(Box::new(PendingCandidate::new(spec, checked, expr_toml))))
+        Ok(Precheck::Ready(Box::new(PendingCandidate::new(
+            spec, checked, expr_toml,
+        ))))
     }
 
     fn process(
-        &mut self, session: &mut MiningSession, candidate: &GeneratedCandidate,
-        position: (i64, usize, usize), (stage, context_error): (Precheck, &mut Option<LlmError>), timing: &mut RoundTiming,
+        &self,
+        session: &mut MiningSession,
+        candidate: &GeneratedCandidate,
+        position: (i64, usize, usize),
+        (stage, context_error): (Precheck, &mut Option<LlmError>),
+        timing: &mut RoundTiming,
         snapshot: &ConversationSnapshot<'_>,
     ) -> Result<AttemptOutcome, LlmError> {
         use MiningOutcome::*;
         let store = self.factor_store;
         let mut stage = stage;
         let probe_audit = match &mut stage {
-            Precheck::Evaluating => unreachable!(),
             Precheck::Ready(pending) => pending.probe_audit.take(),
             Precheck::Rejected(_) => None,
         };
         let audit = self.auditor(candidate, position, snapshot, probe_audit);
         let audit_rejection = |rejected: RejectedCandidate| {
-            audit(rejected.outcome, rejected.factor_id, rejected.expr_hash.as_deref().zip(rejected.canonical_hash.as_deref()), rejected.detail, rejected.feedback)
+            audit(
+                rejected.outcome,
+                rejected.factor_id,
+                rejected
+                    .expr_hash
+                    .as_deref()
+                    .zip(rejected.canonical_hash.as_deref()),
+                rejected.detail,
+                rejected.feedback,
+            )
         };
-        let PendingCandidate { checked, expr_toml, evaluation, mut conflicts, .. } = match stage {
-            Precheck::Evaluating => unreachable!(),
+        let PendingCandidate {
+            checked,
+            expr_toml,
+            evaluation,
+            mut conflicts,
+            earlier,
+            ..
+        } = match stage {
             Precheck::Rejected(rejected) => return audit_rejection(rejected),
             Precheck::Ready(pending) => *pending,
         };
         let key = dedup_key(&checked, self.config.quality_gate.auto_flip_sign);
         if let Some(&existing) = session.hashes.get(key) {
-            return audit_rejection(RejectedCandidate::duplicate(existing, &checked.expr_hash, &checked.canonical_hash));
+            return audit_rejection(RejectedCandidate::duplicate(
+                existing,
+                &checked.expr_hash,
+                &checked.canonical_hash,
+            ));
         }
-        if let Some(error) = context_error.take() { return Err(error); }
-        let QualityEvaluation { report, verdict, panel_and_fp, universe_avg, health } = evaluation.expect("evaluated candidate")?;
+        if let Some(error) = context_error.take() {
+            return Err(error);
+        }
+        let QualityEvaluation {
+            report,
+            verdict,
+            fingerprint,
+            universe_avg,
+            health,
+        } = evaluation.expect("evaluated candidate")?;
         let dedup_gate = &self.config.dedup_gate;
-        let mut conflict = None;
         let dedup_start = Instant::now();
-        if let Some((panel, fp)) = &panel_and_fp {
-            if dedup_gate.allow_replace || conflicts.is_empty() {
-                let added = session.fingerprints.iter()
-                    .filter(|(id, _)| session.round_ids.contains(id))
-                    .map(|(id, fp)| (*id, fp.as_ref()));
-                let coarse_start = Instant::now();
-                let hits = screen_prepared(fp, added, dedup_gate.max_abs_rank_corr, &session.fp)?;
-                session.perf.coarse += coarse_start.elapsed();
-                session.perf.dedup.coarse_hits += hits.len();
-                for hit in hits {
-                    let corr = session.perf.correlation(hit.id, panel, &session.round_panels[&hit.id])?;
+        let index = session.index.clone();
+        let mut seen = session.seen_epoch;
+        let (guard, mut state) = loop {
+            let guard = write_guard(self.write_lock);
+            let state = index.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(fp) = &fingerprint else {
+                break (guard, state);
+            };
+            if state.epoch == seen {
+                break (guard, state);
+            }
+            let delta = state
+                .since(seen)
+                .filter(|r| !session.round_accepted.values().any(|(_, id)| *id == r.id))
+                .cloned()
+                .collect::<Vec<_>>();
+            if delta.is_empty() {
+                break (guard, state);
+            }
+            seen = state.epoch;
+            drop(state);
+            drop(guard);
+            let spec = DedupCandidateSpec {
+                candidate_pos: position.2,
+                expr_toml: expr_toml.clone(),
+                expr_hash: checked.expr_hash.clone(),
+                historical_suspect_ids: vec![],
+            };
+            conflicts.extend(session.recheck(store, dedup_gate, spec, fp, &delta)?);
+        };
+        conflicts.retain(|(id, _)| state.active.contains_key(id));
+        if dedup_gate.allow_replace || conflicts.is_empty() {
+            for pos in earlier {
+                if let Some((_, id)) = session.round_accepted.get(&pos)
+                    && state.active.contains_key(id)
+                {
+                    session.perf.dedup.coarse_hits += 1;
+                    let corr = *session
+                        .corrs
+                        .get(&(pos, position.2))
+                        .ok_or_else(|| LlmError::Parse("missing intra-round correlation".into()))?;
                     if corr >= dedup_gate.max_abs_rank_corr {
-                        conflicts.push((hit.id, corr));
-                        if !dedup_gate.allow_replace { session.perf.dedup.early_exits += 1; break; }
+                        conflicts.push((*id, corr));
+                        if !dedup_gate.allow_replace {
+                            session.perf.dedup.early_exits += 1;
+                            break;
+                        }
                     }
                 }
             }
-            for (id, corr) in conflicts {
-                if conflict.as_ref().is_none_or(|(_, best, _)| corr > *best)
-                    && let Some(old) = session.accepted.iter().find(|r| r.id == id) {
-                    conflict = Some((id, corr, FactorSpec::parse_toml(&old.expr_toml)?));
-                }
+        }
+        let mut conflict = None;
+        for (id, corr) in conflicts {
+            if conflict.is_none_or(|(_, best)| corr > best) {
+                conflict = Some((id, corr));
             }
         }
         timing.dedup_ms += elapsed_ms(dedup_start);
-        let replace = if let Some((_, _, spec)) = conflict.as_ref().filter(|_| dedup_gate.allow_replace) {
-            let warmup_days = session.context.as_ref().expect("loaded context").0;
-            let ctx = prepare_batch(&mut self.engine, warmup_days, &session.eval, [spec],
-                &mut session.perf.engine, PreparePhase::Dedup)?;
-            let eval = session.eval.clone();
-            let old = timed(&mut timing.eval_ms, || {
-                session.pool.evaluate(vec![spec.clone()], move |spec| EvalContext(&ctx).evaluate(&spec, &eval))
-                    .0.pop().expect("one evaluation")
-            })?.portfolio;
-            should_replace_existing(&report, old.fitness, old.two_sided_turnover, dedup_gate)
-        } else { false };
-        let panel_and_fp = panel_and_fp.filter(|_| conflict.is_none() || replace);
-        let description = (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
-        let guard = write_guard(self.write_lock);
-        let reserve = match &conflict {
-            Some((_, corr, _)) => should_persist_correlated_reserve(*corr, &health),
-            None => should_persist_rejected_quality(&report, universe_avg, &health, &self.config.quality_gate),
+        let replace = if let Some((old, _)) = conflict.filter(|_| dedup_gate.allow_replace) {
+            let &(fitness, turnover) = session
+                .portfolios
+                .get(&old)
+                .ok_or_else(|| LlmError::Parse("missing replacement metrics".into()))?;
+            should_replace_existing(&report, fitness, turnover, dedup_gate)
+        } else {
+            false
         };
-        let persist = panel_and_fp.is_some() || (reserve && !store
-            .lookup_canonical_history_in_study(session.study_id, &[&checked.canonical_hash])?
-            .values().flatten().any(|entry| entry.factor_id.is_some()));
+        let fingerprint = fingerprint.filter(|_| conflict.is_none() || replace);
+        let description =
+            (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
+        let reserve = match &conflict {
+            Some((_, corr)) => should_persist_correlated_reserve(*corr, &health),
+            None => should_persist_rejected_quality(
+                &report,
+                universe_avg,
+                &health,
+                &self.config.quality_gate,
+            ),
+        };
+        let persist = fingerprint.is_some()
+            || (reserve
+                && !store
+                    .lookup_canonical_history_in_study(
+                        session.study_id,
+                        &[&checked.canonical_hash],
+                    )?
+                    .values()
+                    .flatten()
+                    .any(|entry| entry.factor_id.is_some()));
         let factor_id = if persist {
-            let created = match store.create_factor_in_study(session.study_id, CreateFactorInput {
-                expr_toml: &expr_toml, name: None, description, parents: &[], source: FactorSource::Llm,
-                source_model: Some(&self.config.llm.model),
-            }) {
+            let created = match store.create_factor_in_study(
+                session.study_id,
+                CreateFactorInput {
+                    expr_toml: &expr_toml,
+                    name: None,
+                    description,
+                    parents: &[],
+                    source: FactorSource::Llm,
+                    source_model: Some(&self.config.llm.model),
+                },
+            ) {
                 Ok(record) => record,
-                Err(FactorStoreError::DuplicateExprHash { existing_id, expr_hash }) => {
+                Err(FactorStoreError::DuplicateExprHash {
+                    existing_id,
+                    expr_hash,
+                }) => {
+                    drop(state);
                     drop(guard);
-                    let existing = store.get_factor_in_study(Some(session.study_id), &existing_id.to_string())?;
+                    let existing = store
+                        .get_factor_in_study(Some(session.study_id), &existing_id.to_string())?;
                     return audit_rejection(RejectedCandidate::duplicate(
-                        (Some(existing.id), existing.status), &expr_hash, &checked.canonical_hash,
+                        (Some(existing.id), existing.status),
+                        &expr_hash,
+                        &checked.canonical_hash,
                     ));
                 }
                 Err(error) => return Err(error.into()),
             };
-            store.save_factor_eval_in_study(session.study_id, Some(session.segment_seq), &created.id.to_string(), &report)?;
+            store.save_factor_eval_in_study(
+                session.study_id,
+                Some(session.segment_seq),
+                &created.id.to_string(),
+                &report,
+            )?;
             Some(created.id)
-        } else { None };
-        let (outcome, detail, feedback) = if let Some((panel, fp)) = panel_and_fp {
+        } else {
+            None
+        };
+        let (outcome, detail, feedback) = if let Some(fp) = fingerprint {
             let id = factor_id.expect("accepted factor persisted");
             timed(&mut timing.dedup_ms, || store.upsert_fingerprint(id, &fp))?;
-            let accepted = finalize_factor_status(store, session.study_id, id, FactorStatus::Accepted, None, candidate.name.as_deref())?;
-            if let Some((old, _, _)) = &conflict {
-                set_status(store, session.study_id, *old, FactorStatus::Rejected, Some(&format!("replaced by #{id}")))?;
-                session.round_ids.remove(old);
+            let accepted = finalize_factor_status(
+                store,
+                session.study_id,
+                id,
+                FactorStatus::Accepted,
+                None,
+                candidate.name.as_deref(),
+            )?;
+            if let Some((old, _)) = &conflict {
+                set_status(
+                    store,
+                    session.study_id,
+                    *old,
+                    FactorStatus::Rejected,
+                    Some(&format!("replaced by #{id}")),
+                )?;
+                session.invalidated.push(*old);
                 for (other, status) in session.hashes.values_mut() {
-                    if *other == Some(*old) { *status = FactorStatus::Rejected; }
+                    if *other == Some(*old) {
+                        *status = FactorStatus::Rejected;
+                    }
                 }
                 session.accepted.retain(|r| r.id != *old);
-                session.fingerprints.retain(|(other, _)| other != old);
-                session.round_panels.remove(old);
-                session.panel_cache.invalidate_factor(*old);
             }
-            let (warmup, _, panel_scope) = session.context.as_mut().expect("loaded context");
-            *warmup = (*warmup).max(checked.warmup_days);
-            session.panel_cache.insert(panel_scope, id, panel.clone(), None);
-            session.round_ids.insert(id);
+            session
+                .round_accepted
+                .insert(position.2, (checked.expr_hash.clone(), id));
+            session.portfolios.insert(
+                id,
+                (
+                    report.portfolio.fitness,
+                    report.portfolio.two_sided_turnover,
+                ),
+            );
+            state.commit(
+                accepted.clone(),
+                conflict.map(|v| v.0),
+                session.context(),
+                Arc::new(PreparedFingerprint::new(fp)),
+            );
             session.accepted.push(accepted);
-            session.fingerprints.push((id, session.panel_cache.share_fingerprint(id, fp).0));
-            session.round_panels.insert(id, panel);
-            let detail = json!({"replaced": conflict.map(|(old, _, _)| old)});
+            let detail = json!({"replaced": conflict.map(|(old, _)| old)});
             (Accepted, detail, SanitizedOutcome::Accepted)
-        } else if let Some((old, corr, _)) = conflict {
+        } else if let Some((old, corr)) = conflict {
             if let Some(id) = factor_id {
                 finalize_factor_status(
                     store,
@@ -1513,28 +1555,48 @@ impl<'a> MineOrchestrator<'a> {
                     candidate.name.as_deref(),
                 )?;
             }
-            let old_expr = &session.accepted.iter().find(|record| record.id == old).expect("accepted conflict").expr_toml;
+            let old_expr = &state.active.get(&old).expect("accepted conflict").expr_toml;
             let feedback = SanitizedOutcome::from_correlated_conflict(old_expr.clone(), corr);
-            (TooCorrelated, json!({"conflict_id": old, "corr": corr}), feedback)
+            (
+                TooCorrelated,
+                json!({"conflict_id": old, "corr": corr}),
+                feedback,
+            )
         } else {
             if let Some(id) = factor_id {
-                finalize_factor_status(store, session.study_id, id, FactorStatus::Rejected, None, candidate.name.as_deref())?;
+                finalize_factor_status(
+                    store,
+                    session.study_id,
+                    id,
+                    FactorStatus::Rejected,
+                    None,
+                    candidate.name.as_deref(),
+                )?;
             }
-            let detail = json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
-            (QualityFailed, detail, SanitizedOutcome::from_quality_verdict(&verdict))
+            let detail =
+                json!({"failures": verdict.failures, "coverage_ratio": verdict.coverage_ratio});
+            (
+                QualityFailed,
+                detail,
+                SanitizedOutcome::from_quality_verdict(&verdict),
+            )
         };
-        let status = if outcome == Accepted { FactorStatus::Accepted } else { FactorStatus::Rejected };
+        let status = if outcome == Accepted {
+            FactorStatus::Accepted
+        } else {
+            FactorStatus::Rejected
+        };
         session.hashes.insert(key.to_owned(), (factor_id, status));
+        drop(state);
         drop(guard);
-        audit(outcome, factor_id, Some((&checked.expr_hash, &checked.canonical_hash)), detail, feedback)
+        audit(
+            outcome,
+            factor_id,
+            Some((&checked.expr_hash, &checked.canonical_hash)),
+            detail,
+            feedback,
+        )
     }
-}
-
-struct PromotedWarmup {
-    panel_scope: String,
-    warmup: usize,
-    hash: String,
-    expected: (usize, usize),
 }
 
 struct ProbeGroup {
@@ -1556,9 +1618,18 @@ impl PendingCandidate {
             probe_audit: None,
             evaluation: None,
             conflicts: Vec::new(),
+            earlier: vec![],
         }
     }
 
+    fn fingerprint(&self) -> Option<&FactorFingerprint> {
+        self.evaluation
+            .as_ref()?
+            .as_ref()
+            .ok()?
+            .fingerprint
+            .as_ref()
+    }
     fn probe_sample(&self, window: i64) -> Option<ProbeSample> {
         if self.probe_screened_out {
             return Some(ProbeSample {
@@ -1583,88 +1654,8 @@ impl PendingCandidate {
 }
 
 impl MineOrchestrator<'_> {
-    fn evaluate_candidate(
-        pending: &mut PendingCandidate,
-        batch: &EvalBatch,
-        fp: &FingerprintConfig,
-        quality_gate: &QualityGateConfig,
-        universe_avg: f64,
-        timing: &mut CandidateTiming,
-        probe: bool,
-    ) -> Result<Option<QualityEvaluation>, LlmError> {
-        let ctx = batch.context();
-        let eval = batch.config();
-        let passes = |ic: &qsuite_eval::IcSummary, pool| {
-            gate::passes_signal_gate(ic, pool, universe_avg, quality_gate)
-        };
-        let (mut report, mut signal) = if probe {
-            let run = batch.evaluate_screened(&pending.spec, None, |ic, pool| {
-                !gate::should_flip_mean(ic.mean, quality_gate) && passes(ic, pool)
-            })?;
-            timing.initial = run.timing;
-            timing.probe_screen_us = run.screen_us;
-            pending.raw_rank_ic_mean = run.rank_ic.mean;
-            (run.report, run.signal)
-        } else {
-            let (report, signal, initial) = batch.evaluate_with_signal_and_timing(&pending.spec)?;
-            timing.initial = initial;
-            pending.raw_rank_ic_mean = report.rank_ic.mean;
-            (Some(report), signal)
-        };
-        if gate::should_flip_mean(pending.raw_rank_ic_mean, quality_gate) {
-            let flipped_toml = negate_factor_toml(&pending.expr_toml)?;
-            pending.unflipped_toml = Some(std::mem::replace(&mut pending.expr_toml, flipped_toml));
-            pending.spec = FactorSpec::parse_toml(&pending.expr_toml)?;
-            pending.checked = check_factor(&pending.spec)?;
-            for value in &mut signal {
-                *value = f64::from_bits(value.to_bits() ^ (-0.0_f64).to_bits());
-            }
-            if probe {
-                let flipped = batch.evaluate_screened(&pending.spec, Some(signal), passes)?;
-                timing.flipped = Some(flipped.timing);
-                timing.probe_screen_us += flipped.screen_us;
-                signal = flipped.signal;
-                report = flipped.report;
-            } else {
-                let (flipped, run) =
-                    batch.evaluate_signal_for_spec_with_timing(&pending.spec, &signal)?;
-                report = Some(flipped);
-                timing.flipped = Some(run);
-            }
-        }
-        let Some(report) = report else {
-            pending.probe_screened_out = true;
-            timing.probe_screened_out = true;
-            return Ok(None);
-        };
-        timing.probe_simulated = probe;
-        let verdict = evaluate_quality_gate(&report, universe_avg, quality_gate);
-        let panel_and_fp = if verdict.passed {
-            let start = Instant::now();
-            let (ranked, fingerprint) =
-                ctx.dedup_panel_and_fingerprint(&signal, report.config.warmup_days, eval, fp)?;
-            timing.panel_extract = start.elapsed();
-            Some((ranked, fingerprint))
-        } else {
-            None
-        };
-        let health = ctx.inspect_signal_health(
-            &signal,
-            report.config.warmup_days,
-            eval,
-            Some(&report.rank_ic),
-        )?;
-        Ok(Some(QualityEvaluation {
-            report,
-            verdict,
-            panel_and_fp,
-            universe_avg,
-            health,
-        }))
-    }
-
     fn probe_windows(
-        &mut self,
+        &self,
         session: &mut MiningSession,
         pending: &mut [(usize, &mut PendingCandidate)],
     ) -> Result<(), LlmError> {
@@ -1760,16 +1751,16 @@ impl MineOrchestrator<'_> {
             });
         }
         if let Some(promoted) = promoted {
-            session.promote_warmup(&mut self.engine, self.factor_store, promoted, pending)?;
+            session.promote_warmup(self.factor_store, promoted, pending)?;
         }
         Ok(())
     }
 
     fn evaluate_probe_batch(
-        &mut self,
+        &self,
         session: &mut MiningSession,
         groups: &mut [ProbeGroup],
-    ) -> Result<Option<PromotedWarmup>, LlmError> {
+    ) -> Result<Option<ContextMeta>, LlmError> {
         let quality = &self.config.quality_gate;
         let variants = groups
             .iter()
@@ -1795,641 +1786,537 @@ impl MineOrchestrator<'_> {
                     .contains_key(dedup_key(&p.checked, quality.auto_flip_sign))
             })
             .collect();
-        let loaded_warmup = session.context.as_ref().expect("loaded context").0;
-        while let Some(probe_warmup) = jobs.iter().map(|(_, _, p)| p.checked.warmup_days).max() {
-            let warmup = probe_warmup.max(loaded_warmup);
-            let fields = batch_fields(&session.eval, jobs.iter().map(|(_, _, p)| &p.spec))?;
-            let ctx = match prepare_fields(
-                &mut self.engine,
-                warmup,
-                &session.eval,
-                session.round_fields.union(&fields),
-                &mut session.perf.engine,
-                PreparePhase::Eval,
-            ) {
-                Ok(ctx) => ctx,
-                Err(error) if probe_warmup > loaded_warmup => {
-                    log::warn!("Skipping probe warmup {probe_warmup}: {error}");
-                    jobs.retain(|(_, _, p)| p.checked.warmup_days < probe_warmup);
+
+        let loaded = session.context().warmup_days;
+        while let Some(days) = jobs.iter().map(|(_, _, p)| p.checked.warmup_days).max() {
+            let warmup = days.max(loaded);
+            let first = session.perf.eval.timings.len();
+            let mut refs = jobs
+                .iter_mut()
+                .map(|(_, i, p)| (*i, p.as_mut()))
+                .collect::<Vec<_>>();
+            let meta = match session.evaluate(&mut refs, quality, warmup, true) {
+                Ok(meta) => meta,
+                Err(error) if days > loaded && !self.stop_flag.load(Ordering::Relaxed) => {
+                    log::warn!("Skipping probe warmup {days}: {error}");
+                    jobs.retain(|(_, _, p)| p.checked.warmup_days < days);
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            let promoted = (warmup > loaded_warmup).then(|| PromotedWarmup {
-                warmup,
-                panel_scope: EvalContext(&ctx).panel_cache_scope(&session.eval),
-                hash: EvalContext(&ctx).fingerprint_config_hash(&session.eval, &session.fp),
-                expected: EvalContext(&ctx).fingerprint_dimensions(&session.fp),
-            });
-            let (results, stats) =
-                session.evaluate_pending(ctx, jobs, quality, self.stop_flag.clone(), true);
-            let mut timings = Vec::with_capacity(results.len());
-            for ((index, window), pending, mut timing) in results {
+            for (((index, window), _, pending), timing) in jobs
+                .into_iter()
+                .zip(&mut session.perf.eval.timings[first..])
+            {
                 timing.probe_window = Some(window);
-                timings.push(timing);
                 groups[index].variants.push((window, pending));
             }
-            session.perf.eval.record_batch(timings, stats, true);
-            return Ok(promoted);
+            return Ok((warmup > loaded).then_some(meta));
         }
         Ok(None)
     }
 }
-
-type EvaluatedBatch<K> = (
-    Vec<(K, Box<PendingCandidate>, CandidateTiming)>,
-    BatchPoolStats,
-);
-
 type StagedCandidate<'a> = (usize, &'a GeneratedCandidate, Result<Precheck, LlmError>);
-
 impl MiningSession<'_> {
-    fn evaluate_candidates(
-        &mut self,
-        engine: &mut DataEngine,
-        staged: &mut [StagedCandidate<'_>],
-        offset: usize,
-        quality_gate: &QualityGateConfig,
-        stop: Arc<AtomicBool>,
-    ) -> Result<(), LlmError> {
-        let specs = staged.iter().filter_map(|(_, _, stage)| match stage {
-            Ok(Precheck::Ready(pending)) => Some(&pending.spec),
-            _ => None,
-        });
-        let warmup = self.context.as_ref().expect("loaded context").0;
-        self.round_fields = batch_fields(&self.eval, specs)?;
-        let view = prepare_fields(
-            engine,
-            warmup,
-            &self.eval,
-            self.round_fields.clone(),
-            &mut self.perf.engine,
-            PreparePhase::Eval,
-        )?;
-        let mut jobs = Vec::new();
-        for (pos, (index, _, stage)) in staged.iter_mut().enumerate() {
-            if let Ok(slot @ Precheck::Ready(_)) = stage {
-                let Precheck::Ready(pending) = std::mem::replace(slot, Precheck::Evaluating) else {
-                    unreachable!()
-                };
-                jobs.push((pos, *index + offset, pending));
-            }
-        }
-        let (results, stats) = self.evaluate_pending(view, jobs, quality_gate, stop, false);
-        let timings = results
-            .into_iter()
-            .map(|(pos, pending, timing)| {
-                staged[pos].2 = Ok(Precheck::Ready(pending));
-                timing
-            })
-            .collect();
-        self.perf.eval.record_batch(timings, stats, false);
-        Ok(())
+    fn context(&self) -> &ContextMeta {
+        self.context.as_ref().expect("loaded context")
     }
-
-    fn evaluate_pending<K: Send + 'static>(
-        &mut self,
-        view: Arc<DataView>,
-        jobs: Vec<(K, usize, Box<PendingCandidate>)>,
-        quality_gate: &QualityGateConfig,
-        stop: Arc<AtomicBool>,
-        probe: bool,
-    ) -> EvaluatedBatch<K> {
-        let universe_avg = EvalContext(&view).avg_universe_size();
-        let start = Instant::now();
-        let mut batch = EvalBatch::new(self.pool, view, self.eval.clone(), jobs.len());
-        self.perf.eval.forward_shared_batches += usize::from(batch.shared_forward_returns());
-        self.perf.eval.forward_prepare_ms += elapsed_ms(start);
-        if probe && jobs.len() >= 2 {
-            batch = batch.with_shared_expressions(jobs.iter().map(|(_, _, p)| &p.checked));
+    fn fingerprint_request(
+        &self,
+        warmup_days: usize,
+        items: Vec<(i64, String)>,
+    ) -> ComputeFingerprintsBatch {
+        ComputeFingerprintsBatch {
+            eval: self.eval.clone(),
+            fp: self.fp.clone(),
+            warmup_days,
+            items,
         }
-        self.perf.eval.peak_reserved_bytes = self
-            .perf
-            .eval
-            .peak_reserved_bytes
-            .max(batch.reserved_bytes());
-        let (fp, quality_gate) = (self.fp.clone(), quality_gate.clone());
-        self.pool
-            .evaluate(jobs, move |(pos, candidate_index, mut pending)| {
-                let start = Instant::now();
-                let mut timing = CandidateTiming {
-                    candidate_index,
-                    ..Default::default()
-                };
-                if !stop.load(Ordering::Relaxed) {
-                    pending.evaluation = MineOrchestrator::evaluate_candidate(
-                        &mut pending,
-                        &batch,
-                        &fp,
-                        &quality_gate,
-                        universe_avg,
-                        &mut timing,
-                        probe,
-                    )
-                    .transpose();
-                }
-                timing.total_ms = elapsed_ms(start);
-                (pos, pending, timing)
-            })
     }
-
-    fn prepare(
-        &mut self,
-        data: &mut DataEngine,
-        store: &FactorStore,
-        warmup: usize,
-    ) -> Result<(), LlmError> {
+    fn prepare(&mut self, store: &FactorStore, warmup: usize) -> Result<(), LlmError> {
         if self
             .context
             .as_ref()
-            .is_some_and(|(loaded, _, _)| warmup <= *loaded)
+            .is_some_and(|m| m.warmup_days >= warmup)
         {
             return Ok(());
         }
-        let mut max_warmup = warmup;
-        let mut specs = Vec::with_capacity(self.accepted.len());
-        for record in &self.accepted {
-            let spec = FactorSpec::parse_toml(&record.expr_toml)?;
-            max_warmup = max_warmup.max(check_factor(&spec)?.warmup_days);
-            specs.push((record.id, spec));
+        let mut days = warmup;
+        for r in &self.accepted {
+            days = days.max(check_factor(&FactorSpec::parse_toml(&r.expr_toml)?)?.warmup_days);
         }
-        let ctx = EvalContext::load(data, &self.eval, max_warmup)?;
-        self.perf
-            .engine
-            .record(PreparePhase::Sync, ctx.last_prepare_stats());
-        let panel_scope = ctx.panel_cache_scope(&self.eval);
-        let hash = ctx.fingerprint_config_hash(&self.eval, &self.fp);
-        let expected = ctx.fingerprint_dimensions(&self.fp);
-        self.fingerprints =
-            self.history_fingerprints(data, store, &hash, expected, max_warmup, &specs)?;
-        self.context = Some((max_warmup, hash, panel_scope));
-        self.round_panels.clear();
+        let out = self
+            .backend
+            .compute_fingerprints(self.fingerprint_request(days, vec![]), self.stop)?;
+        self.perf.engine.merge(out.perf);
+        self.context = Some(out.meta);
+        self.fingerprints.clear();
+        self.sync_history(store)?;
         Ok(())
     }
-
-    fn promote_warmup(
-        &mut self,
-        data: &mut DataEngine,
-        store: &FactorStore,
-        PromotedWarmup {
-            panel_scope,
-            warmup,
-            hash,
-            expected,
-        }: PromotedWarmup,
-        pending: &mut [(usize, &mut PendingCandidate)],
-    ) -> Result<(), LlmError> {
-        let mut specs = Vec::with_capacity(self.accepted.len());
-        for record in &self.accepted {
-            specs.push((record.id, FactorSpec::parse_toml(&record.expr_toml)?));
-        }
-        self.fingerprints =
-            self.history_fingerprints(data, store, &hash, expected, warmup, &specs)?;
-        self.context = Some((warmup, hash, panel_scope));
-        self.round_panels.clear();
-
-        let mismatched: Vec<_> = pending
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (_, p))| {
-                let Some(Ok(QualityEvaluation {
-                    panel_and_fp: Some((_, fp)),
-                    ..
-                })) = &p.evaluation
-                else {
-                    return None;
-                };
-                ((fp.security_count, fp.sample_days) != expected).then_some(i)
-            })
-            .collect();
-        if !mismatched.is_empty() {
-            let ctx = prepare_batch(
-                data,
-                warmup,
-                &self.eval,
-                mismatched.iter().map(|&i| &pending[i].1.spec),
-                &mut self.perf.engine,
-                PreparePhase::Sync,
-            )?;
-            let eval = EvalContext(&ctx);
-            for i in mismatched {
-                let candidate = &mut *pending[i].1;
-                let panel = eval.extract_neutralized_panel(&candidate.spec, &self.eval)?;
-                let fp = eval.fingerprint_from_panel(&panel, &self.eval, &self.fp);
-                if let Some(Ok(QualityEvaluation {
-                    panel_and_fp: slot, ..
-                })) = &mut candidate.evaluation
-                {
-                    *slot = Some((DedupRankPanel::new(Arc::new(panel)), fp));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn history_sources(
-        &self,
-        manifest: Option<&qsuite_data_engine::ManifestId>,
-        view: &DataView,
-        needed: &HashSet<i64>,
-    ) -> HashMap<i64, RecomputedPanelSource> {
-        let Some(manifest) = manifest else {
-            return HashMap::new();
-        };
-        self.accepted
-            .iter()
-            .filter(|r| needed.contains(&r.id))
-            .map(|r| {
-                (
-                    r.id,
-                    RecomputedPanelSource::new(manifest, view, &r.expr_toml),
-                )
-            })
-            .collect()
-    }
-
-    fn prepare_dedup_gate(
-        &mut self,
-        data: &mut DataEngine,
-        store: &FactorStore,
-        gate: &DedupGateConfig,
-        pending: Vec<&mut PendingCandidate>,
-    ) -> Result<(), LlmError> {
-        self.perf.dedup.quality_passed += pending
-            .iter()
-            .filter(|p| {
-                matches!(
-                    &p.evaluation,
-                    Some(Ok(QualityEvaluation {
-                        panel_and_fp: Some(_),
-                        ..
-                    }))
-                )
-            })
-            .count();
-        let mut candidates = Vec::new();
-        for candidate in pending {
-            if let Some(Ok(QualityEvaluation {
-                panel_and_fp: Some((panel, fp)),
-                ..
-            })) = &candidate.evaluation
-            {
-                candidates.push((panel, fp, &mut candidate.conflicts));
-            }
-        }
-        let Some((_, fp, _)) = candidates.first() else {
-            return Ok(());
-        };
-        self.sync_accepted(data, store, (fp.security_count, fp.sample_days))?;
-        let panel_scope = &self.context.as_ref().expect("loaded context").2;
-        self.perf.dedup.historical_fingerprints = self.fingerprints.len();
-        // Keep round_panels for round_ids; check accepted liveness.
-        let mut priority_hits = HashMap::new();
-        let mut needed = HashSet::new();
-        let mut plans = Vec::new();
-        let coarse_start = Instant::now();
-        let (matches, stats) = screen_prepared_batch(
-            candidates.iter().map(|(_, fp, _)| *fp),
-            &self.fingerprints,
-            gate.max_abs_rank_corr,
-            &self.fp,
-        );
-        self.perf.coarse += coarse_start.elapsed();
-        self.perf.dedup.history_pairs += stats.pairs;
-        self.perf.dedup.history_pruned += stats.pruned;
-        self.perf.dedup.cosine_days_skipped += stats.skipped_days;
-        for ((panel, _, conflicts), hits) in candidates.into_iter().zip(matches) {
-            let hits = hits?;
-            self.perf.dedup.coarse_hits += hits.len();
-            let mut missing = Vec::new();
-            for hit in hits {
-                if let std::collections::hash_map::Entry::Vacant(slot) = priority_hits.entry(hit.id)
-                    && let Some(other) = self.panel_cache.get(panel_scope, hit.id)
-                {
-                    slot.insert(other);
-                }
-                if let Some(other) = priority_hits.get(&hit.id) {
-                    self.perf.dedup.panel_cache_hits += 1;
-                    let corr = self.perf.correlation(hit.id, panel, other)?;
-                    if corr >= gate.max_abs_rank_corr {
-                        conflicts.push((hit.id, corr));
-                        if !gate.allow_replace {
-                            self.perf.dedup.early_exits += 1;
-                            break;
-                        }
-                    }
-                } else {
-                    missing.push(hit.id);
-                }
-            }
-            if !missing.is_empty() && (gate.allow_replace || conflicts.is_empty()) {
-                needed.extend(missing.iter().copied());
-                plans.push((panel, missing, conflicts));
-            }
-        }
-        if needed.is_empty() {
-            return Ok(());
-        }
-        priority_hits.retain(|id, _| needed.contains(id));
-        let specs = self
-            .accepted
-            .iter()
-            .filter(|r| needed.contains(&r.id))
-            .map(|r| FactorSpec::parse_toml(&r.expr_toml).map(|spec| (r.id, spec)))
-            .collect::<Result<HashMap<_, _>, _>>()?;
-        let warmup = self.context.as_ref().expect("loaded context").0;
-        // Validate specs; prefetch <=192MiB (plans order), no LRU write.
-        let mut prefetched = HashMap::new();
-        let mut retained = 0;
-        let mut sources = HashMap::new();
-        if let Some(view) = data.resident_view()
-            && view.max_warmup_days == warmup
-            && EvalContext(view).panel_cache_scope(&self.eval) == *panel_scope
-        {
-            sources = self.history_sources(data.manifest_id(), view, &needed);
-            for &id in plans.iter().flat_map(|(_, missing, _)| missing) {
-                if priority_hits.contains_key(&id) || prefetched.contains_key(&id) {
-                    continue;
-                }
-                if let Some(hit) = sources
-                    .get(&id)
-                    .and_then(|s| self.panel_cache.reusable(panel_scope, id, s))
-                    && hit.heap_bytes() <= ROUND_MEMO_BYTES - retained
-                {
-                    retained += hit.heap_bytes();
-                    prefetched.insert(id, hit);
-                }
-            }
-        }
-        let mut full = FieldSet::new();
-        let mut required = FieldSet::new();
-        for (id, spec) in &specs {
-            let fields =
-                FieldSet::from_factor(&spec.with_param_overrides(&self.eval.param_overrides)?)?;
-            full = full.union(&fields);
-            if !prefetched.contains_key(id) {
-                required = required.union(&fields);
-            }
-        }
-        let skipped = full.difference(&required).iter().count();
-        let mut ctx = prepare_fields(
-            data,
-            warmup,
-            &self.eval,
-            required,
-            &mut self.perf.engine,
-            PreparePhase::Dedup,
-        )?;
-        let current = self.history_sources(data.manifest_id(), &ctx, &needed);
-        if !prefetched.is_empty()
-            && (EvalContext(&ctx).panel_cache_scope(&self.eval) != *panel_scope
-                || prefetched
-                    .keys()
-                    .any(|id| sources.get(id) != current.get(id)))
-        {
-            // Re-prepare all fields on identity/scope drift.
-            prefetched.clear();
-            retained = 0;
-            ctx = prepare_fields(
-                data,
-                warmup,
-                &self.eval,
-                full,
-                &mut self.perf.engine,
-                PreparePhase::Dedup,
-            )?;
-            sources = self.history_sources(data.manifest_id(), &ctx, &needed);
-        } else {
-            sources = current;
-            self.perf.dedup.history_fields_skipped += skipped;
-        }
-        self.perf.dedup.history_prefetched += prefetched.len();
-        self.perf.dedup.history_memo_peak_bytes =
-            self.perf.dedup.history_memo_peak_bytes.max(retained);
-        let workers = self.pool.num_threads();
-        let specs = Arc::new(specs);
-        // Hold Pass-2 refs per chunk; insert each LRU entry once.
-        let mut inserted = HashSet::new();
-        let mut last_plan = HashMap::new();
-        for (index, (_, missing, _)) in plans.iter().enumerate() {
-            for &id in missing {
-                last_plan.insert(id, index);
-            }
-        }
-        for (index, (panel, missing, conflicts)) in plans.into_iter().enumerate() {
-            for chunk in missing.chunks(workers) {
-                let mut results = HashMap::new();
-                let mut chunk_panels = HashMap::new();
-                let mut jobs = Vec::new();
-                for &id in chunk {
-                    if priority_hits.contains_key(&id)
-                        || results.contains_key(&id)
-                        || jobs.contains(&id)
-                    {
-                        continue;
-                    }
-                    if let Some(hit) = prefetched.get(&id).cloned().or_else(|| {
-                        sources
-                            .get(&id)
-                            .and_then(|origin| self.panel_cache.reusable(panel_scope, id, origin))
-                    }) {
-                        results.insert(id, Ok(hit));
-                    } else {
-                        jobs.push(id);
-                    }
-                }
-                self.perf.dedup.panels_reused += results.len();
-                let start = Instant::now();
-                let (view, specs, eval) = (ctx.clone(), specs.clone(), self.eval.clone());
-                let (panels, stats) = self.pool.evaluate(jobs, move |id| {
-                    let result = EvalContext(&view).extract_dedup_panel(&specs[&id], &eval);
-                    (id, result)
-                });
-                self.perf.extract += start.elapsed();
-                self.perf.dedup.extract_busy_sum_ms += stats.worker_busy_sum_ms;
-                self.perf.dedup.extract_queue_wait_sum_ms += stats.queue_wait_sum_ms;
-                self.perf.dedup.panels_recomputed += panels.len();
-                results.extend(panels);
-                for &id in chunk {
-                    if priority_hits.contains_key(&id) || chunk_panels.contains_key(&id) {
-                        continue;
-                    }
-                    let other = results.remove(&id).expect("scheduled panel")?;
-                    if inserted.insert(id) {
-                        self.perf.dedup.rank_panel_raw_bytes += other.raw_bytes() as u64;
-                        self.perf.dedup.rank_panel_stored_bytes += other.heap_bytes() as u64;
-                        self.panel_cache.insert(
-                            panel_scope,
-                            id,
-                            other.clone(),
-                            sources.get(&id).cloned(),
-                        );
-                    }
-                    let bytes = other.heap_bytes();
-                    // Keep until last_plan[id]; avoids unloaded-field recompute.
-                    if prefetched.remove(&id).is_some() {
-                        retained -= bytes;
-                    }
-                    if last_plan[&id] > index && bytes <= ROUND_MEMO_BYTES - retained {
-                        retained += bytes;
-                        priority_hits.insert(id, other);
-                    } else {
-                        chunk_panels.insert(id, other);
-                    }
-                }
-                self.perf.dedup.history_memo_peak_bytes =
-                    self.perf.dedup.history_memo_peak_bytes.max(retained);
-                self.perf.dedup.history_chunk_peak =
-                    self.perf.dedup.history_chunk_peak.max(chunk_panels.len());
-                for &id in chunk {
-                    let other = priority_hits.get(&id).unwrap_or_else(|| &chunk_panels[&id]);
-                    let corr = self.perf.correlation(id, panel, other)?;
-                    if corr >= gate.max_abs_rank_corr {
-                        conflicts.push((id, corr));
-                        if !gate.allow_replace {
-                            self.perf.dedup.early_exits += 1;
-                            break;
-                        }
-                    }
-                }
-                if !gate.allow_replace && !conflicts.is_empty() {
-                    break;
-                }
-            }
-            // Drop prefetched panels unneeded by later plans so early exits release ROUND_MEMO_BYTES.
-            for &id in &missing {
-                if last_plan[&id] != index {
-                    continue;
-                }
-                if let Some(other) = prefetched.remove(&id) {
-                    retained -= other.heap_bytes();
-                }
-                if let Some(other) = priority_hits.remove(&id)
-                    && inserted.contains(&id)
-                {
-                    retained -= other.heap_bytes();
-                }
-            }
-        }
-        Ok(())
-    }
-
     fn history_fingerprints(
         &mut self,
-        data: &mut DataEngine,
         store: &FactorStore,
-        hash: &str,
-        expected: (usize, usize),
-        warmup: usize,
-        specs: &[(i64, FactorSpec)],
+        records: &[FactorRecord],
     ) -> Result<Vec<(i64, Arc<PreparedFingerprint>)>, LlmError> {
-        let started = Instant::now();
+        let start = Instant::now();
+        let meta = self.context().clone();
         let mut cached = BTreeMap::new();
-        let ids: Vec<_> = specs.iter().map(|(id, _)| *id).collect();
-        self.panel_cache.prune_fingerprints();
-        store.visit_accepted_fingerprints_in_study(
-            self.study_id,
-            hash,
-            expected,
-            &ids,
-            |id, fp| {
-                let (shared, hit) = self.panel_cache.share_fingerprint(id, fp);
-                cached.insert(id, shared);
-                self.perf.dedup.fingerprints_read += 1;
-                self.perf.dedup.fingerprints_shared += usize::from(hit);
-            },
-        )?;
-        self.perf.dedup.fingerprint_read_ms += elapsed_ms(started);
-        let missing: Vec<_> = specs
+        {
+            let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let map = state.fingerprints(&meta);
+            for r in records {
+                if let Some(fp) = map.get(&r.id) {
+                    cached.insert(r.id, fp.clone());
+                }
+            }
+        }
+        self.perf.dedup.fingerprints_shared += cached.len();
+        let ids = records
             .iter()
-            .filter(|(id, _)| !cached.contains_key(id))
-            .collect();
-        if !missing.is_empty() {
-            let ctx = prepare_batch(
-                data,
-                warmup,
-                &self.eval,
-                missing.iter().map(|(_, spec)| spec),
-                &mut self.perf.engine,
-                PreparePhase::Sync,
+            .map(|r| r.id)
+            .filter(|id| !cached.contains_key(id))
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            store.visit_accepted_fingerprints_in_study(
+                self.study_id,
+                &meta.fp_config_hash,
+                meta.expected_dims,
+                &ids,
+                |id, fp| {
+                    cached.insert(id, Arc::new(PreparedFingerprint::new(fp)));
+                    self.perf.dedup.fingerprints_read += 1;
+                },
             )?;
-            let (eval, fp) = (self.eval.clone(), self.fp.clone());
-            let computed = self
-                .pool
-                .evaluate(missing.into_iter().cloned().collect(), move |(id, spec)| {
-                    EvalContext(&ctx)
-                        .extract_fingerprint(&spec, &eval, &fp)
-                        .map(|fp| (id, fp))
-                })
-                .0
+        }
+        self.perf.dedup.fingerprint_read_ms += elapsed_ms(start);
+        let missing = records
+            .iter()
+            .filter(|r| !cached.contains_key(&r.id))
+            .map(|r| (r.id, r.expr_toml.clone()))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            let out = self.backend.compute_fingerprints(
+                self.fingerprint_request(meta.warmup_days, missing),
+                self.stop,
+            )?;
+            if meta != out.meta {
+                return Err(LlmError::Config("fingerprint context changed".into()));
+            }
+            self.perf.engine.merge(out.perf);
+            let computed = out
+                .fingerprints
                 .into_iter()
-                .collect::<Result<Vec<_>, _>>()?;
-            let _guard = write_guard(self.write_lock);
+                .map(|(id, wire)| Ok((id, wire.unpack(&out.blobs)?)))
+                .collect::<Result<Vec<_>, LlmError>>()?;
+            let expected = records
+                .iter()
+                .map(|r| r.id)
+                .filter(|id| !cached.contains_key(id))
+                .collect::<HashSet<_>>();
+            if computed.len() != expected.len()
+                || computed.iter().map(|(id, _)| *id).collect::<HashSet<_>>() != expected
+                || computed.iter().any(|(_, fp)| {
+                    fp.fp_config_hash != meta.fp_config_hash
+                        || (fp.security_count, fp.sample_days) != meta.expected_dims
+                })
+            {
+                return Err(LlmError::Parse("invalid fingerprint response".into()));
+            }
+            let guard = write_guard(self.write_lock);
             store.upsert_fingerprints(
                 &computed
                     .iter()
                     .map(|(id, fp)| (*id, fp))
                     .collect::<Vec<_>>(),
             )?;
-            drop(_guard);
+            drop(guard);
             self.perf.dedup.fingerprints_computed += computed.len();
-            cached.extend(
-                computed
-                    .into_iter()
-                    .map(|(id, fp)| (id, self.panel_cache.share_fingerprint(id, fp).0)),
-            );
-        }
-        Ok(specs
-            .iter()
-            .map(|(id, _)| (*id, cached.remove(id).expect("prepared fingerprint")))
-            .collect())
-    }
-
-    fn sync_accepted(
-        &mut self,
-        data: &mut DataEngine,
-        store: &FactorStore,
-        expected: (usize, usize),
-    ) -> Result<(), LlmError> {
-        let current = store.list_accepted_expressions_in_study(self.study_id)?;
-        let known: HashSet<i64> = self.accepted.iter().map(|record| record.id).collect();
-        let active: HashSet<i64> = current.iter().map(|record| record.id).collect();
-        if known == active {
-            return Ok(());
-        }
-        for &removed_id in known.difference(&active) {
-            self.panel_cache.invalidate_factor(removed_id);
-        }
-        self.accepted.retain(|record| active.contains(&record.id));
-        self.fingerprints.retain(|(id, _)| active.contains(id));
-        self.round_panels.retain(|id, _| active.contains(id));
-
-        let mut added = Vec::new();
-        let mut specs = Vec::new();
-        let mut max_new_warmup = 0;
-        for record in current {
-            if known.contains(&record.id) {
-                continue;
+            for (id, fp) in computed {
+                cached.insert(id, Arc::new(PreparedFingerprint::new(fp)));
             }
-            let spec = FactorSpec::parse_toml(&record.expr_toml)?;
-            max_new_warmup = max_new_warmup.max(check_factor(&spec)?.warmup_days);
-            specs.push((record.id, spec));
-            added.push(record);
         }
-        if added.is_empty() {
+        let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        for (&id, fp) in &mut cached {
+            if state.active.contains_key(&id) {
+                *fp = state
+                    .fingerprints(&meta)
+                    .entry(id)
+                    .or_insert_with(|| fp.clone())
+                    .clone();
+            }
+        }
+        if cached.len() != records.len() {
+            return Err(LlmError::Parse("missing worker fingerprints".into()));
+        }
+        Ok(cached.into_iter().collect())
+    }
+    fn sync_history(&mut self, store: &FactorStore) -> Result<(), LlmError> {
+        let records = {
+            let _guard = write_guard(self.write_lock);
+            let mut state = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            let records = store.list_accepted_expressions_in_study(self.study_id)?;
+            self.invalidated.extend(state.sync(&records));
+            self.seen_epoch = state.epoch;
+            records
+        };
+        let mut days = self.context().warmup_days;
+        let known: HashSet<_> = self.accepted.iter().map(|r| r.id).collect();
+        for r in records.iter().filter(|r| !known.contains(&r.id)) {
+            days = days.max(check_factor(&FactorSpec::parse_toml(&r.expr_toml)?)?.warmup_days);
+        }
+        if days > self.context().warmup_days {
+            let out = self
+                .backend
+                .compute_fingerprints(self.fingerprint_request(days, vec![]), self.stop)?;
+            self.perf.engine.merge(out.perf);
+            self.context = Some(out.meta);
+        }
+        if self
+            .fingerprints
+            .iter()
+            .map(|(id, _)| *id)
+            .ne(records.iter().map(|r| r.id))
+        {
+            self.fingerprints = self.history_fingerprints(store, &records)?;
+        }
+        self.accepted = records;
+        Ok(())
+    }
+    fn evaluate(
+        &mut self,
+        jobs: &mut [(usize, &mut PendingCandidate)],
+        quality: &QualityGateConfig,
+        warmup_days: usize,
+        probe: bool,
+    ) -> Result<ContextMeta, LlmError> {
+        let items = jobs
+            .iter()
+            .enumerate()
+            .map(|(key_id, (candidate_index, p))| EvalCandidateItem {
+                key_id,
+                candidate_index: *candidate_index,
+                expr_toml: p.expr_toml.clone(),
+                unflipped_toml: p.unflipped_toml.clone(),
+            })
+            .collect();
+        let extra_fields = if probe {
+            self.round_fields
+                .iter()
+                .map(|f| f.as_str().to_owned())
+                .collect()
+        } else {
+            vec![]
+        };
+        let out = self.backend.eval_candidates(
+            EvalCandidatesBatch {
+                eval: self.eval.clone(),
+                fp: self.fp.clone(),
+                quality_gate: quality.clone(),
+                warmup_days,
+                probe,
+                extra_fields,
+                items,
+            },
+            self.stop,
+        )?;
+        if out.items.len() != jobs.len()
+            || out.batch.timings.len() != jobs.len()
+            || out.meta.warmup_days != warmup_days
+            || (!probe && self.context() != &out.meta)
+        {
+            return Err(LlmError::Parse("invalid evaluation batch".into()));
+        }
+        self.perf.engine.merge(out.perf);
+        self.perf.memory = out.memory;
+        let batch = out.batch;
+        self.perf.eval.peak_reserved_bytes = self
+            .perf
+            .eval
+            .peak_reserved_bytes
+            .max(batch.peak_reserved_bytes);
+        self.perf.eval.forward_shared_batches += batch.forward_shared_batches;
+        self.perf.eval.forward_prepare_ms += batch.forward_prepare_ms;
+        self.perf
+            .eval
+            .record_batch(batch.timings, batch.stats, probe);
+        let mut seen = HashSet::new();
+        for result in out.items {
+            if !seen.insert(result.key_id) {
+                return Err(LlmError::Parse("duplicate evaluation key".into()));
+            }
+            let (_, p) = jobs
+                .get_mut(result.key_id)
+                .ok_or_else(|| LlmError::Parse("unknown evaluation key".into()))?;
+            if p.expr_toml != result.expr_toml {
+                p.expr_toml = result.expr_toml;
+                p.spec = FactorSpec::parse_toml(&p.expr_toml)?;
+                p.checked = check_factor(&p.spec)?;
+            }
+            p.unflipped_toml = result.unflipped_toml;
+            p.raw_rank_ic_mean = result.raw_rank_ic_mean;
+            p.probe_screened_out = matches!(result.evaluation, Ok(None));
+            p.evaluation = match result.evaluation {
+                Err(e) => Some(Err(LlmError::Parse(e.message))),
+                Ok(None) => None,
+                Ok(Some(q)) => {
+                    let fingerprint = q
+                        .fingerprint
+                        .map(|wire| wire.unpack(&out.blobs))
+                        .transpose()?;
+                    if q.verdict.passed != fingerprint.is_some()
+                        || q.report.expr_hash != p.checked.expr_hash
+                    {
+                        return Err(LlmError::Parse("inconsistent candidate response".into()));
+                    }
+                    if fingerprint.is_some() {
+                        self.cleanup
+                            .entry((out.meta.panel_scope.clone(), warmup_days))
+                            .or_default()
+                            .push(p.checked.expr_hash.clone());
+                    }
+                    Some(Ok(QualityEvaluation {
+                        report: q.report,
+                        health: q.health,
+                        verdict: q.verdict,
+                        universe_avg: q.universe_avg,
+                        fingerprint,
+                    }))
+                }
+            };
+        }
+        Ok(out.meta)
+    }
+    fn evaluate_candidates(
+        &mut self,
+        staged: &mut [StagedCandidate<'_>],
+        offset: usize,
+        quality: &QualityGateConfig,
+    ) -> Result<(), LlmError> {
+        let mut jobs = staged
+            .iter_mut()
+            .filter_map(|(i, _, s)| match s {
+                Ok(Precheck::Ready(p)) => Some((*i + offset, p.as_mut())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        self.round_fields = batch_fields(&self.eval, jobs.iter().map(|(_, p)| &p.spec))?;
+        self.evaluate(&mut jobs, quality, self.context().warmup_days, false)?;
+        Ok(())
+    }
+    fn promote_warmup(
+        &mut self,
+        store: &FactorStore,
+        meta: ContextMeta,
+        pending: &mut [(usize, &mut PendingCandidate)],
+    ) -> Result<(), LlmError> {
+        self.context = Some(meta);
+        self.fingerprints.clear();
+        self.sync_history(store)?;
+        let meta = self.context().clone();
+        let mut mismatched = vec![];
+        for (i, (_, p)) in pending.iter().enumerate() {
+            if let Some(fp) = p.fingerprint()
+                && ((fp.security_count, fp.sample_days) != meta.expected_dims
+                    || fp.fp_config_hash != meta.fp_config_hash)
+            {
+                mismatched.push((i as i64, p.expr_toml.clone()));
+            }
+        }
+        if !mismatched.is_empty() {
+            let out = self.backend.refresh_fingerprints(
+                self.fingerprint_request(meta.warmup_days, mismatched),
+                self.stop,
+            )?;
+            if out.meta != meta {
+                return Err(LlmError::Config("refresh context changed".into()));
+            }
+            self.perf.engine.merge(out.perf);
+            for (i, wire) in out.fingerprints {
+                let p = &mut pending
+                    .get_mut(i as usize)
+                    .ok_or_else(|| LlmError::Parse("invalid refresh position".into()))?
+                    .1;
+                self.cleanup
+                    .entry((meta.panel_scope.clone(), meta.warmup_days))
+                    .or_default()
+                    .push(p.checked.expr_hash.clone());
+                if let Some(Ok(q)) = &mut p.evaluation {
+                    q.fingerprint = Some(wire.unpack(&out.blobs)?);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn exact(
+        &mut self,
+        gate: &DedupGateConfig,
+        candidates: Vec<DedupCandidateSpec>,
+        records: &[FactorRecord],
+        intra_round_pairs: Vec<(usize, usize)>,
+    ) -> Result<ExactDedupOutput, LlmError> {
+        let needed = candidates
+            .iter()
+            .flat_map(|c| c.historical_suspect_ids.iter().copied())
+            .collect::<HashSet<_>>();
+        let historical_factors = records
+            .iter()
+            .filter(|r| needed.contains(&r.id))
+            .map(|r| (r.id, r.expr_toml.clone()))
+            .collect();
+        let meta = self.context();
+        let mut out = self.backend.exact_dedup(
+            ExactDedupBatch {
+                eval: self.eval.clone(),
+                fp: self.fp.clone(),
+                dedup_gate: gate.clone(),
+                panel_scope: meta.panel_scope.clone(),
+                warmup_days: meta.warmup_days,
+                candidates,
+                historical_factors,
+                intra_round_pairs,
+            },
+            self.stop,
+        )?;
+        self.perf.engine.merge(std::mem::take(&mut out.perf));
+        self.perf.dedup.merge(std::mem::take(&mut out.dedup));
+        self.portfolios.append(&mut out.replacement_portfolios);
+        Ok(out)
+    }
+    fn prepare_dedup_gate(
+        &mut self,
+        store: &FactorStore,
+        gate: &DedupGateConfig,
+        pending: Vec<(usize, &mut PendingCandidate)>,
+    ) -> Result<(), LlmError> {
+        let mut passing = pending
+            .into_iter()
+            .filter(|(_, p)| p.fingerprint().is_some())
+            .collect::<Vec<_>>();
+        if passing.is_empty() {
             return Ok(());
         }
-
-        let loaded_warmup = self.context.as_ref().map_or(0, |(loaded, _, _)| *loaded);
-        if max_new_warmup > loaded_warmup {
-            self.accepted.extend(added);
-            return self.prepare(data, store, max_new_warmup);
+        self.sync_history(store)?;
+        self.perf.dedup.quality_passed += passing.len();
+        self.perf.dedup.historical_fingerprints = self.fingerprints.len();
+        let start = Instant::now();
+        let (matches, stats) = screen_prepared_batch(
+            passing.iter().map(|(_, p)| p.fingerprint().unwrap()),
+            &self.fingerprints,
+            gate.max_abs_rank_corr,
+            &self.fp,
+        );
+        self.perf.dedup.history_pairs += stats.pairs;
+        self.perf.dedup.history_pruned += stats.pruned;
+        self.perf.dedup.cosine_days_skipped += stats.skipped_days;
+        let mut candidates = Vec::new();
+        let mut pairs = Vec::new();
+        let mut earlier: Vec<(usize, PreparedFingerprint)> = Vec::new();
+        for ((pos, p), hits) in passing.iter_mut().zip(matches) {
+            let hits = hits?;
+            self.perf.dedup.coarse_hits += hits.len();
+            let fp = p.fingerprint().unwrap();
+            let intra = screen_prepared(
+                fp,
+                earlier.iter().map(|(i, fp)| (*i as i64, fp)),
+                gate.max_abs_rank_corr,
+                &self.fp,
+            )?;
+            earlier.push((*pos, PreparedFingerprint::new(fp.clone())));
+            p.earlier = intra.into_iter().map(|hit| hit.id as usize).collect();
+            pairs.extend(p.earlier.iter().map(|&i| (i, *pos)));
+            candidates.push(DedupCandidateSpec {
+                candidate_pos: *pos,
+                expr_hash: p.checked.expr_hash.clone(),
+                expr_toml: p.expr_toml.clone(),
+                historical_suspect_ids: hits.into_iter().map(|h| h.id).collect(),
+            });
         }
-
-        let hash = self.context.as_ref().expect("loaded context").1.clone();
-        let fps = self.history_fingerprints(data, store, &hash, expected, loaded_warmup, &specs)?;
-        self.accepted.extend(added);
-        self.fingerprints.extend(fps);
+        self.perf.coarse += start.elapsed();
+        let records = std::mem::take(&mut self.accepted);
+        let mut out = self.exact(gate, candidates, &records, pairs)?;
+        self.accepted = records;
+        self.cleanup
+            .entry((
+                self.context().panel_scope.clone(),
+                self.context().warmup_days,
+            ))
+            .or_default()
+            .extend(passing.iter().map(|(_, p)| p.checked.expr_hash.clone()));
+        self.corrs = out
+            .intra_round_corrs
+            .into_iter()
+            .map(|(a, b, c)| ((a, b), c))
+            .collect();
+        for (pos, p) in passing {
+            p.conflicts = out
+                .historical_conflicts_by_pos
+                .remove(&pos)
+                .ok_or_else(|| LlmError::Parse("missing dedup position".into()))?;
+        }
+        Ok(())
+    }
+    fn recheck(
+        &mut self,
+        store: &FactorStore,
+        gate: &DedupGateConfig,
+        mut candidate: DedupCandidateSpec,
+        fp: &FactorFingerprint,
+        delta: &[FactorRecord],
+    ) -> Result<Vec<(i64, f64)>, LlmError> {
+        let added = self.history_fingerprints(store, delta)?;
+        let hits = screen_prepared(
+            fp,
+            added.iter().map(|(id, fp)| (*id, fp.as_ref())),
+            gate.max_abs_rank_corr,
+            &self.fp,
+        )?;
+        if hits.is_empty() {
+            return Ok(vec![]);
+        }
+        self.perf.dedup.coarse_hits += hits.len();
+        candidate.historical_suspect_ids = hits.into_iter().map(|h| h.id).collect();
+        let pos = candidate.candidate_pos;
+        self.exact(gate, vec![candidate], delta, vec![])?
+            .historical_conflicts_by_pos
+            .remove(&pos)
+            .ok_or_else(|| LlmError::Parse("missing delta result".into()))
+    }
+    fn finalize(&mut self) -> Result<(), LlmError> {
+        if let Some(meta) = &self.context {
+            let mut req = FinalizeRoundBatch {
+                panel_scope: meta.panel_scope.clone(),
+                warmup_days: meta.warmup_days,
+                invalidated_factor_ids: std::mem::take(&mut self.invalidated),
+                ..Default::default()
+            };
+            for (_, (hash, id)) in self.round_accepted.drain() {
+                if !req.invalidated_factor_ids.contains(&id) {
+                    req.accepted_promotions.push((hash, id));
+                }
+            }
+            req.accepted_promotions.sort_by_key(|p| p.1);
+            req.clear_stash_hashes = self
+                .cleanup
+                .remove(&(meta.panel_scope.clone(), meta.warmup_days))
+                .unwrap_or_default();
+            req.clear_stash_hashes
+                .extend(req.accepted_promotions.iter().map(|p| p.0.clone()));
+            self.backend.finalize_round(req, self.stop)?;
+            for ((panel_scope, warmup_days), clear_stash_hashes) in self.cleanup.drain() {
+                self.backend.finalize_round(
+                    FinalizeRoundBatch {
+                        panel_scope,
+                        warmup_days,
+                        clear_stash_hashes,
+                        ..Default::default()
+                    },
+                    self.stop,
+                )?;
+            }
+        }
+        self.portfolios.clear();
+        self.corrs.clear();
         Ok(())
     }
 }
@@ -2672,7 +2559,7 @@ mod telemetry_tests {
         let cache = DedupPanelCache::new(16 * 1024 * 1024);
         perf.eval.probe_wall_ms = 9;
         let engine = DataEngine::new(qsuite_store::DataStore::new("unused"));
-        perf.finish(&mut timing, &cache, &engine);
+        perf.finish(&mut timing, qsuite_worker_proto::telemetry(&engine, &cache));
 
         assert_eq!(
             timing.data_engine.as_ref().unwrap().fields_loaded,

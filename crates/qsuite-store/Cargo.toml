@@ -11,7 +11,7 @@ arrow-schema.workspace = true
 chrono.workspace = true
 parquet.workspace = true
 qsuite-core.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { path = "../qsuite-storage", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

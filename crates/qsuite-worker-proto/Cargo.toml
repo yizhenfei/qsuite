@@ -1,0 +1,27 @@
+[package]
+name = "qsuite-worker-proto"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-core.workspace = true
+qsuite-data-engine.workspace = true
+qsuite-factor.workspace = true
+qsuite-eval.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+toml = { workspace = true, features = ["display"] }
+sha2.workspace = true
+base64.workspace = true
+subtle.workspace = true
+zstd.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+qsuite-store.workspace = true
+
+[lints]
+workspace = true

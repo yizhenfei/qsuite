@@ -2,11 +2,14 @@ use crate::EvalError;
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_data_engine::{DataRequest, SimContextRequest};
 pub use qsuite_data_engine::{ExecPriceMode, NeutralizeMode, UniverseSpec};
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EvalConfig {
+    #[serde(with = "crate::display_serde")]
     pub start: TradeDate,
+    #[serde(default, with = "optional_display")]
     pub end: Option<TradeDate>,
     pub universe: UniverseSpec,
+    #[serde(default, with = "optional_display")]
     pub benchmark: Option<SecurityId>,
     pub min_list_days: i32,
     pub neutralize: Option<NeutralizeMode>,
@@ -94,5 +97,21 @@ impl EvalConfig {
                 history_days: None,
             }),
         })
+    }
+}
+
+mod optional_display {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::{fmt::Display, str::FromStr};
+    pub fn serialize<T: Display, S: Serializer>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+        v.as_ref().map(ToString::to_string).serialize(s)
+    }
+    pub fn deserialize<'de, T: FromStr, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error>
+    where
+        T::Err: Display,
+    {
+        Option::<String>::deserialize(d)?
+            .map(|s| s.parse().map_err(serde::de::Error::custom))
+            .transpose()
     }
 }

@@ -1,0 +1,408 @@
+use crate::{MAX_MESSAGE_BYTES, ProtoError, ProtoError::Invalid};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::{
+    hash::{BuildHasher, RandomState},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+fn sha1(input: &[u8]) -> [u8; 20] {
+    let mut h = [
+        0x67452301u32,
+        0xefcdab89,
+        0x98badcfe,
+        0x10325476,
+        0xc3d2e1f0,
+    ];
+    let mut buf = input.to_vec();
+    buf.push(128);
+    while buf.len() % 64 != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&((input.len() as u64) * 8).to_be_bytes());
+    for block in buf.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (slot, b) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*b)
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, x) in w.into_iter().enumerate() {
+            let (f, k) = match i {
+                0..20 => ((b & c) | (!b & d), 0x5a827999),
+                20..40 => (b ^ c ^ d, 0x6ed9eba1),
+                40..60 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(x);
+            (a, b, c, d, e) = (t, a, b.rotate_left(30), c, d);
+        }
+        for (v, n) in h.iter_mut().zip([a, b, c, d, e]) {
+            *v = v.wrapping_add(n)
+        }
+    }
+    let mut digest = [0; 20];
+    for (b, n) in digest.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        b.copy_from_slice(&n.to_be_bytes());
+    }
+    digest
+}
+pub fn websocket_accept(key: &str) -> String {
+    STANDARD.encode(sha1(
+        format!("{}258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key.trim()).as_bytes(),
+    ))
+}
+fn nonce() -> [u8; 8] {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    RandomState::new()
+        .hash_one(SEQ.fetch_add(1, Ordering::Relaxed))
+        .to_be_bytes()
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WsRole {
+    Client,
+    Server,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WsMessage {
+    Binary(Vec<u8>),
+    Text(String),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Option<(u16, String)>),
+}
+pub struct WebSocket<T> {
+    io: T,
+    role: WsRole,
+    max_message_bytes: usize,
+    fragment: Option<(u8, Vec<u8>)>,
+    sent_close: bool,
+    received_close: bool,
+}
+async fn headers<T: AsyncRead + Unpin>(io: &mut T) -> Result<String, ProtoError> {
+    let mut buf = Vec::new();
+    while !buf.ends_with(b"\r\n\r\n") {
+        if buf.len() >= 16384 {
+            return Err(ProtoError::TooLarge);
+        }
+        buf.push(io.read_u8().await?);
+    }
+    let s = String::from_utf8(buf).map_err(|_| Invalid("HTTP headers"))?;
+    for (name, token) in [("Connection", "upgrade"), ("Upgrade", "websocket")] {
+        if !header(&s, name)?
+            .split(',')
+            .any(|v| v.trim().eq_ignore_ascii_case(token))
+        {
+            return Err(Invalid("upgrade"));
+        }
+    }
+    Ok(s)
+}
+fn header<'a>(s: &'a str, name: &str) -> Result<&'a str, ProtoError> {
+    let mut fields = s
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name));
+    match (fields.next(), fields.next()) {
+        (Some((_, v)), None) => Ok(v.trim()),
+        _ => Err(Invalid("missing or duplicate header")),
+    }
+}
+fn close_code(code: u16) -> Result<u16, ProtoError> {
+    match code {
+        1000..=1003 | 1007..=1014 | 3000..=4999 => Ok(code),
+        _ => Err(Invalid("close code")),
+    }
+}
+fn mask(data: &mut [u8], key: [u8; 4]) {
+    for (i, v) in data.iter_mut().enumerate() {
+        *v ^= key[i % 4];
+    }
+}
+impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T> {
+    pub fn new(io: T, role: WsRole) -> Self {
+        Self {
+            io,
+            role,
+            max_message_bytes: MAX_MESSAGE_BYTES,
+            fragment: None,
+            sent_close: false,
+            received_close: false,
+        }
+    }
+    pub fn with_max_message_bytes(mut self, max: usize) -> Self {
+        self.max_message_bytes = max;
+        self
+    }
+    pub async fn client(mut io: T, host: &str, path: &str) -> Result<Self, ProtoError> {
+        if host.is_empty()
+            || !path.starts_with('/')
+            || host
+                .bytes()
+                .chain(path.bytes())
+                .any(|b| !b.is_ascii_graphic())
+        {
+            return Err(Invalid("request target"));
+        }
+        let key = STANDARD.encode([nonce(), nonce()].concat());
+        io.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).await?;
+        io.flush().await?;
+        let s = headers(&mut io).await?;
+        if !matches!(
+            s.lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .take(2)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["HTTP/1.1", "101"]
+        ) || header(&s, "Sec-WebSocket-Accept")? != websocket_accept(&key)
+        {
+            return Err(Invalid("accept"));
+        }
+        Ok(Self::new(io, WsRole::Client))
+    }
+    pub async fn server(mut io: T) -> Result<Self, ProtoError> {
+        let s = headers(&mut io).await?;
+        let key = header(&s, "Sec-WebSocket-Key")?;
+        if !matches!(
+            s.lines()
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["GET", _, "HTTP/1.1"]
+        ) || header(&s, "Host")?.is_empty()
+            || header(&s, "Sec-WebSocket-Version")? != "13"
+            || STANDARD.decode(key).map_or(true, |v| v.len() != 16)
+        {
+            return Err(Invalid("handshake"));
+        }
+        io.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",websocket_accept(key)).as_bytes()).await?;
+        io.flush().await?;
+        Ok(Self::new(io, WsRole::Server))
+    }
+    pub async fn send(&mut self, msg: WsMessage) -> Result<(), ProtoError> {
+        let (op, data) = match msg {
+            WsMessage::Text(t) => (1, t.into_bytes()),
+            WsMessage::Binary(v) => (2, v),
+            WsMessage::Ping(v) => (9, v),
+            WsMessage::Pong(v) => (10, v),
+            WsMessage::Close(None) => (8, vec![]),
+            WsMessage::Close(Some((code, s))) => {
+                let mut v = close_code(code)?.to_be_bytes().to_vec();
+                v.extend_from_slice(s.as_bytes());
+                (8, v)
+            }
+        };
+        if self.sent_close || (self.received_close && op != 8) {
+            return Err(Invalid("closed"));
+        }
+        self.write_frame(true, op, data).await?;
+        self.sent_close = op == 8;
+        Ok(())
+    }
+    async fn write_frame(
+        &mut self,
+        fin: bool,
+        op: u8,
+        mut data: Vec<u8>,
+    ) -> Result<(), ProtoError> {
+        let n = data.len();
+        if n > self.max_message_bytes || (op >= 8 && n > 125) {
+            return Err(ProtoError::TooLarge);
+        }
+        let m = if self.role == WsRole::Client { 128 } else { 0 };
+        let mut head = vec![(u8::from(fin) << 7) | op];
+        match n {
+            0..=125 => head.push(m | n as u8),
+            126..=65535 => {
+                head.push(m | 126);
+                head.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            _ => {
+                head.push(m | 127);
+                head.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        if m != 0 {
+            let key = nonce()[..4].try_into().unwrap();
+            mask(&mut data, key);
+            head.extend_from_slice(&key);
+        }
+        self.io.write_all(&head).await?;
+        self.io.write_all(&data).await?;
+        self.io.flush().await?;
+        Ok(())
+    }
+    pub async fn recv(&mut self) -> Result<WsMessage, ProtoError> {
+        if self.received_close {
+            return Err(Invalid("closed"));
+        }
+        loop {
+            let a = self.io.read_u8().await?;
+            let b = self.io.read_u8().await?;
+            let fin = a & 128 != 0;
+            let op = a & 15;
+            let control = op >= 8;
+            let masked = b & 128 != 0;
+            if a & 112 != 0
+                || masked != (self.role == WsRole::Server)
+                || !matches!(op,0..=2|8..=10)
+                || (control && (!fin || b & 127 > 125))
+                || (!control && (op == 0) != self.fragment.is_some())
+            {
+                return Err(Invalid("websocket header"));
+            }
+            let n = match b & 127 {
+                126 => {
+                    let n = self.io.read_u16().await?;
+                    if n < 126 {
+                        return Err(Invalid("length"));
+                    }
+                    u64::from(n)
+                }
+                127 => {
+                    let n = self.io.read_u64().await?;
+                    if !(65536..=i64::MAX as u64).contains(&n) {
+                        return Err(Invalid("length"));
+                    }
+                    n
+                }
+                n => u64::from(n),
+            };
+            let prior = if control {
+                0
+            } else {
+                self.fragment.as_ref().map_or(0, |(_, v)| v.len())
+            };
+            if n > self.max_message_bytes.saturating_sub(prior) as u64 {
+                return Err(ProtoError::TooLarge);
+            }
+            let mut key = [0; 4];
+            if masked {
+                self.io.read_exact(&mut key).await?;
+            }
+            let mut data = vec![0; n as usize];
+            self.io.read_exact(&mut data).await?;
+            if masked {
+                mask(&mut data, key);
+            }
+            match op {
+                8 => {
+                    self.received_close = true;
+                    self.fragment = None;
+                    let close = if data.is_empty() {
+                        None
+                    } else {
+                        let (code, reason) =
+                            data.split_first_chunk::<2>().ok_or(Invalid("close"))?;
+                        Some((
+                            close_code(u16::from_be_bytes(*code))?,
+                            std::str::from_utf8(reason)
+                                .map_err(|_| Invalid("reason"))?
+                                .to_owned(),
+                        ))
+                    };
+                    return Ok(WsMessage::Close(close));
+                }
+                9 => return Ok(WsMessage::Ping(data)),
+                10 => return Ok(WsMessage::Pong(data)),
+                _ => {}
+            }
+            let (op, data) = if let Some((kind, mut prev)) = self.fragment.take() {
+                prev.extend(data);
+                (kind, prev)
+            } else {
+                (op, data)
+            };
+            if !fin {
+                self.fragment = Some((op, data));
+                continue;
+            }
+            return Ok(if op == 1 {
+                WsMessage::Text(String::from_utf8(data).map_err(|_| Invalid("text"))?)
+            } else {
+                WsMessage::Binary(data)
+            });
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+    #[tokio::test]
+    async fn handshake_and_stream() {
+        assert_eq!(
+            websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        let (a, b) = duplex(128);
+        let (c, s) = tokio::join!(
+            WebSocket::client(a, "localhost", "/worker"),
+            WebSocket::server(b)
+        );
+        let (mut c, mut s) = (c.unwrap(), s.unwrap());
+        for msg in [0, 125, 126, 65535, 65536, 80000]
+            .map(|n| WsMessage::Binary(vec![173; n]))
+            .into_iter()
+            .chain([
+                WsMessage::Text("行情".into()),
+                WsMessage::Close(Some((1000, "done".into()))),
+            ])
+        {
+            let (sent, got) = tokio::join!(c.send(msg.clone()), s.recv());
+            sent.unwrap();
+            assert_eq!(got.unwrap(), msg);
+            let (sent, got) = tokio::join!(s.send(msg.clone()), c.recv());
+            sent.unwrap();
+            assert_eq!(got.unwrap(), msg);
+        }
+    }
+    #[tokio::test]
+    async fn interleaved_controls() {
+        let (a, b) = duplex(256);
+        let mut c = WebSocket::new(a, WsRole::Client);
+        let mut s = WebSocket::new(b, WsRole::Server);
+        c.write_frame(false, 2, vec![1]).await.unwrap();
+        c.send(WsMessage::Ping(vec![2])).await.unwrap();
+        c.write_frame(false, 0, vec![3]).await.unwrap();
+        c.send(WsMessage::Pong(vec![4])).await.unwrap();
+        c.write_frame(true, 0, vec![5]).await.unwrap();
+        assert_eq!(s.recv().await.unwrap(), WsMessage::Ping(vec![2]));
+        assert_eq!(s.recv().await.unwrap(), WsMessage::Pong(vec![4]));
+        assert_eq!(s.recv().await.unwrap(), WsMessage::Binary(vec![1, 3, 5]));
+    }
+    #[tokio::test]
+    async fn rejects_invalid_frames() {
+        for data in [
+            &[130, 4][..],
+            &[2, 2, 1, 2, 128, 2],
+            &[128, 0],
+            &[9, 0],
+            &[137, 126],
+            &[130, 126, 0, 2],
+            &[130, 128],
+            &[129, 1, 255],
+        ] {
+            let (mut a, b) = duplex(32);
+            a.write_all(data).await.unwrap();
+            drop(a);
+            let mut c = WebSocket::new(b, WsRole::Client).with_max_message_bytes(3);
+            assert!(matches!(
+                c.recv().await,
+                Err(ProtoError::TooLarge | ProtoError::Invalid(_))
+            ));
+        }
+    }
+}
