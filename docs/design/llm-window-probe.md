@@ -20,7 +20,7 @@
 
 ## 2. 配置项设计
 
-在 `crates/qsuite-llm/src/policy.rs` 中新增独立的 `[window_probe]`（`WindowProbeConfig`）配置节（不归属于 `quality_gate`，默认开启）：
+在 `crates/qsuite-factor-types/src/mining.rs`（由 `crates/qsuite-mining` 重导出）中定义独立的 `[window_probe]`（`WindowProbeConfig`）配置节（不归属于 `quality_gate`，默认开启）：
 
 ```toml
 [window_probe]
@@ -155,9 +155,9 @@ require_neighbor_support = true
 
 | 文件 | 改动内容 |
 | --- | --- |
-| `crates/qsuite-llm/src/policy.rs` | 新增 `WindowProbeConfig`（`[window_probe]`）及校验 |
-| `crates/qsuite-llm/src/probe.rs`（新增） | AST 单主窗口参数识别、`toml_edit` 参数替换、邻域高原校验与优胜尺度选择（纯函数，易单测） |
-| `crates/qsuite-llm/src/orchestrator.rs` | 在 `run_with_hooks` 中接入 Stage B 探测批次，`diagnostic_json` 记录 `window_probe` 元数据 |
+| `crates/qsuite-factor-types/src/mining.rs` | 定义 `WindowProbeConfig`（`[window_probe]`）及参数校验 |
+| `crates/qsuite-mining/src/probe.rs` | AST 单主窗口参数识别、参数替换、邻域高原校验与优胜尺度选择（纯函数，易单测） |
+| `crates/qsuite-mining/src/orchestrator.rs` | 在 `run_with_hooks` 中接入 Stage B 探测批次，`diagnostic_json` 记录 `window_probe` 元数据 |
 | `web/src/components/NewJobModal.tsx` | 高级设置「质量门槛」中增加「启用窗口尺度探测」复选框（默认勾选） |
 
 ### 离线单元测试与 E2E 验收

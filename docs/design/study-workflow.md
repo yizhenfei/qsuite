@@ -493,8 +493,9 @@ qfactor study void <STUDY>
 
 | 模块路径 | 核心改动职责 |
 | --- | --- |
-| `crates/qsuite-factor-store` | 新增 `factor` v9 迁移（含 `study_templates` 种子数据与存量基线自动纳管）；实现 `StudyTemplate`、`Study`（含状态分页/搜索）、`StudySegment`、`StudyPhase`、`StudyFactor` 强类型 CRUD、绑定不变量校验器、推进风险提示检查器、按 `current_segment_seq` 裁剪的多样本段因子查询及课题作用域挖掘记忆/去重接口。 |
-| `crates/qsuite-llm` / `bins/qworker` | `MineOrchestrator` 与去重门禁接入 `study_id` 作用域，确保候选去重、覆盖率统计、拥挤簇与避坑查询严格限定于目标课题。 |
+| `crates/qsuite-factor-store` | 新增 `factor` v9/v10/v11 迁移（含 `study_templates` 种子数据、存量基线自动纳管、精选与种子运行表）；实现 `StudyTemplate`、`Study`（含状态分页/搜索）、`StudySegment`、`StudyPhase`、`StudyFactor` 强类型纯 SQLite CRUD、绑定不变量校验器、推进风险提示检查器及课题作用域查询接口。 |
+| `crates/qsuite-research` | 承载依赖 `DataEngine` 与 `ComputePool` 的因子库精选（Curation）与课题种子评估筛选（Study Seed）重度计算工作流。 |
+| `crates/qsuite-mining` / `bins/qworker` | `MineOrchestrator` 与去重门禁接入 `study_id` 作用域，确保候选去重、覆盖率统计、拥挤簇与避坑查询严格限定于目标课题。 |
 | `crates/qsuite-backtest-store` / `bins/qbacktest` | 新增 `backtest` v2 迁移（`study_id`, `segment_seq`）；`qbacktest run --study` 实现绑定样本段自动路由与 `> end_c` 后置不可见硬拦截。 |
 | `crates/qsuite-jobs` / `bins/qsuited` | 新增 `jobs` v11 迁移（`study_id`）；提交挖掘任务强制校验 `factor_mining` 处于当前活跃样本段并自动派生 `[eval]` 口径；实现 `/api/study-templates`、`/api/studies/*` 分页查询与 `advance` 定版推进编排。 |
 | `bins/qfactor` | 新增 `qfactor study` 子命令组；`create / eval / combine / list / show / status` 全量支持 `--study`、默认课题路由及 `current_segment_seq` 可见性防火墙。 |
