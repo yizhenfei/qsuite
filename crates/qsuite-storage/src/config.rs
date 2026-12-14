@@ -86,7 +86,7 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
 pub const DEFAULT_DEDUP_PANEL_CACHE_MB: usize = 2048;
 pub const DEFAULT_FIELD_CACHE_MB: usize = 2048;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
     pub field_cache_mb: usize,
@@ -157,6 +157,50 @@ impl std::fmt::Debug for AuthConfig {
     }
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerServerConfig {
+    pub bind: Option<SocketAddr>,
+    pub auth_token: Option<String>,
+    pub heartbeat_interval_secs: u64,
+    pub heartbeat_timeout_secs: u64,
+}
+impl Default for WorkerServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: None,
+            auth_token: None,
+            heartbeat_interval_secs: 10,
+            heartbeat_timeout_secs: 30,
+        }
+    }
+}
+impl WorkerServerConfig {
+    pub fn validate(&self, path: &Path) -> Result<()> {
+        if self.heartbeat_interval_secs == 0
+            || self.heartbeat_timeout_secs <= self.heartbeat_interval_secs
+            || (self.bind.is_some()
+                && self
+                    .auth_token
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty()))
+        {
+            return Err(StorageError::InvalidConfig {path: path.into(), location: " ([worker_server] requires a token when bound and 0 < heartbeat interval < timeout)".into()});
+        }
+        Ok(())
+    }
+}
+impl std::fmt::Debug for WorkerServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerServerConfig")
+            .field("bind", &self.bind)
+            .field("auth_token", &"[REDACTED]")
+            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
+            .field("heartbeat_timeout_secs", &self.heartbeat_timeout_secs)
+            .finish()
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConfigFile {
@@ -165,6 +209,7 @@ pub struct ConfigFile {
     pub storage: StorageSettings,
     pub lightgbm: LightgbmConfig,
     pub worker: WorkerConfig,
+    pub worker_server: Option<WorkerServerConfig>,
     pub tushare: Option<TushareConfig>,
     pub server: ServerConfig,
     pub binaries: BinariesConfig,
@@ -350,6 +395,9 @@ fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
             location: location.unwrap_or_default(),
         }
     })?;
+    if let Some(server) = &config.worker_server {
+        server.validate(path)?;
+    }
     if config.worker.compute_threads == Some(0) {
         return Err(StorageError::InvalidConfig {
             path: path.to_path_buf(),
@@ -514,6 +562,51 @@ mod tests {
             Err(StorageError::InvalidConfig { location, .. })
                 if location.contains("[worker].compute_threads must be at least 1")
         ));
+    }
+
+    #[test]
+    fn worker_server_validation_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qsuited.toml");
+        for extra in [
+            "unknown = true",
+            "heartbeat_interval_secs = 0",
+            "heartbeat_timeout_secs = 10",
+            "heartbeat_timeout_secs = 'private-value'",
+            "auth_token = 'private-value",
+            "",
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "[worker_server]\nbind='127.0.0.1:7879'\nauth_token='private-value'\n{extra}"
+                ),
+            )
+            .unwrap();
+            match super::load(Some(path.clone())) {
+                Ok((cfg, _)) => {
+                    assert!(extra.is_empty());
+                    let debug = format!("{:?}", cfg.worker_server.unwrap());
+                    assert!(debug.contains("[REDACTED]"));
+                    assert!(!debug.contains("private-value"));
+                }
+                Err(e) => {
+                    assert!(!extra.is_empty());
+                    assert!(!format!("{e} {e:?}").contains("private-value"));
+                }
+            }
+        }
+        for token in ["", "auth_token=' '"] {
+            std::fs::write(
+                &path,
+                format!("[worker_server]\nbind='127.0.0.1:7879'\n{token}"),
+            )
+            .unwrap();
+            assert!(matches!(
+                super::load(Some(path.clone())),
+                Err(StorageError::InvalidConfig { .. })
+            ));
+        }
     }
 
     #[test]

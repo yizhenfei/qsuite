@@ -60,7 +60,11 @@ toml = { version = "0.8", default-features = false, features = ["parse", "preser
 rusqlite = { version = "0.34", features = ["bundled"] }
 ureq = { version = "3", features = ["gzip","platform-verifier"] }
 qsuite-core = { path = "crates/qsuite-core" }
-qsuite-storage = { path = "crates/qsuite-storage" }
+qsuite-storage = { path = "crates/qsuite-storage", default-features = false }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-util = { version = "0.7", features = ["io"] }
+getrandom = "0.3"
 qsuite-store = { path = "crates/qsuite-store" }
 qsuite-ingest = { path = "crates/qsuite-ingest" }
 qsuite-data-engine = { path = "crates/qsuite-data-engine" }

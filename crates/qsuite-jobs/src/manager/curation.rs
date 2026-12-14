@@ -1,12 +1,8 @@
-use super::{
-    Event, FactorStore, JobManager, JobsError, PhaseKind, Result, SqliteConfig, WorkerSupervisor,
-};
-use qsuite_data_engine::DataEngine;
+use super::{FactorStore, JobManager, JobsError, PhaseKind, Result, SqliteConfig};
+
 use qsuite_factor_store::{
     CurateOptions, CurationRunMode, CurationRunRecord, StudySeedOptions, StudySeedReport,
 };
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
 
 struct ActiveSeed {
     manager: JobManager,
@@ -24,49 +20,19 @@ impl Drop for ActiveSeed {
     }
 }
 
-async fn worker_result<T: DeserializeOwned>(
-    supervisor: WorkerSupervisor,
-    command: Value,
-    event: &str,
-    field: &str,
-) -> Result<T> {
-    let (_, mut events) = supervisor.start(command);
-    let mut result = None;
-    let mut error = None;
-    while let Some(message) = events.recv().await {
-        match message {
-            Event::Started(_) => {}
-            Event::Log(line) => error = Some(line),
-            Event::Progress(mut progress) => {
-                if progress["event"] == event {
-                    result = Some(progress[field].take());
-                }
-            }
-            Event::Finished(exit) => {
-                if exit.code != 0 || exit.interrupted {
-                    let message = error.unwrap_or_else(|| {
-                        format!("qworker task interrupted or failed with code {}", exit.code)
-                    });
-                    return Err(match exit.error_kind.as_deref() {
-                        Some("conflict") => JobsError::Conflict(message),
-                        Some("not_found") => JobsError::NotFound("study"),
-                        Some("invalid") => JobsError::Invalid(message),
-                        _ => JobsError::External(message),
-                    });
-                }
-                let value = result
-                    .ok_or_else(|| JobsError::External(format!("qworker missing {event}")))?;
-                return Ok(serde_json::from_value(value)?);
-            }
-        }
-    }
-    Err(JobsError::External(
-        error.unwrap_or_else(|| "qworker disconnected".into()),
-    ))
-}
-
 impl JobManager {
-    fn factor_store(&self) -> FactorStore {
+    fn pool(&self) -> &qsuite_eval::ComputePool {
+        self.inner.pool.get_or_init(|| {
+            qsuite_eval::ComputePool::new(
+                self.inner
+                    .cfg
+                    .worker
+                    .compute_threads
+                    .unwrap_or_else(qsuite_eval::default_compute_threads),
+            )
+        })
+    }
+    pub(super) fn factor_store(&self) -> FactorStore {
         FactorStore::with_config(
             self.layout().db_path(),
             &SqliteConfig::from(&self.inner.cfg.storage),
@@ -80,7 +46,14 @@ impl JobManager {
     ) -> Result<CurationRunRecord> {
         let (run, task) = self
             .blocking(move |manager| {
-                let run = manager.factor_store().start_curation_run(mode)?;
+                let run = {
+                    let _lock = manager
+                        .inner
+                        .factor_write_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    manager.factor_store().start_curation_run(mode)?
+                };
                 let id = run.id;
                 let task = tokio::spawn(async move {
                     let result = manager.run_curation(id, mode).await;
@@ -88,6 +61,11 @@ impl JobManager {
                         let message = err.to_string();
                         manager
                             .blocking(move |m| {
+                                let _lock = m
+                                    .inner
+                                    .factor_write_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
                                 Ok(m.factor_store().fail_curation_run(id, &message)?)
                             })
                             .await?;
@@ -105,24 +83,20 @@ impl JobManager {
     }
 
     async fn run_curation(&self, id: i64, mode: CurationRunMode) -> Result<CurationRunRecord> {
-        let supervisor = self.inner.supervisor.lock().unwrap().clone();
-        if let Some(sup) = supervisor {
-            return worker_result(
-                sup,
-                json!({"cmd":"run_curation","run_id":id,"mode":mode}),
-                "curation_completed",
-                "run",
-            )
-            .await;
-        }
         self.blocking(move |m| {
-            let mut data = DataEngine::new(m.inner.market_data.clone());
+            let _lock = m
+                .inner
+                .factor_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut data = m.inner.engine.new_session().into();
             let opts = CurateOptions {
                 mode,
                 existing_run_id: Some(id),
                 ..Default::default()
             };
-            Ok(m.factor_store().curate_factors(&mut data, None, &opts)?)
+            Ok(m.factor_store()
+                .curate_factors(&mut data, Some(m.pool()), &opts)?)
         })
         .await
     }
@@ -150,24 +124,19 @@ impl JobManager {
             id,
         };
         tokio::spawn(async move {
-            let supervisor = guard.manager.inner.supervisor.lock().unwrap().clone();
-            if let Some(sup) = supervisor {
-                return worker_result(
-                    sup,
-                    json!({"cmd":"run_study_seed","study_id":id,"options":options}),
-                    "study_seed_completed",
-                    "report",
-                )
-                .await;
-            }
             guard
                 .manager
                 .blocking(move |m| {
-                    let mut data = DataEngine::new(m.inner.market_data.clone());
+                    let _lock = m
+                        .inner
+                        .factor_write_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut data = m.inner.engine.new_session().into();
                     Ok(m.factor_store().seed_study(
                         Some(&id.to_string()),
                         &mut data,
-                        None,
+                        Some(m.pool()),
                         &options,
                     )?)
                 })

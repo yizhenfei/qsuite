@@ -23,6 +23,10 @@ pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
 }
 #[derive(thiserror::Error, Debug)]
 pub enum ProtoError {
+    #[error("worker upgrade required (HTTP {status}): {body}")]
+    UpgradeRequired { status: u16, body: String },
+    #[error("worker authentication failed (HTTP 401)")]
+    Unauthorized,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

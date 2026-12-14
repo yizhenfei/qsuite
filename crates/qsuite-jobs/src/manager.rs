@@ -35,20 +35,11 @@ use tokio::{
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
 mod curation;
-mod supervisor;
-use supervisor::{Event, WorkerSupervisor};
+mod wave;
 
 #[derive(Clone)]
 pub struct JobManager {
     inner: Arc<Inner>,
-}
-
-struct SupervisorRegistration<'a>(&'a Mutex<Option<WorkerSupervisor>>);
-
-impl Drop for SupervisorRegistration<'_> {
-    fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
-    }
 }
 
 struct Inner {
@@ -56,9 +47,13 @@ struct Inner {
     runtime: std::sync::RwLock<SiteSettingsValues>,
     store: Store,
     scheduler: tokio::sync::Mutex<()>,
-    supervisor: Mutex<Option<WorkerSupervisor>>,
+    cluster: Arc<crate::cluster::WorkerCluster>,
+    fingerprint_index: Arc<qsuite_llm::FingerprintIndex>,
+    factor_write_lock: Arc<Mutex<()>>,
+    engine: Arc<qsuite_data_engine::SharedDataEngine>,
+    pool: std::sync::OnceLock<qsuite_eval::ComputePool>,
     active_seeds: Mutex<HashSet<i64>>,
-    wake: Notify,
+    wake: Arc<Notify>,
     cancellation: watch::Sender<()>,
     retry_seq: std::sync::atomic::AtomicU64,
     retry_signal: watch::Sender<(i64, u64)>,
@@ -157,7 +152,6 @@ struct RoundProgress {
 struct WaveExit {
     code: i32,
     interrupted: bool,
-    error_kind: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -189,9 +183,14 @@ fn validate_effort(llm: &toml::Table, model: &crate::LlmModelRecord) -> Result<(
     Ok(())
 }
 
+#[derive(Clone)]
 struct WaveCommand {
     api_model: String,
-    command: serde_json::Value,
+    protocol: String,
+    endpoint: String,
+    api_key: String,
+    supports_temperature: bool,
+    supports_json_object: bool,
     secrets: Vec<String>,
 }
 
@@ -204,7 +203,7 @@ impl WaveCommand {
     }
 }
 
-async fn write_child_log(log: &RollingLog, wave: &WaveCommand, text: &str) -> Result<()> {
+async fn write_wave_log(log: &RollingLog, wave: &WaveCommand, text: &str) -> Result<()> {
     let mut line = wave.scrub(text.to_owned());
     if !line.ends_with('\n') {
         line.push('\n');
@@ -219,12 +218,13 @@ impl JobManager {
                 "job_log_max_bytes must be positive".into(),
             ));
         }
-        if cfg.max_concurrent_jobs == 0
+        if cfg.max_concurrent_jobs > 64
+            || cfg.worker.compute_threads == Some(0)
             || cfg.retry_backoff_secs.is_empty()
             || cfg.usd_to_cny <= Decimal::ZERO
         {
             return Err(JobsError::Invalid(
-                "scheduler needs a positive concurrency limit and at least one retry delay".into(),
+                "scheduler needs a concurrency limit of 0..=64, positive worker threads and at least one retry delay".into(),
             ));
         }
         if cfg
@@ -258,7 +258,7 @@ impl JobManager {
         let runtime = SiteSettingsValues {
             max_concurrent_jobs: saved
                 .max_concurrent_jobs
-                .filter(|&n| (1..=64).contains(&n))
+                .filter(|&n| n <= 64)
                 .unwrap_or(cfg.max_concurrent_jobs),
             usd_to_cny: saved
                 .usd_to_cny
@@ -266,6 +266,15 @@ impl JobManager {
                 .unwrap_or(cfg.usd_to_cny),
         };
         let market_data = DataStore::new(cfg.layout.market_dir());
+        let wake = Arc::new(Notify::new());
+        let cluster =
+            crate::cluster::WorkerCluster::new(&cfg, runtime.max_concurrent_jobs, wake.clone())?;
+        let engine = Arc::new(
+            qsuite_data_engine::SharedDataEngine::with_field_cache_bytes(
+                market_data.clone(),
+                cfg.worker.field_cache_mb.saturating_mul(1048576),
+            ),
+        );
         Ok(Self {
             inner: Arc::new(Inner {
                 cfg,
@@ -273,9 +282,13 @@ impl JobManager {
                 codex_probe_cache: Mutex::default(),
                 store,
                 scheduler: tokio::sync::Mutex::new(()),
-                supervisor: Mutex::default(),
+                cluster,
+                engine,
+                pool: Default::default(),
+                fingerprint_index: Default::default(),
+                factor_write_lock: Default::default(),
                 active_seeds: Mutex::default(),
-                wake: Notify::new(),
+                wake,
                 cancellation: watch::channel(()).0,
                 retry_seq: std::sync::atomic::AtomicU64::new(0),
                 retry_signal: watch::channel((0, 0)).0,
@@ -371,6 +384,20 @@ impl JobManager {
             .collect())
     }
 
+    pub fn cluster_max_concurrent_jobs(&self) -> usize {
+        self.inner.cluster.capacity()
+    }
+    pub fn cluster_status(&self) -> crate::ClusterStatusSnapshot {
+        self.inner.cluster.snapshot()
+    }
+    pub fn active_workers(&self, job_id: i64) -> Vec<String> {
+        self.cluster_status()
+            .workers
+            .into_iter()
+            .filter(|w| w.active_jobs.contains(&job_id))
+            .map(|w| w.hello.name)
+            .collect()
+    }
     pub fn max_concurrent_jobs(&self) -> usize {
         self.inner
             .runtime
@@ -417,10 +444,10 @@ impl JobManager {
 
     pub fn update_site_settings(&self, input: UpdateSiteSettingsInput) -> Result<SiteSettings> {
         if let Some(limit) = input.max_concurrent_jobs
-            && !(1..=64).contains(&limit)
+            && limit > 64
         {
             return Err(JobsError::Invalid(
-                "max_concurrent_jobs must be between 1 and 64".into(),
+                "max_concurrent_jobs must be between 0 and 64".into(),
             ));
         }
         if let Some(rate) = input.usd_to_cny
@@ -441,8 +468,8 @@ impl JobManager {
         };
         self.store().set_site_settings(&saved)?;
         *runtime = next.clone();
+        self.inner.cluster.set_limit(next.max_concurrent_jobs);
         drop(runtime);
-        self.inner.wake.notify_one();
         Ok(SiteSettings {
             max_concurrent_jobs: next.max_concurrent_jobs,
             usd_to_cny: next.usd_to_cny,
@@ -747,29 +774,25 @@ impl JobManager {
             .scheduler
             .try_lock()
             .map_err(|_| JobsError::Conflict("scheduler already running".into()))?;
-        let (supervisor, worker) =
-            WorkerSupervisor::launch(self.inner.cfg.clone(), shutdown.clone());
-        *self.inner.supervisor.lock().unwrap() = Some(supervisor.clone());
-        let registration = SupervisorRegistration(&self.inner.supervisor);
+        let mut listeners = self.inner.cluster.serve().await?;
         let mut tasks = JoinSet::new();
-        let result = loop {
+        let result = 'scheduler: loop {
             if shutting_down(&shutdown) {
                 break Ok(());
             }
-            while tasks.len() < self.max_concurrent_jobs() && !shutting_down(&shutdown) {
+            while tasks.len() < self.cluster_max_concurrent_jobs() && !shutting_down(&shutdown) {
                 match self.blocking(|manager| manager.store().claim_job()).await {
                     Ok(Some(job)) => {
                         let manager = self.clone();
                         let shutdown = shutdown.clone();
-                        let supervisor = supervisor.clone();
-                        tasks
-                            .spawn(async move { manager.run_job(job, shutdown, supervisor).await });
+
+                        tasks.spawn(async move { manager.run_job(job, shutdown).await });
                     }
                     Ok(None) => break,
                     Err(error) => {
                         tasks.abort_all();
                         while tasks.join_next().await.is_some() {}
-                        return Err(error);
+                        break 'scheduler Err(error);
                     }
                 }
             }
@@ -782,20 +805,14 @@ impl JobManager {
         while let Some(result) = tasks.join_next().await {
             report_task(result);
         }
-        drop(registration);
-        drop(supervisor);
-        let _ = worker.await;
+        self.inner.cluster.shutdown().await;
+        listeners.shutdown().await;
         result
     }
 
-    async fn run_job(
-        &self,
-        claimed: Job,
-        shutdown: watch::Receiver<bool>,
-        supervisor: WorkerSupervisor,
-    ) {
+    async fn run_job(&self, claimed: Job, shutdown: watch::Receiver<bool>) {
         let id = claimed.id;
-        if let Err(error) = self.run_job_inner(claimed, shutdown, supervisor).await {
+        if let Err(error) = self.run_job_inner(claimed, shutdown).await {
             eprintln!("qsuited job {id}: {error}");
             if let Err(store_error) = self.stop_job(id, Some(error.to_string())).await {
                 eprintln!("qsuited could not update job {id}: {store_error}");
@@ -803,12 +820,7 @@ impl JobManager {
         }
     }
 
-    async fn run_job_inner(
-        &self,
-        claimed: Job,
-        mut shutdown: watch::Receiver<bool>,
-        supervisor: WorkerSupervisor,
-    ) -> Result<()> {
+    async fn run_job_inner(&self, claimed: Job, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let mut cancellation = self.inner.cancellation.subscribe();
         let id = claimed.id;
         let log = RollingLog::new(claimed.log_path, self.inner.cfg.storage.job_log_max_bytes);
@@ -825,19 +837,19 @@ impl JobManager {
                 self.blocking(move |manager| manager.wave_command(&job))
                     .await?
             };
-            write_child_log(
+            write_wave_log(
                 &log,
                 &wave,
                 &format!(
-                    "[qsuited] qworker model={} protocol={} resume_run_id={} api_key=***",
+                    "[qsuited] mining model={} protocol={} resume_run_id={} api_key=***",
                     wave.api_model,
-                    wave.command["protocol"].as_str().unwrap_or_default(),
-                    wave.command["resume_run_id"]
+                    wave.protocol,
+                    serde_json::json!(job.current_run_id)
                 ),
             )
             .await?;
             let exit = self
-                .run_wave(&job, &wave, &log, &supervisor, cancellation.clone())
+                .run_wave(&job, &wave, &log, shutdown.clone(), cancellation.clone())
                 .await?;
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
@@ -853,7 +865,7 @@ impl JobManager {
             if exit.code == 0 {
                 continue;
             }
-            let message = format!("qworker task exit status: {}", exit.code);
+            let message = format!("mining wave exit status: {}", exit.code);
             if matches!(exit.code, 1 | 2) {
                 return self.stop_job(id, Some(message)).await;
             }
@@ -936,17 +948,6 @@ impl JobManager {
                 ))
             })?
         };
-        if self.layout().config_path.is_none() {
-            return Err(JobsError::Invalid(
-                "a QSuite configuration file is required to launch qworker".into(),
-            ));
-        }
-        let command = serde_json::json!({
-            "cmd":"start_mining_wave","study_id":job.study_id,"job_id":job.id,"mine_config":job.config_toml_path,
-            "protocol":provider.protocol,"model":model.api_model,"endpoint":provider.endpoint,"api_key":cli_key,
-            "resume_run_id":job.current_run_id,"supports_temperature":model.supports_temperature,
-            "supports_json_object":model.supports_json_object,
-        });
         let mut secrets: Vec<_> = keys
             .values()
             .map(String::as_str)
@@ -966,136 +967,14 @@ impl JobManager {
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         secrets.dedup();
         Ok(WaveCommand {
-            api_model: model.input.api_model,
-            command,
+            api_model: model.input.api_model.clone(),
+            protocol: provider.protocol.clone(),
+            endpoint: provider.endpoint.clone(),
+            api_key: cli_key.into(),
+            supports_temperature: model.supports_temperature,
+            supports_json_object: model.supports_json_object,
             secrets,
         })
-    }
-
-    async fn run_wave(
-        &self,
-        job: &Job,
-        wave: &WaveCommand,
-        log: &RollingLog,
-        supervisor: &WorkerSupervisor,
-        mut cancellation: watch::Receiver<()>,
-    ) -> Result<WaveExit> {
-        let start = Instant::now();
-        let id = job.id;
-        let (task_id, mut events) = supervisor.start(wave.command.clone());
-        let result: Result<WaveExit> = async {
-            let mut cancelled = self.execution_state(id).await?.stop_reason.is_some();
-            if cancelled {
-                supervisor.cancel(task_id);
-            }
-            let mut failure = None;
-            loop {
-                let event = tokio::select! {
-                    change = cancellation.changed(), if !cancelled => {
-                        if change.is_err() || self.execution_state(id).await?.stop_reason.is_some() {
-                            supervisor.cancel(task_id);
-                            cancelled = true;
-                        }
-                        continue;
-                    }
-                    event = events.recv() => event,
-                };
-                match event {
-                    Some(Event::Started(pid)) => {
-                        self.blocking(move |manager| manager.store().set_pid(id, Some(pid))).await?;
-                    }
-                    Some(Event::Log(line)) => write_child_log(log, wave, &line).await?,
-                    Some(Event::Progress(progress)) => {
-                        write_child_log(log, wave, &progress.to_string()).await?;
-                        if failure.is_some() {
-                            continue;
-                        }
-                        let ms = elapsed_active_ms(job, start, Instant::now());
-                        let stop = match self.on_progress(job, &wave.api_model, progress, ms).await {
-                            Ok(stop) => stop,
-                            Err(err) => {
-                                failure = Some(err);
-                                true
-                            }
-                        };
-                        if stop && !cancelled {
-                            supervisor.cancel(task_id);
-                            cancelled = true;
-                        }
-                    }
-                    Some(Event::Finished(exit)) => return failure.map_or(Ok(exit), Err),
-                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true, error_kind:None }), Err),
-                }
-            }
-        }.await;
-        if result.is_err() {
-            supervisor.cancel(task_id);
-        }
-        let active_ms = elapsed_active_ms(job, start, Instant::now());
-        self.blocking(move |manager| manager.store().finish_child(id, active_ms))
-            .await?;
-        result
-    }
-
-    async fn on_progress(
-        &self,
-        job: &Job,
-        api_model: &str,
-        value: serde_json::Value,
-        active_ms: u64,
-    ) -> Result<bool> {
-        match serde_json::from_value(value)
-            .map_err(|_| JobsError::Invalid("invalid qworker progress event".into()))?
-        {
-            Progress::RunStarted { run_id, model } => {
-                if model.is_some_and(|model| model != api_model) {
-                    return Err(JobsError::Invalid(
-                        "qworker reported an unexpected model".into(),
-                    ));
-                }
-                let id = job.id;
-                self.blocking(move |manager| manager.store().set_run(id, run_id))
-                    .await?;
-            }
-            Progress::RoundCompleted(round) => {
-                let metrics = RoundMetrics {
-                    id: 0,
-                    job_id: job.id,
-                    wave_no: job.waves_completed + 1,
-                    run_id: round.run_id,
-                    round_no: round.round_no,
-                    recorded_at: timestamp(round.timestamp),
-                    generated: round.generated,
-                    accepted: round.accepted,
-                    quality_failed: round.quality_failed,
-                    too_correlated: round.too_correlated,
-                    hash_dup: round.hash_dup,
-                    rejected_syntax: round.rejected_syntax,
-                    input_cache_hit_tokens: round.input_cache_hit_tokens,
-                    input_cache_miss_tokens: round.input_cache_miss_tokens,
-                    output_tokens: round.output_tokens,
-                    pricing_tier: String::new(),
-                    round_cost: Decimal::ZERO,
-                    currency: job.currency.clone(),
-                    active_ms,
-                    timing: round.timing,
-                };
-                let reported_cost = round.reported_cost;
-                let stop = self
-                    .blocking(move |manager| {
-                        let time = round.timestamp;
-                        let holiday = manager.is_cn_holiday(time);
-                        manager
-                            .store()
-                            .record_round(metrics, move |schedule, metrics| {
-                                price_round(schedule, metrics, time, holiday, reported_cost)
-                            })
-                    })
-                    .await?;
-                return Ok(stop.is_some());
-            }
-        }
-        Ok(false)
     }
 
     fn is_cn_holiday(&self, time: DateTime<Utc>) -> bool {

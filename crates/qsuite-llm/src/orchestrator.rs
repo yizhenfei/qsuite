@@ -558,6 +558,9 @@ impl<'a> MineOrchestrator<'a> {
         self.backend = RefCell::new(Some(Box::new(backend)));
         self
     }
+    pub fn with_shared_fingerprint_index(self, index: &Arc<FingerprintIndex>) -> Self {
+        self.with_fingerprint_index(index.clone())
+    }
     pub fn with_fingerprint_index(mut self, index: Arc<FingerprintIndex>) -> Self {
         self.index = index;
         self
@@ -746,7 +749,7 @@ impl<'a> MineOrchestrator<'a> {
         self.config.validate()?;
         let mut backend = self.backend.borrow_mut();
         let mut data = self.engine.borrow_mut();
-        let mut stash = EphemeralPanelStash::default();
+        let stash = EphemeralPanelStash::default();
         let lock = self.write_lock;
         let config_hash = self.config.config_hash();
         let guard = write_guard(lock);
@@ -805,7 +808,7 @@ impl<'a> MineOrchestrator<'a> {
                         data: &mut data,
                         pool,
                         panel_cache,
-                        stash: &mut stash,
+                        stash: &stash,
                         memory: self.memory_budget,
                     };
                     &mut local

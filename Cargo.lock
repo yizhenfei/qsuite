@@ -1659,23 +1659,32 @@ dependencies = [
 name = "qsuite-jobs"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64",
  "chrono",
  "flate2",
+ "getrandom 0.3.4",
+ "hyper",
+ "hyper-util",
  "qsuite-backtest-store",
  "qsuite-core",
  "qsuite-data-engine",
+ "qsuite-eval",
  "qsuite-factor-store",
  "qsuite-llm",
  "qsuite-pricing",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-worker-proto",
  "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "toml",
  "tracing",
  "ureq",
@@ -1851,21 +1860,18 @@ dependencies = [
 name = "qworker"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "clap",
- "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
- "qsuite-factor-store",
- "qsuite-jobs",
- "qsuite-llm",
  "qsuite-storage",
  "qsuite-store",
- "rust_decimal",
+ "qsuite-worker-proto",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

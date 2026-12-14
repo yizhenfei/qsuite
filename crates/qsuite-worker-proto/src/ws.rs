@@ -94,6 +94,34 @@ async fn headers<T: AsyncRead + Unpin>(io: &mut T) -> Result<String, ProtoError>
         buf.push(io.read_u8().await?);
     }
     let s = String::from_utf8(buf).map_err(|_| Invalid("HTTP headers"))?;
+    if s.starts_with("HTTP/") {
+        match s.split_whitespace().nth(1) {
+            Some("401") => return Err(ProtoError::Unauthorized),
+            Some("426") => {
+                let len = header(&s, "Content-Length")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(4096);
+                let mut buf = vec![0; len];
+                if !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        io.read_exact(&mut buf)
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
+                    buf.clear();
+                }
+                return Err(ProtoError::UpgradeRequired {
+                    status: 426,
+                    body: String::from_utf8_lossy(&buf).into_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
     for (name, token) in [("Connection", "upgrade"), ("Upgrade", "websocket")] {
         if !header(&s, name)?
             .split(',')
@@ -141,7 +169,51 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T> {
         self.max_message_bytes = max;
         self
     }
-    pub async fn client(mut io: T, host: &str, path: &str) -> Result<Self, ProtoError> {
+    pub async fn client(io: T, host: &str, path: &str) -> Result<Self, ProtoError> {
+        Self::client_with_headers(io, host, path, &[]).await
+    }
+    pub fn split(
+        self,
+    ) -> (
+        WebSocket<tokio::io::ReadHalf<T>>,
+        WebSocket<tokio::io::WriteHalf<T>>,
+    ) {
+        let (read, write) = tokio::io::split(self.io);
+        (
+            WebSocket {
+                io: read,
+                role: self.role,
+                max_message_bytes: self.max_message_bytes,
+                fragment: self.fragment,
+                sent_close: self.sent_close,
+                received_close: self.received_close,
+            },
+            WebSocket {
+                io: write,
+                role: self.role,
+                max_message_bytes: self.max_message_bytes,
+                fragment: None,
+                sent_close: self.sent_close,
+                received_close: self.received_close,
+            },
+        )
+    }
+    pub async fn client_with_headers(
+        mut io: T,
+        host: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<Self, ProtoError> {
+        let mut fields = String::new();
+        for &(key, value) in extra {
+            if key.is_empty()
+                || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || value.bytes().any(|b| b.is_ascii_control())
+            {
+                return Err(Invalid("HTTP header"));
+            }
+            fields.push_str(&format!("{key}: {value}\r\n"));
+        }
         if host.is_empty()
             || !path.starts_with('/')
             || host
@@ -152,7 +224,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T> {
             return Err(Invalid("request target"));
         }
         let key = STANDARD.encode([nonce(), nonce()].concat());
-        io.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").as_bytes()).await?;
+        io.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{fields}\r\n").as_bytes()).await?;
         io.flush().await?;
         let s = headers(&mut io).await?;
         if !matches!(
@@ -191,6 +263,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T> {
         io.flush().await?;
         Ok(Self::new(io, WsRole::Server))
     }
+}
+impl<T: AsyncWrite + Unpin> WebSocket<T> {
     pub async fn send(&mut self, msg: WsMessage) -> Result<(), ProtoError> {
         let (op, data) = match msg {
             WsMessage::Text(t) => (1, t.into_bytes()),
@@ -244,6 +318,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T> {
         self.io.flush().await?;
         Ok(())
     }
+}
+impl<T: AsyncRead + Unpin> WebSocket<T> {
     pub async fn recv(&mut self) -> Result<WsMessage, ProtoError> {
         if self.received_close {
             return Err(Invalid("closed"));

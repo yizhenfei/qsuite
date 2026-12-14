@@ -108,35 +108,6 @@ impl ShardedComputeBackend {
         assert!(!workers.is_empty() && workers.iter().all(|(weight, _)| *weight > 0));
         Self { workers }
     }
-    fn chunks<T>(&self, items: Vec<T>, same_group: impl Fn(&T, &T) -> bool) -> Vec<Vec<T>> {
-        if items.is_empty() {
-            return vec![items];
-        }
-        let mut ends = items
-            .windows(2)
-            .enumerate()
-            .filter_map(|(i, w)| (!same_group(&w[0], &w[1])).then_some(i + 1))
-            .collect::<Vec<_>>();
-        ends.push(items.len());
-        let count = ends.len().min(self.workers.len());
-        let total = self.workers[..count]
-            .iter()
-            .map(|w| w.0 as u128)
-            .sum::<u128>();
-        let mut items = items.into_iter();
-        let (mut weight, mut group, mut prev) = (0, 0, 0);
-        (0..count)
-            .map(|i| {
-                weight += self.workers[i].0 as u128;
-                group = (((ends.len() as u128 * weight + total / 2) / total) as usize)
-                    .clamp(group + 1, ends.len() - (count - i - 1));
-                let end = ends[group - 1];
-                let chunk = items.by_ref().take(end - prev).collect();
-                prev = end;
-                chunk
-            })
-            .collect()
-    }
     fn dispatch(
         &mut self,
         requests: Vec<ComputeRequest>,
@@ -188,73 +159,10 @@ impl ComputeBackend for ShardedComputeBackend {
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, LlmError> {
         use ComputeRequest::*;
-        use ComputeResponse::*;
         match req {
-            EvalCandidates(mut r) => {
-                let chunks = self.chunks(std::mem::take(&mut r.items), |a, b| {
-                    r.probe && a.candidate_index == b.candidate_index
-                });
-                let requests = chunks
-                    .into_iter()
-                    .map(|items| EvalCandidates(EvalCandidatesBatch { items, ..r.clone() }))
-                    .collect();
-                let mut responses = self.dispatch(requests, stop)?.into_iter();
-                let Some(CandidatesEvaluated(mut out)) = responses.next() else {
-                    unreachable!()
-                };
-                for resp in responses {
-                    let CandidatesEvaluated(mut o) = resp else {
-                        unreachable!()
-                    };
-                    let offset = append_blobs(&out.meta, &o.meta, &mut out.blobs, o.blobs)?;
-                    for item in &mut o.items {
-                        if let Ok(Some(v)) = &mut item.evaluation
-                            && let Some(fp) = &mut v.fingerprint
-                        {
-                            fp.data.offset += offset;
-                        }
-                    }
-                    out.items.extend(o.items);
-                    out.perf.merge(o.perf);
-                    let (a, b) = (&mut out.batch, o.batch);
-                    a.timings.extend(b.timings);
-                    a.peak_reserved_bytes += b.peak_reserved_bytes;
-                    a.forward_shared_batches += b.forward_shared_batches;
-                    a.forward_prepare_ms += b.forward_prepare_ms;
-                    let (a, b) = (&mut a.stats, b.stats);
-                    a.active_workers += b.active_workers;
-                    a.wall_ms = a.wall_ms.max(b.wall_ms);
-                    a.worker_busy_sum_ms += b.worker_busy_sum_ms;
-                    a.queue_wait_sum_ms += b.queue_wait_sum_ms;
-                    a.queue_wait_max_ms = a.queue_wait_max_ms.max(b.queue_wait_max_ms);
-                    a.tail_idle_ms += b.tail_idle_ms;
-                }
-                Ok(CandidatesEvaluated(out))
-            }
-            ComputeFingerprints(mut r) => {
-                let chunks = self.chunks(std::mem::take(&mut r.items), |_, _| false);
-                let requests = chunks
-                    .into_iter()
-                    .map(|items| {
-                        ComputeFingerprints(ComputeFingerprintsBatch { items, ..r.clone() })
-                    })
-                    .collect();
-                let mut responses = self.dispatch(requests, stop)?.into_iter();
-                let Some(FingerprintsComputed(mut out)) = responses.next() else {
-                    unreachable!()
-                };
-                for resp in responses {
-                    let FingerprintsComputed(mut o) = resp else {
-                        unreachable!()
-                    };
-                    let offset = append_blobs(&out.meta, &o.meta, &mut out.blobs, o.blobs)?;
-                    for (_, fp) in &mut o.fingerprints {
-                        fp.data.offset += offset;
-                    }
-                    out.fingerprints.extend(o.fingerprints);
-                    out.perf.merge(o.perf);
-                }
-                Ok(FingerprintsComputed(out))
+            EvalCandidates(_) | ComputeFingerprints(_) => {
+                let requests = split_compute_request(req, &self.max_sub_batches(""));
+                merge_compute_responses(self.dispatch(requests, stop)?)
             }
             FinalizeRound(mut r) => {
                 let result = self.workers[0].1.execute(FinalizeRound(r.clone()), stop)?;
@@ -266,5 +174,126 @@ impl ComputeBackend for ShardedComputeBackend {
             }
             other => Ok(self.workers[0].1.execute(other, stop)?),
         }
+    }
+}
+
+fn chunks<T>(weights: &[usize], items: Vec<T>, same_group: impl Fn(&T, &T) -> bool) -> Vec<Vec<T>> {
+    if items.is_empty() {
+        return vec![items];
+    }
+    let mut ends = items
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, w)| (!same_group(&w[0], &w[1])).then_some(i + 1))
+        .collect::<Vec<_>>();
+    ends.push(items.len());
+    let count = ends.len().min(weights.len());
+    let total = weights[..count].iter().map(|w| *w as u128).sum::<u128>();
+    let mut items = items.into_iter();
+    let (mut weight, mut group, mut prev) = (0, 0, 0);
+    (0..count)
+        .map(|i| {
+            weight += weights[i] as u128;
+            group = (((ends.len() as u128 * weight + total / 2) / total) as usize)
+                .clamp(group + 1, ends.len() - (count - i - 1));
+            let end = ends[group - 1];
+            let chunk = items.by_ref().take(end - prev).collect();
+            prev = end;
+            chunk
+        })
+        .collect()
+}
+
+pub fn split_compute_request(req: ComputeRequest, weights: &[usize]) -> Vec<ComputeRequest> {
+    use ComputeRequest::*;
+    if weights.len() < 2 {
+        return vec![req];
+    }
+    match req {
+        EvalCandidates(mut r) => {
+            if r.probe {
+                r.items.sort_by_key(|item| item.candidate_index);
+            }
+            let chunks = chunks(weights, std::mem::take(&mut r.items), |a, b| {
+                r.probe && a.candidate_index == b.candidate_index
+            });
+            chunks
+                .into_iter()
+                .map(|items| EvalCandidates(EvalCandidatesBatch { items, ..r.clone() }))
+                .collect()
+        }
+        ComputeFingerprints(mut r) => {
+            let chunks = chunks(weights, std::mem::take(&mut r.items), |_, _| false);
+            chunks
+                .into_iter()
+                .map(|items| ComputeFingerprints(ComputeFingerprintsBatch { items, ..r.clone() }))
+                .collect()
+        }
+
+        other => vec![other],
+    }
+}
+pub fn merge_compute_responses(
+    responses: Vec<ComputeResponse>,
+) -> Result<ComputeResponse, LlmError> {
+    use ComputeResponse::*;
+    let mut responses = responses.into_iter();
+    let mismatch = || LlmError::Parse("unexpected compute shard".into());
+    match responses.next().ok_or_else(mismatch)? {
+        CandidatesEvaluated(mut out) => {
+            for resp in responses {
+                let CandidatesEvaluated(mut o) = resp else {
+                    return Err(mismatch());
+                };
+                let offset = append_blobs(&out.meta, &o.meta, &mut out.blobs, o.blobs)?;
+                for item in &mut o.items {
+                    if let Ok(Some(v)) = &mut item.evaluation
+                        && let Some(fp) = &mut v.fingerprint
+                    {
+                        fp.data.offset = fp
+                            .data
+                            .offset
+                            .checked_add(offset)
+                            .ok_or(ProtoError::TooLarge)?;
+                    }
+                }
+                out.items.extend(o.items);
+                out.perf.merge(o.perf);
+                let (a, b) = (&mut out.batch, o.batch);
+                a.timings.extend(b.timings);
+                a.peak_reserved_bytes += b.peak_reserved_bytes;
+                a.forward_shared_batches += b.forward_shared_batches;
+                a.forward_prepare_ms += b.forward_prepare_ms;
+                let (a, b) = (&mut a.stats, b.stats);
+                a.active_workers += b.active_workers;
+                a.wall_ms = a.wall_ms.max(b.wall_ms);
+                a.worker_busy_sum_ms += b.worker_busy_sum_ms;
+                a.queue_wait_sum_ms += b.queue_wait_sum_ms;
+                a.queue_wait_max_ms = a.queue_wait_max_ms.max(b.queue_wait_max_ms);
+                a.tail_idle_ms += b.tail_idle_ms;
+            }
+            Ok(CandidatesEvaluated(out))
+        }
+        FingerprintsComputed(mut out) => {
+            for resp in responses {
+                let FingerprintsComputed(mut o) = resp else {
+                    return Err(mismatch());
+                };
+                let offset = append_blobs(&out.meta, &o.meta, &mut out.blobs, o.blobs)?;
+                for (_, fp) in &mut o.fingerprints {
+                    fp.data.offset = fp
+                        .data
+                        .offset
+                        .checked_add(offset)
+                        .ok_or(ProtoError::TooLarge)?;
+                }
+                out.fingerprints.extend(o.fingerprints);
+                out.perf.merge(o.perf);
+            }
+            Ok(FingerprintsComputed(out))
+        }
+
+        other if responses.len() == 0 => Ok(other),
+        _ => Err(mismatch()),
     }
 }

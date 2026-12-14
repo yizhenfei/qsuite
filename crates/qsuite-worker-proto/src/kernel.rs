@@ -15,7 +15,9 @@ use std::{
 };
 const ROUND_MEMO_BYTES: usize = 192 * 1024 * 1024;
 type PanelKey = (String, usize, String);
-pub struct EphemeralPanelStash {
+#[derive(Clone)]
+pub struct EphemeralPanelStash(Arc<std::sync::Mutex<Panels>>);
+struct Panels {
     limit: usize,
     ttl: Duration,
     used: usize,
@@ -28,13 +30,18 @@ impl Default for EphemeralPanelStash {
 }
 impl EphemeralPanelStash {
     pub fn new(limit: usize, ttl: Duration) -> Self {
-        Self {
+        Self(Arc::new(std::sync::Mutex::new(Panels {
             limit,
             ttl,
             used: 0,
             entries: HashMap::new(),
-        }
+        })))
     }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Panels> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+impl Panels {
     fn expire(&mut self) {
         self.entries.retain(|_, (last, panel)| {
             if last.elapsed() >= self.ttl {
@@ -83,7 +90,6 @@ pub struct ComputeKernel {
     pub memory: MiningMemory,
     pub panel_cache: Arc<DedupPanelCache>,
     pub stash: EphemeralPanelStash,
-    data: DataEngine,
 }
 impl ComputeKernel {
     pub fn new(
@@ -92,7 +98,6 @@ impl ComputeKernel {
         panel_cache: Arc<DedupPanelCache>,
     ) -> Self {
         Self {
-            data: engine.new_session().into(),
             engine,
             memory: MiningMemory::new(pool.num_threads()),
             pool,
@@ -100,8 +105,13 @@ impl ComputeKernel {
             stash: Default::default(),
         }
     }
+    pub fn invalidate_factors(&self, ids: &[i64]) {
+        for &id in ids {
+            self.panel_cache.invalidate_factor(id);
+        }
+    }
     pub fn execute(
-        &mut self,
+        &self,
         request: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, ProtoError> {
@@ -113,22 +123,22 @@ impl ComputeKernel {
                 .refresh(&self.engine, &self.panel_cache, &self.pool);
             Some(self.memory.acquire(stop).ok_or(ProtoError::Cancelled)?)
         };
+        let mut data = self.engine.new_session().into();
         let mut session = KernelSession {
-            data: &mut self.data,
+            data: &mut data,
             pool: &self.pool,
             panel_cache: &self.panel_cache,
-            stash: &mut self.stash,
+            stash: &self.stash,
             memory: Some(&self.memory),
         };
         let result = session.execute(request, stop);
         if finalize {
-            self.data
-                .release_idle_data(self.memory.snapshot().pressure > 0);
+            data.release_idle_data(self.memory.snapshot().pressure > 0);
         }
         result
     }
     pub fn telemetry(&self) -> WorkerTelemetry {
-        telemetry(&self.data, &self.panel_cache)
+        telemetry(&self.engine.new_session().into(), &self.panel_cache)
     }
 }
 pub fn telemetry(data: &DataEngine, cache: &DedupPanelCache) -> WorkerTelemetry {
@@ -144,7 +154,7 @@ pub struct KernelSession<'a> {
     pub data: &'a mut DataEngine,
     pub pool: &'a ComputePool,
     pub panel_cache: &'a DedupPanelCache,
-    pub stash: &'a mut EphemeralPanelStash,
+    pub stash: &'a EphemeralPanelStash,
     pub memory: Option<&'a MiningMemory>,
 }
 fn check_stop(stop: &AtomicBool) -> Result<(), ProtoError> {
@@ -242,13 +252,14 @@ impl KernelSession<'_> {
             }
             ComputeRequest::ExactDedup(req) => DedupCompleted(self.exact(req, stop)?),
             ComputeRequest::FinalizeRound(req) => {
-                self.stash.expire();
+                self.stash.lock().expire();
                 for id in req.invalidated_factor_ids {
                     self.panel_cache.invalidate_factor(id);
                 }
                 for (hash, id) in req.accepted_promotions {
                     if let Some(panel) =
                         self.stash
+                            .lock()
                             .get(&(req.panel_scope.clone(), req.warmup_days, hash))
                     {
                         self.panel_cache.insert(&req.panel_scope, id, panel, None);
@@ -256,6 +267,7 @@ impl KernelSession<'_> {
                 }
                 for hash in req.clear_stash_hashes {
                     self.stash
+                        .lock()
                         .remove(&(req.panel_scope.clone(), req.warmup_days, hash));
                 }
                 RoundFinalized
@@ -314,6 +326,7 @@ impl KernelSession<'_> {
             let (id, fp, panel) = result?;
             if let Some((hash, p)) = panel {
                 self.stash
+                    .lock()
                     .put((meta.panel_scope.clone(), warmup_days, hash), p);
             }
             fingerprints.push((id, WireFingerprint::attach(fp, &mut blobs)?));
@@ -493,7 +506,7 @@ impl KernelSession<'_> {
             let evaluation = match result {
                 Ok(Some(q)) => {
                     let fingerprint = if let Some((panel, fp)) = q.panel_and_fp {
-                        self.stash.put(
+                        self.stash.lock().put(
                             (meta.panel_scope.clone(), warmup_days, p.checked.expr_hash),
                             panel,
                         );
@@ -548,7 +561,7 @@ impl KernelSession<'_> {
                 req.warmup_days,
                 c.expr_hash.clone(),
             );
-            if let Some(p) = self.stash.get(&key) {
+            if let Some(p) = self.stash.lock().get(&key) {
                 panels.insert(c.candidate_pos, p);
             } else {
                 let spec = FactorSpec::parse_toml(&c.expr_toml)?;
@@ -590,7 +603,7 @@ impl KernelSession<'_> {
                 .0
             {
                 let p = result?;
-                self.stash.put(key, p.clone());
+                self.stash.lock().put(key, p.clone());
                 panels.insert(pos, p);
             }
         }

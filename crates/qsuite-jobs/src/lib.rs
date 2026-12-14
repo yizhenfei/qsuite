@@ -1,3 +1,5 @@
+mod cluster;
+pub use cluster::{ClusterStatusSnapshot, WorkerNodeSnapshot, WorkerState};
 pub mod config;
 mod job_logs;
 pub mod maintenance;

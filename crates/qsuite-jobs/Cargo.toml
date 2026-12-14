@@ -13,7 +13,16 @@ flate2.workspace = true
 qsuite-core.workspace = true
 qsuite-llm.workspace = true
 qsuite-pricing.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { workspace = true, features = ["sqlite"] }
+qsuite-worker-proto.workspace = true
+qsuite-eval.workspace = true
+getrandom.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio-util.workspace = true
+sha2.workspace = true
+base64.workspace = true
 qsuite-store.workspace = true
 rusqlite.workspace = true
 rust_decimal.workspace = true

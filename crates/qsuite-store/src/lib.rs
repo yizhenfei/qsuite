@@ -20,7 +20,7 @@ pub use market_gc::{
 };
 pub use store::{
     DAILY_BAR_DIR, DATA_DIR, DataStore, LOCK_FILE, LOGS_DIR, LegacyGcReport, MANIFEST_FILE,
-    PublishSession, RAW_DIR, STAGING_DIR, SnapshotTables,
+    MarketFileResolver, PublishSession, RAW_DIR, STAGING_DIR, SnapshotTables,
 };
 
 mod security_info;

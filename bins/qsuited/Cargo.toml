@@ -19,7 +19,7 @@ qsuite-backtest-store.workspace = true
 qsuite-factor-store.workspace = true
 qsuite-jobs.workspace = true
 qsuite-pricing.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { workspace = true, features = ["sqlite"] }
 qsuite-store.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

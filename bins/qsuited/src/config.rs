@@ -37,6 +37,8 @@ impl Config {
         let layout = config::resolve_layout(location, file.paths)?;
         let mut jobs = JobsConfig::new(layout);
         jobs.storage = file.storage;
+        jobs.worker_server = file.worker_server;
+        jobs.worker = file.worker;
         jobs.qworker_bin = file.binaries.qworker.unwrap_or(jobs.qworker_bin);
         jobs.cancel_grace_secs = file
             .scheduler

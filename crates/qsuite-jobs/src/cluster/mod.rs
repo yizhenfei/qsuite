@@ -1,0 +1,336 @@
+mod backend;
+mod server;
+use crate::{JobsConfig, JobsError};
+pub(crate) use backend::ClusterComputeBackend;
+use chrono::{DateTime, Utc};
+use qsuite_llm::LlmError;
+use qsuite_storage::config::{WorkerConfig, WorkerServerConfig};
+use qsuite_worker_proto::{ws::WsMessage, *};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    process::{Child, Command},
+    sync::{Notify, mpsc, oneshot, watch},
+    task::JoinSet,
+    time::timeout,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum WorkerState {
+    Active,
+    Draining,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkerNodeSnapshot {
+    pub worker_id: u64,
+    pub hello: WorkerHello,
+    pub peer_addr: SocketAddr,
+    pub connected_at: DateTime<Utc>,
+    pub state: WorkerState,
+    pub active_batches: usize,
+    pub telemetry: WorkerTelemetry,
+    pub active_jobs: HashSet<i64>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct ClusterStatusSnapshot {
+    pub workers: Vec<WorkerNodeSnapshot>,
+    pub local_max_concurrent_jobs: usize,
+    pub remote_capacity: usize,
+    pub cluster_max_concurrent_jobs: usize,
+    pub worker_server_addr: Option<SocketAddr>,
+}
+type Reply = Result<ComputeResponse, ComputeErrorWire>;
+struct Pending {
+    job: i64,
+    reply: oneshot::Sender<Reply>,
+}
+struct Node {
+    hello: WorkerHello,
+    peer: SocketAddr,
+    connected_at: DateTime<Utc>,
+    state: WorkerState,
+    telemetry: WorkerTelemetry,
+    pending: HashMap<u64, Pending>,
+    tx: mpsc::UnboundedSender<WsMessage>,
+}
+impl Node {
+    fn send(&self, msg: MasterToWorker) {
+        if let Ok(frame) = encode_frame(&msg, &[]) {
+            let _ = self.tx.send(WsMessage::Binary(frame));
+        }
+    }
+    fn drain(&mut self, grace_secs: u64) {
+        self.state = WorkerState::Draining;
+        self.send(MasterToWorker::Drain { grace_secs });
+    }
+    fn remote(&self) -> bool {
+        self.hello.kind == WorkerKind::Remote
+    }
+    fn active(&self) -> bool {
+        self.state == WorkerState::Active
+    }
+    fn weight(&self) -> usize {
+        (self.hello.compute_threads.saturating_mul(100) / (self.pending.len() + 1)).max(1)
+    }
+}
+pub(crate) struct WorkerCluster {
+    nodes: Mutex<BTreeMap<u64, Node>>,
+    seq: AtomicU64,
+    limit: AtomicUsize,
+    wake: Arc<Notify>,
+    updates: watch::Sender<()>,
+    local_addr: Mutex<Option<SocketAddr>>,
+    remote_addr: Mutex<Option<SocketAddr>>,
+    server: WorkerServerConfig,
+    token: String,
+    worker: WorkerConfig,
+    root: PathBuf,
+    home: PathBuf,
+    bin: PathBuf,
+    grace: u64,
+    child: tokio::sync::Mutex<JoinSet<std::io::Result<std::process::ExitStatus>>>,
+    closing: watch::Sender<bool>,
+}
+impl WorkerCluster {
+    pub(crate) fn new(
+        cfg: &JobsConfig,
+        limit: usize,
+        wake: Arc<Notify>,
+    ) -> crate::Result<Arc<Self>> {
+        let server = cfg.worker_server.clone().unwrap_or_default();
+        server.validate(
+            cfg.layout
+                .config_path
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("qsuited.toml")),
+        )?;
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).map_err(|e| JobsError::External(e.to_string()))?;
+        let token = secret.iter().fold(String::with_capacity(64), |mut s, b| {
+            use std::fmt::Write;
+            write!(&mut s, "{b:02x}").unwrap();
+            s
+        });
+        Ok(Arc::new(Self {
+            nodes: Mutex::default(),
+            seq: AtomicU64::new(1),
+            limit: AtomicUsize::new(limit),
+            wake,
+            updates: watch::channel(()).0,
+            server,
+            worker: cfg.worker,
+            root: cfg.layout.market_dir(),
+            home: cfg.layout.home_dir.clone(),
+            bin: cfg.qworker_bin.clone(),
+            grace: cfg.shutdown_grace_secs,
+            token,
+            local_addr: Mutex::default(),
+            remote_addr: Mutex::default(),
+            child: Default::default(),
+            closing: watch::channel(false).0,
+        }))
+    }
+    fn next_id(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+    pub(crate) fn changed(&self) {
+        self.updates.send_replace(());
+        self.wake.notify_one()
+    }
+    fn local_limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire)
+    }
+    pub(crate) fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Release);
+        if limit == 0 {
+            self.drain_local()
+        }
+        self.changed()
+    }
+    fn drain_local(&self) {
+        for n in self
+            .nodes
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter(|n| !n.remote() && n.active())
+        {
+            n.drain(self.grace)
+        }
+    }
+    fn remote_capacity(nodes: &BTreeMap<u64, Node>) -> usize {
+        nodes
+            .values()
+            .filter(|w| w.remote() && w.active())
+            .fold(0usize, |total, n| {
+                total.saturating_add((n.hello.compute_threads / 4).max(1))
+            })
+    }
+    pub(crate) fn capacity(&self) -> usize {
+        self.local_limit()
+            .saturating_add(Self::remote_capacity(&self.nodes.lock().unwrap()))
+    }
+    pub(crate) fn snapshot(&self) -> ClusterStatusSnapshot {
+        let nodes = self.nodes.lock().unwrap();
+        let workers = nodes
+            .iter()
+            .map(|(&id, n)| WorkerNodeSnapshot {
+                worker_id: id,
+                hello: n.hello.clone(),
+                peer_addr: n.peer,
+                connected_at: n.connected_at,
+                state: n.state,
+                active_batches: n.pending.len(),
+                telemetry: n.telemetry.clone(),
+                active_jobs: n.pending.values().map(|p| p.job).collect(),
+            })
+            .collect();
+        let remote_capacity = Self::remote_capacity(&nodes);
+        let local_max_concurrent_jobs = self.local_limit();
+        ClusterStatusSnapshot {
+            workers,
+            remote_capacity,
+            local_max_concurrent_jobs,
+            cluster_max_concurrent_jobs: local_max_concurrent_jobs.saturating_add(remote_capacity),
+            worker_server_addr: *self.remote_addr.lock().unwrap(),
+        }
+    }
+    pub(crate) async fn shutdown(&self) {
+        let limit = self.limit.swap(0, Ordering::AcqRel);
+        self.drain_local();
+        let mut child = self.child.lock().await;
+        if timeout(Duration::from_secs(self.grace), child.join_next())
+            .await
+            .is_err()
+        {
+            child.shutdown().await;
+        }
+        self.closing.send_replace(true);
+        self.nodes.lock().unwrap().clear();
+        self.limit.store(limit, Ordering::Release);
+        *self.remote_addr.lock().unwrap() = None;
+        self.changed()
+    }
+    fn spawn(&self) -> Result<Child, LlmError> {
+        let addr = self
+            .local_addr
+            .lock()
+            .unwrap()
+            .ok_or_else(|| LlmError::Config("local worker listener unavailable".into()))?;
+        let path = self.home.join(".local-qworker.toml");
+        #[derive(Serialize)]
+        struct LocalConfig<'a> {
+            node: LocalNode<'a>,
+            market: LocalMarket<'a>,
+            worker: WorkerConfig,
+        }
+        #[derive(Serialize)]
+        struct LocalNode<'a> {
+            master: SocketAddr,
+            auth_token: &'a str,
+            kind: &'static str,
+        }
+        #[derive(Serialize)]
+        struct LocalMarket<'a> {
+            dir: &'a std::path::Path,
+        }
+        let settings = toml::to_string(&LocalConfig {
+            node: LocalNode {
+                master: addr,
+                auth_token: &self.token,
+                kind: "local",
+            },
+            market: LocalMarket { dir: &self.root },
+            worker: self.worker,
+        })
+        .map_err(|_| LlmError::Config("invalid local worker configuration".into()))?;
+        qsuite_storage::fs::atomic_write_str(&path, &settings).map_err(std::io::Error::other)?;
+        let mut cmd = Command::new(&self.bin);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        configure_allocator(&mut cmd, |key| std::env::var_os(key).is_some());
+        Ok(cmd
+            .arg("--config")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?)
+    }
+    async fn ensure_local(&self) -> Result<(), LlmError> {
+        let mut updates = self.updates.subscribe();
+        let mut child = self.child.lock().await;
+        if self.local_limit() == 0 || self.nodes.lock().unwrap().values().any(Node::active) {
+            return Ok(());
+        }
+        let _ = child.try_join_next();
+        let started = child.is_empty();
+        if started {
+            let mut process = self.spawn()?;
+            child.spawn(async move { process.wait().await });
+        }
+        let registration = async {
+            loop {
+                if self.local_limit() == 0 || self.nodes.lock().unwrap().values().any(Node::active)
+                {
+                    return Ok(());
+                }
+                tokio::select! {
+                    Some(status) = child.join_next() => {
+                        let status = status.map_err(std::io::Error::other)??;
+                        if started && !status.success() {
+                            return Err(LlmError::Config(format!("local worker exited: {status}")));
+                        }
+                        return Ok(());
+                    }
+                    _ = updates.changed() => {}
+                }
+            }
+        };
+        let wait_secs = if started { 30 } else { self.grace.max(30) };
+        let result = timeout(Duration::from_secs(wait_secs), registration).await;
+        match result {
+            Ok(r) => r,
+            Err(_) => {
+                child.shutdown().await;
+                Err(LlmError::Http("local worker registration timeout".into()))
+            }
+        }
+    }
+}
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator(cmd: &mut Command, mut defined: impl FnMut(&str) -> bool) {
+    for (key, value) in [
+        ("MALLOC_MMAP_THRESHOLD_", "1048576"),
+        ("MALLOC_ARENA_MAX", "4"),
+        ("MALLOC_TRIM_THRESHOLD_", "131072"),
+    ] {
+        if !defined(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn allocator_settings_only_fill_worker_defaults() {
+    let mut cmd = Command::new("qworker");
+    configure_allocator(&mut cmd, |key| key == "MALLOC_ARENA_MAX");
+    let vars = cmd
+        .as_std()
+        .get_envs()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(vars.len(), 2);
+    assert_eq!(
+        vars[std::ffi::OsStr::new("MALLOC_MMAP_THRESHOLD_")],
+        Some(std::ffi::OsStr::new("1048576"))
+    );
+    assert!(!vars.contains_key(std::ffi::OsStr::new("MALLOC_ARENA_MAX")));
+}
