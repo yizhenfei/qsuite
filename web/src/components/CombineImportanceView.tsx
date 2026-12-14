@@ -1,0 +1,127 @@
+import { useCallback, useState } from 'react';
+import type { ReactNode } from 'react';
+import { api } from '../api/client';
+import type { LgbmFactorSpec } from '../api/types';
+import { Empty, ErrorText, Pagination, useQuery } from './ui';
+import { loadFactors, toggleId } from './combine';
+import type { CombineViewProps } from './combine';
+import FactorDrawer, { factorName, metric, percent } from './FactorDrawer';
+
+type Feature = LgbmFactorSpec['feature_importance'][number];
+const stability = (row: Feature) => row.total_folds && row.active_folds != null ? row.active_folds / row.total_folds : null;
+const filters: [string, (row: Feature) => boolean][] = [
+  ['全部入模特征', () => true],
+  ['核心主力 (≥2%)', (r) => r.gain_share >= 0.02],
+  ['常规贡献', (r) => r.gain_share >= 0.005 && r.gain_share < 0.02],
+  ['尾部低贡献 (<0.5%)', (r) => r.gain_share < 0.005],
+  ['低跨折稳定 (<50%折)', (r) => (stability(r) ?? 1) < 0.5],
+];
+
+function ImportanceTable({ spec, modelId, modelSelector, ir, canCombine, onCreate, inspect }: Pick<CombineViewProps, 'canCombine' | 'onCreate'> & {
+  spec: LgbmFactorSpec; modelId: number; modelSelector: ReactNode; ir: Map<number, number | null | undefined>; inspect: (id: number) => void;
+}) {
+  const snapshot = new Map(spec.input_factors.map((f) => [f.expr_hash, f.id]));
+  const rows = spec.feature_importance.map((r) => {
+    const id = r.factor_id ?? snapshot.get(r.expr_hash);
+    return { ...r, id, ir: id == null ? null : ir.get(id) };
+  });
+  const maxGain = Math.max(0.0001, ...rows.map((r) => r.gain_share));
+  const allInputIds = rows.flatMap((r) => r.id ?? []);
+  const [selectedIds, select] = useState(() => new Set(allInputIds));
+  const [filter, setFilter] = useState(0);
+  const [search, setSearch] = useState('');
+  const [sort, setSort] = useState('gain_share');
+  const [page, setPage] = useState(0);
+  const score = (r: typeof rows[number]) => {
+    if (sort === 'stability') return stability(r) ?? -1;
+    if (sort === 'ir') return r.ir ?? -Infinity;
+    return sort === 'split_share' ? r.split_share : r.gain_share;
+  };
+  const visible = rows.filter((r) => filters[filter][1](r)
+    && `#${r.id ?? ''} ${r.name}`.toLowerCase().includes(search.trim().toLowerCase())).sort((a, b) => score(b) - score(a));
+  return <>
+    <div className="surface combine-model-bar toolbar">
+      <div className="toolbar-actions study-tools"><span className="muted nowrap">目标组合模型</span>{modelSelector}</div>
+      {canCombine && <div className="toolbar-actions">
+        <span className="muted">保留 <strong className="mono">{selectedIds.size}</strong> / {rows.length} 项{selectedIds.size < rows.length ? `（已剔除 ${rows.length - selectedIds.size} 项）` : ''}</span>
+        <button className="button primary" disabled={selectedIds.size < 2} onClick={() => onCreate({
+          baseFactorId: modelId, baseFactorFeatureIds: allInputIds, initialFeatureIds: Array.from(selectedIds),
+          initialConfig: spec.combine_config,
+        })}>用所选特征派生任务</button>
+      </div>}
+    </div>
+    <div className="toolbar">
+      <div className="filter-list">{filters.map(([label, fn], i) => <button key={label} aria-pressed={filter === i}
+        className={`filter ${filter === i ? 'selected' : ''}`} onClick={() => { setFilter(i); setPage(0); }}>
+        {label}<span className="mono muted">{rows.filter(fn).length}</span>
+      </button>)}</div>
+      {canCombine && <div className="toolbar-actions">
+        <button className="button" onClick={() => select(new Set(rows.flatMap((r) =>
+          r.id != null && selectedIds.has(r.id) && r.gain_share >= 0.005 ? [r.id] : [])))}>一键剔除尾部 (&lt;0.5%)</button>
+        <button className="button" onClick={() => select(new Set(allInputIds))}>重置全选</button>
+      </div>}
+    </div>
+    <div className="surface factor-filters combine-filters">
+      <input type="search" aria-label="搜索入模特征" placeholder="搜索 ID 或公式因子名称" value={search}
+        onChange={(e) => { setSearch(e.target.value); setPage(0); }} />
+      <select aria-label="特征排序" value={sort} onChange={(e) => { setSort(e.target.value); setPage(0); }}>
+        <option value="gain_share">按 Gain 贡献占比降序</option><option value="split_share">按 Split 分裂次数占比降序</option>
+        <option value="stability">按跨折有效率降序</option><option value="ir">按单因子 IR 降序</option>
+      </select>
+    </div>
+    <div className="surface table-scroll">
+      <table className="data-table factor-table compact">
+        <thead><tr>{canCombine && <th />}<th>ID</th><th>入模公式因子</th><th>跨折平均 Gain 占比</th>
+          <th className="numeric">Split 占比</th><th className="numeric">跨折有效折数</th><th className="numeric">单因子 IR</th></tr></thead>
+        <tbody>{visible.slice(page * 20, page * 20 + 20).map((r) => {
+          const id = r.id;
+          return <tr key={r.expr_hash}>
+            {canCombine && <td><input type="checkbox" disabled={id == null} aria-label={`保留 ${r.name}`}
+              checked={id != null && selectedIds.has(id)} onChange={() => id != null && select(toggleId(selectedIds, id))} /></td>}
+            <td className="numeric mono muted">{id != null ? `#${id}` : '—'}</td>
+            <td className="factor-name">{id == null ? r.name :
+              <button className="text-button mono" onClick={() => inspect(id)}>{r.name}</button>}</td>
+            <td><div className="combine-gain mono"><span className={`factor-bar ${r.gain_share < 0.005 ? 'amber' : 'blue'}`}>
+              <span style={{ width: `${Math.min(100, (r.gain_share / maxGain) * 100)}%` }} /></span>{percent(r.gain_share)}</div></td>
+            <td className="numeric mono">{percent(r.split_share)}</td>
+            <td className="numeric mono">{stability(r) == null ? '—' : `${r.active_folds} / ${r.total_folds} 折`}</td>
+            <td className="numeric mono">{metric(r.ir)}</td>
+          </tr>;
+        })}</tbody>
+      </table>
+      {!visible.length && <Empty>暂无匹配的入模特征</Empty>}
+    </div>
+    <Pagination page={page} hasNext={(page + 1) * 20 < visible.length} onChange={setPage} />
+  </>;
+}
+
+export default function CombineImportanceView({ study, targetModelId, notify, onMutated, ...props }:
+  CombineViewProps & { targetModelId?: number }) {
+  const models = useQuery(useCallback((signal: AbortSignal) => loadFactors(study.id, 'lgbm', signal), [study.id]));
+  const formulas = useQuery(useCallback(async (signal: AbortSignal) =>
+    new Map((await loadFactors(study.id, 'expr', signal)).map((r) => [r.factor.id, r.eval?.ir])), [study.id]));
+  const [choice, setChoice] = useState(targetModelId);
+  const [opened, setOpened] = useState<number>();
+  const list = models.data ?? [];
+  const modelId = (list.find((r) => r.factor.id === choice) ?? list.find((r) => r.factor.status === 'accepted') ?? list[0])?.factor.id;
+  const detail = useQuery(useCallback((signal: AbortSignal) =>
+    api.factor(modelId!, signal, study.id), [modelId, study.id]), { enabled: modelId != null });
+  const spec = detail.data?.lgbm_spec;
+  const selector = <select className="combine-model mono" aria-label="目标组合模型" value={modelId}
+    onChange={(e) => setChoice(Number(e.target.value))}>
+    {list.map(({ factor: f, eval: ev }) => <option key={f.id} value={f.id}>
+      #{f.id} {factorName(f.name)}（入模 {f.parent_ids.length} 项{ev?.ir != null ? `，IR ${metric(ev.ir)}` : ''}）
+    </option>)}
+  </select>;
+  return <section className="view combine-view" aria-label="特征重要性">
+    <ErrorText message={models.error} retry={models.retry} />
+    <ErrorText message={formulas.error} retry={formulas.retry} />
+    <ErrorText message={detail.error} retry={detail.retry} />
+    {models.loading ? <Empty>正在加载模型…</Empty> : !list.length ? <section className="surface"><Empty>暂无组合模型，请先在「合成任务」提交训练</Empty></section>
+      : modelId != null && (spec ? <ImportanceTable key={modelId} spec={spec} modelId={modelId} modelSelector={selector}
+          inspect={setOpened} ir={formulas.data ?? new Map()} {...props} />
+        : <section className="surface"><Empty>{detail.loading ? '正在加载特征…' : '暂无特征重要性数据'}</Empty></section>)}
+    {opened != null && <FactorDrawer studyId={study.id} canEditStatus={false} id={opened} notify={notify}
+      onNavigate={setOpened} onClose={() => setOpened(undefined)} onUpdated={() => { formulas.retry(); models.retry(); onMutated(); }} />}
+  </section>;
+}

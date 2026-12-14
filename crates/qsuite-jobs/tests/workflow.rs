@@ -502,6 +502,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 9, "research_studies"),
                 ("factor", 10, "factor_curation"),
                 ("factor", 11, "study_seed_runs"),
+                ("factor", 12, "study_combine_runs"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -1610,6 +1611,157 @@ if Path("codex_cli").exists() and Path("openai_compat").exists() and not Path("r
         terminal(&manager, id).await;
     }
     stop_scheduler(stop, task).await;
+}
+
+#[tokio::test]
+async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backoff() {
+    use qsuite_factor_store::*;
+    use tokio::net::UnixListener;
+    let (dir, cfg) = fixture("");
+    let signal = UnixListener::bind(dir.path().join("signal")).unwrap();
+    fs::write(&cfg.qworker_bin, r#"#!/usr/bin/env python3
+import json, os, socket, sys
+from pathlib import Path
+os.chdir(Path(__file__).parent)
+def signal():
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.connect("signal")
+def finish(code, **fields):
+    print(json.dumps(dict(event="task_finished", task_id=task, exit_code=code, interrupted=False, **fields)), flush=True)
+for line in sys.stdin:
+    cmd = json.loads(line)
+    kind = cmd["cmd"]
+    if kind == "drain":
+        break
+    task = cmd["task_id"]
+    with open("attempts", "a") as out:
+        print(kind, cmd.get("run_id", "-"), file=out)
+    if kind == "cancel_task":
+        assert task == active
+        finish(0)
+    elif kind == "run_study_segment_lgbm_eval":
+        assert cmd["segment_seq"] == 1
+        finish(1, error="evaluation failed")
+    elif cmd["run_id"] == 3:
+        active = task
+        signal()
+    elif cmd["run_id"] == 1 and not Path("crash").exists():
+        Path("crash").touch()
+        sys.exit(3)
+    elif cmd["run_id"] == 1:
+        finish(1, error="insufficient history", error_kind="internal")
+        signal()
+    else:
+        finish(1, error="reserved name", error_kind="conflict")
+"#).unwrap();
+    let store = FactorStore::new(cfg.layout.db_path());
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "fifo",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            set_default: true,
+            segments: &[StudySegmentInput {
+                name: "training".into(),
+                start_date: "2024-01-01".into(),
+                end_date: None,
+            }],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+        })
+        .unwrap();
+    for expr in ["open", "close"] {
+        store
+            .create_factor(CreateFactorInput {
+                name: None,
+                description: None,
+                expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            })
+            .unwrap();
+    }
+    Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+    for id in 1..=3 {
+        let mut input = CreateStudyCombineRunInput::default();
+        input.combine_config.label_horizon = id;
+        let run = store.create_study_combine_run(None, &input).unwrap();
+        assert_eq!(run.id, id as i64);
+    }
+    store
+        .record_combine_run_failure(3, "previous crash", false)
+        .unwrap();
+    seed_study(&store, "other");
+    let manager = JobManager::new(cfg).unwrap();
+    assert!(matches!(
+        manager.get_study_combine_run("other".into(), 3).await,
+        Err(JobsError::NotFound("study combine run"))
+    ));
+    let (stop, task) = scheduler(&manager);
+    timeout(JOB_TIMEOUT, signal.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    manager.enqueue_post_advance_lgbm_eval(study.id, 1);
+    let cancelled = manager
+        .cancel_study_combine_run("fifo".into(), 3)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, StudyCombineRunStatus::Cancelled);
+    timeout(JOB_TIMEOUT, signal.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut input = CreateStudyCombineRunInput::default();
+    input.combine_config.label_horizon = 4;
+    let failed = timeout(
+        JOB_TIMEOUT,
+        manager.start_study_combine("fifo".into(), input, true),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(failed.status, StudyCombineRunStatus::Failed);
+    assert_eq!(failed.consecutive_failures, 1);
+    stop_scheduler(stop, task).await;
+    let first = store.get_study_combine_run(1).unwrap();
+    assert_eq!(first.run.status, StudyCombineRunStatus::Failed);
+    assert_eq!(first.run.consecutive_failures, 2);
+    assert!(
+        first
+            .log_text
+            .contains("qworker exited before task_finished")
+    );
+    assert_eq!(
+        first.run.error_message.as_deref(),
+        Some("insufficient history")
+    );
+    let second = store.get_study_combine_run(2).unwrap();
+    assert_eq!(second.run.consecutive_failures, 1);
+    assert_eq!(second.log_text, "reserved name\n");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("attempts")).unwrap(),
+        "run_study_combine 3\ncancel_task -\nrun_study_segment_lgbm_eval -\nrun_study_combine 1\nrun_study_combine 2\nrun_study_combine 1\nrun_study_combine 4\n"
+    );
 }
 
 fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {

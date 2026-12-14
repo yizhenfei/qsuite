@@ -5,7 +5,7 @@ mod preprocess;
 pub use config::{CombineConfig, FeaturePreprocess, LabelMode, WindowMode};
 pub use engine::{
     compute_factor_signals, predict_combo_signals, predict_on_view, run_combine,
-    run_combine_with_library, select_fold_index,
+    run_combine_with_hooks, run_combine_with_library, run_combine_with_runtime, select_fold_index,
 };
 
 use qsuite_core::TradeDate;
@@ -17,6 +17,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CombineError {
+    #[error("combination training cancelled")]
+    Cancelled,
     #[error("invalid combination configuration: {0}")]
     InvalidConfig(String),
     #[error("insufficient history: need {required} observation days, found {available}")]
@@ -29,6 +31,13 @@ pub enum CombineError {
     Lgbm(#[from] LgbmError),
     #[error("combination data error: {0}")]
     Data(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CombineFoldProgress {
+    pub done_folds: usize,
+    pub total_folds: usize,
+    pub fold: FoldSummary,
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +110,10 @@ pub struct FeatureImportanceRow {
     pub gain_share: f64,
     pub split: f64,
     pub split_share: f64,
+    #[serde(default)]
+    pub active_folds: usize,
+    #[serde(default)]
+    pub total_folds: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

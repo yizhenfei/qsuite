@@ -3,7 +3,7 @@ import type { StudySubview } from '../routes';
 
 export const phases: { kind: PhaseKind; label: string; views: [StudySubview, string][] }[] = [
   { kind: 'factor_mining', label: '因子挖掘', views: [['mining-jobs', '挖掘任务'], ['mining-seeds', '种子导入'], ['mining-factors', '公式因子']] },
-  { kind: 'factor_combine', label: '因子合成', views: [['combine-models', '组合模型'], ['combine-importance', '特征重要性']] },
+  { kind: 'factor_combine', label: '因子合成', views: [['combine-jobs', '合成任务'], ['combine-models', '组合模型'], ['combine-importance', '特征重要性']] },
   { kind: 'strategy_backtest', label: '策略回测', views: [['backtest-runs', '回测记录'], ['backtest-compare', '回测对比']] },
   { kind: 'holdout_audit', label: '样本外验收', views: [['audit', '样本外验收']] },
 ];

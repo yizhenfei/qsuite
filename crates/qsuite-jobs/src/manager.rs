@@ -34,6 +34,8 @@ use tokio::{
 
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
+mod combine_runs;
+pub use combine_runs::CombineRunListFilter;
 mod curation;
 mod seed_runs;
 mod supervisor;
@@ -59,6 +61,13 @@ struct Inner {
     store: Store,
     scheduler: tokio::sync::Mutex<()>,
     supervisor: Mutex<Option<WorkerSupervisor>>,
+    active_combine_task: Mutex<Option<(i64, u64)>>,
+    local_combine_task: Mutex<Option<(i64, Arc<std::sync::atomic::AtomicBool>)>>,
+    pending_segment_evals: Mutex<std::collections::VecDeque<(i64, i32)>>,
+    combine_runner: tokio::sync::Mutex<()>,
+    combine_wake: Arc<Notify>,
+    combine_retry_wakeup: Arc<Notify>,
+    combine_changed: Notify,
     active_seed_tasks: Mutex<HashMap<i64, u64>>,
     seed_runner: tokio::sync::Mutex<()>,
     seed_wake: Arc<Notify>,
@@ -165,6 +174,7 @@ struct WaveExit {
     code: i32,
     interrupted: bool,
     error_kind: Option<String>,
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -281,6 +291,13 @@ impl JobManager {
                 store,
                 scheduler: tokio::sync::Mutex::new(()),
                 supervisor: Mutex::default(),
+                active_combine_task: Default::default(),
+                local_combine_task: Default::default(),
+                pending_segment_evals: Default::default(),
+                combine_runner: Default::default(),
+                combine_wake: Default::default(),
+                combine_retry_wakeup: Default::default(),
+                combine_changed: Notify::new(),
                 active_seed_tasks: Mutex::default(),
                 seed_runner: Default::default(),
                 seed_wake: Default::default(),
@@ -763,11 +780,15 @@ impl JobManager {
         *self.inner.supervisor.lock().unwrap() = Some(supervisor.clone());
         let registration = SupervisorRegistration(&self.inner);
         self.inner.seed_wake.notify_one();
+        self.inner.combine_wake.notify_one();
         self.inner.seed_shutdown.send_replace(false);
-        let mut seeds = JoinSet::new();
+        let mut study_tasks = JoinSet::new();
         let manager = self.clone();
         let seed_shutdown = shutdown.clone();
-        seeds.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
+        study_tasks.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
+        let manager = self.clone();
+        let combine_shutdown = shutdown.clone();
+        study_tasks.spawn(async move { manager.combine_loop(Some(combine_shutdown)).await });
         let mut tasks = JoinSet::new();
         let result = loop {
             if shutting_down(&shutdown) {
@@ -799,7 +820,7 @@ impl JobManager {
         while let Some(result) = tasks.join_next().await {
             report_task(result);
         }
-        if let Some(result) = seeds.join_next().await {
+        while let Some(result) = study_tasks.join_next().await {
             report_task(result);
         }
         drop(registration);
@@ -1044,7 +1065,7 @@ impl JobManager {
                         }
                     }
                     Some(Event::Finished(exit)) => return failure.map_or(Ok(exit), Err),
-                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true, error_kind:None, stop_reason:None }), Err),
+                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true, error_kind:None, error:None, stop_reason:None }), Err),
                 }
             }
         }.await;

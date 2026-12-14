@@ -7,6 +7,9 @@ import type {
   FactorStatus, LgbmFactorSpec, QuantileSummary, RelatedFactorSummary, UpdateFactor,
 } from '../api/types';
 import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './ui';
+import CombineDiffCard from './CombineDiffCard';
+import { preprocessing, targets, windows } from './combine';
+import { useStudyLabels, universeLabel, neutralizeLabel, execPriceLabel } from './studyLabels';
 import type { Notify } from './ui';
 
 export const factorStatuses = {
@@ -79,7 +82,7 @@ function RelatedFactors({ title, items, navigate, busy }: {
             <span className="muted">#{item.id}</span> {factorName(item.name)}
           </button>
           <FactorKindPill kind={item.kind} /><FactorState status={item.status} />
-          <span className="mono muted">{item.universe ?? '—'} · IR {metric(item.ir)} · Fitness {metric(item.fitness)}</span>
+          <span className="mono muted">{item.universe ? universeLabel(item.universe) : '—'}　IR {metric(item.ir)}　Fitness {metric(item.fitness)}</span>
         </li>)}
       </ul>
     </section>
@@ -163,10 +166,10 @@ function CurationCard({ curation, navigate, busy, setOverride }: {
           {curation.coverage_ratio != null && (
             <span className="muted">
               覆盖率 <span className="mono">{percent(curation.coverage_ratio)}</span>
-              {' · '}同值率 <span className="mono">{percent(curation.max_tie_ratio)}</span>
-              {' · '}日秩自相关 <span className="mono">{metric(curation.rank_autocorr_1d, 3)}</span>
+              {'　'}同值率 <span className="mono">{percent(curation.max_tie_ratio)}</span>
+              {'　'}日秩自相关 <span className="mono">{metric(curation.rank_autocorr_1d, 3)}</span>
               {curation.anchor_max_abs_ic != null && (
-                <>{' · '}锚定最大 |IC| <span className="mono">{metric(curation.anchor_max_abs_ic, 4)}</span></>
+                <>{'　'}锚定最大 |IC| <span className="mono">{metric(curation.anchor_max_abs_ic, 4)}</span></>
               )}
             </span>
           )}
@@ -195,7 +198,7 @@ function Overview({ detail, navigate, busy, setOverride }: {
       )}
       <FactGrid items={[
         ['来源', factor.source_model
-          ? <>{factorSources[factor.source]} · <span className="mono">{factor.source_model}</span></>
+          ? <>{factorSources[factor.source]}　<span className="mono">{factor.source_model}</span></>
           : factorSources[factor.source]],
         ['表达式哈希', <span className="mono">{factor.expr_hash || '—'}</span>],
         ['历史评估数', <span className="mono">{evals.length}</span>],
@@ -245,13 +248,14 @@ function Quantiles({ data }: { data: QuantileSummary | null }) {
           </li>)}
         </ul>
         <p className="muted">首尾年化收益差 <span className="mono">{percent(data.top_bottom_spread_ann)}</span>
-          {' · '}单调性 <span className="mono">{metric(data.monotonicity_corr)}</span></p>
+          {'　'}单调性 <span className="mono">{metric(data.monotonicity_corr)}</span></p>
       </>}
     </section>
   );
 }
 
 function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
+  const labels = useStudyLabels();
   const [selectedId, setSelectedId] = useState<number>();
   const selected = items.find((item) => item.id === selectedId) ?? items[0];
   if (!selected) return <Empty>暂无评估记录</Empty>;
@@ -261,8 +265,8 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
       <div className="factor-eval-options" role="group" aria-label="历史评估">
         {items.map((item) => <button type="button" key={item.id} aria-pressed={item.id === selected.id}
           className={`filter ${item.id === selected.id ? 'selected' : ''}`} onClick={() => setSelectedId(item.id)}>
-          <span className="mono">{item.universe} · IR {metric(item.ir)} · Fitness {metric(item.fitness)}</span>
-          <span className="muted">{dateRange(item.start_date, item.end_date)} · {item.neutralize} / {item.exec_price}</span>
+          <span className="mono">{labels.universe(item.universe)}　IR {metric(item.ir)}　Fitness {metric(item.fitness)}</span>
+          <span className="muted">{dateRange(item.start_date, item.end_date)}　{neutralizeLabel(item.neutralize)} / {execPriceLabel(item.exec_price)}</span>
         </button>)}
       </div>
       <FactGrid items={[
@@ -277,7 +281,7 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
       ]} />
       <dl className="surface factor-config">
         {[
-          ['基准', selected.benchmark], ['中性化', selected.neutralize], ['成交价', selected.exec_price],
+          ['基准', labels.benchmark(selected.benchmark)], ['中性化', neutralizeLabel(selected.neutralize)], ['成交价', execPriceLabel(selected.exec_price)],
           ['衰减', selected.decay], ['截断', percent(selected.truncation)], ['IC 周期', selected.ic_horizon],
           ['平均持仓 / 股票池', `${metric(selected.avg_long_count, 1)} / ${metric(selected.avg_pool_count, 1)}`],
         ].map(([label, value]) => <div key={label}><dt className="muted">{label}</dt><dd className="mono">{value}</dd></div>)}
@@ -305,40 +309,50 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
 
 function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate: (id: number) => void; busy: boolean }) {
   const config = spec.combine_config;
+  const labels = useStudyLabels();
+  const [search, setSearch] = useState('');
+  const inputs = spec.input_factors.filter((f) =>
+    `#${f.id ?? ''} ${f.name} ${f.expr_hash}`.toLowerCase().includes(search.trim().toLowerCase()));
   return (
     <>
+      {spec.combine_diff && <CombineDiffCard diff={spec.combine_diff} />}
       <FactGrid items={[
-        ['训练股票池 / 基准', <><span className="mono">{spec.train_universe} / {spec.train_benchmark}</span>
+        ['训练股票池 / 基准', <><span className="mono">{labels.universe(spec.train_universe)} / {labels.benchmark(spec.train_benchmark)}</span>
           <span className="muted">至少上市 {spec.train_min_list_days} 天</span></>],
         ['训练区间', <span className="mono">{dateRange(spec.train_start_date, spec.train_end_date)}</span>],
-        ['OOS 预测单元格', <span className="mono">{countLabel.format(spec.oos_predicted_cells)}</span>],
-        ['窗口与标签配置', <>
-          <span>{config.window_mode === 'rolling' ? '滚动窗口' : '扩展窗口'} · 训练 {config.train_window} 天 / 验证 {config.valid_window} 天</span>
-          <span>每 {config.retrain_every} 天重训 · 隔离 {config.embargo_days ?? config.label_horizon + 1} 天</span>
-          <span className="mono">{config.label_mode} · {config.label_horizon} 天 · {config.preprocess}</span>
+        ['样本外预测单元格', <span className="mono">{countLabel.format(spec.oos_predicted_cells)}</span>],
+        [windows[config.window_mode], <>
+          <span>训练 {config.train_window} 天，验证 {config.valid_window} 天</span>
+          <span>每 {config.retrain_every} 天重训，隔离 {config.embargo_days ?? config.label_horizon + 1} 天</span>
+          <span>预测收益周期（交易日） {config.label_horizon}</span>
+          <span>预测目标 {targets[config.label_mode]}</span>
+          <span>特征预处理 {preprocessing[config.preprocess]}</span>
         </>],
       ]} />
       <section className="surface factor-card">
         <h3>特征重要性</h3>
         {!spec.feature_importance.length && <p className="muted">暂无特征重要性数据</p>}
         <ul className="factor-bars factor-importance">
-          {spec.feature_importance.map((row) => <li key={row.expr_hash}>
-            <span className="mono" title={row.name}>{row.name}</span>
-            <FactorBar share={row.gain_share ?? 0} tone="blue" />
-            <span className="mono numeric">{percent(row.gain_share)}</span>
-            <span className="mono muted numeric">Split {metric(row.split, 0)}</span>
-          </li>)}
+          {(() => {
+            const maxGain = Math.max(0.0001, ...spec.feature_importance.map((r) => r.gain_share ?? 0));
+            return spec.feature_importance.slice(0, 15).map((row) => <li key={row.expr_hash}>
+              <span className="mono" title={row.name}>{row.name}</span>
+              <FactorBar share={(row.gain_share ?? 0) / maxGain} tone="blue" />
+              <span className="mono numeric">{percent(row.gain_share)}</span>
+              <span className="mono muted numeric">分裂 {metric(row.split, 0)}</span>
+            </li>);
+          })()}
         </ul>
       </section>
       <section className="surface">
-        <div className="panel-heading bordered"><h3 className="strong">Walk-Forward Fold</h3></div>
+        <div className="panel-heading bordered"><h3 className="strong">逐折训练记录</h3></div>
         {spec.folds.length ? <div className="table-scroll">
-          <table className="data-table compact" aria-label="Walk-Forward Fold">
+          <table className="data-table compact" aria-label="逐折训练记录">
             <thead><tr>
-              <th scope="col" className="numeric">Fold #</th><th scope="col">训练期</th>
+              <th scope="col" className="numeric">折序号</th><th scope="col">训练期</th>
               <th scope="col">验证期</th><th scope="col">预测期</th>
               <th scope="col" className="numeric" title="训练 / 验证 / 预测">样本数</th>
-              <th scope="col" className="numeric">Best Iter</th><th scope="col" className="numeric">Valid Loss</th>
+              <th scope="col" className="numeric">早停轮次</th><th scope="col" className="numeric">验证集误差</th>
             </tr></thead>
             <tbody>{spec.folds.map((fold) => <tr key={fold.fold_index} className="mono">
               <td className="numeric">{fold.fold_index}</td>
@@ -349,13 +363,15 @@ function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate:
               <td className="numeric">{metric(fold.best_valid_loss, 6)}</td>
             </tr>)}</tbody>
           </table>
-        </div> : <Empty>暂无 Fold 记录</Empty>}
+        </div> : <Empty>暂无逐折训练记录</Empty>}
       </section>
       <section className="surface factor-card">
         <h3>输入因子快照</h3>
-        {!spec.input_factors.length && <p className="muted">暂无输入因子</p>}
+        {spec.input_factors.length > 10 && <input type="search" aria-label="搜索输入因子快照" placeholder="搜索 ID、名称或哈希值"
+          value={search} onChange={(e) => setSearch(e.target.value)} />}
+        {!inputs.length && <p className="muted">暂无匹配的输入因子</p>}
         <ul className="factor-related">
-          {spec.input_factors.map((input) => {
+          {inputs.map((input) => {
             const { id } = input;
             return <li key={input.expr_hash} className="mono">
               {id != null ? <button type="button" className="text-button" disabled={busy} onClick={() => navigate(id)}>
@@ -415,7 +431,11 @@ function MetadataForm({ canEditStatus, factor, busy, error, save, cancel }: {
   );
 }
 
-export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClose, onNavigate, onUpdated }: {
+export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClose, onNavigate, onUpdated,
+  initialTab, onDeriveCombine, onOpenImportance }: {
+  initialTab?: 'overview' | 'evals' | 'lgbm';
+  onDeriveCombine?: (detail: FactorFullDetail) => void;
+  onOpenImportance?: (factorId: number) => void;
   studyId: number;
   canEditStatus: boolean;
   id: number;
@@ -426,7 +446,7 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
 }) {
   const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal, studyId), [id, studyId]);
   const detail = useQuery(readFactor);
-  const [tab, setTab] = useState<'overview' | 'evals' | 'lgbm'>('overview');
+  const [requestedTab, setTab] = useState(initialTab);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
@@ -434,6 +454,8 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
   const data = detail.data;
   const factor = data?.factor;
   const spec = factor?.kind === 'lgbm' ? data?.lgbm_spec : null;
+
+  const tab = requestedTab === 'lgbm' && !spec ? 'overview' : requestedTab ?? (spec ? 'lgbm' : 'overview');
 
   function toggleEditor(open: boolean) {
     setEditing(open);
@@ -444,7 +466,7 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
   function navigate(nextId: number) {
     if (nextId === id || busy) return;
     toggleEditor(false);
-    setTab('overview');
+    setTab(undefined);
     onNavigate(nextId);
   }
 
@@ -498,11 +520,15 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
       {factor?.description && <span className="factor-description muted">{factor.description}</span>}
     </>}>
       <div className="drawer-body factor-drawer" key={id}>
-        <ErrorText message={detail.error && `因子详情 · ${detail.error}`} retry={detail.retry} />
+        <ErrorText message={detail.error && `因子详情　${detail.error}`} retry={detail.retry} />
         {detail.loading && <Empty>正在加载因子…</Empty>}
         {data && <>
           <div className="toolbar factor-actions">
             <div className="row-buttons">
+              {spec && onDeriveCombine && <button className="button primary" disabled={busy || editing}
+                onClick={() => onDeriveCombine(data)}>以此派生任务</button>}
+              {spec && onOpenImportance && <button className="button" disabled={busy || editing}
+                onClick={() => onOpenImportance(id)}>查看特征重要性 →</button>}
               {canEditStatus && <>
                 <span title={!data.evals.length ? '至少完成一次评估后才能采纳' : undefined}>
                   <button type="button" className="button success" disabled={busy || editing || data.factor.status === 'accepted' || !data.evals.length}
@@ -529,7 +555,7 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
             <div className="drawer-tabs" role="group" aria-label="因子详情">
               <button type="button" aria-pressed={tab === 'overview'} onClick={() => setTab('overview')}>概览与源码</button>
               <button type="button" aria-pressed={tab === 'evals'} onClick={() => setTab('evals')}>评估明细 ({data.evals.length})</button>
-              {spec && <button type="button" aria-pressed={tab === 'lgbm'} onClick={() => setTab('lgbm')}>LGBM 合成</button>}
+              {spec && <button type="button" aria-pressed={tab === 'lgbm'} onClick={() => setTab('lgbm')}>因子合成</button>}
             </div>
           </div>
           {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy} setOverride={(v) => void saveOverride(v)} />}

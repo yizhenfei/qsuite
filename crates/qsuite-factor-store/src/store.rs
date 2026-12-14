@@ -91,6 +91,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "study_seed_runs",
         sql: include_str!("schema_v11.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 12,
+        name: "study_combine_runs",
+        sql: include_str!("schema_v12.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

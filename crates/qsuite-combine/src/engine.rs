@@ -1,5 +1,7 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
+use crate::CombineFoldProgress;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use qsuite_core::{RiskStatus, SecurityId, TradeDate};
@@ -210,6 +212,7 @@ fn normalize_importance(rows: &mut [FeatureImportanceRow], fold_count: usize) {
         if total_split > 0.0 {
             row.split_share = row.split / total_split;
         }
+        row.total_folds = fold_count;
         row.gain /= n;
         row.split /= n;
     }
@@ -232,7 +235,65 @@ pub fn run_combine_with_library(
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
 ) -> Result<CombineReport, CombineError> {
+    run_combine_with_hooks(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        None,
+        None,
+    )
+}
+
+pub fn run_combine_with_hooks(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    stop: Option<&AtomicBool>,
+    on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
+) -> Result<CombineReport, CombineError> {
+    run_combine_with_runtime(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        None,
+        || stop.is_some_and(|s| s.load(Ordering::Acquire)),
+        on_fold,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_combine_with_runtime(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool,
+    mut on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
+) -> Result<CombineReport, CombineError> {
+    let check_stop = || {
+        if stopped() {
+            Err(CombineError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_stop()?;
     combine_config.validate()?;
+    let mut params = combine_config.lgbm.clone();
+    if params.num_threads == 0
+        && let Some(threads) = compute_threads
+    {
+        params.num_threads = i32::try_from(threads)
+            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    }
     if inputs.len() < 2 {
         return Err(CombineError::InvalidConfig(
             "at least two input factors are required".into(),
@@ -276,6 +337,7 @@ pub fn run_combine_with_library(
     let mut factors = Vec::with_capacity(inputs.len());
     let mut feature_importance = Vec::with_capacity(inputs.len());
     for (feature, (input, checked)) in inputs.iter().zip(checked).enumerate() {
+        check_stop()?;
         let output = evaluate_on_panel_from(&checked, panel, ctx.mask(), feature_start_idx)?;
         grid.set_feature(feature, &output.values, combine_config.preprocess);
         factors.push(CombineFactorMeta {
@@ -292,6 +354,8 @@ pub fn run_combine_with_library(
             gain_share: 0.0,
             split: 0.0,
             split_share: 0.0,
+            active_folds: 0,
+            total_folds: 0,
         });
     }
 
@@ -308,7 +372,10 @@ pub fn run_combine_with_library(
     let mut folds = Vec::new();
     let mut fold_models = Vec::new();
     let library = LgbmLibrary::load(library_path)?;
-    for (fold_index, fold) in schedule(oos_start..oos_end, combine_config).enumerate() {
+    let scheduled: Vec<_> = schedule(oos_start..oos_end, combine_config).collect();
+    let total_folds = scheduled.len();
+    for (fold_index, fold) in scheduled.into_iter().enumerate() {
+        check_stop()?;
         let (train_x, train_y) =
             grid.dataset(fold.train.clone(), &labels, fold_index, "training")?;
         let valid = fold
@@ -322,7 +389,7 @@ pub fn run_combine_with_library(
             &train_y,
             valid.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice())),
             grid.features,
-            &combine_config.lgbm,
+            &params,
         )?;
         let pred_cells: Vec<_> = grid
             .cells(fold.pred.clone())
@@ -335,12 +402,14 @@ pub fn run_combine_with_library(
             grid.features,
             summary.best_iteration,
         )?;
+        check_stop()?;
         for (&cell, prediction) in pred_cells.iter().zip(predictions) {
             oos_signal[cell - oos_offset] = prediction;
         }
         let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
         let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
         for ((row, gain), split) in feature_importance.iter_mut().zip(gain).zip(split) {
+            row.active_folds += usize::from(gain > 0.0);
             row.gain += gain;
             row.split += split;
         }
@@ -353,7 +422,7 @@ pub fn run_combine_with_library(
             best_iteration: summary.best_iteration,
             model_str: booster.save_model_to_string(summary.best_iteration)?,
         });
-        folds.push(FoldSummary {
+        let fold_summary = FoldSummary {
             fold_index,
             train_start: dates[fold.train.start],
             train_end: dates[fold.train.end - 1],
@@ -367,10 +436,19 @@ pub fn run_combine_with_library(
             iterations_run: summary.iterations_run,
             best_iteration: summary.best_iteration,
             best_valid_loss: summary.best_valid_loss,
-        });
+        };
+        if let Some(callback) = on_fold.as_mut() {
+            callback(CombineFoldProgress {
+                done_folds: fold_index + 1,
+                total_folds,
+                fold: fold_summary.clone(),
+            });
+        }
+        folds.push(fold_summary);
     }
     normalize_importance(&mut feature_importance, folds.len());
     let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
+    check_stop()?;
     let eval = ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, total_warmup, eval_config)?;
     Ok(CombineReport {
         combo_hash,

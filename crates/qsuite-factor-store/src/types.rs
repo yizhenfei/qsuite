@@ -393,6 +393,10 @@ pub struct LgbmInputFactorSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LgbmFactorSpec {
+    #[serde(default)]
+    pub base_factor_id: Option<i64>,
+    #[serde(default)]
+    pub combine_diff: Option<CombineDiff>,
     pub train_universe: String,
     pub train_benchmark: String,
     pub train_min_list_days: i32,
@@ -407,6 +411,7 @@ pub struct LgbmFactorSpec {
 }
 
 pub struct CreateLgbmFactorInput<'a> {
+    pub base_factor_id: Option<i64>,
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
     pub parent_ids: &'a [i64],
@@ -698,4 +703,83 @@ impl StudyRecord {
         self.status == StudyStatus::Active
             && self.phase_segment_seq(kind) == Some(self.current_segment_seq)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombineFactorRef {
+    pub id: i64,
+    pub name: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombineParamChange {
+    pub field: String,
+    pub label: String,
+    pub before: String,
+    pub after: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombineDiff {
+    pub base_factor_id: i64,
+    pub base_factor_name: Option<String>,
+    pub base_feature_count: usize,
+    pub current_feature_count: usize,
+    pub added_factors: Vec<CombineFactorRef>,
+    pub removed_factors: Vec<CombineFactorRef>,
+    pub param_changes: Vec<CombineParamChange>,
+}
+controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"running",Completed=>"completed",Cancelled=>"cancelled",Failed=>"failed");
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateStudyCombineRunInput {
+    pub target_name: Option<String>,
+    pub description: Option<String>,
+    pub base_factor_id: Option<i64>,
+    pub input_factor_ids: Option<Vec<i64>>,
+    pub combine_config: CombineConfig,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudyCombineRunRecord {
+    pub id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub status: StudyCombineRunStatus,
+    pub target_name: Option<String>,
+    pub description: Option<String>,
+    pub base_factor_id: Option<i64>,
+    pub input_factor_ids: Vec<i64>,
+    pub combine_config: CombineConfig,
+    pub combine_diff: Option<CombineDiff>,
+    pub done_folds: usize,
+    pub total_folds: usize,
+    pub result_factor_id: Option<i64>,
+    pub result_factor_name: Option<String>,
+    pub error_message: Option<String>,
+    pub consecutive_failures: usize,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudyCombineRunDetail {
+    #[serde(flatten)]
+    pub run: StudyCombineRunRecord,
+    pub log_text: String,
+}
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum StudyCombineExecutionOutcome {
+    Completed(StudyCombineRunDetail),
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleFactorBenchmark {
+    pub factor_id: i64,
+    pub name: Option<String>,
+    pub segment_seq: i32,
+    pub ir: Option<f64>,
+    pub fitness: Option<f64>,
+    pub rank_ic_ir: Option<f64>,
+    pub ann_excess_return: f64,
 }

@@ -72,7 +72,7 @@ impl Message {
         let mut value: Value = serde_json::from_str(line).ok()?;
         match value.get("event")?.as_str()? {
             "worker_ready" => Some(Self::WorkerReady),
-            "study_seed_completed" => Some(Self::TaskProgress {
+            "study_seed_completed" | "study_combine_completed" => Some(Self::TaskProgress {
                 task_id: value.get("task_id")?.as_u64()?,
                 progress: value,
             }),
@@ -179,14 +179,15 @@ impl Process {
                     self.retiring = true;
                 }
                 if let Some(route) = self.routes.remove(&task_id) {
-                    if let Some(line) = error {
-                        let _ = route.tx.send(Event::Log(line));
+                    if let Some(line) = &error {
+                        let _ = route.tx.send(Event::Log(line.clone()));
                     }
                     let _ = route.tx.send(Event::Finished(WaveExit {
                         code: exit_code,
                         interrupted,
                         stop_reason,
                         error_kind,
+                        error,
                     }));
                 }
                 return;
@@ -330,6 +331,7 @@ async fn supervise(
                     interrupted: true,
                     stop_reason: None,
                     error_kind: None,
+                    error: None,
                 }));
             }
         }

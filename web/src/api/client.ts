@@ -1,4 +1,5 @@
 import type {
+  CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
   FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
@@ -82,6 +83,16 @@ export const api = {
   updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
   setDefaultStudy: (id: number) => write<StudyDetail>(`/studies/${id}/set-default`, 'POST'),
   advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
+  studyCombineRuns: (studyId: number, params: { status?: CombineRunListFilter; limit?: number } = {}, signal?: AbortSignal) =>
+    request<StudyCombineRunRecord[]>(`/studies/${studyId}/combine-runs${queryString(params)}`, { signal }),
+  startStudyCombine: (studyId: number, input: CreateStudyCombineRunInput) =>
+    write<StudyCombineRunRecord>(`/studies/${studyId}/combine-runs`, 'POST', input),
+  studyCombineRun: (studyId: number, runId: number, signal?: AbortSignal) =>
+    request<StudyCombineRunDetail>(`/studies/${studyId}/combine-runs/${runId}`, { signal }),
+  cancelStudyCombineRun: (studyId: number, runId: number) =>
+    write<StudyCombineRunRecord>(`/studies/${studyId}/combine-runs/${runId}/cancel`, 'POST'),
+  singleFactorBenchmark: (studyId: number, segmentSeq?: number, signal?: AbortSignal) =>
+    request<SingleFactorBenchmark | null>(`/studies/${studyId}/single-factor-benchmark${queryString({ segment_seq: segmentSeq })}`, { signal }),
   seedStudy: (id: number, input?: StudySeedInput) => write<StudySeedRunRecord>(`/studies/${id}/seed`, 'POST', input ?? {}),
   studySeedRuns: (id: number, signal?: AbortSignal) => request<StudySeedRunRecord[]>(`/studies/${id}/seed-runs`, { signal }),
   cancelStudySeedRun: (studyId: number, runId: number) => write<StudySeedRunRecord>(`/studies/${studyId}/seed-runs/${runId}/cancel`, 'POST'),

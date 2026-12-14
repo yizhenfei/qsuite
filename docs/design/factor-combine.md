@@ -146,6 +146,7 @@
    ```sql
    CREATE TABLE factor_lgbm_specs (
        factor_id               INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
+       base_factor_id          INTEGER REFERENCES factors(id), -- 派生来源组合模型 ID（Migration v12 新增）
        train_universe          TEXT NOT NULL,
        train_benchmark         TEXT NOT NULL,
        train_min_list_days     INTEGER NOT NULL,
@@ -155,10 +156,13 @@
        input_factors_json      TEXT NOT NULL, -- 输入因子元数据与完整 expr_toml 快照
        model_artifacts_json    TEXT NOT NULL, -- 每折 fold_index, pred_start, pred_end, best_iteration, model_path, sha256
        folds_json              TEXT NOT NULL, -- 每折训练/验证/预测样本数与早停 loss 摘要
-       feature_importance_json TEXT NOT NULL, -- 跨折平均 gain / split 重要性排名
+       feature_importance_json TEXT NOT NULL, -- 跨折平均 gain / split / active_folds 重要性排名
        oos_predicted_cells     INTEGER NOT NULL
    );
    ```
+4. **课题级后台合成任务表 `study_combine_runs`（Migration `v12`）**：
+   - 承载 Web 控制台提交的异步单模型训练任务（`1 个合成任务 = 训练 1 个组合模型`），记录 `study_id`、`segment_seq`、`status`（`queued` / `running` / `completed` / `cancelled` / `failed`）、目标模型 `name` / `description`、派生来源 `base_factor_id`、输入因子 ID 集合 `input_factor_ids_json`、`combine_config_json`、折训练进度（`done_folds` / `total_folds`）、训练日志 `log_text`、产出组合模型 `result_factor_id` 及错误信息；
+   - 由 `qsuited` → `qworker` 按 FIFO 串行每次执行 1 个合成任务（`num_threads` 对齐 `compute_threads`，直接共享 `SharedDataEngine` 已驻留内存的 `FieldBlock`），杜绝多模型并发展开全市场特征矩阵导致内存峰值失控。
 
 ## 5. `qfactor` 命令行接口规范
 

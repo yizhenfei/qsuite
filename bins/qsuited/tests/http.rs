@@ -259,10 +259,392 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
     (parent.id, child.id)
 }
 
-fn curation_market(manager: &JobManager) {
+fn combine_study(manager: &JobManager, name: &str) -> i64 {
+    use qsuite_factor_store::*;
+    let store = FactorStore::new(manager.layout().db_path());
+    let study = store
+        .create_study(CreateStudyInput {
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            set_default: false,
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-11".into(),
+                    end_date: Some("2024-01-17".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2024-01-18".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+        })
+        .unwrap();
+    if study.is_default {
+        factor_library(manager);
+        Connection::open(store.path()).unwrap().execute_batch(
+            "UPDATE factor_evals SET data_latest_date='2024-01-17',start_date='2024-01-11',end_date='2024-01-17'"
+        ).unwrap();
+    } else {
+        for expr in ["close", "high"] {
+            store
+                .create_factor_in_study(
+                    study.id,
+                    CreateFactorInput {
+                        name: None,
+                        description: None,
+                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                        parents: &[],
+                        source: FactorSource::Manual,
+                        source_model: None,
+                    },
+                )
+                .unwrap();
+        }
+    }
+    Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+    study.id
+}
+
+fn combine_body(train_window: usize) -> Value {
+    let mut input = qsuite_factor_store::CreateStudyCombineRunInput::default();
+    input.combine_config.train_window = train_window;
+    input.combine_config.valid_window = 0;
+    input.combine_config.label_horizon = 1;
+    input.combine_config.retrain_every = 3;
+    input.combine_config.lgbm.num_boost_round = 3;
+    input.combine_config.lgbm.num_threads = 1;
+    json!(input)
+}
+
+#[tokio::test]
+async fn combine_http_filters_reservations_and_active_cancellation() {
+    let (dir, manager, router) = fixture(Some(
+        r#"
+import json, os, socket, sqlite3, sys
+from pathlib import Path
+os.chdir(Path(__file__).parent)
+for line in sys.stdin:
+    cmd = json.loads(line)
+    kind = cmd["cmd"]
+    if kind == "drain":
+        break
+    if kind == "run_study_segment_lgbm_eval":
+        assert cmd["segment_seq"] == 2
+        print(json.dumps(dict(event="task_finished", task_id=cmd["task_id"], exit_code=0, interrupted=False)), flush=True)
+    elif kind == "run_study_combine":
+        active = cmd["task_id"]
+        with sqlite3.connect("home/db/qsuite.db") as db:
+            db.execute("UPDATE study_combine_runs SET status='running',log_text='started' WHERE id=?", (cmd["run_id"],))
+    else:
+        assert kind == "cancel_task" and cmd["task_id"] == active
+        print(json.dumps(dict(event="task_finished", task_id=active, exit_code=0, interrupted=True, stop_reason="cancelled")), flush=True)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.connect("signal")
+"#,
+    ));
+    let signal = tokio::net::UnixListener::bind(dir.path().join("signal")).unwrap();
+    let study = combine_study(&manager, "queue");
+    let other = combine_study(&manager, "other");
+    let url = format!("/api/studies/{study}/combine-runs");
+    let store = FactorStore::new(manager.layout().db_path());
+    let active = store
+        .create_study_combine_run(Some("queue"), &Default::default())
+        .unwrap()
+        .id;
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move { manager.run_scheduler(rx).await });
+    let signalled = || timeout(Duration::from_secs(10), signal.accept());
+    signalled().await.unwrap().unwrap();
+    let queued = api(
+        &router,
+        Method::POST,
+        &url,
+        Some(combine_body(4)),
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = queued["id"].as_i64().unwrap();
+    assert_eq!(queued["status"], "queued");
+    api(
+        &router,
+        Method::POST,
+        &url,
+        Some(combine_body(4)),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    for (status, expected) in [("running", active), ("queued", id)] {
+        let runs = get(&router, &format!("{url}?status={status}")).await;
+        assert_eq!(runs.as_array().unwrap().len(), 1);
+        assert_eq!(runs[0]["id"], expected);
+    }
+    assert_eq!(
+        get(&router, &format!("{url}/{active}")).await["log_text"],
+        "started"
+    );
+    api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{other}/combine-runs/{active}"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{other}/combine-runs/{active}/cancel"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let warnings = get(&router, &format!("/api/studies/{study}")).await;
+    assert!(
+        warnings["advance_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "active_combine_runs")
+    );
+    for run in [id, active] {
+        let cancelled = api(
+            &router,
+            Method::POST,
+            &format!("{url}/{run}/cancel"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(cancelled["status"], "cancelled");
+    }
+    signalled().await.unwrap().unwrap();
+    let ended = get(&router, &format!("{url}?status=ended&limit=1")).await;
+    assert_eq!(ended.as_array().unwrap().len(), 1);
+    assert_eq!(ended[0]["id"], id);
+    assert_eq!(
+        get(&router, &format!("{url}?status=cancelled"))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    api(
+        &router,
+        Method::POST,
+        &url,
+        Some(combine_body(4)),
+        StatusCode::CREATED,
+    )
+    .await;
+    signalled().await.unwrap().unwrap();
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/studies/{study}"),
+        Some(json!({"status":"voided"})),
+        StatusCode::OK,
+    )
+    .await;
+    signalled().await.unwrap().unwrap();
+    assert_eq!(
+        get(&router, &format!("{url}?status=cancelled"))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let other_url = format!("/api/studies/{other}");
+    let run = api(
+        &router,
+        Method::POST,
+        &format!("{other_url}/combine-runs"),
+        Some(combine_body(4)),
+        StatusCode::CREATED,
+    )
+    .await;
+    signalled().await.unwrap().unwrap();
+    api(
+        &router,
+        Method::POST,
+        &format!("{other_url}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    signalled().await.unwrap().unwrap();
+    signalled().await.unwrap().unwrap();
+    assert_eq!(
+        get(&router, &format!("{other_url}/combine-runs/{}", run["id"])).await["status"],
+        "cancelled"
+    );
+    tx.send_replace(true);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
+    let (_dir, manager, router) = fixture(None);
+    curation_market(&manager, 25);
+    let study = combine_study(&manager, "combo");
+    let url = format!("/api/studies/{study}");
+    let benchmark = format!("{url}/single-factor-benchmark");
+    let best = get(&router, &benchmark).await;
+    assert_eq!(best["name"], "parent_factor");
+    assert_eq!(best["ir"], 1.25);
+    api(
+        &router,
+        Method::GET,
+        &format!("{benchmark}?segment_seq=2"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let warnings = get(&router, &url).await;
+    assert!(
+        warnings["advance_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "no_accepted_combine_models")
+    );
+    let runs = format!("{url}/combine-runs");
+    let mut models = Vec::new();
+    for window in [4, 5] {
+        let run = timeout(
+            Duration::from_secs(20),
+            api(
+                &router,
+                Method::POST,
+                &format!("{runs}?wait=true"),
+                Some(combine_body(window)),
+                StatusCode::OK,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run["status"], "completed", "{run}");
+        let detail = get(&router, &format!("{runs}/{}", run["id"])).await;
+        assert!(detail["log_text"].as_str().unwrap().contains("Fold 1/"));
+        assert_eq!(detail["done_folds"], detail["total_folds"]);
+        let model = run["result_factor_id"].as_i64().unwrap();
+        models.push(model);
+        api(
+            &router,
+            Method::PUT,
+            &format!("/api/factors/{model}?study_id={study}"),
+            Some(json!({"status":"accepted"})),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    api(
+        &router,
+        Method::POST,
+        &runs,
+        Some(combine_body(4)),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let page = get(&router, &format!("/api/factors?study_id={study}&kind=lgbm")).await;
+    assert_eq!(
+        page["status_counts"],
+        json!({"total":2,"accepted":2,"evaluated":0,"draft":0,"rejected":0})
+    );
+    let completed = get(&router, &format!("{runs}?status=completed")).await;
+    assert_eq!(completed.as_array().unwrap().len(), 2);
+    assert_eq!(
+        completed,
+        get(&router, &format!("{runs}?status=ended")).await
+    );
+    let warnings = get(&router, &url).await;
+    assert!(
+        warnings["advance_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "multiple_accepted_combine_models")
+    );
+    let other = combine_study(&manager, "short");
+    let advanced = api(
+        &router,
+        Method::POST,
+        &format!("{url}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(advanced["study"]["current_segment_seq"], 2);
+    assert!(get(&router, &benchmark).await.is_null());
+    assert_eq!(
+        get(&router, &format!("{benchmark}?segment_seq=1")).await,
+        best
+    );
+
+    let other_runs = format!("/api/studies/{other}/combine-runs");
+    let failed = timeout(
+        Duration::from_secs(20),
+        api(
+            &router,
+            Method::POST,
+            &format!("{other_runs}?wait=true"),
+            Some(combine_body(240)),
+            StatusCode::OK,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["consecutive_failures"], 1);
+    assert!(
+        failed["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("insufficient history")
+    );
+    assert_eq!(
+        get(&router, &format!("{other_runs}?status=failed")).await,
+        json!([failed])
+    );
+    let db = Connection::open(manager.layout().db_path()).unwrap();
+    for model in models {
+        let count:i64 = db.query_row("SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",[study,model],|row|row.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+fn curation_market(manager: &JobManager, days: u8) {
     use qsuite_core::*;
     let market = qsuite_store::DataStore::new(manager.layout().market_dir());
-    let dates: Vec<_> = (1..=12)
+    let dates: Vec<_> = (1..=days)
         .map(|d| TradeDate::from_ymd(2024, 1, d).unwrap())
         .collect();
     market
@@ -405,7 +787,7 @@ async fn curation_and_seed_http() {
         StatusCode::CONFLICT,
     )
     .await;
-    curation_market(&manager);
+    curation_market(&manager, 12);
     let run = api(
         &router,
         Method::POST,
@@ -511,9 +893,11 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
         assert_eq!(ids, expected, "{query}");
         assert_eq!(page["total"], expected.len());
         assert_eq!(page["universes"], json!(["stocks"]));
+        let count = usize::from(query != "kind=lgbm");
         assert_eq!(
             page["status_counts"],
-            json!({"total": 2, "draft": 1, "evaluated": 1, "accepted": 0, "rejected": 0})
+            json!({"total": 2 * count, "draft": count, "evaluated": count, "accepted": 0, "rejected": 0}),
+            "{query}"
         );
     }
     let default_page = get(&router, "/api/factors?limit=1").await;

@@ -1523,32 +1523,8 @@ impl FactorStore {
         if !execution.phase(&db, Phase::Selecting)? {
             return Ok(Interrupted);
         }
-        let seg = study
-            .segment(seq)
-            .ok_or_else(|| invalid("missing mining segment"))?;
-        let dates = calendar(data)?;
-        if dates.len() < 3 {
-            return Err(invalid("seeding requires three trading days"));
-        }
-        let latest = *dates.last().unwrap();
-        let end = seg
-            .end_date
-            .clone()
-            .map(parse_stored)
-            .transpose()?
-            .unwrap_or(latest);
-        let mut cfg = EvalConfig::new(dates[1].max(parse_stored(seg.start_date.clone())?));
-        cfg.end = Some(end.min(latest));
-        cfg.universe = parse_stored(study.universe.clone())?;
-        cfg.benchmark = Some(parse_stored(study.benchmark.clone())?);
-        cfg.min_list_days = study.min_list_days;
-        cfg.neutralize = Some(if study.neutralize == "none" {
-            NeutralizeMode::None
-        } else {
-            parse_stored(study.neutralize.clone())?
-        });
-        cfg.exec_price = parse_stored(study.exec_price.clone())?;
-        let seeds = seed_candidates(&db, &study, end.min(latest), &execution)?;
+        let cfg = segment_config(&study, seq, data)?;
+        let seeds = seed_candidates(&db, &study, cfg.end.unwrap(), &execution)?;
         if execution.should_stop(&db)? {
             return Ok(Interrupted);
         }
@@ -1664,4 +1640,37 @@ impl FactorStore {
         tx.commit()?;
         Ok(Completed(saved))
     }
+}
+
+pub(super) fn segment_config(
+    study: &StudyRecord,
+    seq: i32,
+    data: &mut DataEngine,
+) -> Result<EvalConfig> {
+    let seg = study
+        .segment(seq)
+        .ok_or_else(|| invalid("missing study segment"))?;
+    let dates = calendar(data)?;
+    if dates.len() < 3 {
+        return Err(invalid("evaluation requires three trading days"));
+    }
+    let latest = *dates.last().unwrap();
+    let end = seg
+        .end_date
+        .clone()
+        .map(parse_stored)
+        .transpose()?
+        .unwrap_or(latest);
+    let mut cfg = EvalConfig::new(dates[1].max(parse_stored(seg.start_date.clone())?));
+    cfg.end = Some(end.min(latest));
+    cfg.universe = parse_stored(study.universe.clone())?;
+    cfg.benchmark = Some(parse_stored(study.benchmark.clone())?);
+    cfg.min_list_days = study.min_list_days;
+    cfg.neutralize = Some(if study.neutralize == "none" {
+        NeutralizeMode::None
+    } else {
+        parse_stored(study.neutralize.clone())?
+    });
+    cfg.exec_price = parse_stored(study.exec_price.clone())?;
+    Ok(cfg)
 }

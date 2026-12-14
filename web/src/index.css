@@ -652,3 +652,40 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .seed-progress-fill.red { background: var(--red); }
 .seed-resume-tag { margin-left: 6px; font-size: 11px; color: var(--amber); }
 .seed-error-note { max-width: 240px; font-size: 12px; margin-top: 2px; }
+
+.combine-contract {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 20px;
+  padding: 10px 14px;
+  border-radius: 6px;
+  background: var(--raised);
+  overflow-wrap: anywhere;
+}
+.combine-contract dd { margin-top: 3px; }
+.dialog-wide:has(.combine-form) { width: min(860px, calc(100vw - 24px)); }
+.combine-form .dialog-body { min-width: 0; min-height: 0; }
+.combine-form .dialog-body > * { flex: none; min-width: 0; }
+.combine-form .toolbar, .combine-diff .toolbar { padding-inline: 0; }
+.combine-form .study-tools :is(input:not([type='checkbox']), select) { margin-top: 0; }
+.combine-form .mode-switch { max-width: 100%; flex-wrap: wrap; }
+.combine-form .mode-switch button { flex: auto; }
+.combine-advanced { border-top: 1px solid var(--border); padding-top: 12px; text-align: left; }
+.combine-diff { display: grid; gap: 6px; border-left: 3px solid var(--blue); overflow-wrap: anywhere; }
+.combine-log { max-height: 55vh; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.combine-view { grid-template-columns: minmax(0, 1fr); }
+.combine-view .filter-list, .factor-actions .row-buttons { flex-wrap: wrap; max-width: 100%; }
+.combine-view .toolbar-actions { min-width: 0; }
+.combine-view .combine-filters { grid-template-columns: minmax(0, 1fr) minmax(160px, 220px); }
+.combine-model-bar { padding: 10px 14px; }
+.combine-model-bar select { max-width: min(420px, 100%); }
+.combine-view .seed-progress-cell { min-width: 112px; }
+.combine-view .factor-table .factor-name { max-width: 240px; }
+.combine-gain { display: grid; grid-template-columns: minmax(68px, 1fr) 8ch; gap: 10px; align-items: center; text-align: right; }
+@media (max-width: 600px) {
+  .combine-view .combine-filters, .combine-form .field-grid.two { grid-template-columns: minmax(0, 1fr); }
+  .combine-form .field-grid.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .combine-form .field-grid label { display: flex; flex-direction: column; justify-content: end; min-width: 0; }
+}

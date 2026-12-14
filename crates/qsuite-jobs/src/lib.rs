@@ -9,8 +9,8 @@ pub use mining_defaults::MiningDefaults;
 pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};
 pub use manager::{
-    JobManager, LogChunk, ProviderKeyStatus, ServiceStatus, SiteSettings, SiteSettingsValues,
-    UpdateSiteSettingsInput,
+    CombineRunListFilter, JobManager, LogChunk, ProviderKeyStatus, ServiceStatus, SiteSettings,
+    SiteSettingsValues, UpdateSiteSettingsInput,
 };
 pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,

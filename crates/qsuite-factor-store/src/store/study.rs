@@ -237,7 +237,8 @@ fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM study_factors WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM mining_runs WHERE study_id=?1)
-      AND NOT EXISTS(SELECT 1 FROM study_seed_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND evaluated_count>0)))",
+      AND NOT EXISTS(SELECT 1 FROM study_seed_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND evaluated_count>0)))
+      AND NOT EXISTS(SELECT 1 FROM study_combine_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND done_folds>0)))",
         [s.id],
         |r| r.get(0),
     )?)
@@ -395,6 +396,28 @@ impl FactorStore {
                 message: format!("当前已采纳公式因子仅 {accepted_expr_count} 个（不足 2 个），推进后无法直接运行 LightGBM 因子合成。"),
             });
         }
+        if study.status == StudyStatus::Active && study.segment(next).is_some() {
+            let n:usize=tx.query_row("SELECT count(*) FROM study_combine_runs WHERE study_id=? AND status IN ('queued','running')",[study.id],|r|r.get(0))?;
+            if n > 0 {
+                advance_warnings.push(AdvanceWarning {
+                    code: "active_combine_runs".into(),
+                    message: format!(
+                        "当前课题仍有 {n} 个运行或排队中的合成任务，确认推进后将自动取消。"
+                    ),
+                });
+            }
+            if study.phase_segment_seq(PhaseKind::FactorCombine) == Some(study.current_segment_seq)
+            {
+                let accepted_lgbm_count:usize=tx.query_row("SELECT count(*) FROM study_factors sf JOIN factors f ON f.id=sf.factor_id WHERE sf.study_id=? AND sf.status='accepted' AND f.kind='lgbm'",[study.id],|r|r.get(0))?;
+                if accepted_lgbm_count == 0 {
+                    advance_warnings.push(AdvanceWarning{code:"no_accepted_combine_models".into(),message:"当前尚未采纳任何组合模型，推进后组合准入名单将转为只读，且不会自动触发后置样本段的组合推理评测。".into()});
+                } else if accepted_lgbm_count > 1
+                    && study.phase_segment_seq(PhaseKind::HoldoutAudit) == Some(next)
+                {
+                    advance_warnings.push(AdvanceWarning{code:"multiple_accepted_combine_models".into(),message:format!("当前共采纳了 {accepted_lgbm_count} 个组合模型，推进至样本外留出段后将同步对其执行样本外推理评测，请注意控制多重检验自由度。")});
+                }
+            }
+        }
         Ok(StudyDetail {
             study,
             accepted_expr_count,
@@ -411,6 +434,9 @@ impl FactorStore {
         let saved = load_study(&tx, Some(id))?;
         if !saved.is_phase_active(PhaseKind::FactorMining) {
             curation::cancel_study_seeds(&tx, id)?;
+        }
+        if !saved.is_phase_active(PhaseKind::FactorCombine) {
+            lgbm::cancel_runs(&tx, id, None)?;
         }
         tx.commit()?;
         Ok(saved)

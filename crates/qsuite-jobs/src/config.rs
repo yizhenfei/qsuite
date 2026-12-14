@@ -10,6 +10,7 @@ pub struct JobsConfig {
     pub layout: StorageLayout,
     pub storage: StorageSettings,
     pub qworker_bin: PathBuf,
+    pub lightgbm_library_path: Option<PathBuf>,
     pub max_concurrent_jobs: usize,
     pub cancel_grace_secs: u64,
     pub shutdown_grace_secs: u64,
@@ -24,6 +25,7 @@ impl JobsConfig {
         Self {
             layout,
             storage: StorageSettings::default(),
+            lightgbm_library_path: None,
             qworker_bin: std::env::current_exe()
                 .ok()
                 .map(|p| p.with_file_name(format!("qworker{}", std::env::consts::EXE_SUFFIX)))

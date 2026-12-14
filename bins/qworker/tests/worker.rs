@@ -15,6 +15,139 @@ async fn launch(server: &Server) -> Worker {
 }
 
 #[tokio::test]
+async fn combine_and_holdout_ipc_report_progress_interruptions_and_errors() {
+    use qsuite_factor_store::*;
+    let server = Server::new(0).await;
+    let store = FactorStore::new(server.dir.path().join("home/db/qsuite.db"));
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "combine",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            set_default: true,
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-11".into(),
+                    end_date: Some("2024-01-17".into()),
+                },
+                StudySegmentInput {
+                    name: "test".into(),
+                    start_date: "2024-01-18".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+        })
+        .unwrap();
+    for name in ["open", "volume"] {
+        store
+            .create_factor(CreateFactorInput {
+                name: Some(name),
+                description: None,
+                expr_toml: &format!("[steps]\noutput = '{name}'"),
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            })
+            .unwrap();
+    }
+    qsuite_storage::sqlite::open_read_write(store.path(), &Default::default())
+        .unwrap()
+        .execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+    let mut worker = launch(&server).await;
+    let combine =
+        |task_id, run_id| json!({"cmd":"run_study_combine","task_id":task_id,"run_id":run_id});
+    let evaluate = |task_id| json!({"cmd":"run_study_segment_lgbm_eval","task_id":task_id,"study_id":study.id,"segment_seq":2});
+    worker.send(combine(1, 999)).await;
+    let missing = worker.event().await;
+    assert_eq!(missing["exit_code"], 1);
+    assert_eq!(missing["error_kind"], "not_found");
+    worker.send(evaluate(2)).await;
+    let locked = worker.event().await;
+    assert_eq!(locked["exit_code"], 1);
+    assert!(locked["error"].is_string());
+    let mut input = CreateStudyCombineRunInput::default();
+    let short = store.create_study_combine_run(None, &input).unwrap();
+    worker.send(combine(3, short.id)).await;
+    let failure = worker.event().await;
+    assert_eq!(failure["error_kind"], "invalid", "{failure}");
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .contains("insufficient history")
+    );
+    store.cancel_study_combine_run(None, short.id).unwrap();
+    worker.send(combine(4, short.id)).await;
+    let cancelled = worker.event().await;
+    assert_eq!(cancelled["stop_reason"], "cancelled");
+    assert_eq!(cancelled["interrupted"], true);
+
+    input.combine_config.train_window = 4;
+    input.combine_config.valid_window = 0;
+    input.combine_config.retrain_every = 3;
+    input.combine_config.label_horizon = 1;
+    input.combine_config.lgbm.num_boost_round = 3;
+    let run = store.create_study_combine_run(None, &input).unwrap();
+    worker.send(combine(5, run.id)).await;
+    let completed = worker.event().await;
+    assert_eq!(completed["event"], "study_combine_completed", "{completed}");
+    assert_eq!(completed["task_id"], 5);
+    assert_eq!(completed["run"]["id"], run.id);
+    assert_eq!(completed["run"]["status"], "completed");
+    let finished = worker.event().await;
+    assert_eq!(finished["exit_code"], 0);
+    assert_eq!(finished["interrupted"], false);
+    let name = completed["run"]["result_factor_name"].as_str().unwrap();
+    store
+        .update_factor_status(UpdateStatusInput {
+            target: name,
+            new_status: FactorStatus::Accepted,
+            status_note: None,
+            name: None,
+            description: None,
+        })
+        .unwrap();
+    store.advance_study("combine").unwrap();
+    for (task, count) in [(6, 1), (7, 0)] {
+        worker.send(evaluate(task)).await;
+        let progress = worker.event().await;
+        assert_eq!(progress["event"], "task_progress", "{progress}");
+        assert_eq!(progress["task_id"], task);
+        assert_eq!(progress["progress"]["evaluated_count"], count);
+        assert_eq!(worker.event().await["exit_code"], 0);
+    }
+    assert_eq!(
+        store.get_factor_detail(name).unwrap().segment_evals.len(),
+        2
+    );
+    worker.send(json!({"cmd":"drain","grace_secs":1})).await;
+    worker.exit().await;
+}
+
+#[tokio::test]
 async fn scheduler_runs_curation_and_seed_without_llm() {
     use qsuite_factor_store::{CurationRunMode, CurationRunStatus, StudySeedOptions};
     use qsuite_jobs::{JobManager, JobsConfig, JobsError};

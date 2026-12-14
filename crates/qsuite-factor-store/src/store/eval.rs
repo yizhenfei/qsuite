@@ -218,7 +218,7 @@ impl FactorStore {
                     |row| row.get(0),
                 )?
                 .collect::<rusqlite::Result<_>>()?;
-            page.status_counts = status_counts(&tx, study.id)?;
+            page.status_counts = status_counts(&tx, study.id, query.kind)?;
         }
         Ok(page)
     }
@@ -316,7 +316,7 @@ impl FactorStore {
     }
 }
 
-fn check_seq(study: &StudyRecord, seq: i32) -> Result<()> {
+pub(super) fn check_seq(study: &StudyRecord, seq: i32) -> Result<()> {
     if !(1..=study.current_segment_seq).contains(&seq) {
         return Err(FactorStoreError::StudyBoundaryViolation(format!(
             "segment {seq} is locked (current_segment_seq = {})",
@@ -368,15 +368,19 @@ pub(super) fn like_pattern(keyword: &str) -> Option<String> {
     Some(pattern)
 }
 
-fn status_counts(conn: &Connection, study_id: i64) -> Result<FactorStatusCounts> {
+fn status_counts(
+    conn: &Connection,
+    study_id: i64,
+    kind: Option<FactorKind>,
+) -> Result<FactorStatusCounts> {
     let mut counts = FactorStatusCounts::default();
     let mut stmt = conn.prepare(
-        "SELECT status, count(*)
-             FROM study_factors
-             WHERE study_id=?
-             GROUP BY status",
+        "SELECT sf.status, count(*)
+             FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+             WHERE sf.study_id=?1 AND (?2 IS NULL OR f.kind=?2)
+             GROUP BY sf.status",
     )?;
-    let mut rows = stmt.query([study_id])?;
+    let mut rows = stmt.query(params![study_id, kind.map(|k| k.to_string())])?;
     while let Some(row) = rows.next()? {
         let count = row.get::<_, usize>(1)?;
         match parse_stored(row.get(0)?)? {

@@ -3,7 +3,8 @@ use qsuite_core::TradeDate;
 use qsuite_data_engine::SharedDataEngine;
 use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
 use qsuite_factor_store::{
-    CurateOptions, CurationRunMode, FactorStore, FactorStoreError, StudySeedExecutionOutcome,
+    CurateOptions, CurationRunMode, FactorStore, FactorStoreError, StudyCombineExecutionOutcome,
+    StudySeedExecutionOutcome,
 };
 use qsuite_llm::{
     CodexCliClient, LlmError, LlmProvider, MINING_CANDIDATES_JSON_SCHEMA, MineConfig,
@@ -38,6 +39,8 @@ enum Command {
     StartMiningWave(Wave),
     RunCuration(CurationWave),
     RunStudySeed(StudySeedWave),
+    RunStudyCombine(StudyCombineWave),
+    RunStudySegmentLgbmEval(StudySegmentLgbmEvalWave),
     CancelTask { task_id: u64 },
     Drain { grace_secs: u64 },
 }
@@ -53,6 +56,10 @@ fn parse_command(line: &str) -> Result<Command, (Option<u64>, String)> {
         "start_mining_wave" => serde_json::from_value(value).map(Command::StartMiningWave),
         "run_curation" => serde_json::from_value(value).map(Command::RunCuration),
         "run_study_seed" => serde_json::from_value(value).map(Command::RunStudySeed),
+        "run_study_combine" => serde_json::from_value(value).map(Command::RunStudyCombine),
+        "run_study_segment_lgbm_eval" => {
+            serde_json::from_value(value).map(Command::RunStudySegmentLgbmEval)
+        }
         "cancel_task" => value
             .get("task_id")
             .and_then(Value::as_u64)
@@ -95,6 +102,19 @@ struct StudySeedWave {
     run_id: i64,
 }
 
+#[derive(Deserialize)]
+struct StudyCombineWave {
+    task_id: u64,
+    run_id: i64,
+}
+
+#[derive(Deserialize)]
+struct StudySegmentLgbmEvalWave {
+    task_id: u64,
+    study_id: i64,
+    segment_seq: i32,
+}
+
 fn default_protocol() -> String {
     "openai_compat".into()
 }
@@ -123,6 +143,9 @@ struct Worker {
     memory: MiningMemory,
     panel_cache: Arc<DedupPanelCache>,
     db: PathBuf,
+    models_dir: PathBuf,
+    lgbm_library_path: Option<PathBuf>,
+    compute_threads: usize,
     sqlite: SqliteConfig,
     write_lock: Arc<Mutex<()>>,
     out: Mutex<BufWriter<io::Stdout>>,
@@ -137,6 +160,14 @@ struct Control {
 }
 
 impl Control {
+    fn interruption_reason(&self) -> &'static str {
+        if self.stop.load(Ordering::Acquire) || !self.drain.load(Ordering::Acquire) {
+            "cancelled"
+        } else {
+            "drain_requested"
+        }
+    }
+
     fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
         self.seed_stop.store(true, Ordering::Release);
@@ -326,14 +357,7 @@ impl Worker {
                 (None, None)
             }
             Ok(Ok(StudySeedExecutionOutcome::Interrupted)) => {
-                let reason = if control.stop.load(Ordering::Acquire)
-                    || !control.drain.load(Ordering::Acquire)
-                {
-                    "cancelled"
-                } else {
-                    "drain_requested"
-                };
-                (Some(reason), None)
+                (Some(control.interruption_reason()), None)
             }
             Ok(Err(err)) => (None, Some(err.to_string())),
             Err(payload) => (None, Some(panic_message(payload))),
@@ -342,6 +366,69 @@ impl Worker {
             json!({"event":"task_finished","task_id":id,"exit_code":i32::from(error.is_some()),
             "interrupted":stop_reason.is_some(),"stop_reason":stop_reason,"error":error}),
         );
+    }
+
+    fn combine(&self, wave: StudyCombineWave, control: &Control) {
+        let id = wave.task_id;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let store = FactorStore::with_config(&self.db, &self.sqlite);
+            let mut session = self.engine.new_session().into();
+            store.execute_study_combine_run(
+                wave.run_id,
+                &mut session,
+                &self.models_dir,
+                self.lgbm_library_path.as_deref(),
+                Some(self.compute_threads),
+                Some(&control.seed_stop),
+            )
+        }));
+        let (stop_reason, error, kind) = match result {
+            Ok(Ok(StudyCombineExecutionOutcome::Completed(detail))) => {
+                self.emit(json!({"event":"study_combine_completed","task_id":id,"run":detail.run}));
+                (None, None, None)
+            }
+            Ok(Ok(StudyCombineExecutionOutcome::Interrupted)) => {
+                (Some(control.interruption_reason()), None, None)
+            }
+            Ok(Err(err)) => {
+                let message = err.to_string();
+                let kind = match err {
+                    FactorStoreError::Conflict(_) | FactorStoreError::DuplicateName { .. } => {
+                        "conflict"
+                    }
+                    FactorStoreError::NotFound(_) | FactorStoreError::StudyNotFound(_) => {
+                        "not_found"
+                    }
+                    FactorStoreError::InvalidInput(_)
+                    | FactorStoreError::Factor(_)
+                    | FactorStoreError::StudyBoundaryViolation(_) => "invalid",
+                    _ => combine_error_kind(&message),
+                };
+                (None, Some(message), Some(kind))
+            }
+            Err(payload) => {
+                let message = panic_message(payload);
+                let kind = combine_error_kind(&message);
+                (None, Some(message), Some(kind))
+            }
+        };
+        self.emit(json!({"event":"task_finished","task_id":id,"exit_code":i32::from(error.is_some()),
+            "interrupted":stop_reason.is_some(),"stop_reason":stop_reason,"error":error,"error_kind":kind}));
+    }
+
+    fn evaluate_segment(&self, wave: StudySegmentLgbmEvalWave, control: &Control) {
+        self.factor_task(wave.task_id, None, |store| {
+            let mut session = self.engine.new_session().into();
+            let evaluated_count = store.evaluate_accepted_lgbm_on_segment(
+                wave.study_id,
+                wave.segment_seq,
+                &mut session,
+                &self.models_dir,
+                self.lgbm_library_path.as_deref(),
+                Some(&control.seed_stop),
+            )?;
+            Ok(json!({"evaluated_count":evaluated_count}))
+        });
     }
 
     fn execute(self: &Arc<Self>, wave: Wave, control: &Control) {
@@ -377,6 +464,17 @@ impl Worker {
             "event":"task_finished", "task_id":task_id, "exit_code":exit_code,
             "interrupted":interrupted, "stop_reason":stop_reason, "error":error
         }));
+    }
+}
+
+fn combine_error_kind(message: &str) -> &'static str {
+    if message.contains("insufficient history")
+        || message.contains("invalid combination configuration")
+        || message.contains("LightGBM")
+    {
+        "invalid"
+    } else {
+        "internal"
     }
 }
 
@@ -418,6 +516,9 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             config.dedup_panel_cache_mb.saturating_mul(1024 * 1024),
         )),
         db: layout.db_path(),
+        models_dir: layout.models_artifacts_dir(),
+        lgbm_library_path: file.lightgbm.library_path,
+        compute_threads: threads,
         sqlite: SqliteConfig::from(&settings),
         write_lock: Arc::default(),
         out: Mutex::new(BufWriter::new(io::stdout())),
@@ -497,6 +598,11 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             Some(Input::Command(
                 task @ (Command::StartMiningWave(Wave { task_id: id, .. })
                 | Command::RunCuration(CurationWave { task_id: id, .. })
+                | Command::RunStudyCombine(StudyCombineWave { task_id: id, .. })
+                | Command::RunStudySegmentLgbmEval(StudySegmentLgbmEvalWave {
+                    task_id: id,
+                    ..
+                })
                 | Command::RunStudySeed(StudySeedWave { task_id: id, .. })),
             )) => {
                 if active.contains_key(&id) {
@@ -515,6 +621,10 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                         Command::StartMiningWave(wave) => worker.execute(wave, &control),
                         Command::RunCuration(wave) => worker.curate(wave),
                         Command::RunStudySeed(wave) => worker.seed(wave, &control),
+                        Command::RunStudyCombine(wave) => worker.combine(wave, &control),
+                        Command::RunStudySegmentLgbmEval(wave) => {
+                            worker.evaluate_segment(wave, &control)
+                        }
                         _ => unreachable!(),
                     }
                     let _ = tx.send(Input::Done(id));
