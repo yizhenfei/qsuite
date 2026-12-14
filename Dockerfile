@@ -11,26 +11,28 @@ COPY web/ ./
 RUN npm run build
 
 # -----------------------------------------------------------------------------
-# Stage 2: Build LightGBM shared library (lib_lightgbm.so with OpenMP)
+# Stage 2: Fetch & verify official LightGBM shared library (lib_lightgbm.so)
 # -----------------------------------------------------------------------------
-FROM debian:bookworm-slim AS lgbm-builder
+FROM debian:bookworm-slim AS lgbm-fetcher
 ARG LIGHTGBM_VERSION=v4.6.0
+ARG LIGHTGBM_SO_SHA256=237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake git ca-certificates libomp-dev \
-    && rm -rf /var/lib/apt/lists/*
-RUN git clone --recursive --branch "${LIGHTGBM_VERSION}" --depth 1 \
-    https://github.com/microsoft/LightGBM.git /tmp/LightGBM \
-    && cmake -B /tmp/LightGBM/build -S /tmp/LightGBM -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build /tmp/LightGBM/build --target _lightgbm -j"$(nproc)"
+    ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://github.com/lightgbm-org/LightGBM/releases/download/${LIGHTGBM_VERSION}/lib_lightgbm.so" \
+       -o /tmp/lib_lightgbm.so \
+    && echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c - \
+    && chmod 0755 /tmp/lib_lightgbm.so
 
 # -----------------------------------------------------------------------------
 # Stage 3: Build QSuite release binaries with embedded QSUITE_BUILD_ID
 # -----------------------------------------------------------------------------
-FROM rust:1.89-bookworm AS rust-builder
+FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 ARG QSUITE_BUILD_ID=""
 ENV QSUITE_BUILD_ID=${QSUITE_BUILD_ID}
 COPY Cargo.toml Cargo.lock qsuited.toml.example qworker.toml.example ./
+COPY data/ ./data/
 COPY crates/ ./crates/
 COPY bins/ ./bins/
 RUN cargo build --release --locked \
@@ -69,7 +71,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=lgbm-builder /tmp/LightGBM/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
+COPY --from=lgbm-fetcher /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
 RUN ldconfig
 
 # Frequently updated application layer placed last for fast incremental push/pull

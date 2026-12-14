@@ -49,21 +49,27 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         uses: docker/setup-buildx-action@v3
 
-      - name: Build unified QSuite runtime image
+      - name: Compute build SHA
         if: steps.check.outputs.configured == 'true'
         run: |
-          set -euo pipefail
           SHA=$(git rev-parse --short=12 HEAD)
           echo "BUILD_SHA=${SHA}" >> "$GITHUB_ENV"
-          docker buildx build \
-            --platform linux/amd64 \
-            --build-arg "QSUITE_BUILD_ID=${SHA}-linux-x86_64" \
-            --cache-from type=gha \
-            --cache-to type=gha,mode=max \
-            --tag "127.0.0.1:5000/qsuite:${SHA}" \
-            --tag "127.0.0.1:5000/qsuite:latest" \
-            --load \
-            .
+
+      - name: Build unified QSuite runtime image
+        if: steps.check.outputs.configured == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          build-args: |
+            QSUITE_BUILD_ID=${{ env.BUILD_SHA }}-linux-x86_64
+          tags: |
+            127.0.0.1:5000/qsuite:${{ env.BUILD_SHA }}
+            127.0.0.1:5000/qsuite:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Push image via SSH tunnel & rolling-restart master
         if: steps.check.outputs.configured == 'true'
@@ -144,14 +150,7 @@ jobs:
 
           # Prune older tags in private registry (retain latest + current SHA + previous SHA)
           tags_json="$(curl --noproxy '*' -fsS http://127.0.0.1:5000/v2/qsuite/tags/list || echo '{}')"
-          OLD_TAGS="$(python3 -c '
-          import json, sys
-          keep = {"latest", sys.argv[1], sys.argv[2]}
-          tags = json.loads(sys.argv[3]).get("tags") or []
-          for t in tags:
-              if t not in keep:
-                  print(t)
-          ' "${CURRENT_SHA}" "${prev_keep}" "${tags_json}")"
+          OLD_TAGS="$(python3 -c 'import json,sys; keep={"latest",sys.argv[1],sys.argv[2]}; print("\n".join(t for t in (json.loads(sys.argv[3]).get("tags") or []) if t not in keep))' "${CURRENT_SHA}" "${prev_keep}" "${tags_json}")"
 
           for tag in ${OLD_TAGS}; do
             digest="$(curl --noproxy '*' -fsSI \
@@ -163,6 +162,6 @@ jobs:
             fi
           done
 
-          docker exec qsuite-registry bin/registry garbage-collect --delete-untagged /etc/docker/registry/config.yml >/dev/null 2>&1 || true
+          docker exec qsuite-registry /bin/registry garbage-collect --delete-untagged /etc/docker/registry/config.yml >/dev/null 2>&1 || true
           docker image prune -f >/dev/null 2>&1 || true
           REMOTE
