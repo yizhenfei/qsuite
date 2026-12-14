@@ -506,12 +506,74 @@ impl JobManager {
         .await
     }
 
-    fn demand_slots(&self) -> Result<usize> {
+    fn demand_cores(&self) -> Result<usize> {
+        use crate::{BackgroundTaskKind, CurationParams};
+        use qsuite_factor_store::StudySeedRunPhase as Phase;
+
+        const MINING_JOB_CORES: usize = 4;
+        let unit_cores = crate::autoscaler::candidate_cores(&self.inner.cfg.autoscaler).max(16);
+        let batch_limit = unit_cores.max(128);
         let counts = self.store().job_counts()?;
-        let mining = counts[&JobStatus::Queued] + counts[&JobStatus::Running];
-        Ok(mining as usize
-            + usize::from(self.store().active_background_tasks()? > 0)
-            + self.factor_store().list_active_study_seed_runs()?.len())
+        let mining_cores =
+            (counts[&JobStatus::Queued] + counts[&JobStatus::Running]) as usize * MINING_JOB_CORES;
+
+        let mut curation_cores = 0usize;
+        for task in self.store().list_active_background_tasks()? {
+            match task.kind {
+                BackgroundTaskKind::FactorCuration => {
+                    let remaining = task.progress_total.saturating_sub(task.progress_done);
+                    let batch_cap = CurationParams::parse(task.params)
+                        .ok()
+                        .and_then(|p| p.batch_size)
+                        .unwrap_or(128)
+                        .clamp(1, 128);
+                    let task_cores = remaining
+                        .div_ceil(8)
+                        .clamp(unit_cores, batch_cap.max(unit_cores));
+                    curation_cores = curation_cores.saturating_add(task_cores);
+                }
+            }
+        }
+        let factors = self.factor_store();
+        let runs = factors.list_active_study_seed_runs()?;
+        if curation_cores == 0 && runs.is_empty() && self.store().has_running_curation()? {
+            let stats = factors.curation_stats()?;
+            if stats.active_run.is_some() {
+                curation_cores = stats
+                    .pending_factors
+                    .div_ceil(8)
+                    .clamp(unit_cores, batch_limit);
+            }
+        }
+
+        let mut pending = None;
+        let mut seed_cores = 0usize;
+        for run in runs {
+            let remaining = match run.phase {
+                Phase::Deduping => run.quality_passed_count.saturating_sub(run.deduped_count),
+                Phase::Admitting | Phase::Completed | Phase::Cancelled | Phase::Failed => 0,
+                _ if run.candidates_total > 0 => {
+                    run.candidates_total.saturating_sub(run.evaluated_count)
+                }
+                _ => {
+                    let est = factors.estimate_study_seed_candidates(run.study_id)?;
+                    if run.options.auto_curate {
+                        let count = match pending {
+                            Some(count) => count,
+                            None => *pending.insert(factors.curation_stats()?.pending_factors),
+                        };
+                        est.max(count / 2)
+                    } else {
+                        est
+                    }
+                }
+            };
+            seed_cores =
+                seed_cores.saturating_add(remaining.div_ceil(4).clamp(unit_cores, batch_limit));
+        }
+        Ok(mining_cores
+            .saturating_add(curation_cores)
+            .saturating_add(seed_cores))
     }
 
     async fn autoscaler_loop(&self, mut shutdown: watch::Receiver<bool>) {
@@ -527,7 +589,7 @@ impl JobManager {
                     m.inner.autoscaler.reconcile(
                         &m.inner.cfg,
                         &m.inner.cluster,
-                        || m.demand_slots(),
+                        || m.demand_cores(),
                         &stop,
                     )
                 })

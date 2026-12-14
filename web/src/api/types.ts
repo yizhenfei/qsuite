@@ -492,7 +492,7 @@ export interface AutoscalerSnapshot {
   defaults: AutoscalerRuntimeSettings;
   provider: AutoscalerProviderInfo | null;
   desired_instances: number;
-  active_demand_slots: number;
+  demand_cores: number;
   instances: ManagedInstanceView[];
   last_action: string | null;
   last_error: string | null;

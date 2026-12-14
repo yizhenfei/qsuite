@@ -94,6 +94,10 @@ pub struct ComputeKernel {
     pub stash: EphemeralPanelStash,
 }
 impl ComputeKernel {
+    pub fn num_threads(&self) -> usize {
+        self.pool.num_threads()
+    }
+
     pub fn new(
         engine: Arc<SharedDataEngine>,
         pool: Arc<ComputePool>,

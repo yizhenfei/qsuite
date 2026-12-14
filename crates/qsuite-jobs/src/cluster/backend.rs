@@ -20,15 +20,20 @@ impl Drop for InFlight {
     }
 }
 impl WorkerCluster {
+    fn routable<'a>(
+        &self,
+        nodes: &'a BTreeMap<u64, Node>,
+    ) -> impl Iterator<Item = (&'a u64, &'a Node)> {
+        let remote = nodes.values().any(|n| n.active() && n.remote());
+        let enabled = remote || self.local_limit() > 0;
+        nodes
+            .iter()
+            .filter(move |(_, n)| enabled && n.active() && n.remote() == remote)
+    }
+
     fn routes(&self, affinity: Option<u64>, scope: &str) -> Vec<(u64, usize)> {
         let nodes = self.nodes.lock().unwrap();
-        let remote = nodes.values().any(|n| n.active() && n.remote());
-        let mut tier = nodes
-            .iter()
-            .filter(|(_, n)| {
-                n.active() && n.remote() == remote && (remote || self.local_limit() > 0)
-            })
-            .collect::<Vec<_>>();
+        let mut tier = self.routable(&nodes).collect::<Vec<_>>();
         tier.sort_by_key(|(id, n)| {
             std::cmp::Reverse((
                 Some(**id) == affinity,
@@ -325,6 +330,16 @@ impl ClusterComputeBackend {
     }
 }
 impl KernelBackend for ClusterComputeBackend {
+    fn parallel_threads(&self) -> usize {
+        let cluster = &self.dispatch.cluster;
+        let nodes = cluster.nodes.lock().unwrap();
+        cluster
+            .routable(&nodes)
+            .map(|(_, n)| n.hello.compute_threads)
+            .sum::<usize>()
+            .max(1)
+    }
+
     fn execute_request(
         &mut self,
         req: ComputeRequest,

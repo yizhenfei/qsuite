@@ -2,6 +2,10 @@ use crate::*;
 use std::sync::atomic::AtomicBool;
 
 pub trait KernelBackend {
+    fn parallel_threads(&self) -> usize {
+        1
+    }
+
     fn execute_request(
         &mut self,
         req: ComputeRequest,
@@ -9,6 +13,10 @@ pub trait KernelBackend {
     ) -> Result<ComputeResponse, ProtoError>;
 }
 impl KernelBackend for KernelSession<'_> {
+    fn parallel_threads(&self) -> usize {
+        self.pool.num_threads().max(1)
+    }
+
     fn execute_request(
         &mut self,
         req: ComputeRequest,
@@ -18,6 +26,10 @@ impl KernelBackend for KernelSession<'_> {
     }
 }
 impl KernelBackend for ComputeKernel {
+    fn parallel_threads(&self) -> usize {
+        self.num_threads().max(1)
+    }
+
     fn execute_request(
         &mut self,
         req: ComputeRequest,

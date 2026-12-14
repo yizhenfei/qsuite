@@ -711,7 +711,6 @@ struct Winner {
     score: (f64, f64),
     flipped: bool,
 }
-const SEED_CHUNK: usize = 16;
 fn evaluate_seeds(
     execution: &SeedExecution<'_>,
     db: &mut ResearchSession,
@@ -751,7 +750,8 @@ fn evaluate_seeds(
         if execution.interrupted(db)? {
             return Ok(None);
         }
-        let chunk: Vec<_> = seeds.by_ref().take(SEED_CHUNK).collect();
+        let chunk_size = backend.parallel_threads().saturating_mul(2).clamp(16, 128);
+        let chunk: Vec<_> = seeds.by_ref().take(chunk_size).collect();
         let mut jobs = Vec::new();
         let mut cached_scores = Vec::with_capacity(chunk.len());
 
@@ -991,7 +991,8 @@ fn orthogonal(
         if execution.interrupted(db)? {
             return Ok(None);
         }
-        let chunk = winners.by_ref().take(8).collect::<Vec<_>>();
+        let dedup_chunk = backend.parallel_threads().clamp(8, 32);
+        let chunk = winners.by_ref().take(dedup_chunk).collect::<Vec<_>>();
         let warmup_days = chunk
             .iter()
             .map(|w| w.seed.checked.warmup_days)

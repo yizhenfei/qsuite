@@ -55,6 +55,7 @@ impl JobManager {
         let (run, task) = self
             .blocking(move |manager| {
                 let run = manager.store().start_direct_curation(mode)?;
+                manager.inner.autoscaler.wake.notify_one();
                 let id = run.id;
                 let task = tokio::spawn(async move {
                     let _guard = guard;

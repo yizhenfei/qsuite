@@ -93,7 +93,7 @@ pub struct AutoscalerSnapshot {
     pub defaults: AutoscalerRuntimeSettings,
     pub provider: Option<AutoscalerProviderInfo>,
     pub desired_instances: usize,
-    pub active_demand_slots: usize,
+    pub demand_cores: usize,
     pub instances: Vec<ManagedInstanceView>,
     pub last_action: Option<String>,
     pub last_error: Option<String>,
@@ -113,8 +113,12 @@ fn infer_instance_vcpus(instance_type: &str) -> usize {
     }
 }
 
-fn slots(threads: usize) -> usize {
-    (threads / 4).max(1)
+pub(crate) fn candidate_cores(cfg: &AutoscalerConfig) -> usize {
+    cfg.aliyun
+        .as_ref()
+        .and_then(|a| a.instance_types.first())
+        .map_or(16, |ty| infer_instance_vcpus(ty))
+        .max(1)
 }
 
 fn matches_worker(inst: &CloudInstance, worker: &WorkerNodeSnapshot) -> bool {
@@ -187,7 +191,7 @@ impl CloudAutoscaler {
             defaults: AutoscalerRuntimeSettings::resolve(config, &Default::default()),
             provider,
             desired_instances: 0,
-            active_demand_slots: 0,
+            demand_cores: 0,
             instances: vec![],
             last_action: None,
             last_error: None,
@@ -320,15 +324,17 @@ struct Node<'a> {
 }
 
 impl Node<'_> {
-    fn slots(&self) -> usize {
-        slots(self.worker.map_or_else(
-            || {
-                self.inst
-                    .cpu
-                    .max(infer_instance_vcpus(&self.inst.instance_type))
-            },
-            |w| w.hello.compute_threads,
-        ))
+    fn cores(&self) -> usize {
+        self.worker
+            .map_or_else(
+                || {
+                    self.inst
+                        .cpu
+                        .max(infer_instance_vcpus(&self.inst.instance_type))
+                },
+                |w| w.hello.compute_threads,
+            )
+            .max(1)
     }
 
     fn view(&self, state: &State, now: Instant) -> ManagedInstanceView {
@@ -372,21 +378,21 @@ impl Node<'_> {
 
 fn desired_instances(
     settings: &AutoscalerRuntimeSettings,
-    uncovered: usize,
+    uncovered_cores: usize,
     nodes: &[&Node<'_>],
-    candidate_slots: usize,
+    candidate_cores: usize,
 ) -> usize {
-    if !settings.enabled || settings.max_instances == 0 || uncovered == 0 {
+    if !settings.enabled || settings.max_instances == 0 || uncovered_cores == 0 {
         return 0;
     }
-    let mut remaining = uncovered;
+    let mut remaining = uncovered_cores;
     for (index, node) in nodes.iter().enumerate() {
-        remaining = remaining.saturating_sub(node.slots());
+        remaining = remaining.saturating_sub(node.cores());
         if remaining == 0 {
             return (index + 1).min(settings.max_instances);
         }
     }
-    (nodes.len() + remaining.div_ceil(candidate_slots)).min(settings.max_instances)
+    (nodes.len() + remaining.div_ceil(candidate_cores)).min(settings.max_instances)
 }
 
 struct Plan {
@@ -429,7 +435,7 @@ impl State {
         self.draining_ids.retain(|id| ids.contains(id.as_str()));
         self.drain_since.retain(|id, _| ids.contains(id.as_str()));
         self.managed_workers.clear();
-        let mut manual_slots = 0usize;
+        let mut manual_cores = 0usize;
         for worker in workers
             .iter()
             .filter(|w| w.hello.kind == WorkerKind::Remote)
@@ -437,7 +443,7 @@ impl State {
             if instances.iter().any(|i| matches_worker(i, worker)) {
                 self.managed_workers.push(worker.worker_id);
             } else if worker.state == WorkerState::Active {
-                manual_slots = manual_slots.saturating_add(slots(worker.hello.compute_threads));
+                manual_cores = manual_cores.saturating_add(worker.hello.compute_threads.max(1));
             }
         }
         let nodes: Vec<_> = instances
@@ -511,19 +517,14 @@ impl State {
                 self.draining_ids.insert(node.inst.instance_id.clone());
             }
         }
-        let candidate_slots = config
-            .aliyun
-            .as_ref()
-            .and_then(|a| a.instance_types.first())
-            .map_or(4, |ty| slots(infer_instance_vcpus(ty)));
         let desired = desired_instances(
             settings,
-            demand.saturating_sub(manual_slots),
+            demand.saturating_sub(manual_cores),
             &available,
-            candidate_slots,
+            candidate_cores(config),
         );
         self.snapshot.desired_instances = desired;
-        self.snapshot.active_demand_slots = demand;
+        self.snapshot.demand_cores = demand;
         for (index, node) in available.iter().enumerate() {
             let id = &node.inst.instance_id;
             if index < desired || node.worker.is_none_or(|w| w.active_batches > 0) {

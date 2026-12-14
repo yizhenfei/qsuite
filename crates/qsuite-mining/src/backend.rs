@@ -72,13 +72,26 @@ impl LocalComputeBackend {
         Self { kernel }
     }
 }
+impl KernelBackend for LocalComputeBackend {
+    fn parallel_threads(&self) -> usize {
+        self.kernel.parallel_threads()
+    }
+
+    fn execute_request(
+        &mut self,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<ComputeResponse, ProtoError> {
+        self.kernel.execute_request(req, stop)
+    }
+}
 impl ComputeBackend for LocalComputeBackend {
     fn execute(
         &mut self,
         req: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, LlmError> {
-        Ok(self.kernel.execute(req, stop)?)
+        Ok(self.execute_request(req, stop)?)
     }
     fn telemetry(&self) -> WorkerTelemetry {
         self.kernel.telemetry()
@@ -147,6 +160,14 @@ impl ComputeBackend for ShardedComputeBackend {
     }
 }
 impl KernelBackend for ShardedComputeBackend {
+    fn parallel_threads(&self) -> usize {
+        self.workers
+            .iter()
+            .map(|(_, k)| k.parallel_threads())
+            .sum::<usize>()
+            .max(1)
+    }
+
     fn execute_request(
         &mut self,
         req: ComputeRequest,

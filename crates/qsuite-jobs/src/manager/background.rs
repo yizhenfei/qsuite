@@ -348,6 +348,7 @@ impl JobManager {
             task.progress_done + self.factor_store().curation_stats()?.pending_factors;
         let summary = serde_json::from_value(task.summary.clone())?;
         let run_id = self.store().start_background_wave(task.clone())?;
+        self.inner.autoscaler.wake.notify_one();
         Ok(Wave {
             run_id,
             stop,

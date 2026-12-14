@@ -83,7 +83,12 @@ function AutoscalerCard({ notify }: { notify: Notify }) {
     <section className="surface settings-card">
       <div className="panel-heading">
         <h2>弹性云算力</h2>
-        {provider && <span className="muted">{provider.region_id} · {provider.instance_types.join(' / ')}</span>}
+        {provider && (
+          <span className="muted">
+            {provider.region_id} · {provider.instance_types.join(' / ')}
+            {data.demand_cores > 0 ? ` · 当前需求 ${data.demand_cores} 核` : ''}
+          </span>
+        )}
       </div>
       <ErrorText message={query.error} retry={query.retry} />
       {data && !data.configured && (

@@ -1,4 +1,7 @@
 mod common;
+#[path = "common/expressions.rs"]
+mod expressions;
+use expressions::add_expressions;
 
 use axum::{
     Json, Router,
@@ -9,10 +12,10 @@ use axum::{
 use chrono::Utc;
 use common::Server;
 use hmac::{Hmac, Mac};
-use qsuite_factor_store::FactorStore;
+use qsuite_factor_store::{CurationRunMode, FactorStore, StudySeedOptions, StudySeedRunStatus};
 use qsuite_jobs::{
-    AutoscalerSnapshot, CloudBillingKind, JobManager, JobStatus, JobsConfig,
-    UpdateAutoscalerSettingsInput,
+    AutoscalerSnapshot, BackgroundTaskKind, CloudBillingKind, JobManager, JobStatus, JobsConfig,
+    SubmitBackgroundTaskInput, UpdateAutoscalerSettingsInput,
 };
 use qsuite_storage::config::{self, AliyunAutoscalerConfig, AutoscalerConfig, WorkerServerConfig};
 use qsuite_worker_proto::{ws::*, *};
@@ -38,6 +41,9 @@ struct Ecs {
     images: usize,
     fatal: bool,
     disk_retry: bool,
+    spot_available: bool,
+    reconciles: usize,
+    launch_cycles: Vec<usize>,
 }
 type Mock = Arc<Mutex<Ecs>>;
 
@@ -103,6 +109,9 @@ async fn rpc(
             assert_eq!(method, Method::GET);
             assert_eq!(p["PageSize"], "100");
             let page = p["PageNumber"].parse::<usize>().unwrap();
+            if page == 1 {
+                ecs.reconciles += 1;
+            }
             let rows = ecs
                 .instances
                 .values()
@@ -131,6 +140,8 @@ async fn rpc(
             assert_eq!(p["Tag.3.Key"], "qsuite:billing");
             assert_eq!(p["Amount"], "1");
             assert_eq!(p["MinAmount"], "1");
+            let cycle = ecs.reconciles;
+            ecs.launch_cycles.push(cycle);
             ecs.launches.push(p.clone());
             if ecs.fatal {
                 return err("InvalidAccountStatus.NotEnoughBalance");
@@ -138,7 +149,7 @@ async fn rpc(
             if ecs.disk_retry && p["SystemDisk.Category"] == "cloud_essd" {
                 return err("InvalidSystemDiskCategory.NotSupported");
             }
-            if p["SpotStrategy"] == "SpotAsPriceGo" && !ecs.disk_retry {
+            if p["SpotStrategy"] == "SpotAsPriceGo" && !ecs.disk_retry && !ecs.spot_available {
                 assert_eq!(p["Tag.3.Value"], "spot");
                 return err("OperationDenied.NoStock");
             }
@@ -382,7 +393,7 @@ async fn spot_fallback_stepwise_scale_and_idle_drain() {
         s.submit();
     }
     let two = s
-        .wait(|v| v.instances.len() == 2 && v.desired_instances == 2 && v.active_demand_slots == 6)
+        .wait(|v| v.instances.len() == 2 && v.desired_instances == 2 && v.demand_cores == 24)
         .await;
     let second = s.connect(&two.instances[1].name).await;
     s.wait(|v| v.instances.iter().all(|n| n.worker_connected))
@@ -566,7 +577,7 @@ async fn lower_cap_keeps_connected_worker_and_manual_capacity_covers_demand() {
     s.wait(|_| s.manager.cluster_max_concurrent_jobs() == 8)
         .await;
     let id = s.submit();
-    let demand = s.wait(|v| v.active_demand_slots == 1).await;
+    let demand = s.wait(|v| v.demand_cores == 4).await;
     assert_eq!(demand.desired_instances, 0);
     assert!(demand.instances[0].idle_secs.is_some());
     s.manager
@@ -612,4 +623,111 @@ async fn release_never_deletes_untrusted_instances() {
     let ecs = mock.lock().unwrap();
     assert!(ecs.events.is_empty());
     assert_eq!(ecs.instances.len(), 2);
+}
+
+async fn batch_fixture(server: &Server, count: usize) -> (Scheduler, Mock) {
+    let (mut cfg, mock) = fixture(server).await;
+    cfg.autoscaler.max_instances = 4;
+    cfg.autoscaler.reconcile_interval_secs = 60;
+    cfg.autoscaler.allow_pay_as_you_go_fallback = false;
+    mock.lock().unwrap().spot_available = true;
+    add_expressions(&FactorStore::new(cfg.layout.db_path()), count);
+    let s = Scheduler::start(cfg, server).await;
+    s.wait(|_| mock.lock().unwrap().reconciles > 0).await;
+    (s, mock)
+}
+
+async fn submit_rebuild(s: &Scheduler, total: usize) {
+    let task = s
+        .manager
+        .submit_background_task(SubmitBackgroundTaskInput {
+            kind: BackgroundTaskKind::FactorCuration,
+            params: json!({"mode":"full_rebuild"}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.progress_total, total);
+}
+
+async fn assert_four_spot_launches(s: &Scheduler, mock: &Mock) {
+    let v = s.wait(|v| v.instances.len() == 4).await;
+    assert_eq!((v.demand_cores, v.desired_instances), (50, 4));
+    assert!(
+        v.instances
+            .iter()
+            .all(|i| !i.worker_connected && i.billing == CloudBillingKind::Spot)
+    );
+    let ecs = mock.lock().unwrap();
+    assert_eq!(ecs.launches.len(), 4);
+    assert!(
+        ecs.launches
+            .iter()
+            .all(|p| p["InstanceType"] == "ecs.c8a.4xlarge")
+    );
+    assert!(ecs.launch_cycles.iter().all(|c| *c == ecs.launch_cycles[0]));
+}
+
+#[tokio::test]
+async fn curation_reserves_a_machine_alongside_three_mining_jobs() {
+    let server = Server::new(0).await;
+    let (s, mock) = batch_fixture(&server, 1).await;
+    for _ in 0..3 {
+        s.submit();
+    }
+    let v = s
+        .wait(|v| v.demand_cores == 12 && v.instances.len() == 1)
+        .await;
+    assert_eq!(v.desired_instances, 1);
+    submit_rebuild(&s, 1).await;
+    let v = s.wait(|v| v.instances.len() == 2).await;
+    assert_eq!((v.demand_cores, v.desired_instances), (28, 2));
+    assert_eq!(mock.lock().unwrap().launches.len(), 2);
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn full_rebuild_launches_four_spot_instances_in_one_reconcile() {
+    let server = Server::new(0).await;
+    let (s, mock) = batch_fixture(&server, 400).await;
+    submit_rebuild(&s, 400).await;
+    assert_four_spot_launches(&s, &mock).await;
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn queued_seed_estimate_launches_four_spot_instances_in_one_reconcile() {
+    let server = Server::new(0).await;
+    let (s, mock) = batch_fixture(&server, 200).await;
+    let store = s.manager.factor_store();
+    let study = common::seed_study(&store, "destination");
+    assert_eq!(store.estimate_study_seed_candidates(study.id).unwrap(), 200);
+    let run = s
+        .manager
+        .start_study_seed(
+            study.name,
+            StudySeedOptions {
+                auto_curate: false,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, StudySeedRunStatus::Queued);
+    assert_eq!(run.candidates_total, 0);
+    assert_four_spot_launches(&s, &mock).await;
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn standalone_curation_wakes_autoscaler() {
+    let server = Server::new(0).await;
+    let (s, _) = batch_fixture(&server, 1).await;
+    s.manager
+        .trigger_curation(CurationRunMode::Incremental, false)
+        .await
+        .unwrap();
+    let v = s.wait(|v| v.instances.len() == 1).await;
+    assert_eq!((v.demand_cores, v.desired_instances), (16, 1));
+    s.finish().await;
 }

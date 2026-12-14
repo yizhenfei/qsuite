@@ -1,6 +1,9 @@
 #![cfg(unix)]
 mod common;
+#[path = "common/expressions.rs"]
+mod expressions;
 use common::*;
+use expressions::add_expressions;
 use qsuite_factor_store::FactorStore;
 use qsuite_jobs::{
     CostPolicy, Job, JobManager, JobStatus, JobsConfig, SubmitMiningJobRequest,
@@ -657,33 +660,11 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":55,"cached_input_tokens
 }
 
 use qsuite_factor_store::{
-    CreateFactorInput, CurateOptions, CurationRunMode, CurationRunStatus, FactorSource,
-    StudySeedOptions, StudySeedRunStatus,
+    CurateOptions, CurationRunMode, CurationRunStatus, StudySeedOptions, StudySeedRunStatus,
 };
 use qsuite_jobs::{
     BackgroundTask, BackgroundTaskKind, BackgroundTaskStatus as BgStatus, SubmitBackgroundTaskInput,
 };
-
-fn add_expressions(store: &FactorStore, count: usize) {
-    for n in 1..=count {
-        let expr = match n {
-            1 => "close".to_owned(),
-            2 => "-close".to_owned(),
-            3 => "to_raw_number(volume)".to_owned(),
-            _ => format!("to_raw_number(volume) + {n} * ts_ret(close, {})", 1 + n % 5),
-        };
-        store
-            .create_factor(CreateFactorInput {
-                name: None,
-                description: None,
-                expr_toml: &format!("[steps]\noutput='{expr}'"),
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-            })
-            .unwrap();
-    }
-}
 
 fn curation_input() -> SubmitBackgroundTaskInput {
     SubmitBackgroundTaskInput {
@@ -900,9 +881,71 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
     cluster.finish().await;
 }
 
+fn seed_kernel(server: &Server) -> ComputeKernel {
+    use qsuite_eval::{ComputePool, DedupPanelCache};
+    ComputeKernel::new(
+        Arc::new(qsuite_data_engine::SharedDataEngine::new(
+            qsuite_store::DataStore::new(server.dir.path().join("market")),
+        )),
+        Arc::new(ComputePool::new(2)),
+        Arc::new(DedupPanelCache::new(1024 * 1024)),
+    )
+}
+
+#[tokio::test]
+async fn seed_batches_follow_changing_thread_capacity() {
+    struct ResizingBackend {
+        kernel: ComputeKernel,
+        sizes: Vec<usize>,
+    }
+    impl KernelBackend for ResizingBackend {
+        fn parallel_threads(&self) -> usize {
+            match self.sizes.len() {
+                0 => self.kernel.parallel_threads(),
+                1 => 16,
+                2 => 32,
+                _ => 80,
+            }
+        }
+
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            if let ComputeRequest::EvalSeeds(batch) = &req {
+                self.sizes.push(batch.items.len());
+            }
+            self.kernel.execute_request(req, stop)
+        }
+    }
+    let server = Server::with_stocks(0, 40).await;
+    let store = FactorStore::new(server.dir.path().join("resize.db"));
+    seed_study(&store, "source");
+    add_expressions(&store, 241);
+    seed_study(&store, "target");
+    let run = store
+        .create_study_seed_run(
+            Some("target"),
+            &StudySeedOptions {
+                auto_curate: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut backend = ResizingBackend {
+        kernel: seed_kernel(&server),
+        sizes: Vec::new(),
+    };
+    store
+        .execute_study_seed_run_with_backend(run.id, &mut backend, None)
+        .unwrap();
+    assert_eq!(backend.sizes, [16, 32, 64, 128, 1]);
+}
+
 #[tokio::test]
 async fn cached_seed_scores_dispatch_only_flips_and_misses() {
-    use qsuite_eval::{ComputePool, DedupPanelCache, EvalConfig, NeutralizeMode, UniverseSpec};
+    use qsuite_eval::{EvalConfig, NeutralizeMode, UniverseSpec};
     use qsuite_factor_store::StudySeedExecutionOutcome;
     use qsuite_mining::ShardedComputeBackend;
     struct Recording {
@@ -931,20 +974,15 @@ async fn cached_seed_scores_dispatch_only_flips_and_misses() {
     let store = FactorStore::new(server.dir.path().join("cache.db"));
     seed_study(&store, "source");
     add_expressions(&store, 4);
-    let worker = || {
-        ComputeKernel::new(
-            Arc::new(qsuite_data_engine::SharedDataEngine::new(
-                qsuite_store::DataStore::new(server.dir.path().join("market")),
-            )),
-            Arc::new(ComputePool::new(2)),
-            Arc::new(DedupPanelCache::new(1024 * 1024)),
-        )
-    };
     let mut backend = Recording {
-        inner: ShardedComputeBackend::new(vec![(1, worker()), (1, worker())]),
+        inner: ShardedComputeBackend::new(vec![
+            (1, seed_kernel(&server)),
+            (1, seed_kernel(&server)),
+        ]),
         batches: Vec::new(),
         finalized: false,
     };
+    assert_eq!(backend.inner.parallel_threads(), 4);
     let mut eval = EvalConfig::new("2024-01-05".parse().unwrap());
     eval.universe = UniverseSpec::AllStock;
     eval.neutralize = Some(NeutralizeMode::None);

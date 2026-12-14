@@ -159,9 +159,12 @@ flowchart LR
 
 在手动接入远程算力机之外，`qsuited` 内置纯 Rust 实现的阿里云 ECS OpenAPI（`2014-05-26` + `ACS3-HMAC-SHA256` V3 签名）弹性扩缩容控制器 `CloudAutoscaler`，实现真正的 **按需阶梯扩容与空闲自动归零（Scale-to-Zero）**：
 
-1. **按并发缺口阶梯扩容（Stepwise Scale-Out）**：
-   - 实时汇总待算负载槽位需求（运行中/排队中的挖掘任务 + 活跃后台治理任务 + 活跃课题种子筛选），先扣除手动接入的非托管远程节点槽位；
-   - 只要存在未覆盖的算力缺口且已启用自动扩缩容，按每台实例 $\max(\lfloor \text{vCPU} / 4 \rfloor, 1)$ 折算槽位容量（如 `16` 核 `4` 槽位、`32` 核 `8` 槽位），按需逐台拉起云实例直至覆盖缺口或达到 `max_instances`（`0..=16`）硬上限。
+1. **基于物理核数（`demand_cores`）的负载感知弹性扩容**：
+   - 废除一刀切的虚拟「4 核槽位」，直接按不同负载的 **CPU 占空比与待处理规模** 折算目标物理核数需求（先扣除已在线的手动远程节点核数 `manual_cores`）：
+     - **LLM 因子挖掘任务**（大部分时间等待大模型响应，可多路错峰复用 CPU）：每个排队或运行中的挖掘任务计 **`4` 核**；
+     - **后台因子库治理任务（`FactorCuration`）**（100% 连续纯 CPU 满载，支持单批跨机扇出）：每个活跃治理任务保底申请 **1 台整机核数（`max(首选机型 vCPU, 16)` 核）**，绝不与满载挖掘任务挤车；且当剩余待扫因子量大时按 $\lceil \text{remaining} / 8 \rceil$ 动态放大核数需求（上限对齐单批有效并行度 `max(batch_cap, unit_cores)`），自动并发拉起多台云实例速战速决；
+     - **课题种子导入筛选（`StudySeedRun`）**（100% 连续纯 CPU 回测与正交去重）：每个活跃种子任务同样保底申请 **1 台整机核数（`>= 16` 核）**，并按剩余待评/待去重候选数 $\lceil \text{remaining} / 4 \rceil$（启动排队阶段即从 SQLite 预估候选池规模，无需等首台开机后再串行补机）动态放大至 `128` 核上限；同时 `evaluate_seeds` 与 `orthogonal` 分块大小随当前后端总线程数动态伸缩（分别自适应 `16..=128` 与 `8..=32`），充分喂饱多机集群；
+   - 只要存在未覆盖的核数缺口且已启用自动扩缩容，按每台实例真实/规格 `vCPU` 核数逐台拉起云实例直至覆盖缺口或达到 `max_instances`（`0..=16`）硬上限。
 2. **多机型 × 多可用区 Spot 优先抢购与按量兜底**：
    - 创建实例时强制设置 `InternetMaxBandwidthOut = 0`（零公网 IP，全程纯私网通信），先按配置的 `instance_types × vswitch_ids` 顺序逐一尝试 `SpotAsPriceGo` 抢占式实例（若遇 `InvalidSystemDiskCategory` 自动在同一候选上从 `cloud_essd` 回退尝试 `cloud_efficiency`）；
    - 当全部抢占式候选均因库存不足失败且开启了 `allow_pay_as_you_go_fallback` 时，自动回退尝试 `PostPaid + NoSpot` 按量付费实例；若遇凭证错误或账户余额不足（`NotEnoughBalance`）等致命错误则立即中止回退并上报明确错误。
