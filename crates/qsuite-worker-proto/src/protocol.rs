@@ -350,6 +350,12 @@ pub struct EvalSeedBatch {
     pub shared_exprs: Vec<String>,
     pub min_rank_ic_mean: f64,
     pub min_fitness: f64,
+    #[serde(default)]
+    pub min_ir: Option<f64>,
+    #[serde(default)]
+    pub max_two_sided_turnover: Option<f64>,
+    #[serde(default)]
+    pub min_positive_year_ratio: Option<f64>,
     pub auto_flip_sign: bool,
     pub items: Vec<EvalSeedItem>,
 }

@@ -1130,9 +1130,7 @@ struct Winner {
 }
 struct CachedScore {
     id: i64,
-    mean: Option<f64>,
-    fitness: Option<f64>,
-    ir: Option<f64>,
+    metrics: SeedScoreMetrics,
 }
 fn seed_candidates(
     db: &Connection,
@@ -1268,20 +1266,38 @@ impl SeedExecution<'_> {
             let chunk: Vec<_> = seeds.by_ref().take(SEED_CHUNK).collect();
             let mut jobs = Vec::new();
             let mut cached_scores = Vec::with_capacity(chunk.len());
-            let mut cache=db.prepare_cached("SELECT id,rank_ic_mean,fitness,ir FROM factor_evals WHERE factor_id=? AND eval_config_hash=?")?;
+            let mut cache = db.prepare_cached(
+                "SELECT id,rank_ic_mean,fitness,ir,two_sided_turnover,detail_json
+                 FROM factor_evals WHERE factor_id=? AND eval_config_hash=?",
+            )?;
             for seed in &chunk {
                 let cached = cache
                     .query_row(params![seed.id, prepared.eval_config_hash], |r| {
                         Ok(CachedScore {
                             id: r.get(0)?,
-                            mean: r.get(1)?,
-                            fitness: r.get(2)?,
-                            ir: r.get(3)?,
+                            metrics: SeedScoreMetrics {
+                                mean: r.get(1)?,
+                                fitness: r.get(2)?,
+                                ir: r.get(3)?,
+                                two_sided_turnover: r.get(4)?,
+                                positive_year_ratio: if self.opts.min_positive_year_ratio.is_some()
+                                {
+                                    serde_json::from_str::<StoredEvalDetail>(
+                                        &r.get::<_, String>(5)?,
+                                    )
+                                    .ok()
+                                    .and_then(|detail| {
+                                        seed_positive_year_ratio(&detail.yearly_breakdown)
+                                    })
+                                } else {
+                                    None
+                                },
+                            },
                         })
                     })
                     .optional()?;
                 let flip_only = seed_should_flip(
-                    cached.as_ref().and_then(|c| c.mean),
+                    cached.as_ref().and_then(|c| c.metrics.mean),
                     self.opts.auto_flip_sign,
                     self.opts.min_rank_ic_mean,
                 );
@@ -1295,6 +1311,13 @@ impl SeedExecution<'_> {
                 cached_scores.push((cached, flip_only));
             }
             drop(cache);
+            let gates = SeedScoreGates {
+                min_ic: self.opts.min_rank_ic_mean,
+                min_fitness: self.opts.min_fitness,
+                min_ir: self.opts.min_ir,
+                max_two_sided_turnover: self.opts.max_two_sided_turnover,
+                min_positive_year_ratio: self.opts.min_positive_year_ratio,
+            };
             let mut remote = if jobs.is_empty() {
                 Vec::new()
             } else {
@@ -1305,6 +1328,9 @@ impl SeedExecution<'_> {
                     auto_flip_sign: self.opts.auto_flip_sign,
                     min_fitness: self.opts.min_fitness,
                     min_rank_ic_mean: self.opts.min_rank_ic_mean,
+                    min_ir: self.opts.min_ir,
+                    max_two_sided_turnover: self.opts.max_two_sided_turnover,
+                    min_positive_year_ratio: self.opts.min_positive_year_ratio,
                     items: jobs,
                 };
                 let ComputeResponse::SeedsEvaluated(out) =
@@ -1325,13 +1351,7 @@ impl SeedExecution<'_> {
                 let (passed, winner, cached_id, json) = if let Some(c) =
                     cached.filter(|_| !flip_only)
                 {
-                    let (passed, score) = seed_score(
-                        c.mean,
-                        c.fitness,
-                        c.ir,
-                        self.opts.min_rank_ic_mean,
-                        self.opts.min_fitness,
-                    );
+                    let (passed, score) = seed_score(c.metrics, gates);
                     (
                         passed,
                         score.map(|score| Winner {

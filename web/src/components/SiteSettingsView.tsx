@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import type { ServiceStatus } from '../api/types';
 import { Empty, ErrorText, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
+import FactorImportSettingsCard from './FactorImportSettingsCard';
 import MiningSettingsCard from './MiningSettingsCard';
 
 function bytesLabel(bytes: number | null | undefined) {
@@ -206,6 +207,7 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
       </div>
       <WorkersCard localLimit={status?.local_max_concurrent_jobs ?? query.data?.max_concurrent_jobs} />
       <MiningSettingsCard notify={notify} />
+      <FactorImportSettingsCard notify={notify} />
     </section>
   );
 }

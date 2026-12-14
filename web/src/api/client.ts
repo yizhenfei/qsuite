@@ -5,6 +5,7 @@ import type {
   FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
+  FactorImportDefaults, FactorImportSettings,
   MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput, WorkerNode,
   StudySeedInput, StudySeedRunRecord, SubmitBackgroundTaskInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
@@ -143,6 +144,8 @@ export const api = {
   updateParser: (input: PricingParserSetting) => write<PricingParserSetting>('/settings/pricing-parser', 'PUT', input),
   miningUniverses: (signal: AbortSignal) => request<MiningUniverse[]>('/mining/universes', { signal }),
   miningBenchmarks: (signal: AbortSignal) => request<MiningBenchmark[]>('/mining/benchmarks', { signal }),
+  factorImportSettings: (signal?: AbortSignal) => request<FactorImportSettings>('/settings/factor-import', { signal }),
+  updateFactorImportSettings: (input: FactorImportDefaults) => write<FactorImportSettings>('/settings/factor-import', 'PUT', input),
   miningSettings: (signal: AbortSignal) => request<MiningSettings>('/settings/mining', { signal }),
   updateMiningSettings: (input: MiningSettingsInput) => write<MiningSettings>('/settings/mining', 'PUT', input),
   siteSettings: (signal: AbortSignal) => request<SiteSettings>('/settings/site', { signal }),

@@ -252,9 +252,19 @@ impl KernelSession<'_> {
             shared_exprs,
             min_rank_ic_mean,
             min_fitness,
+            min_ir,
+            max_two_sided_turnover,
+            min_positive_year_ratio,
             auto_flip_sign,
             items,
         } = r;
+        let gates = SeedScoreGates {
+            min_ic: min_rank_ic_mean,
+            min_fitness,
+            min_ir,
+            max_two_sided_turnover,
+            min_positive_year_ratio,
+        };
         let shared = shared_exprs
             .iter()
             .map(|s| compile(s))
@@ -305,11 +315,16 @@ impl KernelSession<'_> {
                     }
                     if let Some(report) = report {
                         let (passed, score) = seed_score(
-                            report.rank_ic.mean,
-                            report.portfolio.fitness,
-                            report.portfolio.ir,
-                            min_rank_ic_mean,
-                            min_fitness,
+                            SeedScoreMetrics {
+                                mean: report.rank_ic.mean,
+                                fitness: report.portfolio.fitness,
+                                ir: report.portfolio.ir,
+                                two_sided_turnover: report.portfolio.two_sided_turnover,
+                                positive_year_ratio: seed_positive_year_ratio(
+                                    &report.yearly_breakdown,
+                                ),
+                            },
+                            gates,
                         );
                         out.signal_passed = passed;
                         out.winner = score.map(|(fitness, ir)| EvalSeedWinner {
@@ -330,21 +345,48 @@ impl KernelSession<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct SeedScoreMetrics {
+    pub mean: Option<f64>,
+    pub fitness: Option<f64>,
+    pub ir: Option<f64>,
+    pub two_sided_turnover: Option<f64>,
+    pub positive_year_ratio: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SeedScoreGates {
+    pub min_ic: f64,
+    pub min_fitness: f64,
+    pub min_ir: Option<f64>,
+    pub max_two_sided_turnover: Option<f64>,
+    pub min_positive_year_ratio: Option<f64>,
+}
+
+pub fn seed_positive_year_ratio(yearly: &[qsuite_eval::YearlyMetrics]) -> Option<f64> {
+    if yearly.is_empty() || yearly.iter().any(|y| !y.excess_pnl.is_finite()) {
+        return None;
+    }
+    Some(yearly.iter().filter(|y| y.excess_pnl > 0.0).count() as f64 / yearly.len() as f64)
+}
+
 pub fn seed_should_flip(mean: Option<f64>, auto: bool, min_ic: f64) -> bool {
     auto && mean.is_some_and(|m| m <= -min_ic)
 }
-pub fn seed_score(
-    mean: Option<f64>,
-    fitness: Option<f64>,
-    ir: Option<f64>,
-    min_ic: f64,
-    min_fitness: f64,
-) -> (bool, Option<(f64, f64)>) {
-    let passed = mean.is_some_and(|m| m >= min_ic);
-    (
-        passed,
-        fitness
-            .zip(ir)
-            .filter(|&(f, i)| passed && f >= min_fitness && i > 0.0),
-    )
+pub fn seed_score(metrics: SeedScoreMetrics, gates: SeedScoreGates) -> (bool, Option<(f64, f64)>) {
+    let passed = metrics.mean.is_some_and(|m| m >= gates.min_ic);
+    let score = metrics.fitness.zip(metrics.ir).filter(|&(f, i)| {
+        passed
+            && f >= gates.min_fitness
+            && gates.min_ir.map_or(i > 0.0, |min| i >= min)
+            && gates.max_two_sided_turnover.is_none_or(|max| {
+                metrics
+                    .two_sided_turnover
+                    .is_some_and(|t| t.is_finite() && t <= max)
+            })
+            && gates
+                .min_positive_year_ratio
+                .is_none_or(|min| metrics.positive_year_ratio.is_some_and(|r| r >= min))
+    });
+    (passed, score)
 }

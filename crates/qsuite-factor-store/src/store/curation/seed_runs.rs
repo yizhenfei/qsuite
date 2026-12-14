@@ -120,6 +120,13 @@ impl FactorStore {
                     .min_autocorr
                     .is_some_and(|v| !(-1.0..=1.0).contains(&v))
                 || !opts.min_fitness.is_finite()
+                || opts.min_ir.is_some_and(|v| !v.is_finite())
+                || opts
+                    .max_two_sided_turnover
+                    .is_some_and(|v| !v.is_finite() || v < 0.0)
+                || opts
+                    .min_positive_year_ratio
+                    .is_some_and(|v| !(0.0..=1.0).contains(&v))
             {
                 return Err(invalid("invalid seed thresholds"));
             }

@@ -104,6 +104,79 @@ const WRITE_QUEUE_CAPACITY: usize = 64;
 
 type WriteCommand = Box<dyn FnOnce(&mut Connection) + Send>;
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorImportDefaults {
+    #[serde(default)]
+    pub min_ir: Option<f64>,
+    pub min_fitness: f64,
+    pub min_rank_ic_mean: f64,
+    #[serde(default)]
+    pub max_two_sided_turnover: Option<f64>,
+    pub max_abs_rank_corr: f64,
+    #[serde(default)]
+    pub min_positive_year_ratio: Option<f64>,
+    #[serde(default)]
+    pub min_autocorr: Option<f64>,
+    pub auto_flip_sign: bool,
+}
+
+impl FactorImportDefaults {
+    pub fn factory() -> Self {
+        Self {
+            min_ir: Some(1.25),
+            min_fitness: 1.0,
+            min_rank_ic_mean: 0.02,
+            max_two_sided_turnover: Some(1.40),
+            max_abs_rank_corr: 0.70,
+            min_positive_year_ratio: Some(0.70),
+            min_autocorr: None,
+            auto_flip_sign: true,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.min_ir.is_some_and(|v| !v.is_finite()) {
+            return Err(JobsError::Invalid("min_ir must be finite".into()));
+        }
+        if !self.min_fitness.is_finite() {
+            return Err(JobsError::Invalid("min_fitness must be finite".into()));
+        }
+        if !(0.0..=1.0).contains(&self.min_rank_ic_mean) {
+            return Err(JobsError::Invalid(
+                "min_rank_ic_mean must be in [0, 1]".into(),
+            ));
+        }
+        if self
+            .max_two_sided_turnover
+            .is_some_and(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err(JobsError::Invalid(
+                "max_two_sided_turnover must be finite and nonnegative".into(),
+            ));
+        }
+        if !(self.max_abs_rank_corr > 0.0 && self.max_abs_rank_corr <= 1.0) {
+            return Err(JobsError::Invalid(
+                "max_abs_rank_corr must be in (0, 1]".into(),
+            ));
+        }
+        if self
+            .min_positive_year_ratio
+            .is_some_and(|v| !(0.0..=1.0).contains(&v))
+        {
+            return Err(JobsError::Invalid(
+                "min_positive_year_ratio must be in [0, 1]".into(),
+            ));
+        }
+        if self
+            .min_autocorr
+            .is_some_and(|v| !(-1.0..=1.0).contains(&v))
+        {
+            return Err(JobsError::Invalid("min_autocorr must be in [-1, 1]".into()));
+        }
+        Ok(())
+    }
+}
+
 pub struct Store {
     commands: Option<mpsc::SyncSender<WriteCommand>>,
     writer: Option<JoinHandle<()>>,
@@ -1787,6 +1860,34 @@ impl Store {
                 params![serde_json::to_string(&value)?, now()],
             )?;
             Ok(value)
+        })
+    }
+
+    pub fn factor_import_defaults(&self) -> Result<FactorImportDefaults> {
+        Ok(self
+            .read()
+            .query_row(
+                "SELECT value_json FROM settings WHERE key='factor_import_defaults'",
+                [],
+                |row| json_field(row, "value_json"),
+            )
+            .optional()?
+            .unwrap_or_else(FactorImportDefaults::factory))
+    }
+
+    pub fn set_factor_import_defaults(
+        &self,
+        input: FactorImportDefaults,
+    ) -> Result<FactorImportDefaults> {
+        input.validate()?;
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT INTO settings(key,value_json,updated_at)
+                VALUES ('factor_import_defaults',?1,?2)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                params![serde_json::to_string(&input)?, now()],
+            )?;
+            Ok(input)
         })
     }
 

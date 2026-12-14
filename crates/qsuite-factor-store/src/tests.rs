@@ -3202,3 +3202,92 @@ fn seed_run_cancellation_survives_late_failure_and_study_transitions() {
     }
     assert!(store.list_active_study_seed_runs().unwrap().is_empty());
 }
+
+#[test]
+fn seed_thresholds_default_for_legacy_options_and_reject_invalid_values() {
+    let f = Fixture::new();
+    let legacy: StudySeedOptions = serde_json::from_str(r#"{"min_fitness":0.25}"#).unwrap();
+    assert_eq!(
+        (
+            legacy.min_ir,
+            legacy.max_two_sided_turnover,
+            legacy.min_positive_year_ratio
+        ),
+        (None, None, None)
+    );
+    for (ir, turnover, ratio) in [
+        (f64::NAN, 1.0, 0.6),
+        (0.8, -0.1, 0.6),
+        (0.8, f64::INFINITY, 0.6),
+        (0.8, 1.0, 1.1),
+        (0.8, 1.0, -0.1),
+        (0.8, 1.0, f64::NAN),
+    ] {
+        let options = StudySeedOptions {
+            min_ir: Some(ir),
+            max_two_sided_turnover: Some(turnover),
+            min_positive_year_ratio: Some(ratio),
+            ..legacy.clone()
+        };
+        assert!(matches!(
+            f.store.create_study_seed_run(Some("test"), &options),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+fn seed_quality_thresholds_apply_to_fresh_and_cached_evaluations() {
+    let f = Fixture::new();
+    let store = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(2);
+    let factor = expression(store, "close", FactorSource::Manual);
+    let mut run =
+        |name: &str, min_ir, max_two_sided_turnover, min_positive_year_ratio, hits, accepted| {
+            let segments = [StudySegmentInput {
+                name: "train".into(),
+                start_date: "2024-01-03".into(),
+                end_date: Some("2024-01-25".into()),
+            }];
+            let phases = [binding(PhaseKind::FactorMining, 1)];
+            let mut input = study_input(name, &segments, &phases);
+            input.neutralize = "none";
+            input.min_list_days = 0;
+            store.create_study(input).unwrap();
+            let options = StudySeedOptions {
+                auto_curate: false,
+                min_fitness: 0.0,
+                min_ir,
+                max_two_sided_turnover,
+                min_positive_year_ratio,
+                ..Default::default()
+            };
+            let report = store
+                .seed_study(Some(name), &mut data, Some(&pool), &options)
+                .unwrap();
+            assert_eq!(report.eval_cache_hits, hits, "{name}");
+            assert_eq!(report.signal_passed, 1, "{name}");
+            assert_eq!(report.quality_passed, accepted, "{name}");
+            assert_eq!(report.accepted_count, accepted, "{name}");
+        };
+    run("fresh", Some(0.0), Some(100.0), Some(1.0), 0, 1);
+    let db = Connection::open(store.path()).unwrap();
+    db.execute(
+        "UPDATE factor_evals SET ir=0.8,two_sided_turnover=1.2,
+         detail_json=json_insert(detail_json,'$.yearly_breakdown[#]',
+            json_set(detail_json->'$.yearly_breakdown[0]','$.excess_pnl',0.0,'$.year',2025))
+         WHERE factor_id=?",
+        [factor],
+    )
+    .unwrap();
+    run("boundary", Some(0.8), Some(1.2), Some(0.5), 1, 1);
+    run("ir", Some(0.81), None, None, 1, 0);
+    run("turnover", None, Some(1.19), None, 1, 0);
+    run("years", None, None, Some(0.6), 1, 0);
+    db.execute("UPDATE factor_evals SET ir=0,two_sided_turnover=NULL,detail_json=json_object('yearly_breakdown',json_array()) WHERE factor_id=?", [factor]).unwrap();
+    run("legacy", None, None, None, 1, 0);
+    run("zero", Some(0.0), None, None, 1, 1);
+    run("missing-turnover", Some(0.0), Some(1.2), None, 1, 0);
+    run("missing-years", Some(0.0), None, Some(0.0), 1, 0);
+}

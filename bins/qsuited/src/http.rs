@@ -20,9 +20,10 @@ use qsuite_factor_store::{
 };
 use qsuite_jobs::{
     BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage, CostPolicy,
-    JobManager, JobSortField, JobSortOrder, JobStatus, JobStatusFilter, JobsError, MiningDefaults,
-    PricingSourceInput, ServiceStatus, SiteSettings, SubmitBackgroundTaskInput,
-    SubmitMiningJobRequest, UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
+    FactorImportDefaults, JobManager, JobSortField, JobSortOrder, JobStatus, JobStatusFilter,
+    JobsError, MiningDefaults, PricingSourceInput, ServiceStatus, SiteSettings,
+    SubmitBackgroundTaskInput, SubmitMiningJobRequest, UpdateSiteSettingsInput,
+    maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
@@ -101,6 +102,10 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route(
             "/settings/mining",
             get(get_mining_defaults).put(update_mining_defaults),
+        )
+        .route(
+            "/settings/factor-import",
+            get(get_factor_import_defaults).put(update_factor_import_defaults),
         )
         .route("/settings/pricing-parser", get(get_parser).put(set_parser))
         .route(
@@ -1425,6 +1430,31 @@ async fn update_mining_defaults(
     Ok(Json(
         blocking(move || MiningSettings::new(manager.update_mining_defaults(body)?)).await?,
     ))
+}
+
+#[derive(serde::Serialize)]
+struct FactorImportSettings {
+    current: FactorImportDefaults,
+    defaults: FactorImportDefaults,
+}
+
+async fn get_factor_import_defaults(
+    State(manager): State<JobManager>,
+) -> Result<Json<FactorImportSettings>, ApiError> {
+    Ok(Json(FactorImportSettings {
+        current: blocking(move || manager.get_factor_import_defaults()).await?,
+        defaults: FactorImportDefaults::factory(),
+    }))
+}
+
+async fn update_factor_import_defaults(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<FactorImportDefaults>,
+) -> Result<Json<FactorImportSettings>, ApiError> {
+    Ok(Json(FactorImportSettings {
+        current: blocking(move || manager.update_factor_import_defaults(body)).await?,
+        defaults: FactorImportDefaults::factory(),
+    }))
 }
 
 async fn get_site_settings(State(manager): State<JobManager>) -> Json<SiteSettings> {
