@@ -20,6 +20,30 @@ qworker = "/usr/local/bin/qworker"
 # heartbeat_interval_secs = 10
 # heartbeat_timeout_secs = 30
 
+# 可选：阿里云 ECS 弹性云算力自动扩缩容（需同时配置 [worker_server]；运行开关、最大台数、空闲释放时间可在 Web「全站配置」实时热调）
+# [autoscaler]
+# enabled = false
+# max_instances = 2
+# idle_shutdown_secs = 600
+# boot_timeout_secs = 420
+# reconcile_interval_secs = 20
+# allow_pay_as_you_go_fallback = true
+#
+# [autoscaler.aliyun]
+# access_key_id = "LTAI5t..."
+# access_key_secret = "replace-with-ram-access-key-secret"
+# region_id = "cn-hangzhou"
+# vswitch_ids = ["vsw-xxx"]
+# security_group_id = "sg-xxx"
+# master_private_ip = "172.16.0.10"
+# # master_worker_port = 7879
+# instance_types = ["ecs.c8a.4xlarge", "ecs.c8i.4xlarge", "ecs.c7.4xlarge"]
+# # image_id = "m-xxx"
+# system_disk_category = "cloud_essd"
+# system_disk_size_gb = 40
+# cas_max_cache_gb = 20
+# cluster_id = "default"
+
 [worker]
 # compute_threads = 7
 idle_timeout_secs = 300

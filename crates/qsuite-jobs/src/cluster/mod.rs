@@ -192,6 +192,20 @@ impl WorkerCluster {
         }
         self.changed()
     }
+    pub(crate) fn updates(&self) -> watch::Receiver<()> {
+        self.updates.subscribe()
+    }
+
+    pub(crate) fn drain_worker(&self, worker_id: u64) {
+        if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
+            && node.remote()
+            && node.active()
+        {
+            node.drain(self.grace);
+            self.changed();
+        }
+    }
+
     fn drain_local(&self) {
         for n in self
             .nodes

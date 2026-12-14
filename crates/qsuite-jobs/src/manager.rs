@@ -48,6 +48,7 @@ pub struct JobManager {
 
 struct Inner {
     cfg: JobsConfig,
+    autoscaler: crate::autoscaler::CloudAutoscaler,
     runtime: std::sync::RwLock<SiteSettingsValues>,
     store: Store,
     scheduler: tokio::sync::Mutex<()>,
@@ -295,6 +296,7 @@ impl JobManager {
         );
         Ok(Self {
             inner: Arc::new(Inner {
+                autoscaler: crate::autoscaler::CloudAutoscaler::new(&cfg, &store)?,
                 cfg,
                 runtime: std::sync::RwLock::new(runtime),
                 codex_probe_cache: Mutex::default(),
@@ -456,6 +458,76 @@ impl JobManager {
         input: crate::MiningDefaults,
     ) -> Result<crate::MiningDefaults> {
         self.store().set_mining_defaults(input)
+    }
+
+    pub async fn autoscaler_snapshot(&self) -> crate::AutoscalerSnapshot {
+        self.inner.autoscaler.snapshot()
+    }
+
+    pub async fn update_autoscaler_settings(
+        &self,
+        input: crate::UpdateAutoscalerSettingsInput,
+    ) -> Result<crate::AutoscalerSnapshot> {
+        self.change_autoscaler(input, false).await
+    }
+
+    pub async fn release_all_autoscaler_instances(&self) -> Result<crate::AutoscalerSnapshot> {
+        self.change_autoscaler(Default::default(), true).await
+    }
+
+    async fn change_autoscaler(
+        &self,
+        input: crate::UpdateAutoscalerSettingsInput,
+        release: bool,
+    ) -> Result<crate::AutoscalerSnapshot> {
+        self.blocking(move |m| {
+            m.inner.autoscaler.update(
+                m.store(),
+                &m.inner.cfg.autoscaler,
+                &m.inner.cluster,
+                input,
+                release,
+            )
+        })
+        .await
+    }
+
+    fn demand_slots(&self) -> Result<usize> {
+        let counts = self.store().job_counts()?;
+        let mining = counts[&JobStatus::Queued] + counts[&JobStatus::Running];
+        Ok(mining as usize
+            + usize::from(self.store().active_background_tasks()? > 0)
+            + self.factor_store().list_active_study_seed_runs()?.len())
+    }
+
+    async fn autoscaler_loop(&self, mut shutdown: watch::Receiver<bool>) {
+        let scaler = &self.inner.autoscaler;
+        scaler.begin();
+        let mut updates = self.inner.cluster.updates();
+        let interval =
+            Duration::from_secs(self.inner.cfg.autoscaler.reconcile_interval_secs.max(1));
+        while !shutting_down(&shutdown) {
+            let stop = shutdown.clone();
+            if let Err(e) = self
+                .blocking(move |m| {
+                    m.inner.autoscaler.reconcile(
+                        &m.inner.cfg,
+                        &m.inner.cluster,
+                        || m.demand_slots(),
+                        &stop,
+                    )
+                })
+                .await
+            {
+                scaler.error(e);
+            }
+            tokio::select! {
+                _ = shutdown_requested(&mut shutdown) => break,
+                _ = tokio::time::sleep(scaler.next_delay(interval)) => {},
+                _ = scaler.wake.notified() => {},
+                _ = updates.changed() => {},
+            }
+        }
     }
 
     pub fn site_settings(&self) -> SiteSettings {
@@ -705,6 +777,7 @@ impl JobManager {
             .store()
             .submit(self.layout(), &req, &snapshot, effort)?;
         self.inner.wake.notify_one();
+        self.inner.autoscaler.wake.notify_one();
         Ok(job)
     }
 
@@ -804,6 +877,7 @@ impl JobManager {
         }
         if !paths.is_empty() {
             self.inner.wake.notify_one();
+            self.inner.autoscaler.wake.notify_one();
         }
         Ok(paths.len())
     }
@@ -845,9 +919,14 @@ impl JobManager {
         drop(runner);
         self.ensure_bg_runner();
         self.inner.seed_wake.notify_one();
-        let mut seeds = JoinSet::new();
+        let mut services = JoinSet::new();
         let manager = self.clone();
-        seeds.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
+        if self.inner.cfg.autoscaler.aliyun.is_some() {
+            let autoscaler = self.clone();
+            let stop = seed_shutdown.clone();
+            services.spawn(async move { autoscaler.autoscaler_loop(stop).await });
+        }
+        services.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
         let mut tasks = JoinSet::new();
         let result = 'scheduler: loop {
             if shutting_down(&shutdown) {
@@ -876,6 +955,7 @@ impl JobManager {
             }
         };
         self.inner.seed_shutdown.send_replace(true);
+        self.inner.autoscaler.interrupt();
         self.inner
             .direct_drain
             .store(true, std::sync::atomic::Ordering::Release);
@@ -885,7 +965,7 @@ impl JobManager {
             report_task(result);
         }
         let _drained = self.inner.bg_runner_lock.lock().await;
-        if let Some(result) = seeds.join_next().await {
+        while let Some(result) = services.join_next().await {
             report_task(result);
         }
         let _direct = self.inner.direct_runner.lock().await;

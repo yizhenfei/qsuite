@@ -75,7 +75,7 @@ flowchart LR
 | `crates/qsuite-research` | 编排研究课题种子筛选与全局因子治理状态流转，通过 `KernelBackend` 将全市场行情面板计算卸载至无状态算力节点（或离线 CLI 会话）。 |
 | `crates/qsuite-llm-client` | 零量化领域耦合的通用大模型客户端层（OpenAI 兼容 HTTP 接口、Codex CLI 子进程封装、Token 用量与 `LlmConfig` 校验）。 |
 | `crates/qsuite-mining` | 维护盲测信息防火墙、`ComputeBackend` 抽象、按研究课题隔离的内存 `FingerprintIndex`（含 `accepted_epoch` 乐观版本控制）及两阶段 `MineOrchestrator`。 |
-| `crates/qsuite-jobs` | 实现 `WorkerCluster`（节点注册、本机子进程按需启停、远程优先三级亲和路由、按 `WorkloadId` 共享本机槽位、加权子批次切分、断线重派）、挖掘波次与后台治理/课题种子异步运行器，以及内网 Axum WS/CAS 服务端。 |
+| `crates/qsuite-jobs` | 实现 `WorkerCluster`（节点注册、本机子进程按需启停、远程优先三级亲和路由、按 `WorkloadId` 共享本机槽位、加权子批次切分、断线重派）、`CloudAutoscaler`（阿里云 ECS 阶梯自动扩缩容、Spot→按量回退、排空退机与孤儿实例回收）、挖掘波次与后台治理/课题种子异步运行器，以及内网 Axum WS/CAS 服务端。 |
 | `bins/qworker` | 纯无状态计算守护进程，仅接收 `--config <qworker.toml>` 单一配置入口，彻底不含任何数据库或外部大模型调用逻辑。 |
 
 ---
@@ -152,3 +152,23 @@ flowchart LR
 3. **三级路由与无损恢复**：
    - 派单严格遵循：**远程活跃节点绝对优先（本机仅在无远程节点时兜底） → `panel_scope` 已热缓存软亲和 → 可用核数权重 $\text{compute\_threads} / (\text{active\_batches} + 1)$ 均衡/切分**；
    - 算力机收到 `SIGTERM`（`docker stop`）立即上报 `Draining` 停止接新单，算完在途批次后 `0` 码优雅退出；若遭遇 Spot 强杀或心跳超时断连，在途子批次自动透明重派至其他存活节点，零任务报错、零退避等待。
+
+---
+
+## 7. 云原生按需自动扩缩容（`CloudAutoscaler`）
+
+在手动接入远程算力机之外，`qsuited` 内置纯 Rust 实现的阿里云 ECS OpenAPI（`2014-05-26` + `ACS3-HMAC-SHA256` V3 签名）弹性扩缩容控制器 `CloudAutoscaler`，实现真正的 **按需阶梯扩容与空闲自动归零（Scale-to-Zero）**：
+
+1. **按并发缺口阶梯扩容（Stepwise Scale-Out）**：
+   - 实时汇总待算负载槽位需求（运行中/排队中的挖掘任务 + 活跃后台治理任务 + 活跃课题种子筛选），先扣除手动接入的非托管远程节点槽位；
+   - 只要存在未覆盖的算力缺口且已启用自动扩缩容，按每台实例 $\max(\lfloor \text{vCPU} / 4 \rfloor, 1)$ 折算槽位容量（如 `16` 核 `4` 槽位、`32` 核 `8` 槽位），按需逐台拉起云实例直至覆盖缺口或达到 `max_instances`（`0..=16`）硬上限。
+2. **多机型 × 多可用区 Spot 优先抢购与按量兜底**：
+   - 创建实例时强制设置 `InternetMaxBandwidthOut = 0`（零公网 IP，全程纯私网通信），先按配置的 `instance_types × vswitch_ids` 顺序逐一尝试 `SpotAsPriceGo` 抢占式实例（若遇 `InvalidSystemDiskCategory` 自动在同一候选上从 `cloud_essd` 回退尝试 `cloud_efficiency`）；
+   - 当全部抢占式候选均因库存不足失败且开启了 `allow_pay_as_you_go_fallback` 时，自动回退尝试 `PostPaid + NoSpot` 按量付费实例；若遇凭证错误或账户余额不足（`NotEnoughBalance`）等致命错误则立即中止回退并上报明确错误。
+3. **免公网 `UserData` 自举（兼容官方 Debian 镜像与预装 Docker 自定义镜像）**：
+   - 未指定 `image_id` 时自动调用 `DescribeImages` 解析当前地域最新官方 Debian 13/12 `x86_64` 系统镜像并按规格缓存；
+   - 开机 `UserData` 自动检测环境：若为纯净官方镜像，直接走阿里云内网源 `mirrors.cloud.aliyuncs.com` 安装 Docker（约 35–45 秒）；若为预装 Docker 的自定义镜像，直接跳过安装在约 10–12 秒内从主节点 `<master_private_ip>:5000` 拉取 `qsuite:latest` 并接入 `:7879`。
+4. **优雅排空退机、发版重连宽限与四重防误删护栏**：
+   - **空闲归零**：超出当前需求槽位的实例在 `active_batches == 0` 持续满 `idle_shutdown_secs`（默认 `600s`）后，先在 `WorkerCluster` 置为 `Draining` 排空在途计算，确认 `0` 在途后再调用 `DeleteInstances(Force=true)` 释放计费；
+   - **发版不杀算力机**：`qsuited` 容器滚动重启时**不销毁**运行中的云算力机，新进程启动后通过实例标签自动重新纳管，并预留重连宽限窗口供远程节点完成 `426 -> exit 75 -> docker pull` 热升级重连；超时未接入（`boot_timeout_secs`）或已关机（`Stopped`）的异常孤儿实例无论开关是否开启均自动回收防漏费；
+   - **四重代码级硬护栏**：`delete_managed_instance` 在发起 HTTP 请求前强制校验：① `InstanceChargeType == "PostPaid"`（严禁触碰包年包月机器）；② `qsuite:managed == "cloud-worker"`；③ `qsuite:cluster == <cluster_id>`；④ 私网 IP 不等于 `master_private_ip`；配合阿里云 RAM 标签条件策略，从物理上杜绝误删主节点。

@@ -2267,3 +2267,89 @@ async fn mining_universes_use_published_coverage_and_legacy_tables() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn autoscaler_settings_validate_persist_and_release() {
+    let (dir, manager, router) = fixture(None);
+    let uri = "/api/autoscaler";
+    let settings = "/api/autoscaler/settings";
+    let initial = get(&router, uri).await;
+    assert_eq!(initial["configured"], false);
+    assert_eq!(initial["settings"], initial["defaults"]);
+    assert_eq!(initial["settings"]["idle_shutdown_secs"], 600);
+    for bad in [
+        json!({"max_instances":17}),
+        json!({"idle_shutdown_secs":59}),
+        json!({"idle_shutdown_secs":86401}),
+    ] {
+        api(
+            &router,
+            Method::PUT,
+            settings,
+            Some(bad),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    api(
+        &router,
+        Method::PUT,
+        settings,
+        Some(json!({"region_id":"other"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    let mut cfg = JobsConfig::new(manager.layout().clone());
+    cfg.worker_server = Some(config::WorkerServerConfig {
+        bind: Some("127.0.0.1:7879".parse().unwrap()),
+        auth_token: Some("private-token".into()),
+        ..Default::default()
+    });
+    cfg.autoscaler.aliyun = Some(config::AliyunAutoscalerConfig {
+        access_key_id: "private-id".into(),
+        access_key_secret: "private-secret".into(),
+        region_id: "cn-test".into(),
+        master_private_ip: "10.0.0.1".into(),
+        security_group_id: "sg".into(),
+        vswitch_ids: vec!["vsw-a".into()],
+        instance_types: vec!["ecs.c8a.4xlarge".into()],
+        endpoint: Some("http://127.0.0.1:1".into()),
+        ..Default::default()
+    });
+    drop(router);
+    drop(manager);
+    let reload = || {
+        build_router(
+            JobManager::new(cfg.clone()).unwrap(),
+            dir.path().join("web"),
+        )
+    };
+    let router = reload();
+    let expected = json!({"enabled":true,"max_instances":3,"idle_shutdown_secs":120,"allow_pay_as_you_go_fallback":false});
+    let saved = api(
+        &router,
+        Method::PUT,
+        settings,
+        Some(expected.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(saved["configured"], true);
+    assert_eq!(saved["provider"]["region_id"], "cn-test");
+    assert!(!saved.to_string().contains("private-"));
+    drop(router);
+    let router = reload();
+    assert_eq!(get(&router, uri).await["settings"], expected);
+    let released = api(
+        &router,
+        Method::POST,
+        "/api/autoscaler/release-all",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(released["settings"]["enabled"], false);
+    assert_eq!(released["settings"]["max_instances"], 3);
+    drop(router);
+    assert_eq!(get(&reload(), uri).await["settings"], released["settings"]);
+}
