@@ -50,7 +50,7 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), Inge
     {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        qsuite_store::sync_file_for_path(&f, &tmp)?;
     }
     fs::rename(&tmp, target)?;
     Ok(())

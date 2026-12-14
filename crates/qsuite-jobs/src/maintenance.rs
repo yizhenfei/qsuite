@@ -413,7 +413,8 @@ pub fn backup_now(
     for stage in &stages[1..] {
         let copy = staged_backup(stage);
         fs::copy(&source, &copy)?;
-        File::open(copy)?.sync_all()?;
+        let copied = File::open(&copy)?;
+        qsuite_storage::fs::sync_file_for_path(&copied, &copy)?;
     }
 
     let expired = if replace {
@@ -444,8 +445,8 @@ pub fn backup_now(
             .map_err(|error| error.error)?;
     }
     #[cfg(unix)]
-    for parent in &parents {
-        parent.sync_all()?;
+    for (parent, target) in parents.iter().zip(&targets) {
+        qsuite_storage::fs::sync_file_for_path(parent, backup_parent(target))?;
     }
 
     let timestamp_path = layout.db_dir().join(BACKUP_TIMESTAMP_FILE);
@@ -645,6 +646,6 @@ fn rotate_backups(dir: &Path, expired: Vec<PathBuf>) -> Result<()> {
         }
     }
     #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
+    qsuite_storage::fs::sync_dir_for_path(dir)?;
     Ok(())
 }

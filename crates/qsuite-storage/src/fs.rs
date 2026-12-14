@@ -47,6 +47,55 @@ pub(crate) fn config_permission_warning(_path: &Path, _metadata: &Metadata) -> O
     None
 }
 
+pub fn sync_file_for_path(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if is_ephemeral_temp_path(path) {
+        return Ok(());
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = path;
+    file.sync_all()
+}
+
+pub fn sync_dir_for_path(dir: &Path) -> io::Result<()> {
+    let file = File::open(dir)?;
+    sync_file_for_path(&file, dir)
+}
+
+#[cfg(debug_assertions)]
+fn is_ephemeral_temp_path(path: &Path) -> bool {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static TEMP_ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    let roots = TEMP_ROOTS.get_or_init(|| {
+        let mut dirs = Vec::new();
+        let env_tmp = std::env::temp_dir();
+        if let Ok(canon) = env_tmp.canonicalize() {
+            dirs.push(canon);
+        }
+        if !dirs.contains(&env_tmp) {
+            dirs.push(env_tmp);
+        }
+        #[cfg(unix)]
+        for extra in ["/tmp", "/private/tmp"] {
+            let p = PathBuf::from(extra);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+        dirs
+    });
+
+    if path.is_absolute() {
+        roots.iter().any(|root| path.starts_with(root))
+    } else {
+        std::env::current_dir()
+            .ok()
+            .is_some_and(|cwd| roots.iter().any(|root| cwd.starts_with(root)))
+    }
+}
+
 pub fn atomic_write_str(path: &Path, contents: &str) -> Result<()> {
     atomic_write_bytes(path, contents.as_bytes())
 }
@@ -86,14 +135,12 @@ pub fn atomic_write_file(
         .map_err(|err| StorageError::io("create temporary file for", path, err))?;
     write(temp.as_file_mut())
         .map_err(|err| StorageError::io("write temporary file for", path, err))?;
-    temp.as_file()
-        .sync_all()
+    sync_file_for_path(temp.as_file(), path)
         .map_err(|err| StorageError::io("sync temporary file for", path, err))?;
     temp.persist(path)
         .map_err(|err| StorageError::io("replace file", path, err.error))?;
     #[cfg(unix)]
-    parent_file
-        .sync_all()
+    sync_file_for_path(&parent_file, parent)
         .map_err(|err| StorageError::io("sync parent directory", parent, err))?;
     Ok(())
 }
@@ -174,7 +221,7 @@ impl InstanceLock {
         .map_err(StorageError::LockMetadata)?;
         file.write_all(&metadata)
             .and_then(|()| file.set_len(metadata.len() as u64))
-            .and_then(|()| file.sync_all())
+            .and_then(|()| sync_file_for_path(&file, &path))
             .map_err(|err| StorageError::io("write instance lock", &path, err))?;
         Ok(Self { file })
     }
@@ -358,5 +405,15 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn ephemeral_temp_detection_only_matches_temp_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_ephemeral_temp_path(&dir.path().join("sample.parquet")));
+        assert!(!is_ephemeral_temp_path(Path::new(
+            "/Volumes/qsuite-prod/market/manifest.json"
+        )));
     }
 }

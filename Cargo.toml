@@ -101,3 +101,27 @@ all = { level = "warn", priority = -1 }
 float_arithmetic = "deny"
 float_cmp = "deny"
 float_cmp_const = "deny"
+
+# Optimize CPU-bound crypto, compression, decimal, and columnar dependencies in dev/test builds.
+[profile.dev.package]
+argon2.opt-level = 2
+arrow-array.opt-level = 2
+arrow-buffer.opt-level = 2
+arrow-data.opt-level = 2
+arrow-schema.opt-level = 2
+blake2.opt-level = 2
+calamine.opt-level = 2
+crc32fast.opt-level = 2
+digest.opt-level = 2
+flate2.opt-level = 2
+miniz_oxide.opt-level = 2
+parquet.opt-level = 2
+password-hash.opt-level = 2
+quick-xml.opt-level = 2
+rust_decimal.opt-level = 2
+sha2.opt-level = 2
+zip.opt-level = 2
+zstd.opt-level = 2
+zstd-safe.opt-level = 2
+zstd-sys.opt-level = 2
+

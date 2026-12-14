@@ -81,7 +81,7 @@ fn session_key(home: &Path) -> io::Result<Vec<u8>> {
         write!(encoded, "{byte:02x}")?;
     }
     file.write_all(&encoded)?;
-    file.as_file().sync_all()?;
+    qsuite_storage::fs::sync_file_for_path(file.as_file(), &path)?;
     match file.persist_noclobber(path.clone()) {
         Ok(_) => Ok(bytes.to_vec()),
         Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => read(),

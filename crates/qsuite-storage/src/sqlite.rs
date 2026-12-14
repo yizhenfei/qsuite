@@ -10,7 +10,11 @@ use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-use crate::{Result, StorageError, StorageSettings, error::require_path, fs::ensure_dir};
+use crate::{
+    Result, StorageError, StorageSettings,
+    error::require_path,
+    fs::{ensure_dir, sync_file_for_path},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SqliteConfig {
@@ -356,14 +360,12 @@ pub fn vacuum_into(conn: &Connection, destination: &Path) -> Result<()> {
         )
     })?;
     conn.execute("VACUUM INTO ?1", [path])?;
-    temp.as_file()
-        .sync_all()
+    sync_file_for_path(temp.as_file(), destination)
         .map_err(|error| StorageError::io("sync temporary backup for", destination, error))?;
     temp.persist(destination)
         .map_err(|error| StorageError::io("replace backup", destination, error.error))?;
     #[cfg(unix)]
-    parent_file
-        .sync_all()
+    sync_file_for_path(&parent_file, parent)
         .map_err(|error| StorageError::io("sync backup directory", parent, error))?;
     Ok(())
 }

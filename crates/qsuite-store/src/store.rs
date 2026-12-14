@@ -89,7 +89,7 @@ pub struct DataStore {
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
-    File::open(dir)?.sync_all()?;
+    qsuite_storage::fs::sync_dir_for_path(dir)?;
     Ok(())
 }
 

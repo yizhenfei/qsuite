@@ -129,7 +129,8 @@ pub(crate) fn write_columns(
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
     let mut writer = parquet_writer(path, schema)?;
     writer.write(&batch)?;
-    writer.into_inner()?.sync_all()?;
+    let file = writer.into_inner()?;
+    qsuite_storage::fs::sync_file_for_path(&file, path)?;
     Ok(())
 }
 

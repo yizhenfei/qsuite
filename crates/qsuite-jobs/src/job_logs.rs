@@ -112,10 +112,11 @@ impl RollingLog {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("job log segment number overflow"))?;
         let staged = parent.join(format!("{LOG_NAME}.{next}"));
-        File::open(&self.path)?.sync_all()?;
+        let current = File::open(&self.path)?;
+        qsuite_storage::fs::sync_file_for_path(&current, &self.path)?;
         fs::rename(&self.path, &staged)?;
         File::create_new(&self.path)?;
-        dir.sync_all()?;
+        qsuite_storage::fs::sync_file_for_path(dir, parent)?;
         compress(&staged, false).map(|_| ())
     }
 }
