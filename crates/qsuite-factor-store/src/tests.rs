@@ -16,6 +16,7 @@ fn v9_to_v10_migration_preserves_study_factors_and_segment_evals_and_supports_se
     verify(&db);
     migrate_factor_schema(&mut db).unwrap();
     verify(&db);
+    assert!(db.prepare("SELECT 1 FROM schema_migrations WHERE namespace='factor' AND version=11 AND name='study_seed_runs'").unwrap().exists([]).unwrap());
     assert_eq!(
         db.execute("UPDATE study_factors SET origin='seeded'", [])
             .unwrap(),
@@ -516,6 +517,10 @@ fn lazy_creation_and_version_checks() {
         ("table", "mining_messages"),
         ("index", "idx_mining_messages_run"),
         ("table", "factor_lgbm_specs"),
+        ("table", "study_seed_runs"),
+        ("table", "study_seed_run_items"),
+        ("index", "idx_study_seed_runs_study"),
+        ("index", "idx_study_seed_runs_active"),
     ] {
         assert!(
             conn.query_row(
@@ -2922,4 +2927,125 @@ fn shared_formula_has_independent_reviews_fingerprints_and_mining_memory() {
         s.list_frequent_rejected_factors_in_study(b, 5).unwrap()[0].dup_count,
         2
     );
+}
+
+#[test]
+fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twice() {
+    use StudySeedExecutionOutcome::*;
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new();
+    let store = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(2);
+    let original = expression(store, "-close", FactorSource::Manual);
+    for n in 1..=18 {
+        expression(store, &format!("high * {n}"), FactorSource::Manual);
+    }
+    let segments = [StudySegmentInput {
+        name: "train".into(),
+        start_date: "2024-01-03".into(),
+        end_date: None,
+    }];
+    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let mut input = study_input("resume", &segments, &phases);
+    input.min_list_days = 0;
+    input.neutralize = "none";
+    let study = store.create_study(input).unwrap();
+    let opts = StudySeedOptions {
+        auto_curate: false,
+        min_fitness: 0.0,
+        ..Default::default()
+    };
+    let run = store.create_study_seed_run(Some("resume"), &opts).unwrap();
+    assert!(matches!(
+        store.create_study_seed_run(Some("resume"), &opts),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER take_over_after_chunk AFTER UPDATE OF evaluated_count ON study_seed_runs
+        WHEN NEW.evaluated_count > 0 BEGIN
+        UPDATE study_seed_runs SET resume_count=resume_count+1 WHERE id=NEW.id;
+        END;",
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let execute = |data: &mut qsuite_data_engine::DataEngine| {
+        store
+            .execute_study_seed_run(run.id, data, Some(&pool), Some(&stop))
+            .unwrap()
+    };
+    assert!(matches!(execute(&mut data), Interrupted));
+    let partial = store.get_study_seed_run(run.id).unwrap();
+    assert_eq!(partial.phase, StudySeedRunPhase::Evaluating);
+    assert_eq!(partial.evaluated_count, 16);
+    assert_eq!(partial.candidates_total, 19);
+    assert_eq!(partial.quality_passed_count, 1);
+    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=? AND flipped AND eval_report_json IS NOT NULL").unwrap().exists([run.id,original]).unwrap());
+    db.execute_batch("DROP TRIGGER take_over_after_chunk;
+        UPDATE study_seed_run_items SET updated_at='checkpoint';
+        CREATE TRIGGER reject_replay BEFORE INSERT ON study_seed_run_items
+        WHEN EXISTS(SELECT 1 FROM study_seed_run_items WHERE run_id=NEW.run_id AND factor_id=NEW.factor_id)
+        BEGIN SELECT RAISE(ABORT,'checkpoint replay'); END;").unwrap();
+    store
+        .record_study_seed_run_failure(run.id, "test", true)
+        .unwrap();
+    let queued = store.retry_study_seed_run(run.id).unwrap();
+    assert_eq!(queued.evaluated_count, 16);
+    stop.store(true, Ordering::Relaxed);
+    assert!(matches!(execute(&mut data), Interrupted));
+    stop.store(false, Ordering::Relaxed);
+    let Completed(done) = execute(&mut data) else {
+        panic!("interrupted")
+    };
+    assert_eq!(done.status, StudySeedRunStatus::Completed);
+    assert_eq!(done.evaluated_count, 19);
+    assert_eq!(done.deduped_count, 1);
+    assert_eq!(done.flipped_count, 1);
+    assert_eq!(done.report.unwrap().accepted_count, 1);
+    assert!(matches!(execute(&mut data), Completed(_)));
+    let counts: (usize, usize) = db
+        .query_row(
+            "SELECT count(*),sum(updated_at='checkpoint') FROM study_seed_run_items WHERE run_id=?",
+            [run.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (19, 16));
+    assert_eq!(db.query_row("SELECT count(*) FROM study_factors JOIN study_segment_evals USING(study_id,factor_id) WHERE study_id=?",[study.id],|r|r.get::<_,usize>(0)).unwrap(),1);
+    assert_fk(&db);
+}
+
+#[test]
+fn seed_run_cancellation_survives_late_failure_and_study_transitions() {
+    let f = Fixture::new();
+    let store = &f.store;
+    for (name, advance) in [("advance_seed", true), ("void_seed", false)] {
+        seed_test_study(store, name, true);
+        let id = store
+            .create_study_seed_run(Some(name), &Default::default())
+            .unwrap()
+            .id;
+        store.mark_study_seed_run_running(id, false).unwrap();
+        if advance {
+            store.advance_study(name).unwrap();
+        } else {
+            store
+                .update_study(
+                    name,
+                    UpdateStudyInput {
+                        status: Some(StudyStatus::Voided),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let run = store
+            .record_study_seed_run_failure(id, "late exit", true)
+            .unwrap();
+        assert_eq!(run.status, StudySeedRunStatus::Cancelled);
+        assert_eq!(run.consecutive_failures, 0);
+        assert!(store.retry_study_seed_run(id).is_err());
+    }
+    assert!(store.list_active_study_seed_runs().unwrap().is_empty());
 }

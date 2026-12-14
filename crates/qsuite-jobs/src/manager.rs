@@ -21,7 +21,7 @@ use qsuite_store::DataStore;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -35,6 +35,7 @@ use tokio::{
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
 mod curation;
+mod seed_runs;
 mod supervisor;
 use supervisor::{Event, WorkerSupervisor};
 
@@ -43,11 +44,12 @@ pub struct JobManager {
     inner: Arc<Inner>,
 }
 
-struct SupervisorRegistration<'a>(&'a Mutex<Option<WorkerSupervisor>>);
+struct SupervisorRegistration<'a>(&'a Inner);
 
 impl Drop for SupervisorRegistration<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        self.0.seed_shutdown.send_replace(true);
+        *self.0.supervisor.lock().unwrap() = None;
     }
 }
 
@@ -57,7 +59,11 @@ struct Inner {
     store: Store,
     scheduler: tokio::sync::Mutex<()>,
     supervisor: Mutex<Option<WorkerSupervisor>>,
-    active_seeds: Mutex<HashSet<i64>>,
+    active_seed_tasks: Mutex<HashMap<i64, u64>>,
+    seed_runner: tokio::sync::Mutex<()>,
+    seed_wake: Arc<Notify>,
+    seed_retry_wakeup: Arc<Notify>,
+    seed_shutdown: watch::Sender<bool>,
     wake: Notify,
     cancellation: watch::Sender<()>,
     retry_seq: std::sync::atomic::AtomicU64,
@@ -155,6 +161,7 @@ struct RoundProgress {
 }
 
 struct WaveExit {
+    stop_reason: Option<String>,
     code: i32,
     interrupted: bool,
     error_kind: Option<String>,
@@ -274,7 +281,11 @@ impl JobManager {
                 store,
                 scheduler: tokio::sync::Mutex::new(()),
                 supervisor: Mutex::default(),
-                active_seeds: Mutex::default(),
+                active_seed_tasks: Mutex::default(),
+                seed_runner: Default::default(),
+                seed_wake: Default::default(),
+                seed_retry_wakeup: Default::default(),
+                seed_shutdown: watch::channel(false).0,
                 wake: Notify::new(),
                 cancellation: watch::channel(()).0,
                 retry_seq: std::sync::atomic::AtomicU64::new(0),
@@ -750,7 +761,13 @@ impl JobManager {
         let (supervisor, worker) =
             WorkerSupervisor::launch(self.inner.cfg.clone(), shutdown.clone());
         *self.inner.supervisor.lock().unwrap() = Some(supervisor.clone());
-        let registration = SupervisorRegistration(&self.inner.supervisor);
+        let registration = SupervisorRegistration(&self.inner);
+        self.inner.seed_wake.notify_one();
+        self.inner.seed_shutdown.send_replace(false);
+        let mut seeds = JoinSet::new();
+        let manager = self.clone();
+        let seed_shutdown = shutdown.clone();
+        seeds.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
         let mut tasks = JoinSet::new();
         let result = loop {
             if shutting_down(&shutdown) {
@@ -780,6 +797,9 @@ impl JobManager {
             }
         };
         while let Some(result) = tasks.join_next().await {
+            report_task(result);
+        }
+        if let Some(result) = seeds.join_next().await {
             report_task(result);
         }
         drop(registration);
@@ -1024,7 +1044,7 @@ impl JobManager {
                         }
                     }
                     Some(Event::Finished(exit)) => return failure.map_or(Ok(exit), Err),
-                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true, error_kind:None }), Err),
+                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true, error_kind:None, stop_reason:None }), Err),
                 }
             }
         }.await;

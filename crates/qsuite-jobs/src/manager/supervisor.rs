@@ -41,6 +41,7 @@ struct Route {
 }
 
 struct Process {
+    retiring: bool,
     child: Child,
     lines: Lines<BufReader<ChildStdout>>,
     routes: HashMap<u64, Route>,
@@ -60,6 +61,7 @@ enum Message {
         task_id: u64,
         exit_code: i32,
         interrupted: bool,
+        stop_reason: Option<String>,
         error: Option<String>,
         error_kind: Option<String>,
     },
@@ -70,6 +72,10 @@ impl Message {
         let mut value: Value = serde_json::from_str(line).ok()?;
         match value.get("event")?.as_str()? {
             "worker_ready" => Some(Self::WorkerReady),
+            "study_seed_completed" => Some(Self::TaskProgress {
+                task_id: value.get("task_id")?.as_u64()?,
+                progress: value,
+            }),
             "task_progress" => Some(Self::TaskProgress {
                 task_id: value.get("task_id")?.as_u64()?,
                 progress: value.get_mut("progress")?.take(),
@@ -82,6 +88,10 @@ impl Message {
                 task_id: value.get("task_id")?.as_u64()?,
                 exit_code: i32::try_from(value.get("exit_code")?.as_i64()?).ok()?,
                 interrupted: value.get("interrupted")?.as_bool()?,
+                stop_reason: value
+                    .get("stop_reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 error: value
                     .get("error")
                     .and_then(Value::as_str)
@@ -141,6 +151,7 @@ impl Process {
             .spawn()?;
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         Ok(Self {
+            retiring: false,
             child,
             lines,
             routes: HashMap::new(),
@@ -160,9 +171,13 @@ impl Process {
                 task_id,
                 exit_code,
                 interrupted,
+                stop_reason,
                 error,
                 error_kind,
             } => {
+                if interrupted && stop_reason.as_deref() == Some("drain_requested") {
+                    self.retiring = true;
+                }
                 if let Some(route) = self.routes.remove(&task_id) {
                     if let Some(line) = error {
                         let _ = route.tx.send(Event::Log(line));
@@ -170,6 +185,7 @@ impl Process {
                     let _ = route.tx.send(Event::Finished(WaveExit {
                         code: exit_code,
                         interrupted,
+                        stop_reason,
                         error_kind,
                     }));
                 }
@@ -283,11 +299,14 @@ async fn supervise(
             _ = wait_deadline(deadline), if deadline.is_some() => {}
             line = async { process.as_mut().unwrap().lines.next_line().await }, if process.is_some() => {
                 if let Ok(Some(line)) = line && let Some(message) = Message::parse(&line) {
-                    process.as_mut().unwrap().route(message);
-                    continue;
+                    let worker = process.as_mut().unwrap();
+                    worker.route(message);
+                    if !worker.retiring || !worker.routes.is_empty() || drain.is_some() {
+                        continue;
+                    }
                 }
             }
-            request = requests.recv(), if drain.is_none() => {
+            request = requests.recv(), if drain.is_none() && !process.as_ref().is_some_and(|worker| worker.retiring) => {
                 let Some(request) = request else { return };
                 if dispatch(&cfg, &mut process, request).await.is_ok() {
                     continue;
@@ -309,6 +328,7 @@ async fn supervise(
                 let _ = route.tx.send(Event::Finished(WaveExit {
                     code: 3,
                     interrupted: true,
+                    stop_reason: None,
                     error_kind: None,
                 }));
             }
