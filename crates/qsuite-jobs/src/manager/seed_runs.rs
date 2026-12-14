@@ -12,6 +12,7 @@ const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
 impl JobManager {
     fn wake_seed_runner(&self) {
         self.inner.seed_wake.notify_one();
+        self.inner.autoscaler.wake.notify_one();
         if !self.inner.cluster.is_serving() && !*self.inner.seed_shutdown.borrow() {
             let manager = self.clone();
             tokio::spawn(async move { manager.seed_loop(None).await });

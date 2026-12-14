@@ -127,11 +127,31 @@ async fn session_lifecycle_and_rate_limits() {
         call(&router, "GET", me, "", "", Value::Null, 200).await.1,
         json!({"auth_enabled":true,"authenticated":false,"username":null})
     );
-    for path in ["/api/status", "/api/jobs", "/api/unknown"] {
+    for path in [
+        "/api/status",
+        "/api/jobs",
+        "/api/unknown",
+        "/api/autoscaler",
+    ] {
         assert_eq!(
             call(&router, "GET", path, "", "", Value::Null, 401).await.1,
             json!({"error":{"code":"unauthorized","message":"authentication required"}})
         );
+    }
+    for (method, path) in [
+        ("PUT", "/api/autoscaler/settings"),
+        ("POST", "/api/autoscaler/release-all"),
+    ] {
+        call(
+            &router,
+            method,
+            path,
+            "",
+            "https://console.test",
+            json!({}),
+            401,
+        )
+        .await;
     }
     let login = "/api/auth/login";
     let logout = "/api/auth/logout";

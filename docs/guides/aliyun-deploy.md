@@ -203,11 +203,94 @@ flowchart LR
 
 ---
 
-## 4. 弹性开启按量 / Spot 算力机（`qworker`）
+## 4. 弹性云算力自动扩缩容（`[autoscaler.aliyun]`，有任务自动开机、空闲自动归零）
 
-当有大批量因子挖掘任务需要冲刺时，在同地域同 VPC 内开启 `1~N` 台 **抢占式（Spot）`x86_64` 计算型实例**（如 `16C32G` 或 `32C64G`，`40G` 系统盘，**不勾公网 IP**）：
+QSuite 支持两种方式扩展远程算力：**全自动按需开退机（推荐）** 与 **手动开启固定算力机**，两者也可混合共存（自动扩缩容在计算缺口时会先扣除已在线的手动节点容量）。
 
-### 4.1 算力机一次性初始化（可固化为自定义镜像或开机 UserData 脚本）
+### 4.1 创建阿里云 RAM 最小权限子账号（标签硬隔离防误删主节点）
+
+在阿里云 **访问控制（RAM）** 中：
+1. 新建自定义权限策略（如 `QSuiteSpotAutoscalerPolicy`），粘贴以下 JSON（**关键安全边界**：`DeleteInstances` 受资源标签 `qsuite:managed = cloud-worker` 强制约束，该 AccessKey 从云平台 IAM 层面**物理无权释放主节点或其他业务机器**）：
+   ```json
+   {
+     "Version": "1",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": [
+           "ecs:DescribeInstances",
+           "ecs:DescribeImages",
+           "ecs:RunInstances",
+           "ecs:TagResources"
+         ],
+         "Resource": "*"
+       },
+       {
+         "Effect": "Allow",
+         "Action": [
+           "ecs:DeleteInstances",
+           "ecs:DeleteInstance"
+         ],
+         "Resource": "*",
+         "Condition": {
+           "StringEquals": {
+             "ecs:tag/qsuite:managed": "cloud-worker"
+           }
+         }
+       }
+     ]
+   }
+   ```
+2. 新建一个仅勾选「编程访问（OpenAPI 调用）」的 RAM 用户（如 `qsuite-autoscaler`），授予上述自定义策略，保存生成的 `AccessKey ID` 与 `AccessKey Secret`。
+
+### 4.2 在主节点 `/data/qsuite/qsuited.toml` 配置 `[autoscaler]`
+
+在主节点 `/data/qsuite/qsuited.toml`（权限 `0600`）中追加以下配置并重启 `qsuited` 容器（`cd /data/qsuite && docker compose restart qsuited`）：
+
+```toml
+[autoscaler]
+# 初始开关与上限；启动后可随时在 Web「全站配置 → 弹性云算力」实时修改并持久化
+enabled = true
+max_instances = 2
+idle_shutdown_secs = 600
+boot_timeout_secs = 420
+reconcile_interval_secs = 20
+allow_pay_as_you_go_fallback = true
+
+[autoscaler.aliyun]
+access_key_id = "LTAI5t..."
+access_key_secret = "替换为 RAM 子账号 Secret"
+region_id = "cn-hangzhou"
+# 强烈建议填入同一 VPC 下 2~3 个不同可用区的交换机 ID，大幅提升 Spot 抢占成功率
+vswitch_ids = ["vsw-可用区A", "vsw-可用区B"]
+security_group_id = "sg-与主节点内网5000/7879互通的安全组ID"
+master_private_ip = "172.16.0.10"
+# master_worker_port = 7879
+# 按优先级依次尝试的 x86_64 计算型规格（严禁混填 ARM64 如 c8y）
+instance_types = ["ecs.c8a.4xlarge", "ecs.c8i.4xlarge", "ecs.c7.4xlarge"]
+# 可选：留空则自动拉取最新阿里云官方 Debian 13/12 镜像（开机走内网源约 40s 完成 Docker 安装并并网）；
+# 若填入预装好 Docker 的自定义镜像 ID（如 "m-bp1..."），开机约 12s 即可极速并网
+# image_id = "m-bp1..."
+system_disk_category = "cloud_essd"
+system_disk_size_gb = 40
+cas_max_cache_gb = 20
+cluster_id = "default"
+```
+
+### 4.3 Web 控制台实时热调与生命周期闭环
+
+配置生效后，打开 Web 控制台 **「全站配置 → 弹性云算力」**：
+- **按缺口阶梯扩容**：提交挖掘任务、后台因子治理或课题种子筛选后，`qsuited` 自动创建无公网 IP（`0 Mbps`）的云实例（每台打上 `qsuite:managed=cloud-worker` 与 `qsuite:cluster=<cluster_id>` 标签）；优先遍历所有 `机型 × 可用区` 抢购 `SpotAsPriceGo` 抢占式实例，全部缺货且勾选回退时自动启用按量付费兜底；
+- **空闲自动归零**：队列跑空且节点连续空闲达到设定分钟数（默认 `10` 分钟）后，自动先发送 `Drain` 排空在途批次，确认零在途后调用 `DeleteInstances` 销毁退费，闲时云算力账单归 **`0`**；
+- **一键紧急刹车**：面板支持随时修改最大台数、开关自动扩缩容，或点击 **「排空并释放全部云实例」** 立即暂停买机并在当前批次算完后释放全部托管实例。
+
+---
+
+### 4.4 手动开启固定按量 / Spot 算力机（可选，无需配置阿里云 AK/SK）
+
+如果不启用自动开退机、仅偶尔手动开固定算力机，可在同地域同 VPC 内手动创建 **抢占式（Spot）`x86_64` 计算型实例**（如 `16C32G` 或 `32C64G`，`40G` 系统盘，**不勾公网 IP**）：
+
+#### 1. 算力机一次性初始化（也可制作成预装 Docker 的自定义镜像供 `4.2` 极速拉起）
 
 将以下 `<主节点私网IP>`（如 `172.16.0.10`）与 `<预共享auth_token>` 替换后执行：
 
@@ -248,7 +331,7 @@ EOF
 sudo chmod 600 /etc/qsuite/qworker.toml
 ```
 
-### 4.2 启动算力守护服务（支持开机自启、发版自动热升级与关机优雅排空）
+#### 2. 启动算力守护服务（支持开机自启、发版自动热升级与关机优雅排空）
 
 将仓库 [deploy/run-remote-worker.sh](../../deploy/run-remote-worker.sh) 放置于 `/usr/local/bin/run-remote-worker.sh`（`chmod 755`），并注册 `systemd` 服务：
 
@@ -275,7 +358,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now qworker.service
 ```
 
-### 4.3 日常扩缩容体验
+#### 3. 手动模式扩缩容体验
 
 - **开机自动扩容与接管**：算力机启动后秒级出现在 Web 控制台 **「全站配置 → 算力节点」** 列表中，按上报核数自动扩大集群并发上限并优先接管所有新计算批次（主节点若原本有本机 `qworker` 在跑，空闲 300 秒后会自动退出释放内存）。
 - **随时停机释放不丢进度**：任务跑完或想省钱关机时，直接执行 `sudo systemctl stop qworker` 或在阿里云控制台直接停止/释放实例——即便 Spot 实例在计算中途被瞬间回收，`qsuited` 也会将未完子批次自动重派给其他存活节点或主节点本机，**0 Token 浪费、0 任务报错**。

@@ -24,6 +24,7 @@ pub struct JobsConfig {
     pub layout: StorageLayout,
     pub storage: StorageSettings,
     pub wave_hook: Option<WaveHook>,
+    pub autoscaler: qsuite_storage::config::AutoscalerConfig,
     pub worker_server: Option<qsuite_storage::config::WorkerServerConfig>,
     pub worker: qsuite_storage::config::WorkerConfig,
     pub qworker_bin: PathBuf,
@@ -42,6 +43,7 @@ impl JobsConfig {
             layout,
             storage: StorageSettings::default(),
             wave_hook: None,
+            autoscaler: Default::default(),
             worker_server: None,
             worker: Default::default(),
             qworker_bin: std::env::current_exe()
