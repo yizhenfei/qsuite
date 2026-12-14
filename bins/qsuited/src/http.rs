@@ -61,6 +61,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/factors", get(list_factors))
         .route("/factors/{target}", get(get_factor).put(update_factor))
         .route("/mining/universes", get(universes::list))
+        .route("/mining/benchmarks", get(universes::benchmarks))
         .route("/jobs", get(list_jobs).post(submit_job))
         .route("/jobs/{id}", get(get_job))
         .route("/jobs/{id}/metrics", get(metrics))

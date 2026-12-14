@@ -34,6 +34,7 @@ export default function NewStudyModal({ onClose, onCreated }: {
 }) {
   const templates = useQuery(api.studyTemplates);
   const universes = useQuery(api.miningUniverses);
+  const benchmarks = useQuery(api.miningBenchmarks);
   const [template, setTemplate] = useState<StudyTemplate>();
   const [segments, setSegments] = useState<StudySegmentInput[]>([]);
   const [universe, setUniverse] = useState('all-stock');
@@ -42,7 +43,7 @@ export default function NewStudyModal({ onClose, onCreated }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
-  const marketBenchmarks = universes.data?.filter((item) => item.id.endsWith('.SH') || item.id.endsWith('.SZ')) ?? [];
+  const marketBenchmarks = benchmarks.data ?? [];
   const benchmarkOptions = marketBenchmarks.length > 0 ? marketBenchmarks : fallbackBenchmarks;
   const hasBenchmark = benchmarkOptions.some((item) => item.id === benchmark);
 
@@ -99,7 +100,7 @@ export default function NewStudyModal({ onClose, onCreated }: {
             if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
             if (value === 'all-etf') setNeutralize('none');
           }} /></label>
-          <label>基准指数<select value={benchmark} disabled={!universes.data && !universes.error}
+          <label>基准指数<select value={benchmark} disabled={!benchmarks.data && !benchmarks.error}
             onChange={(e) => setBenchmark(e.target.value)}>
             {!hasBenchmark && <option value={benchmark}>{benchmark}</option>}
             {benchmarkOptions.map((item) => (
@@ -113,6 +114,7 @@ export default function NewStudyModal({ onClose, onCreated }: {
           <label>最少上市天数<input name="days" required type="number" min={0} defaultValue={60} /></label>
         </div>
         <ErrorText message={universes.error} retry={universes.retry} />
+        <ErrorText message={benchmarks.error} retry={benchmarks.retry} />
         <ErrorText message={templates.error} retry={templates.retry} />
         <div className="field-grid two" role="group" aria-label="工作流模板">
           {templates.data?.map((t) => <button type="button" className="button study-template" key={t.id}

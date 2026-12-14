@@ -390,6 +390,13 @@ export interface MiningUniverse {
   monthly_approximation: boolean;
 }
 
+export interface MiningBenchmark {
+  id: string;
+  name: string;
+  daily_start: string;
+  daily_end: string;
+}
+
 export interface MiningSettingsInput {
   config_toml: string;
   window_secs: number;
