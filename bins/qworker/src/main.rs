@@ -5,7 +5,7 @@ use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
 use qsuite_factor_store::{
     CurateOptions, CurationRunMode, FactorStore, FactorStoreError, StudySeedExecutionOutcome,
 };
-use qsuite_llm::{
+use qsuite_mining::{
     CodexCliClient, LlmError, LlmProvider, MINING_CANDIDATES_JSON_SCHEMA, MineConfig,
     MineOrchestrator, MiningMemory, OpenAiCompatClient, RoundSummary,
 };

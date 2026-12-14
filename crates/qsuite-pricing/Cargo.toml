@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 chrono.workspace = true
-qsuite-llm.workspace = true
+qsuite-llm-client.workspace = true
 rust_decimal.workspace = true
 scraper = { version = "0.24", default-features = false }
 ego-tree = "0.10"

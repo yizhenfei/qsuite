@@ -7,10 +7,11 @@ use crate::{
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
 use qsuite_factor_store::{FactorStore, FactorStoreError, PhaseKind, StudyRecord};
-use qsuite_llm::{
+use qsuite_llm_client::{
     CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
     probe_codex_login_status,
 };
+use qsuite_mining::MineConfig;
 use qsuite_pricing::{
     ModelPriceSchedule, PricingError, checked_calculate_cost, fetch_url_text,
     parse_pricing_with_known_models, select_rates,
@@ -635,7 +636,7 @@ impl JobManager {
         }
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
-        let parameters = qsuite_llm::MineConfig::deserialize_toml(&snapshot)
+        let parameters = MineConfig::deserialize_toml(&snapshot)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
         parameters
             .validate_parameters()

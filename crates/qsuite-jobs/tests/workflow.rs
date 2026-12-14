@@ -5,7 +5,8 @@ use qsuite_jobs::{
     CostPolicy, JOBS_MIGRATIONS, Job, JobManager, JobStatus, JobsConfig, JobsError,
     PricingSourceInput, Store, SubmitMiningJobRequest, maintain_job_logs,
 };
-use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
+use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
+use qsuite_mining::MineConfig;
 use qsuite_pricing::{ModelPriceSchedule, default_deepseek_schedules};
 use qsuite_storage::{StorageSettings, config, sqlite};
 use rusqlite::{Connection, params};
@@ -176,10 +177,8 @@ fn mining_defaults_survive_restart_and_apply_to_file_submissions() {
             ..mining_request(3600, None)
         })
         .unwrap();
-    let cfg = qsuite_llm::MineConfig::deserialize_toml(
-        &fs::read_to_string(job.config_toml_path).unwrap(),
-    )
-    .unwrap();
+    let cfg =
+        MineConfig::deserialize_toml(&fs::read_to_string(job.config_toml_path).unwrap()).unwrap();
     assert_eq!(cfg.llm.batch_size, 11);
     assert_eq!(cfg.eval.start_date, "2022-01-01");
     assert_eq!(cfg.eval.end_date, None);

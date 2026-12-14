@@ -2,7 +2,7 @@ use qsuite_core::*;
 use qsuite_eval::{DedupPanelCache, EvalContext, FingerprintConfig};
 use qsuite_factor::{FactorSpec, check_factor};
 use qsuite_factor_store::*;
-use qsuite_llm::*;
+use qsuite_mining::*;
 use qsuite_store::DataStore;
 use serde_json::{Value, json};
 use std::{
@@ -146,11 +146,18 @@ impl MockProvider {
 }
 
 impl LlmProvider for MockProvider {
-    fn complete(&self, _: &str, _: &str) -> Result<CompletionResponse, LlmError> {
+    fn complete(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<CompletionResponse, qsuite_llm_client::LlmError> {
         panic!("mining should send chat messages")
     }
 
-    fn complete_messages(&self, messages: &[ChatMessage]) -> Result<CompletionResponse, LlmError> {
+    fn complete_messages(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Result<CompletionResponse, qsuite_llm_client::LlmError> {
         self.prompts.borrow_mut().push(messages.to_vec());
         Ok(CompletionResponse {
             content: self

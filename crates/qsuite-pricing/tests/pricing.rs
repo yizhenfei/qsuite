@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
+use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{
     ModelPriceSchedule, PriceRates, TimeWindow, Weekday, calculate_cost,
     default_deepseek_schedules, diff_schedules, parse_pricing_with_known_models,

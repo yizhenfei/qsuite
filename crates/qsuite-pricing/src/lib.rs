@@ -20,5 +20,5 @@ pub enum PricingError {
     #[error("pricing page fetch failed: {0}")]
     Fetch(String),
     #[error(transparent)]
-    Llm(#[from] qsuite_llm::LlmError),
+    Llm(#[from] qsuite_llm_client::LlmError),
 }

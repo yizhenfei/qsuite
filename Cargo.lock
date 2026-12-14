@@ -1665,7 +1665,8 @@ dependencies = [
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-factor-store",
- "qsuite-llm",
+ "qsuite-llm-client",
+ "qsuite-mining",
  "qsuite-pricing",
  "qsuite-storage",
  "qsuite-store",
@@ -1691,7 +1692,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "qsuite-llm"
+name = "qsuite-llm-client"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "qsuite-mining"
 version = "0.1.0"
 dependencies = [
  "chrono",
@@ -1701,6 +1715,7 @@ dependencies = [
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-store",
+ "qsuite-llm-client",
  "qsuite-store",
  "rust_decimal",
  "serde",
@@ -1708,7 +1723,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
- "ureq",
 ]
 
 [[package]]
@@ -1731,7 +1745,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "ego-tree",
- "qsuite-llm",
+ "qsuite-llm-client",
  "rust_decimal",
  "scraper",
  "serde",
@@ -1789,7 +1803,7 @@ dependencies = [
  "qsuite-core",
  "qsuite-factor-store",
  "qsuite-jobs",
- "qsuite-llm",
+ "qsuite-llm-client",
  "qsuite-pricing",
  "qsuite-storage",
  "qsuite-store",
@@ -1837,7 +1851,7 @@ dependencies = [
  "qsuite-eval",
  "qsuite-factor-store",
  "qsuite-jobs",
- "qsuite-llm",
+ "qsuite-mining",
  "qsuite-storage",
  "qsuite-store",
  "rust_decimal",

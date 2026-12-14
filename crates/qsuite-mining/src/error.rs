@@ -5,8 +5,8 @@ use std::{error::Error, fmt, io};
 macro_rules! llm_errors {
     ($($wrapped:ident($ty:ty),)*; $($message:ident: $prefix:literal,)*) => {
         #[derive(Debug)]
-        pub enum LlmError { $($wrapped($ty),)* $($message(String),)* }
-        impl fmt::Display for LlmError {
+        pub enum MiningError { $($wrapped($ty),)* $($message(String),)* }
+        impl fmt::Display for MiningError {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 match self {
                     $(Self::$wrapped(error) => fmt::Display::fmt(error, f),)*
@@ -15,7 +15,7 @@ macro_rules! llm_errors {
             }
         }
 
-        impl Error for LlmError {
+        impl Error for MiningError {
             fn source(&self) -> Option<&(dyn Error + 'static)> {
                 match self {
                     $(Self::$wrapped(error) => Some(error),)*
@@ -23,7 +23,7 @@ macro_rules! llm_errors {
                 }
             }
         }
-        $(impl From<$ty> for LlmError {
+        $(impl From<$ty> for MiningError {
             fn from(error: $ty) -> Self { Self::$wrapped(error) }
         })*
     };
@@ -36,8 +36,18 @@ llm_errors! {
     Http: "HTTP error",
     Parse: "parse error",
 }
-impl From<ureq::Error> for LlmError {
-    fn from(error: ureq::Error) -> Self {
-        Self::Http(error.to_string())
+
+pub type LlmError = MiningError;
+
+impl From<qsuite_llm_client::LlmError> for MiningError {
+    fn from(error: qsuite_llm_client::LlmError) -> Self {
+        use qsuite_llm_client::LlmError as ClientError;
+        match error {
+            ClientError::Io(e) => Self::Io(e),
+            ClientError::Config(e) => Self::Config(e),
+            ClientError::Quota(e) => Self::Quota(e),
+            ClientError::Http(e) => Self::Http(e),
+            ClientError::Parse(e) => Self::Parse(e),
+        }
     }
 }

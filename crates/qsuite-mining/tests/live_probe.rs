@@ -1,4 +1,4 @@
-use qsuite_llm::{LlmConfig, LlmProvider, OpenAiCompatClient, parse_candidates_response};
+use qsuite_mining::{LlmConfig, LlmProvider, OpenAiCompatClient, parse_candidates_response};
 use std::env;
 
 #[test]

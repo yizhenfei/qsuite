@@ -1,5 +1,5 @@
 use crate::{ModelPriceSchedule, PricingError};
-use qsuite_llm::LlmProvider;
+use qsuite_llm_client::LlmProvider;
 use rust_decimal::Decimal;
 use scraper::{Html, node::Node};
 use serde::{Deserialize, Serialize};

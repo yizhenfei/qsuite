@@ -1,4 +1,4 @@
-use crate::LlmError;
+use crate::{LlmConfig, LlmError};
 use qsuite_core::TradeDate;
 use qsuite_eval::{EvalConfig, NeutralizeMode, UniverseSpec};
 use serde::{Deserialize, Serialize};
@@ -43,40 +43,6 @@ macro_rules! section {
             }
         }
     };
-}
-
-fn default_protocol() -> String {
-    "openai_compat".into()
-}
-fn is_default_protocol(v: &str) -> bool {
-    v == "openai_compat"
-}
-
-section! { LlmConfig, "llm",
-    #[serde(default = "default_protocol", skip_serializing_if = "is_default_protocol")]
-    protocol: String = default_protocol() => |v| matches!(v.as_str(), "openai_compat" | "codex_cli"),
-    endpoint: String = String::new(),
-    model: String = String::new(),
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    api_key: Option<String> = None,
-    api_key_env: String = "QSUITE_DEEPSEEK_APIKEY".into(),
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    temperature: Option<f64> = Some(0.7) => |v| v.is_none_or(|t| (0.0..=2.0).contains(&t)),
-    supports_json_object: bool = true,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<String> = None => |v| v.as_deref().is_none_or(|s| !s.trim().is_empty()),
-    max_tokens: Option<u32> = Some(24_576) => |v| v.is_none_or(|n| n > 0),
-    timeout_secs: u64 = 300 => |v| *v > 0,
-    max_retries: usize = 3,
-    batch_size: usize = 8 => |v| *v > 0,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    extra_prompt: Option<String> = None,
-    max_repairs: usize = 2,
-    exclude_market_specific_fields: bool = true,
-    library_sample_limit: usize = 40,
-    rejected_avoid_limit: usize = 36,
-    crowded_library_limit: usize = 12,
-    feedback_window_rounds: usize = 3,
 }
 
 section! { MineEvalConfig, "eval",

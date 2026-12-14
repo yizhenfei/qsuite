@@ -13,7 +13,8 @@ members = [
     "crates/qsuite-backtest",
     "crates/qsuite-backtest-store",
     "crates/qsuite-plugin-loader",
-    "crates/qsuite-llm",
+    "crates/qsuite-llm-client",
+    "crates/qsuite-mining",
     "crates/qsuite-pricing",
     "crates/qsuite-jobs",
     "crates/qsuite-lgbm",
@@ -67,7 +68,8 @@ qsuite-strategy-sdk = { path = "crates/qsuite-strategy-sdk" }
 qsuite-backtest = { path = "crates/qsuite-backtest" }
 qsuite-backtest-store = { path = "crates/qsuite-backtest-store" }
 qsuite-plugin-loader = { path = "crates/qsuite-plugin-loader" }
-qsuite-llm = { path = "crates/qsuite-llm" }
+qsuite-llm-client = { path = "crates/qsuite-llm-client" }
+qsuite-mining = { path = "crates/qsuite-mining" }
 qsuite-pricing = { path = "crates/qsuite-pricing" }
 qsuite-jobs = { path = "crates/qsuite-jobs" }
 qsuite-lgbm = { path = "crates/qsuite-lgbm" }

@@ -9,7 +9,7 @@ use qsuite_factor_store::{
     FactorStore, MiningMessageRole, UpdateStatusInput,
 };
 use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
-use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
+use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::default_deepseek_schedules;
 use qsuite_storage::{StorageSettings, config};
 use qsuited::http::build_router;
