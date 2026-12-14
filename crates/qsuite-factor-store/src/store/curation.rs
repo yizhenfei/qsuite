@@ -135,10 +135,11 @@ fn require_idle(tx: &Connection) -> Result<()> {
 
 impl FactorStore {
     pub fn get_curation_run(&self, id: i64) -> Result<CurationRunRecord> {
-        run_by_id(&self.open_rw()?, id)
+        let reader = self.initialized_reader()?;
+        run_by_id(&reader, id)
     }
     pub fn list_curation_runs(&self, limit: usize) -> Result<Vec<CurationRunRecord>> {
-        let db = self.open_rw()?;
+        let db = self.initialized_reader()?;
         let mut stmt = db.prepare("SELECT * FROM factor_curation_runs ORDER BY id DESC LIMIT ?")?;
         let mut rows = stmt.query([limit])?;
         let mut out = Vec::new();
@@ -148,12 +149,12 @@ impl FactorStore {
         Ok(out)
     }
     pub fn get_factor_curation(&self, target: &str) -> Result<Option<FactorCurationRecord>> {
-        let mut db = self.open_rw()?;
+        let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         lookup(&tx, expression_id(&tx, target)?)
     }
     pub fn get_factor_curation_detail(&self, target: &str) -> Result<FactorCurationDetail> {
-        let mut db = self.open_rw()?;
+        let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let id = expression_id(&tx, target)?;
         let curation =
@@ -188,36 +189,34 @@ impl FactorStore {
         target: &str,
         value: Option<CurationOverride>,
     ) -> Result<FactorCurationRecord> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_idle(&tx)?;
-        let id = expression_id(&tx, target)?;
-        let Some(previous) = lookup(&tx, id)? else {
-            let (hash, raw): (String, String) = tx.query_row(
-                "SELECT expr_hash, expr_toml FROM factors WHERE id=?",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+        self.write_tx(|tx| {
+            require_idle(tx)?;
+            let id = expression_id(tx, target)?;
+            let Some(previous) = lookup(tx, id)? else {
+                let (hash, raw): (String, String) = tx.query_row(
+                    "SELECT expr_hash, expr_toml FROM factors WHERE id=?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let (mut record, _) = static_record(id, hash, &raw, value)?;
+                record.curation_version = 0;
+                record.verdict = Keep;
+                record.canonical_factor_id = Some(id);
+                save(tx, &record)?;
+
+                return Ok(record);
+            };
+            if previous.manual_override != value
+                && [previous.manual_override, value].contains(&Some(CurationOverride::ForceKeep))
+            {
+                tx.execute("UPDATE factor_curations SET curation_version=0 WHERE factor_id=?1 OR canonical_factor_id=?1",[id])?;
+            }
+            tx.execute(
+                "UPDATE factor_curations SET manual_override=? WHERE factor_id=?",
+                params![value.map(|v| v.to_string()), id],
             )?;
-            let (mut record, _) = static_record(id, hash, &raw, value)?;
-            record.curation_version = 0;
-            record.verdict = Keep;
-            record.canonical_factor_id = Some(id);
-            save(&tx, &record)?;
-            tx.commit()?;
-            return Ok(record);
-        };
-        if previous.manual_override != value
-            && [previous.manual_override, value].contains(&Some(CurationOverride::ForceKeep))
-        {
-            tx.execute("UPDATE factor_curations SET curation_version=0 WHERE factor_id=?1 OR canonical_factor_id=?1",[id])?;
-        }
-        tx.execute(
-            "UPDATE factor_curations SET manual_override=? WHERE factor_id=?",
-            params![value.map(|v| v.to_string()), id],
-        )?;
-        let record = lookup(&tx, id)?.ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
-        tx.commit()?;
-        Ok(record)
+            lookup(tx, id)?.ok_or_else(|| FactorStoreError::NotFound(id.to_string()))
+        })
     }
     pub fn curation_stats(&self) -> Result<CurationStats> {
         let Some(mut conn) = self.open_ro_if_exists()? else {
@@ -279,29 +278,27 @@ impl FactorStore {
         mode: CurationRunMode,
         seed: Option<&SeedExecution<'_>>,
     ) -> Result<CurationRunRecord> {
-        let mut conn = self.open_rw()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(seed) = seed
-            && seed.should_stop(&tx)?
-        {
-            return Err(invalid("inactive study seed run"));
-        }
-        require_idle(&tx)?;
-        tx.execute(
-            "INSERT INTO factor_curation_runs(seed_run_id,mode,status,curation_version,
+        self.write_tx(|tx| {
+            if let Some(seed) = seed
+                && seed.should_stop(tx)?
+            {
+                return Err(invalid("inactive study seed run"));
+            }
+            require_idle(tx)?;
+            tx.execute(
+                "INSERT INTO factor_curation_runs(seed_run_id,mode,status,curation_version,
              stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,
              kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at)
              VALUES (?,?,'running',?,'','',0,0,0,0,0,0,0,'{}',?)",
-            params![
-                seed.map(|s| s.id),
-                mode.to_string(),
-                CURATION_VERSION,
-                now()
-            ],
-        )?;
-        let run = run_by_id(&tx, tx.last_insert_rowid())?;
-        tx.commit()?;
-        Ok(run)
+                params![
+                    seed.map(|s| s.id),
+                    mode.to_string(),
+                    CURATION_VERSION,
+                    now()
+                ],
+            )?;
+            run_by_id(tx, tx.last_insert_rowid())
+        })
     }
 
     pub fn start_curation_run_in(
@@ -315,11 +312,7 @@ impl FactorStore {
     }
 
     pub fn reset_curation_for_full_rebuild(&self) -> Result<()> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::reset_curation_in(&tx)?;
-        tx.commit()?;
-        Ok(())
+        self.write_tx(Self::reset_curation_in)
     }
 
     pub fn reset_curation_in(tx: &rusqlite::Transaction<'_>) -> Result<()> {
@@ -328,14 +321,18 @@ impl FactorStore {
     }
 
     pub fn fail_curation_run(&self, run_id: i64, err: &str) -> Result<()> {
-        self.open_rw()?.execute("UPDATE factor_curation_runs SET status='failed',error_message=?,finished_at=? WHERE id=? AND status='running'",params![err,now(),run_id])?;
-        Ok(())
+        self.with_rw(|conn| {
+            conn.execute("UPDATE factor_curation_runs SET status='failed',error_message=?,finished_at=? WHERE id=? AND status='running'",params![err,now(),run_id])?;
+            Ok(())
+        })
     }
     pub fn recover_stale_curation_runs(&self) -> Result<usize> {
-        if !self.path().exists() {
+        if matches!(&self.backend, Backend::Lazy {path,..} if !path.exists()) {
             return Ok(0);
         }
-        Ok(self.open_rw()?.execute("UPDATE factor_curation_runs SET status='failed',error_message='interrupted by restart',finished_at=? WHERE status='running'",[now()])?)
+        self.with_rw(|conn| {
+            Ok(conn.execute("UPDATE factor_curation_runs SET status='failed',error_message='interrupted by restart',finished_at=? WHERE status='running'",[now()])?)
+        })
     }
 }
 
@@ -418,7 +415,41 @@ fn require_running(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub struct ResearchSession(Connection);
+pub struct ResearchSession(SessionBackend);
+
+enum SessionBackend {
+    Local(Connection),
+    Shared { pool: SqlitePool, read_only: bool },
+}
+
+impl ResearchSession {
+    fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        match &self.0 {
+            SessionBackend::Local(conn) => work(conn),
+            SessionBackend::Shared { pool, .. } => work(&pool.read()),
+        }
+    }
+
+    fn write<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        match &self.0 {
+            SessionBackend::Local(conn) => work(conn),
+            SessionBackend::Shared {
+                read_only: true, ..
+            } => Err(invalid("read-only research session")),
+            SessionBackend::Shared { pool, .. } => pool.with_writer(|conn| work(conn)),
+        }
+    }
+
+    fn with_writer<T>(&mut self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        match &mut self.0 {
+            SessionBackend::Local(conn) => work(conn),
+            SessionBackend::Shared {
+                read_only: true, ..
+            } => Err(invalid("read-only research session")),
+            SessionBackend::Shared { pool, .. } => pool.with_writer(work),
+        }
+    }
+}
 pub struct CurationBatch<'a> {
     pub records: &'a [FactorCurationRecord],
     pub demoted: &'a [FactorCurationRecord],
@@ -430,14 +461,19 @@ impl FactorStore {
         now()
     }
     pub fn research_session(&self, read_only: bool) -> Result<ResearchSession> {
-        let db = if read_only {
-            self.open_reader(false)?
-                .ok_or_else(|| invalid("missing factor database"))?
-        } else {
-            self.open_rw()?
+        let backend = match &self.backend {
+            Backend::Shared(pool) => SessionBackend::Shared {
+                pool: pool.clone(),
+                read_only,
+            },
+            Backend::Lazy { path, config } => SessionBackend::Local(if read_only {
+                Self::open_reader(path, config, false)?
+                    .ok_or_else(|| invalid("missing factor database"))?
+            } else {
+                Self::open_rw(path, config)?
+            }),
         };
-
-        Ok(ResearchSession(db))
+        Ok(ResearchSession(backend))
     }
     pub fn prepare_curation_run(
         &self,
@@ -481,12 +517,13 @@ impl FactorStore {
 }
 impl ResearchSession {
     pub fn reset_curation(&mut self, id: i64) -> Result<()> {
-        let db = &mut self.0;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_running(&tx, id)?;
-        reset_curations(&tx)?;
-        tx.commit()?;
-        Ok(())
+        self.with_writer(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_running(&tx, id)?;
+            reset_curations(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
     pub fn visit_targets(
         &self,
@@ -494,56 +531,60 @@ impl ResearchSession {
         opts: &CurateOptions,
         mut visit: impl FnMut(FactorCurationRecord, Option<(String, FactorSource)>),
     ) -> Result<()> {
-        let db = &self.0;
-        let mut stmt=db.prepare("SELECT f.id,f.expr_hash,f.expr_toml,f.source,c.manual_override FROM factors f LEFT JOIN factor_curations c ON f.id=c.factor_id WHERE f.kind='expr' AND (?1 OR c.factor_id IS NULL OR c.curation_version<?2) ORDER BY f.id")?;
-        let mut rows = stmt.query(params![full, CURATION_VERSION])?;
-        while let Some(row) = rows.next()? {
-            let id = row.get(0)?;
-            check_stop(opts.stop.as_deref())?;
-            let hash: String = row.get(1)?;
-            let raw: String = row.get(2)?;
-            let manual_override = row
-                .get::<_, Option<String>>(4)?
-                .map(parse_stored)
-                .transpose()?;
-            let (c, checked) = static_record(id, hash, &raw, manual_override)?;
+        self.read(|db| {
+            let mut stmt=db.prepare("SELECT f.id,f.expr_hash,f.expr_toml,f.source,c.manual_override FROM factors f LEFT JOIN factor_curations c ON f.id=c.factor_id WHERE f.kind='expr' AND (?1 OR c.factor_id IS NULL OR c.curation_version<?2) ORDER BY f.id")?;
+            let mut rows = stmt.query(params![full, CURATION_VERSION])?;
+            while let Some(row) = rows.next()? {
+                let id = row.get(0)?;
+                check_stop(opts.stop.as_deref())?;
+                let hash: String = row.get(1)?;
+                let raw: String = row.get(2)?;
+                let manual_override = row
+                    .get::<_, Option<String>>(4)?
+                    .map(parse_stored)
+                    .transpose()?;
+                let (c, checked) = static_record(id, hash, &raw, manual_override)?;
 
-            let target = match checked {
-                Some(_) => Some((raw, parse_stored(row.get(3)?)?)),
-                None => None,
-            };
-            visit(c, target);
-        }
-        Ok(())
+                let target = match checked {
+                    Some(_) => Some((raw, parse_stored(row.get(3)?)?)),
+                    None => None,
+                };
+                visit(c, target);
+            }
+            Ok(())
+        })
     }
     pub fn visit_representatives(
         &self,
         opts: &CurateOptions,
         mut visit: impl FnMut(FactorCurationRecord, FactorSource, Option<FactorFingerprint>),
     ) -> Result<()> {
-        let db = &self.0;
-        let mut stmt=db.prepare("SELECT c.*,0 folded_dup_count,f.source FROM factor_curations c JOIN factors f ON f.id=c.factor_id WHERE verdict='keep' AND curation_version>=? ORDER BY c.factor_id")?;
-        let mut rows = stmt.query([CURATION_VERSION])?;
-        let mut fps =
-            db.prepare("SELECT * FROM factor_fingerprints WHERE factor_id=? AND fp_config_hash=?")?;
-        while let Some(row) = rows.next()? {
-            check_stop(opts.stop.as_deref())?;
-            let c = read_record(row)?;
-            let fp = fps
-                .query(params![c.factor_id, c.fp_config_hash])?
-                .next()?
-                .map(fingerprint::read_fingerprint)
-                .transpose()?;
+        self.read(|db| {
+            let mut stmt=db.prepare("SELECT c.*,0 folded_dup_count,f.source FROM factor_curations c JOIN factors f ON f.id=c.factor_id WHERE verdict='keep' AND curation_version>=? ORDER BY c.factor_id")?;
+            let mut rows = stmt.query([CURATION_VERSION])?;
+            let mut fps =
+                db.prepare("SELECT * FROM factor_fingerprints WHERE factor_id=? AND fp_config_hash=?")?;
+            while let Some(row) = rows.next()? {
+                check_stop(opts.stop.as_deref())?;
+                let c = read_record(row)?;
+                let fp = fps
+                    .query(params![c.factor_id, c.fp_config_hash])?
+                    .next()?
+                    .map(fingerprint::read_fingerprint)
+                    .transpose()?;
 
-            visit(c, parse_stored(row.get("source")?)?, fp);
-        }
-        Ok(())
+                visit(c, parse_stored(row.get("source")?)?, fp);
+            }
+            Ok(())
+        })
     }
 
     pub fn has_curation_evidence(&self, c: &FactorCurationRecord, universe: &str) -> Result<bool> {
-        let mut shortcut = self.0.prepare_cached("SELECT 1 FROM factor_evals WHERE factor_id=? AND end_date<=? AND universe=? AND trading_days>=120 AND abs(rank_ic_mean)>=0.010")?;
+        self.read(|db| {
+            let mut shortcut = db.prepare_cached("SELECT 1 FROM factor_evals WHERE factor_id=? AND end_date<=? AND universe=? AND trading_days>=120 AND abs(rank_ic_mean)>=0.010")?;
 
-        Ok(shortcut.exists(params![c.factor_id, c.evidence_end_date, universe])?)
+            Ok(shortcut.exists(params![c.factor_id, c.evidence_end_date, universe])?)
+        })
     }
     pub fn commit_curation_batch(
         &mut self,
@@ -553,54 +594,55 @@ impl ResearchSession {
         seed: Option<&SeedExecution<'_>>,
         start: Instant,
     ) -> Result<()> {
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        check_stop(opts.stop.as_deref())?;
-        if let Some(seed) = seed
-            && seed.should_stop(&tx)?
-        {
-            return Err(invalid("study seed interrupted"));
-        }
-        require_running(&tx, run.id)?;
-        for c in batch.records.iter().chain(batch.demoted) {
-            tx.prepare_cached("DELETE FROM factor_fingerprints WHERE factor_id=?1 AND fp_config_hash=(SELECT fp_config_hash FROM factor_curations WHERE factor_id=?1)")?.execute([c.factor_id])?;
-            save(&tx, c)?;
-        }
-        for &(old, new) in batch.redirects {
-            tx.execute(
-                "UPDATE factor_curations SET canonical_factor_id=?1 WHERE canonical_factor_id=?2",
-                [new, old],
+        self.with_writer(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_stop(opts.stop.as_deref())?;
+            if let Some(seed) = seed
+                && seed.should_stop(&tx)?
+            {
+                return Err(invalid("study seed interrupted"));
+            }
+            require_running(&tx, run.id)?;
+            for c in batch.records.iter().chain(batch.demoted) {
+                tx.prepare_cached("DELETE FROM factor_fingerprints WHERE factor_id=?1 AND fp_config_hash=(SELECT fp_config_hash FROM factor_curations WHERE factor_id=?1)")?.execute([c.factor_id])?;
+                save(&tx, c)?;
+            }
+            for &(old, new) in batch.redirects {
+                tx.execute(
+                    "UPDATE factor_curations SET canonical_factor_id=?1 WHERE canonical_factor_id=?2",
+                    [new, old],
+                )?;
+            }
+            FactorStore::write_fingerprints(
+                &tx,
+                &batch
+                    .pending
+                    .iter()
+                    .map(|(&id, fp)| (id, fp))
+                    .collect::<Vec<_>>(),
             )?;
-        }
-        FactorStore::write_fingerprints(
-            &tx,
-            &batch
-                .pending
-                .iter()
-                .map(|(&id, fp)| (id, fp))
-                .collect::<Vec<_>>(),
-        )?;
-        run.elapsed_ms = start.elapsed().as_millis() as u64;
-        tx.execute("UPDATE factor_curation_runs SET stock_anchor_range=?, etf_anchor_range=?, stock_fp_hash=?, etf_fp_hash=?,
-                scanned_from_id=?, scanned_to_id=?, scanned_count=?, kept_count=?, dup_count=?, low_quality_count=?, elapsed_ms=?, detail_json=? WHERE id=?",
-                params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash,
-                    run.scanned_from_id, run.scanned_to_id, run.scanned_count, run.kept_count, run.dup_count,
-                    run.low_quality_count, run.elapsed_ms, serde_json::to_string(&run.detail)?, run.id])?;
-        tx.commit()?;
+            run.elapsed_ms = start.elapsed().as_millis() as u64;
+            tx.execute("UPDATE factor_curation_runs SET stock_anchor_range=?, etf_anchor_range=?, stock_fp_hash=?, etf_fp_hash=?,
+                    scanned_from_id=?, scanned_to_id=?, scanned_count=?, kept_count=?, dup_count=?, low_quality_count=?, elapsed_ms=?, detail_json=? WHERE id=?",
+                    params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash,
+                        run.scanned_from_id, run.scanned_to_id, run.scanned_count, run.kept_count, run.dup_count,
+                        run.low_quality_count, run.elapsed_ms, serde_json::to_string(&run.detail)?, run.id])?;
+            tx.commit()?;
 
-        Ok(())
+            Ok(())
+        })
     }
     pub fn complete_curation(&mut self, run: &CurationRunRecord) -> Result<()> {
-        let db = &mut self.0;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_running(&tx, run.id)?;
-        tx.execute("UPDATE factor_curation_runs SET status='completed', stock_anchor_range=?, etf_anchor_range=?,
-                stock_fp_hash=?, etf_fp_hash=?, elapsed_ms=?, finished_at=? WHERE id=?",
-                params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash, run.elapsed_ms, run.finished_at, run.id])?;
-        tx.commit()?;
+        self.with_writer(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_running(&tx, run.id)?;
+            tx.execute("UPDATE factor_curation_runs SET status='completed', stock_anchor_range=?, etf_anchor_range=?,
+                    stock_fp_hash=?, etf_fp_hash=?, elapsed_ms=?, finished_at=? WHERE id=?",
+                    params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash, run.elapsed_ms, run.finished_at, run.id])?;
+            tx.commit()?;
 
-        Ok(())
+            Ok(())
+        })
     }
 }
 pub struct SeedCandidate {
@@ -688,12 +730,12 @@ pub struct SelectedSeed {
 }
 impl ResearchSession {
     pub fn mining_study(&self, id: i64) -> Result<StudyRecord> {
-        let study = load_study(&self.0, Some(id))?;
+        let study = self.read(|db| load_study(db, Some(id)))?;
         require_phase(&study, PhaseKind::FactorMining)?;
         Ok(study)
     }
     pub fn seed_items(&self, id: i64) -> Result<HashMap<i64, SeedRunItem>> {
-        load_seed_items(&self.0, id)
+        self.read(|db| load_seed_items(db, id))
     }
     pub fn seed_candidates(
         &self,
@@ -701,43 +743,44 @@ impl ResearchSession {
         end: TradeDate,
         execution: &SeedExecution<'_>,
     ) -> Result<Vec<SeedCandidate>> {
-        let db = &self.0;
-        let scope = if study.universe == "all-etf" {
-            "etf_only"
-        } else {
-            "stock_only"
-        };
-        let mut stmt=db.prepare("SELECT f.id,f.expr_toml,f.source FROM factors f LEFT JOIN factor_curations c ON c.factor_id=f.id
- WHERE f.kind='expr' AND NOT EXISTS (SELECT 1 FROM study_factors sf WHERE sf.study_id=?1 AND sf.factor_id=f.id)
- AND (c.factor_id IS NULL OR c.asset_scope IN ('universal',?2))
- AND (?3 IS NULL OR c.rank_autocorr_1d IS NULL OR c.rank_autocorr_1d>=?3)
- AND COALESCE(c.manual_override,'')!='force_skip'
- AND (c.factor_id IS NULL OR c.manual_override='force_keep' OR c.verdict='keep'
- OR (c.verdict='empirical_deadwood' AND c.evidence_end_date>?4)) ORDER BY f.id")?;
-        let mut rows = stmt.query(params![
-            study.id,
-            scope,
-            execution.opts.min_autocorr,
-            end.to_string()
-        ])?;
-        let mut seeds = Vec::new();
-        while let Some(r) = rows.next()? {
-            if execution.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-                break;
+        self.read(|db| {
+            let scope = if study.universe == "all-etf" {
+                "etf_only"
+            } else {
+                "stock_only"
+            };
+            let mut stmt=db.prepare("SELECT f.id,f.expr_toml,f.source FROM factors f LEFT JOIN factor_curations c ON c.factor_id=f.id
+     WHERE f.kind='expr' AND NOT EXISTS (SELECT 1 FROM study_factors sf WHERE sf.study_id=?1 AND sf.factor_id=f.id)
+     AND (c.factor_id IS NULL OR c.asset_scope IN ('universal',?2))
+     AND (?3 IS NULL OR c.rank_autocorr_1d IS NULL OR c.rank_autocorr_1d>=?3)
+     AND COALESCE(c.manual_override,'')!='force_skip'
+     AND (c.factor_id IS NULL OR c.manual_override='force_keep' OR c.verdict='keep'
+     OR (c.verdict='empirical_deadwood' AND c.evidence_end_date>?4)) ORDER BY f.id")?;
+            let mut rows = stmt.query(params![
+                study.id,
+                scope,
+                execution.opts.min_autocorr,
+                end.to_string()
+            ])?;
+            let mut seeds = Vec::new();
+            while let Some(r) = rows.next()? {
+                if execution.stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    break;
+                }
+                let raw: String = r.get(1)?;
+                if let Ok(checked) = compile(&raw)
+                    && ["universal", scope].contains(&checked.asset_scope.as_str())
+                {
+                    seeds.push(SeedCandidate {
+                        id: r.get(0)?,
+                        raw,
+                        source: r.get(2)?,
+                        checked,
+                    });
+                }
             }
-            let raw: String = r.get(1)?;
-            if let Ok(checked) = compile(&raw)
-                && ["universal", scope].contains(&checked.asset_scope.as_str())
-            {
-                seeds.push(SeedCandidate {
-                    id: r.get(0)?,
-                    raw,
-                    source: r.get(2)?,
-                    checked,
-                });
-            }
-        }
-        Ok(seeds)
+            Ok(seeds)
+        })
     }
 
     pub fn cached_seed_eval(
@@ -746,29 +789,30 @@ impl ResearchSession {
         hash: &str,
         with_detail: bool,
     ) -> Result<Option<CachedSeedEval>> {
-        let db = &self.0;
-        let mut cache = db.prepare_cached(
-            "SELECT id,rank_ic_mean,fitness,ir,two_sided_turnover,detail_json
+        self.read(|db| {
+            let mut cache = db.prepare_cached(
+                "SELECT id,rank_ic_mean,fitness,ir,two_sided_turnover,detail_json
                  FROM factor_evals WHERE factor_id=? AND eval_config_hash=?",
-        )?;
+            )?;
 
-        Ok(cache
-            .query_row(params![id, hash], |r| {
-                Ok(CachedSeedEval {
-                    id: r.get(0)?,
-                    mean: r.get(1)?,
-                    fitness: r.get(2)?,
-                    ir: r.get(3)?,
-                    two_sided_turnover: r.get(4)?,
+            Ok(cache
+                .query_row(params![id, hash], |r| {
+                    Ok(CachedSeedEval {
+                        id: r.get(0)?,
+                        mean: r.get(1)?,
+                        fitness: r.get(2)?,
+                        ir: r.get(3)?,
+                        two_sided_turnover: r.get(4)?,
 
-                    detail: if with_detail {
-                        serde_json::from_str(&r.get::<_, String>(5)?).ok()
-                    } else {
-                        None
-                    },
+                        detail: if with_detail {
+                            serde_json::from_str(&r.get::<_, String>(5)?).ok()
+                        } else {
+                            None
+                        },
+                    })
                 })
-            })
-            .optional()?)
+                .optional()?)
+        })
     }
 }
 impl SeedExecution<'_> {
@@ -785,12 +829,14 @@ impl SeedExecution<'_> {
     }
 
     pub fn phase(&self, db: &ResearchSession, phase: StudySeedRunPhase) -> Result<bool> {
-        Ok(!self.stop.is_some_and(|s| s.load(Ordering::Acquire))
-            && db.0.execute(
-                "UPDATE study_seed_runs SET phase=?,updated_at=?
+        db.write(|conn| {
+            Ok(!self.stop.is_some_and(|s| s.load(Ordering::Acquire))
+                && conn.execute(
+                    "UPDATE study_seed_runs SET phase=?,updated_at=?
             WHERE id=? AND status='running' AND resume_count=?",
-                params![phase.to_string(), now(), self.id, self.resume_count],
-            )? == 1)
+                    params![phase.to_string(), now(), self.id, self.resume_count],
+                )? == 1)
+        })
     }
 
     fn progress(&self, db: &Connection, report: &StudySeedReport, count: usize) -> Result<bool> {
@@ -812,7 +858,7 @@ impl SeedExecution<'_> {
     }
 
     pub fn interrupted(&self, db: &ResearchSession) -> Result<bool> {
-        self.should_stop(&db.0)
+        db.read(|conn| self.should_stop(conn))
     }
     pub fn start_evaluating(
         &self,
@@ -820,7 +866,7 @@ impl SeedExecution<'_> {
         report: &StudySeedReport,
         count: usize,
     ) -> Result<bool> {
-        self.progress(&db.0, report, count)
+        db.write(|conn| self.progress(conn, report, count))
     }
     pub fn commit_chunk(
         &self,
@@ -829,46 +875,47 @@ impl SeedExecution<'_> {
         report: &mut StudySeedReport,
         count: &mut usize,
     ) -> Result<bool> {
-        let tx =
-            db.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !self.is_current(&tx)? {
-            return Ok(false);
-        }
-        let mut insert = tx.prepare_cached("INSERT INTO study_seed_run_items(run_id,factor_id,signal_passed,
-                quality_passed,flipped,eval_cache_hit,score_fitness,score_ir,cached_eval_id,eval_report_json,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?)")?;
-        let stamp = now();
-        for result in results {
-            let SeedCheckpoint {
-                factor_id,
-                item,
-                cached_eval_id,
-                eval_report_json,
-            } = result?;
-            insert.execute(params![
-                self.id,
-                factor_id,
-                item.signal_passed,
-                item.score.is_some(),
-                item.flipped,
-                item.cache_hit,
-                item.score.map(|s| s.0),
-                item.score.map(|s| s.1),
-                cached_eval_id,
-                eval_report_json,
-                stamp
-            ])?;
-            *count += 1;
-            report.eval_cache_hits += usize::from(item.cache_hit);
-            report.signal_passed += usize::from(item.signal_passed);
-            report.quality_passed += usize::from(item.score.is_some());
-        }
-        drop(insert);
-        if !self.progress(&tx, report, *count)? {
-            return Ok(false);
-        }
-        tx.commit()?;
-        Ok(true)
+        db.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !self.is_current(&tx)? {
+                return Ok(false);
+            }
+            let mut insert = tx.prepare_cached("INSERT INTO study_seed_run_items(run_id,factor_id,signal_passed,
+                    quality_passed,flipped,eval_cache_hit,score_fitness,score_ir,cached_eval_id,eval_report_json,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)")?;
+            let stamp = now();
+            for result in results {
+                let SeedCheckpoint {
+                    factor_id,
+                    item,
+                    cached_eval_id,
+                    eval_report_json,
+                } = result?;
+                insert.execute(params![
+                    self.id,
+                    factor_id,
+                    item.signal_passed,
+                    item.score.is_some(),
+                    item.flipped,
+                    item.cache_hit,
+                    item.score.map(|s| s.0),
+                    item.score.map(|s| s.1),
+                    cached_eval_id,
+                    eval_report_json,
+                    stamp
+                ])?;
+                *count += 1;
+                report.eval_cache_hits += usize::from(item.cache_hit);
+                report.signal_passed += usize::from(item.signal_passed);
+                report.quality_passed += usize::from(item.score.is_some());
+            }
+            drop(insert);
+            if !self.progress(&tx, report, *count)? {
+                return Ok(false);
+            }
+            tx.commit()?;
+            Ok(true)
+        })
     }
     pub fn record_dedup_progress(
         &self,
@@ -876,19 +923,21 @@ impl SeedExecution<'_> {
         done: usize,
         report: &StudySeedReport,
     ) -> Result<bool> {
-        let changed = db.0.execute(
-            "UPDATE study_seed_runs SET deduped_count=?,corr_rejected_count=?,updated_at=?
+        db.write(|conn| {
+            let changed = conn.execute(
+                "UPDATE study_seed_runs SET deduped_count=?,corr_rejected_count=?,updated_at=?
                 WHERE id=? AND status='running' AND resume_count=?",
-            params![
-                done,
-                report.corr_rejected,
-                now(),
-                self.id,
-                self.resume_count
-            ],
-        )?;
+                params![
+                    done,
+                    report.corr_rejected,
+                    now(),
+                    self.id,
+                    self.resume_count
+                ],
+            )?;
 
-        Ok(changed == 1)
+            Ok(changed == 1)
+        })
     }
     pub fn complete(
         &self,
@@ -901,99 +950,100 @@ impl SeedExecution<'_> {
         use StudySeedExecutionOutcome::*;
         let run_id = self.id;
         let seq = report.segment_seq;
-        let tx =
-            db.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if self.should_stop(&tx)? {
-            return Ok(Interrupted);
-        }
-        let current = load_study(&tx, Some(study.id))?;
-        require_phase(&current, PhaseKind::FactorMining)?;
-        if (
-            current.status,
-            current.current_segment_seq,
-            &current.universe,
-            &current.benchmark,
-            current.min_list_days,
-            &current.neutralize,
-            &current.exec_price,
-            &current.segments,
-            &current.phases,
-        ) != (
-            study.status,
-            study.current_segment_seq,
-            &study.universe,
-            &study.benchmark,
-            study.min_list_days,
-            &study.neutralize,
-            &study.exec_price,
-            &study.segments,
-            &study.phases,
-        ) {
-            return Err(FactorStoreError::StudyBoundaryViolation(
-                "study changed during seeding".into(),
-            ));
-        }
-        let mut flipped = 0;
-        let mut already = 0;
-        for SelectedSeed {
-            seed,
-            flipped: was_flipped,
-            fingerprint: fp,
-        } in selected
-        {
-            let id = if was_flipped {
-                tx.execute("INSERT INTO factors(expr_toml,expr_hash,source,created_at,updated_at,canonical_hash) VALUES(?1,?2,?3,?4,?4,?5) ON CONFLICT(expr_hash) DO NOTHING",params![seed.raw,seed.checked.expr_hash,seed.source,now(),seed.checked.canonical_hash])?;
-                tx.query_row(
-                    "SELECT id FROM factors WHERE expr_hash=?",
-                    [&seed.checked.expr_hash],
-                    |r| r.get(0),
-                )?
-            } else {
-                seed.id
-            };
-            if tx
-                .prepare_cached("SELECT 1 FROM study_factors WHERE study_id=? AND factor_id=?")?
-                .exists([study.id, id])?
+        db.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if self.should_stop(&tx)? {
+                return Ok(Interrupted);
+            }
+            let current = load_study(&tx, Some(study.id))?;
+            require_phase(&current, PhaseKind::FactorMining)?;
+            if (
+                current.status,
+                current.current_segment_seq,
+                &current.universe,
+                &current.benchmark,
+                current.min_list_days,
+                &current.neutralize,
+                &current.exec_price,
+                &current.segments,
+                &current.phases,
+            ) != (
+                study.status,
+                study.current_segment_seq,
+                &study.universe,
+                &study.benchmark,
+                study.min_list_days,
+                &study.neutralize,
+                &study.exec_price,
+                &study.segments,
+                &study.phases,
+            ) {
+                return Err(FactorStoreError::StudyBoundaryViolation(
+                    "study changed during seeding".into(),
+                ));
+            }
+            let mut flipped = 0;
+            let mut already = 0;
+            for SelectedSeed {
+                seed,
+                flipped: was_flipped,
+                fingerprint: fp,
+            } in selected
             {
-                already += 1;
-                continue;
+                let id = if was_flipped {
+                    tx.execute("INSERT INTO factors(expr_toml,expr_hash,source,created_at,updated_at,canonical_hash) VALUES(?1,?2,?3,?4,?4,?5) ON CONFLICT(expr_hash) DO NOTHING",params![seed.raw,seed.checked.expr_hash,seed.source,now(),seed.checked.canonical_hash])?;
+                    tx.query_row(
+                        "SELECT id FROM factors WHERE expr_hash=?",
+                        [&seed.checked.expr_hash],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    seed.id
+                };
+                if tx
+                    .prepare_cached("SELECT 1 FROM study_factors WHERE study_id=? AND factor_id=?")?
+                    .exists([study.id, id])?
+                {
+                    already += 1;
+                    continue;
+                }
+                flipped += usize::from(was_flipped);
+                tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES(?1,?2,'accepted','seeded',?3,?3)",params![study.id,id,now()])?;
+                let (cached,json): (Option<i64>,Option<String>) = tx.prepare_cached(
+                    "SELECT cached_eval_id,eval_report_json FROM study_seed_run_items WHERE run_id=? AND factor_id=?")?
+                    .query_row([run_id,seed.id],|r| Ok((r.get(0)?,r.get(1)?)))?;
+                if let Some(eval_id) = cached {
+                    tx.execute("INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?,?,?,?)",params![study.id,id,seq,eval_id])?;
+                } else {
+                    let r = serde_json::from_str(
+                        &json.ok_or_else(|| invalid("missing checkpointed evaluation"))?,
+                    )?;
+                    eval::archive_eval(&tx, study, seq, &record(&tx, study.id, id)?, &r)?;
+                }
+                FactorStore::write_fingerprints(&tx, &[(id, &fp)])?;
+                report.accepted_factor_ids.push(id);
             }
-            flipped += usize::from(was_flipped);
-            tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES(?1,?2,'accepted','seeded',?3,?3)",params![study.id,id,now()])?;
-            let (cached,json): (Option<i64>,Option<String>) = tx.prepare_cached(
-                "SELECT cached_eval_id,eval_report_json FROM study_seed_run_items WHERE run_id=? AND factor_id=?")?
-                .query_row([run_id,seed.id],|r| Ok((r.get(0)?,r.get(1)?)))?;
-            if let Some(eval_id) = cached {
-                tx.execute("INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?,?,?,?)",params![study.id,id,seq,eval_id])?;
-            } else {
-                let r = serde_json::from_str(
-                    &json.ok_or_else(|| invalid("missing checkpointed evaluation"))?,
-                )?;
-                eval::archive_eval(&tx, study, seq, &record(&tx, study.id, id)?, &r)?;
+            report.accepted_count = report.accepted_factor_ids.len();
+            report.elapsed_ms = started.elapsed().as_millis() as u64;
+            if self.should_stop(&tx)? {
+                return Ok(Interrupted);
             }
-            FactorStore::write_fingerprints(&tx, &[(id, &fp)])?;
-            report.accepted_factor_ids.push(id);
-        }
-        report.accepted_count = report.accepted_factor_ids.len();
-        report.elapsed_ms = started.elapsed().as_millis() as u64;
-        if self.should_stop(&tx)? {
-            return Ok(Interrupted);
-        }
-        tx.execute(
-            "UPDATE study_seed_runs SET status='completed',phase='completed',accepted_count=?1,
-             flipped_count=?2,already_in_study_count=?3,report_json=?4,finished_at=?5,
-             updated_at=?5,error_message=NULL,consecutive_failures=0 WHERE id=?6",
-            params![
-                report.accepted_count,
-                flipped,
-                already,
-                serde_json::to_string(&report)?,
-                now(),
-                run_id
-            ],
-        )?;
-        let saved = seed_run_by_id(&tx, run_id)?;
-        tx.commit()?;
-        Ok(Completed(saved))
+            tx.execute(
+                "UPDATE study_seed_runs SET status='completed',phase='completed',accepted_count=?1,
+                 flipped_count=?2,already_in_study_count=?3,report_json=?4,finished_at=?5,
+                 updated_at=?5,error_message=NULL,consecutive_failures=0 WHERE id=?6",
+                params![
+                    report.accepted_count,
+                    flipped,
+                    already,
+                    serde_json::to_string(&report)?,
+                    now(),
+                    run_id
+                ],
+            )?;
+            let saved = seed_run_by_id(&tx, run_id)?;
+            tx.commit()?;
+            Ok(Completed(saved))
+        })
     }
 }

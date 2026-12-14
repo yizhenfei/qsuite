@@ -12,106 +12,106 @@ impl FactorStore {
         study_id: i64,
         input: CreateLgbmFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)> {
-        let mut conn = self.open_rw()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let study = load_study(&tx, Some(study_id))?;
-        require_phase(&study, PhaseKind::FactorCombine)?;
-        let report = input.report;
-        eval::check_end(
-            &study,
-            study.current_segment_seq,
-            &report.eval.config.end_date.to_string(),
-        )?;
-        if let Some(name) = input.name {
-            validate_factor_name(name)?;
-        }
-        if let Some(name) = input.name
-            && let Some(existing_id) = tx
-                .query_row(
-                    "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
-  WHERE sf.study_id=? AND f.name=?",
-                    params![study_id, name],
-                    |r| r.get(0),
-                )
-                .optional()?
-        {
-            return Err(FactorStoreError::DuplicateName {
-                existing_id,
-                name: name.into(),
-            });
-        }
-        let parents: BTreeSet<_> = input.parent_ids.iter().copied().collect();
-        for parent_id in &parents {
-            let is_expr = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM factors WHERE id=?1 AND kind='expr')",
-                [parent_id],
-                |row| row.get::<_, bool>(0),
+        self.write_tx(|tx| {
+            let study = load_study(tx, Some(study_id))?;
+            require_phase(&study, PhaseKind::FactorCombine)?;
+            let report = input.report;
+            eval::check_end(
+                &study,
+                study.current_segment_seq,
+                &report.eval.config.end_date.to_string(),
             )?;
-            if !is_expr {
-                return Err(FactorStoreError::InvalidInput(format!(
-                    "LightGBM parent #{parent_id} must be an existing expression factor"
-                )));
+            if let Some(name) = input.name {
+                validate_factor_name(name)?;
             }
-        }
-
-        let id = if let Some(id) = reusable(&tx, study_id, &report.combo_hash, FactorKind::Lgbm)? {
-            let train_end: String = tx.query_row(
-                "SELECT train_end_date FROM factor_lgbm_specs WHERE factor_id=?",
-                [id],
-                |r| r.get(0),
-            )?;
-            eval::check_end(&study, study.current_segment_seq, &train_end)?;
-
-            id
-        } else {
-            check_name(&tx, input.name, 0)?;
-            tx.execute(
-            "INSERT INTO factors (name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
-             VALUES (?1,?2,'',?3,'lgbm','manual',?4,?4)",
-            params![input.name, input.description, report.combo_hash, now()],
-        )?;
-            let id = tx.last_insert_rowid();
-            for parent_id in parents {
-                tx.execute(
-                    "INSERT INTO factor_parents(child_id,parent_id) VALUES (?1,?2)",
-                    [id, parent_id],
+            if let Some(name) = input.name
+                && let Some(existing_id) = tx
+                    .query_row(
+                        "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
+      WHERE sf.study_id=? AND f.name=?",
+                        params![study_id, name],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+            {
+                return Err(FactorStoreError::DuplicateName {
+                    existing_id,
+                    name: name.into(),
+                });
+            }
+            let parents: BTreeSet<_> = input.parent_ids.iter().copied().collect();
+            for parent_id in &parents {
+                let is_expr = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM factors WHERE id=?1 AND kind='expr')",
+                    [parent_id],
+                    |row| row.get::<_, bool>(0),
                 )?;
+                if !is_expr {
+                    return Err(FactorStoreError::InvalidInput(format!(
+                        "LightGBM parent #{parent_id} must be an existing expression factor"
+                    )));
+                }
             }
-            let config = &report.eval.config;
-            tx.execute(
-                "INSERT INTO factor_lgbm_specs (
-                factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date,
-                train_end_date, combine_config_json, input_factors_json, model_artifacts_json,
-                folds_json, feature_importance_json, oos_predicted_cells
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                params![
-                    id,
-                    config.universe,
-                    config.benchmark,
-                    input.train_min_list_days,
-                    config.start_date.to_string(),
-                    config.end_date.to_string(),
-                    serde_json::to_string(&report.combine_config)?,
-                    serde_json::to_string(input.input_factors)?,
-                    serde_json::to_string(input.model_artifacts)?,
-                    serde_json::to_string(&report.folds)?,
-                    serde_json::to_string(&report.feature_importance)?,
-                    report.oos_predicted_cells,
-                ],
+
+            let id = if let Some(id) = reusable(tx, study_id, &report.combo_hash, FactorKind::Lgbm)? {
+                let train_end: String = tx.query_row(
+                    "SELECT train_end_date FROM factor_lgbm_specs WHERE factor_id=?",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                eval::check_end(&study, study.current_segment_seq, &train_end)?;
+
+                id
+            } else {
+                check_name(tx, input.name, 0)?;
+                tx.execute(
+                "INSERT INTO factors (name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
+                 VALUES (?1,?2,'',?3,'lgbm','manual',?4,?4)",
+                params![input.name, input.description, report.combo_hash, now()],
             )?;
-            id
-        };
-        attach(&tx, study_id, id, StudyFactorOrigin::Combined)?;
-        let factor = record(&tx, study_id, id)?;
-        let eval_id = eval::archive_eval(
-            &tx,
-            &study,
-            study.current_segment_seq,
-            &factor,
-            &report.eval,
-        )?;
-        tx.commit()?;
-        Ok((factor, eval_id))
+                let id = tx.last_insert_rowid();
+                for parent_id in parents {
+                    tx.execute(
+                        "INSERT INTO factor_parents(child_id,parent_id) VALUES (?1,?2)",
+                        [id, parent_id],
+                    )?;
+                }
+                let config = &report.eval.config;
+                tx.execute(
+                    "INSERT INTO factor_lgbm_specs (
+                    factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date,
+                    train_end_date, combine_config_json, input_factors_json, model_artifacts_json,
+                    folds_json, feature_importance_json, oos_predicted_cells
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        id,
+                        config.universe,
+                        config.benchmark,
+                        input.train_min_list_days,
+                        config.start_date.to_string(),
+                        config.end_date.to_string(),
+                        serde_json::to_string(&report.combine_config)?,
+                        serde_json::to_string(input.input_factors)?,
+                        serde_json::to_string(input.model_artifacts)?,
+                        serde_json::to_string(&report.folds)?,
+                        serde_json::to_string(&report.feature_importance)?,
+                        report.oos_predicted_cells,
+                    ],
+                )?;
+                id
+            };
+            attach(tx, study_id, id, StudyFactorOrigin::Combined)?;
+            let factor = record(tx, study_id, id)?;
+            let eval_id = eval::archive_eval(
+                tx,
+                &study,
+                study.current_segment_seq,
+                &factor,
+                &report.eval,
+            )?;
+
+            Ok((factor, eval_id))
+        })
     }
 }
 

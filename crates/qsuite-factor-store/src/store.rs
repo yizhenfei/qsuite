@@ -1,8 +1,8 @@
 use crate::*;
 use chrono::{DateTime, NaiveDate, Utc};
 use qsuite_factor::{FactorSpec, check_factor};
-use qsuite_storage::sqlite::{self, Migration, SqliteConfig};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use qsuite_storage::sqlite::{self, Migration, PooledReader, SqliteConfig, SqlitePool};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -17,9 +17,38 @@ mod lgbm;
 pub(crate) mod mining;
 
 #[derive(Debug, Clone)]
+enum Backend {
+    Lazy { path: PathBuf, config: SqliteConfig },
+    Shared(SqlitePool),
+}
+
+#[derive(Debug, Clone)]
 pub struct FactorStore {
-    path: PathBuf,
-    config: SqliteConfig,
+    backend: Backend,
+}
+
+enum Reader<'a> {
+    Local(Connection),
+    Shared(PooledReader<'a>),
+}
+
+impl std::ops::Deref for Reader<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Local(conn) => conn,
+            Self::Shared(conn) => conn,
+        }
+    }
+}
+
+impl std::ops::DerefMut for Reader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        match self {
+            Self::Local(conn) => conn,
+            Self::Shared(conn) => conn,
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, FactorStoreError>;
@@ -379,27 +408,91 @@ impl FactorStore {
 
     pub fn with_config(path: impl Into<PathBuf>, config: &SqliteConfig) -> Self {
         Self {
-            path: path.into(),
-            config: *config,
+            backend: Backend::Lazy {
+                path: path.into(),
+                config: *config,
+            },
         }
     }
-    pub fn path(&self) -> &Path {
-        &self.path
+
+    pub fn from_pool(pool: SqlitePool) -> Self {
+        Self {
+            backend: Backend::Shared(pool),
+        }
     }
-    fn open_rw(&self) -> Result<Connection> {
-        let mut conn = sqlite::open_read_write(&self.path, &self.config)?;
+
+    pub fn path(&self) -> &Path {
+        match &self.backend {
+            Backend::Lazy { path, .. } => path,
+            Backend::Shared(pool) => pool.path(),
+        }
+    }
+
+    fn exists(&self) -> Result<bool> {
+        match &self.backend {
+            Backend::Lazy { path, .. } => Ok(path.try_exists()?),
+            Backend::Shared(_) => Ok(true),
+        }
+    }
+
+    fn require_database(&self, target: &str) -> Result<()> {
+        if !self.exists()? {
+            return Err(FactorStoreError::NotFound(target.into()));
+        }
+        Ok(())
+    }
+
+    fn open_rw(path: &Path, config: &SqliteConfig) -> Result<Connection> {
+        let mut conn = sqlite::open_read_write(path, config)?;
         migrate_factor_schema(&mut conn)?;
         Ok(conn)
     }
 
-    fn open_ro_if_exists(&self) -> Result<Option<Connection>> {
-        self.open_reader(true)
+    fn with_rw<T>(&self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        match &self.backend {
+            Backend::Lazy { path, config } => work(&mut Self::open_rw(path, config)?),
+            Backend::Shared(pool) => pool.with_writer(work),
+        }
     }
-    fn open_reader(&self, allow_migration: bool) -> Result<Option<Connection>> {
-        if !self.path.try_exists()? {
+
+    fn write_tx<T>(&self, work: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        match &self.backend {
+            Backend::Lazy { path, config } => {
+                let mut conn = Self::open_rw(path, config)?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let out = work(&tx)?;
+                tx.commit()?;
+                Ok(out)
+            }
+            Backend::Shared(pool) => pool.write_tx(work),
+        }
+    }
+
+    fn initialized_reader(&self) -> Result<Reader<'_>> {
+        match &self.backend {
+            Backend::Lazy { path, config } => Ok(Reader::Local(Self::open_rw(path, config)?)),
+            Backend::Shared(pool) => Ok(Reader::Shared(pool.read())),
+        }
+    }
+
+    fn open_ro_if_exists(&self) -> Result<Option<Reader<'_>>> {
+        match &self.backend {
+            Backend::Lazy { path, config } => {
+                Ok(Self::open_reader(path, config, true)?.map(Reader::Local))
+            }
+            Backend::Shared(pool) => Ok(Some(Reader::Shared(pool.read()))),
+        }
+    }
+
+    fn open_reader(
+        path: &Path,
+        config: &SqliteConfig,
+        allow_migration: bool,
+    ) -> Result<Option<Connection>> {
+        if !path.try_exists()? {
             return Ok(None);
         }
-        let mut conn = sqlite::open_read_only(&self.path, &self.config)?;
+        let mut conn = sqlite::open_read_only(path, config)?;
         let has_factors: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1
              FROM sqlite_schema
@@ -420,16 +513,10 @@ impl FactorStore {
             )),
             _ => {
                 drop(conn);
-                self.open_rw()?;
-                Ok(Some(sqlite::open_read_only(&self.path, &self.config)?))
+                Self::open_rw(path, config)?;
+                Ok(Some(sqlite::open_read_only(path, config)?))
             }
         }
-    }
-    fn existing_rw(&self, target: &str) -> Result<Connection> {
-        if !self.path.try_exists()? {
-            return Err(FactorStoreError::NotFound(target.into()));
-        }
-        self.open_rw()
     }
     pub fn create_factor(&self, input: CreateFactorInput<'_>) -> Result<FactorRecord> {
         self.create_factor_in_study(self.resolve_study(None)?.id, input)
@@ -439,78 +526,76 @@ impl FactorStore {
         study_id: i64,
         input: CreateFactorInput<'_>,
     ) -> Result<FactorRecord> {
-        let mut conn = self.open_rw()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_phase(&load_study(&tx, Some(study_id))?, PhaseKind::FactorMining)?;
-        let spec = FactorSpec::parse_toml(input.expr_toml).map_err(FactorStoreError::Factor)?;
-        let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
-        let hash = checked.expr_hash;
-        let mut reuse = reusable(&tx, study_id, &hash, FactorKind::Expr)?;
-        if reuse.is_none() && input.source == FactorSource::Llm {
-            let mut stmt=tx.prepare("SELECT f.id,f.expr_toml,sf.factor_id IS NOT NULL
-             FROM factors f LEFT JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1
-             WHERE f.kind='expr' AND f.canonical_hash=?2 ORDER BY (f.source='manual') DESC,f.id ASC")?;
-            let mut rows = stmt.query(params![study_id, checked.canonical_hash])?;
-            while let Some(row) = rows.next()? {
-                let raw: String = row.get(1)?;
-                if FactorSpec::parse_toml(&raw)
-                    .and_then(|s| check_factor(&s))
-                    .is_ok_and(|c| c.oriented_canonical_hash == checked.oriented_canonical_hash)
-                {
-                    let existing_id = row.get(0)?;
-                    if row.get::<_, bool>(2)? {
-                        return Err(FactorStoreError::DuplicateExprHash {
-                            existing_id,
-                            expr_hash: hash,
-                        });
+        self.write_tx(|tx| {
+            require_phase(&load_study(tx, Some(study_id))?, PhaseKind::FactorMining)?;
+            let spec = FactorSpec::parse_toml(input.expr_toml).map_err(FactorStoreError::Factor)?;
+            let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
+            let hash = checked.expr_hash;
+            let mut reuse = reusable(tx, study_id, &hash, FactorKind::Expr)?;
+            if reuse.is_none() && input.source == FactorSource::Llm {
+                let mut stmt=tx.prepare("SELECT f.id,f.expr_toml,sf.factor_id IS NOT NULL
+                 FROM factors f LEFT JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?1
+                 WHERE f.kind='expr' AND f.canonical_hash=?2 ORDER BY (f.source='manual') DESC,f.id ASC")?;
+                let mut rows = stmt.query(params![study_id, checked.canonical_hash])?;
+                while let Some(row) = rows.next()? {
+                    let raw: String = row.get(1)?;
+                    if FactorSpec::parse_toml(&raw)
+                        .and_then(|s| check_factor(&s))
+                        .is_ok_and(|c| c.oriented_canonical_hash == checked.oriented_canonical_hash)
+                    {
+                        let existing_id = row.get(0)?;
+                        if row.get::<_, bool>(2)? {
+                            return Err(FactorStoreError::DuplicateExprHash {
+                                existing_id,
+                                expr_hash: hash,
+                            });
+                        }
+                        reuse = Some(existing_id);
+                        break;
                     }
-                    reuse = Some(existing_id);
-                    break;
                 }
             }
-        }
-        let id = if let Some(id) = reuse {
-            tx.execute(
-                "UPDATE factors SET canonical_hash=?1 WHERE id=?2 AND canonical_hash IS NULL",
-                params![checked.canonical_hash, id],
-            )?;
-            id
-        } else {
-            if let Some(name) = input.name {
-                validate_factor_name(name)?;
-            }
-            check_name(&tx, input.name, 0)?;
-            let parents = input
-                .parents
-                .iter()
-                .map(|p| resolve(&tx, p))
-                .collect::<Result<BTreeSet<_>>>()?;
-            let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
-            tx.execute(
- "INSERT INTO factors (name,description,expr_toml,expr_hash,source,source_model,created_at,updated_at,canonical_hash)
-                    VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8)",
-                    params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now(),checked.canonical_hash])?;
-            let id = tx.last_insert_rowid();
-            for parent in parents {
+            let id = if let Some(id) = reuse {
                 tx.execute(
-                    "INSERT INTO factor_parents(child_id,parent_id) VALUES (?1,?2)",
-                    [id, parent],
+                    "UPDATE factors SET canonical_hash=?1 WHERE id=?2 AND canonical_hash IS NULL",
+                    params![checked.canonical_hash, id],
                 )?;
-            }
-            id
-        };
-        attach(
-            &tx,
-            study_id,
-            id,
-            match input.source {
-                FactorSource::Llm => StudyFactorOrigin::Mined,
-                FactorSource::Manual => StudyFactorOrigin::Manual,
-            },
-        )?;
-        let factor = record(&tx, study_id, id)?;
-        tx.commit()?;
-        Ok(factor)
+                id
+            } else {
+                if let Some(name) = input.name {
+                    validate_factor_name(name)?;
+                }
+                check_name(tx, input.name, 0)?;
+                let parents = input
+                    .parents
+                    .iter()
+                    .map(|p| resolve(tx, p))
+                    .collect::<Result<BTreeSet<_>>>()?;
+                let source_model = input.source_model.map(str::trim).filter(|s| !s.is_empty());
+                tx.execute(
+     "INSERT INTO factors (name,description,expr_toml,expr_hash,source,source_model,created_at,updated_at,canonical_hash)
+                        VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8)",
+                        params![input.name,input.description,input.expr_toml,hash,input.source.to_string(),source_model,now(),checked.canonical_hash])?;
+                let id = tx.last_insert_rowid();
+                for parent in parents {
+                    tx.execute(
+                        "INSERT INTO factor_parents(child_id,parent_id) VALUES (?1,?2)",
+                        [id, parent],
+                    )?;
+                }
+                id
+            };
+            attach(
+                tx,
+                study_id,
+                id,
+                match input.source {
+                    FactorSource::Llm => StudyFactorOrigin::Mined,
+                    FactorSource::Manual => StudyFactorOrigin::Manual,
+                },
+            )?;
+            record(tx, study_id, id)
+        })
     }
     pub fn get_factor(&self, target: &str) -> Result<FactorRecord> {
         self.get_factor_in_study(None, target)
@@ -523,9 +608,7 @@ impl FactorStore {
         record(&tx, load_study(&tx, study_id)?.id, resolve(&tx, target)?)
     }
     pub fn update_factor_status(&self, input: UpdateStatusInput<'_>) -> Result<FactorRecord> {
-        if !self.path.try_exists()? {
-            return Err(FactorStoreError::NotFound(input.target.into()));
-        }
+        self.require_database(input.target)?;
         self.update_factor_status_in_study(self.resolve_study(None)?.id, input)
     }
     pub fn update_factor_status_in_study(
@@ -549,9 +632,7 @@ impl FactorStore {
     }
 
     pub fn update_factor(&self, input: UpdateFactorInput<'_>) -> Result<FactorRecord> {
-        if !self.path.try_exists()? {
-            return Err(FactorStoreError::NotFound(input.target.into()));
-        }
+        self.require_database(input.target)?;
         self.update_factor_in_study(self.resolve_study(None)?.id, input)
     }
     pub fn update_factor_in_study(
@@ -559,60 +640,59 @@ impl FactorStore {
         study_id: i64,
         input: UpdateFactorInput<'_>,
     ) -> Result<FactorRecord> {
-        let mut conn = self.existing_rw(input.target)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = resolve(&tx, input.target)?;
-        let study = load_study(&tx, Some(study_id))?;
-        let existing = record(&tx, study_id, id)?;
-        if input.status.is_some() || input.status_note.is_some() {
-            require_phase(&study, production_phase(existing.kind))?;
-        }
-        let status = input.status.unwrap_or(existing.status).to_string();
-        if matches!(
-            input.status,
-            Some(FactorStatus::Accepted | FactorStatus::Evaluated)
-        ) && !tx.query_row(
-            "SELECT EXISTS(SELECT 1
+        self.require_database(input.target)?;
+        self.write_tx(|tx| {
+            let id = resolve(tx, input.target)?;
+            let study = load_study(tx, Some(study_id))?;
+            let existing = record(tx, study_id, id)?;
+            if input.status.is_some() || input.status_note.is_some() {
+                require_phase(&study, production_phase(existing.kind))?;
+            }
+            let status = input.status.unwrap_or(existing.status).to_string();
+            if matches!(
+                input.status,
+                Some(FactorStatus::Accepted | FactorStatus::Evaluated)
+            ) && !tx.query_row(
+                "SELECT EXISTS(SELECT 1
              FROM study_segment_evals
              WHERE factor_id=?1 AND study_id=?2 AND segment_seq<=?3)",
-            params![id, study_id, study.current_segment_seq],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err(FactorStoreError::InvalidStatusTransition(format!(
-                "cannot mark factor as '{status}' without at least one evaluation record"
-            )));
-        }
-        if let Some(Some(name)) = input.name {
-            validate_factor_name(name)?;
-            check_name(&tx, Some(name), id)?;
-        }
-        let stamp = now();
-        if input.status.is_some() || input.status_note.is_some() {
-            tx.execute(
-                "UPDATE study_factors SET status=?,status_note=?,updated_at=?
+                params![id, study_id, study.current_segment_seq],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(FactorStoreError::InvalidStatusTransition(format!(
+                    "cannot mark factor as '{status}' without at least one evaluation record"
+                )));
+            }
+            if let Some(Some(name)) = input.name {
+                validate_factor_name(name)?;
+                check_name(tx, Some(name), id)?;
+            }
+            let stamp = now();
+            if input.status.is_some() || input.status_note.is_some() {
+                tx.execute(
+                    "UPDATE study_factors SET status=?,status_note=?,updated_at=?
              WHERE study_id=? AND factor_id=?",
-                params![
-                    status,
-                    input.status_note.unwrap_or(existing.status_note.as_deref()),
-                    stamp,
-                    study_id,
-                    id
-                ],
-            )?;
-        }
-        if input.name.is_some() || input.description.is_some() {
-            tx.execute(
-                "UPDATE factors SET name=?,description=?,updated_at=? WHERE id=?",
-                params![
-                    input.name.unwrap_or(existing.name.as_deref()),
-                    input.description.unwrap_or(existing.description.as_deref()),
-                    stamp,
-                    id
-                ],
-            )?;
-        }
-        let factor = record(&tx, study_id, id)?;
-        tx.commit()?;
-        Ok(factor)
+                    params![
+                        status,
+                        input.status_note.unwrap_or(existing.status_note.as_deref()),
+                        stamp,
+                        study_id,
+                        id
+                    ],
+                )?;
+            }
+            if input.name.is_some() || input.description.is_some() {
+                tx.execute(
+                    "UPDATE factors SET name=?,description=?,updated_at=? WHERE id=?",
+                    params![
+                        input.name.unwrap_or(existing.name.as_deref()),
+                        input.description.unwrap_or(existing.description.as_deref()),
+                        stamp,
+                        id
+                    ],
+                )?;
+            }
+            record(tx, study_id, id)
+        })
     }
 }

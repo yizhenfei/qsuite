@@ -269,7 +269,7 @@ impl FactorStore {
     }
 
     pub fn list_study_templates(&self) -> Result<Vec<StudyTemplateRecord>> {
-        let mut conn = self.open_rw()?;
+        let mut conn = self.initialized_reader()?;
         let tx = conn.transaction()?;
         let mut stmt = tx.prepare(
             "SELECT id,key,name,description,is_default
@@ -404,19 +404,16 @@ impl FactorStore {
         })
     }
 
-    fn write_study(&self, write: impl FnOnce(&Connection) -> Result<i64>) -> Result<StudyRecord> {
-        let mut conn = self.open_rw()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = write(&tx)?;
-        let saved = load_study(&tx, Some(id))?;
+    fn saved_study(tx: &Transaction<'_>, id: i64) -> Result<StudyRecord> {
+        let saved = load_study(tx, Some(id))?;
         if !saved.is_phase_active(PhaseKind::FactorMining) {
-            curation::cancel_study_seeds(&tx, id)?;
+            curation::cancel_study_seeds(tx, id)?;
         }
-        tx.commit()?;
         Ok(saved)
     }
+
     pub fn create_study(&self, input: CreateStudyInput<'_>) -> Result<StudyRecord> {
-        self.write_study(|db| {
+        self.write_tx(|db| {
             validate_name(db, input.name.trim(), 0)?;
             validate_contract(&input)?;
             if input.set_default {
@@ -439,69 +436,87 @@ impl FactorStore {
             )?;
             let id = db.last_insert_rowid();
             write_segments(db, id, &input, &stamp)?;
-            Ok(id)
+            Self::saved_study(db, id)
         })
     }
 
     pub fn update_study(&self, target: &str, input: UpdateStudyInput<'_>) -> Result<StudyRecord> {
-        self.write_study(|db| {
-            let id = resolve_id(db, Some(target))?;
-            let s = load_study(db, Some(id))?;
-            let change =
-                input.segments.is_some() || input.phases.is_some() || input.universe.is_some() || input.benchmark.is_some() || input.min_list_days.is_some() || input.neutralize.is_some() || input.exec_price.is_some();
-            if change && !is_draft(db, &s)? {
-                return Err(StudyBoundaryViolation("study contract is locked after research activity begins".into()));
+        self.write_tx(|tx| Self::update_study_in(tx, target, input))
+    }
+
+    pub fn update_study_in(
+        tx: &Transaction<'_>,
+        target: &str,
+        input: UpdateStudyInput<'_>,
+    ) -> Result<StudyRecord> {
+        let id = resolve_id(tx, Some(target))?;
+        let s = load_study(tx, Some(id))?;
+        let change = input.segments.is_some()
+            || input.phases.is_some()
+            || input.universe.is_some()
+            || input.benchmark.is_some()
+            || input.min_list_days.is_some()
+            || input.neutralize.is_some()
+            || input.exec_price.is_some();
+        if change && !is_draft(tx, &s)? {
+            return Err(StudyBoundaryViolation(
+                "study contract is locked after research activity begins".into(),
+            ));
+        }
+        let name = input.name.unwrap_or(&s.name).trim();
+        validate_name(tx, name, id)?;
+        let segments: Vec<_> = s
+            .segments
+            .iter()
+            .map(|x| StudySegmentInput {
+                name: x.name.clone(),
+                start_date: x.start_date.clone(),
+                end_date: x.end_date.clone(),
+            })
+            .collect();
+        let merged = CreateStudyInput {
+            name,
+            description: input.description.unwrap_or(&s.description),
+            universe: input.universe.unwrap_or(&s.universe).trim(),
+            benchmark: input.benchmark.unwrap_or(&s.benchmark),
+            min_list_days: input.min_list_days.unwrap_or(s.min_list_days),
+            neutralize: input.neutralize.unwrap_or(&s.neutralize),
+            exec_price: input.exec_price.unwrap_or(&s.exec_price),
+            segments: input.segments.unwrap_or(&segments),
+            phases: input.phases.unwrap_or(&s.phases),
+            set_default: false,
+        };
+        if change {
+            validate_contract(&merged)?;
+        }
+        let status = input.status.unwrap_or(s.status);
+        if s.status != status {
+            if s.status != StudyStatus::Active {
+                return Err(InvalidStatusTransition("study is already closed".into()));
             }
-            let name = input.name.unwrap_or(&s.name).trim();
-            validate_name(db, name, id)?;
-            let segments: Vec<_> = s
-                .segments
-                .iter()
-                .map(|x| StudySegmentInput {
-                    name: x.name.clone(),
-                    start_date: x.start_date.clone(),
-                    end_date: x.end_date.clone(),
-                })
-                .collect();
-            let merged = CreateStudyInput {
-                name,
-                description: input.description.unwrap_or(&s.description),
-                universe: input.universe.unwrap_or(&s.universe).trim(),
-                benchmark: input.benchmark.unwrap_or(&s.benchmark),
-                min_list_days: input.min_list_days.unwrap_or(s.min_list_days),
-                neutralize: input.neutralize.unwrap_or(&s.neutralize),
-                exec_price: input.exec_price.unwrap_or(&s.exec_price),
-                segments: input.segments.unwrap_or(&segments),
-                phases: input.phases.unwrap_or(&s.phases),
-                set_default: false,
-            };
-            if change {
-                validate_contract(&merged)?;
+            if status == StudyStatus::Completed
+                && s.current_segment_seq != merged.segments.len() as i32
+            {
+                return Err(InvalidStatusTransition(
+                    "cannot mark study completed before reaching final segment".into(),
+                ));
             }
-            let status = input.status.unwrap_or(s.status);
-            if s.status != status {
-                if s.status != StudyStatus::Active {
-                    return Err(InvalidStatusTransition("study is already closed".into()));
-                }
-                if status == StudyStatus::Completed && s.current_segment_seq != merged.segments.len() as i32 {
-                    return Err(InvalidStatusTransition("cannot mark study completed before reaching final segment".into()));
-                }
-            }
-            if status == StudyStatus::Voided && s.is_default {
-                db.execute("UPDATE studies SET is_default=0 WHERE id=?1", [id])?;
-                db.execute(
-                    "UPDATE studies SET is_default=1 WHERE id=(
+        }
+        if status == StudyStatus::Voided && s.is_default {
+            tx.execute("UPDATE studies SET is_default=0 WHERE id=?1", [id])?;
+            tx.execute(
+                "UPDATE studies SET is_default=1 WHERE id=(
                         SELECT id FROM studies WHERE status='active' AND id<>?1
                         ORDER BY updated_at DESC, id DESC LIMIT 1
                     )",
-                    [id],
-                )?;
-            }
-            if input.segments.is_some() || input.phases.is_some() {
-                db.execute("DELETE FROM study_segments WHERE study_id=?1", [id])?;
-                write_segments(db, id, &merged, &s.created_at)?;
-            }
-            db.execute(
+                [id],
+            )?;
+        }
+        if input.segments.is_some() || input.phases.is_some() {
+            tx.execute("DELETE FROM study_segments WHERE study_id=?1", [id])?;
+            write_segments(tx, id, &merged, &s.created_at)?;
+        }
+        tx.execute(
                 "UPDATE studies
              SET name=?,description=?,universe=?,benchmark=?,min_list_days=?,neutralize=?,exec_price=?,status=?,updated_at=?
              WHERE id=?",
@@ -518,39 +533,40 @@ impl FactorStore {
                     id
                 ],
             )?;
-            Ok(id)
-        })
+        Self::saved_study(tx, id)
     }
     pub fn advance_study(&self, target: &str) -> Result<StudyRecord> {
-        self.write_study(|db| {
-            let id = resolve_id(db, Some(target))?;
-            let s = load_study(db, Some(id))?;
-            if s.status != StudyStatus::Active {
-                return Err(InvalidStatusTransition(
-                    "only active studies can advance".into(),
-                ));
-            }
-            let next = s.current_segment_seq + 1;
-            if s.segment(next).is_none() {
-                return Err(InvalidStatusTransition(
-                    "already at final segment; mark study completed instead".into(),
-                ));
-            }
-            let stamp = now();
-            db.execute(
-                "UPDATE study_segments SET unlocked_at=?
+        self.write_tx(|tx| Self::advance_study_in(tx, target))
+    }
+
+    pub fn advance_study_in(tx: &Transaction<'_>, target: &str) -> Result<StudyRecord> {
+        let id = resolve_id(tx, Some(target))?;
+        let s = load_study(tx, Some(id))?;
+        if s.status != StudyStatus::Active {
+            return Err(InvalidStatusTransition(
+                "only active studies can advance".into(),
+            ));
+        }
+        let next = s.current_segment_seq + 1;
+        if s.segment(next).is_none() {
+            return Err(InvalidStatusTransition(
+                "already at final segment; mark study completed instead".into(),
+            ));
+        }
+        let stamp = now();
+        tx.execute(
+            "UPDATE study_segments SET unlocked_at=?
              WHERE study_id=? AND seq=?",
-                params![stamp, id, next],
-            )?;
-            db.execute(
-                "UPDATE studies SET updated_at=?,current_segment_seq=? WHERE id=?",
-                params![stamp, next, id],
-            )?;
-            Ok(id)
-        })
+            params![stamp, id, next],
+        )?;
+        tx.execute(
+            "UPDATE studies SET updated_at=?,current_segment_seq=? WHERE id=?",
+            params![stamp, next, id],
+        )?;
+        Self::saved_study(tx, id)
     }
     pub fn set_default_study(&self, target: &str) -> Result<StudyRecord> {
-        self.write_study(|db| {
+        self.write_tx(|db| {
             let id = resolve_id(db, Some(target))?;
             if load_study(db, Some(id))?.status == StudyStatus::Voided {
                 return Err(InvalidStatusTransition(
@@ -562,7 +578,7 @@ impl FactorStore {
                 "UPDATE studies SET is_default=1,updated_at=? WHERE id=?",
                 params![now(), id],
             )?;
-            Ok(id)
+            Self::saved_study(db, id)
         })
     }
 }

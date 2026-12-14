@@ -97,12 +97,10 @@ impl FactorStore {
         &self,
         write: impl FnOnce(&Connection) -> Result<i64>,
     ) -> Result<StudySeedRunRecord> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = write(&tx)?;
-        let run = seed_run_by_id(&tx, id)?;
-        tx.commit()?;
-        Ok(run)
+        self.write_tx(|tx| {
+            let id = write(tx)?;
+            seed_run_by_id(tx, id)
+        })
     }
 
     pub fn create_study_seed_run(
@@ -235,11 +233,7 @@ impl FactorStore {
     }
 
     pub fn cancel_active_study_seed_runs_for_study(&self, study_id: i64) -> Result<usize> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count = cancel_study_seeds(&tx, study_id)?;
-        tx.commit()?;
-        Ok(count)
+        self.write_tx(|tx| cancel_study_seeds(tx, study_id))
     }
 
     pub fn retry_study_seed_run(&self, run_id: i64) -> Result<StudySeedRunRecord> {

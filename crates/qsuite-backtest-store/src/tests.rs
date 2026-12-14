@@ -407,7 +407,8 @@ fn saves_lists_gets_exports_and_deletes_runs() {
 
 #[test]
 fn rejects_duplicate_names_and_rolls_back_partial_writes() {
-    let store = BacktestStore::open(":memory:").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let store = BacktestStore::open(root.path().join("backtest.db")).unwrap();
     let mut result = result();
     let original = store.save_run(Some("trial"), "original", &result).unwrap();
     assert!(matches!(
@@ -470,7 +471,10 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 
 #[test]
 fn study_runs_respect_segment_and_limit() {
-    let store = BacktestStore::open(":memory:").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let pool =
+        sqlite::SqlitePool::open(root.path().join("backtest.db"), &Default::default(), 1).unwrap();
+    let store = BacktestStore::from_pool(pool.clone()).unwrap();
     let data = result();
     let save = |study, seq| {
         store
@@ -483,6 +487,10 @@ fn study_runs_respect_segment_and_limit() {
     let unbound = store.save_run(None, "test", &data).unwrap();
     assert_eq!((unbound.study_id, unbound.segment_seq), (None, None));
     assert_eq!((first.study_id, first.segment_seq), (Some(1), Some(1)));
-    assert_eq!(store.list_runs_in_study(1, Some(1), None).unwrap(), [first]);
+    let reader = BacktestStore::from_pool(pool).unwrap();
+    assert_eq!(
+        reader.list_runs_in_study(1, Some(1), None).unwrap(),
+        [first]
+    );
     assert_eq!(store.list_runs_in_study(1, None, Some(1)).unwrap(), [last]);
 }

@@ -2686,3 +2686,79 @@ fn seed_run_cancellation_survives_late_failure_and_study_transitions() {
     }
     assert!(store.list_active_study_seed_runs().unwrap().is_empty());
 }
+
+#[test]
+fn pooled_stores_see_concurrent_commits() {
+    use qsuite_storage::sqlite::{SqliteConfig, SqlitePool};
+    let fixture = Fixture::empty();
+    let cfg = SqliteConfig {
+        busy_timeout_ms: 0,
+        ..Default::default()
+    };
+    let pool =
+        SqlitePool::open_with_init(fixture.store.path(), &cfg, 2, migrate_factor_schema).unwrap();
+    let store = FactorStore::from_pool(pool.clone());
+    let barrier = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        for index in 0..6 {
+            let writer = store.clone();
+            let reader = FactorStore::from_pool(pool.clone());
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                for round in 0..4 {
+                    let name = format!("study_{index}_{round}");
+                    let saved = seed_test_study(&writer, &name, false);
+                    assert_eq!(reader.resolve_study(Some(&name)).unwrap().id, saved.id);
+                }
+            });
+        }
+    });
+    assert_eq!(store.list_studies(&Default::default()).unwrap().total, 24);
+}
+
+#[test]
+fn study_changes_and_seed_cancellation_roll_back_together() {
+    use qsuite_storage::sqlite::SqlitePool;
+    let fixture = Fixture::empty();
+    let pool = SqlitePool::open_with_init(
+        fixture.store.path(),
+        &Default::default(),
+        1,
+        migrate_factor_schema,
+    )
+    .unwrap();
+    let store = FactorStore::from_pool(pool.clone());
+    seed_test_study(&store, "split", true);
+    let run = store
+        .create_study_seed_run(Some("split"), &Default::default())
+        .unwrap();
+    for advance in [true, false] {
+        let result = pool.write_tx(|tx| {
+            if advance {
+                FactorStore::advance_study_in(tx, "split")?;
+            } else {
+                FactorStore::update_study_in(
+                    tx,
+                    "split",
+                    UpdateStudyInput {
+                        status: Some(StudyStatus::Voided),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            let status: String = tx.query_row(
+                "SELECT status FROM study_seed_runs WHERE id=?",
+                [run.id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, StudySeedRunStatus::Cancelled.to_string());
+            Err::<(), _>(FactorStoreError::InvalidInput("abort".into()))
+        });
+        assert!(matches!(result,Err(FactorStoreError::InvalidInput(msg)) if msg=="abort"));
+        let study = store.resolve_study(Some("split")).unwrap();
+        assert_eq!(study.current_segment_seq, 1);
+        assert_eq!(study.status, StudyStatus::Active);
+        assert_eq!(store.get_study_seed_run(run.id).unwrap().status, run.status);
+    }
+}
