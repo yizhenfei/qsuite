@@ -21,6 +21,13 @@ function boundLabels(template: StudyTemplate, seq: number) {
     .join(' · ');
 }
 
+const fallbackBenchmarks = [
+  { id: '000300.SH', name: '沪深300' },
+  { id: '000905.SH', name: '中证500' },
+  { id: '000852.SH', name: '中证1000' },
+  { id: '000016.SH', name: '上证50' },
+];
+
 export default function NewStudyModal({ onClose, onCreated }: {
   onClose: () => void;
   onCreated: (id: number) => void;
@@ -34,6 +41,10 @@ export default function NewStudyModal({ onClose, onCreated }: {
   const [neutralize, setNeutralize] = useState('sector');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+
+  const marketBenchmarks = universes.data?.filter((item) => item.id.endsWith('.SH') || item.id.endsWith('.SZ')) ?? [];
+  const benchmarkOptions = marketBenchmarks.length > 0 ? marketBenchmarks : fallbackBenchmarks;
+  const hasBenchmark = benchmarkOptions.some((item) => item.id === benchmark);
 
   function choose(item: StudyTemplate) {
     setTemplate(item);
@@ -88,7 +99,13 @@ export default function NewStudyModal({ onClose, onCreated }: {
             if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
             if (value === 'all-etf') setNeutralize('none');
           }} /></label>
-          <label>基准指数<input required value={benchmark} onChange={(e) => setBenchmark(e.target.value)} /></label>
+          <label>基准指数<select value={benchmark} disabled={!universes.data && !universes.error}
+            onChange={(e) => setBenchmark(e.target.value)}>
+            {!hasBenchmark && <option value={benchmark}>{benchmark}</option>}
+            {benchmarkOptions.map((item) => (
+              <option key={item.id} value={item.id}>{item.name}（{item.id}）</option>
+            ))}
+          </select></label>
           <label>行业中性化<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
             {['sector', 'industry', 'subindustry', 'market', 'none'].map((v) => <option key={v}>{v}</option>)}
           </select></label>
