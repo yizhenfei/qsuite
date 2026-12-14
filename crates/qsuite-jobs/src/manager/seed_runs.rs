@@ -1,7 +1,5 @@
 use super::*;
-use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::{StudySeedOptions, StudySeedRunRecord, StudySeedRunStatus as Status};
-use qsuite_research::FactorResearchExt;
 use serde_json::json;
 
 const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
@@ -204,9 +202,13 @@ impl JobManager {
             self.dispatch_seed(&supervisor, id).await
         } else {
             self.blocking(move |m| {
-                let mut data = DataEngine::new(m.inner.market_data.clone());
-                m.factor_store()
-                    .execute_study_seed_run(id, &mut data, None, None)?;
+                let executor = m.local_research()?;
+                executor.execute_study_seed_run(
+                    &m.factor_store(),
+                    m.inner.market_data.clone(),
+                    id,
+                    None,
+                )?;
                 Ok(())
             })
             .await

@@ -1,7 +1,5 @@
 use super::{Event, FactorStore, JobManager, JobsError, Result, SqliteConfig, WorkerSupervisor};
-use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::{CurateOptions, CurationRunMode, CurationRunRecord};
-use qsuite_research::FactorResearchExt;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -97,13 +95,18 @@ impl JobManager {
             .await;
         }
         self.blocking(move |m| {
-            let mut data = DataEngine::new(m.inner.market_data.clone());
+            let executor = m.local_research()?;
             let opts = CurateOptions {
                 mode,
                 existing_run_id: Some(id),
                 ..Default::default()
             };
-            Ok(m.factor_store().curate_factors(&mut data, None, &opts)?)
+            Ok(executor.curate_factors_with_progress(
+                &m.factor_store(),
+                m.inner.market_data.clone(),
+                &opts,
+                None,
+            )?)
         })
         .await
     }

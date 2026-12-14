@@ -4,9 +4,7 @@ use crate::{
     BackgroundTaskStatus, Checkpoint, CurationParams, CurationSummary, SubmitBackgroundTaskInput,
     WaveBase,
 };
-use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::{CurateOptions, CurationProgress, CurationRunMode, CurationRunStatus};
-use qsuite_research::FactorResearchExt;
 use serde_json::json;
 use std::{
     sync::{
@@ -84,7 +82,7 @@ impl Wave {
     }
 
     fn run_local(mut self, manager: JobManager) -> Result<()> {
-        let mut data = DataEngine::new(manager.inner.market_data.clone());
+        let executor = manager.local_research()?;
         let opts = CurateOptions {
             existing_run_id: Some(self.run_id),
             reset_before_run: Some(false),
@@ -93,9 +91,9 @@ impl Wave {
             ..Default::default()
         };
         let mut failure = None;
-        let result = manager.factor_store().curate_factors_with_progress(
-            &mut data,
-            None,
+        let result = executor.curate_factors_with_progress(
+            &manager.factor_store(),
+            manager.inner.market_data.clone(),
             &opts,
             Some(&mut |progress| {
                 if let Err(error) = self.advance(progress).and_then(|()| {

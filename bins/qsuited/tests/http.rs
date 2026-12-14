@@ -4,24 +4,59 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use chrono::{DateTime, TimeDelta, Utc};
+use qsuite_data_engine::DataEngine;
 use qsuite_factor_store::{
-    CreateFactorInput, CreateMiningMessageInput, CreateMiningRunInput, FactorSource, FactorStatus,
-    FactorStore, MiningMessageRole, UpdateStatusInput,
+    CreateFactorInput, CreateMiningMessageInput, CreateMiningRunInput, CurateOptions,
+    CurationProgress, CurationRunRecord, FactorSource, FactorStatus, FactorStore, FactorStoreError,
+    MiningMessageRole, StudySeedExecutionOutcome, UpdateStatusInput,
 };
-use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
+use qsuite_jobs::{
+    JobManager, JobsConfig, LocalResearchExecutor, maintain_job_logs, maintenance::backup_now,
+};
 use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::default_deepseek_schedules;
+use qsuite_research::FactorResearchExt;
 use qsuite_storage::{StorageSettings, config};
+use qsuite_store::DataStore;
 use qsuited::http::build_router;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 use tempfile::TempDir;
 use tokio::{
     sync::watch,
     time::{sleep, timeout},
 };
 use tower::ServiceExt as _;
+
+struct TestLocalResearch;
+
+impl LocalResearchExecutor for TestLocalResearch {
+    fn curate_factors_with_progress(
+        &self,
+        store: &FactorStore,
+        market: DataStore,
+        opts: &CurateOptions,
+        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+    ) -> Result<CurationRunRecord, FactorStoreError> {
+        store.curate_factors_with_progress(&mut DataEngine::new(market), None, opts, on_progress)
+    }
+
+    fn execute_study_seed_run(
+        &self,
+        store: &FactorStore,
+        market: DataStore,
+        run_id: i64,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudySeedExecutionOutcome, FactorStoreError> {
+        store.execute_study_seed_run(run_id, &mut DataEngine::new(market), None, stop)
+    }
+}
 
 fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
@@ -42,7 +77,8 @@ fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
         cancel_grace_secs: 1,
         ..JobsConfig::new(layout)
     })
-    .unwrap();
+    .unwrap()
+    .with_local_research(Arc::new(TestLocalResearch));
     let router = build_router(manager.clone(), dir.path().join("web"));
     (dir, manager, router)
 }

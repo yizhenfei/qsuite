@@ -7,8 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 qsuite-factor-store.workspace = true
-qsuite-research.workspace = true
-qsuite-data-engine.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 qsuite-core.workspace = true

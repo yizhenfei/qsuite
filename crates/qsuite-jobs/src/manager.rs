@@ -6,7 +6,10 @@ use crate::{
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
-use qsuite_factor_store::{FactorStore, FactorStoreError, PhaseKind, StudyRecord};
+use qsuite_factor_store::{
+    CurateOptions, CurationProgress, CurationRunRecord, FactorStore, FactorStoreError, PhaseKind,
+    StudyRecord, StudySeedExecutionOutcome,
+};
 use qsuite_factor_types::mining::MineConfig;
 use qsuite_llm_client::{
     CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
@@ -24,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -42,9 +45,28 @@ mod seed_runs;
 mod supervisor;
 use supervisor::{Event, WorkerSupervisor};
 
+pub trait LocalResearchExecutor: Send + Sync + 'static {
+    fn curate_factors_with_progress(
+        &self,
+        store: &FactorStore,
+        market: DataStore,
+        opts: &CurateOptions,
+        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+    ) -> std::result::Result<CurationRunRecord, FactorStoreError>;
+
+    fn execute_study_seed_run(
+        &self,
+        store: &FactorStore,
+        market: DataStore,
+        run_id: i64,
+        stop: Option<&AtomicBool>,
+    ) -> std::result::Result<StudySeedExecutionOutcome, FactorStoreError>;
+}
+
 #[derive(Clone)]
 pub struct JobManager {
     inner: Arc<Inner>,
+    local_research: Option<Arc<dyn LocalResearchExecutor>>,
 }
 
 struct SupervisorRegistration<'a>(&'a Inner);
@@ -282,6 +304,7 @@ impl JobManager {
         };
         let market_data = DataStore::new(cfg.layout.market_dir());
         Ok(Self {
+            local_research: None,
             inner: Arc::new(Inner {
                 cfg,
                 runtime: std::sync::RwLock::new(runtime),
@@ -311,6 +334,17 @@ impl JobManager {
 
     pub fn store(&self) -> &Store {
         &self.inner.store
+    }
+
+    pub fn with_local_research(mut self, executor: Arc<dyn LocalResearchExecutor>) -> Self {
+        self.local_research = Some(executor);
+        self
+    }
+
+    fn local_research(&self) -> Result<&dyn LocalResearchExecutor> {
+        self.local_research
+            .as_deref()
+            .ok_or_else(|| JobsError::External("qworker is not running".into()))
     }
 
     async fn blocking<T: Send + 'static>(
