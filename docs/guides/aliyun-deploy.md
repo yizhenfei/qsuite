@@ -63,11 +63,7 @@ echo "/data/swapfile none swap sw,nofail 0 0" | sudo tee -a /etc/fstab
 sudo mkdir -p /data/docker /data/registry /data/codex-home /data/qsuite
 sudo chown -R "$USER:$USER" /data/codex-home /data/qsuite
 
-# 4. 安装 Docker Engine 与 Compose 插件，并将 Docker data-root 指向 /data/docker
-sudo apt-get update
-sudo apt-get install -y ca-certificates curl docker.io docker-compose-v2 python3
-sudo usermod -aG docker "$USER"
-
+# 4. 先写入 /etc/docker/daemon.json，将 Docker data-root 指向 /data/docker
 sudo mkdir -p /etc/docker
 cat <<'EOF' | sudo tee /etc/docker/daemon.json
 {
@@ -76,6 +72,19 @@ cat <<'EOF' | sudo tee /etc/docker/daemon.json
   "log-opts": { "max-size": "50m", "max-file": "3" }
 }
 EOF
+
+# 5. 通过阿里云内网镜像源安装官方 Docker CE 与 Compose v2 插件（兼容 Debian bookworm/trixie 与 Ubuntu）
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg python3
+sudo install -m 0755 -d /etc/apt/keyrings
+. /etc/os-release
+sudo curl -fsSL "http://mirrors.cloud.aliyuncs.com/docker-ce/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] http://mirrors.cloud.aliyuncs.com/docker-ce/linux/${ID} ${VERSION_CODENAME} stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker "$USER"
 sudo systemctl enable --now docker
 sudo systemctl restart docker
 ```
@@ -206,8 +215,14 @@ flowchart LR
 MASTER_IP="172.16.0.10"
 WORKER_TOKEN="与主节点 [worker_server].auth_token 相同的密钥"
 
-# 1. 安装 Docker 并信任主节点私网镜像仓库（仅限 VPC 内网）
-sudo apt-get update && sudo apt-get install -y docker.io
+# 1. 通过阿里云内网源安装 Docker CE 并信任主节点私网镜像仓库（仅限 VPC 内网）
+sudo apt-get update && sudo apt-get install -y ca-certificates curl gnupg
+sudo install -m 0755 -d /etc/apt/keyrings
+. /etc/os-release
+sudo curl -fsSL "http://mirrors.cloud.aliyuncs.com/docker-ce/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc
+sudo chmod a+r /etc/apt/keyrings/docker.asc
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] http://mirrors.cloud.aliyuncs.com/docker-ce/linux/${ID} ${VERSION_CODENAME} stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
 sudo mkdir -p /etc/docker /etc/qsuite /var/cache/qworker
 cat <<EOF | sudo tee /etc/docker/daemon.json
 {
@@ -216,6 +231,7 @@ cat <<EOF | sudo tee /etc/docker/daemon.json
   "log-opts": { "max-size": "50m", "max-file": "3" }
 }
 EOF
+sudo apt-get update && sudo apt-get install -y docker-ce docker-ce-cli containerd.io
 sudo systemctl enable --now docker
 sudo systemctl restart docker
 
