@@ -4,6 +4,7 @@ import type { AuthState } from './api/types';
 import { api, setUnauthorizedHandler } from './api/client';
 import StudiesView from './components/StudiesView';
 import StudyWorkspaceView from './components/StudyWorkspaceView';
+import BackgroundTasksView from './components/BackgroundTasksView';
 import MaintenanceView from './components/MaintenanceView';
 import PricingView from './components/PricingView';
 import SiteSettingsView from './components/SiteSettingsView';
@@ -15,6 +16,7 @@ import type { AppRoute, View } from './routes';
 const views: Record<View, string> = {
   studies: '研究课题',
   study: '研究课题',
+  tasks: '后台任务',
   maintenance: '维护事件',
   pricing: '模型配置',
   settings: '全站配置',
@@ -23,7 +25,7 @@ const views: Record<View, string> = {
 type NavGroup = 'research' | 'maintenance';
 const navGroups: { id: NavGroup; label: string; items: View[] }[] = [
   { id: 'research', label: '研究', items: ['studies'] },
-  { id: 'maintenance', label: '维护任务', items: ['maintenance', 'pricing', 'settings'] },
+  { id: 'maintenance', label: '维护任务', items: ['tasks', 'maintenance', 'pricing', 'settings'] },
 ];
 
 export default function App() {
@@ -228,6 +230,9 @@ export default function App() {
           onFactorTabChange={(factorTab) => navigate({ ...route, factorTab })}
           status={status.data} pending={pending}
           openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
+          notify={notify} refreshStatus={refreshStatus} />}
+        {route.view === 'tasks' && <BackgroundTasksView tab={route.tab}
+          onTabChange={(tab) => navigate({ view: 'tasks', tab })}
           notify={notify} refreshStatus={refreshStatus} />}
         {route.view === 'maintenance' && <MaintenanceView tab={route.tab}
           onTabChange={(tab) => navigate({ view: 'maintenance', tab })}

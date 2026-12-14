@@ -62,6 +62,7 @@ enum Message {
         interrupted: bool,
         error: Option<String>,
         error_kind: Option<String>,
+        stop_reason: Option<String>,
     },
 }
 
@@ -84,6 +85,10 @@ impl Message {
                 interrupted: value.get("interrupted")?.as_bool()?,
                 error: value
                     .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                stop_reason: value
+                    .get("stop_reason")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 error_kind: value
@@ -162,6 +167,7 @@ impl Process {
                 interrupted,
                 error,
                 error_kind,
+                stop_reason,
             } => {
                 if let Some(route) = self.routes.remove(&task_id) {
                     if let Some(line) = error {
@@ -171,6 +177,7 @@ impl Process {
                         code: exit_code,
                         interrupted,
                         error_kind,
+                        stop_reason,
                     }));
                 }
                 return;
@@ -310,6 +317,7 @@ async fn supervise(
                     code: 3,
                     interrupted: true,
                     error_kind: None,
+                    stop_reason: None,
                 }));
             }
         }

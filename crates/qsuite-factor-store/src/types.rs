@@ -111,8 +111,24 @@ pub struct CurationStats {
     pub active_run: Option<CurationRunRecord>,
     pub last_completed_run: Option<CurationRunRecord>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurationProgress {
+    pub stage: String,
+    pub batch_scanned: usize,
+    pub batch_kept: usize,
+    pub batch_dup: usize,
+    pub batch_low_quality: usize,
+    pub total_remaining_at_start: usize,
+    pub stock_anchor_range: String,
+    pub etf_anchor_range: Option<String>,
+    pub detail_delta: BTreeMap<String, usize>,
+}
 #[derive(Debug, Clone)]
 pub struct CurateOptions {
+    pub reset_before_run: Option<bool>,
+    pub batch_size: Option<usize>,
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub mode: CurationRunMode,
     pub stock_anchor_start: Option<TradeDate>,
     pub stock_anchor_end: Option<TradeDate>,
@@ -158,6 +174,10 @@ impl Default for CurateOptions {
             dry_run: false,
             compute_threads: None,
             existing_run_id: None,
+            reset_before_run: None,
+            batch_size: None,
+            stop: None,
+            drain: None,
         }
     }
 }

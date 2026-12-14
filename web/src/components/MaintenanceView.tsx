@@ -1,8 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type {
-  CurationRunMode, EventStatus, MaintenanceEvent, ModelSchedule, PriceRates, PricingDiff, PricingEventPayload, TierRule,
-} from '../api/types';
+import type { EventStatus, MaintenanceEvent, ModelSchedule, PriceRates, PricingDiff, PricingEventPayload, TierRule } from '../api/types';
 import {
   Empty, ErrorText, Pagination, dateLabel, decimalText, errorMessage, money, rateFields,
   tierLabel, timeZoneLabel, useQuery, weekdayOrder, weekdays,
@@ -15,7 +13,6 @@ const filters = {
 type Filter = keyof typeof filters;
 const pageSize = 30;
 const rateKeys = Object.keys(rateFields) as (keyof PriceRates)[];
-const countFormat = new Intl.NumberFormat('zh-CN');
 
 function weeklyIntervals(rule: TierRule) {
   const dayMinutes = 24 * 60;
@@ -165,135 +162,6 @@ function DiffTable({ payload }: { payload: PricingEventPayload }) {
   );
 }
 
-function CurationPanel({ notify }: { notify: Notify }) {
-  const [revision, setRevision] = useState(0);
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string>();
-  const [fastPoll, setFastPoll] = useState(false);
-  const trackedRunId = useRef<number | undefined>(undefined);
-
-  const readStats = useCallback((signal: AbortSignal) => api.curationStats(signal), []);
-  const query = useQuery(readStats, { refresh: revision, interval: fastPoll ? 2000 : 15000 });
-  const stats = query.data;
-  const activeRun = stats?.active_run ?? null;
-  const lastRun = stats?.last_completed_run ?? null;
-
-  useEffect(() => {
-    const running = activeRun !== null;
-    setFastPoll(running);
-    if (activeRun && trackedRunId.current === undefined) {
-      trackedRunId.current = activeRun.id;
-    } else if (!activeRun && stats && trackedRunId.current !== undefined) {
-      const finishedId = trackedRunId.current;
-      trackedRunId.current = undefined;
-      if (lastRun?.id === finishedId) {
-        notify(
-          `全局治理完成：保留 ${countFormat.format(lastRun.kept_count)} 个代表，折叠 ${countFormat.format(lastRun.dup_count)} 个重复，标记 ${countFormat.format(lastRun.low_quality_count)} 个低质`,
-          'green',
-        );
-      } else {
-        notify('全局治理任务已结束', 'amber');
-      }
-    }
-  }, [activeRun, lastRun, stats, notify]);
-
-  async function trigger(mode: CurationRunMode) {
-    setSubmitting(true);
-    setError(undefined);
-    try {
-      const run = await api.runCuration(mode);
-      trackedRunId.current = run.id;
-      setFastPoll(true);
-      setRevision((v) => v + 1);
-      notify(mode === 'full_rebuild' ? '已启动全量因子库治理' : '已启动增量因子库治理');
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  const busy = submitting || activeRun !== null;
-
-  return (
-    <section className="surface event-card" aria-label="因子库全局治理" aria-busy={busy}>
-      <header className="event-header">
-        <div className="event-title">
-          <h2>因子库全局治理</h2>
-          {activeRun ? (
-            <span className="job-state green">
-              <span className="dot live" aria-hidden="true" />
-              {activeRun.mode === 'full_rebuild' ? '全量重刷中…' : '增量治理中…'}
-            </span>
-          ) : lastRun ? (
-            <span className="muted">
-              最近治理 <time className="mono" dateTime={lastRun.finished_at ?? lastRun.started_at} title={lastRun.finished_at ?? lastRun.started_at}>
-                {dateLabel(lastRun.finished_at ?? lastRun.started_at)}
-              </time>
-              {' · '}扫描 <span className="mono">{countFormat.format(lastRun.scanned_count)}</span> 项
-              （<span className="mono">{(lastRun.elapsed_ms / 1000).toFixed(1)}s</span>）
-            </span>
-          ) : (
-            <span className="muted">{query.loading ? '正在加载治理统计…' : '尚未执行离线全局治理'}</span>
-          )}
-        </div>
-        <div className="row-buttons">
-          <button type="button" className="button" disabled={busy} onClick={() => void trigger('full_rebuild')}>
-            全量重刷
-          </button>
-          <button type="button" className="button primary" disabled={busy} onClick={() => void trigger('incremental')}>
-            增量治理{stats && stats.pending_factors > 0 ? ` (${countFormat.format(stats.pending_factors)})` : ''}
-          </button>
-        </div>
-      </header>
-      <div className="event-summary">
-        <ErrorText message={query.error && `全局治理 · ${query.error}`} retry={query.retry} />
-        <ErrorText message={error} />
-        {stats && (
-          <dl className="factor-grid">
-            <div className="surface factor-card">
-              <dt className="muted">公式因子总数</dt>
-              <dd>
-                <span className="mono strong">{countFormat.format(stats.total_expr_factors)}</span>
-                <span className="muted">待治理增量 <span className="mono">{countFormat.format(stats.pending_factors)}</span></span>
-              </dd>
-            </div>
-            <div className="surface factor-card">
-              <dt className="muted">全局代表 (keep)</dt>
-              <dd>
-                <span className="mono green strong">{countFormat.format(stats.kept_count)}</span>
-                <span className="muted">
-                  {stats.override_keep_count > 0
-                    ? `含人工强制保留 ${countFormat.format(stats.override_keep_count)}`
-                    : '新课题候选种子池'}
-                </span>
-              </dd>
-            </div>
-            <div className="surface factor-card">
-              <dt className="muted">折叠重复</dt>
-              <dd>
-                <span className="mono strong">{countFormat.format(stats.dup_count)}</span>
-                <span className="muted">代数 / 秩等价 / 近邻变体</span>
-              </dd>
-            </div>
-            <div className="surface factor-card">
-              <dt className="muted">低质与历史死水</dt>
-              <dd>
-                <span className="mono amber strong">{countFormat.format(stats.low_quality_count)}</span>
-                <span className="muted">
-                  {stats.override_skip_count > 0
-                    ? `含人工强制跳过 ${countFormat.format(stats.override_skip_count)}`
-                    : '低覆盖 / 扎堆 / 闪烁 / 死水'}
-                </span>
-              </dd>
-            </div>
-          </dl>
-        )}
-      </div>
-    </section>
-  );
-}
-
 export default function MaintenanceView({ tab, onTabChange, refreshStatus, notify }: {
   tab: Filter;
   onTabChange: (tab: Filter) => void;
@@ -338,7 +206,6 @@ export default function MaintenanceView({ tab, onTabChange, refreshStatus, notif
 
   return (
     <section className="view" aria-label="维护事件">
-      <CurationPanel notify={notify} />
       <div className="toolbar">
         <div className="filter-list" role="group" aria-label="事件状态">
           {(Object.keys(filters) as Filter[]).map((item) => (

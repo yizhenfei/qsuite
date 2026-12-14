@@ -34,6 +34,8 @@ use tokio::{
 
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
+mod background;
+use background::ActiveBgHandle;
 mod curation;
 mod supervisor;
 use supervisor::{Event, WorkerSupervisor};
@@ -43,11 +45,12 @@ pub struct JobManager {
     inner: Arc<Inner>,
 }
 
-struct SupervisorRegistration<'a>(&'a Mutex<Option<WorkerSupervisor>>);
+struct SupervisorRegistration<'a>(&'a Inner);
 
 impl Drop for SupervisorRegistration<'_> {
     fn drop(&mut self) {
-        *self.0.lock().unwrap() = None;
+        *self.0.supervisor.lock().unwrap() = None;
+        *self.0.bg_shutdown.lock().unwrap() = None;
     }
 }
 
@@ -57,6 +60,9 @@ struct Inner {
     store: Store,
     scheduler: tokio::sync::Mutex<()>,
     supervisor: Mutex<Option<WorkerSupervisor>>,
+    bg_runner_lock: Arc<tokio::sync::Mutex<()>>,
+    bg_shutdown: Mutex<Option<watch::Receiver<bool>>>,
+    active_bg_task: Mutex<Option<ActiveBgHandle>>,
     active_seeds: Mutex<HashSet<i64>>,
     wake: Notify,
     cancellation: watch::Sender<()>,
@@ -113,6 +119,7 @@ pub struct ServiceStatus {
     pub job_counts: BTreeMap<JobStatus, u64>,
     pub max_concurrent_jobs: usize,
     pub running_jobs: u64,
+    pub active_background_tasks: u64,
     pub pending_maintenance_events: u64,
     pub qworker_available: bool,
     #[serde(with = "rust_decimal::serde::str")]
@@ -155,6 +162,7 @@ struct RoundProgress {
 }
 
 struct WaveExit {
+    pub(super) stop_reason: Option<String>,
     code: i32,
     interrupted: bool,
     error_kind: Option<String>,
@@ -274,6 +282,9 @@ impl JobManager {
                 store,
                 scheduler: tokio::sync::Mutex::new(()),
                 supervisor: Mutex::default(),
+                bg_runner_lock: Arc::default(),
+                bg_shutdown: Mutex::default(),
+                active_bg_task: Mutex::default(),
                 active_seeds: Mutex::default(),
                 wake: Notify::new(),
                 cancellation: watch::channel(()).0,
@@ -465,6 +476,7 @@ impl JobManager {
             version: env!("CARGO_PKG_VERSION"),
             uptime_secs: self.inner.started.elapsed().as_secs(),
             running_jobs: job_counts[&JobStatus::Running],
+            active_background_tasks: self.store().active_background_tasks()?,
             job_counts,
             max_concurrent_jobs: runtime.max_concurrent_jobs,
             pending_maintenance_events: self.store().pending_count()?,
@@ -707,6 +719,7 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
+        self.recover_background_tasks()?;
         let paths = self.store().recover_running_jobs()?;
         for (id, path) in &paths {
             let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
@@ -747,12 +760,17 @@ impl JobManager {
             .scheduler
             .try_lock()
             .map_err(|_| JobsError::Conflict("scheduler already running".into()))?;
+        let runner = self.inner.bg_runner_lock.lock().await;
+        self.recover_background_tasks()?;
         let (supervisor, worker) =
             WorkerSupervisor::launch(self.inner.cfg.clone(), shutdown.clone());
         *self.inner.supervisor.lock().unwrap() = Some(supervisor.clone());
-        let registration = SupervisorRegistration(&self.inner.supervisor);
+        *self.inner.bg_shutdown.lock().unwrap() = Some(shutdown.clone());
+        let registration = SupervisorRegistration(&self.inner);
+        drop(runner);
+        self.ensure_bg_runner();
         let mut tasks = JoinSet::new();
-        let result = loop {
+        let result = 'scheduler: loop {
             if shutting_down(&shutdown) {
                 break Ok(());
             }
@@ -768,8 +786,7 @@ impl JobManager {
                     Ok(None) => break,
                     Err(error) => {
                         tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        return Err(error);
+                        break 'scheduler Err(error);
                     }
                 }
             }
@@ -782,6 +799,7 @@ impl JobManager {
         while let Some(result) = tasks.join_next().await {
             report_task(result);
         }
+        let _drained = self.inner.bg_runner_lock.lock().await;
         drop(registration);
         drop(supervisor);
         let _ = worker.await;
@@ -1024,7 +1042,7 @@ impl JobManager {
                         }
                     }
                     Some(Event::Finished(exit)) => return failure.map_or(Ok(exit), Err),
-                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true, error_kind:None }), Err),
+                    None => return failure.map_or(Ok(WaveExit { code: 3, interrupted: true, error_kind:None, stop_reason: None }), Err),
                 }
             }
         }.await;

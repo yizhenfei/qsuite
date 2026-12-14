@@ -1,11 +1,12 @@
 import type {
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
-  AuthState, CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
+  AuthState, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
+  CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
   FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
   MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
-  StudySeedInput, StudySeedReport, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
+  StudySeedInput, StudySeedReport, SubmitBackgroundTaskInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -85,6 +86,15 @@ export const api = {
   seedStudy: (id: number, input?: StudySeedInput) => write<StudySeedReport>(`/studies/${id}/seed`, 'POST', input ?? {}),
   curationStats: (signal?: AbortSignal) => request<CurationStats>('/curation/stats', { signal }),
   runCuration: (mode: CurationRunMode = 'incremental') => write<CurationRunRecord>('/curation/run', 'POST', { mode }),
+  backgroundTasks: (
+    params: { status?: BackgroundTaskFilter; kind?: BackgroundTaskKind; limit?: number; offset?: number },
+    signal?: AbortSignal,
+  ) => request<BackgroundTaskPage>(`/background-tasks${queryString(params)}`, { signal }),
+  backgroundTask: (id: number, signal?: AbortSignal) => request<BackgroundTask>(`/background-tasks/${id}`, { signal }),
+  submitBackgroundTask: (input: SubmitBackgroundTaskInput) => write<BackgroundTask>('/background-tasks', 'POST', input),
+  pauseBackgroundTask: (id: number) => write<BackgroundTask>(`/background-tasks/${id}/pause`, 'POST'),
+  resumeBackgroundTask: (id: number) => write<BackgroundTask>(`/background-tasks/${id}/resume`, 'POST'),
+  cancelBackgroundTask: (id: number) => write<BackgroundTask>(`/background-tasks/${id}/cancel`, 'POST'),
   factorCuration: (id: number, signal?: AbortSignal) => request<FactorCurationDetail>(`/factors/${id}/curation`, { signal }),
   setCurationOverride: (id: number, value: CurationOverride | null) =>
     write<FactorCurationRecord>(`/factors/${id}/curation-override`, 'PUT', { override: value }),

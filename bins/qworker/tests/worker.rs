@@ -73,6 +73,111 @@ async fn scheduler_runs_curation_and_seed_without_llm() {
 }
 
 #[tokio::test]
+async fn background_curation_drains_and_resumes_after_restart() {
+    use qsuite_factor_store::{CreateFactorInput, CurationRunStatus, FactorSource};
+    use qsuite_jobs::{
+        BackgroundTaskKind, BackgroundTaskStatus, JobManager, JobsConfig, SubmitBackgroundTaskInput,
+    };
+    let server = Server::new(0).await;
+    let mut cfg =
+        JobsConfig::new(qsuite_storage::config::resolve(Some(server.path.clone())).unwrap());
+    cfg.qworker_bin = env!("CARGO_BIN_EXE_qworker").into();
+    let store = FactorStore::new(cfg.layout.db_path());
+    let study = seed_study(&store, "background");
+    const TOTAL: usize = 64;
+    for n in 1..=TOTAL {
+        store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    name: None,
+                    description: None,
+                    expr_toml: &format!("[steps]\noutput='ts_mean(close,{n})'"),
+                    source: FactorSource::Manual,
+                    source_model: None,
+                    parents: &[],
+                },
+            )
+            .unwrap();
+    }
+    let start = |manager: JobManager| {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let scheduler = tokio::spawn(async move { manager.run_scheduler(rx).await });
+        (tx, scheduler)
+    };
+    let manager = JobManager::new(cfg.clone()).unwrap();
+    let (tx, scheduler) = start(manager.clone());
+    tokio::task::yield_now().await;
+    let task = manager
+        .submit_background_task(SubmitBackgroundTaskInput {
+            kind: BackgroundTaskKind::FactorCuration,
+            params: json!({"mode":"full_rebuild","batch_size":1}),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let current = manager.get_background_task(task.id).await.unwrap();
+            assert_ne!(current.status, BackgroundTaskStatus::Failed, "{current:?}");
+            if current.progress_done > 0 {
+                assert_eq!(current.stage, "评估股票域因子");
+                tx.send(true).unwrap();
+                break;
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+        scheduler.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    let drained = manager.get_background_task(task.id).await.unwrap();
+    assert_eq!(drained.status, BackgroundTaskStatus::Queued);
+    assert!((1..TOTAL).contains(&drained.progress_done));
+    let partial = &store.list_curation_runs(1).unwrap()[0];
+    assert_eq!(partial.status, CurationRunStatus::Failed);
+    assert_eq!(partial.error_message.as_deref(), Some("drain_requested"));
+    assert_eq!(partial.scanned_count, drained.progress_done);
+    drop(manager);
+    let manager = JobManager::new(cfg).unwrap();
+    let (tx, scheduler) = start(manager.clone());
+    let completed = timeout(Duration::from_secs(30), async {
+        loop {
+            let current = manager.get_background_task(task.id).await.unwrap();
+            assert_ne!(current.status, BackgroundTaskStatus::Failed, "{current:?}");
+            if current.status == BackgroundTaskStatus::Completed {
+                break current;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (completed.progress_done, completed.progress_total),
+        (TOTAL, TOTAL)
+    );
+    assert_eq!(completed.summary["mode"], "full_rebuild");
+    assert_eq!(
+        completed.summary["detail"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| n.as_u64().unwrap())
+            .sum::<u64>(),
+        TOTAL as u64
+    );
+    assert_eq!(completed.started_at, drained.started_at);
+    assert!(completed.active_ms >= drained.active_ms);
+    assert_eq!(
+        store.list_curation_runs(1).unwrap()[0].scanned_count,
+        TOTAL - drained.progress_done
+    );
+    assert_eq!(store.curation_stats().unwrap().pending_factors, 0);
+    tx.send(true).unwrap();
+    scheduler.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn concurrent_waves_reuse_blocks_and_cancel_only_the_waiting_request() {
     let server = Server::new(0).await;
     let mut worker = launch(&server).await;

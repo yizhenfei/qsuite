@@ -512,6 +512,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 9, "seed_codex_provider"),
                 ("jobs", 10, "llm_defaults"),
                 ("jobs", 11, "job_study_binding"),
+                ("jobs", 12, "background_tasks"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();

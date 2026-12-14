@@ -7,7 +7,10 @@ use qsuite_eval::*;
 use qsuite_factor::{CheckedFactor, FieldSet, evaluate_on_panel, measure_complexity};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -279,13 +282,34 @@ impl FactorStore {
     pub fn start_curation_run(&self, mode: CurationRunMode) -> Result<CurationRunRecord> {
         let mut conn = self.open_rw()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_idle(&tx)?;
-        tx.execute("INSERT INTO factor_curation_runs(mode,status,curation_version,stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at)
- VALUES (?,'running',?,'','',0,0,0,0,0,0,0,'{}',?)",params![mode.to_string(),CURATION_VERSION,now()])?;
-        let run = run_by_id(&tx, tx.last_insert_rowid())?;
+        let run = Self::start_curation_run_in(&tx, mode)?;
         tx.commit()?;
         Ok(run)
     }
+
+    pub fn start_curation_run_in(
+        tx: &rusqlite::Transaction<'_>,
+        mode: CurationRunMode,
+    ) -> Result<CurationRunRecord> {
+        require_idle(tx)?;
+        tx.execute("INSERT INTO factor_curation_runs(mode,status,curation_version,stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at)
+ VALUES (?,'running',?,'','',0,0,0,0,0,0,0,'{}',?)",params![mode.to_string(),CURATION_VERSION,now()])?;
+        run_by_id(tx, tx.last_insert_rowid())
+    }
+
+    pub fn reset_curation_for_full_rebuild(&self) -> Result<()> {
+        let mut db = self.open_rw()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::reset_curation_in(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reset_curation_in(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        require_idle(tx)?;
+        reset_curations(tx)
+    }
+
     pub fn fail_curation_run(&self, run_id: i64, err: &str) -> Result<()> {
         self.open_rw()?.execute("UPDATE factor_curation_runs SET status='failed',error_message=?,finished_at=? WHERE id=? AND status='running'",params![err,now(),run_id])?;
         Ok(())
@@ -479,10 +503,39 @@ fn static_record(
     Ok((c, Some(checked)))
 }
 
+fn reset_curations(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch("DELETE FROM factor_fingerprints
+        WHERE (factor_id, fp_config_hash) IN (
+            SELECT factor_id, fp_config_hash FROM factor_curations WHERE fp_config_hash IS NOT NULL
+        );
+        UPDATE factor_curations SET curation_version=0, verdict='keep', canonical_factor_id=factor_id,
+            canonical_corr=NULL, fp_config_hash=NULL WHERE manual_override IS NOT NULL;
+        DELETE FROM factor_curations WHERE manual_override IS NULL;")?;
+    Ok(())
+}
+
+fn check_stop(stop: Option<&AtomicBool>) -> Result<()> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(FactorStoreError::Interrupted("paused".into()));
+    }
+    Ok(())
+}
+
+fn check_drain(opts: &CurateOptions) -> Result<()> {
+    if opts
+        .drain
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        return Err(FactorStoreError::Interrupted("drain_requested".into()));
+    }
+    Ok(())
+}
+
 fn targets(
     db: &Connection,
     full: bool,
-    run: &mut CurationRunRecord,
+    opts: &CurateOptions,
 ) -> Result<(Vec<Target>, Vec<FactorCurationRecord>)> {
     let mut stmt=db.prepare("SELECT f.id,f.expr_hash,f.expr_toml,f.source,c.manual_override FROM factors f LEFT JOIN factor_curations c ON f.id=c.factor_id WHERE f.kind='expr' AND (?1 OR c.factor_id IS NULL OR c.curation_version<?2) ORDER BY f.id")?;
     let mut rows = stmt.query(params![full, CURATION_VERSION])?;
@@ -490,11 +543,7 @@ fn targets(
     let mut rejected = Vec::new();
     while let Some(row) = rows.next()? {
         let id = row.get(0)?;
-        if run.scanned_count == 0 {
-            run.scanned_from_id = id;
-        }
-        run.scanned_count += 1;
-        run.scanned_to_id = id;
+        check_stop(opts.stop.as_deref())?;
         let hash: String = row.get(1)?;
         let raw: String = row.get(2)?;
         let manual_override = row
@@ -530,12 +579,13 @@ struct Representatives {
     demoted: Vec<FactorCurationRecord>,
 }
 impl Representatives {
-    fn load(&mut self, db: &Connection) -> Result<()> {
+    fn load(&mut self, db: &Connection, opts: &CurateOptions) -> Result<()> {
         let mut stmt=db.prepare("SELECT c.*,0 folded_dup_count,f.source FROM factor_curations c JOIN factors f ON f.id=c.factor_id WHERE verdict='keep' AND curation_version>=? ORDER BY c.factor_id")?;
         let mut rows = stmt.query([CURATION_VERSION])?;
         let mut fps =
             db.prepare("SELECT * FROM factor_fingerprints WHERE factor_id=? AND fp_config_hash=?")?;
         while let Some(row) = rows.next()? {
+            check_stop(opts.stop.as_deref())?;
             let c = read_record(row)?;
             let fp = fps
                 .query(params![c.factor_id, c.fp_config_hash])?
@@ -644,12 +694,15 @@ fn inspect(
     mut target: Target,
     view: &DataView,
     cfg: &EvalConfig,
+    stop: Option<&AtomicBool>,
 ) -> Result<(Candidate, Option<FactorFingerprint>)> {
+    check_stop(stop)?;
     let checked = &target.checked;
     let ctx = EvalContext(view);
     let signal = evaluate_on_panel(checked, ctx.panel_view(), ctx.mask())
         .map_err(FactorStoreError::Factor)?
         .values;
+    check_stop(stop)?;
     let health = ctx.inspect_signal_health(&signal, checked.warmup_days, cfg, None)?;
     let force = target.cand.forced();
     let c = &mut target.cand.c;
@@ -685,24 +738,25 @@ fn inspect(
     };
     Ok((target.cand, fp))
 }
-fn process_axis(
+fn evaluate_batch(
     db: &Connection,
     data: &mut DataEngine,
     pool: &ComputePool,
     anchor: &mut Anchor,
     targets: Vec<Target>,
     reps: &mut Representatives,
-    out: &mut Vec<FactorCurationRecord>,
-) -> Result<()> {
+    opts: &CurateOptions,
+) -> Result<Vec<FactorCurationRecord>> {
+    let mut out = Vec::with_capacity(targets.len());
     let mut queue = targets.into_iter().peekable();
     let mut shortcut=db.prepare("SELECT 1 FROM factor_evals WHERE factor_id=? AND end_date<=? AND universe=? AND trading_days>=120 AND abs(rank_ic_mean)>=0.010")?;
     while queue.peek().is_some() {
+        check_stop(opts.stop.as_deref())?;
         let mut batch = Vec::new();
         let mut ranks = HashSet::new();
         let mut hashes = HashSet::new();
-        while batch.len() < 128
-            && let Some(t) = queue.peek()
-        {
+        while let Some(t) = queue.peek() {
+            check_stop(opts.stop.as_deref())?;
             let c = &t.cand.c;
             if !ranks.insert(c.rank_equiv_hash.clone()) || !hashes.insert(c.canonical_hash.clone())
             {
@@ -737,7 +791,12 @@ fn process_axis(
             fields,
         )?;
         let cfg = anchor.cfg.clone();
-        for result in pool.evaluate(batch, move |t| inspect(t, &view, &cfg)).0 {
+        let stop = opts.stop.clone();
+        for result in pool
+            .evaluate(batch, move |t| inspect(t, &view, &cfg, stop.as_deref()))
+            .0
+        {
+            check_stop(opts.stop.as_deref())?;
             let (cand, fp) = result?;
             out.push(if let Some(fp) = fp {
                 reps.cluster(cand, fp)?
@@ -745,6 +804,140 @@ fn process_axis(
                 cand.c
             });
         }
+    }
+    Ok(out)
+}
+
+struct Checkpoints<'a, 'cb> {
+    db: &'a mut Connection,
+    run: &'a mut CurationRunRecord,
+    opts: &'a CurateOptions,
+    reps: Representatives,
+    start: Instant,
+    total: usize,
+    on_progress: Option<&'cb mut dyn FnMut(CurationProgress)>,
+}
+
+impl Checkpoints<'_, '_> {
+    fn process_axis(
+        &mut self,
+        data: &mut DataEngine,
+        pool: &ComputePool,
+        anchor: &mut Anchor,
+        targets: Vec<Target>,
+        etf: bool,
+    ) -> Result<()> {
+        let mut queue = targets.into_iter();
+        let size = self.opts.batch_size.unwrap_or(128).max(1);
+        while queue.len() > 0 {
+            check_stop(self.opts.stop.as_deref())?;
+            let batch = queue.by_ref().take(size).collect();
+            let records = evaluate_batch(
+                self.db,
+                data,
+                pool,
+                anchor,
+                batch,
+                &mut self.reps,
+                self.opts,
+            )?;
+            let stage = if etf {
+                if anchor.hash.is_none() {
+                    anchor.prepare(data, 0, FieldSet::new())?;
+                }
+                self.run.etf_anchor_range = Some(anchor.range());
+                self.run.etf_fp_hash.clone_from(&anchor.hash);
+                "评估 ETF 域因子"
+            } else {
+                self.run.stock_fp_hash = anchor.hash.clone().unwrap();
+                "评估股票域因子"
+            };
+            self.commit(stage, &records)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, stage: &str, records: &[FactorCurationRecord]) -> Result<()> {
+        let run = &mut *self.run;
+        let mut progress = CurationProgress {
+            stage: stage.into(),
+            batch_scanned: records.len(),
+            batch_kept: 0,
+            batch_dup: 0,
+            batch_low_quality: 0,
+            total_remaining_at_start: self.total,
+            stock_anchor_range: run.stock_anchor_range.clone(),
+            etf_anchor_range: run.etf_anchor_range.clone(),
+            detail_delta: BTreeMap::new(),
+        };
+        for c in records {
+            if run.scanned_count == 0 || c.factor_id < run.scanned_from_id {
+                run.scanned_from_id = c.factor_id;
+            }
+            run.scanned_to_id = run.scanned_to_id.max(c.factor_id);
+            run.scanned_count += 1;
+            *progress
+                .detail_delta
+                .entry(c.verdict.to_string())
+                .or_default() += 1;
+            if c.verdict == Keep {
+                progress.batch_kept += 1;
+            } else if c.canonical_factor_id.is_some() {
+                progress.batch_dup += 1;
+            } else {
+                progress.batch_low_quality += 1;
+            }
+        }
+        run.kept_count += progress.batch_kept;
+        run.dup_count += progress.batch_dup;
+        run.low_quality_count += progress.batch_low_quality;
+        for (key, count) in &progress.detail_delta {
+            *run.detail.entry(key.clone()).or_default() += count;
+        }
+        let reps = &mut self.reps;
+        check_stop(self.opts.stop.as_deref())?;
+        if !self.opts.dry_run {
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_stop(self.opts.stop.as_deref())?;
+            require_running(&tx, run.id)?;
+            for c in records.iter().chain(&reps.demoted) {
+                tx.prepare_cached("DELETE FROM factor_fingerprints WHERE factor_id=?1 AND fp_config_hash=(SELECT fp_config_hash FROM factor_curations WHERE factor_id=?1)")?.execute([c.factor_id])?;
+                save(&tx, c)?;
+            }
+            for (old, new) in reps.redirects.drain(..) {
+                tx.execute("UPDATE factor_curations SET canonical_factor_id=?1 WHERE canonical_factor_id=?2", [new, old])?;
+            }
+            FactorStore::write_fingerprints(
+                &tx,
+                &reps
+                    .pending
+                    .iter()
+                    .map(|(&id, fp)| (id, fp))
+                    .collect::<Vec<_>>(),
+            )?;
+            run.elapsed_ms = self.start.elapsed().as_millis() as u64;
+            tx.execute("UPDATE factor_curation_runs SET stock_anchor_range=?, etf_anchor_range=?, stock_fp_hash=?, etf_fp_hash=?,
+                scanned_from_id=?, scanned_to_id=?, scanned_count=?, kept_count=?, dup_count=?, low_quality_count=?, elapsed_ms=?, detail_json=? WHERE id=?",
+                params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash,
+                    run.scanned_from_id, run.scanned_to_id, run.scanned_count, run.kept_count, run.dup_count,
+                    run.low_quality_count, run.elapsed_ms, serde_json::to_string(&run.detail)?, run.id])?;
+            tx.commit()?;
+        }
+        reps.redirects.clear();
+        reps.demoted.clear();
+        reps.pending.clear();
+        if let Some(callback) = &mut self.on_progress {
+            callback(progress);
+        }
+        check_drain(self.opts)
+    }
+}
+
+fn require_running(db: &Connection, id: i64) -> Result<()> {
+    if run_by_id(db, id)?.status != CurationRunStatus::Running {
+        return Err(invalid("inactive curation run"));
     }
     Ok(())
 }
@@ -759,6 +952,16 @@ impl FactorStore {
         data: &mut DataEngine,
         pool: Option<&ComputePool>,
         opts: &CurateOptions,
+    ) -> Result<CurationRunRecord> {
+        self.curate_factors_with_progress(data, pool, opts, None)
+    }
+
+    pub fn curate_factors_with_progress(
+        &self,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        opts: &CurateOptions,
+        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
     ) -> Result<CurationRunRecord> {
         let run = if opts.dry_run {
             CurationRunRecord {
@@ -792,7 +995,7 @@ impl FactorStore {
             self.start_curation_run(opts.mode)?
         };
         let id = run.id;
-        let result = self.curate_inner(data, pool, opts, run);
+        let result = self.curate_inner(data, pool, opts, run, on_progress);
         if !opts.dry_run
             && let Err(e) = &result
         {
@@ -806,8 +1009,10 @@ impl FactorStore {
         pool: Option<&ComputePool>,
         opts: &CurateOptions,
         mut run: CurationRunRecord,
+        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
     ) -> Result<CurationRunRecord> {
         let start = Instant::now();
+        check_stop(opts.stop.as_deref())?;
         let owned = temp_pool(pool, opts.compute_threads);
         let pool = pool.or(owned.as_ref()).unwrap();
         let dates = calendar(data)?;
@@ -822,77 +1027,59 @@ impl FactorStore {
         )?;
         let mut etf = Anchor::new(&dates, true, opts.etf_anchor_start, opts.etf_anchor_end)?;
         let mut db = if opts.dry_run {
-            self.open_ro_if_exists()?
+            self.open_reader(false)?
                 .ok_or_else(|| invalid("missing factor database"))?
         } else {
             self.open_rw()?
         };
-        let full = opts.mode == CurationRunMode::FullRebuild;
-        let (batch, mut records) = targets(&db, full, &mut run)?;
-        let mut reps = Representatives::default();
-        if !full {
-            reps.load(&db)?;
+        let should_reset = opts
+            .reset_before_run
+            .unwrap_or(opts.mode == CurationRunMode::FullRebuild);
+        if should_reset && !opts.dry_run {
+            check_stop(opts.stop.as_deref())?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_running(&tx, run.id)?;
+            reset_curations(&tx)?;
+            tx.commit()?;
         }
-        let (funds, stocks) = batch
+        let simulate_reset = opts.dry_run && opts.mode == CurationRunMode::FullRebuild;
+        let (valid, rejected) = targets(&db, simulate_reset, opts)?;
+        let mut reps = Representatives::default();
+        if !simulate_reset {
+            reps.load(&db, opts)?;
+        }
+        stock.prepare(data, 0, FieldSet::new())?;
+        run.stock_anchor_range = stock.range();
+        run.stock_fp_hash = stock.hash.clone().unwrap();
+        let mut checkpoints = Checkpoints {
+            db: &mut db,
+            run: &mut run,
+            opts,
+            reps,
+            start,
+            total: valid.len() + rejected.len(),
+            on_progress,
+        };
+        if !rejected.is_empty() {
+            checkpoints.commit("校验公式静态结构", &rejected)?;
+        }
+        let (funds, stocks) = valid
             .into_iter()
             .partition(|t| t.cand.c.asset_scope == CurationAssetScope::EtfOnly);
-        process_axis(&db, data, pool, &mut stock, stocks, &mut reps, &mut records)?;
-        process_axis(&db, data, pool, &mut etf, funds, &mut reps, &mut records)?;
-        if stock.hash.is_none() {
-            stock.prepare(data, 0, FieldSet::new())?;
-        }
-        run.stock_anchor_range = stock.range();
-        run.stock_fp_hash = stock.hash.unwrap();
-        run.etf_anchor_range = etf.hash.as_ref().map(|_| etf.range());
-        run.etf_fp_hash = etf.hash;
-        for c in &records {
-            *run.detail.entry(c.verdict.to_string()).or_default() += 1;
-            if c.verdict == Keep {
-                run.kept_count += 1
-            } else if c.canonical_factor_id.is_some() {
-                run.dup_count += 1
-            } else {
-                run.low_quality_count += 1
-            }
-        }
+        checkpoints.process_axis(data, pool, &mut stock, stocks, false)?;
+        checkpoints.process_axis(data, pool, &mut etf, funds, true)?;
+        check_stop(opts.stop.as_deref())?;
+        check_drain(opts)?;
         run.status = CurationRunStatus::Completed;
+        run.elapsed_ms = start.elapsed().as_millis() as u64;
+        run.finished_at = Some(now());
         if !opts.dry_run {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if run_by_id(&tx, run.id)?.status != CurationRunStatus::Running {
-                return Err(invalid("inactive curation run"));
-            }
-            if full {
-                tx.execute("DELETE FROM factor_fingerprints WHERE (factor_id,fp_config_hash) IN (SELECT factor_id,fp_config_hash FROM factor_curations WHERE fp_config_hash IS NOT NULL)",[])?;
-                tx.execute("DELETE FROM factor_curations", [])?;
-            }
-            for c in records.iter().chain(&reps.demoted) {
-                if !full {
-                    tx.execute("DELETE FROM factor_fingerprints WHERE factor_id=?1 AND fp_config_hash=(SELECT fp_config_hash FROM factor_curations WHERE factor_id=?1)",[c.factor_id])?;
-                }
-                save(&tx, c)?;
-            }
-            for (old, new) in reps.redirects {
-                tx.execute(
-                    "UPDATE factor_curations SET canonical_factor_id=? WHERE canonical_factor_id=?",
-                    [new, old],
-                )?;
-            }
-            Self::write_fingerprints(
-                &tx,
-                &reps
-                    .pending
-                    .iter()
-                    .map(|(&id, p)| (id, p))
-                    .collect::<Vec<_>>(),
-            )?;
-            run.elapsed_ms = start.elapsed().as_millis() as u64;
-            run.finished_at = Some(now());
-            tx.execute("UPDATE factor_curation_runs SET status='completed',stock_anchor_range=?,etf_anchor_range=?,stock_fp_hash=?,etf_fp_hash=?,scanned_from_id=?,scanned_to_id=?,scanned_count=?,kept_count=?,dup_count=?,low_quality_count=?,elapsed_ms=?,detail_json=?,finished_at=? WHERE id=?",
- params![run.stock_anchor_range,run.etf_anchor_range,run.stock_fp_hash,run.etf_fp_hash,run.scanned_from_id,run.scanned_to_id,run.scanned_count,run.kept_count,run.dup_count,run.low_quality_count,run.elapsed_ms,serde_json::to_string(&run.detail)?,run.finished_at,run.id])?;
+            require_running(&tx, run.id)?;
+            tx.execute("UPDATE factor_curation_runs SET status='completed', stock_anchor_range=?, etf_anchor_range=?,
+                stock_fp_hash=?, etf_fp_hash=?, elapsed_ms=?, finished_at=? WHERE id=?",
+                params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash, run.elapsed_ms, run.finished_at, run.id])?;
             tx.commit()?;
-        } else {
-            run.elapsed_ms = start.elapsed().as_millis() as u64;
-            run.finished_at = Some(now());
         }
         Ok(run)
     }

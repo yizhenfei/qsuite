@@ -19,9 +19,10 @@ use qsuite_factor_store::{
     StudySegmentInput, StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
-    CostPolicy, JobManager, JobSortField, JobSortOrder, JobStatus, JobStatusFilter, JobsError,
-    MiningDefaults, PricingSourceInput, ServiceStatus, SiteSettings, SubmitMiningJobRequest,
-    UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
+    BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage, CostPolicy,
+    JobManager, JobSortField, JobSortOrder, JobStatus, JobStatusFilter, JobsError, MiningDefaults,
+    PricingSourceInput, ServiceStatus, SiteSettings, SubmitBackgroundTaskInput,
+    SubmitMiningJobRequest, UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
@@ -51,6 +52,20 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/studies/{target}/set-default", post(set_default_study))
         .route("/studies/{target}/advance", post(advance_study))
         .route("/studies/{target}/seed", post(seed_study))
+        .route(
+            "/background-tasks",
+            get(list_background_tasks).post(submit_background_task),
+        )
+        .route("/background-tasks/{id}", get(get_background_task))
+        .route("/background-tasks/{id}/pause", post(pause_background_task))
+        .route(
+            "/background-tasks/{id}/resume",
+            post(resume_background_task),
+        )
+        .route(
+            "/background-tasks/{id}/cancel",
+            post(cancel_background_task),
+        )
         .route("/curation/stats", get(curation_stats))
         .route("/curation/run", post(run_curation))
         .route("/factors/{target}/curation", get(get_factor_curation))
@@ -336,7 +351,8 @@ impl From<FactorStoreError> for ApiError {
             FactorStoreError::InvalidInput(_)
             | FactorStoreError::InvalidStatusTransition(_)
             | FactorStoreError::Factor(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-            FactorStoreError::Conflict(_)
+            FactorStoreError::Interrupted(_)
+            | FactorStoreError::Conflict(_)
             | FactorStoreError::StudyBoundaryViolation(_)
             | FactorStoreError::DuplicateName { .. }
             | FactorStoreError::DuplicateExprHash { .. } => (StatusCode::CONFLICT, "conflict"),
@@ -701,6 +717,65 @@ struct RunCurationBody {
 struct OverrideBody {
     #[serde(rename = "override", deserialize_with = "Option::deserialize")]
     value: Option<CurationOverride>,
+}
+
+#[derive(Deserialize)]
+struct BackgroundTasksQuery {
+    status: Option<BackgroundTaskFilter>,
+    kind: Option<BackgroundTaskKind>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u64,
+}
+
+async fn list_background_tasks(
+    State(manager): State<JobManager>,
+    ApiQuery(query): ApiQuery<BackgroundTasksQuery>,
+) -> Result<Json<BackgroundTaskPage>, ApiError> {
+    Ok(Json(
+        manager
+            .list_background_tasks(query.status, query.kind, query.limit, query.offset)
+            .await?,
+    ))
+}
+
+async fn submit_background_task(
+    State(manager): State<JobManager>,
+    ApiJson(input): ApiJson<SubmitBackgroundTaskInput>,
+) -> Result<(StatusCode, Json<BackgroundTask>), ApiError> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(manager.submit_background_task(input).await?),
+    ))
+}
+
+async fn get_background_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<BackgroundTask>, ApiError> {
+    Ok(Json(manager.get_background_task(id).await?))
+}
+
+async fn pause_background_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<BackgroundTask>, ApiError> {
+    Ok(Json(manager.pause_background_task(id).await?))
+}
+
+async fn resume_background_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<BackgroundTask>, ApiError> {
+    Ok(Json(manager.resume_background_task(id).await?))
+}
+
+async fn cancel_background_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<BackgroundTask>, ApiError> {
+    Ok(Json(manager.cancel_background_task(id).await?))
 }
 
 async fn curation_stats(

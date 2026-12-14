@@ -79,6 +79,10 @@ struct CurationWave {
     task_id: u64,
     run_id: i64,
     mode: CurationRunMode,
+    #[serde(default)]
+    reset_before_run: Option<bool>,
+    #[serde(default)]
+    batch_size: Option<usize>,
     #[serde(default, deserialize_with = "optional_date")]
     stock_anchor_start: Option<TradeDate>,
     #[serde(default, deserialize_with = "optional_date")]
@@ -269,6 +273,11 @@ impl Worker {
                 self.emit(json!({"event":"task_progress","task_id":task_id,"progress":progress}));
                 (None, None)
             }
+            Ok(Err(FactorStoreError::Interrupted(reason))) => {
+                self.emit(json!({"event":"task_finished", "task_id":task_id, "exit_code":0,
+                    "interrupted":true, "stop_reason":reason, "error":null, "error_kind":"interrupted"}));
+                return;
+            }
             Ok(Err(err)) => {
                 let kind = match err {
                     FactorStoreError::Conflict(_) | FactorStoreError::StudyBoundaryViolation(_) => {
@@ -290,10 +299,14 @@ impl Worker {
         self.emit(json!({"event":"task_finished","task_id":task_id,"exit_code":i32::from(error.is_some()),"interrupted":false,"error":error,"error_kind":kind}));
     }
 
-    fn curate(&self, wave: CurationWave) {
+    fn curate(&self, wave: CurationWave, control: &Control) {
         self.factor_task(wave.task_id, Some(wave.run_id), |store| {
             let options = CurateOptions {
                 mode: wave.mode,
+                reset_before_run: wave.reset_before_run,
+                batch_size: wave.batch_size,
+                stop: Some(control.stop.clone()),
+                drain: Some(control.drain.clone()),
                 existing_run_id: Some(wave.run_id),
                 stock_anchor_start: wave.stock_anchor_start,
                 stock_anchor_end: wave.stock_anchor_end,
@@ -302,7 +315,15 @@ impl Worker {
                 ..Default::default()
             };
             let mut session = self.engine.new_session().into();
-            let run = store.curate_factors(&mut session, Some(&self.pool), &options)?;
+            let run = store.curate_factors_with_progress(
+                &mut session,
+                Some(&self.pool),
+                &options,
+                Some(&mut |progress| {
+                    self.emit(json!({"event":"task_progress", "task_id":wave.task_id,
+                        "progress":{"event":"curation_progress", "progress":progress}}));
+                }),
+            )?;
             Ok(json!({"event":"curation_completed","run":run}))
         });
     }
@@ -489,7 +510,7 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 thread::spawn(move || {
                     match task {
                         Command::StartMiningWave(wave) => worker.execute(wave, &control),
-                        Command::RunCuration(wave) => worker.curate(wave),
+                        Command::RunCuration(wave) => worker.curate(wave, &control),
                         Command::RunStudySeed(wave) => worker.seed(wave),
                         _ => unreachable!(),
                     }

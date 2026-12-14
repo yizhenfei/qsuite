@@ -66,7 +66,7 @@ async fn worker_result<T: DeserializeOwned>(
 }
 
 impl JobManager {
-    fn factor_store(&self) -> FactorStore {
+    pub(super) fn factor_store(&self) -> FactorStore {
         FactorStore::with_config(
             self.layout().db_path(),
             &SqliteConfig::from(&self.inner.cfg.storage),
@@ -80,7 +80,7 @@ impl JobManager {
     ) -> Result<CurationRunRecord> {
         let (run, task) = self
             .blocking(move |manager| {
-                let run = manager.factor_store().start_curation_run(mode)?;
+                let run = manager.store().start_direct_curation(mode)?;
                 let id = run.id;
                 let task = tokio::spawn(async move {
                     let result = manager.run_curation(id, mode).await;

@@ -1,3 +1,5 @@
+mod background;
+pub use background::*;
 pub mod config;
 mod job_logs;
 pub mod maintenance;
@@ -45,7 +47,7 @@ impl From<qsuite_factor_store::FactorStoreError> for JobsError {
     fn from(error: qsuite_factor_store::FactorStoreError) -> Self {
         use qsuite_factor_store::FactorStoreError::*;
         match error {
-            Conflict(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
+            Conflict(msg) | Interrupted(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
             StudyNotFound(_) => Self::NotFound("study"),
             NotFound(_) => Self::NotFound("factor"),
             InvalidInput(msg) | InvalidStatusTransition(msg) => Self::Invalid(msg),

@@ -231,6 +231,7 @@ export interface ServiceStatus {
   job_counts: Record<JobStatus, number>;
   max_concurrent_jobs: number;
   running_jobs: number;
+  active_background_tasks?: number;
   pending_maintenance_events: number;
   qworker_available: boolean;
   usd_to_cny: Decimal;
@@ -735,4 +736,56 @@ export interface StudySeedReport {
   accepted_count: number;
   accepted_factor_ids: number[];
   elapsed_ms: number;
+}
+
+export type BackgroundTaskKind = 'factor_curation';
+export type BackgroundTaskStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+export type BackgroundTaskFilter = 'active' | BackgroundTaskStatus;
+
+export interface BackgroundTaskCounts {
+  total: number;
+  active: number;
+  paused: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface CurationTaskSummary {
+  mode?: CurationRunMode;
+  kept_count?: number;
+  dup_count?: number;
+  low_quality_count?: number;
+  detail?: Record<string, number>;
+  stock_anchor_range?: string | null;
+  etf_anchor_range?: string | null;
+}
+
+export interface BackgroundTask {
+  id: number;
+  kind: BackgroundTaskKind;
+  title: string;
+  status: BackgroundTaskStatus;
+  stage: string;
+  progress_done: number;
+  progress_total: number;
+  params: { mode?: CurationRunMode; batch_size?: number } & Record<string, unknown>;
+  summary: CurationTaskSummary & Record<string, unknown>;
+  error_message: string | null;
+  active_ms: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export interface BackgroundTaskPage {
+  items: BackgroundTask[];
+  total: number;
+  counts: BackgroundTaskCounts;
+}
+
+export interface SubmitBackgroundTaskInput {
+  kind: BackgroundTaskKind;
+  params?: Record<string, unknown>;
 }
