@@ -175,7 +175,7 @@ jobs:
 
           for tag in ${OLD_TAGS}; do
             digest="$(curl --noproxy '*' -fsSI \
-              -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
               "http://127.0.0.1:5000/v2/qsuite/manifests/${tag}" \
               | awk 'tolower($1)=="docker-content-digest:" {gsub("\r","",$2); print $2}' || true)"
             if [ -n "${digest}" ]; then

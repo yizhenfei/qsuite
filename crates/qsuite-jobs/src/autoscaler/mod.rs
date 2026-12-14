@@ -489,7 +489,8 @@ impl State {
                             < reconnect_grace));
             if self.release_all
                 || (node.worker.is_none()
-                    && (inst.status == "Stopped" || (age >= boot && !reconnecting)))
+                    && ((inst.status == "Stopped" && age >= 60.min(boot))
+                        || (age >= boot && !reconnecting)))
             {
                 self.draining_ids.insert(id.clone());
             }
@@ -560,10 +561,15 @@ impl State {
             }
         }
         self.snapshot.instances = nodes.iter().map(|n| n.view(self, now)).collect();
+        // Hard global cap: count ALL managed instances (including draining/initializing)
+        // against max_instances so failed/pending deletions can NEVER cause instance count explosion.
+        let total_managed = nodes.len();
         let launches = if self.backoff.until.is_some_and(|t| t > now) {
             0
         } else {
-            desired.saturating_sub(available.len())
+            desired
+                .min(settings.max_instances)
+                .saturating_sub(total_managed)
         };
         Plan {
             revision: self.revision,

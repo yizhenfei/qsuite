@@ -459,6 +459,7 @@ async fn disabled_gc_restart_and_release_during_compute() {
         ecs.instances.get_mut("live").unwrap()["CreationTime"] = json!("2020-01-01T00:00Z");
         let mut stopped = instance("stopped", "stopped");
         stopped["Status"] = json!("Stopped");
+        stopped["CreationTime"] = json!("2020-01-01T00:00Z");
         ecs.instances.insert("stopped".into(), stopped);
     }
     let s = Scheduler::start(cfg.clone(), &server).await;
@@ -623,6 +624,41 @@ async fn release_never_deletes_untrusted_instances() {
     let ecs = mock.lock().unwrap();
     assert!(ecs.events.is_empty());
     assert_eq!(ecs.instances.len(), 2);
+}
+
+#[tokio::test]
+async fn young_stopped_and_draining_instances_never_exceed_max_instances() {
+    let server = Server::new(0).await;
+    let (mut cfg, mock) = fixture(&server).await;
+    cfg.autoscaler.max_instances = 1;
+    {
+        let mut ecs = mock.lock().unwrap();
+        let mut fresh = instance("init-1", "init-1");
+        fresh["Status"] = json!("Stopped");
+        fresh["CreationTime"] = json!(Utc::now().to_rfc3339());
+        ecs.instances.insert("init-1".into(), fresh);
+    }
+    let s = Scheduler::start(cfg, &server).await;
+    s.submit();
+    let snap = s
+        .wait(|v| v.desired_instances == 1 && v.instances.len() == 1)
+        .await;
+    assert_eq!(snap.instances[0].instance_id, "init-1");
+    assert_eq!(
+        snap.instances[0].lifecycle,
+        qsuite_jobs::ManagedInstanceLifecycle::Booting
+    );
+    sleep(Duration::from_millis(1200)).await;
+    {
+        let ecs = mock.lock().unwrap();
+        assert!(
+            ecs.events.is_empty(),
+            "young Stopped VM must not be deleted"
+        );
+        assert!(ecs.launches.is_empty(), "must never exceed max_instances=1");
+        assert_eq!(ecs.instances.len(), 1);
+    }
+    s.finish().await;
 }
 
 async fn batch_fixture(server: &Server, count: usize) -> (Scheduler, Mock) {
