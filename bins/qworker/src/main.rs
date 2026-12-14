@@ -3,7 +3,7 @@ use qsuite_core::TradeDate;
 use qsuite_data_engine::SharedDataEngine;
 use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
 use qsuite_factor_store::{
-    CurateOptions, CurationRunMode, FactorStore, FactorStoreError, StudySeedOptions,
+    CurateOptions, CurationRunMode, FactorStore, FactorStoreError, StudySeedExecutionOutcome,
 };
 use qsuite_llm::{
     CodexCliClient, LlmError, LlmProvider, MINING_CANDIDATES_JSON_SCHEMA, MineConfig,
@@ -96,8 +96,7 @@ struct CurationWave {
 #[derive(Deserialize)]
 struct StudySeedWave {
     task_id: u64,
-    study_id: i64,
-    options: StudySeedOptions,
+    run_id: i64,
 }
 
 fn default_protocol() -> String {
@@ -135,6 +134,7 @@ struct Worker {
 
 #[derive(Default)]
 struct Control {
+    seed_stop: AtomicBool,
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
     abort: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -143,6 +143,7 @@ struct Control {
 impl Control {
     fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
+        self.seed_stop.store(true, Ordering::Release);
         if let Some(abort) = self.abort.lock().unwrap().take() {
             abort();
         }
@@ -328,17 +329,40 @@ impl Worker {
         });
     }
 
-    fn seed(&self, wave: StudySeedWave) {
-        self.factor_task(wave.task_id, None, |store| {
+    fn seed(&self, wave: StudySeedWave, control: &Control) {
+        let id = wave.task_id;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let store = FactorStore::with_config(&self.db, &self.sqlite);
             let mut session = self.engine.new_session().into();
-            let report = store.seed_study(
-                Some(&wave.study_id.to_string()),
+            store.execute_study_seed_run(
+                wave.run_id,
                 &mut session,
                 Some(&self.pool),
-                &wave.options,
-            )?;
-            Ok(json!({"event":"study_seed_completed","report":report}))
-        });
+                Some(&control.seed_stop),
+            )
+        }));
+        let (stop_reason, error) = match result {
+            Ok(Ok(StudySeedExecutionOutcome::Completed(run))) => {
+                self.emit(json!({"event":"study_seed_completed","task_id":id,"run":run}));
+                (None, None)
+            }
+            Ok(Ok(StudySeedExecutionOutcome::Interrupted)) => {
+                let reason = if control.stop.load(Ordering::Acquire)
+                    || !control.drain.load(Ordering::Acquire)
+                {
+                    "cancelled"
+                } else {
+                    "drain_requested"
+                };
+                (Some(reason), None)
+            }
+            Ok(Err(err)) => (None, Some(err.to_string())),
+            Err(payload) => (None, Some(panic_message(payload))),
+        };
+        self.emit(
+            json!({"event":"task_finished","task_id":id,"exit_code":i32::from(error.is_some()),
+            "interrupted":stop_reason.is_some(),"stop_reason":stop_reason,"error":error}),
+        );
     }
 
     fn execute(self: &Arc<Self>, wave: Wave, control: &Control) {
@@ -511,7 +535,7 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                     match task {
                         Command::StartMiningWave(wave) => worker.execute(wave, &control),
                         Command::RunCuration(wave) => worker.curate(wave, &control),
-                        Command::RunStudySeed(wave) => worker.seed(wave),
+                        Command::RunStudySeed(wave) => worker.seed(wave, &control),
                         _ => unreachable!(),
                     }
                     let _ = tx.send(Input::Done(id));
@@ -527,6 +551,7 @@ fn serve(path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
                 });
                 for task in active.values() {
                     task.drain.store(true, Ordering::Relaxed);
+                    task.seed_stop.store(true, Ordering::Release);
                 }
             }
         }

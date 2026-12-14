@@ -1,28 +1,8 @@
-use super::{
-    Event, FactorStore, JobManager, JobsError, PhaseKind, Result, SqliteConfig, WorkerSupervisor,
-};
+use super::{Event, FactorStore, JobManager, JobsError, Result, SqliteConfig, WorkerSupervisor};
 use qsuite_data_engine::DataEngine;
-use qsuite_factor_store::{
-    CurateOptions, CurationRunMode, CurationRunRecord, StudySeedOptions, StudySeedReport,
-};
+use qsuite_factor_store::{CurateOptions, CurationRunMode, CurationRunRecord};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-
-struct ActiveSeed {
-    manager: JobManager,
-    id: i64,
-}
-
-impl Drop for ActiveSeed {
-    fn drop(&mut self) {
-        self.manager
-            .inner
-            .active_seeds
-            .lock()
-            .unwrap()
-            .remove(&self.id);
-    }
-}
 
 async fn worker_result<T: DeserializeOwned>(
     supervisor: WorkerSupervisor,
@@ -125,55 +105,5 @@ impl JobManager {
             Ok(m.factor_store().curate_factors(&mut data, None, &opts)?)
         })
         .await
-    }
-
-    pub async fn seed_study(
-        &self,
-        target: String,
-        options: StudySeedOptions,
-    ) -> Result<StudySeedReport> {
-        let study = self
-            .blocking(move |m| Ok(m.factor_store().resolve_study(Some(&target))?))
-            .await?;
-        if !study.is_phase_active(PhaseKind::FactorMining) {
-            return Err(JobsError::Conflict(format!(
-                "factor_mining is not active in study {}",
-                study.name
-            )));
-        }
-        let id = study.id;
-        if !self.inner.active_seeds.lock().unwrap().insert(id) {
-            return Err(JobsError::Conflict("study seed already in progress".into()));
-        }
-        let guard = ActiveSeed {
-            manager: self.clone(),
-            id,
-        };
-        tokio::spawn(async move {
-            let supervisor = guard.manager.inner.supervisor.lock().unwrap().clone();
-            if let Some(sup) = supervisor {
-                return worker_result(
-                    sup,
-                    json!({"cmd":"run_study_seed","study_id":id,"options":options}),
-                    "study_seed_completed",
-                    "report",
-                )
-                .await;
-            }
-            guard
-                .manager
-                .blocking(move |m| {
-                    let mut data = DataEngine::new(m.inner.market_data.clone());
-                    Ok(m.factor_store().seed_study(
-                        Some(&id.to_string()),
-                        &mut data,
-                        None,
-                        &options,
-                    )?)
-                })
-                .await
-        })
-        .await
-        .map_err(std::io::Error::other)?
     }
 }

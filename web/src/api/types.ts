@@ -789,3 +789,42 @@ export interface SubmitBackgroundTaskInput {
   kind: BackgroundTaskKind;
   params?: Record<string, unknown>;
 }
+
+export type StudySeedRunStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+export type StudySeedRunPhase =
+  | 'queued'
+  | 'curating'
+  | 'selecting'
+  | 'evaluating'
+  | 'deduping'
+  | 'admitting'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface StudySeedRunRecord {
+  id: number;
+  study_id: number;
+  segment_seq: number;
+  status: StudySeedRunStatus;
+  phase: StudySeedRunPhase;
+  options: StudySeedInput;
+  candidates_total: number;
+  evaluated_count: number;
+  eval_cache_hits: number;
+  signal_passed_count: number;
+  quality_passed_count: number;
+  deduped_count: number;
+  corr_rejected_count: number;
+  accepted_count: number;
+  flipped_count: number;
+  already_in_study_count: number;
+  consecutive_failures: number;
+  resume_count: number;
+  report: StudySeedReport | null;
+  error_message: string | null;
+  created_at: string;
+  started_at: string | null;
+  updated_at: string;
+  finished_at: string | null;
+}

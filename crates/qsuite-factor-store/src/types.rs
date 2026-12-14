@@ -163,6 +163,47 @@ pub struct StudySeedReport {
     pub accepted_factor_ids: Vec<i64>,
     pub elapsed_ms: u64,
 }
+controlled_enum!(StudySeedRunStatus, "snake_case", Queued => "queued", Running => "running",
+    Completed => "completed", Cancelled => "cancelled", Failed => "failed");
+controlled_enum!(StudySeedRunPhase, "snake_case", Queued => "queued", Curating => "curating",
+    Selecting => "selecting", Evaluating => "evaluating", Deduping => "deduping", Admitting => "admitting",
+    Completed => "completed", Cancelled => "cancelled", Failed => "failed");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudySeedRunRecord {
+    pub id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub status: StudySeedRunStatus,
+    pub phase: StudySeedRunPhase,
+    pub options: StudySeedOptions,
+    pub candidates_total: usize,
+    pub evaluated_count: usize,
+    pub eval_cache_hits: usize,
+    pub signal_passed_count: usize,
+    pub quality_passed_count: usize,
+    pub deduped_count: usize,
+    pub corr_rejected_count: usize,
+    pub accepted_count: usize,
+    pub flipped_count: usize,
+    pub already_in_study_count: usize,
+    pub consecutive_failures: usize,
+    pub resume_count: usize,
+    pub report: Option<StudySeedReport>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum StudySeedExecutionOutcome {
+    Completed(StudySeedRunRecord),
+    Interrupted,
+}
+
 impl Default for CurateOptions {
     fn default() -> Self {
         Self {

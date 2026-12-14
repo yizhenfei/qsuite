@@ -15,7 +15,7 @@ use qsuite_factor_store::{
     CurationStats, FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorKind,
     FactorPage, FactorSortField, FactorSortOrder, FactorSource, FactorStatus, FactorStore,
     FactorStoreError, ListFactorsQuery, ListStudiesQuery, MiningMessageRecord, StudyDetail,
-    StudyPage, StudyPhaseBinding, StudyRecord, StudySeedOptions, StudySeedReport,
+    StudyPage, StudyPhaseBinding, StudyRecord, StudySeedOptions, StudySeedRunRecord,
     StudySegmentInput, StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
@@ -52,6 +52,15 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/studies/{target}/set-default", post(set_default_study))
         .route("/studies/{target}/advance", post(advance_study))
         .route("/studies/{target}/seed", post(seed_study))
+        .route("/studies/{target}/seed-runs", get(list_seed_runs))
+        .route(
+            "/studies/{target}/seed-runs/{run_id}/cancel",
+            post(cancel_seed_run),
+        )
+        .route(
+            "/studies/{target}/seed-runs/{run_id}/retry",
+            post(retry_seed_run),
+        )
         .route(
             "/background-tasks",
             get(list_background_tasks).post(submit_background_task),
@@ -619,6 +628,9 @@ async fn update_study(
                 phases: body.phases.as_deref(),
             },
         )?;
+        if updated.status != StudyStatus::Active {
+            manager.stop_cancelled_seed_tasks(updated.id)?;
+        }
         if body.status == Some(StudyStatus::Voided) {
             manager.cancel_study_jobs(updated.id)?;
         }
@@ -648,6 +660,7 @@ async fn advance_study(
         let study = store.resolve_study(Some(&target))?;
         manager.cancel_study_jobs(study.id)?;
         let advanced = store.advance_study(&study.id.to_string())?;
+        manager.stop_cancelled_seed_tasks(study.id)?;
         study_detail(&manager, &store, &advanced.id.to_string())
     })
     .await
@@ -820,13 +833,45 @@ async fn set_curation_override(
     ))
 }
 
+#[derive(Deserialize)]
+struct SeedQuery {
+    #[serde(default)]
+    wait: bool,
+}
+
 async fn seed_study(
+    ApiQuery(query): ApiQuery<SeedQuery>,
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     DefaultJson(mut options): DefaultJson<StudySeedOptions>,
-) -> Result<Json<StudySeedReport>, ApiError> {
+) -> Result<Json<StudySeedRunRecord>, ApiError> {
     options.compute_threads = None;
-    Ok(Json(manager.seed_study(target, options).await?))
+    Ok(Json(
+        manager
+            .start_study_seed(target, options, query.wait)
+            .await?,
+    ))
+}
+
+async fn list_seed_runs(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+) -> Result<Json<Vec<StudySeedRunRecord>>, ApiError> {
+    Ok(Json(manager.list_study_seed_runs(target).await?))
+}
+
+async fn cancel_seed_run(
+    State(manager): State<JobManager>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudySeedRunRecord>, ApiError> {
+    Ok(Json(manager.cancel_study_seed_run(target, run_id).await?))
+}
+
+async fn retry_seed_run(
+    State(manager): State<JobManager>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudySeedRunRecord>, ApiError> {
+    Ok(Json(manager.retry_study_seed_run(target, run_id).await?))
 }
 
 async fn get_factor(

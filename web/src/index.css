@@ -646,3 +646,11 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
   .study-tools select { flex: 1; }
   .study-footer { flex-wrap: wrap; }
 }
+
+.seed-progress-cell { min-width: 170px; }
+.seed-progress-track { height: 5px; border-radius: 999px; background: var(--border); overflow: hidden; margin-bottom: 5px; }
+.seed-progress-fill { height: 100%; border-radius: 999px; background: var(--blue); transition: width 0.25s ease; }
+.seed-progress-fill.green { background: var(--green); }
+.seed-progress-fill.red { background: var(--red); }
+.seed-resume-tag { margin-left: 6px; font-size: 11px; color: var(--amber); }
+.seed-error-note { max-width: 240px; font-size: 12px; margin-top: 2px; }

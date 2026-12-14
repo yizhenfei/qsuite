@@ -5,7 +5,7 @@ export type FactorTab = 'all' | FactorStatus;
 export type MaintenanceTab = EventStatus | 'all';
 export type TaskTab = 'all' | 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
-const studySubviews = ['overview', 'mining-jobs', 'mining-factors', 'combine-models',
+const studySubviews = ['overview', 'mining-jobs', 'mining-seeds', 'mining-factors', 'combine-models',
   'combine-importance', 'backtest-runs', 'backtest-compare', 'audit'] as const;
 export type StudySubview = typeof studySubviews[number];
 export type StudyFilter = StudyStatus | 'all';

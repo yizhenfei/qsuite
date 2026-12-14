@@ -501,6 +501,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 8, "factor_canonical_hashes"),
                 ("factor", 9, "research_studies"),
                 ("factor", 10, "factor_curation"),
+                ("factor", 11, "study_seed_runs"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -1700,4 +1701,134 @@ fn study_jobs_snapshot_filter_and_cancel() {
         )
         .unwrap();
     assert!(store.resolve_study(None).is_err());
+}
+
+#[tokio::test]
+async fn scheduler_resumes_running_seed_on_startup_then_recovers_from_drain_and_crash() {
+    use qsuite_factor_store::StudySeedRunStatus;
+    let (dir, cfg) = fixture("");
+    let script = r#"#!/usr/bin/env python3
+import json, os, sqlite3, sys
+from pathlib import Path
+os.chdir(Path(__file__).parent)
+for line in sys.stdin:
+    command = json.loads(line)
+    if command["cmd"] == "drain":
+        break
+    assert command["cmd"] == "run_study_seed"
+    task = command["task_id"]
+    run = command["run_id"]
+    with sqlite3.connect("home/db/qsuite.db") as db:
+        resume,failures = db.execute("SELECT resume_count,consecutive_failures FROM study_seed_runs WHERE id=? AND status='running'",(run,)).fetchone()
+        with open("attempts","a") as log:
+            print(run,resume,failures,file=log)
+        if resume == 1:
+            print(json.dumps(dict(event="task_finished",task_id=task,exit_code=0,interrupted=True,stop_reason="drain_requested")),flush=True)
+            break
+        if resume == 2:
+            sys.exit(3)
+        db.execute("UPDATE study_seed_runs SET status='completed',phase='completed',consecutive_failures=0 WHERE id=?",(run,))
+    print(json.dumps(dict(event="task_finished",task_id=task,exit_code=0,interrupted=False)),flush=True)
+"#;
+    fs::write(&cfg.qworker_bin, script).unwrap();
+    let store = FactorStore::new(cfg.layout.db_path());
+    seed_study(&store, "resume");
+    let run = store
+        .create_study_seed_run(Some("resume"), &Default::default())
+        .unwrap();
+    let first = store.mark_study_seed_run_running(run.id, false).unwrap();
+    let manager = JobManager::new(cfg).unwrap();
+    let (stop, task) = scheduler(&manager);
+    let completed = timeout(JOB_TIMEOUT, async {
+        loop {
+            let current = store.get_study_seed_run(run.id).unwrap();
+            if current.status == StudySeedRunStatus::Completed {
+                break current;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_scheduler(stop, task).await;
+    assert_eq!(first.started_at, completed.started_at);
+    assert_eq!(completed.resume_count, 3);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("attempts")).unwrap(),
+        format!("{0} 1 0\n{0} 2 0\n{0} 3 1\n", run.id)
+    );
+}
+
+#[tokio::test]
+async fn seed_worker_fifth_failure_manual_retry_and_active_cancellation() {
+    use qsuite_factor_store::StudySeedRunStatus;
+    let (dir, cfg) = fixture("");
+    fs::write(&cfg.qworker_bin,r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+os.chdir(Path(__file__).parent)
+for line in sys.stdin:
+    command = json.loads(line)
+    if command["cmd"] == "drain":
+        break
+    task = command["task_id"]
+    if command["cmd"] == "cancel_task":
+        assert task == active
+        Path("cancelled").touch()
+        print(json.dumps(dict(event="task_finished",task_id=task,exit_code=0,interrupted=True,stop_reason="cancelled")),flush=True)
+    elif not Path("failed").exists():
+        Path("failed").touch()
+        print(json.dumps(dict(event="task_finished",task_id=task,exit_code=1,interrupted=False,error="evaluation failed")),flush=True)
+    else:
+        active = task
+        Path("running").touch()
+"#).unwrap();
+    let store = FactorStore::new(cfg.layout.db_path());
+    seed_study(&store, "control");
+    let id = store
+        .create_study_seed_run(Some("control"), &Default::default())
+        .unwrap()
+        .id;
+    store.mark_study_seed_run_running(id, false).unwrap();
+    for _ in 0..4 {
+        store
+            .record_study_seed_run_failure(id, "crash", false)
+            .unwrap();
+    }
+    let manager = JobManager::new(cfg).unwrap();
+    let (stop, task) = scheduler(&manager);
+    timeout(JOB_TIMEOUT, async {
+        loop {
+            let run = store.get_study_seed_run(id).unwrap();
+            if run.status == StudySeedRunStatus::Failed {
+                assert_eq!(run.consecutive_failures, 5);
+                assert!(run.error_message.unwrap().contains("evaluation failed"));
+                assert!(run.finished_at.is_some());
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let queued = manager
+            .retry_study_seed_run("control".into(), id)
+            .await
+            .unwrap();
+        assert_eq!(queued.consecutive_failures, 0);
+        assert!(queued.finished_at.is_none());
+        while !dir.path().join("running").exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+        manager
+            .cancel_study_seed_run("control".into(), id)
+            .await
+            .unwrap();
+        while !dir.path().join("cancelled").exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_scheduler(stop, task).await;
+    let run = store.get_study_seed_run(id).unwrap();
+    assert_eq!(run.status, StudySeedRunStatus::Cancelled);
+    assert_eq!(run.consecutive_failures, 0);
 }

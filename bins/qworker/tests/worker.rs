@@ -50,21 +50,22 @@ async fn scheduler_runs_curation_and_seed_without_llm() {
         );
         assert!(matches!(
             manager
-                .seed_study(
+                .start_study_seed(
                     study.name.clone(),
                     StudySeedOptions {
                         max_abs_rank_corr: 2.0,
                         ..Default::default()
-                    }
+                    },
+                    true
                 )
                 .await,
             Err(JobsError::Invalid(_))
         ));
         let report = manager
-            .seed_study(study.name, Default::default())
+            .start_study_seed(study.name, Default::default(), true)
             .await
             .unwrap();
-        assert_eq!(report.study_id, study.id);
+        assert_eq!(report.report.unwrap().study_id, study.id);
     })
     .await
     .unwrap();

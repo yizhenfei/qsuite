@@ -557,6 +557,72 @@ async fn curation_and_seed_http() {
         assert_eq!(error["error"]["code"], "conflict");
     }
     store.fail_curation_run(busy.id, "test").unwrap();
+    let seed = format!("/api/studies/{study}/seed");
+    let history = format!("{seed}-runs");
+    let queued = api(
+        &router,
+        Method::POST,
+        &seed,
+        Some(json!({"auto_curate":false})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["study_id"], study);
+    let id = queued["id"].as_i64().unwrap();
+    let action = format!("{history}/{id}");
+    api(&router, Method::POST, &seed, None, StatusCode::CONFLICT).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let list = get(&router, &history).await;
+            assert_eq!(list[0]["id"], id);
+            if list[0]["consecutive_failures"] == 1 {
+                assert!(list[0]["error_message"].is_string());
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let retry = api(
+        &router,
+        Method::POST,
+        &format!("{action}/retry"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(retry["id"], id);
+    assert_eq!(retry["consecutive_failures"], 0);
+    assert_eq!(retry["status"], "queued");
+    let other = create_study(&router, "unrelated").await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{other}/seed-runs/{id}/cancel"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let cancelled = api(
+        &router,
+        Method::POST,
+        &format!("{action}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["phase"], "cancelled");
+    api(
+        &router,
+        Method::POST,
+        &format!("{action}/retry"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
     curation_market(&manager);
     let run = api(
         &router,
@@ -607,14 +673,20 @@ async fn curation_and_seed_http() {
         let report = api(
             &router,
             Method::POST,
-            "/api/studies/baseline/seed",
+            "/api/studies/baseline/seed?wait=true",
             body,
             StatusCode::OK,
         )
         .await;
         assert_eq!(report["study_id"], study);
-        assert_eq!(report["accepted_count"], 0);
+        assert_eq!(report["status"], "completed");
+        assert_eq!(report["report"]["accepted_count"], 0);
+        assert_eq!(report["evaluated_count"], report["candidates_total"]);
     }
+    let list = get(&router, &history).await;
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(list[0]["status"], "completed");
+    assert_eq!(list[2]["status"], "cancelled");
     api(
         &router,
         Method::POST,

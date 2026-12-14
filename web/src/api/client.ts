@@ -6,7 +6,7 @@ import type {
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
   MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
-  StudySeedInput, StudySeedReport, SubmitBackgroundTaskInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
+  StudySeedInput, StudySeedRunRecord, SubmitBackgroundTaskInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -83,7 +83,10 @@ export const api = {
   updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
   setDefaultStudy: (id: number) => write<StudyDetail>(`/studies/${id}/set-default`, 'POST'),
   advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
-  seedStudy: (id: number, input?: StudySeedInput) => write<StudySeedReport>(`/studies/${id}/seed`, 'POST', input ?? {}),
+  seedStudy: (id: number, input?: StudySeedInput) => write<StudySeedRunRecord>(`/studies/${id}/seed`, 'POST', input ?? {}),
+  studySeedRuns: (id: number, signal?: AbortSignal) => request<StudySeedRunRecord[]>(`/studies/${id}/seed-runs`, { signal }),
+  cancelStudySeedRun: (studyId: number, runId: number) => write<StudySeedRunRecord>(`/studies/${studyId}/seed-runs/${runId}/cancel`, 'POST'),
+  retryStudySeedRun: (studyId: number, runId: number) => write<StudySeedRunRecord>(`/studies/${studyId}/seed-runs/${runId}/retry`, 'POST'),
   curationStats: (signal?: AbortSignal) => request<CurationStats>('/curation/stats', { signal }),
   runCuration: (mode: CurationRunMode = 'incremental') => write<CurationRunRecord>('/curation/run', 'POST', { mode }),
   backgroundTasks: (

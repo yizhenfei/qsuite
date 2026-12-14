@@ -8,7 +8,7 @@ use qsuite_eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
 const DEFAULT_MISSING: &str =
     "default (no default study configured; create one with 'qfactor study create')";
 
-fn resolve_id(db: &Connection, target: Option<&str>) -> Result<i64> {
+pub(super) fn resolve_id(db: &Connection, target: Option<&str>) -> Result<i64> {
     let Some(raw) = target.map(str::trim) else {
         return db
             .query_row("SELECT id FROM studies WHERE is_default=1", [], |r| {
@@ -236,7 +236,8 @@ fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
     }
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM study_factors WHERE study_id=?1)
-      AND NOT EXISTS(SELECT 1 FROM mining_runs WHERE study_id=?1)",
+      AND NOT EXISTS(SELECT 1 FROM mining_runs WHERE study_id=?1)
+      AND NOT EXISTS(SELECT 1 FROM study_seed_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND evaluated_count>0)))",
         [s.id],
         |r| r.get(0),
     )?)
@@ -408,6 +409,9 @@ impl FactorStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = write(&tx)?;
         let saved = load_study(&tx, Some(id))?;
+        if !saved.is_phase_active(PhaseKind::FactorMining) {
+            curation::cancel_study_seeds(&tx, id)?;
+        }
         tx.commit()?;
         Ok(saved)
     }
