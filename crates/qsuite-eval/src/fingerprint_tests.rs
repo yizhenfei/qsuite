@@ -26,7 +26,7 @@ fn hash_canonicalizes_zero_and_parameter_order_and_tracks_the_watermark() {
         trading_days: 1,
         warmup_days: 0,
         universe: "all-stock".into(),
-        benchmark: default_benchmark_string(),
+        benchmark: qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string(),
         min_list_days: 60,
         neutralize: NeutralizeMode::Market,
         exec_price: ExecPriceMode::Open,

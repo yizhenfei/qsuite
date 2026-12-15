@@ -6,8 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-factor-types.workspace = true
 libloading.workspace = true
-serde.workspace = true
 thiserror.workspace = true
 
 [lints.rust]

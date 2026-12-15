@@ -1,14 +1,7 @@
 use super::*;
 use FactorStoreError::{Conflict, InvalidInput, StudyBoundaryViolation};
-use qsuite_combine::{
-    CombineError, CombineFoldProgress, CombineInputFactor, run_combine_with_runtime,
-};
-use qsuite_data_engine::DataEngine;
-use qsuite_factor::FieldSet;
-use std::{
-    cell::RefCell,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use qsuite_factor_types::combine::{CombineReport, StoredModelArtifact};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const RUN_SELECT: &str = "SELECT r.id,r.study_id,r.segment_seq,r.status,r.target_name,r.description,r.base_factor_id,
  r.input_factor_ids_json,r.combine_config_json,r.done_folds,r.total_folds,r.result_factor_id,
@@ -75,8 +68,11 @@ fn run_detail(db: &Connection, id: i64) -> Result<StudyCombineRunDetail> {
 }
 
 pub(in crate::store) fn cancel_runs(db: &Connection, study_id: i64, id: Option<i64>) -> Result<()> {
-    db.execute("UPDATE study_combine_runs SET status='cancelled',updated_at=?1,finished_at=?1 WHERE study_id=?2 AND (?3 IS NULL OR id=?3) AND status IN ('queued','running')",
- params![now(),study_id,id])?;
+    db.execute(
+        "UPDATE study_combine_runs SET status='cancelled',updated_at=?1,finished_at=?1
+         WHERE study_id=?2 AND (?3 IS NULL OR id=?3) AND status IN ('queued','running')",
+        params![now(), study_id, id],
+    )?;
     Ok(())
 }
 
@@ -161,37 +157,36 @@ impl FactorStore {
         study_target: Option<&str>,
         input: &CreateStudyCombineRunInput,
     ) -> Result<StudyCombineRunRecord> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let study = load_study(&tx, Some(study::resolve_id(&tx, study_target)?))?;
-        require_phase(&study, PhaseKind::FactorCombine)?;
-        input
-            .combine_config
-            .validate()
-            .map_err(|e| InvalidInput(e.to_string()))?;
-        let name = input
-            .target_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(name) = name {
-            validate_factor_name(name)?;
-            let existing = tx
-                .query_row(
-                    "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
+        self.write_tx(|tx| {
+            let study = load_study(tx, Some(study::resolve_id(tx, study_target)?))?;
+            require_phase(&study, PhaseKind::FactorCombine)?;
+            input
+                .combine_config
+                .validate()
+                .map_err(|e| InvalidInput(e.to_string()))?;
+            let name = input
+                .target_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(name) = name {
+                validate_factor_name(name)?;
+                let existing = tx
+                    .query_row(
+                        "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
   WHERE sf.study_id=? AND f.name=?",
-                    params![study.id, name],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(existing_id) = existing {
-                return Err(FactorStoreError::DuplicateName {
-                    existing_id,
-                    name: name.into(),
-                });
+                        params![study.id, name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(existing_id) = existing {
+                    return Err(FactorStoreError::DuplicateName {
+                        existing_id,
+                        name: name.into(),
+                    });
+                }
             }
-        }
-        if let Some(base) = input.base_factor_id
+            if let Some(base) = input.base_factor_id
             && !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
  WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm')",
@@ -201,14 +196,26 @@ impl FactorStore {
         {
             return Err(InvalidInput(format!("invalid base model #{base}")));
         }
-        let ids = validated_inputs(&tx, study.id, input.input_factor_ids.as_deref())?;
-        check_duplicates(&tx, study.id, name, &ids, &input.combine_config)?;
-        tx.execute("INSERT INTO study_combine_runs(study_id,segment_seq,status,target_name,description,base_factor_id,input_factor_ids_json,combine_config_json,created_at,updated_at)
- VALUES(?1,?2,'queued',?3,?4,?5,?6,?7,?8,?8)",
- params![study.id,study.current_segment_seq,name,input.description,input.base_factor_id,serde_json::to_string(&ids)?,serde_json::to_string(&input.combine_config)?,now()])?;
-        let run = run_record(&tx, tx.last_insert_rowid())?;
-        tx.commit()?;
-        Ok(run)
+            let ids = validated_inputs(tx, study.id, input.input_factor_ids.as_deref())?;
+            check_duplicates(tx, study.id, name, &ids, &input.combine_config)?;
+            tx.execute(
+                "INSERT INTO study_combine_runs(
+                study_id,segment_seq,status,target_name,description,base_factor_id,
+                input_factor_ids_json,combine_config_json,created_at,updated_at
+             ) VALUES(?1,?2,'queued',?3,?4,?5,?6,?7,?8,?8)",
+                params![
+                    study.id,
+                    study.current_segment_seq,
+                    name,
+                    input.description,
+                    input.base_factor_id,
+                    serde_json::to_string(&ids)?,
+                    serde_json::to_string(&input.combine_config)?,
+                    now(),
+                ],
+            )?;
+            run_record(tx, tx.last_insert_rowid())
+        })
     }
 
     pub fn list_study_combine_runs(
@@ -259,6 +266,17 @@ impl FactorStore {
         let tx = db.transaction()?;
         run_detail(&tx, id)
     }
+    pub fn latest_study_combine_run_id(&self) -> Result<i64> {
+        let Some(db) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        Ok(db.query_row(
+            "SELECT coalesce(max(id),0) FROM study_combine_runs",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn next_pending_combine_run(&self) -> Result<Option<StudyCombineRunRecord>> {
         self.next_pending_combine_run_excluding(&[])
     }
@@ -283,32 +301,33 @@ impl FactorStore {
         study_target: Option<&str>,
         run_id: i64,
     ) -> Result<StudyCombineRunRecord> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let study_id = study::resolve_id(&tx, study_target)?;
-        cancel_runs(&tx, study_id, Some(run_id))?;
-        let run = run_record(&tx, run_id)?;
-        if run.study_id != study_id {
-            return Err(FactorStoreError::NotFound(format!("combine run #{run_id}")));
-        }
-        tx.commit()?;
-        Ok(run)
+        self.write_tx(|tx| {
+            let study_id = study::resolve_id(tx, study_target)?;
+            cancel_runs(tx, study_id, Some(run_id))?;
+            let run = run_record(tx, run_id)?;
+            if run.study_id != study_id {
+                return Err(FactorStoreError::NotFound(format!("combine run #{run_id}")));
+            }
+            Ok(run)
+        })
     }
-    pub fn record_combine_run_failure(
+    pub fn record_study_combine_run_failure(
         &self,
         run_id: i64,
         error: &str,
         terminal: bool,
     ) -> Result<StudyCombineRunRecord> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("UPDATE study_combine_runs SET consecutive_failures=consecutive_failures+1,error_message=?1,
- status=CASE WHEN ?2 THEN 'failed' ELSE 'running' END,updated_at=?3,finished_at=CASE WHEN ?2 THEN ?3 END,
- log_text=log_text||?1||char(10) WHERE id=?4 AND status IN ('queued','running')",
- params![error,terminal,now(),run_id])?;
-        let run = run_record(&tx, run_id)?;
-        tx.commit()?;
-        Ok(run)
+        self.write_tx(|tx| {
+            tx.execute(
+                "UPDATE study_combine_runs SET consecutive_failures=consecutive_failures+1,
+                    error_message=?1, status=CASE WHEN ?2 THEN 'failed' ELSE 'running' END,
+                    updated_at=?3,finished_at=CASE WHEN ?2 THEN ?3 END,
+                    log_text=log_text||?1||char(10)
+                 WHERE id=?4 AND status IN ('queued','running')",
+                params![error, terminal, now(), run_id],
+            )?;
+            run_record(tx, run_id)
+        })
     }
 }
 
@@ -328,157 +347,129 @@ fn generated_name(db: &Connection, run: &StudyCombineRunRecord) -> Result<String
     unreachable!()
 }
 
-fn stopped(stop: Option<&AtomicBool>) -> bool {
-    stop.is_some_and(|s| s.load(Ordering::Acquire))
-}
-
-fn running(db: &Connection, id: i64) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT status='running' FROM study_combine_runs WHERE id=?",
-        [id],
-        |r| r.get(0),
-    )?)
-}
-
 impl FactorStore {
-    pub fn execute_study_combine_run(
+    pub fn list_active_study_combine_runs(&self) -> Result<Vec<StudyCombineRunRecord>> {
+        let Some(db) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = db.prepare(&format!(
+            "{RUN_SELECT} WHERE r.status IN ('queued','running')
+            ORDER BY CASE r.status WHEN 'running' THEN 0 ELSE 1 END, r.id"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut runs = vec![];
+        while let Some(row) = rows.next()? {
+            runs.push(read_run(&db, row)?);
+        }
+        Ok(runs)
+    }
+
+    pub fn mark_study_combine_run_running(&self, run_id: i64) -> Result<StudyCombineRunRecord> {
+        self.write_tx(|tx| {
+            let run = run_record(tx, run_id)?;
+            if !matches!(
+                run.status,
+                StudyCombineRunStatus::Running | StudyCombineRunStatus::Queued
+            ) {
+                return Ok(run);
+            }
+            let study = load_study(tx, Some(run.study_id))?;
+            require_phase(&study, PhaseKind::FactorCombine)?;
+            if study.current_segment_seq != run.segment_seq {
+                return Err(StudyBoundaryViolation("combination segment changed".into()));
+            }
+            tx.execute(
+                "UPDATE study_combine_runs SET status='running',started_at=coalesce(started_at,?1),
+                    updated_at=?1,error_message=NULL,done_folds=0,total_folds=0 WHERE id=?2",
+                params![now(), run_id],
+            )?;
+            run_record(tx, run_id)
+        })
+    }
+
+    pub fn study_combine_inputs(
         &self,
-        run_id: i64,
-        market: &mut DataEngine,
-        models_dir: &Path,
-        library_path: Option<&Path>,
-        compute_threads: Option<usize>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<StudyCombineExecutionOutcome> {
-        use StudyCombineExecutionOutcome::{Completed, Interrupted};
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let run = run_record(&tx, run_id)?;
-        match run.status {
-            StudyCombineRunStatus::Completed => return Ok(Completed(run_detail(&tx, run_id)?)),
-            StudyCombineRunStatus::Queued | StudyCombineRunStatus::Running => {}
-            _ => return Ok(Interrupted),
-        }
+        run: &StudyCombineRunRecord,
+    ) -> Result<(StudyRecord, Vec<FactorRecord>)> {
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
         let study = load_study(&tx, Some(run.study_id))?;
-        require_phase(&study, PhaseKind::FactorCombine)?;
-        if study.current_segment_seq != run.segment_seq {
-            return Err(StudyBoundaryViolation("combination segment changed".into()));
-        }
-        tx.execute("UPDATE study_combine_runs SET status='running',started_at=coalesce(started_at,?1),updated_at=?1,error_message=NULL,done_folds=0,total_folds=0 WHERE id=?2",
- params![now(),run_id])?;
-        tx.commit()?;
-        if stopped(stop) {
-            return Ok(Interrupted);
-        }
-        let cfg = curation::segment_config(&study, run.segment_seq, market)?;
         let factors = run
             .input_factor_ids
             .iter()
-            .map(|&id| record(&db, study.id, id))
-            .collect::<Result<Vec<_>>>()?;
-        let inputs = factors
-            .iter()
-            .map(|f| {
-                Ok(CombineInputFactor {
-                    id: Some(f.id),
-                    name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
-                    spec: FactorSpec::parse_toml(&f.expr_toml).map_err(FactorStoreError::Factor)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let failure = RefCell::new(None);
-        let mut progress = |p: CombineFoldProgress| {
-            let line = format!(
-                "Fold {}/{}  {}..{}  best_iteration={}\n",
-                p.done_folds,
-                p.total_folds,
-                p.fold.pred_start,
-                p.fold.pred_end,
-                p.fold.best_iteration
-            );
-            if let Err(e)=db.execute(
- "UPDATE study_combine_runs SET done_folds=?,total_folds=?,log_text=log_text||?,updated_at=?
- WHERE id=? AND status='running'",
- params![p.done_folds,p.total_folds,line,now(),run_id],
- ){
- failure.replace(Some(FactorStoreError::from(e)));
- }
-        };
-        let should_stop = || {
-            if stopped(stop) || failure.borrow().is_some() {
-                return true;
-            }
-            match running(&db, run_id) {
-                Ok(active) => !active,
-                Err(e) => {
-                    failure.replace(Some(e));
-                    true
-                }
-            }
-        };
-        let result = run_combine_with_runtime(
-            market,
-            &inputs,
-            &cfg,
-            &run.combine_config,
-            library_path,
-            compute_threads,
-            should_stop,
-            Some(&mut progress),
-        );
-        if let Some(e) = failure.take() {
-            return Err(e);
-        }
-        if stopped(stop) || !running(&db, run_id)? || matches!(result, Err(CombineError::Cancelled))
-        {
-            return Ok(Interrupted);
-        }
-        let report = result.map_err(|e| FactorStoreError::Storage(e.to_string()))?;
-        let snapshots = report
-            .factors
-            .iter()
-            .zip(&factors)
-            .map(|(meta, f)| LgbmInputFactorSnapshot {
-                id: meta.id,
-                name: meta.name.clone(),
-                expr_hash: meta.expr_hash.clone(),
-                warmup_days: meta.warmup_days,
-                expr_toml: f.expr_toml.clone(),
-            })
-            .collect::<Vec<_>>();
-        let saved = with_archive(models_dir, &report, |model_artifacts| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if stopped(stop) || !running(&tx, run_id)? {
+            .map(|&id| record(&tx, study.id, id))
+            .collect::<Result<_>>()?;
+        Ok((study, factors))
+    }
+
+    pub fn record_study_combine_run_progress(
+        &self,
+        run_id: i64,
+        done: usize,
+        total: usize,
+        line: &str,
+    ) -> Result<bool> {
+        self.write_tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE study_combine_runs SET done_folds=?,total_folds=?,
+                    log_text=log_text||?,updated_at=? WHERE id=? AND status='running'",
+                params![done, total, line, now(), run_id],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn complete_study_combine_run(
+        &self,
+        run_id: i64,
+        report: &CombineReport,
+        input_factors: &[LgbmInputFactorSnapshot],
+        model_artifacts: &[StoredModelArtifact],
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<StudyCombineRunRecord>> {
+        self.write_tx(|tx| {
+            let run = run_record(tx, run_id)?;
+            if run.status != StudyCombineRunStatus::Running
+                || stop.is_some_and(|s| s.load(Ordering::Acquire))
+            {
                 return Ok(None);
             }
+            let study = load_study(tx, Some(run.study_id))?;
+            if study.current_segment_seq != run.segment_seq {
+                return Err(StudyBoundaryViolation("combination segment changed".into()));
+            }
             let name = match &run.target_name {
-                Some(n) => n.clone(),
-                None => generated_name(&tx, &run)?,
+                Some(name) => name.clone(),
+                None => generated_name(tx, &run)?,
             };
             let (factor, _) = register(
-                &tx,
-                study.id,
+                tx,
+                run.study_id,
                 CreateLgbmFactorInput {
                     name: Some(&name),
                     description: run.description.as_deref(),
                     base_factor_id: run.base_factor_id,
                     parent_ids: &run.input_factor_ids,
-                    train_min_list_days: cfg.min_list_days,
-                    input_factors: &snapshots,
+                    train_min_list_days: study.min_list_days,
+                    input_factors,
                     model_artifacts,
-                    report: &report,
+                    report,
                 },
             )?;
-            tx.execute("UPDATE study_combine_runs SET status='completed',result_factor_id=?1,updated_at=?2,finished_at=?2,consecutive_failures=0,error_message=NULL WHERE id=?3",
- params![factor.id,now(),run_id])?;
-            let detail = run_detail(&tx, run_id)?;
-            if stopped(stop) {
-                return Ok(None);
+            tx.execute(
+                "UPDATE study_combine_runs SET status='completed',result_factor_id=?1,
+                    updated_at=?2,finished_at=?2,consecutive_failures=0,error_message=NULL
+                 WHERE id=?3",
+                params![factor.id, now(), run_id],
+            )?;
+            let saved = run_record(tx, run_id)?;
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return Err(FactorStoreError::Interrupted(
+                    "combination interrupted".into(),
+                ));
             }
-            tx.commit()?;
-            Ok(Some(detail))
-        })?;
-        Ok(saved.map_or(Interrupted, Completed))
+            Ok(Some(saved))
+        })
     }
 
     pub fn study_single_factor_benchmark(
@@ -517,56 +508,32 @@ impl FactorStore {
             .optional()?)
     }
 
-    pub fn evaluate_accepted_lgbm_on_segment(
+    pub fn pending_lgbm_evaluations(
         &self,
         study_id: i64,
         segment_seq: i32,
-        market: &mut DataEngine,
-        models_dir: &Path,
-        library_path: Option<&Path>,
-        stop: Option<&AtomicBool>,
-    ) -> Result<usize> {
+    ) -> Result<(StudyRecord, Vec<(FactorRecord, LgbmFactorSpec)>)> {
         let mut conn = self
             .open_ro_if_exists()?
             .ok_or_else(|| FactorStoreError::StudyNotFound(study_id.to_string()))?;
         let db = conn.transaction()?;
         let study = load_study(&db, Some(study_id))?;
         eval::check_seq(&study, segment_seq)?;
-        let ids = db.prepare("SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
- WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind='lgbm'
- AND NOT EXISTS(SELECT 1 FROM study_segment_evals WHERE study_id=?1 AND factor_id=f.id AND segment_seq=?2)
- ORDER BY f.id")?.query_map(params![study_id,segment_seq],|r|r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
-        if ids.is_empty() || stopped(stop) {
-            return Ok(0);
-        }
+        let ids = db
+            .prepare(
+                "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+             WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind='lgbm'
+             AND NOT EXISTS(
+                SELECT 1 FROM study_segment_evals
+                WHERE study_id=?1 AND factor_id=f.id AND segment_seq=?2
+             ) ORDER BY f.id",
+            )?
+            .query_map(params![study_id, segment_seq], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
         let models = ids
             .into_iter()
             .map(|id| Ok((record(&db, study_id, id)?, load_spec(&db, id)?)))
             .collect::<Result<Vec<_>>>()?;
-        drop(db);
-        drop(conn);
-        let cfg = curation::segment_config(&study, segment_seq, market)?;
-        let mut count = 0;
-        for (factor, spec) in models {
-            if stopped(stop) {
-                break;
-            }
-            let id = factor.id;
-            let checked = spec.checked_inputs()?;
-            let ctx = EvalContext::prepare(
-                market,
-                &cfg,
-                spec.warmup_days(),
-                FieldSet::from_batch(&checked),
-            )?;
-            let report =
-                spec.evaluate_checked(models_dir, library_path, &ctx, &cfg, &factor, &checked)?;
-            if stopped(stop) {
-                break;
-            }
-            self.save_factor_eval_in_study(study_id, Some(segment_seq), &id.to_string(), &report)?;
-            count += 1;
-        }
-        Ok(count)
+        Ok((study, models))
     }
 }

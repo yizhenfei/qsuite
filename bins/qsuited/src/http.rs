@@ -20,12 +20,15 @@ use qsuite_factor_store::{
     StudySegmentInput, StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
-    CombineRunListFilter, CostPolicy, JobManager, JobSortField, JobSortOrder, JobStatus,
-    JobStatusFilter, JobsError, MiningDefaults, PricingSourceInput, ServiceStatus, SiteSettings,
-    SubmitMiningJobRequest, UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
+    AutoscalerSnapshot, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind,
+    BackgroundTaskPage, CombineRunListFilter, CostPolicy, FactorImportDefaults, JobManager,
+    JobSortField, JobSortOrder, JobStatus, JobStatusFilter, JobsError, MiningDefaults,
+    PricingSourceInput, ServiceStatus, SiteSettings, SubmitBackgroundTaskInput,
+    SubmitMiningJobRequest, UpdateAutoscalerSettingsInput, UpdateSiteSettingsInput,
+    maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
-use qsuite_storage::{fs::disk_usage, sqlite::SqliteConfig};
+use qsuite_storage::fs::disk_usage;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -46,6 +49,13 @@ pub fn build_router(manager: JobManager, web_dir: PathBuf) -> Router {
 pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthService) -> Router {
     let api = Router::new()
         .route("/status", get(status))
+        .route("/workers", get(list_workers))
+        .route("/autoscaler", get(autoscaler))
+        .route("/autoscaler/settings", put(update_autoscaler_settings))
+        .route(
+            "/autoscaler/release-all",
+            post(release_all_autoscaler_instances),
+        )
         .route("/study-templates", get(study_templates))
         .route("/studies", get(list_studies).post(create_study))
         .route("/studies/{target}", get(get_study).put(update_study))
@@ -77,6 +87,20 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
             "/studies/{target}/seed-runs/{run_id}/retry",
             post(retry_seed_run),
         )
+        .route(
+            "/background-tasks",
+            get(list_background_tasks).post(submit_background_task),
+        )
+        .route("/background-tasks/{id}", get(get_background_task))
+        .route("/background-tasks/{id}/pause", post(pause_background_task))
+        .route(
+            "/background-tasks/{id}/resume",
+            post(resume_background_task),
+        )
+        .route(
+            "/background-tasks/{id}/cancel",
+            post(cancel_background_task),
+        )
         .route("/curation/stats", get(curation_stats))
         .route("/curation/run", post(run_curation))
         .route("/factors/{target}/curation", get(get_factor_curation))
@@ -102,6 +126,10 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route(
             "/settings/mining",
             get(get_mining_defaults).put(update_mining_defaults),
+        )
+        .route(
+            "/settings/factor-import",
+            get(get_factor_import_defaults).put(update_factor_import_defaults),
         )
         .route("/settings/pricing-parser", get(get_parser).put(set_parser))
         .route(
@@ -362,7 +390,8 @@ impl From<FactorStoreError> for ApiError {
             FactorStoreError::InvalidInput(_)
             | FactorStoreError::InvalidStatusTransition(_)
             | FactorStoreError::Factor(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-            FactorStoreError::Conflict(_)
+            FactorStoreError::Interrupted(_)
+            | FactorStoreError::Conflict(_)
             | FactorStoreError::StudyBoundaryViolation(_)
             | FactorStoreError::DuplicateName { .. }
             | FactorStoreError::DuplicateExprHash { .. } => (StatusCode::CONFLICT, "conflict"),
@@ -449,10 +478,7 @@ async fn blocking<T: Send + 'static, E: Into<ApiError> + Send + 'static>(
 }
 
 fn factor_store(manager: &JobManager) -> FactorStore {
-    FactorStore::with_config(
-        manager.layout().db_path(),
-        &SqliteConfig::from(manager.storage_settings()),
-    )
+    manager.factor_store()
 }
 
 fn page_limit(limit: Option<usize>) -> Result<usize, ApiError> {
@@ -613,8 +639,7 @@ async fn update_study(
     ApiJson(body): ApiJson<UpdateStudyBody>,
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
-        let store = factor_store(&manager);
-        let updated = store.update_study(
+        let updated = manager.update_study(
             &target,
             UpdateStudyInput {
                 name: body.name.as_deref(),
@@ -629,14 +654,7 @@ async fn update_study(
                 phases: body.phases.as_deref(),
             },
         )?;
-        if updated.status != StudyStatus::Active {
-            manager.stop_cancelled_seed_tasks(updated.id)?;
-            manager.stop_cancelled_combine_tasks(updated.id)?;
-        }
-        if body.status == Some(StudyStatus::Voided) {
-            manager.cancel_study_jobs(updated.id)?;
-        }
-        study_detail(&manager, &store, &updated.id.to_string())
+        study_detail(&manager, &manager.factor_store(), &updated.id.to_string())
     })
     .await
 }
@@ -658,14 +676,9 @@ async fn advance_study(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
-        let store = factor_store(&manager);
-        let study = store.resolve_study(Some(&target))?;
-        manager.cancel_study_jobs(study.id)?;
-        let advanced = store.advance_study(&study.id.to_string())?;
-        manager.stop_cancelled_seed_tasks(study.id)?;
-        manager.stop_cancelled_combine_tasks(study.id)?;
-        manager.enqueue_post_advance_lgbm_eval(advanced.id, advanced.current_segment_seq);
-        study_detail(&manager, &store, &advanced.id.to_string())
+        let advanced = manager.advance_study(&target)?;
+        manager.enqueue_post_advance_lgbm_eval(advanced.id, advanced.current_segment_seq)?;
+        study_detail(&manager, &manager.factor_store(), &advanced.id.to_string())
     })
     .await
 }
@@ -734,6 +747,65 @@ struct RunCurationBody {
 struct OverrideBody {
     #[serde(rename = "override", deserialize_with = "Option::deserialize")]
     value: Option<CurationOverride>,
+}
+
+#[derive(Deserialize)]
+struct BackgroundTasksQuery {
+    status: Option<BackgroundTaskFilter>,
+    kind: Option<BackgroundTaskKind>,
+    #[serde(default = "default_limit")]
+    limit: u32,
+    #[serde(default)]
+    offset: u64,
+}
+
+async fn list_background_tasks(
+    State(manager): State<JobManager>,
+    ApiQuery(query): ApiQuery<BackgroundTasksQuery>,
+) -> Result<Json<BackgroundTaskPage>, ApiError> {
+    Ok(Json(
+        manager
+            .list_background_tasks(query.status, query.kind, query.limit, query.offset)
+            .await?,
+    ))
+}
+
+async fn submit_background_task(
+    State(manager): State<JobManager>,
+    ApiJson(input): ApiJson<SubmitBackgroundTaskInput>,
+) -> Result<(StatusCode, Json<BackgroundTask>), ApiError> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(manager.submit_background_task(input).await?),
+    ))
+}
+
+async fn get_background_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<BackgroundTask>, ApiError> {
+    Ok(Json(manager.get_background_task(id).await?))
+}
+
+async fn pause_background_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<BackgroundTask>, ApiError> {
+    Ok(Json(manager.pause_background_task(id).await?))
+}
+
+async fn resume_background_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<BackgroundTask>, ApiError> {
+    Ok(Json(manager.resume_background_task(id).await?))
+}
+
+async fn cancel_background_task(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<BackgroundTask>, ApiError> {
+    Ok(Json(manager.cancel_background_task(id).await?))
 }
 
 async fn curation_stats(
@@ -1099,31 +1171,127 @@ fn file_size(path: &FsPath, missing: Option<u64>) -> Option<u64> {
     }
 }
 
+#[derive(Serialize)]
+pub struct WorkerView {
+    pub worker_id: u64,
+    pub name: String,
+    pub kind: &'static str,
+    pub peer_addr: String,
+    pub connected_at: String,
+    pub state: &'static str,
+    pub cpu_cores: usize,
+    pub compute_threads: usize,
+    pub total_memory_mb: u64,
+    pub active_batches: usize,
+    pub active_jobs: Vec<i64>,
+    pub field_cache_used_mb: u64,
+    pub field_cache_limit_mb: u64,
+    pub dedup_cache_used_mb: u64,
+    pub dedup_cache_limit_mb: u64,
+    pub cas_disk_used_mb: u64,
+    pub cas_disk_limit_mb: u64,
+    pub warm_scopes_count: usize,
+}
+
+impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
+    fn from(node: qsuite_jobs::WorkerNodeSnapshot) -> Self {
+        use qsuite_jobs::WorkerState;
+        use qsuite_worker_proto::WorkerKind;
+        let hello = node.hello;
+        let telemetry = node.telemetry;
+        let mut active_jobs: Vec<_> = node.active_jobs.into_iter().collect();
+        active_jobs.sort_unstable();
+        Self {
+            worker_id: node.worker_id,
+            name: hello.name,
+            kind: match hello.kind {
+                WorkerKind::Local => "local",
+                WorkerKind::Remote => "remote",
+            },
+            peer_addr: node.peer_addr.to_string(),
+            connected_at: node.connected_at.to_rfc3339(),
+            state: match node.state {
+                WorkerState::Active => "active",
+                WorkerState::Draining => "draining",
+            },
+            cpu_cores: hello.cpu_cores,
+            compute_threads: hello.compute_threads,
+            total_memory_mb: hello.total_memory_mb,
+            active_batches: node.active_batches,
+            active_jobs,
+            field_cache_used_mb: telemetry.field_cache_used_mb,
+            field_cache_limit_mb: hello.field_cache_limit_mb,
+            dedup_cache_used_mb: telemetry.dedup_cache_used_mb,
+            dedup_cache_limit_mb: hello.dedup_cache_limit_mb,
+            cas_disk_used_mb: telemetry.cas_disk_used_mb,
+            cas_disk_limit_mb: hello.cas_disk_limit_mb,
+            warm_scopes_count: telemetry.warm_scopes.len(),
+        }
+    }
+}
+
+async fn list_workers(State(manager): State<JobManager>) -> Json<Vec<WorkerView>> {
+    let mut workers = manager.cluster_status().workers;
+    workers.sort_unstable_by_key(|w| {
+        (
+            w.hello.kind == qsuite_worker_proto::WorkerKind::Local,
+            w.worker_id,
+        )
+    });
+    Json(workers.into_iter().map(WorkerView::from).collect())
+}
+
+#[derive(Serialize)]
+struct JobResponse {
+    #[serde(flatten)]
+    job: qsuite_jobs::Job,
+    active_workers: Vec<String>,
+}
+
+impl JobResponse {
+    fn new(manager: &JobManager, job: qsuite_jobs::Job) -> Self {
+        let active_workers = if job.status == JobStatus::Running {
+            manager.active_workers(job.id)
+        } else {
+            Vec::new()
+        };
+        Self {
+            job,
+            active_workers,
+        }
+    }
+}
+
 async fn list_jobs(
     State(manager): State<JobManager>,
     ApiQuery(query): ApiQuery<JobsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let sort = query.sort.unwrap_or(JobSortField::Id);
     Ok(Json(
-        blocking(move || {
-            if query.study_id.is_some() {
-                return manager.list_jobs_in_study(
+        blocking(move || -> qsuite_jobs::Result<_> {
+            let jobs = if query.study_id.is_some() {
+                manager.list_jobs_in_study(
                     query.study_id,
                     query.status,
                     sort,
                     query.order,
                     query.limit,
                     query.offset,
-                );
-            }
-            manager.store().list_jobs_filtered(
-                query.status,
-                sort,
-                query.order,
-                manager.usd_to_cny(),
-                query.limit,
-                query.offset,
-            )
+                )
+            } else {
+                manager.store().list_jobs_filtered(
+                    query.status,
+                    sort,
+                    query.order,
+                    manager.usd_to_cny(),
+                    query.limit,
+                    query.offset,
+                )
+            }?;
+            Ok(jobs
+                .into_iter()
+                .map(|job| JobResponse::new(&manager, job))
+                .collect::<Vec<_>>())
         })
         .await?,
     ))
@@ -1141,7 +1309,9 @@ async fn submit_job(
         } else {
             body.window_secs
         };
-        manager.submit_mining_job_with_window(req, window)
+        manager
+            .submit_mining_job_with_window(req, window)
+            .map(|job| JobResponse::new(&manager, job))
     })
     .await?;
     Ok((StatusCode::CREATED, Json(job)))
@@ -1154,14 +1324,17 @@ async fn get_job(
     #[derive(serde::Serialize)]
     struct Detail {
         #[serde(flatten)]
-        job: qsuite_jobs::Job,
+        job: JobResponse,
         config_toml: Option<String>,
     }
     Ok(Json(
         blocking(move || -> qsuite_jobs::Result<_> {
             let job = manager.store().get_job(id)?;
             let config_toml = manager.public_mining_config(&job);
-            Ok(Detail { job, config_toml })
+            Ok(Detail {
+                job: JobResponse::new(&manager, job),
+                config_toml,
+            })
         })
         .await?,
     ))
@@ -1240,14 +1413,28 @@ async fn cancel(
     State(manager): State<JobManager>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(blocking(move || manager.cancel_job(id)).await?))
+    Ok(Json(
+        blocking(move || {
+            manager
+                .cancel_job(id)
+                .map(|job| JobResponse::new(&manager, job))
+        })
+        .await?,
+    ))
 }
 
 async fn retry_job(
     State(manager): State<JobManager>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
-    Ok(Json(blocking(move || manager.retry_job(id)).await?))
+    Ok(Json(
+        blocking(move || {
+            manager
+                .retry_job(id)
+                .map(|job| JobResponse::new(&manager, job))
+        })
+        .await?,
+    ))
 }
 
 async fn update_cost_policy(
@@ -1256,7 +1443,12 @@ async fn update_cost_policy(
     ApiJson(policy): ApiJson<CostPolicy>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(
-        blocking(move || manager.update_job_cost_policy(id, policy)).await?,
+        blocking(move || {
+            manager
+                .update_job_cost_policy(id, policy)
+                .map(|job| JobResponse::new(&manager, job))
+        })
+        .await?,
     ))
 }
 
@@ -1321,6 +1513,48 @@ async fn update_mining_defaults(
     Ok(Json(
         blocking(move || MiningSettings::new(manager.update_mining_defaults(body)?)).await?,
     ))
+}
+
+#[derive(serde::Serialize)]
+struct FactorImportSettings {
+    current: FactorImportDefaults,
+    defaults: FactorImportDefaults,
+}
+
+async fn get_factor_import_defaults(
+    State(manager): State<JobManager>,
+) -> Result<Json<FactorImportSettings>, ApiError> {
+    Ok(Json(FactorImportSettings {
+        current: blocking(move || manager.get_factor_import_defaults()).await?,
+        defaults: FactorImportDefaults::factory(),
+    }))
+}
+
+async fn update_factor_import_defaults(
+    State(manager): State<JobManager>,
+    ApiJson(body): ApiJson<FactorImportDefaults>,
+) -> Result<Json<FactorImportSettings>, ApiError> {
+    Ok(Json(FactorImportSettings {
+        current: blocking(move || manager.update_factor_import_defaults(body)).await?,
+        defaults: FactorImportDefaults::factory(),
+    }))
+}
+
+async fn autoscaler(State(manager): State<JobManager>) -> Json<AutoscalerSnapshot> {
+    Json(manager.autoscaler_snapshot().await)
+}
+
+async fn update_autoscaler_settings(
+    State(manager): State<JobManager>,
+    ApiJson(input): ApiJson<UpdateAutoscalerSettingsInput>,
+) -> Result<Json<AutoscalerSnapshot>, ApiError> {
+    Ok(Json(manager.update_autoscaler_settings(input).await?))
+}
+
+async fn release_all_autoscaler_instances(
+    State(manager): State<JobManager>,
+) -> Result<Json<AutoscalerSnapshot>, ApiError> {
+    Ok(Json(manager.release_all_autoscaler_instances().await?))
 }
 
 async fn get_site_settings(State(manager): State<JobManager>) -> Json<SiteSettings> {

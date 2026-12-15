@@ -3,6 +3,7 @@ import type { EventStatus, FactorStatus, StudyStatus } from './api/types';
 export type JobTab = 'running' | 'queued' | 'ended';
 export type FactorTab = 'all' | FactorStatus;
 export type MaintenanceTab = EventStatus | 'all';
+export type TaskTab = 'all' | 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 const studySubviews = ['overview', 'mining-jobs', 'mining-seeds', 'mining-factors', 'combine-jobs', 'combine-models',
   'combine-importance', 'backtest-runs', 'backtest-compare', 'audit'] as const;
@@ -13,12 +14,14 @@ export type StudyRoute = { view: 'study'; studyId: number; subview?: StudySubvie
 export type AppRoute =
   | { view: 'studies'; status: StudyFilter }
   | StudyRoute
+  | { view: 'tasks'; tab: TaskTab }
   | { view: 'maintenance'; tab: MaintenanceTab }
   | { view: 'pricing' }
   | { view: 'settings' };
 
 export type View = AppRoute['view'];
 
+const taskTabs: readonly TaskTab[] = ['all', 'active', 'paused', 'completed', 'failed', 'cancelled'];
 const maintenanceTabs: readonly MaintenanceTab[] = [
   'pending', 'verified', 'approved', 'rejected', 'superseded', 'resolved', 'all',
 ];
@@ -33,6 +36,11 @@ export function parseRoute(pathname: string): AppRoute {
           jobTab: 'running', factorTab: 'all' };
       }
       return { view: 'studies', status: sub === 'completed' || sub === 'voided' || sub === 'all' ? sub : 'active' };
+    case 'tasks':
+      return {
+        view: 'tasks',
+        tab: taskTabs.includes(sub as TaskTab) ? (sub as TaskTab) : 'all',
+      };
     case 'maintenance':
       return {
         view: 'maintenance',
@@ -53,6 +61,8 @@ export function routePath(route: AppRoute): string {
       return route.status === 'active' ? '/studies' : `/studies/${route.status}`;
     case 'study':
       return `/studies/${route.studyId}${route.subview ? '/' + route.subview : ''}`;
+    case 'tasks':
+      return route.tab === 'all' ? '/tasks' : `/tasks/${route.tab}`;
     case 'maintenance':
       return `/maintenance/${route.tab}`;
     case 'pricing':
@@ -66,6 +76,7 @@ export function defaultRouteForView(view: View): AppRoute {
   switch (view) {
     case 'study':
     case 'studies': return { view: 'studies', status: 'active' };
+    case 'tasks': return { view: 'tasks', tab: 'all' };
     case 'maintenance': return { view: 'maintenance', tab: 'pending' };
     case 'pricing': return { view: 'pricing' };
     case 'settings': return { view: 'settings' };

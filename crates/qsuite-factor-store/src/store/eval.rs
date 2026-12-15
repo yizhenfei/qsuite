@@ -1,5 +1,5 @@
 use super::*;
-use qsuite_eval::FactorEvalReport;
+use qsuite_factor_types::eval::FactorEvalReport;
 
 // Keep each archive column beside its report value. The same column list drives
 // both the insert and the update, so refreshing a report replaces every field.
@@ -58,54 +58,55 @@ impl FactorStore {
         target: &str,
         report: &FactorEvalReport,
     ) -> Result<(FactorRecord, i64)> {
-        let mut conn = self.existing_rw(target)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let study = load_study(&tx, Some(study_id))?;
-        let start = report.config.start_date.to_string();
-        let end = report.config.end_date.to_string();
-        let seq = segment_seq.unwrap_or_else(|| {
-            study
-                .segments
-                .iter()
-                .find(|s| {
-                    s.seq <= study.current_segment_seq
-                        && s.start_date <= start
-                        && s.end_date.as_ref().is_none_or(|max| &end <= max)
-                })
-                .map_or(study.current_segment_seq, |s| s.seq)
-        });
-        check_end(&study, seq, &end)?;
-        let id = resolve(&tx, target)?;
-        let factor = match record(&tx, study_id, id) {
-            Ok(f) => f,
-            Err(FactorStoreError::NotFound(_)) => {
-                let (kind, source): (String, String) =
-                    tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?;
-                let kind = parse_stored(kind)?;
-                require_phase(&study, production_phase(kind))?;
-                let origin = match kind {
-                    FactorKind::Lgbm => {
-                        check_end(
-                            &study,
-                            study.current_segment_seq,
-                            &lgbm::load_spec(&tx, id)?.train_end_date,
-                        )?;
-                        StudyFactorOrigin::Combined
-                    }
-                    FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
-                    FactorKind::Expr => StudyFactorOrigin::Manual,
-                };
-                attach(&tx, study_id, id, origin)?;
-                record(&tx, study_id, id)?
-            }
-            Err(e) => return Err(e),
-        };
-        let eval_id = archive_eval(&tx, &study, seq, &factor, report)?;
-        let factor = record(&tx, study_id, id)?;
-        tx.commit()?;
-        Ok((factor, eval_id))
+        self.require_database(target)?;
+        self.write_tx(|tx| {
+            let study = load_study(tx, Some(study_id))?;
+            let start = report.config.start_date.to_string();
+            let end = report.config.end_date.to_string();
+            let seq = segment_seq.unwrap_or_else(|| {
+                study
+                    .segments
+                    .iter()
+                    .find(|s| {
+                        s.seq <= study.current_segment_seq
+                            && s.start_date <= start
+                            && s.end_date.as_ref().is_none_or(|max| &end <= max)
+                    })
+                    .map_or(study.current_segment_seq, |s| s.seq)
+            });
+            check_end(&study, seq, &end)?;
+            let id = resolve(tx, target)?;
+            let factor = match record(tx, study_id, id) {
+                Ok(f) => f,
+                Err(FactorStoreError::NotFound(_)) => {
+                    let (kind, source): (String, String) =
+                        tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                    let kind = parse_stored(kind)?;
+                    require_phase(&study, production_phase(kind))?;
+                    let origin = match kind {
+                        FactorKind::Lgbm => {
+                            check_end(
+                                &study,
+                                study.current_segment_seq,
+                                &lgbm::load_spec(tx, id)?.train_end_date,
+                            )?;
+                            StudyFactorOrigin::Combined
+                        }
+                        FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
+                        FactorKind::Expr => StudyFactorOrigin::Manual,
+                    };
+                    attach(tx, study_id, id, origin)?;
+                    record(tx, study_id, id)?
+                }
+                Err(e) => return Err(e),
+            };
+            let eval_id = archive_eval(tx, &study, seq, &factor, report)?;
+            let factor = record(tx, study_id, id)?;
+
+            Ok((factor, eval_id))
+        })
     }
     pub fn list_factors(&self, query: &ListFactorsQuery) -> Result<Vec<FactorListItem>> {
         Ok(self.read_factor_page(query, false)?.items)

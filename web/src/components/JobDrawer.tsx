@@ -563,6 +563,9 @@ export default function JobDrawer({ initialJob, usdToCny = DEFAULT_USD_TO_CNY, n
         <span className="truncate" title={job.title}>{job.title}</span>
         <ReasoningBadge effort={job.reasoning_effort} />
         <JobState job={job} />
+        {job.status === 'running' && !!job.active_workers?.length && (
+          <span className="muted truncate" title={job.active_workers.join(', ')}>执行节点：{job.active_workers.join(', ')}</span>
+        )}
       </span>
     }>
       <div className="drawer-toolbar">

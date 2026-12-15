@@ -11,6 +11,7 @@ fn universe_and_modes_round_trip_across_the_public_json_boundary() {
         assert_eq!(serde_json::to_value(mode).unwrap(), mode.to_string());
     }
     let error = "unknown".parse::<UniverseSpec>().unwrap_err();
+    let error = EvalError::from(error);
     assert!(matches!(error, EvalError::InvalidConfig(_)));
     assert_eq!(error.exit_code(), 1);
 }

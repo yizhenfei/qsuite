@@ -86,7 +86,7 @@ fn bounded_u8<'de, D: Deserializer<'de>, const MAX: u8>(
 pub const DEFAULT_DEDUP_PANEL_CACHE_MB: usize = 2048;
 pub const DEFAULT_FIELD_CACHE_MB: usize = 2048;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
     pub field_cache_mb: usize,
@@ -157,14 +157,191 @@ impl std::fmt::Debug for AuthConfig {
     }
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerServerConfig {
+    pub bind: Option<SocketAddr>,
+    pub auth_token: Option<String>,
+    pub heartbeat_interval_secs: u64,
+    pub heartbeat_timeout_secs: u64,
+}
+impl Default for WorkerServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: None,
+            auth_token: None,
+            heartbeat_interval_secs: 10,
+            heartbeat_timeout_secs: 30,
+        }
+    }
+}
+impl WorkerServerConfig {
+    pub fn validate(&self, path: &Path) -> Result<()> {
+        if self.heartbeat_interval_secs == 0
+            || self.heartbeat_timeout_secs <= self.heartbeat_interval_secs
+            || (self.bind.is_some()
+                && self
+                    .auth_token
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty()))
+        {
+            return Err(StorageError::InvalidConfig {path: path.into(), location: " ([worker_server] requires a token when bound and 0 < heartbeat interval < timeout)".into()});
+        }
+        Ok(())
+    }
+}
+impl std::fmt::Debug for WorkerServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerServerConfig")
+            .field("bind", &self.bind)
+            .field("auth_token", &"[REDACTED]")
+            .field("heartbeat_interval_secs", &self.heartbeat_interval_secs)
+            .field("heartbeat_timeout_secs", &self.heartbeat_timeout_secs)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AutoscalerConfig {
+    pub enabled: bool,
+    pub max_instances: usize,
+    pub idle_shutdown_secs: u64,
+    pub boot_timeout_secs: u64,
+    pub reconcile_interval_secs: u64,
+    pub allow_pay_as_you_go_fallback: bool,
+    pub aliyun: Option<AliyunAutoscalerConfig>,
+}
+
+impl Default for AutoscalerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_instances: 2,
+            idle_shutdown_secs: 600,
+            boot_timeout_secs: 420,
+            reconcile_interval_secs: 20,
+            allow_pay_as_you_go_fallback: true,
+            aliyun: None,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AliyunAutoscalerConfig {
+    pub access_key_id: String,
+    pub access_key_secret: String,
+    pub endpoint: Option<String>,
+    pub region_id: String,
+    pub vswitch_ids: Vec<String>,
+    pub security_group_id: String,
+    pub master_private_ip: String,
+    pub master_worker_port: Option<u16>,
+    pub instance_types: Vec<String>,
+    pub image_id: Option<String>,
+    pub system_disk_category: String,
+    pub system_disk_size_gb: u32,
+    pub cas_max_cache_gb: u64,
+    pub cluster_id: String,
+}
+
+impl Default for AliyunAutoscalerConfig {
+    fn default() -> Self {
+        Self {
+            access_key_id: String::new(),
+            access_key_secret: String::new(),
+            endpoint: None,
+            region_id: String::new(),
+            vswitch_ids: vec![],
+            security_group_id: String::new(),
+            master_private_ip: String::new(),
+            master_worker_port: None,
+            instance_types: vec![],
+            image_id: None,
+            system_disk_category: "cloud_essd".into(),
+            system_disk_size_gb: 40,
+            cas_max_cache_gb: 20,
+            cluster_id: "default".into(),
+        }
+    }
+}
+
+impl std::fmt::Debug for AliyunAutoscalerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AliyunAutoscalerConfig")
+            .field("access_key_id", &"[REDACTED]")
+            .field("access_key_secret", &"[REDACTED]")
+            .field("region_id", &self.region_id)
+            .field("cluster_id", &self.cluster_id)
+            .field("instance_types", &self.instance_types)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AutoscalerConfig {
+    pub fn validate(&self, worker_server: Option<&WorkerServerConfig>, path: &Path) -> Result<()> {
+        let invalid = |reason: &str| StorageError::InvalidConfig {
+            path: path.into(),
+            location: format!(" ([autoscaler] {reason})"),
+        };
+        if self.max_instances > 16
+            || !(60..=86400).contains(&self.idle_shutdown_secs)
+            || !(60..=1800).contains(&self.boot_timeout_secs)
+            || !(5..=300).contains(&self.reconcile_interval_secs)
+        {
+            return Err(invalid("instance limit or timeout out of range"));
+        }
+        let Some(cfg) = &self.aliyun else {
+            return Ok(());
+        };
+        if [
+            &cfg.access_key_id,
+            &cfg.access_key_secret,
+            &cfg.region_id,
+            &cfg.security_group_id,
+            &cfg.master_private_ip,
+            &cfg.system_disk_category,
+            &cfg.cluster_id,
+        ]
+        .into_iter()
+        .chain(&cfg.vswitch_ids)
+        .chain(&cfg.instance_types)
+        .any(|v| v.trim().is_empty())
+            || cfg.vswitch_ids.is_empty()
+            || cfg.instance_types.is_empty()
+        {
+            return Err(invalid("missing required [autoscaler.aliyun] values"));
+        }
+        if !(20..=500).contains(&cfg.system_disk_size_gb)
+            || !(1..=2048).contains(&cfg.cas_max_cache_gb)
+        {
+            return Err(invalid("disk or cache size out of range"));
+        }
+        if worker_server
+            .and_then(|s| s.auth_token.as_deref())
+            .is_none_or(|v| v.trim().is_empty())
+            || (cfg.master_worker_port.is_none() && worker_server.and_then(|s| s.bind).is_none())
+            || cfg.master_worker_port == Some(0)
+        {
+            return Err(invalid(
+                "requires worker_server.auth_token and a worker port",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConfigFile {
+    pub autoscaler: AutoscalerConfig,
     pub auth: Option<AuthConfig>,
     pub paths: PathsConfig,
     pub storage: StorageSettings,
     pub lightgbm: LightgbmConfig,
     pub worker: WorkerConfig,
+    pub worker_server: Option<WorkerServerConfig>,
     pub tushare: Option<TushareConfig>,
     pub server: ServerConfig,
     pub binaries: BinariesConfig,
@@ -350,6 +527,12 @@ fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
             location: location.unwrap_or_default(),
         }
     })?;
+    if let Some(server) = &config.worker_server {
+        server.validate(path)?;
+    }
+    config
+        .autoscaler
+        .validate(config.worker_server.as_ref(), path)?;
     if config.worker.compute_threads == Some(0) {
         return Err(StorageError::InvalidConfig {
             path: path.to_path_buf(),
@@ -514,6 +697,126 @@ mod tests {
             Err(StorageError::InvalidConfig { location, .. })
                 if location.contains("[worker].compute_threads must be at least 1")
         ));
+    }
+
+    #[test]
+    fn autoscaler_bounds_and_worker_credentials() {
+        let path = Path::new("qsuited.toml");
+        let parse = |text: &str| toml::from_str::<ConfigFile>(text).unwrap().autoscaler;
+        let defaults = parse("");
+        assert!(!defaults.enabled && defaults.allow_pay_as_you_go_fallback);
+        assert_eq!(
+            (
+                defaults.max_instances,
+                defaults.idle_shutdown_secs,
+                defaults.boot_timeout_secs,
+                defaults.reconcile_interval_secs
+            ),
+            (2, 600, 420, 20)
+        );
+        for bad in [
+            "max_instances=17",
+            "idle_shutdown_secs=59",
+            "idle_shutdown_secs=86401",
+            "boot_timeout_secs=59",
+            "boot_timeout_secs=1801",
+            "reconcile_interval_secs=4",
+            "reconcile_interval_secs=301",
+        ] {
+            assert!(
+                parse(&format!("[autoscaler]\n{bad}"))
+                    .validate(None, path)
+                    .is_err()
+            );
+        }
+        let raw = r#"[autoscaler]
+max_instances=0
+[autoscaler.aliyun]
+access_key_id="key"
+access_key_secret="secret"
+region_id="cn-test"
+vswitch_ids=["vsw-a"]
+security_group_id="sg"
+master_private_ip="10.0.0.1"
+instance_types=["ecs.c8a.4xlarge"]"#;
+        let mut server = WorkerServerConfig::default();
+        let config = parse(raw);
+        assert!(config.validate(None, path).is_err());
+        server.auth_token = Some("token".into());
+        assert!(config.validate(Some(&server), path).is_err());
+        parse(&format!("{raw}\nmaster_worker_port=7879"))
+            .validate(Some(&server), path)
+            .unwrap();
+        server.bind = Some("127.0.0.1:7879".parse().unwrap());
+        config.validate(Some(&server), path).unwrap();
+        for bad in [
+            "system_disk_size_gb=19",
+            "system_disk_size_gb=501",
+            "cas_max_cache_gb=0",
+            "cas_max_cache_gb=2049",
+            "cluster_id=' '",
+            "system_disk_category=''",
+        ] {
+            assert!(
+                parse(&format!("{raw}\n{bad}"))
+                    .validate(Some(&server), path)
+                    .is_err()
+            );
+        }
+        for key in ["vsw-a", "ecs.c8a.4xlarge", "secret", "cn-test", "10.0.0.1"] {
+            assert!(
+                parse(&raw.replace(&format!("\"{key}\""), "\" \""))
+                    .validate(Some(&server), path)
+                    .is_err()
+            );
+        }
+        server.auth_token = Some(" ".into());
+        assert!(config.validate(Some(&server), path).is_err());
+    }
+
+    #[test]
+    fn worker_server_validation_and_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qsuited.toml");
+        for extra in [
+            "unknown = true",
+            "heartbeat_interval_secs = 0",
+            "heartbeat_timeout_secs = 10",
+            "heartbeat_timeout_secs = 'private-value'",
+            "auth_token = 'private-value",
+            "",
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    "[worker_server]\nbind='127.0.0.1:7879'\nauth_token='private-value'\n{extra}"
+                ),
+            )
+            .unwrap();
+            match super::load(Some(path.clone())) {
+                Ok((cfg, _)) => {
+                    assert!(extra.is_empty());
+                    let debug = format!("{:?}", cfg.worker_server.unwrap());
+                    assert!(debug.contains("[REDACTED]"));
+                    assert!(!debug.contains("private-value"));
+                }
+                Err(e) => {
+                    assert!(!extra.is_empty());
+                    assert!(!format!("{e} {e:?}").contains("private-value"));
+                }
+            }
+        }
+        for token in ["", "auth_token=' '"] {
+            std::fs::write(
+                &path,
+                format!("[worker_server]\nbind='127.0.0.1:7879'\n{token}"),
+            )
+            .unwrap();
+            assert!(matches!(
+                super::load(Some(path.clone())),
+                Err(StorageError::InvalidConfig { .. })
+            ));
+        }
     }
 
     #[test]

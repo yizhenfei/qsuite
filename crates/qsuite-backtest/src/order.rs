@@ -1,10 +1,10 @@
 use qsuite_core::TradeDate;
+pub use qsuite_factor_types::backtest::{DailyEquityRow, RejectStats};
 use qsuite_strategy_sdk::{
     FillView, LogLevel, MONEY_NONE, Money, OrderId, OrderKind, OrderRequest, OrderStatus,
     OrderType, OrderView, PRICE_NONE, Price, Qty, RejectReason, Side, Symbol, TradingPhase,
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
 
 use crate::{date_int, sdk_raw};
 
@@ -88,33 +88,6 @@ fn price_view(value: Option<Decimal>) -> Price {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct DailyEquityRow {
-    #[serde(with = "crate::metrics::iso_date")]
-    pub trade_date: TradeDate,
-    #[serde(with = "crate::metrics::exact_decimal")]
-    pub cash: Decimal,
-    #[serde(with = "crate::metrics::exact_decimal")]
-    pub market_value: Decimal,
-    #[serde(with = "crate::metrics::exact_decimal")]
-    pub total_equity: Decimal,
-    pub daily_return: Option<f64>,
-    #[serde(serialize_with = "serialize_optional_decimal")]
-    pub benchmark_close: Option<Decimal>,
-    pub benchmark_nav: Option<f64>,
-    pub drawdown: f64,
-    pub position_count: usize,
-    #[serde(with = "crate::metrics::exact_decimal")]
-    pub turnover_amount: Decimal,
-}
-
-fn serialize_optional_decimal<S: serde::Serializer>(
-    value: &Option<Decimal>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    value.map(|value| value.to_string()).serialize(serializer)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StrategyLogEntry {
     pub trade_date: TradeDate,
@@ -138,35 +111,28 @@ impl StrategyLogEntry {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RejectStats {
-    pub not_listed_or_delisted: usize,
-    pub suspended: usize,
-    pub invalid_lot_size: usize,
-    pub insufficient_sellable_qty: usize,
-    pub insufficient_cash: usize,
-    pub limit_up_blocked: usize,
-    pub limit_down_blocked: usize,
-    pub price_out_of_limit: usize,
-    pub zero_volume: usize,
-    pub invalid_phase: usize,
-    pub total_rejected: usize,
-    pub partial_fill_count: usize,
+pub trait RejectStatsExt {
+    fn count(&self, reason: RejectReason) -> usize;
+    fn breakdown(&self) -> impl Iterator<Item = (RejectReason, usize)> + '_;
 }
-
-impl RejectStats {
-    pub fn count(&self, reason: RejectReason) -> usize {
+impl RejectStatsExt for RejectStats {
+    fn count(&self, reason: RejectReason) -> usize {
         let mut stats = self.clone();
         stats.counter(reason).map_or(0, |count| *count)
     }
 
-    pub fn breakdown(&self) -> impl Iterator<Item = (RejectReason, usize)> + '_ {
+    fn breakdown(&self) -> impl Iterator<Item = (RejectReason, usize)> + '_ {
         (1..=RejectReason::InvalidPhase as u8)
             .filter_map(RejectReason::from_u8)
             .map(|reason| (reason, self.count(reason)))
     }
-
-    pub(crate) fn record(&mut self, order: &OrderRecord) {
+}
+pub(crate) trait RejectCounters {
+    fn record(&mut self, order: &OrderRecord);
+    fn counter(&mut self, reason: RejectReason) -> Option<&mut usize>;
+}
+impl RejectCounters for RejectStats {
+    fn record(&mut self, order: &OrderRecord) {
         match order.status {
             OrderStatus::Rejected => {
                 if let Some(count) = self.counter(order.reject_reason) {

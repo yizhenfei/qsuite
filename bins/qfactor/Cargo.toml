@@ -14,8 +14,9 @@ qsuite-core.workspace = true
 qsuite-eval.workspace = true
 qsuite-factor.workspace = true
 qsuite-factor-store.workspace = true
+qsuite-research.workspace = true
 qsuite-lgbm.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { workspace = true, features = ["sqlite"] }
 qsuite-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

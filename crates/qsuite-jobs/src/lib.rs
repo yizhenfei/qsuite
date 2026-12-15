@@ -1,3 +1,9 @@
+mod autoscaler;
+pub use autoscaler::*;
+mod background;
+pub use background::*;
+mod cluster;
+pub use cluster::{ClusterStatusSnapshot, WorkerNodeSnapshot, WorkerState};
 pub mod config;
 mod job_logs;
 pub mod maintenance;
@@ -13,9 +19,9 @@ pub use manager::{
     SiteSettingsValues, UpdateSiteSettingsInput,
 };
 pub use store::{
-    CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,
-    JobStatus, JobStatusFilter, LlmModelInput, LlmModelRecord, LlmProviderInput, LlmProviderRecord,
-    MaintenanceEvent, PricingSource, PricingSourceInput, RoundMetrics, Store,
+    CostPolicy, EventPayload, FactorImportDefaults, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField,
+    JobSortOrder, JobStatus, JobStatusFilter, LlmModelInput, LlmModelRecord, LlmProviderInput,
+    LlmProviderRecord, MaintenanceEvent, PricingSource, PricingSourceInput, RoundMetrics, Store,
     SubmitMiningJobRequest, WindowSnapshot,
 };
 
@@ -45,7 +51,7 @@ impl From<qsuite_factor_store::FactorStoreError> for JobsError {
     fn from(error: qsuite_factor_store::FactorStoreError) -> Self {
         use qsuite_factor_store::FactorStoreError::*;
         match error {
-            Conflict(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
+            Conflict(msg) | Interrupted(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
             StudyNotFound(_) => Self::NotFound("study"),
             NotFound(_) => Self::NotFound("factor"),
             InvalidInput(msg) | InvalidStatusTransition(msg) => Self::Invalid(msg),

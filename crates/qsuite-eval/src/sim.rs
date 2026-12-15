@@ -4,9 +4,9 @@ use crate::{
     timing::dur_us,
     universe::{Observation, Restrictions, Sample},
 };
-use qsuite_core::TradeDate;
+
 use qsuite_factor::MISSING_GROUP;
-use serde::{Deserialize, Serialize};
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -19,27 +19,7 @@ pub(crate) fn period_return(a: f64, b: f64) -> Option<f64> {
     let r = b / a - 1.0;
     r.is_finite().then_some(r)
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DailyEvalRow {
-    #[serde(with = "crate::display_serde")]
-    pub date: TradeDate,
-    pub excess_pnl: f64,
-    pub cum_excess_pnl: f64,
-    pub raw_pnl: f64,
-    pub one_sided_turnover: f64,
-    pub two_sided_turnover: f64,
-    pub long_count: usize,
-    pub pool_count: usize,
-}
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ConstraintStats {
-    pub limit_up_blocked_count: usize,
-    pub limit_down_blocked_count: usize,
-    pub suspended_blocked_count: usize,
-    pub blocked_buy_amt: f64,
-    pub intended_buy_amt: f64,
-    pub limit_up_blocked_ratio: f64,
-}
+pub use qsuite_factor_types::eval::{ConstraintStats, DailyEvalRow};
 pub(crate) struct Simulation {
     pub daily: Vec<DailyEvalRow>,
     pub constraints: ConstraintStats,

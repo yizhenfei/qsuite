@@ -8,15 +8,12 @@ rust-version.workspace = true
 [dependencies]
 chrono.workspace = true
 flate2.workspace = true
-qsuite-combine.workspace = true
+qsuite-factor-types.workspace = true
 qsuite-core.workspace = true
-qsuite-data-engine.workspace = true
-qsuite-store.workspace = true
 sha2.workspace = true
 toml = { workspace = true, features = ["display"] }
-qsuite-eval.workspace = true
 qsuite-factor.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { workspace = true, features = ["sqlite"] }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

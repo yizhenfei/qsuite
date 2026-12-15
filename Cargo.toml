@@ -7,13 +7,17 @@ members = [
     "crates/qsuite-ingest",
     "crates/qsuite-data-engine",
     "crates/qsuite-factor",
+    "crates/qsuite-factor-types",
     "crates/qsuite-eval",
     "crates/qsuite-factor-store",
+    "crates/qsuite-research",
     "crates/qsuite-strategy-sdk",
     "crates/qsuite-backtest",
     "crates/qsuite-backtest-store",
     "crates/qsuite-plugin-loader",
-    "crates/qsuite-llm",
+    "crates/qsuite-llm-client",
+    "crates/qsuite-mining",
+    "crates/qsuite-worker-proto",
     "crates/qsuite-pricing",
     "crates/qsuite-jobs",
     "crates/qsuite-lgbm",
@@ -33,6 +37,9 @@ license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
+subtle = { version = "2.6", default-features = false }
+zstd = { version = "0.14", default-features = false }
+qsuite-worker-proto = { path = "crates/qsuite-worker-proto" }
 argon2 = { version = "0.5", features = ["std"] }
 base64 = "0.23"
 hmac = "0.12"
@@ -56,18 +63,25 @@ toml = { version = "0.8", default-features = false, features = ["parse", "preser
 rusqlite = { version = "0.34", features = ["bundled"] }
 ureq = { version = "3", features = ["gzip","platform-verifier"] }
 qsuite-core = { path = "crates/qsuite-core" }
-qsuite-storage = { path = "crates/qsuite-storage" }
+qsuite-storage = { path = "crates/qsuite-storage", default-features = false }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-util = { version = "0.7", features = ["io"] }
+getrandom = "0.3"
 qsuite-store = { path = "crates/qsuite-store" }
 qsuite-ingest = { path = "crates/qsuite-ingest" }
 qsuite-data-engine = { path = "crates/qsuite-data-engine" }
 qsuite-factor = { path = "crates/qsuite-factor" }
+qsuite-factor-types = { path = "crates/qsuite-factor-types" }
 qsuite-eval = { path = "crates/qsuite-eval" }
 qsuite-factor-store = { path = "crates/qsuite-factor-store" }
+qsuite-research = { path = "crates/qsuite-research" }
 qsuite-strategy-sdk = { path = "crates/qsuite-strategy-sdk" }
 qsuite-backtest = { path = "crates/qsuite-backtest" }
 qsuite-backtest-store = { path = "crates/qsuite-backtest-store" }
 qsuite-plugin-loader = { path = "crates/qsuite-plugin-loader" }
-qsuite-llm = { path = "crates/qsuite-llm" }
+qsuite-llm-client = { path = "crates/qsuite-llm-client" }
+qsuite-mining = { path = "crates/qsuite-mining" }
 qsuite-pricing = { path = "crates/qsuite-pricing" }
 qsuite-jobs = { path = "crates/qsuite-jobs" }
 qsuite-lgbm = { path = "crates/qsuite-lgbm" }
@@ -87,3 +101,29 @@ all = { level = "warn", priority = -1 }
 float_arithmetic = "deny"
 float_cmp = "deny"
 float_cmp_const = "deny"
+
+# Optimize CPU-bound crypto, compression, decimal, and columnar dependencies in dev/test builds.
+[profile.dev.package]
+argon2.opt-level = 2
+arrow-array.opt-level = 2
+arrow-buffer.opt-level = 2
+arrow-data.opt-level = 2
+arrow-schema.opt-level = 2
+blake2.opt-level = 2
+calamine.opt-level = 2
+crc32fast.opt-level = 2
+digest.opt-level = 2
+flate2.opt-level = 2
+miniz_oxide.opt-level = 2
+parquet.opt-level = 2
+password-hash.opt-level = 2
+quick-xml.opt-level = 2
+rust_decimal.opt-level = 2
+sha2.opt-level = 2
+zip.opt-level = 2
+zstd.opt-level = 2
+zstd-safe.opt-level = 2
+zstd-sys.opt-level = 2
+
+[profile.release]
+strip = "symbols"

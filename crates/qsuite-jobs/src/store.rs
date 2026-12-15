@@ -1,3 +1,4 @@
+mod background;
 use crate::{JobsError, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use qsuite_pricing::{
@@ -7,7 +8,7 @@ use qsuite_pricing::{
 use qsuite_storage::{
     StorageError, StorageLayout, StorageSettings,
     fs::atomic_write_str,
-    sqlite::{self, Migration, SqliteConfig},
+    sqlite::{self, Migration, SqliteConfig, SqlitePool},
 };
 use rusqlite::{
     Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
@@ -16,11 +17,9 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeStruct};
 use std::{
     fs,
-    io::{self, ErrorKind},
+    io::ErrorKind,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex, mpsc},
-    thread::{self, JoinHandle},
 };
 
 const NAMESPACE: &str = "jobs";
@@ -91,58 +90,96 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "job_study_binding",
         sql: include_str!("job_study_binding.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 12,
+        name: "background_tasks",
+        sql: include_str!("background_tasks.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
-const WRITE_QUEUE_CAPACITY: usize = 64;
 
-type WriteCommand = Box<dyn FnOnce(&mut Connection) + Send>;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorImportDefaults {
+    #[serde(default)]
+    pub min_ir: Option<f64>,
+    pub min_fitness: f64,
+    pub min_rank_ic_mean: f64,
+    #[serde(default)]
+    pub max_two_sided_turnover: Option<f64>,
+    pub max_abs_rank_corr: f64,
+    #[serde(default)]
+    pub min_positive_year_ratio: Option<f64>,
+    #[serde(default)]
+    pub min_autocorr: Option<f64>,
+    pub auto_flip_sign: bool,
+}
+
+impl FactorImportDefaults {
+    pub fn factory() -> Self {
+        Self {
+            min_ir: Some(1.25),
+            min_fitness: 1.0,
+            min_rank_ic_mean: 0.02,
+            max_two_sided_turnover: Some(1.40),
+            max_abs_rank_corr: 0.70,
+            min_positive_year_ratio: Some(0.70),
+            min_autocorr: None,
+            auto_flip_sign: true,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.min_ir.is_some_and(|v| !v.is_finite()) {
+            return Err(JobsError::Invalid("min_ir must be finite".into()));
+        }
+        if !self.min_fitness.is_finite() {
+            return Err(JobsError::Invalid("min_fitness must be finite".into()));
+        }
+        if !(0.0..=1.0).contains(&self.min_rank_ic_mean) {
+            return Err(JobsError::Invalid(
+                "min_rank_ic_mean must be in [0, 1]".into(),
+            ));
+        }
+        if self
+            .max_two_sided_turnover
+            .is_some_and(|v| !v.is_finite() || v < 0.0)
+        {
+            return Err(JobsError::Invalid(
+                "max_two_sided_turnover must be finite and nonnegative".into(),
+            ));
+        }
+        if !(self.max_abs_rank_corr > 0.0 && self.max_abs_rank_corr <= 1.0) {
+            return Err(JobsError::Invalid(
+                "max_abs_rank_corr must be in (0, 1]".into(),
+            ));
+        }
+        if self
+            .min_positive_year_ratio
+            .is_some_and(|v| !(0.0..=1.0).contains(&v))
+        {
+            return Err(JobsError::Invalid(
+                "min_positive_year_ratio must be in [0, 1]".into(),
+            ));
+        }
+        if self
+            .min_autocorr
+            .is_some_and(|v| !(-1.0..=1.0).contains(&v))
+        {
+            return Err(JobsError::Invalid("min_autocorr must be in [-1, 1]".into()));
+        }
+        Ok(())
+    }
+}
 
 pub struct Store {
-    commands: Option<mpsc::SyncSender<WriteCommand>>,
-    writer: Option<JoinHandle<()>>,
-    readers: Mutex<Vec<Connection>>,
-    reader_available: Condvar,
+    pool: SqlitePool,
 }
 
 pub(crate) struct TerminalJobLog {
     pub id: i64,
     pub path: PathBuf,
     pub finished_at: Option<String>,
-}
-
-struct Reader<'a> {
-    store: &'a Store,
-    conn: Option<Connection>,
-}
-
-impl Deref for Reader<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Connection {
-        self.conn.as_ref().expect("checked-out reader")
-    }
-}
-
-impl Drop for Reader<'_> {
-    fn drop(&mut self) {
-        let conn = self.conn.take().expect("checked-out reader");
-        self.store
-            .readers
-            .lock()
-            .expect("reader pool mutex")
-            .push(conn);
-        self.store.reader_available.notify_one();
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        self.readers.get_mut().expect("reader pool mutex").clear();
-        drop(self.commands.take());
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -703,14 +740,10 @@ fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
     Ok(snapshot)
 }
 
-fn open_connections(
-    path: &Path,
-    config: &SqliteConfig,
-    seed_defaults: bool,
-) -> Result<(Connection, Vec<Connection>)> {
-    let mut db = sqlite::open_read_write(path, config).map_err(connection_error)?;
-    sqlite::migrate(&mut db, "factor", qsuite_factor_store::FACTOR_MIGRATIONS)?;
-    sqlite::migrate_with(&mut db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
+fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
+    qsuite_factor_store::migrate_factor_schema(db)
+        .map_err(|error| JobsError::Invalid(error.to_string()))?;
+    sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 1 && seed_defaults {
             seed_pricing(tx)?;
         }
@@ -730,10 +763,7 @@ fn open_connections(
             now()
         ],
     )?;
-    let readers = (0..READ_CONNECTIONS)
-        .map(|_| sqlite::open_read_only(path, config).map_err(connection_error))
-        .collect::<Result<_>>()?;
-    Ok((db, readers))
+    Ok(())
 }
 
 fn seed_pricing(tx: &Transaction<'_>) -> Result<()> {
@@ -803,10 +833,6 @@ fn connection_error(error: StorageError) -> JobsError {
     }
 }
 
-fn writer_stopped() -> JobsError {
-    io::Error::other("jobs database writer stopped").into()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatusFilter {
@@ -831,6 +857,19 @@ pub enum JobSortField {
 pub enum JobSortOrder {
     Asc,
     Desc,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoscalerSettingsOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_instances: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_shutdown_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_pay_as_you_go_fallback: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -873,97 +912,35 @@ impl Store {
     ) -> Result<Self> {
         layout.ensure_dirs()?;
         let path = layout.db_path();
-        let config = *config;
-        let (commands, queue) = mpsc::sync_channel::<WriteCommand>(WRITE_QUEUE_CAPACITY);
-        let (ready, startup) = mpsc::sync_channel(1);
-        let writer = thread::Builder::new()
-            .name("qsuite-jobs-writer".into())
-            .spawn(move || {
-                let opened = (|| {
-                    let mut options = fs::OpenOptions::new();
-                    options.create_new(true).write(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::OpenOptionsExt as _;
-                        options.mode(0o600);
-                    }
-                    match options.open(&path) {
-                        Ok(_) => {}
-                        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                    open_connections(&path, &config, seed_defaults)
-                })();
-                match opened {
-                    Ok((mut db, readers)) => {
-                        if ready.send(Ok(readers)).is_ok() {
-                            for command in queue {
-                                command(&mut db);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                    }
-                }
-            })?;
-        match startup.recv().unwrap_or_else(|_| Err(writer_stopped())) {
-            Ok(readers) => Ok(Self {
-                commands: Some(commands),
-                writer: Some(writer),
-                readers: Mutex::new(readers),
-                reader_available: Condvar::new(),
-            }),
-            Err(error) => {
-                drop(commands);
-                let _ = writer.join();
-                Err(error)
-            }
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
         }
-    }
-
-    fn read(&self) -> Reader<'_> {
-        let readers = self.readers.lock().expect("reader pool mutex");
-        let mut readers = self
-            .reader_available
-            .wait_while(readers, |readers| readers.is_empty())
-            .expect("reader pool mutex");
-        Reader {
-            store: self,
-            conn: readers.pop(),
+        match options.open(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
         }
-    }
-
-    fn write_command<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (reply, result) = mpsc::sync_channel(1);
-        self.commands
-            .as_ref()
-            .ok_or_else(writer_stopped)?
-            .send(Box::new(move |db| {
-                let _ = reply.send(work(db));
-            }))
-            .map_err(|_| writer_stopped())?;
-        result.recv().map_err(|_| writer_stopped())?
-    }
-
-    fn write<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.write_command(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let result = work(&tx)?;
-            tx.commit()?;
-            Ok(result)
+        let pool = SqlitePool::open_with_init(&path, config, READ_CONNECTIONS, |db| {
+            initialize(db, seed_defaults)
         })
+        .map_err(|error| match error {
+            JobsError::Storage(error) => connection_error(error),
+            other => other,
+        })?;
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
 
     pub(crate) fn jobs_missing_effort(&self) -> Result<Vec<(i64, PathBuf)>> {
         many(
-            &self.read(),
+            &self.pool.read(),
             "SELECT id, config_toml_path FROM jobs WHERE reasoning_effort IS NULL AND config_toml_path != ''",
             [],
             |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
@@ -974,7 +951,7 @@ impl Store {
         if efforts.is_empty() {
             return Ok(());
         }
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let mut update = tx.prepare(
                 "UPDATE jobs SET reasoning_effort = ?1 WHERE id = ?2 AND reasoning_effort IS NULL",
             )?;
@@ -1002,7 +979,7 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        self.write_command(move |db| {
+        self.pool.with_writer(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let model = find_model(&tx, model_id)?;
             tx.execute(
@@ -1121,7 +1098,7 @@ impl Store {
         usd_to_cny: Decimal,
         (limit, offset): (u32, u64),
     ) -> Result<Vec<Job>> {
-        let reader = self.read();
+        let reader = self.pool.read();
         let db = reader.unchecked_transaction()?;
         let limit = limit.min(1000);
         let where_clause = match status {
@@ -1189,7 +1166,7 @@ impl Store {
     }
 
     pub fn get_job(&self, id: i64) -> Result<Job> {
-        let reader = self.read();
+        let reader = self.pool.read();
         let db = reader.unchecked_transaction()?;
         let mut job = find_job(&db, id)?;
         job.window = window_snapshot(&db, &job)?;
@@ -1205,7 +1182,7 @@ impl Store {
         &self,
         study_id: Option<i64>,
     ) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
-        let reader = self.read();
+        let reader = self.pool.read();
         let db = reader.unchecked_transaction()?;
         JobStatus::ALL
             .into_iter()
@@ -1221,7 +1198,7 @@ impl Store {
     }
 
     pub(crate) fn recover_running_jobs(&self) -> Result<Vec<(i64, PathBuf)>> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let paths = many(
                 tx,
                 "SELECT id, log_path FROM jobs WHERE status = 'running'",
@@ -1234,7 +1211,7 @@ impl Store {
     }
 
     pub(crate) fn claim_job(&self) -> Result<Option<Job>> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.query_row(
                 "UPDATE jobs SET status = 'running', started_at = coalesce(started_at, ?1), updated_at = ?1
                  WHERE id = (
@@ -1259,21 +1236,24 @@ impl Store {
     }
 
     pub(crate) fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {
-        self.write(move |tx| {
-            many(
-                tx,
-                "UPDATE jobs SET stop_reason='user_stopped', updated_at=?2,
+        self.pool
+            .write_tx(|tx| Self::cancel_study_jobs_in(tx, study_id))
+    }
+
+    pub(crate) fn cancel_study_jobs_in(tx: &Transaction<'_>, study_id: i64) -> Result<Vec<Job>> {
+        many(
+            tx,
+            "UPDATE jobs SET stop_reason='user_stopped', updated_at=?2,
                 finished_at=CASE WHEN status='queued' THEN ?2 ELSE finished_at END,
                 status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END
                 WHERE study_id=?1 AND status IN ('queued','running') RETURNING *",
-                params![study_id, now()],
-                job_row,
-            )
-        })
+            params![study_id, now()],
+            job_row,
+        )
     }
 
     pub(crate) fn request_cancel(&self, id: i64) -> Result<Job> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let job = find_job(tx, id)?;
             match job.status {
                 JobStatus::Queued => {
@@ -1302,7 +1282,7 @@ impl Store {
     }
 
     pub(crate) fn request_retry(&self, id: i64) -> Result<Job> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let job = find_job(tx, id)?;
             if job.status != JobStatus::Running
                 || job.stop_reason.is_some()
@@ -1321,7 +1301,7 @@ impl Store {
     }
 
     pub(crate) fn update_cost_policy(&self, id: i64, policy: CostPolicy) -> Result<Job> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let job = find_job(tx, id)?;
             if !matches!(job.status, JobStatus::Queued | JobStatus::Running)
                 || job.stop_reason.is_some()
@@ -1352,7 +1332,7 @@ impl Store {
     }
 
     pub(crate) fn set_pid(&self, id: i64, pid: Option<u32>) -> Result<()> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE id = ?1",
                 params![id, pid, now()],
@@ -1362,7 +1342,7 @@ impl Store {
     }
 
     pub(crate) fn set_run(&self, id: i64, run_id: i64) -> Result<()> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE id = ?1",
                 params![id, run_id, now()],
@@ -1376,7 +1356,7 @@ impl Store {
         mut round: RoundMetrics,
         price: impl FnOnce(&ModelPriceSchedule, &mut RoundMetrics) -> Result<()> + Send + 'static,
     ) -> Result<Option<String>> {
-        self.write_command(move |db| {
+        self.pool.with_writer(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut job = find_job(&tx, round.job_id)?;
             let model = find_model(&tx, job.model_id)?;
@@ -1444,7 +1424,7 @@ impl Store {
     }
 
     pub(crate) fn finish_child(&self, id: i64, active_ms: u64) -> Result<()> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET current_pid = NULL, active_ms = max(active_ms, ?2),
                 updated_at = ?3 WHERE id = ?1",
@@ -1455,7 +1435,7 @@ impl Store {
     }
 
     pub(crate) fn complete_wave(&self, id: i64) -> Result<()> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET waves_completed = waves_completed + 1, current_run_id = NULL,
                 consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE id = ?1",
@@ -1467,7 +1447,7 @@ impl Store {
 
     pub(crate) fn record_failure(&self, id: i64, message: &str) -> Result<u64> {
         let message = message.to_owned();
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             Ok(tx.query_row(
                 "UPDATE jobs SET consecutive_failures = consecutive_failures + 1,
                 error_message = ?2, updated_at = ?3 WHERE id = ?1 RETURNING consecutive_failures",
@@ -1479,7 +1459,7 @@ impl Store {
 
     pub(crate) fn stop_job(&self, id: i64, error: Option<&str>) -> Result<()> {
         let error = error.map(str::to_owned);
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET
                 status = CASE WHEN stop_reason = 'user_stopped' THEN 'cancelled'
@@ -1493,12 +1473,12 @@ impl Store {
     }
 
     pub(crate) fn execution_state(&self, id: i64) -> Result<Job> {
-        find_job(&self.read(), id)
+        find_job(&self.pool.read(), id)
     }
 
     pub(crate) fn terminal_job_logs(&self) -> Result<Vec<TerminalJobLog>> {
         many(
-            &self.read(),
+            &self.pool.read(),
             "SELECT id, log_path, finished_at FROM jobs
              WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY id",
             [],
@@ -1520,7 +1500,7 @@ impl Store {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<RoundMetrics>> {
-        let reader = self.read();
+        let reader = self.pool.read();
         let db = reader.unchecked_transaction()?;
         find_job(&db, id)?;
         many(
@@ -1540,7 +1520,7 @@ impl Store {
     }
 
     pub fn list_job_runs(&self, job_id: i64) -> Result<Vec<JobRunRef>> {
-        let reader = self.read();
+        let reader = self.pool.read();
         let db = reader.unchecked_transaction()?;
         let job = find_job(&db, job_id)?;
         let mut runs = many(
@@ -1567,12 +1547,12 @@ impl Store {
     }
 
     pub fn get_source(&self, id: i64) -> Result<PricingSource> {
-        find_source(&self.read(), id)
+        find_source(&self.pool.read(), id)
     }
 
     pub fn list_sources(&self) -> Result<Vec<PricingSource>> {
         many(
-            &self.read(),
+            &self.pool.read(),
             "SELECT * FROM pricing_sources ORDER BY id",
             [],
             source_row,
@@ -1582,13 +1562,14 @@ impl Store {
     pub fn create_source(&self, input: &PricingSourceInput) -> Result<PricingSource> {
         validate_source(input)?;
         let input = input.clone();
-        self.write(move |tx| find_source(tx, insert_source(tx, &input)?))
+        self.pool
+            .write_tx(move |tx| find_source(tx, insert_source(tx, &input)?))
     }
 
     pub fn update_source(&self, id: i64, input: &PricingSourceInput) -> Result<PricingSource> {
         validate_source(input)?;
         let input = input.clone();
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let previous = find_source(tx, id)?;
             find_provider(tx, &input.provider_id)?;
             if previous.input.provider_id != input.provider_id && tx.query_row(
@@ -1622,7 +1603,7 @@ impl Store {
     }
 
     pub fn delete_source(&self, id: i64) -> Result<()> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             supersede_pending(tx, id, "pricing source deleted")?;
             require_row(
                 tx.execute("DELETE FROM pricing_sources WHERE id = ?1", [id])?,
@@ -1633,12 +1614,12 @@ impl Store {
     }
 
     pub fn get_provider(&self, id: &str) -> Result<LlmProviderRecord> {
-        find_provider(&self.read(), id)
+        find_provider(&self.pool.read(), id)
     }
 
     pub fn list_providers(&self) -> Result<Vec<LlmProviderRecord>> {
         many(
-            &self.read(),
+            &self.pool.read(),
             "SELECT * FROM llm_providers ORDER BY sort_order,name COLLATE NOCASE,id",
             [],
             provider_row,
@@ -1648,7 +1629,7 @@ impl Store {
     pub fn create_provider(&self, input: &LlmProviderInput) -> Result<LlmProviderRecord> {
         validate_provider(input)?;
         let input = input.clone();
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             if tx.execute(
                 "INSERT INTO llm_providers(id,name,protocol,endpoint,created_at,updated_at,sort_order) VALUES (?1,?2,?3,?4,?5,?5,?6) ON CONFLICT(id) DO NOTHING",
                 params![input.id, input.name, input.protocol, input.endpoint, now(), input.sort_order],
@@ -1666,7 +1647,7 @@ impl Store {
             return Err(JobsError::Invalid("provider id must match URL".into()));
         }
         let input = input.clone();
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE llm_providers SET name=?2, protocol=?3, endpoint=?4, updated_at=?5, sort_order=?6
                  WHERE id=?1",
@@ -1678,7 +1659,7 @@ impl Store {
 
     pub fn delete_provider(&self, id: &str) -> Result<()> {
         let id = id.to_owned();
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM llm_models WHERE provider_id=?1
                     UNION ALL SELECT 1 FROM pricing_sources WHERE provider_id=?1)",
@@ -1698,12 +1679,12 @@ impl Store {
     }
 
     pub fn get_model(&self, id: i64) -> Result<LlmModelRecord> {
-        find_model(&self.read(), id)
+        find_model(&self.pool.read(), id)
     }
 
     pub fn list_models(&self) -> Result<Vec<LlmModelRecord>> {
         many(
-            &self.read(),
+            &self.pool.read(),
             "SELECT m.* FROM llm_models m JOIN llm_providers p ON p.id=m.provider_id
              ORDER BY p.sort_order,p.name COLLATE NOCASE,p.id,m.sort_order,m.display_name COLLATE NOCASE,m.id",
             [],
@@ -1713,7 +1694,7 @@ impl Store {
 
     pub(crate) fn model_hints(&self, provider_id: &str) -> Result<Vec<String>> {
         many(
-            &self.read(),
+            &self.pool.read(),
             "SELECT api_model, display_name FROM llm_models WHERE provider_id=?1 ORDER BY api_model",
             [provider_id],
             |row| {
@@ -1728,24 +1709,25 @@ impl Store {
 
     pub fn create_model(&self, input: &LlmModelInput) -> Result<LlmModelRecord> {
         let input = input.clone();
-        self.write(move |tx| write_model(tx, None, input))
+        self.pool.write_tx(move |tx| write_model(tx, None, input))
     }
 
     pub fn update_model(&self, id: i64, input: &LlmModelInput) -> Result<LlmModelRecord> {
         let input = input.clone();
-        self.write(move |tx| write_model(tx, Some(id), input))
+        self.pool
+            .write_tx(move |tx| write_model(tx, Some(id), input))
     }
 
     pub fn delete_model(&self, id: i64) -> Result<()> {
-        self.write(move |tx| remove_model(tx, id))
+        self.pool.write_tx(move |tx| remove_model(tx, id))
     }
 
     pub fn get_pricing_parser_model_id(&self) -> Result<Option<i64>> {
-        parser_id(&self.read())
+        parser_id(&self.pool.read())
     }
 
     pub fn set_pricing_parser_model_id(&self, id: Option<i64>) -> Result<()> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             if let Some(id) = id {
                 find_model(tx, id)?;
                 tx.execute(
@@ -1762,7 +1744,7 @@ impl Store {
     }
 
     pub fn mining_defaults(&self) -> Result<crate::MiningDefaults> {
-        Ok(self.read().query_row(
+        Ok(self.pool.read().query_row(
             "SELECT value_json FROM settings WHERE key='mining_defaults'",
             [],
             |row| json_field(row, "value_json"),
@@ -1774,7 +1756,7 @@ impl Store {
         input: crate::MiningDefaults,
     ) -> Result<crate::MiningDefaults> {
         let value = input.normalized()?;
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE settings SET value_json=?1, updated_at=?2 WHERE key='mining_defaults'",
                 params![serde_json::to_string(&value)?, now()],
@@ -1783,26 +1765,72 @@ impl Store {
         })
     }
 
-    pub fn get_site_settings(&self) -> Result<SiteSettingsOverride> {
+    pub fn factor_import_defaults(&self) -> Result<FactorImportDefaults> {
         Ok(self
+            .pool
             .read()
             .query_row(
-                "SELECT value_json FROM settings WHERE key='site_settings'",
+                "SELECT value_json FROM settings WHERE key='factor_import_defaults'",
                 [],
+                |row| json_field(row, "value_json"),
+            )
+            .optional()?
+            .unwrap_or_else(FactorImportDefaults::factory))
+    }
+
+    pub fn set_factor_import_defaults(
+        &self,
+        input: FactorImportDefaults,
+    ) -> Result<FactorImportDefaults> {
+        input.validate()?;
+        self.pool.write_tx(move |tx| {
+            tx.execute(
+                "INSERT INTO settings(key,value_json,updated_at)
+                VALUES ('factor_import_defaults',?1,?2)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                params![serde_json::to_string(&input)?, now()],
+            )?;
+            Ok(input)
+        })
+    }
+
+    pub fn get_site_settings(&self) -> Result<SiteSettingsOverride> {
+        self.get_settings("site_settings")
+    }
+
+    pub fn set_site_settings(&self, value: &SiteSettingsOverride) -> Result<()> {
+        self.set_settings("site_settings", value)
+    }
+
+    pub fn get_autoscaler_settings(&self) -> Result<AutoscalerSettingsOverride> {
+        self.get_settings("autoscaler_settings")
+    }
+
+    pub fn set_autoscaler_settings(&self, value: &AutoscalerSettingsOverride) -> Result<()> {
+        self.set_settings("autoscaler_settings", value)
+    }
+
+    fn get_settings<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
+        Ok(self
+            .pool
+            .read()
+            .query_row(
+                "SELECT value_json FROM settings WHERE key=?1",
+                [key],
                 |row| json_field(row, "value_json"),
             )
             .optional()?
             .unwrap_or_default())
     }
 
-    pub fn set_site_settings(&self, value: &SiteSettingsOverride) -> Result<()> {
+    fn set_settings(&self, key: &'static str, value: &impl Serialize) -> Result<()> {
         let raw = serde_json::to_string(value)?;
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "INSERT INTO settings(key,value_json,updated_at)
-                VALUES ('site_settings',?1,?2)
+                VALUES (?1,?2,?3)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
-                params![raw, now()],
+                params![key, raw, now()],
             )?;
             Ok(())
         })
@@ -1813,7 +1841,7 @@ impl Store {
         let url = source.input.url.clone();
         let provider_id = source.input.provider_id.clone();
         let error = error.to_owned();
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE pricing_sources SET last_error = ?2, last_checked_at = ?3,
                 updated_at = ?3 WHERE id = ?1 AND url = ?4 AND provider_id=?5",
@@ -1829,7 +1857,7 @@ impl Store {
         after: Vec<ModelPriceSchedule>,
     ) -> Result<MaintenanceEvent> {
         let source = source.clone();
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let current = find_source(tx, source.id)?;
             if current.input.url != source.input.url || current.input.provider_id != source.input.provider_id {
                 return Err(JobsError::Conflict(
@@ -1883,7 +1911,7 @@ impl Store {
         serde_json::from_str::<serde_json::Value>(payload_json)?;
         let [event_type, title, summary, payload_json] =
             [event_type, title, summary, payload_json].map(str::to_owned);
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "INSERT INTO maintenance_events(event_type, status, title, summary, payload_json,
                     created_at, updated_at, is_storage_alert)
@@ -1900,7 +1928,7 @@ impl Store {
     pub fn resolve_storage_alert(&self, event_type: &str, resolution_note: &str) -> Result<()> {
         let event_type = event_type.to_owned();
         let resolution_note = resolution_note.to_owned();
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE maintenance_events SET status = 'resolved', resolution_note = ?2,
                     resolved_at = ?3, updated_at = ?3
@@ -1913,7 +1941,7 @@ impl Store {
 
     pub fn active_storage_alerts(&self) -> Result<Vec<MaintenanceEvent>> {
         many(
-            &self.read(),
+            &self.pool.read(),
             "SELECT * FROM maintenance_events WHERE is_storage_alert = 1 AND status = 'pending'
              ORDER BY updated_at DESC, id DESC",
             [],
@@ -1943,7 +1971,7 @@ impl Store {
             ));
         }
         many(
-            &self.read(),
+            &self.pool.read(),
             "SELECT * FROM maintenance_events WHERE (?1 IS NULL OR status = ?1)
             ORDER BY id DESC LIMIT ?2 OFFSET ?3",
             params![status, limit.min(1000), offset],
@@ -1952,7 +1980,7 @@ impl Store {
     }
 
     pub fn pending_count(&self) -> Result<u64> {
-        Ok(self.read().query_row(
+        Ok(self.pool.read().query_row(
             "SELECT count(*) FROM maintenance_events WHERE status = 'pending'",
             [],
             |row| row.get(0),
@@ -1968,7 +1996,7 @@ impl Store {
     }
 
     fn resolve_event(&self, id: i64, approve: bool) -> Result<MaintenanceEvent> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let event = find_event(tx, id)?;
             if event.status != "pending" {
                 return Err(JobsError::Conflict(
@@ -2323,6 +2351,44 @@ mod tests {
     use rusqlite::MAIN_DB;
 
     #[test]
+    fn pool_open_preserves_configuration_and_database_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        for config in [
+            SqliteConfig {
+                busy_timeout_ms: u64::MAX,
+                ..SqliteConfig::default()
+            },
+            SqliteConfig {
+                cache_size_kb: i64::MAX,
+                ..SqliteConfig::default()
+            },
+        ] {
+            assert!(matches!(
+                Store::open_with_config(&layout, &config, false),
+                Err(JobsError::Invalid(_))
+            ));
+        }
+        fs::write(layout.db_path(), b"invalid SQLite header").unwrap();
+        assert!(matches!(
+            Store::open_with_config(&layout, &SqliteConfig::default(), false),
+            Err(JobsError::Database(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_database_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        let _store = Store::open(&layout, &StorageSettings::default(), false).unwrap();
+        let permissions = fs::metadata(layout.db_path()).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o600);
+    }
+
+    #[test]
     fn separates_read_only_connections_from_the_writer() {
         let dir = tempfile::tempdir().unwrap();
         let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
@@ -2332,7 +2398,7 @@ mod tests {
         };
         let store = Store::open_with_config(&layout, &config, false).unwrap();
 
-        let readers: Vec<_> = (0..READ_CONNECTIONS).map(|_| store.read()).collect();
+        let readers: Vec<_> = (0..READ_CONNECTIONS).map(|_| store.pool().read()).collect();
         for reader in &readers {
             assert!(reader.is_readonly(MAIN_DB).unwrap());
             assert_eq!(
@@ -2348,10 +2414,9 @@ mod tests {
                 -678
             );
         }
-        let caller = thread::current().id();
         store
-            .write(move |tx| {
-                assert_ne!(thread::current().id(), caller);
+            .pool()
+            .write_tx(|tx| -> Result<()> {
                 assert!(!tx.is_readonly(MAIN_DB)?);
                 assert!(!tx.is_autocommit());
                 assert_eq!(
@@ -2362,6 +2427,6 @@ mod tests {
             })
             .unwrap();
         drop(readers);
-        assert_eq!(store.readers.lock().unwrap().len(), READ_CONNECTIONS);
+        assert!(store.pool().read().is_readonly(MAIN_DB).unwrap());
     }
 }

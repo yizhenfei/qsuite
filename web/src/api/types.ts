@@ -306,12 +306,38 @@ export interface StorageStatus {
   active_alerts?: JsonValue[];
 }
 
+export interface WorkerNode {
+  worker_id: number;
+  name: string;
+  kind: 'local' | 'remote';
+  peer_addr: string;
+  connected_at: string;
+  state: 'active' | 'draining';
+  cpu_cores: number;
+  compute_threads: number;
+  total_memory_mb: number;
+  active_batches: number;
+  active_jobs: number[];
+  field_cache_used_mb: number;
+  field_cache_limit_mb: number;
+  dedup_cache_used_mb: number;
+  dedup_cache_limit_mb: number;
+  cas_disk_used_mb: number;
+  cas_disk_limit_mb: number;
+  warm_scopes_count: number;
+}
+
 export interface ServiceStatus {
   version: string;
   uptime_secs: number;
   job_counts: Record<JobStatus, number>;
   max_concurrent_jobs: number;
+  local_max_concurrent_jobs: number;
+  cluster_max_concurrent_jobs: number;
+  online_remote_workers: number;
+  total_compute_threads: number;
   running_jobs: number;
+  active_background_tasks?: number;
   pending_maintenance_events: number;
   qworker_available: boolean;
   usd_to_cny: Decimal;
@@ -337,6 +363,7 @@ export interface SubmitJobInput {
 }
 
 export interface Job extends CostPolicy {
+  active_workers?: string[];
   study_id?: number | null;
   id: number;
   model_id: number;
@@ -478,6 +505,22 @@ export interface MiningBenchmark {
   daily_end: string;
 }
 
+export interface FactorImportDefaults {
+  min_ir: number | null;
+  min_fitness: number;
+  min_rank_ic_mean: number;
+  max_two_sided_turnover: number | null;
+  max_abs_rank_corr: number;
+  min_positive_year_ratio: number | null;
+  min_autocorr: number | null;
+  auto_flip_sign: boolean;
+}
+
+export interface FactorImportSettings {
+  current: FactorImportDefaults;
+  defaults: FactorImportDefaults;
+}
+
 export interface MiningSettingsInput {
   config_toml: string;
   window_secs: number;
@@ -486,6 +529,54 @@ export interface MiningSettingsInput {
 export interface MiningSettings {
   current: MiningSettingsInput;
   defaults: MiningSettingsInput;
+}
+
+export interface AutoscalerRuntimeSettings {
+  enabled: boolean;
+  max_instances: number;
+  idle_shutdown_secs: number;
+  allow_pay_as_you_go_fallback: boolean;
+}
+
+export type UpdateAutoscalerSettingsInput = Partial<AutoscalerRuntimeSettings>;
+
+export interface AutoscalerProviderInfo {
+  region_id: string;
+  instance_types: string[];
+  vswitch_count: number;
+  custom_image_id: string | null;
+  cluster_id: string;
+}
+
+export type CloudBillingKind = 'spot' | 'pay_as_you_go';
+export type ManagedInstanceLifecycle = 'booting' | 'running' | 'draining';
+
+export interface ManagedInstanceView {
+  instance_id: string;
+  name: string;
+  instance_type: string;
+  zone_id: string;
+  private_ip: string | null;
+  billing: CloudBillingKind;
+  lifecycle: ManagedInstanceLifecycle;
+  vcpus: number;
+  memory_mb: number;
+  worker_connected: boolean;
+  active_batches: number;
+  idle_secs: number | null;
+  created_at: string | null;
+}
+
+export interface AutoscalerSnapshot {
+  configured: boolean;
+  settings: AutoscalerRuntimeSettings;
+  defaults: AutoscalerRuntimeSettings;
+  provider: AutoscalerProviderInfo | null;
+  desired_instances: number;
+  demand_cores: number;
+  instances: ManagedInstanceView[];
+  last_action: string | null;
+  last_error: string | null;
 }
 
 export interface SiteSettings {
@@ -796,6 +887,9 @@ export interface CurationStats {
 }
 
 export interface StudySeedInput {
+  min_ir?: number | null;
+  max_two_sided_turnover?: number | null;
+  min_positive_year_ratio?: number | null;
   auto_curate?: boolean;
   min_autocorr?: number | null;
   max_abs_rank_corr?: number;
@@ -816,6 +910,58 @@ export interface StudySeedReport {
   accepted_count: number;
   accepted_factor_ids: number[];
   elapsed_ms: number;
+}
+
+export type BackgroundTaskKind = 'factor_curation';
+export type BackgroundTaskStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+export type BackgroundTaskFilter = 'active' | BackgroundTaskStatus;
+
+export interface BackgroundTaskCounts {
+  total: number;
+  active: number;
+  paused: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface CurationTaskSummary {
+  mode?: CurationRunMode;
+  kept_count?: number;
+  dup_count?: number;
+  low_quality_count?: number;
+  detail?: Record<string, number>;
+  stock_anchor_range?: string | null;
+  etf_anchor_range?: string | null;
+}
+
+export interface BackgroundTask {
+  id: number;
+  kind: BackgroundTaskKind;
+  title: string;
+  status: BackgroundTaskStatus;
+  stage: string;
+  progress_done: number;
+  progress_total: number;
+  params: { mode?: CurationRunMode; batch_size?: number } & Record<string, unknown>;
+  summary: CurationTaskSummary & Record<string, unknown>;
+  error_message: string | null;
+  active_ms: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+}
+
+export interface BackgroundTaskPage {
+  items: BackgroundTask[];
+  total: number;
+  counts: BackgroundTaskCounts;
+}
+
+export interface SubmitBackgroundTaskInput {
+  kind: BackgroundTaskKind;
+  params?: Record<string, unknown>;
 }
 
 export type StudySeedRunStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';

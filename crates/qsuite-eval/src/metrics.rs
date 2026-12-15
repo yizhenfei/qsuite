@@ -4,80 +4,11 @@ use crate::{
     sim::period_return,
     universe::{Observation, Sample},
 };
-use qsuite_core::TradeDate;
-use serde::{Deserialize, Serialize};
+
 const ANN: f64 = 242.0;
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IcPeriodRow {
-    #[serde(with = "crate::display_serde")]
-    pub obs_date: TradeDate,
-    pub sample_count: usize,
-    pub ic: f64,
-    pub rank_ic: f64,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IcSummary {
-    pub periods: usize,
-    pub mean: Option<f64>,
-    pub std: Option<f64>,
-    pub ir: Option<f64>,
-    pub annualized_ir: Option<f64>,
-    pub t_stat: Option<f64>,
-    pub win_rate: Option<f64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PortfolioMetrics {
-    pub excess_pnl: f64,
-    pub total_excess_return: f64,
-    pub ann_excess_return: f64,
-    pub ann_raw_return: f64,
-    pub ann_excess_vol: Option<f64>,
-    pub ir: Option<f64>,
-    pub max_drawdown: f64,
-    pub max_dd_days: usize,
-    pub calmar: Option<f64>,
-    pub win_days_ratio: f64,
-    pub avg_long_count: f64,
-    pub avg_pool_count: f64,
-    pub one_sided_turnover: Option<f64>,
-    pub two_sided_turnover: Option<f64>,
-    pub margin_bps: Option<f64>,
-    pub fitness: Option<f64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct YearlyMetrics {
-    pub year: i32,
-    pub trading_days: usize,
-    #[serde(flatten, deserialize_with = "deserialize_yearly_portfolio")]
-    pub metrics: PortfolioMetrics,
-}
-
-fn deserialize_yearly_portfolio<'de, D>(deserializer: D) -> Result<PortfolioMetrics, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let metrics = serde_json::Value::deserialize(deserializer)?;
-    serde_json::from_value(metrics).map_err(serde::de::Error::custom)
-}
-
-impl std::ops::Deref for YearlyMetrics {
-    type Target = PortfolioMetrics;
-    fn deref(&self) -> &Self::Target {
-        &self.metrics
-    }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuantileBucketMetrics {
-    pub label: String,
-    pub ann_excess_return: f64,
-    pub ir: Option<f64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuantileSummary {
-    pub buckets: [QuantileBucketMetrics; 5],
-    pub top_bottom_spread_ann: f64,
-    pub monotonicity_corr: Option<f64>,
-}
+pub use qsuite_factor_types::eval::{
+    IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
+};
 fn mean(x: &[f64]) -> f64 {
     x.iter().sum::<f64>() / x.len() as f64
 }

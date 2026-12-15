@@ -1,5 +1,5 @@
 use crate::FactorStoreError;
-use qsuite_combine::{
+use qsuite_factor_types::combine::{
     CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary, StoredModelArtifact,
 };
 use serde::{Deserialize, Serialize};
@@ -111,8 +111,24 @@ pub struct CurationStats {
     pub active_run: Option<CurationRunRecord>,
     pub last_completed_run: Option<CurationRunRecord>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurationProgress {
+    pub stage: String,
+    pub batch_scanned: usize,
+    pub batch_kept: usize,
+    pub batch_dup: usize,
+    pub batch_low_quality: usize,
+    pub total_remaining_at_start: usize,
+    pub stock_anchor_range: String,
+    pub etf_anchor_range: Option<String>,
+    pub detail_delta: BTreeMap<String, usize>,
+}
 #[derive(Debug, Clone)]
 pub struct CurateOptions {
+    pub reset_before_run: Option<bool>,
+    pub batch_size: Option<usize>,
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub mode: CurationRunMode,
     pub stock_anchor_start: Option<TradeDate>,
     pub stock_anchor_end: Option<TradeDate>,
@@ -126,6 +142,12 @@ pub struct CurateOptions {
 #[serde(default)]
 pub struct StudySeedOptions {
     pub auto_curate: bool,
+    #[serde(default)]
+    pub min_ir: Option<f64>,
+    #[serde(default)]
+    pub max_two_sided_turnover: Option<f64>,
+    #[serde(default)]
+    pub min_positive_year_ratio: Option<f64>,
     pub min_autocorr: Option<f64>,
     pub max_abs_rank_corr: f64,
     pub min_fitness: f64,
@@ -199,6 +221,10 @@ impl Default for CurateOptions {
             dry_run: false,
             compute_threads: None,
             existing_run_id: None,
+            reset_before_run: None,
+            batch_size: None,
+            stop: None,
+            drain: None,
         }
     }
 }
@@ -206,6 +232,9 @@ impl Default for StudySeedOptions {
     fn default() -> Self {
         Self {
             auto_curate: true,
+            min_ir: None,
+            max_two_sided_turnover: None,
+            min_positive_year_ratio: None,
             min_autocorr: None,
             max_abs_rank_corr: 0.70,
             min_fitness: 1.0,
@@ -347,8 +376,8 @@ impl Default for ListFactorsQuery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredEvalDetail {
-    pub yearly_breakdown: Vec<qsuite_eval::YearlyMetrics>,
-    pub quantiles: Option<qsuite_eval::QuantileSummary>,
+    pub yearly_breakdown: Vec<qsuite_factor_types::eval::YearlyMetrics>,
+    pub quantiles: Option<qsuite_factor_types::eval::QuantileSummary>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorListItem {
@@ -635,6 +664,8 @@ pub struct AdvanceWarning {
 pub struct StudyDetail {
     pub study: StudyRecord,
     pub accepted_expr_count: usize,
+    #[serde(default)]
+    pub accepted_lgbm_count: usize,
     pub total_factor_count: usize,
     pub advance_warnings: Vec<AdvanceWarning>,
     pub is_draft: bool,
@@ -766,13 +797,6 @@ pub struct StudyCombineRunDetail {
     pub run: StudyCombineRunRecord,
     pub log_text: String,
 }
-#[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
-pub enum StudyCombineExecutionOutcome {
-    Completed(StudyCombineRunDetail),
-    Interrupted,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleFactorBenchmark {
     pub factor_id: i64,

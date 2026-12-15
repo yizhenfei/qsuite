@@ -13,6 +13,7 @@ use qsuite_factor_store::{
     LgbmFactorSpec, LgbmInputFactorSnapshot, ListFactorsQuery, PhaseKind, validate_factor_name,
 };
 use qsuite_lgbm::{LgbmError, Objective, TrainParams};
+use qsuite_research::{FactorResearchExt, evaluate_archived_lgbm_factor};
 use qsuite_storage::StorageLayout;
 use report::Align::{Left, Right};
 
@@ -169,7 +170,9 @@ pub(super) fn execute(
         args.status = Some(FactorStatus::Accepted);
     }
     let config = args.config();
-    config.validate()?;
+    config
+        .validate()
+        .map_err(qsuite_combine::CombineError::from)?;
     let factors = if args.targets.is_empty() {
         store
             .list_factors(&ListFactorsQuery {
@@ -368,7 +371,8 @@ pub(super) fn evaluate(
     factor: &FactorRecord,
     spec: &LgbmFactorSpec,
 ) -> Result<FactorEvalReport, Failure> {
-    spec.evaluate_archived(
+    evaluate_archived_lgbm_factor(
+        spec,
         &layout.models_artifacts_dir(),
         library_path,
         context,

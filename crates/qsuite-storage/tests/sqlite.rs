@@ -4,8 +4,8 @@ use chrono::DateTime;
 use qsuite_storage::{
     StorageError, StorageSettings,
     sqlite::{
-        Migration, SqliteConfig, migrate, open_read_only, open_read_write, optimize, quick_check,
-        record_baseline, vacuum_into, wal_checkpoint_truncate,
+        Migration, SqliteConfig, SqlitePool, migrate, open_read_only, open_read_write, optimize,
+        quick_check, record_baseline, vacuum_into, wal_checkpoint_truncate,
     },
 };
 use rusqlite::{Connection, ErrorCode};
@@ -295,4 +295,85 @@ fn concurrent_first_open_of_a_rollback_journal_database() {
     });
     let conn = open_read_only(&path, &cfg).unwrap();
     assert_eq!(quick_check(&conn).unwrap(), ["ok"]);
+}
+
+#[test]
+fn pool_serializes_borrowed_writes_during_read_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = SqliteConfig {
+        busy_timeout_ms: 0,
+        ..Default::default()
+    };
+    let pool = SqlitePool::open_with_init(dir.path().join("test.db"), &cfg, 2, |conn| {
+        migrate(conn, "test", MIGRATIONS)
+    })
+    .unwrap();
+    let barrier = Barrier::new(4);
+    let values = [String::from("first"), String::from("second")];
+    thread::scope(|scope| {
+        for value in &values {
+            let pool = pool.clone();
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                pool.write_tx(|tx| tx.execute("INSERT INTO entries(value) VALUES (?)", [value]))
+                    .unwrap();
+            });
+        }
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut reader = pool.read();
+                let tx = reader.transaction().unwrap();
+                assert_eq!(entry_count(&tx), 0);
+                barrier.wait();
+                assert_eq!(entry_count(&tx), 0);
+            });
+        }
+    });
+    assert_eq!(entry_count(&pool.read()), 2);
+}
+
+fn entry_count(conn: &Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM entries", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn pool_rolls_back_failed_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool =
+        SqlitePool::open_with_init(dir.path().join("test.db"), &Default::default(), 1, |conn| {
+            migrate(conn, "test", MIGRATIONS)
+        })
+        .unwrap();
+    let result = pool.write_tx(|tx| {
+        tx.execute("INSERT INTO entries(value) VALUES ('discard')", [])?;
+        Err::<(), _>(rusqlite::Error::InvalidQuery)
+    });
+    assert!(matches!(result, Err(rusqlite::Error::InvalidQuery)));
+    assert_eq!(entry_count(&pool.read()), 0);
+    pool.write_tx(|tx| tx.execute("INSERT INTO entries(value) VALUES ('keep')", []))
+        .unwrap();
+    assert_eq!(entry_count(&pool.read()), 1);
+}
+
+#[test]
+fn pool_returns_single_reader_to_waiting_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = SqlitePool::open(dir.path().join("test.db"), &Default::default(), 0).unwrap();
+    let held = pool.read();
+    held.pragma_update(None, "cache_size", -123).unwrap();
+    let barrier = Barrier::new(9);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                let reader = pool.read();
+                assert_eq!(pragma(&reader, "query_only"), 1);
+                assert_eq!(pragma(&reader, "cache_size"), -123);
+            });
+        }
+        barrier.wait();
+        drop(held);
+    });
 }

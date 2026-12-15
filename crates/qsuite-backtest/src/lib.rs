@@ -16,7 +16,9 @@ pub use engine::{BacktestEngine, BacktestResult};
 pub use error::BacktestError;
 pub use market_view::MarketView;
 pub use metrics::{BacktestMetrics, YearlyMetrics};
-pub use order::{DailyEquityRow, FillRecord, OrderRecord, RejectStats, StrategyLogEntry};
+pub use order::{
+    DailyEquityRow, FillRecord, OrderRecord, RejectStats, RejectStatsExt, StrategyLogEntry,
+};
 pub use report::{export_report_dir, render_text_report};
 
 use qsuite_core::{CoreError, PRICE_SCALE, SecurityId, TradeDate};

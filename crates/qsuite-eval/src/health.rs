@@ -1,21 +1,10 @@
 use crate::{
     EvalConfig, EvalContext, EvalError, IcSummary, metrics::RankCorrelation, universe::Observation,
 };
-use serde::{Deserialize, Serialize};
+
 use std::cmp::Ordering;
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SignalHealthSummary {
-    pub valid_days: usize,
-    pub coverage_ratio: f64,
-    pub max_tie_ratio: f64,
-    pub rank_autocorr_1d: Option<f64>,
-    pub max_pos_rank_ic: f64,
-    pub max_pos_rank_ic_t_stat: f64,
-    pub max_abs_rank_ic: f64,
-    pub max_abs_rank_ic_t_stat: f64,
-}
-
+pub use qsuite_factor_types::eval::SignalHealthSummary;
 fn sampled<T>(items: &[T]) -> impl Iterator<Item = &T> {
     let n = items.len().min(64);
     (0..n).map(move |k| &items[k * items.len() / n])
@@ -81,23 +70,6 @@ fn autocorrelation(days: &[Observation<'_>]) -> Option<f64> {
         }
     }
     (count >= 3).then(|| sum / count as f64)
-}
-
-impl SignalHealthSummary {
-    fn record_ic(&mut self, ic: &IcSummary, min_periods: usize) {
-        if ic.periods >= min_periods
-            && let (Some(mean), Some(t)) = (ic.mean, ic.t_stat)
-            && mean.is_finite()
-            && t.is_finite()
-        {
-            if mean > 0.0 {
-                self.max_pos_rank_ic = self.max_pos_rank_ic.max(mean);
-                self.max_pos_rank_ic_t_stat = self.max_pos_rank_ic_t_stat.max(t);
-            }
-            self.max_abs_rank_ic = self.max_abs_rank_ic.max(mean.abs());
-            self.max_abs_rank_ic_t_stat = self.max_abs_rank_ic_t_stat.max(t.abs());
-        }
-    }
 }
 
 impl EvalContext<'_> {

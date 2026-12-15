@@ -1,5 +1,6 @@
 use crate::{JobsError, Result};
-use qsuite_llm::{LlmConfig, MineConfig, MineEvalConfig};
+use qsuite_factor_types::mining::{MineConfig, MineEvalConfig};
+use qsuite_llm_client::LlmConfig;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 

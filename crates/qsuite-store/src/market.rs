@@ -409,6 +409,7 @@ pub fn write_daily_bar_parquet(
             daily_bar_columns(chunk)?,
         )?)?;
     }
-    writer.into_inner()?.sync_all()?;
+    let file = writer.into_inner()?;
+    qsuite_storage::fs::sync_file_for_path(&file, path)?;
     Ok(())
 }

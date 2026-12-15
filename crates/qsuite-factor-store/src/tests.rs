@@ -54,283 +54,7 @@ fn cross_study_llm_create_reuses_oriented_canonical_factor_id() {
         id
     );
 }
-fn curation_market(f: &Fixture) -> qsuite_data_engine::DataEngine {
-    use qsuite_core::*;
-    let store = qsuite_store::DataStore::new(f.dir.join("market"));
-    let dates: Vec<_> = (1..=25)
-        .map(|d| TradeDate::from_ymd(2024, 1, d).unwrap())
-        .collect();
-    let listed = "2020-01-01".parse().unwrap();
-    let mut securities =
-        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
-    let mut bars = Vec::new();
-    for i in 0..40u32 {
-        let id = format!("6000{i:02}.SH").parse().unwrap();
-        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
-        let j = i.min(39 - i);
-        for (t, &trade_date) in dates.iter().enumerate() {
-            let t = t as u32;
-            let open = 10000 + 20 * j * t + (t * 13 + j * 23) % 83;
-            let close = 10020 + 100 * j + (t * t + 17 * i + 13 * t * i) % 151;
-            let volume = 1000 + (i * 19 + 3) % 41 * 30 + (t * t + 7 * t * i) % 89;
-            bars.push(DailyBar {
-                security_id: id,
-                trade_date,
-                open: open.into(),
-                high: 30000.into(),
-                low: (5000 + i).into(),
-                close: close.into(),
-                pre_close: open.into(),
-                volume: volume.into(),
-                amount: (volume * close).into(),
-                has_price_limit: false,
-                limit_up: Decimal::ZERO,
-                limit_down: Decimal::ZERO,
-                trade_status: TradeStatus::Trading,
-                risk_status: RiskStatus::Normal,
-            });
-        }
-    }
-    store
-        .publish_trading_calendar(
-            &TradingCalendar::new(
-                std::iter::once("1990-12-19".parse().unwrap())
-                    .chain(dates)
-                    .collect(),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    store.publish_security_info(&securities).unwrap();
-    store
-        .publish_market_tables(&[], &[(2024, bars)].into(), true)
-        .unwrap();
-    qsuite_data_engine::DataEngine::new(store)
-}
-fn curated(store: &FactorStore, id: i64) -> FactorCurationRecord {
-    store.get_factor_curation(&id.to_string()).unwrap().unwrap()
-}
-#[test]
-fn curate_factors_four_stage_funnel_promotion_and_flat_pointers() {
-    use CurationVerdict::*;
-    let f = Fixture::new();
-    let s = &f.store;
-    let mut data = curation_market(&f);
-    let pool = ComputePool::new(2);
-    let opts = CurateOptions::default();
-    let wrapper = expression(s, "-cs_rank(close)", FactorSource::Llm);
-    let child = expression(s, "cs_rank(cs_rank(close))", FactorSource::Llm);
-    s.curate_factors(&mut data, Some(&pool), &opts).unwrap();
-    assert_eq!(curated(s, wrapper).verdict, Keep);
-    assert_eq!(curated(s, child).canonical_factor_id, Some(wrapper));
-    let manual = |expr| expression(s, expr, FactorSource::Manual);
-    let clean = manual("close");
-    let a = manual("ts_corr(close,volume,3)");
-    let b = manual("ts_corr(volume,close,3)");
-    let rank = manual("cs_rank(close)");
-    let sparse = manual("ts_mean(close,60)");
-    let ties = manual("high");
-    let dead = manual("low");
-    let near = manual("close + low");
-    let dense1 = manual("cs_rank(close) + 0.6 * cs_rank(volume)");
-    let dense2 = manual("cs_rank(close) + 1.3 * cs_rank(volume)");
-    let run = s.curate_factors(&mut data, Some(&pool), &opts).unwrap();
-    assert_eq!(curated(s, clean).verdict, Keep);
-    for id in [wrapper, child, rank] {
-        assert_eq!(curated(s, id).canonical_factor_id, Some(clean));
-    }
-    assert_eq!(curated(s, wrapper).verdict, DupRankWrapper);
-    assert_eq!(curated(s, rank).verdict, DupRankWrapper);
-    let db = Connection::open(s.path()).unwrap();
-    assert!(
-        !db.prepare("SELECT 1 FROM factor_fingerprints WHERE factor_id=?")
-            .unwrap()
-            .exists([wrapper])
-            .unwrap()
-    );
-    assert_eq!(curated(s, a).verdict, Keep, "{run:?} {:?}", curated(s, a));
-    assert_eq!(curated(s, b).verdict, DupAlgebraic);
-    assert_eq!(curated(s, sparse).verdict, LowCoverage);
-    assert_eq!(curated(s, ties).verdict, DegenerateTies);
-    assert_eq!(curated(s, dead).verdict, EmpiricalDeadwood);
-    assert_eq!(
-        curated(s, dead).evidence_end_date.as_deref(),
-        Some("2024-01-25")
-    );
-    assert_eq!(curated(s, near).verdict, DupNearIdentical);
-    assert!(curated(s, near).canonical_corr.is_some_and(|r| r >= 0.95));
-    assert_eq!(curated(s, dense1).verdict, Keep);
-    assert_eq!(
-        curated(s, dense2).verdict,
-        DupDenseParam,
-        "{:?}",
-        curated(s, dense2)
-    );
-    s.set_curation_override(&dead.to_string(), Some(CurationOverride::ForceKeep))
-        .unwrap();
-    s.set_curation_override(&clean.to_string(), Some(CurationOverride::ForceSkip))
-        .unwrap();
-    let full = CurateOptions {
-        mode: CurationRunMode::FullRebuild,
-        ..opts
-    };
-    s.curate_factors(
-        &mut data,
-        Some(&pool),
-        &CurateOptions {
-            dry_run: true,
-            ..full.clone()
-        },
-    )
-    .unwrap();
-    assert_eq!(curated(s, dead).verdict, EmpiricalDeadwood);
-    s.curate_factors(&mut data, Some(&pool), &full).unwrap();
-    assert_eq!(curated(s, dead).verdict, Keep);
-    assert_eq!(
-        curated(s, dead).manual_override,
-        Some(CurationOverride::ForceKeep)
-    );
-    assert_eq!(
-        curated(s, clean).manual_override,
-        Some(CurationOverride::ForceSkip)
-    );
-    assert!(
-        s.get_factor_full_detail(&clean.to_string())
-            .unwrap()
-            .curation
-            .unwrap()
-            .folded_dup_count
-            > 0
-    );
-    assert_fk(&db);
-}
-
-#[test]
-fn seed_study_respects_curation_verdicts_asset_scope_time_firewall_and_orthogonality() {
-    let f = Fixture::new();
-    let s = &f.store;
-    let mut data = curation_market(&f);
-    let pool = ComputePool::new(2);
-    let manual = |expr| expression(s, expr, FactorSource::Manual);
-    let winner = manual("close");
-    let dup = manual("cs_rank(close)");
-    let low = manual("ts_mean(close,60)");
-    let etf = manual("volume");
-    let dead = manual("open");
-    let similar = manual("close * 2");
-    s.curate_factors(&mut data, Some(&pool), &CurateOptions::default())
-        .unwrap();
-    let db = Connection::open(s.path()).unwrap();
-    db.execute(
-        "UPDATE factor_curations SET asset_scope='etf_only',verdict='keep',canonical_factor_id=factor_id WHERE factor_id=?",
-        [etf],
-    )
-    .unwrap();
-    db.execute("UPDATE factor_curations SET verdict='empirical_deadwood',canonical_factor_id=NULL,evidence_end_date='2024-01-25' WHERE factor_id=?",[dead]).unwrap();
-    db.execute("UPDATE factor_curations SET verdict='keep',canonical_factor_id=factor_id WHERE factor_id=?",[similar]).unwrap();
-    let mut seed = |name: &str, end: &str| {
-        let segments = [StudySegmentInput {
-            name: "train".into(),
-            start_date: "2024-01-03".into(),
-            end_date: Some(end.into()),
-        }];
-        let phases = [binding(PhaseKind::FactorMining, 1)];
-        let mut input = study_input(name, &segments, &phases);
-        input.neutralize = "none";
-        input.min_list_days = 0;
-        s.create_study(input).unwrap();
-        s.seed_study(
-            Some(name),
-            &mut data,
-            None,
-            &StudySeedOptions {
-                min_fitness: 0.0,
-                compute_threads: Some(2),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-    };
-    let current = seed("current", "2024-01-25");
-    assert_eq!(current.candidates_eligible, 2, "{current:?}");
-    assert_eq!(current.accepted_count, 1, "{current:?}");
-    assert_eq!(current.corr_rejected, 1);
-    assert_eq!(current.accepted_factor_ids, [winner]);
-    let cached = seed("cached", "2024-01-25");
-    assert_eq!(cached.eval_cache_hits, 1);
-    let past = seed("past", "2024-01-19");
-    assert_eq!(past.candidates_eligible, 3);
-    for report in [&current, &past, &cached] {
-        assert_eq!(report.accepted_count, 1);
-        let id = report.accepted_factor_ids[0];
-        assert!(![dup, low, etf].contains(&id));
-        assert!(db.prepare("SELECT 1 FROM study_factors sf JOIN study_segment_evals e USING(study_id,factor_id) JOIN factor_evals v ON v.id=e.eval_id AND v.factor_id=sf.factor_id WHERE sf.study_id=? AND sf.factor_id=? AND sf.status='accepted' AND sf.origin='seeded' AND e.segment_seq=1").unwrap().exists([report.study_id,id]).unwrap());
-    }
-    assert_fk(&db);
-}
-
-#[test]
-fn curation_run_recovery_and_flipped_seed_match_stored_expression() {
-    let f = Fixture::new();
-    let s = &f.store;
-    let mut data = curation_market(&f);
-    let original = expression(s, "-close", FactorSource::Manual);
-    let stale = s.start_curation_run(CurationRunMode::Incremental).unwrap();
-    assert_eq!(s.recover_stale_curation_runs().unwrap(), 1);
-    assert_eq!(
-        s.get_curation_run(stale.id).unwrap().status,
-        CurationRunStatus::Failed
-    );
-    let run = s.start_curation_run(CurationRunMode::Incremental).unwrap();
-    let pool = ComputePool::new(2);
-    let result = s
-        .curate_factors(
-            &mut data,
-            Some(&pool),
-            &CurateOptions {
-                existing_run_id: Some(run.id),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(result.id, run.id);
-    let segments = [StudySegmentInput {
-        name: "train".into(),
-        start_date: "2024-01-03".into(),
-        end_date: None,
-    }];
-    let phases = [binding(PhaseKind::FactorMining, 1)];
-    let mut input = study_input("flip", &segments, &phases);
-    input.neutralize = "none";
-    input.min_list_days = 0;
-    let study = s.create_study(input).unwrap();
-    let result = s
-        .seed_study(
-            Some("flip"),
-            &mut data,
-            Some(&pool),
-            &StudySeedOptions {
-                min_fitness: 0.0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(result.accepted_count, 1);
-    let id = result.accepted_factor_ids[0];
-    assert_ne!(id, original);
-    let record = s
-        .get_factor_in_study(Some(study.id), &id.to_string())
-        .unwrap();
-    let spec = qsuite_factor::FactorSpec::parse_toml(&record.expr_toml).unwrap();
-    let mut cfg = EvalConfig::new("2024-01-03".parse().unwrap());
-    cfg.universe = UniverseSpec::AllStock;
-    cfg.neutralize = Some(NeutralizeMode::None);
-    cfg.min_list_days = 0;
-    let actual = evaluate_factor_report(&mut data, &spec, &cfg).unwrap();
-    assert_eq!(actual.expr_hash, record.expr_hash);
-    assert!(actual.rank_ic.mean.is_some_and(|x| x.is_sign_positive()));
-}
-use qsuite_eval::*;
+use qsuite_factor_types::eval::*;
 use qsuite_storage::sqlite::record_baseline;
 use rusqlite::Connection;
 use std::{
@@ -1543,7 +1267,7 @@ fn v2_migrates_and_persists_mining_audit() {
 
 #[test]
 fn migrates_v4_and_archives_lgbm_factor() {
-    use qsuite_combine::{
+    use qsuite_factor_types::combine::{
         CombineConfig, CombineFactorMeta, CombineReport, FeatureImportanceRow, FoldSummary,
         StoredModelArtifact,
     };
@@ -2703,7 +2427,7 @@ fn segment_visibility_and_production_locks() {
     assert_eq!(before.items[0].segment_evals.len(), 1);
     assert_eq!(before.items[0].eval.as_ref().unwrap().id, first_id);
     assert_eq!(before.universes, ["first"]);
-    let mut combo = qsuite_combine::CombineReport {
+    let mut combo = qsuite_factor_types::combine::CombineReport {
         combo_hash: "combo".into(),
         factors: vec![],
         combine_config: Default::default(),
@@ -2946,93 +2670,6 @@ fn shared_formula_has_independent_reviews_fingerprints_and_mining_memory() {
 }
 
 #[test]
-fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twice() {
-    use StudySeedExecutionOutcome::*;
-    use std::sync::atomic::AtomicBool;
-    let f = Fixture::new();
-    let store = &f.store;
-    let mut data = curation_market(&f);
-    let pool = ComputePool::new(2);
-    let original = expression(store, "-close", FactorSource::Manual);
-    for n in 1..=18 {
-        expression(store, &format!("high * {n}"), FactorSource::Manual);
-    }
-    let segments = [StudySegmentInput {
-        name: "train".into(),
-        start_date: "2024-01-03".into(),
-        end_date: None,
-    }];
-    let phases = [binding(PhaseKind::FactorMining, 1)];
-    let mut input = study_input("resume", &segments, &phases);
-    input.min_list_days = 0;
-    input.neutralize = "none";
-    let study = store.create_study(input).unwrap();
-    let opts = StudySeedOptions {
-        auto_curate: false,
-        min_fitness: 0.0,
-        ..Default::default()
-    };
-    let run = store.create_study_seed_run(Some("resume"), &opts).unwrap();
-    assert!(matches!(
-        store.create_study_seed_run(Some("resume"), &opts),
-        Err(FactorStoreError::Conflict(_))
-    ));
-    let db = Connection::open(store.path()).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER take_over_after_chunk AFTER UPDATE OF evaluated_count ON study_seed_runs
-        WHEN NEW.evaluated_count > 0 BEGIN
-        UPDATE study_seed_runs SET resume_count=resume_count+1 WHERE id=NEW.id;
-        END;",
-    )
-    .unwrap();
-    let stop = AtomicBool::new(false);
-    let execute = |data: &mut qsuite_data_engine::DataEngine| {
-        store
-            .execute_study_seed_run(run.id, data, Some(&pool), Some(&stop))
-            .unwrap()
-    };
-    assert!(matches!(execute(&mut data), Interrupted));
-    let partial = store.get_study_seed_run(run.id).unwrap();
-    assert_eq!(partial.phase, StudySeedRunPhase::Evaluating);
-    assert_eq!(partial.evaluated_count, 16);
-    assert_eq!(partial.candidates_total, 19);
-    assert_eq!(partial.quality_passed_count, 1);
-    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=? AND flipped AND eval_report_json IS NOT NULL").unwrap().exists([run.id,original]).unwrap());
-    db.execute_batch("DROP TRIGGER take_over_after_chunk;
-        UPDATE study_seed_run_items SET updated_at='checkpoint';
-        CREATE TRIGGER reject_replay BEFORE INSERT ON study_seed_run_items
-        WHEN EXISTS(SELECT 1 FROM study_seed_run_items WHERE run_id=NEW.run_id AND factor_id=NEW.factor_id)
-        BEGIN SELECT RAISE(ABORT,'checkpoint replay'); END;").unwrap();
-    store
-        .record_study_seed_run_failure(run.id, "test", true)
-        .unwrap();
-    let queued = store.retry_study_seed_run(run.id).unwrap();
-    assert_eq!(queued.evaluated_count, 16);
-    stop.store(true, Ordering::Relaxed);
-    assert!(matches!(execute(&mut data), Interrupted));
-    stop.store(false, Ordering::Relaxed);
-    let Completed(done) = execute(&mut data) else {
-        panic!("interrupted")
-    };
-    assert_eq!(done.status, StudySeedRunStatus::Completed);
-    assert_eq!(done.evaluated_count, 19);
-    assert_eq!(done.deduped_count, 1);
-    assert_eq!(done.flipped_count, 1);
-    assert_eq!(done.report.unwrap().accepted_count, 1);
-    assert!(matches!(execute(&mut data), Completed(_)));
-    let counts: (usize, usize) = db
-        .query_row(
-            "SELECT count(*),sum(updated_at='checkpoint') FROM study_seed_run_items WHERE run_id=?",
-            [run.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(counts, (19, 16));
-    assert_eq!(db.query_row("SELECT count(*) FROM study_factors JOIN study_segment_evals USING(study_id,factor_id) WHERE study_id=?",[study.id],|r|r.get::<_,usize>(0)).unwrap(),1);
-    assert_fk(&db);
-}
-
-#[test]
 fn seed_run_cancellation_survives_late_failure_and_study_transitions() {
     let f = Fixture::new();
     let store = &f.store;
@@ -3171,12 +2808,12 @@ fn combine_queue_validates_reservations_and_study_boundaries() {
     assert_eq!(detail["id"], next.id);
     assert_eq!(detail["log_text"], "");
     let retry = s
-        .record_combine_run_failure(next.id, "retry", false)
+        .record_study_combine_run_failure(next.id, "retry", false)
         .unwrap();
     assert_eq!(retry.consecutive_failures, 1);
     assert_eq!(s.next_pending_combine_run().unwrap().unwrap().id, next.id);
     assert_eq!(
-        s.record_combine_run_failure(next.id, "failed", true)
+        s.record_study_combine_run_failure(next.id, "failed", true)
             .unwrap()
             .status,
         Failed
@@ -3189,17 +2826,22 @@ fn combine_queue_validates_reservations_and_study_boundaries() {
         Cancelled
     );
     assert_eq!(
-        s.record_combine_run_failure(extra.id, "late", true)
+        s.record_study_combine_run_failure(extra.id, "late", true)
             .unwrap()
             .status,
         Cancelled
     );
+    assert!(
+        !s.record_study_combine_run_progress(extra.id, 1, 2, "late progress")
+            .unwrap()
+    );
+    assert_eq!(s.list_active_study_combine_runs().unwrap().len(), 1);
     let warnings = s.get_study_detail("queue").unwrap().advance_warnings;
     assert!(warnings.iter().any(|w| w.code == "active_combine_runs"));
     assert!(
         warnings
             .iter()
-            .any(|w| w.code == "no_accepted_combine_models")
+            .any(|w| w.code == "no_accepted_combo_models")
     );
     s.advance_study("queue").unwrap();
     assert_eq!(
@@ -3255,153 +2897,77 @@ fn benchmark_orders_accepted_expressions_within_unlocked_segment() {
 }
 
 #[test]
-fn combine_training_diff_and_holdout_inference() {
-    use StudyCombineExecutionOutcome::*;
-    use std::sync::atomic::AtomicBool;
-    let f = Fixture::empty();
-    let s = &f.store;
-    let mut segments = test_segments();
-    segments[0].start_date = "2024-01-11".into();
-    segments[0].end_date = Some("2024-01-17".into());
-    segments[1].start_date = "2024-01-18".into();
-    let phases = [
-        binding(PhaseKind::FactorMining, 1),
-        binding(PhaseKind::FactorCombine, 1),
-        binding(PhaseKind::HoldoutAudit, 2),
-    ];
-    let mut contract = study_input("combo", &segments, &phases);
-    contract.neutralize = "market";
-    contract.min_list_days = 0;
-    let study = s.create_study(contract).unwrap();
-    let mut market = curation_market(&f);
-    let models = f.dir.join("models");
-    let mut ids = vec![];
-    for (name, expr) in [("a", "open"), ("b", "high"), ("c", "low")] {
-        let factor = create(s, name, expr, &[]).unwrap();
-        let mut eval = report(&factor, "all-stock");
-        eval.config.start_date = "2024-01-11".parse().unwrap();
-        eval.config.end_date = "2024-01-17".parse().unwrap();
-        s.save_factor_eval(name, &eval).unwrap();
-        ids.push(status(s, name, FactorStatus::Accepted).unwrap().id);
-    }
-    let mut input = CreateStudyCombineRunInput {
-        input_factor_ids: Some(ids[..2].to_vec()),
-        combine_config: qsuite_combine::CombineConfig {
-            train_window: 4,
-            valid_window: 0,
-            label_horizon: 1,
-            retrain_every: 3,
-            ..Default::default()
-        },
+fn pooled_stores_see_concurrent_commits() {
+    use qsuite_storage::sqlite::{SqliteConfig, SqlitePool};
+    let fixture = Fixture::empty();
+    let cfg = SqliteConfig {
+        busy_timeout_ms: 0,
         ..Default::default()
     };
-    input.combine_config.lgbm.num_boost_round = 3;
-    let first = s.create_study_combine_run(None, &input).unwrap();
-    let stop = AtomicBool::new(true);
-    assert!(matches!(
-        s.execute_study_combine_run(first.id, &mut market, &models, None, Some(1), Some(&stop))
-            .unwrap(),
-        Interrupted
-    ));
-    assert_eq!(
-        s.next_pending_combine_run().unwrap().unwrap().status,
-        StudyCombineRunStatus::Running
-    );
-    let Completed(base) = s
-        .execute_study_combine_run(first.id, &mut market, &models, None, Some(1), None)
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(base.run.done_folds, base.run.total_folds);
-    assert!(base.run.done_folds > 1);
-    assert_eq!(base.log_text.lines().count(), base.run.done_folds);
-    assert_eq!(
-        base.run.result_factor_name.as_deref(),
-        Some("lgbm_1d_f2_v1")
-    );
-    let base_id = base.run.result_factor_id.unwrap();
-    let spec = s
-        .get_factor_detail("lgbm_1d_f2_v1")
-        .unwrap()
-        .lgbm_spec
+    let pool =
+        SqlitePool::open_with_init(fixture.store.path(), &cfg, 2, migrate_factor_schema).unwrap();
+    let store = FactorStore::from_pool(pool.clone());
+    let barrier = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        for index in 0..6 {
+            let writer = store.clone();
+            let reader = FactorStore::from_pool(pool.clone());
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                for round in 0..4 {
+                    let name = format!("study_{index}_{round}");
+                    let saved = seed_test_study(&writer, &name, false);
+                    assert_eq!(reader.resolve_study(Some(&name)).unwrap().id, saved.id);
+                }
+            });
+        }
+    });
+    assert_eq!(store.list_studies(&Default::default()).unwrap().total, 24);
+}
+
+#[test]
+fn study_changes_and_seed_cancellation_roll_back_together() {
+    use qsuite_storage::sqlite::SqlitePool;
+    let fixture = Fixture::empty();
+    let pool = SqlitePool::open_with_init(
+        fixture.store.path(),
+        &Default::default(),
+        1,
+        migrate_factor_schema,
+    )
+    .unwrap();
+    let store = FactorStore::from_pool(pool.clone());
+    seed_test_study(&store, "split", true);
+    let run = store
+        .create_study_seed_run(Some("split"), &Default::default())
         .unwrap();
-    assert_eq!(spec.combine_config.lgbm.num_threads, 0);
-    assert_eq!(spec.train_min_list_days, 0);
-    assert!(
-        matches!(s.create_study_combine_run(None,&input),Err(FactorStoreError::Conflict(m)) if m.contains(&format!("#{base_id}")))
-    );
-    input.base_factor_id = Some(base_id);
-    input.input_factor_ids = Some(ids[1..].to_vec());
-    input.combine_config.window_mode = qsuite_combine::WindowMode::Expanding;
-    input.combine_config.lgbm.objective = "huber".parse().unwrap();
-    let next = s.create_study_combine_run(None, &input).unwrap();
-    let diff = next.combine_diff.unwrap();
-    assert_eq!(diff.added_factors[0].id, ids[2]);
-    assert_eq!(diff.removed_factors[0].id, ids[0]);
-    assert_eq!(diff.param_changes.len(), 2);
-    assert_eq!(diff.param_changes[0].before, "滚动窗口");
-    assert_eq!(diff.param_changes[0].after, "扩展窗口");
-    assert_eq!(diff.param_changes[1].field, "lgbm.objective");
-    assert_eq!(diff.param_changes[1].after, "抗噪回归");
-    let Completed(second) = s
-        .execute_study_combine_run(next.id, &mut market, &models, None, Some(1), None)
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(
-        second.run.result_factor_name.as_deref(),
-        Some("lgbm_1d_f2_v2")
-    );
-    assert_eq!(
-        s.get_factor_detail("lgbm_1d_f2_v2")
-            .unwrap()
-            .lgbm_spec
-            .unwrap()
-            .combine_diff,
-        Some(diff)
-    );
-    for name in ["lgbm_1d_f2_v1", "lgbm_1d_f2_v2"] {
-        status(s, name, FactorStatus::Accepted).unwrap();
+    for advance in [true, false] {
+        let result = pool.write_tx(|tx| {
+            if advance {
+                FactorStore::advance_study_in(tx, "split")?;
+            } else {
+                FactorStore::update_study_in(
+                    tx,
+                    "split",
+                    UpdateStudyInput {
+                        status: Some(StudyStatus::Voided),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            let status: String = tx.query_row(
+                "SELECT status FROM study_seed_runs WHERE id=?",
+                [run.id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, StudySeedRunStatus::Cancelled.to_string());
+            Err::<(), _>(FactorStoreError::InvalidInput("abort".into()))
+        });
+        assert!(matches!(result,Err(FactorStoreError::InvalidInput(msg)) if msg=="abort"));
+        let study = store.resolve_study(Some("split")).unwrap();
+        assert_eq!(study.current_segment_seq, 1);
+        assert_eq!(study.status, StudyStatus::Active);
+        assert_eq!(store.get_study_seed_run(run.id).unwrap().status, run.status);
     }
-    assert!(
-        s.get_study_detail("combo")
-            .unwrap()
-            .advance_warnings
-            .iter()
-            .any(|w| w.code == "multiple_accepted_combine_models")
-    );
-    assert!(matches!(
-        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None),
-        Err(FactorStoreError::StudyBoundaryViolation(_))
-    ));
-    s.advance_study("combo").unwrap();
-    let path = models.join(&spec.model_artifacts[0].model_path);
-    let original = std::fs::read(&path).unwrap();
-    std::fs::write(&path, "corrupt").unwrap();
-    assert!(
-        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
-            .unwrap_err()
-            .to_string()
-            .contains("SHA-256")
-    );
-    std::fs::write(path, original).unwrap();
-    assert_eq!(
-        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        s.get_factor_detail("lgbm_1d_f2_v1")
-            .unwrap()
-            .segment_evals
-            .len(),
-        2
-    );
 }

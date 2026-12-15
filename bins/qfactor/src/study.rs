@@ -2,6 +2,7 @@ use super::{Failure, report};
 use clap::{Args, Subcommand};
 use qsuite_core::SecurityId;
 use qsuite_factor_store::*;
+use qsuite_research::FactorResearchExt;
 use report::Align::{Left, Right};
 use rusqlite::{Connection, OpenFlags};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -290,6 +291,7 @@ pub(super) fn execute(
                 auto_curate: !args.no_curate,
                 auto_flip_sign: !args.no_auto_flip,
                 compute_threads,
+                ..Default::default()
             };
             let mut data = qsuite_data_engine::DataEngine::new(market());
             let result =

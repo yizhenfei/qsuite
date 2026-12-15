@@ -1,11 +1,12 @@
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use qsuite_backtest_store::BacktestStore;
 use qsuite_factor_store::{CreateMiningRunInput, FactorStore};
+use qsuite_factor_types::mining::MineConfig;
 use qsuite_jobs::{
     CostPolicy, JOBS_MIGRATIONS, Job, JobManager, JobStatus, JobsConfig, JobsError,
     PricingSourceInput, Store, SubmitMiningJobRequest, maintain_job_logs,
 };
-use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
+use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{ModelPriceSchedule, default_deepseek_schedules};
 use qsuite_storage::{StorageSettings, config, sqlite};
 use rusqlite::{Connection, params};
@@ -13,7 +14,7 @@ use rust_decimal::Decimal;
 use std::{
     fs::{self, File, FileTimes},
     io::{Read, Write},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::symlink,
     path::Path,
     sync::Barrier,
     time::{Duration, SystemTime},
@@ -29,50 +30,45 @@ const CONFIG: &str = "[llm]\nmodel = 'other-model'\napi_key = 'inline-test-secre
 const CLI_KEY: &str = "cli-test-secret";
 const JOB_TIMEOUT: Duration = Duration::from_secs(15);
 
-const SCRIPT: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time
-from pathlib import Path
-os.chdir(Path(__file__).parent)
-def emit(event, **data):
-    print(json.dumps(dict(event=event, task_id=task, **data)), flush=True)
-def log(line):
-    emit("task_log", line=line)
-def start_run(run):
-    global run_id
-    run_id=run
-    emit("task_progress",progress=dict(event="run_started",run_id=run,model="deepseek-flash"))
-def round(n,accepted,tokens,date="2026-12-12T07:00:00Z"):
-    emit("task_progress",progress=dict(event="round_completed",run_id=run_id,round_no=n,
-        timestamp=date,generated=2,accepted=accepted,quality_failed=1,input_cache_hit_tokens=0,
-        input_cache_miss_tokens=0,output_tokens=tokens,timing={"total_ms":10}))
-def finish(code=0,interrupted=False):
-    emit("task_finished",exit_code=code,interrupted=interrupted,stop_reason=None,error=None)
-print(json.dumps(dict(event="worker_ready", pid=os.getpid(), compute_threads=1)),flush=True)
-for line in sys.stdin:
-    cmd=json.loads(line)
-    if cmd["cmd"]=="drain":
-        break
-    task=cmd["task_id"]
-    if cmd["cmd"]=="cancel_task":
-        if not ignore:
-            log("graceful cancel")
-            log("stdout-final")
-            finish(interrupted=True)
-        continue
-    assert cmd["cmd"]=="start_mining_wave"
-    ignore=False
-    resume=cmd["resume_run_id"]
-"#;
-
-fn fixture(script: &str) -> (TempDir, JobsConfig) {
+use qsuite_jobs::config::WaveContext;
+use std::sync::atomic::Ordering;
+struct Wave<'a> {
+    ctx: WaveContext<'a>,
+    dir: &'a Path,
+    run: i64,
+}
+impl Wave<'_> {
+    fn log(&self, line: &str) {
+        (self.ctx.log)(line.to_owned())
+    }
+    fn start(&mut self, id: i64) {
+        self.run = id;
+        (self.ctx.progress)(
+            serde_json::json!({"event":"run_started","run_id":id,"model":self.ctx.model}),
+        );
+    }
+    fn round(&self, n: u64, accepted: u64, tokens: u64) {
+        self.at(n, accepted, tokens, "2026-12-12T07:00:00Z")
+    }
+    fn at(&self, n: u64, accepted: u64, tokens: u64, date: &str) {
+        (self.ctx.progress)(
+            serde_json::json!({"event":"round_completed","run_id":self.run,"round_no":n,"timestamp":date,"generated":2,"accepted":accepted,"quality_failed":1,"input_cache_hit_tokens":0,"input_cache_miss_tokens":0,"output_tokens":tokens,"timing":{"total_ms":10}}),
+        )
+    }
+    fn wait(&self, ready: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !ready()
+            && !self.ctx.stop.load(Ordering::Acquire)
+            && !self.ctx.drain.load(Ordering::Acquire)
+        {
+            assert!(start.elapsed() < JOB_TIMEOUT);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+fn fixture(run: fn(&mut Wave<'_>) -> i32) -> (TempDir, JobsConfig) {
     let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("qworker");
-    fs::write(
-        &binary,
-        format!("{SCRIPT}\n    {}\n", script.trim().replace('\n', "\n    ")),
-    )
-    .unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let base = dir.path().to_owned();
     let path = dir.path().join("qsuited.toml");
     fs::write(
         &path,
@@ -81,7 +77,19 @@ fn fixture(script: &str) -> (TempDir, JobsConfig) {
     .unwrap();
     let layout = config::resolve(Some(path)).unwrap();
     let config = JobsConfig {
-        qworker_bin: binary,
+        wave_hook: Some(std::sync::Arc::new(move |ctx| {
+            let mut wave = Wave {
+                ctx,
+                dir: &base,
+                run: 0,
+            };
+            let code = run(&mut wave);
+            if wave.ctx.stop.load(Ordering::Acquire) {
+                wave.log("graceful cancel");
+                wave.log("stdout-final");
+            }
+            code
+        })),
         cancel_grace_secs: 1,
 
         ..JobsConfig::new(layout)
@@ -156,7 +164,7 @@ async fn terminal(manager: &JobManager, id: i64) -> Job {
 
 #[test]
 fn mining_defaults_survive_restart_and_apply_to_file_submissions() {
-    let (dir, config) = fixture("finish(1)");
+    let (dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config.clone()).unwrap();
     let mut settings = manager.store().mining_defaults().unwrap();
     settings.config_toml = "[llm]\nbatch_size = 11\n[eval]\nstart_date = '2022-01-01'\n[window_probe]\ngrid = [7, 15, 30]".into();
@@ -176,10 +184,8 @@ fn mining_defaults_survive_restart_and_apply_to_file_submissions() {
             ..mining_request(3600, None)
         })
         .unwrap();
-    let cfg = qsuite_llm::MineConfig::deserialize_toml(
-        &fs::read_to_string(job.config_toml_path).unwrap(),
-    )
-    .unwrap();
+    let cfg =
+        MineConfig::deserialize_toml(&fs::read_to_string(job.config_toml_path).unwrap()).unwrap();
     assert_eq!(cfg.llm.batch_size, 11);
     assert_eq!(cfg.eval.start_date, "2022-01-01");
     assert_eq!(cfg.eval.end_date, None);
@@ -189,7 +195,7 @@ fn mining_defaults_survive_restart_and_apply_to_file_submissions() {
 
 #[test]
 fn model_defaults_are_snapshotted_and_task_overrides_win() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();
     let mut model = store.get_model(1).unwrap().input;
@@ -238,7 +244,7 @@ fn model_defaults_are_snapshotted_and_task_overrides_win() {
 
 #[test]
 fn model_validation_and_provider_group_order() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();
     let mut provider = store.get_provider("kimi").unwrap().input;
@@ -276,7 +282,7 @@ fn model_validation_and_provider_group_order() {
 
 #[test]
 fn submissions_persist_optional_reasoning_effort() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();
     let mut model = store.get_model(1).unwrap().input;
@@ -302,7 +308,7 @@ fn submissions_persist_optional_reasoning_effort() {
 
 #[test]
 fn startup_backfills_missing_reasoning_effort_from_snapshots() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config.clone()).unwrap();
     let job = submit(&manager, 3600, None);
     assert_eq!(job.reasoning_effort, None);
@@ -321,7 +327,7 @@ fn startup_backfills_missing_reasoning_effort_from_snapshots() {
 
 #[test]
 fn file_submissions_keep_an_independent_config_snapshot() {
-    let (dir, config) = fixture("finish(1)");
+    let (dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let source = dir.path().join("source.toml");
     fs::write(&source, CONFIG).unwrap();
@@ -348,7 +354,7 @@ fn file_submissions_keep_an_independent_config_snapshot() {
 
 #[test]
 fn submission_reuses_job_id_with_an_orphan_snapshot() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let job_dir = manager.layout().job_dir(1);
     let snapshot_path = manager.layout().job_config_path(1);
@@ -368,7 +374,7 @@ fn submission_reuses_job_id_with_an_orphan_snapshot() {
 
 #[test]
 fn failed_submission_commit_removes_its_job_directory() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let db = Connection::open(manager.layout().db_path()).unwrap();
     db.execute_batch(
@@ -405,7 +411,7 @@ fn failed_submission_commit_removes_its_job_directory() {
 
 #[test]
 fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let path = config.layout.db_path();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut db = Connection::open(&path).unwrap();
@@ -464,7 +470,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
 
     for (jobs_first, backtest_first) in [(true, false), (true, true), (false, false), (false, true)]
     {
-        let (_dir, config) = fixture("finish(1)");
+        let (_dir, config) = fixture(|_| 1);
         let db_path = config.layout.db_path();
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
         let backtests = backtest_first.then(|| BacktestStore::open(&db_path).unwrap());
@@ -514,6 +520,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 9, "seed_codex_provider"),
                 ("jobs", 10, "llm_defaults"),
                 ("jobs", 11, "job_study_binding"),
+                ("jobs", 12, "background_tasks"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -568,13 +575,19 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
 
 #[tokio::test]
 async fn active_job_rolls_stdout_and_stderr_into_one_offset_stream() {
-    let (_dir, mut config) = fixture(
-        r#"log("stdout-unique-marker")
-log("多字节输出")
-log("stdout-line-that-is-longer-than-the-roll-limit")
-log("stderr-unique-marker")
-start_run(101)"#,
-    );
+    let (_dir, mut config) = fixture(|w| {
+        for line in [
+            "stdout-unique-marker",
+            "多字节输出",
+            "stdout-line-that-is-longer-than-the-roll-limit",
+            "stderr-unique-marker",
+        ] {
+            w.log(line)
+        }
+        w.start(101);
+        w.wait(|| false);
+        0
+    });
     config.storage.job_log_max_bytes = 31;
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 3600, None);
@@ -638,7 +651,7 @@ start_run(101)"#,
 
 #[tokio::test]
 async fn terminal_log_maintenance_retains_before_compression_and_serializes_callers() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config.clone()).unwrap();
     let old = submit(&manager, 3600, None);
     let broken = submit(&manager, 3600, None);
@@ -764,7 +777,7 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
 
 #[test]
 fn storage_alert_migration_preserves_pricing_and_deduplicates_pending_alerts() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     config.layout.ensure_dirs().unwrap();
     let mut db = Connection::open(config.layout.db_path()).unwrap();
     sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..1]).unwrap();
@@ -853,7 +866,7 @@ fn storage_alert_migration_preserves_pricing_and_deduplicates_pending_alerts() {
 
 #[tokio::test]
 async fn pricing_parser_setting_persists_without_credentials() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config.clone()).unwrap();
     manager
         .store()
@@ -882,26 +895,27 @@ async fn pricing_parser_setting_persists_without_credentials() {
 }
 
 #[tokio::test]
-async fn mining_job_requires_a_configuration_file_to_launch_qworker() {
-    let (dir, mut config) = fixture("Path('child-ran').touch()");
+async fn mining_job_uses_inline_credentials_without_daemon_config() {
+    let (_dir, mut config) = fixture(|w| {
+        assert_eq!(w.ctx.api_key, "inline-test-secret");
+        w.start(10);
+        w.round(1, 1, 400000);
+        0
+    });
     config.layout.config_path = None;
     let manager = JobManager::new(config).unwrap();
-    let job = submit(&manager, 3600, None);
+    let job = submit(&manager, 3600, Some(1));
     let (stop, worker) = scheduler(&manager);
-    let job = terminal(&manager, job.id).await;
-    stop_scheduler(stop, worker).await;
-
-    assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(
-        job.error_message.as_deref(),
-        Some("a QSuite configuration file is required to launch qworker")
+        terminal(&manager, job.id).await.status,
+        JobStatus::Completed
     );
-    assert!(!dir.path().join("child-ran").exists());
+    stop_scheduler(stop, worker).await;
 }
 
 #[test]
 fn zero_output_token_limit_is_invalid_on_submit_and_update() {
-    let (_dir, config) = fixture("");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let mut request = mining_request(3600, None);
     request.cost_policy.max_total_output_tokens = Some(0);
@@ -919,7 +933,12 @@ fn zero_output_token_limit_is_invalid_on_submit_and_update() {
 
 #[tokio::test]
 async fn output_token_limit_stops_at_the_cumulative_threshold() {
-    let (_dir, config) = fixture("start_run(41)\nround(1,1,200)\nround(2,1,300)");
+    let (_dir, config) = fixture(|w| {
+        w.start(41);
+        w.round(1, 1, 200);
+        w.round(2, 1, 300);
+        0
+    });
     let manager = JobManager::new(config).unwrap();
     let mut request = mining_request(3600, None);
     request.cost_policy.max_total_output_tokens = Some(500);
@@ -939,14 +958,15 @@ async fn output_token_limit_stops_at_the_cumulative_threshold() {
 
 #[tokio::test]
 async fn output_token_limit_can_be_cleared_and_restored_while_running() {
-    let (dir, config) = fixture(
-        r#"start_run(41)
-round(1,1,100)
-for n in [2,3]:
-    while not Path(str(n)).exists():
-        time.sleep(0.02)
-    round(n,1,100)"#,
-    );
+    let (dir, config) = fixture(|w| {
+        w.start(41);
+        w.round(1, 1, 100);
+        for n in [2, 3] {
+            w.wait(|| w.dir.join(n.to_string()).exists());
+            w.round(n, 1, 100);
+        }
+        0
+    });
     let manager = JobManager::new(config).unwrap();
     let mut request = mining_request(3600, None);
     request.cost_policy.max_total_output_tokens = Some(150);
@@ -975,7 +995,12 @@ for n in [2,3]:
 
 #[tokio::test]
 async fn unlimited_output_tokens_leave_the_cost_breaker_active() {
-    let (_dir, config) = fixture("start_run(41)\nround(1,1,1000000000)\nround(2,1,1000000000)");
+    let (_dir, config) = fixture(|w| {
+        w.start(41);
+        w.round(1, 1, 1000000000);
+        w.round(2, 1, 1000000000);
+        0
+    });
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 3600, Some(6000));
     assert_eq!(job.cost_policy.max_total_output_tokens, None);
@@ -988,25 +1013,23 @@ async fn unlimited_output_tokens_leave_the_cost_breaker_active() {
 
 #[tokio::test]
 async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
-    let (_dir, config) = fixture(
-        r#"assert sys.argv[1:]==["--config",str(Path(sys.argv[0]).parent/"qsuited.toml")]
-settings=Path(sys.argv[2]).read_text()
-assert "market_dir = 'shared'" in settings and "market_read_only = true" in settings
-assert Path("home/db/qsuite.db").is_file()
-assert cmd["model"]=="deepseek-flash" and resume is None
-log("key: "+cmd["api_key"])
-log("other-secret-4567")
-log(Path(cmd["mine_config"]).read_text())
-if not Path("wave").exists():
-    Path("wave").touch()
-    start_run(41)
-    round(1,1,100000)
-    round(2,1,100000)
-    finish()
-else:
-    start_run(42)
-    round(1,1,100000)"#,
-    );
+    let (_dir, config) = fixture(|w| {
+        assert_eq!(w.ctx.model, "deepseek-flash");
+        assert!(w.ctx.job.current_run_id.is_none());
+        assert!(w.dir.join("home/db/qsuite.db").is_file());
+        w.log(&format!("key: {}", w.ctx.api_key));
+        w.log("other-secret-4567");
+        w.log(&fs::read_to_string(&w.ctx.job.config_toml_path).unwrap());
+        if w.ctx.job.waves_completed == 0 {
+            w.start(41);
+            w.round(1, 1, 100000);
+            w.round(2, 1, 100000)
+        } else {
+            w.start(42);
+            w.round(1, 1, 100000)
+        }
+        0
+    });
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 3600, Some(1));
     let (stop, worker) = scheduler(&manager);
@@ -1044,11 +1067,14 @@ else:
     stop_scheduler(stop, worker).await;
 }
 
-const ZERO_ACCEPTED_ROUNDS: &str = r#"start_run(52)
-round(1,0,10)
-time.sleep(1.2)
-round(2,0,10)
-round(3,0,300000)"#;
+fn zero_accepted(w: &mut Wave<'_>) -> i32 {
+    w.start(52);
+    w.round(1, 0, 10);
+    std::thread::sleep(Duration::from_millis(1200));
+    w.round(2, 0, 10);
+    w.round(3, 0, 300000);
+    0
+}
 
 async fn assert_continues_without_marginal_limit(manager: &JobManager, id: i64) {
     let saved = manager.store().get_job(id).unwrap();
@@ -1064,7 +1090,7 @@ async fn assert_continues_without_marginal_limit(manager: &JobManager, id: i64) 
 
 #[tokio::test]
 async fn submit_without_marginal_limit_continues_past_warmup() {
-    let (_dir, config) = fixture(ZERO_ACCEPTED_ROUNDS);
+    let (_dir, config) = fixture(zero_accepted);
     let manager = JobManager::new(config).unwrap();
     let mut request = mining_request(1, Some(1));
     request.cost_policy.max_cost_per_factor = None;
@@ -1074,7 +1100,7 @@ async fn submit_without_marginal_limit_continues_past_warmup() {
 
 #[tokio::test]
 async fn clearing_queued_job_marginal_limit_disables_breaker() {
-    let (_dir, config) = fixture(ZERO_ACCEPTED_ROUNDS);
+    let (_dir, config) = fixture(zero_accepted);
     let manager = JobManager::new(config).unwrap();
     let job = submit(&manager, 1, Some(1));
     assert_eq!(job.cost_policy.max_cost_per_factor, Some(Decimal::ONE));
@@ -1086,12 +1112,13 @@ async fn clearing_queued_job_marginal_limit_disables_breaker() {
 
 #[tokio::test]
 async fn marginal_window_excludes_early_factors_and_stops_after_warmup() {
-    let (_dir, config) = fixture(
-        r#"start_run(51)
-round(1,1,0)
-time.sleep(1.2)
-round(2,0,10)"#,
-    );
+    let (_dir, config) = fixture(|w| {
+        w.start(51);
+        w.round(1, 1, 0);
+        std::thread::sleep(Duration::from_millis(1200));
+        w.round(2, 0, 10);
+        0
+    });
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
     let job = terminal(&manager, submit(&manager, 1, None).id).await;
@@ -1107,7 +1134,7 @@ round(2,0,10)"#,
 
 #[tokio::test]
 async fn deterministic_exit_fails_without_retry() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
     let job = terminal(&manager, submit(&manager, 3600, None).id).await;
@@ -1119,18 +1146,16 @@ async fn deterministic_exit_fails_without_retry() {
 
 #[tokio::test]
 async fn transient_error_resumes_and_backoff_does_not_consume_active_time() {
-    let (_dir, mut config) = fixture(
-        r#"if not Path("retry").exists():
-    Path("retry").touch()
-    start_run(61)
-    round(1,1,100000)
-    finish(3)
-else:
-    assert resume==61
-    start_run(61)
-    round(1,1,100000)
-    round(2,1,200000)"#,
-    );
+    let (_dir, mut config) = fixture(|w| {
+        w.start(61);
+        w.round(1, 1, 100000);
+        if w.ctx.job.current_run_id.is_none() {
+            return 3;
+        }
+        assert_eq!(w.ctx.job.current_run_id, Some(61));
+        w.round(2, 1, 200000);
+        0
+    });
     config.retry_backoff_secs = vec![2];
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
@@ -1160,7 +1185,7 @@ else:
 
 #[tokio::test]
 async fn cancellation_interrupts_a_long_backoff() {
-    let (_dir, mut config) = fixture("finish(3)");
+    let (_dir, mut config) = fixture(|_| 3);
     config.retry_backoff_secs = vec![600];
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
@@ -1176,16 +1201,15 @@ async fn cancellation_interrupts_a_long_backoff() {
 
 #[tokio::test]
 async fn manual_retry_interrupts_a_long_backoff_and_resets_failures() {
-    let (_dir, mut config) = fixture(
-        r#"if not Path("retry").exists():
-    Path("retry").touch()
-    start_run(62)
-    finish(3)
-else:
-    assert resume==62
-    start_run(62)
-    round(1,1,300000)"#,
-    );
+    let (_dir, mut config) = fixture(|w| {
+        w.start(62);
+        if w.ctx.job.current_run_id.is_none() {
+            return 3;
+        }
+        assert_eq!(w.ctx.job.current_run_id, Some(62));
+        w.round(1, 1, 300000);
+        0
+    });
     config.retry_backoff_secs = vec![600];
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
@@ -1215,12 +1239,16 @@ else:
 
 #[tokio::test]
 async fn restart_requeues_and_resumes_running_job() {
-    let (_dir, config) = fixture(
-        r#"start_run(99)
-if resume is not None:
-    assert resume==99
-    round(1,1,400000)"#,
-    );
+    let (_dir, config) = fixture(|w| {
+        w.start(99);
+        if w.ctx.job.current_run_id.is_none() {
+            w.wait(|| false)
+        } else {
+            assert_eq!(w.ctx.job.current_run_id, Some(99));
+            w.round(1, 1, 400000)
+        }
+        0
+    });
     let manager = JobManager::new(config.clone()).unwrap();
     let (stop, worker) = scheduler(&manager);
     let id = submit(&manager, 3600, Some(1)).id;
@@ -1248,8 +1276,12 @@ if resume is not None:
 }
 
 #[tokio::test]
-async fn cancellation_falls_back_to_kill_when_cancel_is_ignored() {
-    let (_dir, mut config) = fixture("ignore=True\nstart_run(80)");
+async fn cancellation_with_zero_grace_stops_wave() {
+    let (_dir, mut config) = fixture(|w| {
+        w.start(80);
+        w.wait(|| false);
+        0
+    });
     config.cancel_grace_secs = 0;
     let manager = JobManager::new(config).unwrap();
     let (stop, worker) = scheduler(&manager);
@@ -1281,7 +1313,7 @@ impl LlmProvider for MockProvider<'_> {
 
 #[test]
 fn pricing_checks_verify_supersede_approve_and_reject() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();
     let sources = store.list_sources().unwrap();
@@ -1339,7 +1371,7 @@ fn pricing_checks_verify_supersede_approve_and_reject() {
 
 #[test]
 fn approval_rolls_back_when_a_later_model_conflicts_and_seeding_is_one_time() {
-    let (_dir, config) = fixture("finish(1)");
+    let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config.clone()).unwrap();
     let store = manager.store();
     let source = store
@@ -1397,13 +1429,13 @@ async fn each_round_uses_current_pricing_and_the_local_cn_calendar() {
     use qsuite_core::{CALENDAR_START_DATE, TradingCalendar};
     use qsuite_store::DataStore;
 
-    let (dir, config) = fixture(
-        r#"start_run(100)
-round(1,1,1000000,"2026-12-07T06:00:00Z")
-while not Path("proceed").exists():
-    time.sleep(0.02)
-round(2,1,1000000,"2026-12-08T06:00:00Z")"#,
-    );
+    let (dir, config) = fixture(|w| {
+        w.start(100);
+        w.at(1, 1, 1000000, "2026-12-07T06:00:00Z");
+        w.wait(|| w.dir.join("proceed").exists());
+        w.at(2, 1, 1000000, "2026-12-08T06:00:00Z");
+        0
+    });
     let data = DataStore::new(config.layout.market_dir());
     let manager = JobManager::new(config).unwrap();
     data.publish_trading_calendar(
@@ -1439,12 +1471,14 @@ round(2,1,1000000,"2026-12-08T06:00:00Z")"#,
 
 #[tokio::test]
 async fn provider_scoped_sync_and_wave_use_model_capabilities_and_rotated_key() {
-    let (dir, config) = fixture(
-        r#"assert not cmd["supports_temperature"] and not cmd["supports_json_object"]
-assert cmd["endpoint"]=="https://other.test/v1" and cmd["api_key"]=="rotated-key"
-start_run(50)
-round(1,1,1000000)"#,
-    );
+    let (dir, config) = fixture(|w| {
+        assert!(!w.ctx.supports_temperature && !w.ctx.supports_json_object);
+        assert_eq!(w.ctx.endpoint, "https://other.test/v1");
+        assert_eq!(w.ctx.api_key, "rotated-key");
+        w.start(50);
+        w.round(1, 1, 1000000);
+        0
+    });
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();
     let mut provider = store.get_provider("deepseek").unwrap().input;
@@ -1558,21 +1592,24 @@ fn v4_to_v5_preserves_round_metrics_and_indexes() {
 
 #[tokio::test]
 async fn codex_jobs_serialize_without_blocking_openai_jobs() {
-    let (dir, mut config) = fixture(
-        r#"if cmd["protocol"]=="codex_cli":
-    assert cmd["api_key"]=="" and cmd["endpoint"]=="codex"
-else:
-    assert cmd["protocol"]=="openai_compat" and cmd["api_key"]=="cli-test-secret"
-start_run(cmd["job_id"])
-if cmd["protocol"]=="codex_cli":
-    codex_task=(task,run_id)
-Path(cmd["protocol"]).touch()
-if Path("codex_cli").exists() and Path("openai_compat").exists() and not Path("release").exists():
-    while not Path("release").exists():
-        time.sleep(0.01)
-    task,run_id=codex_task
-    round(1,1,1000000)"#,
-    );
+    let (dir, mut config) = fixture(|w| {
+        let codex = w.ctx.protocol == "codex_cli";
+        if codex {
+            assert_eq!(w.ctx.api_key, "");
+            assert_eq!(w.ctx.endpoint, "codex")
+        } else {
+            assert_eq!(w.ctx.protocol, "openai_compat");
+            assert_eq!(w.ctx.api_key, CLI_KEY)
+        }
+        w.start(w.ctx.job.id);
+        if codex && !w.dir.join("release").exists() {
+            w.wait(|| w.dir.join("release").exists());
+            w.round(1, 1, 1000000)
+        } else {
+            w.wait(|| false)
+        }
+        0
+    });
     config.max_concurrent_jobs = 3;
     let manager = JobManager::new(config).unwrap();
     let mut model = manager.store().get_model(1).unwrap().input;
@@ -1613,47 +1650,31 @@ if Path("codex_cli").exists() and Path("openai_compat").exists() and not Path("r
     stop_scheduler(stop, task).await;
 }
 
+#[path = "common/market.rs"]
+mod market;
+
+async fn wait_combine(
+    store: &FactorStore,
+    id: i64,
+    condition: impl Fn(&qsuite_factor_store::StudyCombineRunRecord) -> bool,
+) {
+    timeout(JOB_TIMEOUT, async {
+        loop {
+            if condition(&store.get_study_combine_run(id).unwrap().run) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backoff() {
     use qsuite_factor_store::*;
-    use tokio::net::UnixListener;
-    let (dir, cfg) = fixture("");
-    let signal = UnixListener::bind(dir.path().join("signal")).unwrap();
-    fs::write(&cfg.qworker_bin, r#"#!/usr/bin/env python3
-import json, os, socket, sys
-from pathlib import Path
-os.chdir(Path(__file__).parent)
-def signal():
-    with socket.socket(socket.AF_UNIX) as sock:
-        sock.connect("signal")
-def finish(code, **fields):
-    print(json.dumps(dict(event="task_finished", task_id=task, exit_code=code, interrupted=False, **fields)), flush=True)
-for line in sys.stdin:
-    cmd = json.loads(line)
-    kind = cmd["cmd"]
-    if kind == "drain":
-        break
-    task = cmd["task_id"]
-    with open("attempts", "a") as out:
-        print(kind, cmd.get("run_id", "-"), file=out)
-    if kind == "cancel_task":
-        assert task == active
-        finish(0)
-    elif kind == "run_study_segment_lgbm_eval":
-        assert cmd["segment_seq"] == 1
-        finish(1, error="evaluation failed")
-    elif cmd["run_id"] == 3:
-        active = task
-        signal()
-    elif cmd["run_id"] == 1 and not Path("crash").exists():
-        Path("crash").touch()
-        sys.exit(3)
-    elif cmd["run_id"] == 1:
-        finish(1, error="insufficient history", error_kind="internal")
-        signal()
-    else:
-        finish(1, error="reserved name", error_kind="conflict")
-"#).unwrap();
+    let (_dir, cfg) = fixture(|_| panic!("unexpected wave"));
+    market::fixture(&cfg.layout.market_dir(), 40);
     let store = FactorStore::new(cfg.layout.db_path());
     let study = store
         .create_study(CreateStudyInput {
@@ -1667,7 +1688,7 @@ for line in sys.stdin:
             set_default: true,
             segments: &[StudySegmentInput {
                 name: "training".into(),
-                start_date: "2024-01-01".into(),
+                start_date: "2024-01-11".into(),
                 end_date: None,
             }],
             phases: &[
@@ -1704,12 +1725,31 @@ for line in sys.stdin:
     for id in 1..=3 {
         let mut input = CreateStudyCombineRunInput::default();
         input.combine_config.label_horizon = id;
+        if id == 3 {
+            input.combine_config.train_window = 4;
+            input.combine_config.valid_window = 0;
+            input.combine_config.lgbm.min_data_in_leaf = 1;
+            input.combine_config.lgbm.num_boost_round = 1_000_000;
+            input.combine_config.lgbm.learning_rate = 0.000001;
+            input.combine_config.lgbm.num_threads = 1;
+        }
         let run = store.create_study_combine_run(None, &input).unwrap();
         assert_eq!(run.id, id as i64);
     }
     store
-        .record_combine_run_failure(3, "previous crash", false)
+        .record_study_combine_run_failure(3, "previous crash", false)
         .unwrap();
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "
+        CREATE TABLE attempts(run_id INTEGER NOT NULL);
+        CREATE TRIGGER track_attempt AFTER UPDATE OF started_at ON study_combine_runs
+        BEGIN INSERT INTO attempts VALUES(NEW.id); END;
+        CREATE TRIGGER fail_once BEFORE UPDATE OF started_at ON study_combine_runs
+        WHEN NEW.id=1 AND OLD.consecutive_failures=0
+        BEGIN SELECT RAISE(ABORT,'transient write failure'); END;",
+    )
+    .unwrap();
     seed_study(&store, "other");
     let manager = JobManager::new(cfg).unwrap();
     assert!(matches!(
@@ -1717,20 +1757,28 @@ for line in sys.stdin:
         Err(JobsError::NotFound("study combine run"))
     ));
     let (stop, task) = scheduler(&manager);
-    timeout(JOB_TIMEOUT, signal.accept())
-        .await
-        .unwrap()
-        .unwrap();
-    manager.enqueue_post_advance_lgbm_eval(study.id, 1);
+    wait_combine(&store, 3, |r| r.started_at.is_some()).await;
+    assert_eq!(
+        store.get_study_combine_run(1).unwrap().run.status,
+        StudyCombineRunStatus::Queued
+    );
+    manager.enqueue_post_advance_lgbm_eval(study.id, 1).unwrap();
     let cancelled = manager
         .cancel_study_combine_run("fifo".into(), 3)
         .await
         .unwrap();
     assert_eq!(cancelled.status, StudyCombineRunStatus::Cancelled);
-    timeout(JOB_TIMEOUT, signal.accept())
-        .await
-        .unwrap()
-        .unwrap();
+    wait_combine(&store, 2, |r| r.status == StudyCombineRunStatus::Failed).await;
+    let first = store.get_study_combine_run(1).unwrap().run;
+    assert_eq!(first.status, StudyCombineRunStatus::Running);
+    assert_eq!(first.consecutive_failures, 1);
+    assert!(
+        first
+            .error_message
+            .unwrap()
+            .contains("transient write failure")
+    );
+    wait_combine(&store, 1, |r| r.status == StudyCombineRunStatus::Failed).await;
     let mut input = CreateStudyCombineRunInput::default();
     input.combine_config.label_horizon = 4;
     let failed = timeout(
@@ -1746,21 +1794,25 @@ for line in sys.stdin:
     let first = store.get_study_combine_run(1).unwrap();
     assert_eq!(first.run.status, StudyCombineRunStatus::Failed);
     assert_eq!(first.run.consecutive_failures, 2);
+    assert!(first.log_text.contains("transient write failure"));
     assert!(
         first
-            .log_text
-            .contains("qworker exited before task_finished")
-    );
-    assert_eq!(
-        first.run.error_message.as_deref(),
-        Some("insufficient history")
+            .run
+            .error_message
+            .unwrap()
+            .contains("insufficient history")
     );
     let second = store.get_study_combine_run(2).unwrap();
     assert_eq!(second.run.consecutive_failures, 1);
-    assert_eq!(second.log_text, "reserved name\n");
+    assert!(second.log_text.contains("insufficient history"));
     assert_eq!(
-        fs::read_to_string(dir.path().join("attempts")).unwrap(),
-        "run_study_combine 3\ncancel_task -\nrun_study_segment_lgbm_eval -\nrun_study_combine 1\nrun_study_combine 2\nrun_study_combine 1\nrun_study_combine 4\n"
+        db.query_row(
+            "SELECT group_concat(run_id ORDER BY rowid) FROM attempts",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "3,2,1,4"
     );
 }
 
@@ -1791,7 +1843,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 
 #[test]
 fn study_jobs_snapshot_filter_and_cancel() {
-    let (_dir, cfg) = fixture("finish(1)");
+    let (_dir, cfg) = fixture(|_| 1);
     let manager = JobManager::new(cfg).unwrap();
     let store = FactorStore::new(manager.layout().db_path());
     let a = seed_study(&store, "a");
@@ -1854,132 +1906,229 @@ fn study_jobs_snapshot_filter_and_cancel() {
     assert!(store.resolve_study(None).is_err());
 }
 
-#[tokio::test]
-async fn scheduler_resumes_running_seed_on_startup_then_recovers_from_drain_and_crash() {
-    use qsuite_factor_store::StudySeedRunStatus;
-    let (dir, cfg) = fixture("");
-    let script = r#"#!/usr/bin/env python3
-import json, os, sqlite3, sys
-from pathlib import Path
-os.chdir(Path(__file__).parent)
-for line in sys.stdin:
-    command = json.loads(line)
-    if command["cmd"] == "drain":
-        break
-    assert command["cmd"] == "run_study_seed"
-    task = command["task_id"]
-    run = command["run_id"]
-    with sqlite3.connect("home/db/qsuite.db") as db:
-        resume,failures = db.execute("SELECT resume_count,consecutive_failures FROM study_seed_runs WHERE id=? AND status='running'",(run,)).fetchone()
-        with open("attempts","a") as log:
-            print(run,resume,failures,file=log)
-        if resume == 1:
-            print(json.dumps(dict(event="task_finished",task_id=task,exit_code=0,interrupted=True,stop_reason="drain_requested")),flush=True)
-            break
-        if resume == 2:
-            sys.exit(3)
-        db.execute("UPDATE study_seed_runs SET status='completed',phase='completed',consecutive_failures=0 WHERE id=?",(run,))
-    print(json.dumps(dict(event="task_finished",task_id=task,exit_code=0,interrupted=False)),flush=True)
-"#;
-    fs::write(&cfg.qworker_bin, script).unwrap();
+use qsuite_factor_store::{StudySeedRunRecord, StudySeedRunStatus};
+use qsuite_worker_proto::{
+    ws::{WebSocket, WsMessage},
+    *,
+};
+use tokio::net::TcpStream;
+
+fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
+    let (dir, mut cfg) = fixture(|_| panic!("unexpected mining wave"));
+    cfg.max_concurrent_jobs = 0;
+    cfg.worker_server = Some(config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        heartbeat_interval_secs: 1,
+        heartbeat_timeout_secs: 8,
+    });
     let store = FactorStore::new(cfg.layout.db_path());
-    seed_study(&store, "resume");
+    seed_study(&store, "seed");
     let run = store
-        .create_study_seed_run(Some("resume"), &Default::default())
+        .create_study_seed_run(Some("seed"), &Default::default())
         .unwrap();
-    let first = store.mark_study_seed_run_running(run.id, false).unwrap();
-    let manager = JobManager::new(cfg).unwrap();
-    let (stop, task) = scheduler(&manager);
-    let completed = timeout(JOB_TIMEOUT, async {
+    store.mark_study_seed_run_running(run.id, false).unwrap();
+    (dir, JobManager::new(cfg).unwrap(), store, run.id)
+}
+
+async fn seed_worker(manager: &JobManager) -> WebSocket<TcpStream> {
+    let addr = timeout(JOB_TIMEOUT, async {
         loop {
-            let current = store.get_study_seed_run(run.id).unwrap();
-            if current.status == StudySeedRunStatus::Completed {
-                break current;
+            if let Some(addr) = manager.cluster_status().worker_server_addr {
+                break addr;
             }
-            sleep(Duration::from_millis(25)).await;
+            sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
+    let mut ws = WebSocket::client_with_headers(
+        TcpStream::connect(addr).await.unwrap(),
+        &addr.to_string(),
+        "/internal/v1/ws",
+        &[
+            ("Authorization", "Bearer secret"),
+            ("X-QSuite-Build-Id", QSUITE_BUILD_ID),
+        ],
+    )
+    .await
+    .unwrap();
+    let hello = WorkerHello {
+        name: "seed-worker".into(),
+        kind: WorkerKind::Remote,
+        build_id: QSUITE_BUILD_ID.into(),
+        protocol_version: PROTOCOL_VERSION,
+        pid: 1,
+        cpu_cores: 2,
+        compute_threads: 2,
+        total_memory_mb: 1024,
+        field_cache_limit_mb: 128,
+        dedup_cache_limit_mb: 128,
+        cas_disk_limit_mb: 1024,
+    };
+    ws.send(WsMessage::Binary(
+        WorkerToMaster::Hello(hello).encode().unwrap(),
+    ))
+    .await
+    .unwrap();
+    ws
+}
+
+async fn seed_message(ws: &mut WebSocket<TcpStream>) -> MasterToWorker {
+    timeout(JOB_TIMEOUT, async {
+        loop {
+            match ws.recv().await.unwrap() {
+                WsMessage::Ping(bytes) => ws.send(WsMessage::Pong(bytes)).await.unwrap(),
+                WsMessage::Binary(bytes) => break decode_frame(&bytes).unwrap().0,
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+async fn seed_request(ws: &mut WebSocket<TcpStream>) -> u64 {
+    let MasterToWorker::Request {
+        req_id,
+        payload: ComputeRequest::PrepareSeedEval(_),
+        ..
+    } = seed_message(ws).await
+    else {
+        panic!("expected seed preparation")
+    };
+    req_id
+}
+async fn seed_reply(ws: &mut WebSocket<TcpStream>, req_id: u64, success: bool) {
+    let result = if success {
+        Ok(ComputeResponse::SeedEvalPrepared(PrepareSeedEvalOutput {
+            eval: qsuite_eval::EvalConfig::new("2024-01-05".parse().unwrap()),
+            resolved_end: "2024-01-24".parse().unwrap(),
+            eval_config_hash: "eval".into(),
+            fp_config_hash: "fp".into(),
+            panel_scope: "scope".into(),
+        }))
+    } else {
+        Err(ComputeErrorWire {
+            message: "evaluation failed".into(),
+            cancelled: false,
+        })
+    };
+    let reply = WorkerToMaster::Response {
+        req_id,
+        result,
+        telemetry: Default::default(),
+    };
+    ws.send(WsMessage::Binary(reply.encode().unwrap()))
+        .await
+        .unwrap();
+}
+
+async fn wait_seed(
+    store: &FactorStore,
+    id: i64,
+    condition: impl Fn(&StudySeedRunRecord) -> bool,
+) -> StudySeedRunRecord {
+    timeout(JOB_TIMEOUT, async {
+        loop {
+            let run = store.get_study_seed_run(id).unwrap();
+            if condition(&run) {
+                break run;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn scheduler_resumes_running_seed_on_startup_then_recovers_from_drain_and_crash() {
+    let (_dir, manager, store, id) = seed_fixture();
+    let first = store.get_study_seed_run(id).unwrap();
+    let (stop, mut task) = scheduler(&manager);
+    let mut ws = seed_worker(&manager).await;
+    let request = seed_request(&mut ws).await;
+    let running = store.get_study_seed_run(id).unwrap();
+    assert_eq!(running.resume_count, 1);
+    assert_eq!(running.started_at, first.started_at);
+    assert!(manager.cluster_status().workers[0].active_jobs.is_empty());
+    stop.send_replace(true);
+    assert!(
+        timeout(Duration::from_millis(100), &mut task)
+            .await
+            .is_err()
+    );
+    seed_reply(&mut ws, request, true).await;
     stop_scheduler(stop, task).await;
+    let drained = store.get_study_seed_run(id).unwrap();
+    assert_eq!(drained.status, StudySeedRunStatus::Running);
+    assert_eq!(drained.consecutive_failures, 0);
+    drop(ws);
+    let (stop, task) = scheduler(&manager);
+    let mut ws = seed_worker(&manager).await;
+    let request = seed_request(&mut ws).await;
+    assert_eq!(store.get_study_seed_run(id).unwrap().resume_count, 2);
+    let failed_at = Instant::now();
+    seed_reply(&mut ws, request, false).await;
+    let retrying = wait_seed(&store, id, |r| r.consecutive_failures == 1).await;
+    assert_eq!(retrying.status, StudySeedRunStatus::Running);
+    let request = seed_request(&mut ws).await;
+    assert!(failed_at.elapsed() >= Duration::from_secs(3));
+    seed_reply(&mut ws, request, true).await;
+    let completed = wait_seed(&store, id, |r| r.status == StudySeedRunStatus::Completed).await;
     assert_eq!(first.started_at, completed.started_at);
     assert_eq!(completed.resume_count, 3);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("attempts")).unwrap(),
-        format!("{0} 1 0\n{0} 2 0\n{0} 3 1\n", run.id)
-    );
+    assert_eq!(completed.consecutive_failures, 0);
+    stop_scheduler(stop, task).await;
 }
 
 #[tokio::test]
 async fn seed_worker_fifth_failure_manual_retry_and_active_cancellation() {
-    use qsuite_factor_store::StudySeedRunStatus;
-    let (dir, cfg) = fixture("");
-    fs::write(&cfg.qworker_bin,r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-os.chdir(Path(__file__).parent)
-for line in sys.stdin:
-    command = json.loads(line)
-    if command["cmd"] == "drain":
-        break
-    task = command["task_id"]
-    if command["cmd"] == "cancel_task":
-        assert task == active
-        Path("cancelled").touch()
-        print(json.dumps(dict(event="task_finished",task_id=task,exit_code=0,interrupted=True,stop_reason="cancelled")),flush=True)
-    elif not Path("failed").exists():
-        Path("failed").touch()
-        print(json.dumps(dict(event="task_finished",task_id=task,exit_code=1,interrupted=False,error="evaluation failed")),flush=True)
-    else:
-        active = task
-        Path("running").touch()
-"#).unwrap();
-    let store = FactorStore::new(cfg.layout.db_path());
-    seed_study(&store, "control");
-    let id = store
-        .create_study_seed_run(Some("control"), &Default::default())
-        .unwrap()
-        .id;
-    store.mark_study_seed_run_running(id, false).unwrap();
+    let (_dir, manager, store, id) = seed_fixture();
     for _ in 0..4 {
         store
             .record_study_seed_run_failure(id, "crash", false)
             .unwrap();
     }
-    let manager = JobManager::new(cfg).unwrap();
     let (stop, task) = scheduler(&manager);
-    timeout(JOB_TIMEOUT, async {
-        loop {
-            let run = store.get_study_seed_run(id).unwrap();
-            if run.status == StudySeedRunStatus::Failed {
-                assert_eq!(run.consecutive_failures, 5);
-                assert!(run.error_message.unwrap().contains("evaluation failed"));
-                assert!(run.finished_at.is_some());
-                break;
-            }
-            sleep(Duration::from_millis(25)).await;
-        }
-        let queued = manager
-            .retry_study_seed_run("control".into(), id)
-            .await
-            .unwrap();
-        assert_eq!(queued.consecutive_failures, 0);
-        assert!(queued.finished_at.is_none());
-        while !dir.path().join("running").exists() {
-            sleep(Duration::from_millis(25)).await;
-        }
-        manager
-            .cancel_study_seed_run("control".into(), id)
-            .await
-            .unwrap();
-        while !dir.path().join("cancelled").exists() {
-            sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let mut ws = seed_worker(&manager).await;
+    let request = seed_request(&mut ws).await;
+    seed_reply(&mut ws, request, false).await;
+    let failed = wait_seed(&store, id, |r| r.status == StudySeedRunStatus::Failed).await;
+    assert_eq!(failed.consecutive_failures, 5);
+    assert!(failed.error_message.unwrap().contains("evaluation failed"));
+    assert!(failed.finished_at.is_some());
+    let queued = manager
+        .retry_study_seed_run("seed".into(), id)
+        .await
+        .unwrap();
+    assert_eq!(queued.consecutive_failures, 0);
+    assert!(queued.finished_at.is_none());
+    let request = seed_request(&mut ws).await;
+    let cancelled = manager
+        .cancel_study_seed_run("seed".into(), id)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, StudySeedRunStatus::Cancelled);
+    assert!(
+        matches!(seed_message(&mut ws).await,MasterToWorker::Cancel{req_id} if req_id==request)
+    );
     stop_scheduler(stop, task).await;
     let run = store.get_study_seed_run(id).unwrap();
     assert_eq!(run.status, StudySeedRunStatus::Cancelled);
+    assert_eq!(run.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn seed_zero_capacity_shutdown_preserves_running_attempt() {
+    let (_dir, manager, store, id) = seed_fixture();
+    let (stop, task) = scheduler(&manager);
+    wait_seed(&store, id, |r| {
+        r.resume_count == 1 && r.phase == qsuite_factor_store::StudySeedRunPhase::Selecting
+    })
+    .await;
+    stop_scheduler(stop, task).await;
+    let run = store.get_study_seed_run(id).unwrap();
+    assert_eq!(run.status, StudySeedRunStatus::Running);
     assert_eq!(run.consecutive_failures, 0);
 }

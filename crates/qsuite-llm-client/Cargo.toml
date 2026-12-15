@@ -1,0 +1,21 @@
+[package]
+name = "qsuite-llm-client"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono.workspace = true
+log = { version = "0.4", features = ["max_level_debug"] }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+toml = { workspace = true, features = ["display"] }
+
+[lints]
+workspace = true

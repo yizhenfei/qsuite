@@ -22,9 +22,9 @@
 
 - 架构设计、边界条件推演、异常归因审阅，以及仓库内所有面向人阅读的文档（包括 `README.md`、`AGENTS.md`、`docs/` 下的设计方案、复盘报告及注释说明）均由 Gemini 亲自撰写与维护，禁止由 Codex 代笔。
 - 对于 UI/样式/文案微调、少量局部修改或其他由 Gemini 判断改动范围很小的代码调整，由 Gemini 直接完成并验证，无需委派 Codex。
-- 较大规模或确定性的代码编写、跨文件重构与批量本地自测（`cargo fmt`、`cargo clippy`、`cargo test`）委派给 Codex CLI（`codex exec`）执行，并按复杂度动态选择推理档位（常规工程实现默认 `model_reasoning_effort="medium"`；涉及异步并发状态机、锁顺序与取消安全、复杂借用或严格 `bit-exact` 核心算法重构时升至 `"high"`；纯机械批处理用 `"low"`）；Gemini 在审查代码变更与自测结果通过后再推进后续节点。
+- 较大规模或确定性的代码编写、跨文件重构与批量本地自测（`cargo fmt`、`cargo clippy`、`cargo nextest run`）委派给 Codex CLI（`codex exec`）执行，并按复杂度动态选择推理档位（常规工程实现默认 `model_reasoning_effort="medium"`；涉及异步并发状态机、锁顺序与取消安全、复杂借用或严格 `bit-exact` 核心算法重构时升至 `"high"`；纯机械批处理用 `"low"`）；Gemini 在审查代码变更与自测结果通过后再推进后续节点。
 
 ## 代码质量与测试
 
-- 提交或交付前通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`。
+- 提交或交付前通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo nextest run`（若涉及文档测试或未安装 `cargo-nextest` 则使用 `cargo test`）。
 - 单元测试与集成测试默认离线可重复运行，不依赖外部实时网络；真实外部数据源探针或联调验收通过显式命令或 `#[ignore]` 隔离。

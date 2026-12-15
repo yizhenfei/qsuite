@@ -1,6 +1,8 @@
 #[cfg(test)]
 use crate::UniverseSpec;
-use crate::{ContextLoadTiming, EvalConfig, EvalError, ExprEvalTimingSummary, NeutralizeMode};
+use crate::{
+    ContextLoadTiming, EvalConfig, EvalConfigExt, EvalError, ExprEvalTimingSummary, NeutralizeMode,
+};
 use qsuite_core::{RiskStatus, TradeDate};
 #[cfg(test)]
 use qsuite_core::{SecurityId, SecurityType, TradeStatus};
@@ -161,7 +163,7 @@ impl<'a> EvalContext<'a> {
             risk_status: ColumnBuffer::contiguous(risk_status, n),
             trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); cells], n),
         };
-        let mode = c.mode().unwrap();
+        let mode = c.validate_mode().unwrap();
         let groups = match mode {
             NeutralizeMode::Sector => vec![0, 0, 1, MISSING_GROUP, MISSING_GROUP],
             NeutralizeMode::Industry => vec![0, 1, 1, MISSING_GROUP, MISSING_GROUP],
@@ -206,7 +208,7 @@ impl<'a> EvalContext<'a> {
     }
 
     pub(crate) fn check_config(&self, c: &EvalConfig) -> Result<(), EvalError> {
-        let mode = c.mode()?;
+        let mode = c.validate_mode()?;
         if !self.sim_context.is_some_and(|sim| {
             sim.neutralize == mode && sim.exec_price == c.exec_price && sim.decay == c.decay
         }) || c.start != self.start
@@ -357,7 +359,10 @@ mod tests {
         ] {
             config.neutralize = Some(mode);
             assert_eq!(
-                matches!(config.mode(), Err(EvalError::InvalidConfig(_))),
+                matches!(
+                    config.validate_mode(),
+                    Err(crate::EvalTypeError::InvalidConfig(_))
+                ),
                 mode.grouped()
             );
             assert_eq!(

@@ -1,0 +1,1360 @@
+#![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
+use CurationVerdict::*;
+use qsuite_core::TradeDate;
+use qsuite_data_engine::DataEngine;
+use qsuite_eval::*;
+use qsuite_factor_store::{curation::*, *};
+use qsuite_factor_types::eval::FactorFingerprint;
+use qsuite_worker_proto::{CURATION_FP as FP, *};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+type Result<T> = std::result::Result<T, FactorStoreError>;
+fn eval_error(e: EvalError) -> FactorStoreError {
+    FactorStoreError::Storage(e.to_string())
+}
+fn parse_stored<T: std::str::FromStr>(value: String) -> Result<T>
+where
+    T::Err: std::fmt::Display,
+{
+    value
+        .parse::<T>()
+        .map_err(|e| FactorStoreError::Storage(e.to_string()))
+}
+fn invalid(msg: impl ToString) -> FactorStoreError {
+    FactorStoreError::InvalidInput(msg.to_string())
+}
+
+mod combine;
+pub use combine::evaluate_archived_lgbm_factor;
+
+pub trait FactorResearchExt {
+    fn archive_lgbm_factor_in_study(
+        &self,
+        study_id: i64,
+        models_dir: &Path,
+        input: CreateLgbmFactorInput<'_>,
+    ) -> Result<(FactorRecord, i64)>;
+    fn evaluate_accepted_lgbm_on_segment(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+        market: &mut DataEngine,
+        models_dir: &Path,
+        library_path: Option<&Path>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<usize>;
+    fn execute_study_combine_run(
+        &self,
+        run_id: i64,
+        market: &mut DataEngine,
+        models_dir: &Path,
+        library_path: Option<&Path>,
+        compute_threads: Option<usize>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudyCombineRunRecord>;
+    fn curate_factors(
+        &self,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        opts: &CurateOptions,
+    ) -> Result<CurationRunRecord>;
+    fn curate_factors_with_progress(
+        &self,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        opts: &CurateOptions,
+        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+    ) -> Result<CurationRunRecord>;
+    fn seed_study(
+        &self,
+        study_target: Option<&str>,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        opts: &StudySeedOptions,
+    ) -> Result<StudySeedReport>;
+    fn execute_study_seed_run(
+        &self,
+        run_id: i64,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudySeedExecutionOutcome>;
+    fn curate_factors_with_backend(
+        &self,
+        backend: &mut dyn KernelBackend,
+        opts: &CurateOptions,
+        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+    ) -> Result<CurationRunRecord>;
+    fn execute_study_seed_run_with_backend(
+        &self,
+        run_id: i64,
+        backend: &mut dyn KernelBackend,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudySeedExecutionOutcome>;
+}
+impl FactorResearchExt for FactorStore {
+    fn archive_lgbm_factor_in_study(
+        &self,
+        study_id: i64,
+        models_dir: &Path,
+        input: CreateLgbmFactorInput<'_>,
+    ) -> Result<(FactorRecord, i64)> {
+        combine::archive_lgbm_factor_in_study(self, study_id, models_dir, input)
+    }
+    fn evaluate_accepted_lgbm_on_segment(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+        market: &mut DataEngine,
+        models_dir: &Path,
+        library_path: Option<&Path>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        combine::evaluate_accepted_lgbm_on_segment(
+            self,
+            study_id,
+            segment_seq,
+            market,
+            models_dir,
+            library_path,
+            stop,
+        )
+    }
+    fn execute_study_combine_run(
+        &self,
+        run_id: i64,
+        market: &mut DataEngine,
+        models_dir: &Path,
+        library_path: Option<&Path>,
+        compute_threads: Option<usize>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudyCombineRunRecord> {
+        combine::execute_study_combine_run(
+            self,
+            run_id,
+            market,
+            models_dir,
+            library_path,
+            compute_threads,
+            stop,
+        )
+    }
+    fn curate_factors(
+        &self,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        opts: &CurateOptions,
+    ) -> Result<CurationRunRecord> {
+        curate_factors(self, data, pool, opts)
+    }
+    fn curate_factors_with_progress(
+        &self,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        opts: &CurateOptions,
+        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+    ) -> Result<CurationRunRecord> {
+        curate_factors_with_progress(self, data, pool, opts, on_progress)
+    }
+    fn seed_study(
+        &self,
+        study_target: Option<&str>,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        opts: &StudySeedOptions,
+    ) -> Result<StudySeedReport> {
+        seed_study(self, study_target, data, pool, opts)
+    }
+    fn execute_study_seed_run(
+        &self,
+        run_id: i64,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudySeedExecutionOutcome> {
+        execute_study_seed_run(self, run_id, data, pool, stop)
+    }
+    fn curate_factors_with_backend(
+        &self,
+        backend: &mut dyn KernelBackend,
+        opts: &CurateOptions,
+        on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+    ) -> Result<CurationRunRecord> {
+        curate_factors_with_backend(self, backend, opts, on_progress)
+    }
+    fn execute_study_seed_run_with_backend(
+        &self,
+        run_id: i64,
+        backend: &mut dyn KernelBackend,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudySeedExecutionOutcome> {
+        execute_study_seed_run_with_backend(self, run_id, backend, stop)
+    }
+}
+#[cfg(test)]
+mod tests;
+fn proto_error(error: ProtoError) -> FactorStoreError {
+    match error {
+        ProtoError::Cancelled => FactorStoreError::Interrupted("paused".into()),
+        ProtoError::Factor(e) => FactorStoreError::Factor(e),
+        ProtoError::Eval(e) => FactorStoreError::Storage(e.to_string()),
+        ProtoError::Parse(s) | ProtoError::Config(s) => FactorStoreError::InvalidInput(s),
+        other => FactorStoreError::Storage(other.to_string()),
+    }
+}
+fn compute(
+    backend: &mut dyn KernelBackend,
+    req: ComputeRequest,
+    stop: Option<&AtomicBool>,
+) -> Result<ComputeResponse> {
+    backend
+        .execute_request(req, stop.unwrap_or(&AtomicBool::new(false)))
+        .map_err(proto_error)
+}
+
+struct Anchor {
+    cfg: EvalConfig,
+    start: TradeDate,
+    end: TradeDate,
+    hash: Option<String>,
+}
+impl Anchor {
+    fn range(&self) -> String {
+        format!("{}..{}", self.start, self.end)
+    }
+    fn inspect(
+        &mut self,
+        backend: &mut dyn KernelBackend,
+        batch: &[Target],
+        stop: Option<&AtomicBool>,
+    ) -> Result<CurateInspectOutput> {
+        let req = CurateInspectBatch {
+            eval: self.cfg.clone(),
+            fp: FP,
+            warmup_days: batch
+                .iter()
+                .map(|t| t.cand.c.warmup_days)
+                .max()
+                .unwrap_or_default(),
+            items: batch
+                .iter()
+                .map(|t| CurateInspectItem {
+                    factor_id: t.cand.c.factor_id,
+                    expr_toml: t.raw.clone(),
+                    forced: t.cand.forced(),
+                    shortcut: t.shortcut,
+                })
+                .collect(),
+        };
+        let ComputeResponse::CurationInspected(out) =
+            compute(backend, ComputeRequest::CurateInspect(req), stop)?
+        else {
+            return Err(proto_error(ProtoError::Invalid(
+                "expected CurationInspected",
+            )));
+        };
+        if out.items.len() != batch.len() {
+            return Err(proto_error(ProtoError::Invalid("curation batch length")));
+        }
+        self.cfg = out.resolved_eval.clone();
+        self.hash = Some(out.meta.fp_config_hash.clone());
+        Ok(out)
+    }
+}
+
+#[derive(Clone)]
+struct Candidate {
+    c: FactorCurationRecord,
+    source: FactorSource,
+}
+impl Candidate {
+    fn priority(&self) -> (bool, bool, bool, usize, usize, bool, i64) {
+        let c = &self.c;
+        (
+            !self.forced(),
+            self.source != FactorSource::Manual,
+            c.has_outer_ind_neut,
+            c.ast_nodes,
+            c.ast_depth,
+            !c.has_standard_windows,
+            c.factor_id,
+        )
+    }
+    fn forced(&self) -> bool {
+        self.c.manual_override == Some(CurationOverride::ForceKeep)
+    }
+    fn fold(&mut self, id: i64, verdict: CurationVerdict, corr: f64) {
+        self.c.verdict = verdict;
+        self.c.canonical_factor_id = Some(id);
+        self.c.canonical_corr = Some(corr);
+        self.c.fp_config_hash = None;
+    }
+}
+struct Target {
+    cand: Candidate,
+    raw: String,
+    shortcut: bool,
+}
+fn check_drain(opts: &CurateOptions) -> Result<()> {
+    if opts
+        .drain
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        return Err(FactorStoreError::Interrupted("drain_requested".into()));
+    }
+    Ok(())
+}
+
+fn targets(
+    db: &ResearchSession,
+    full: bool,
+    opts: &CurateOptions,
+) -> Result<(Vec<Target>, Vec<FactorCurationRecord>)> {
+    let mut valid = Vec::new();
+    let mut rejected = Vec::new();
+
+    db.visit_targets(full, opts, |c, target| {
+        let Some((raw, source)) = target else {
+            rejected.push(c);
+            return;
+        };
+        valid.push(Target {
+            cand: Candidate { c, source },
+            raw,
+            shortcut: false,
+        });
+    })?;
+    valid.sort_by_key(|t| t.cand.priority());
+    Ok((valid, rejected))
+}
+
+#[derive(Default)]
+struct Representatives {
+    active: BTreeMap<i64, Candidate>,
+    canon: HashMap<String, i64>,
+    rank: HashMap<String, i64>,
+    prepared: BTreeMap<i64, PreparedFingerprint>,
+    pending: BTreeMap<i64, FactorFingerprint>,
+    redirects: Vec<(i64, i64)>,
+    demoted: Vec<FactorCurationRecord>,
+}
+impl Representatives {
+    fn register(&mut self, cand: Candidate, fp: Option<FactorFingerprint>) {
+        let id = cand.c.factor_id;
+        for (map, key) in [
+            (&mut self.canon, &cand.c.canonical_hash),
+            (&mut self.rank, &cand.c.rank_equiv_hash),
+        ] {
+            if map
+                .get(key)
+                .is_none_or(|r| cand.priority() < self.active[r].priority())
+            {
+                map.insert(key.clone(), id);
+            }
+        }
+        if let Some(fp) = fp {
+            self.prepared.insert(id, PreparedFingerprint::new(fp));
+        }
+        self.active.insert(id, cand);
+    }
+    fn static_hit(&self, c: &FactorCurationRecord) -> Option<(i64, CurationVerdict, f64)> {
+        self.canon
+            .get(&c.canonical_hash)
+            .map(|&id| (id, DupAlgebraic, 1.0))
+            .or_else(|| {
+                self.rank
+                    .get(&c.rank_equiv_hash)
+                    .map(|&id| (id, DupRankWrapper, 1.0))
+            })
+    }
+    fn cluster(
+        &mut self,
+        mut cand: Candidate,
+        fp: FactorFingerprint,
+    ) -> Result<FactorCurationRecord> {
+        let id = cand.c.factor_id;
+        let mut conflicts = Vec::new();
+        if let Some(hit) = self.static_hit(&cand.c) {
+            conflicts.push(hit);
+        }
+        let reps = self
+            .prepared
+            .iter()
+            .filter(|(i, _)| self.active[i].c.fp_config_hash.as_ref() == Some(&fp.fp_config_hash))
+            .map(|(&i, p)| (i, p));
+        for hit in screen_prepared(&fp, reps, 0.88, &FP).map_err(eval_error)? {
+            let corr = hit.approx_abs_corr;
+            let verdict = if corr >= 0.95 {
+                DupNearIdentical
+            } else if corr >= 0.88 && self.active[&hit.id].c.skeleton_hash == cand.c.skeleton_hash {
+                DupDenseParam
+            } else {
+                continue;
+            };
+            if conflicts.first().is_none_or(|h| h.0 != hit.id) {
+                conflicts.push((hit.id, verdict, corr));
+                break;
+            }
+        }
+        if !cand.forced()
+            && let Some(&(other, v, r)) = conflicts
+                .iter()
+                .find(|(i, _, _)| self.active[i].priority() < cand.priority())
+        {
+            cand.fold(other, v, r);
+            return Ok(cand.c);
+        }
+        for (other, v, r) in conflicts {
+            if self.active[&other].forced() {
+                continue;
+            }
+            let mut old = self.active.remove(&other).unwrap();
+            self.prepared.remove(&other);
+            self.pending.remove(&other);
+            self.canon.remove(&old.c.canonical_hash);
+            self.rank.remove(&old.c.rank_equiv_hash);
+            old.fold(id, v, r);
+            old.c.curated_at = FactorStore::timestamp();
+            self.redirects.push((other, id));
+            self.demoted.push(old.c);
+        }
+        cand.c.verdict = Keep;
+        cand.c.canonical_factor_id = Some(id);
+        cand.c.fp_config_hash = Some(fp.fp_config_hash.clone());
+        self.pending.insert(id, fp.clone());
+        self.register(cand.clone(), Some(fp));
+        Ok(cand.c)
+    }
+}
+
+struct Checkpoints<'a, 's, 'cb> {
+    db: &'a mut ResearchSession,
+    run: &'a mut CurationRunRecord,
+    opts: &'a CurateOptions,
+    seed: Option<&'s SeedExecution<'s>>,
+    reps: Representatives,
+    start: Instant,
+    total: usize,
+    on_progress: Option<&'cb mut dyn FnMut(CurationProgress)>,
+}
+
+impl Checkpoints<'_, '_, '_> {
+    fn evaluate_batch(
+        &mut self,
+        backend: &mut dyn KernelBackend,
+        anchor: &mut Anchor,
+        targets: Vec<Target>,
+    ) -> Result<Vec<FactorCurationRecord>> {
+        let mut out = Vec::with_capacity(targets.len());
+        let mut queue = targets.into_iter().peekable();
+        while queue.peek().is_some() {
+            check_stop(self.opts.stop.as_deref())?;
+            if let Some(seed) = self.seed
+                && seed.interrupted(self.db)?
+            {
+                return Err(invalid("study seed interrupted"));
+            }
+            let mut batch = Vec::new();
+            let mut ranks = HashSet::new();
+            let mut hashes = HashSet::new();
+            while batch.len() < 128
+                && let Some(t) = queue.peek()
+            {
+                check_stop(self.opts.stop.as_deref())?;
+                let c = &t.cand.c;
+                if !ranks.insert(c.rank_equiv_hash.clone())
+                    || !hashes.insert(c.canonical_hash.clone())
+                {
+                    break;
+                }
+                let mut t = queue.next().unwrap();
+                if let Some((id, v, r)) = self.reps.static_hit(&t.cand.c)
+                    && !t.cand.forced()
+                    && self.reps.active[&id].priority() < t.cand.priority()
+                {
+                    t.cand.fold(id, v, r);
+                    out.push(t.cand.c);
+                    continue;
+                }
+                let c = &mut t.cand.c;
+                c.evidence_start_date = Some(anchor.start.to_string());
+                c.evidence_end_date = Some(anchor.end.to_string());
+                t.shortcut = self
+                    .db
+                    .has_curation_evidence(c, &anchor.cfg.universe.to_string())?;
+                batch.push(t);
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let result = anchor.inspect(
+                backend,
+                &batch,
+                self.opts.stop.as_deref().or(self.seed.and_then(|s| s.stop)),
+            )?;
+            for (target, item) in batch.into_iter().zip(result.items) {
+                check_stop(self.opts.stop.as_deref())?;
+                let mut cand = target.cand;
+                let c = &mut cand.c;
+                if c.factor_id != item.factor_id
+                    || (item.verdict == CurateHealthVerdict::Keep) != item.fingerprint.is_some()
+                {
+                    return Err(proto_error(ProtoError::Invalid("curation item")));
+                }
+                c.coverage_ratio = Some(item.coverage_ratio);
+                c.max_tie_ratio = Some(item.max_tie_ratio);
+                c.rank_autocorr_1d = item.rank_autocorr_1d;
+                c.anchor_max_abs_ic = Some(item.anchor_max_abs_ic);
+                c.verdict = match item.verdict {
+                    CurateHealthVerdict::Keep => Keep,
+                    CurateHealthVerdict::LowCoverage => LowCoverage,
+                    CurateHealthVerdict::DegenerateTies => DegenerateTies,
+                    CurateHealthVerdict::UntradableFlicker => UntradableFlicker,
+                    CurateHealthVerdict::EmpiricalDeadwood => EmpiricalDeadwood,
+                };
+                let fp = item
+                    .fingerprint
+                    .map(|f| f.unpack(&result.blobs))
+                    .transpose()
+                    .map_err(proto_error)?;
+                out.push(if let Some(fp) = fp {
+                    self.reps.cluster(cand, fp)?
+                } else {
+                    cand.c
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    fn process_axis(
+        &mut self,
+        backend: &mut dyn KernelBackend,
+        anchor: &mut Anchor,
+        targets: Vec<Target>,
+        etf: bool,
+    ) -> Result<()> {
+        let mut queue = targets.into_iter();
+        let size = self.opts.batch_size.unwrap_or(128).max(1);
+        while queue.len() > 0 {
+            check_stop(self.opts.stop.as_deref())?;
+            if let Some(seed) = self.seed
+                && seed.interrupted(self.db)?
+            {
+                return Err(invalid("study seed interrupted"));
+            }
+            let batch = queue.by_ref().take(size).collect();
+            let records = self.evaluate_batch(backend, anchor, batch)?;
+            let stage = if etf {
+                if anchor.hash.is_none() {
+                    anchor.inspect(
+                        backend,
+                        &[],
+                        self.opts.stop.as_deref().or(self.seed.and_then(|s| s.stop)),
+                    )?;
+                }
+                self.run.etf_anchor_range = Some(anchor.range());
+                self.run.etf_fp_hash.clone_from(&anchor.hash);
+                "评估 ETF 域因子"
+            } else {
+                self.run.stock_fp_hash = anchor.hash.clone().unwrap();
+                "评估股票域因子"
+            };
+            self.commit(stage, &records)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, stage: &str, records: &[FactorCurationRecord]) -> Result<()> {
+        let run = &mut *self.run;
+        let mut progress = CurationProgress {
+            stage: stage.into(),
+            batch_scanned: records.len(),
+            batch_kept: 0,
+            batch_dup: 0,
+            batch_low_quality: 0,
+            total_remaining_at_start: self.total,
+            stock_anchor_range: run.stock_anchor_range.clone(),
+            etf_anchor_range: run.etf_anchor_range.clone(),
+            detail_delta: BTreeMap::new(),
+        };
+        for c in records {
+            if run.scanned_count == 0 || c.factor_id < run.scanned_from_id {
+                run.scanned_from_id = c.factor_id;
+            }
+            run.scanned_to_id = run.scanned_to_id.max(c.factor_id);
+            run.scanned_count += 1;
+            *progress
+                .detail_delta
+                .entry(c.verdict.to_string())
+                .or_default() += 1;
+            if c.verdict == Keep {
+                progress.batch_kept += 1;
+            } else if c.canonical_factor_id.is_some() {
+                progress.batch_dup += 1;
+            } else {
+                progress.batch_low_quality += 1;
+            }
+        }
+        run.kept_count += progress.batch_kept;
+        run.dup_count += progress.batch_dup;
+        run.low_quality_count += progress.batch_low_quality;
+        for (key, count) in &progress.detail_delta {
+            *run.detail.entry(key.clone()).or_default() += count;
+        }
+        let reps = &mut self.reps;
+        check_stop(self.opts.stop.as_deref())?;
+        if let Some(seed) = self.seed
+            && seed.interrupted(self.db)?
+        {
+            return Err(invalid("study seed interrupted"));
+        }
+        if !self.opts.dry_run {
+            self.db.commit_curation_batch(
+                run,
+                CurationBatch {
+                    records,
+                    demoted: &reps.demoted,
+                    redirects: &reps.redirects,
+                    pending: &reps.pending,
+                },
+                self.opts,
+                self.seed,
+                self.start,
+            )?;
+        }
+        reps.redirects.clear();
+        reps.demoted.clear();
+        reps.pending.clear();
+        if let Some(callback) = &mut self.on_progress {
+            callback(progress);
+        }
+        check_drain(self.opts)
+    }
+}
+
+fn temp_pool(pool: Option<&ComputePool>, threads: Option<usize>) -> Option<ComputePool> {
+    pool.is_none()
+        .then(|| ComputePool::new(threads.unwrap_or_else(default_compute_threads).max(1)))
+}
+pub fn curate_factors(
+    store: &FactorStore,
+    data: &mut DataEngine,
+    pool: Option<&ComputePool>,
+    opts: &CurateOptions,
+) -> Result<CurationRunRecord> {
+    curate_factors_with_progress(store, data, pool, opts, None)
+}
+
+pub fn curate_factors_with_progress(
+    store: &FactorStore,
+    data: &mut DataEngine,
+    pool: Option<&ComputePool>,
+    opts: &CurateOptions,
+    on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+) -> Result<CurationRunRecord> {
+    let owned = temp_pool(pool, opts.compute_threads);
+    KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
+        curate_factors_with_backend(store, backend, opts, on_progress)
+    })
+}
+
+pub fn curate_factors_with_backend(
+    store: &FactorStore,
+    backend: &mut dyn KernelBackend,
+    opts: &CurateOptions,
+    on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+) -> Result<CurationRunRecord> {
+    curate(store, backend, opts, None, on_progress)
+}
+
+fn curate(
+    store: &FactorStore,
+    backend: &mut dyn KernelBackend,
+    opts: &CurateOptions,
+    seed: Option<&SeedExecution<'_>>,
+    on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+) -> Result<CurationRunRecord> {
+    let run = store.prepare_curation_run(opts, seed)?;
+    let id = run.id;
+    let result = curate_inner(store, backend, opts, run, seed, on_progress).or_else(|error| {
+        if matches!(error, FactorStoreError::Interrupted(_)) {
+            check_drain(opts)?;
+        }
+        Err(error)
+    });
+    if !opts.dry_run
+        && let Err(e) = &result
+    {
+        store.fail_curation_run(id, &e.to_string())?;
+    }
+    result
+}
+fn curate_inner(
+    store: &FactorStore,
+    backend: &mut dyn KernelBackend,
+    opts: &CurateOptions,
+    mut run: CurationRunRecord,
+    seed: Option<&SeedExecution<'_>>,
+    on_progress: Option<&mut dyn FnMut(CurationProgress)>,
+) -> Result<CurationRunRecord> {
+    let start = Instant::now();
+    check_stop(opts.stop.as_deref())?;
+    let request = PrepareCurationRequest {
+        stock_anchor_start: opts.stock_anchor_start,
+        stock_anchor_end: opts.stock_anchor_end,
+        etf_anchor_start: opts.etf_anchor_start,
+        etf_anchor_end: opts.etf_anchor_end,
+    };
+    let ComputeResponse::CurationPrepared(out) = compute(
+        backend,
+        ComputeRequest::PrepareCuration(request),
+        opts.stop.as_deref().or(seed.and_then(|s| s.stop)),
+    )?
+    else {
+        return Err(proto_error(ProtoError::Invalid(
+            "expected CurationPrepared",
+        )));
+    };
+    let mut stock = Anchor {
+        cfg: out.stock_cfg,
+        start: out.stock_start,
+        end: out.stock_end,
+        hash: Some(out.stock_fp_hash),
+    };
+    let mut etf = Anchor {
+        cfg: out.etf_cfg,
+        start: out.etf_start,
+        end: out.etf_end,
+        hash: None,
+    };
+    let mut db = store.research_session(opts.dry_run)?;
+    let should_reset = opts
+        .reset_before_run
+        .unwrap_or(opts.mode == CurationRunMode::FullRebuild);
+    if should_reset && !opts.dry_run {
+        check_stop(opts.stop.as_deref())?;
+        db.reset_curation(run.id)?;
+    }
+    let simulate_reset = opts.dry_run && opts.mode == CurationRunMode::FullRebuild;
+    let (valid, rejected) = targets(&db, simulate_reset, opts)?;
+    let mut reps = Representatives::default();
+    if !simulate_reset {
+        db.visit_representatives(opts, |c, source, fp| {
+            reps.register(Candidate { c, source }, fp)
+        })?;
+    }
+    run.stock_anchor_range = stock.range();
+    run.stock_fp_hash = stock.hash.clone().unwrap();
+    let mut checkpoints = Checkpoints {
+        db: &mut db,
+        run: &mut run,
+        opts,
+        seed,
+        reps,
+        start,
+        total: valid.len() + rejected.len(),
+        on_progress,
+    };
+    if !rejected.is_empty() {
+        checkpoints.commit("校验公式静态结构", &rejected)?;
+    }
+    let (funds, stocks) = valid
+        .into_iter()
+        .partition(|t| t.cand.c.asset_scope == CurationAssetScope::EtfOnly);
+    checkpoints.process_axis(backend, &mut stock, stocks, false)?;
+    checkpoints.process_axis(backend, &mut etf, funds, true)?;
+    check_stop(opts.stop.as_deref())?;
+    check_drain(opts)?;
+    run.status = CurationRunStatus::Completed;
+    run.elapsed_ms = start.elapsed().as_millis() as u64;
+    run.finished_at = Some(FactorStore::timestamp());
+    if !opts.dry_run {
+        db.complete_curation(&run)?;
+    }
+    Ok(run)
+}
+struct Winner {
+    seed: SeedCandidate,
+    score: (f64, f64),
+    flipped: bool,
+}
+fn evaluate_seeds(
+    execution: &SeedExecution<'_>,
+    db: &mut ResearchSession,
+    backend: &mut dyn KernelBackend,
+    prepared: &PrepareSeedEvalOutput,
+    seeds: Vec<SeedCandidate>,
+    report: &mut StudySeedReport,
+) -> Result<Option<Vec<Winner>>> {
+    let mut items = db.seed_items(execution.id)?;
+    let mut winners = Vec::new();
+    let mut remaining = Vec::new();
+    for mut seed in seeds {
+        let Some(item) = items.remove(&seed.id) else {
+            remaining.push(seed);
+            continue;
+        };
+        report.eval_cache_hits += usize::from(item.cache_hit);
+        report.signal_passed += usize::from(item.signal_passed);
+        if let Some(score) = item.score {
+            if item.flipped {
+                seed.flip()?;
+            }
+            winners.push(Winner {
+                seed,
+                score,
+                flipped: item.flipped,
+            });
+        }
+    }
+    report.quality_passed = winners.len();
+    let mut count = report.candidates_eligible - remaining.len();
+    if !execution.start_evaluating(db, report, count)? {
+        return Ok(None);
+    }
+    let mut seeds = remaining.into_iter();
+    while seeds.len() > 0 {
+        if execution.interrupted(db)? {
+            return Ok(None);
+        }
+        let chunk_size = backend.parallel_threads().saturating_mul(2).clamp(16, 128);
+        let chunk: Vec<_> = seeds.by_ref().take(chunk_size).collect();
+        let mut jobs = Vec::new();
+        let mut cached_scores = Vec::with_capacity(chunk.len());
+
+        for seed in &chunk {
+            let cached = db.cached_seed_eval(
+                seed.id,
+                &prepared.eval_config_hash,
+                execution.opts.min_positive_year_ratio.is_some(),
+            )?;
+            let flip_only = seed_should_flip(
+                cached.as_ref().and_then(|c| c.mean),
+                execution.opts.auto_flip_sign,
+                execution.opts.min_rank_ic_mean,
+            );
+            if cached.is_none() || flip_only {
+                jobs.push(EvalSeedItem {
+                    factor_id: seed.id,
+                    expr_toml: seed.raw.clone(),
+                    flip_only,
+                });
+            }
+            cached_scores.push((cached, flip_only));
+        }
+
+        let gates = SeedScoreGates {
+            min_ic: execution.opts.min_rank_ic_mean,
+            min_fitness: execution.opts.min_fitness,
+            min_ir: execution.opts.min_ir,
+            max_two_sided_turnover: execution.opts.max_two_sided_turnover,
+            min_positive_year_ratio: execution.opts.min_positive_year_ratio,
+        };
+        let mut remote = if jobs.is_empty() {
+            Vec::new()
+        } else {
+            let req = EvalSeedBatch {
+                eval: prepared.eval.clone(),
+                warmup_days: chunk.iter().map(|s| s.checked.warmup_days).max().unwrap(),
+                shared_exprs: chunk.iter().map(|s| s.raw.clone()).collect(),
+                auto_flip_sign: execution.opts.auto_flip_sign,
+                min_fitness: execution.opts.min_fitness,
+                min_rank_ic_mean: execution.opts.min_rank_ic_mean,
+                min_ir: execution.opts.min_ir,
+                max_two_sided_turnover: execution.opts.max_two_sided_turnover,
+                min_positive_year_ratio: execution.opts.min_positive_year_ratio,
+                items: jobs,
+            };
+            let ComputeResponse::SeedsEvaluated(out) =
+                compute(backend, ComputeRequest::EvalSeeds(req), execution.stop)?
+            else {
+                return Err(proto_error(ProtoError::Invalid("expected SeedsEvaluated")));
+            };
+            if out.panel_scope != prepared.panel_scope {
+                return Err(proto_error(ProtoError::Invalid("seed panel scope")));
+            }
+            out.items
+        }
+        .into_iter();
+        let mut results = Vec::with_capacity(chunk.len());
+        for (mut seed, (cached, flip_only)) in chunk.into_iter().zip(cached_scores) {
+            let id = seed.id;
+            let hit = cached.is_some();
+            let (passed, winner, cached_id, json) = if let Some(c) = cached.filter(|_| !flip_only) {
+                let (passed, score) = seed_score(
+                    SeedScoreMetrics {
+                        mean: c.mean,
+                        fitness: c.fitness,
+                        ir: c.ir,
+                        two_sided_turnover: c.two_sided_turnover,
+                        positive_year_ratio: c
+                            .detail
+                            .as_ref()
+                            .and_then(|detail| seed_positive_year_ratio(&detail.yearly_breakdown)),
+                    },
+                    gates,
+                );
+                (
+                    passed,
+                    score.map(|score| Winner {
+                        seed,
+                        score,
+                        flipped: false,
+                    }),
+                    score.map(|_| c.id),
+                    None,
+                )
+            } else {
+                let result = remote
+                    .next()
+                    .filter(|r| r.factor_id == id)
+                    .ok_or(ProtoError::Invalid("seed result order"))
+                    .map_err(proto_error)?;
+                if let Some(w) = result.winner {
+                    if w.flipped {
+                        seed.raw = w.expr_toml;
+                        seed.checked = compile(&seed.raw).map_err(FactorStoreError::Factor)?;
+                    }
+                    (
+                        result.signal_passed,
+                        Some(Winner {
+                            seed,
+                            score: (w.fitness, w.ir),
+                            flipped: w.flipped,
+                        }),
+                        None,
+                        Some(serde_json::to_string(&w.report)?),
+                    )
+                } else {
+                    (result.signal_passed, None, None, None)
+                }
+            };
+            results.push((id, hit, passed, winner, cached_id, json));
+        }
+        if remote.next().is_some() {
+            return Err(proto_error(ProtoError::Invalid("extra seed results")));
+        }
+        let checkpoints = results.into_iter().map(|result| {
+            let (factor_id, cache_hit, signal_passed, winner, cached_eval_id, eval_report_json) =
+                result;
+            let item = SeedRunItem {
+                cache_hit,
+                signal_passed,
+                flipped: winner.as_ref().is_some_and(|w| w.flipped),
+                score: winner.as_ref().map(|w| w.score),
+            };
+            winners.extend(winner);
+            Ok(SeedCheckpoint {
+                factor_id,
+                item,
+                cached_eval_id,
+                eval_report_json,
+            })
+        });
+        if !execution.commit_chunk(db, checkpoints, report, &mut count)? {
+            return Ok(None);
+        }
+    }
+    winners.sort_by(|a, b| {
+        b.score
+            .0
+            .total_cmp(&a.score.0)
+            .then_with(|| b.score.1.total_cmp(&a.score.1))
+            .then_with(|| a.seed.id.cmp(&b.seed.id))
+    });
+    Ok(Some(winners))
+}
+struct Accepted {
+    raw: String,
+    warmup: usize,
+    fp: PreparedFingerprint,
+}
+type SelectedSeeds = Vec<(Winner, FactorFingerprint)>;
+fn unpack_fingerprints(
+    out: ComputeFingerprintsOutput,
+    prepared: &PrepareSeedEvalOutput,
+) -> Result<BTreeMap<i64, FactorFingerprint>> {
+    if out.meta.fp_config_hash != prepared.fp_config_hash
+        || out.meta.panel_scope != prepared.panel_scope
+    {
+        return Err(proto_error(ProtoError::Invalid("seed fingerprint context")));
+    }
+    out.fingerprints
+        .into_iter()
+        .map(|(id, fp)| Ok((id, fp.unpack(&out.blobs).map_err(proto_error)?)))
+        .collect()
+}
+fn orthogonal(
+    execution: &SeedExecution<'_>,
+    db: &ResearchSession,
+    store: &FactorStore,
+    backend: &mut dyn KernelBackend,
+    prepared: &PrepareSeedEvalOutput,
+    winners: Vec<Winner>,
+    report: &mut StudySeedReport,
+) -> Result<Option<SelectedSeeds>> {
+    if winners.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let limit = execution.opts.max_abs_rank_corr;
+    let fp_cfg = FingerprintConfig::default();
+    let mut cached: BTreeMap<_, _> = store
+        .list_accepted_fingerprints_in_study(report.study_id, &prepared.fp_config_hash)?
+        .into_iter()
+        .collect();
+    let mut missing = ComputeFingerprintsBatch {
+        eval: prepared.eval.clone(),
+        fp: fp_cfg.clone(),
+        warmup_days: 0,
+        items: Vec::new(),
+    };
+    let mut accepted = Vec::new();
+    for f in store.list_accepted_expressions_in_study(report.study_id)? {
+        if execution.interrupted(db)? {
+            return Ok(None);
+        }
+        let warmup = compile(&f.expr_toml)
+            .map_err(FactorStoreError::Factor)?
+            .warmup_days;
+        if !cached.contains_key(&f.id) {
+            missing.warmup_days = missing.warmup_days.max(warmup);
+            missing.items.push((f.id, f.expr_toml.clone()));
+        }
+        accepted.push((f.id, f.expr_toml, warmup));
+    }
+    if !missing.items.is_empty() {
+        let ComputeResponse::FingerprintsComputed(out) = compute(
+            backend,
+            ComputeRequest::ComputeFingerprints(missing),
+            execution.stop,
+        )?
+        else {
+            return Err(proto_error(ProtoError::Invalid(
+                "expected FingerprintsComputed",
+            )));
+        };
+        cached.extend(unpack_fingerprints(out, prepared)?);
+    }
+    let mut active = BTreeMap::new();
+    for (id, raw, warmup) in accepted {
+        let fp = cached
+            .remove(&id)
+            .ok_or(ProtoError::Invalid("missing accepted fingerprint"))
+            .map_err(proto_error)?;
+        active.insert(
+            id,
+            Accepted {
+                raw,
+                warmup,
+                fp: PreparedFingerprint::new(fp),
+            },
+        );
+    }
+    let mut selected = Vec::new();
+    let mut stashed = BTreeMap::<usize, BTreeSet<String>>::new();
+    let total = winners.len();
+    let mut winners = winners.into_iter();
+    while winners.len() > 0 {
+        if execution.interrupted(db)? {
+            return Ok(None);
+        }
+        let dedup_chunk = backend.parallel_threads().clamp(8, 32);
+        let chunk = winners.by_ref().take(dedup_chunk).collect::<Vec<_>>();
+        let warmup_days = chunk
+            .iter()
+            .map(|w| w.seed.checked.warmup_days)
+            .max()
+            .unwrap();
+        let req = RefreshFingerprintsBatch {
+            eval: prepared.eval.clone(),
+            fp: fp_cfg.clone(),
+            warmup_days,
+            items: chunk
+                .iter()
+                .map(|w| (w.seed.id, w.seed.raw.clone()))
+                .collect(),
+        };
+        let ComputeResponse::FingerprintsRefreshed(out) = compute(
+            backend,
+            ComputeRequest::RefreshFingerprints(req),
+            execution.stop,
+        )?
+        else {
+            return Err(proto_error(ProtoError::Invalid(
+                "expected FingerprintsRefreshed",
+            )));
+        };
+        let mut fps = unpack_fingerprints(out, prepared)?;
+        for winner in chunk {
+            let seed = &winner.seed;
+            stashed
+                .entry(warmup_days)
+                .or_default()
+                .insert(seed.checked.expr_hash.clone());
+            let fp = fps
+                .remove(&seed.id)
+                .ok_or(ProtoError::Invalid("missing seed fingerprint"))
+                .map_err(proto_error)?;
+            let hits = screen_prepared(
+                &fp,
+                active.iter().map(|(&id, r)| (id, &r.fp)),
+                limit,
+                &fp_cfg,
+            )
+            .map_err(eval_error)?;
+            if !hits.is_empty() {
+                let warmup = hits
+                    .iter()
+                    .map(|h| active[&h.id].warmup)
+                    .fold(seed.checked.warmup_days, usize::max);
+                let req = ExactDedupBatch {
+                    eval: prepared.eval.clone(),
+                    fp: fp_cfg.clone(),
+                    warmup_days: warmup,
+                    panel_scope: prepared.panel_scope.clone(),
+                    dedup_gate: DedupGateConfig {
+                        max_abs_rank_corr: limit,
+                        allow_replace: false,
+                        ..Default::default()
+                    },
+                    candidates: vec![DedupCandidateSpec {
+                        candidate_pos: 0,
+                        expr_toml: seed.raw.clone(),
+                        expr_hash: seed.checked.expr_hash.clone(),
+                        historical_suspect_ids: hits.iter().map(|h| h.id).collect(),
+                    }],
+                    historical_factors: hits
+                        .iter()
+                        .map(|h| (h.id, active[&h.id].raw.clone()))
+                        .collect(),
+                    intra_round_pairs: vec![],
+                };
+                let ComputeResponse::DedupCompleted(out) =
+                    compute(backend, ComputeRequest::ExactDedup(req), execution.stop)?
+                else {
+                    return Err(proto_error(ProtoError::Invalid("expected DedupCompleted")));
+                };
+                stashed
+                    .entry(warmup)
+                    .or_default()
+                    .insert(seed.checked.expr_hash.clone());
+                if out
+                    .historical_conflicts_by_pos
+                    .get(&0)
+                    .is_some_and(|c| !c.is_empty())
+                {
+                    report.corr_rejected += 1;
+                    continue;
+                }
+            }
+            active.insert(
+                seed.id,
+                Accepted {
+                    raw: seed.raw.clone(),
+                    warmup: seed.checked.warmup_days,
+                    fp: PreparedFingerprint::new(fp.clone()),
+                },
+            );
+            selected.push((winner, fp));
+        }
+        if !execution.record_dedup_progress(db, total - winners.len(), report)? {
+            return Ok(None);
+        }
+    }
+    for (warmup_days, hashes) in stashed {
+        let req = FinalizeRoundBatch {
+            panel_scope: prepared.panel_scope.clone(),
+            warmup_days,
+            clear_stash_hashes: hashes.into_iter().collect(),
+            ..Default::default()
+        };
+        let ComputeResponse::RoundFinalized =
+            compute(backend, ComputeRequest::FinalizeRound(req), execution.stop)?
+        else {
+            return Err(proto_error(ProtoError::Invalid("expected RoundFinalized")));
+        };
+    }
+    Ok(Some(selected))
+}
+pub fn seed_study(
+    store: &FactorStore,
+    study_target: Option<&str>,
+    data: &mut DataEngine,
+    pool: Option<&ComputePool>,
+    opts: &StudySeedOptions,
+) -> Result<StudySeedReport> {
+    let run = store.create_study_seed_run(study_target, opts)?;
+    match store.execute_study_seed_run(run.id, data, pool, None) {
+        Ok(StudySeedExecutionOutcome::Completed(run)) => {
+            run.report.ok_or_else(|| invalid("missing seed report"))
+        }
+        Ok(StudySeedExecutionOutcome::Interrupted) => {
+            Err(FactorStoreError::Conflict("study seed interrupted".into()))
+        }
+        Err(err) => {
+            store.record_study_seed_run_failure(run.id, &err.to_string(), true)?;
+            Err(err)
+        }
+    }
+}
+
+pub fn execute_study_seed_run(
+    store: &FactorStore,
+    run_id: i64,
+    data: &mut DataEngine,
+    pool: Option<&ComputePool>,
+    stop: Option<&AtomicBool>,
+) -> Result<StudySeedExecutionOutcome> {
+    let owned = temp_pool(
+        pool,
+        store.get_study_seed_run(run_id)?.options.compute_threads,
+    );
+    KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
+        execute_study_seed_run_with_backend(store, run_id, backend, stop)
+    })
+}
+
+pub fn execute_study_seed_run_with_backend(
+    store: &FactorStore,
+    run_id: i64,
+    backend: &mut dyn KernelBackend,
+    stop: Option<&AtomicBool>,
+) -> Result<StudySeedExecutionOutcome> {
+    match execute_seed_inner(store, run_id, backend, stop) {
+        Err(FactorStoreError::Interrupted(_)) => Ok(StudySeedExecutionOutcome::Interrupted),
+        result => result,
+    }
+}
+fn execute_seed_inner(
+    store: &FactorStore,
+    run_id: i64,
+    backend: &mut dyn KernelBackend,
+    stop: Option<&AtomicBool>,
+) -> Result<StudySeedExecutionOutcome> {
+    use StudySeedExecutionOutcome::*;
+    use StudySeedRunPhase as Phase;
+    let started = Instant::now();
+    let mut run = store.get_study_seed_run(run_id)?;
+    if run.status == StudySeedRunStatus::Queued {
+        run = store.mark_study_seed_run_running(run_id, false)?;
+    }
+    match run.status {
+        StudySeedRunStatus::Completed => return Ok(Completed(run)),
+        StudySeedRunStatus::Running => {}
+        _ => return Ok(Interrupted),
+    }
+    let opts = &run.options;
+    let execution = SeedExecution {
+        id: run_id,
+        resume_count: run.resume_count,
+        opts,
+        stop,
+    };
+    let mut db = store.research_session(false)?;
+    if !execution.phase(&db, Phase::Curating)? {
+        return Ok(Interrupted);
+    }
+    let study = db.mining_study(run.study_id)?;
+    let seq = run.segment_seq;
+    if study.current_segment_seq != seq {
+        return Err(FactorStoreError::StudyBoundaryViolation(
+            "mining segment changed".into(),
+        ));
+    }
+    if opts.auto_curate && store.curation_stats()?.pending_factors > 0 {
+        let result = curate(
+            store,
+            backend,
+            &CurateOptions::default(),
+            Some(&execution),
+            None,
+        );
+        if execution.interrupted(&db)? {
+            return Ok(Interrupted);
+        }
+        result?;
+    }
+    if !execution.phase(&db, Phase::Selecting)? {
+        return Ok(Interrupted);
+    }
+    let seg = study
+        .segment(seq)
+        .ok_or_else(|| invalid("missing mining segment"))?;
+    let request = PrepareSeedEvalRequest {
+        segment_start: parse_stored(seg.start_date.clone())?,
+        segment_end: seg.end_date.clone().map(parse_stored).transpose()?,
+        universe: parse_stored(study.universe.clone())?,
+        benchmark: parse_stored(study.benchmark.clone())?,
+        min_list_days: study
+            .min_list_days
+            .try_into()
+            .map_err(|_| invalid("invalid min_list_days"))?,
+        neutralize: if study.neutralize == "none" {
+            NeutralizeMode::None
+        } else {
+            parse_stored(study.neutralize.clone())?
+        },
+        exec_price: parse_stored(study.exec_price.clone())?,
+    };
+    let ComputeResponse::SeedEvalPrepared(prepared) =
+        compute(backend, ComputeRequest::PrepareSeedEval(request), stop)?
+    else {
+        return Err(proto_error(ProtoError::Invalid(
+            "expected SeedEvalPrepared",
+        )));
+    };
+    let seeds = db.seed_candidates(&study, prepared.resolved_end, &execution)?;
+    if execution.interrupted(&db)? {
+        return Ok(Interrupted);
+    }
+    let mut report = StudySeedReport {
+        study_id: study.id,
+        study_name: study.name.clone(),
+        segment_seq: seq,
+        candidates_eligible: seeds.len(),
+        ..Default::default()
+    };
+    let Some(winners) =
+        evaluate_seeds(&execution, &mut db, backend, &prepared, seeds, &mut report)?
+    else {
+        return Ok(Interrupted);
+    };
+    if !execution.phase(&db, Phase::Deduping)? {
+        return Ok(Interrupted);
+    }
+    let Some(selected) = orthogonal(
+        &execution,
+        &db,
+        store,
+        backend,
+        &prepared,
+        winners,
+        &mut report,
+    )?
+    else {
+        return Ok(Interrupted);
+    };
+    if !execution.phase(&db, Phase::Admitting)? {
+        return Ok(Interrupted);
+    }
+    execution.complete(
+        &mut db,
+        &study,
+        selected
+            .into_iter()
+            .map(|(winner, fingerprint)| SelectedSeed {
+                seed: winner.seed,
+                flipped: winner.flipped,
+                fingerprint,
+            }),
+        report,
+        started,
+    )
+}

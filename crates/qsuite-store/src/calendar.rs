@@ -49,7 +49,7 @@ pub fn write_trading_calendar_parquet(
     let mut writer = ArrowWriter::try_new(file, schema, Some(props))?;
     writer.write(&batch)?;
     let file = writer.into_inner()?;
-    file.sync_all()?;
+    qsuite_storage::fs::sync_file_for_path(&file, path)?;
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 use super::*;
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
-use qsuite_eval::FactorFingerprint;
+use qsuite_factor_types::eval::FactorFingerprint;
 use std::io::{Read, Write};
 
 impl FactorStore {
@@ -12,11 +12,12 @@ impl FactorStore {
         if batch.is_empty() {
             return Ok(());
         }
-        let mut conn = self.open_rw()?;
-        let tx = conn.transaction()?;
-        Self::write_fingerprints(&tx, batch)?;
-        tx.commit()?;
-        Ok(())
+        self.with_rw(|conn| {
+            let tx = conn.transaction()?;
+            Self::write_fingerprints(&tx, batch)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
     pub(super) fn write_fingerprints(
         tx: &Connection,

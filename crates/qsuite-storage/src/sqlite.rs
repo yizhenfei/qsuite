@@ -1,7 +1,10 @@
 use std::{
+    fmt,
     fs::File,
     io,
-    path::Path,
+    ops::{Deref, DerefMut},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -10,7 +13,11 @@ use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-use crate::{Result, StorageError, StorageSettings, error::require_path, fs::ensure_dir};
+use crate::{
+    Result, StorageError, StorageSettings,
+    error::require_path,
+    fs::{ensure_dir, sync_file_for_path},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SqliteConfig {
@@ -33,6 +40,148 @@ impl From<&StorageSettings> for SqliteConfig {
             busy_timeout_ms: settings.sqlite_busy_timeout_ms,
             cache_size_kb: settings.sqlite_cache_size_kb.into(),
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct SqlitePool(Arc<PoolInner>);
+
+struct PoolInner {
+    path: PathBuf,
+    config: SqliteConfig,
+    read_capacity: usize,
+    writer: Mutex<Connection>,
+    readers: Mutex<Vec<Connection>>,
+    reader_available: Condvar,
+}
+
+impl fmt::Debug for SqlitePool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqlitePool")
+            .field("path", &self.0.path)
+            .field("config", &self.0.config)
+            .field("read_capacity", &self.0.read_capacity)
+            .finish()
+    }
+}
+
+pub struct PooledReader<'a> {
+    pool: &'a PoolInner,
+    conn: Option<Connection>,
+}
+
+impl Deref for PooledReader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("checked out reader")
+    }
+}
+
+impl DerefMut for PooledReader<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("checked out reader")
+    }
+}
+
+impl Drop for PooledReader<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool
+                .readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(conn);
+            self.pool.reader_available.notify_one();
+        }
+    }
+}
+
+impl SqlitePool {
+    pub fn open(
+        path: impl AsRef<Path>,
+        cfg: &SqliteConfig,
+        read_connections: usize,
+    ) -> Result<Self> {
+        Self::open_with_init(path, cfg, read_connections, |_| Ok::<_, StorageError>(()))
+    }
+
+    pub fn open_with_init<E: From<StorageError>>(
+        path: impl AsRef<Path>,
+        cfg: &SqliteConfig,
+        read_connections: usize,
+        init: impl FnOnce(&mut Connection) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E> {
+        let path = path.as_ref().to_path_buf();
+        if path == Path::new(":memory:") {
+            return Err(StorageError::io(
+                "open SQLite pool",
+                &path,
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SQLite pool requires a database file",
+                ),
+            )
+            .into());
+        }
+        let mut writer = open_read_write(&path, cfg)?;
+        init(&mut writer)?;
+        let read_capacity = read_connections.max(1);
+        let readers = (0..read_capacity)
+            .map(|_| open_read_only(&path, cfg))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self(Arc::new(PoolInner {
+            path,
+            config: *cfg,
+            read_capacity,
+            writer: Mutex::new(writer),
+            readers: Mutex::new(readers),
+            reader_available: Condvar::new(),
+        })))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+    pub fn config(&self) -> &SqliteConfig {
+        &self.0.config
+    }
+
+    pub fn read(&self) -> PooledReader<'_> {
+        let pool = &self.0;
+        let mut readers = pool.readers.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(conn) = readers.pop() {
+                return PooledReader {
+                    pool,
+                    conn: Some(conn),
+                };
+            }
+            readers = pool
+                .reader_available
+                .wait(readers)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub fn with_writer<T, E>(
+        &self,
+        work: impl FnOnce(&mut Connection) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let mut guard = self.0.writer.lock().unwrap_or_else(|e| e.into_inner());
+        work(&mut guard)
+    }
+
+    pub fn write_tx<T, E: From<rusqlite::Error>>(
+        &self,
+        work: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let out = work(&tx)?;
+            tx.commit()?;
+            Ok(out)
+        })
     }
 }
 
@@ -356,14 +505,12 @@ pub fn vacuum_into(conn: &Connection, destination: &Path) -> Result<()> {
         )
     })?;
     conn.execute("VACUUM INTO ?1", [path])?;
-    temp.as_file()
-        .sync_all()
+    sync_file_for_path(temp.as_file(), destination)
         .map_err(|error| StorageError::io("sync temporary backup for", destination, error))?;
     temp.persist(destination)
         .map_err(|error| StorageError::io("replace backup", destination, error.error))?;
     #[cfg(unix)]
-    parent_file
-        .sync_all()
+    sync_file_for_path(&parent_file, parent)
         .map_err(|error| StorageError::io("sync backup directory", parent, error))?;
     Ok(())
 }

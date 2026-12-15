@@ -1,12 +1,15 @@
 import type {
+  AutoscalerSnapshot, UpdateAutoscalerSettingsInput,
   CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
-  AuthState, CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
+  AuthState, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
+  CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
   FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
-  StudySeedInput, StudySeedRunRecord, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
+  FactorImportDefaults, FactorImportSettings,
+  MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput, WorkerNode,
+  StudySeedInput, StudySeedRunRecord, SubmitBackgroundTaskInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -75,6 +78,11 @@ export const api = {
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
   logout: () => write<{ authenticated: false }>('/auth/logout', 'POST'),
   status: (signal?: AbortSignal) => request<ServiceStatus>('/status', { signal }),
+  autoscaler: (signal?: AbortSignal) => request<AutoscalerSnapshot>('/autoscaler', { signal }),
+  updateAutoscalerSettings: (input: UpdateAutoscalerSettingsInput) =>
+    write<AutoscalerSnapshot>('/autoscaler/settings', 'PUT', input),
+  releaseAllAutoscalerInstances: () => write<AutoscalerSnapshot>('/autoscaler/release-all', 'POST'),
+  workers: (signal?: AbortSignal) => request<WorkerNode[]>('/workers', { signal }),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
   studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
     request<StudyPage>(`/studies${queryString(params)}`, { signal }),
@@ -99,6 +107,15 @@ export const api = {
   retryStudySeedRun: (studyId: number, runId: number) => write<StudySeedRunRecord>(`/studies/${studyId}/seed-runs/${runId}/retry`, 'POST'),
   curationStats: (signal?: AbortSignal) => request<CurationStats>('/curation/stats', { signal }),
   runCuration: (mode: CurationRunMode = 'incremental') => write<CurationRunRecord>('/curation/run', 'POST', { mode }),
+  backgroundTasks: (
+    params: { status?: BackgroundTaskFilter; kind?: BackgroundTaskKind; limit?: number; offset?: number },
+    signal?: AbortSignal,
+  ) => request<BackgroundTaskPage>(`/background-tasks${queryString(params)}`, { signal }),
+  backgroundTask: (id: number, signal?: AbortSignal) => request<BackgroundTask>(`/background-tasks/${id}`, { signal }),
+  submitBackgroundTask: (input: SubmitBackgroundTaskInput) => write<BackgroundTask>('/background-tasks', 'POST', input),
+  pauseBackgroundTask: (id: number) => write<BackgroundTask>(`/background-tasks/${id}/pause`, 'POST'),
+  resumeBackgroundTask: (id: number) => write<BackgroundTask>(`/background-tasks/${id}/resume`, 'POST'),
+  cancelBackgroundTask: (id: number) => write<BackgroundTask>(`/background-tasks/${id}/cancel`, 'POST'),
   factorCuration: (id: number, signal?: AbortSignal) => request<FactorCurationDetail>(`/factors/${id}/curation`, { signal }),
   setCurationOverride: (id: number, value: CurationOverride | null) =>
     write<FactorCurationRecord>(`/factors/${id}/curation-override`, 'PUT', { override: value }),
@@ -143,6 +160,8 @@ export const api = {
   updateParser: (input: PricingParserSetting) => write<PricingParserSetting>('/settings/pricing-parser', 'PUT', input),
   miningUniverses: (signal: AbortSignal) => request<MiningUniverse[]>('/mining/universes', { signal }),
   miningBenchmarks: (signal: AbortSignal) => request<MiningBenchmark[]>('/mining/benchmarks', { signal }),
+  factorImportSettings: (signal?: AbortSignal) => request<FactorImportSettings>('/settings/factor-import', { signal }),
+  updateFactorImportSettings: (input: FactorImportDefaults) => write<FactorImportSettings>('/settings/factor-import', 'PUT', input),
   miningSettings: (signal: AbortSignal) => request<MiningSettings>('/settings/mining', { signal }),
   updateMiningSettings: (input: MiningSettingsInput) => write<MiningSettings>('/settings/mining', 'PUT', input),
   siteSettings: (signal: AbortSignal) => request<SiteSettings>('/settings/site', { signal }),

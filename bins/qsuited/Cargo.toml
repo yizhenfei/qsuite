@@ -18,8 +18,9 @@ chrono.workspace = true
 qsuite-backtest-store.workspace = true
 qsuite-factor-store.workspace = true
 qsuite-jobs.workspace = true
+qsuite-worker-proto.workspace = true
 qsuite-pricing.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { workspace = true, features = ["sqlite"] }
 qsuite-store.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -33,7 +34,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
-qsuite-llm.workspace = true
+qsuite-llm-client.workspace = true
 
 [lints]
 workspace = true

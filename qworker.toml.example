@@ -1,0 +1,20 @@
+[node]
+# 节点可读名称（可选；留空时默认取宿主机/容器 hostname，用于 Web 控制台展示）
+# name = "spot-ecs-01"
+# 主节点内网 Worker 服务地址（必填，支持 host:port 或 ws://host:port）
+master = "172.16.0.10:7879"
+# 与主节点 qsuited.toml 中 [worker_server].auth_token 一致的预共享接入密钥（权限须收紧至 0600）
+auth_token = "replace-with-64-hex-random-token"
+
+[cas]
+# 算力机本地 SSD 行情 CAS 按需缓存目录（必填）
+cache_dir = "/var/cache/qworker/cas"
+# 本地磁盘缓存上限（GiB，默认 20，超出按 LRU 自动淘汰未引用的历史分片）
+max_cache_gb = 20
+
+[worker]
+# 可选覆写：默认自动探测容器/宿主机全部可见 CPU 核心数（100% 吃满按量算力机）
+# compute_threads = 32
+# 行情特征块与历史去重面板内存 LRU 上限（MiB，可选；未填时按探测到的物理内存各分配 25%，保底 2048 MiB）
+# field_cache_mb = 4096
+# dedup_panel_cache_mb = 4096

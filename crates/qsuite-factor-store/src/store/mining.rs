@@ -135,17 +135,17 @@ impl FactorStore {
         study_id: i64,
         input: CreateMiningRunInput<'_>,
     ) -> Result<MiningRunRecord> {
-        let mut conn = self.open_rw()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_phase(&load_study(&tx, Some(study_id))?, PhaseKind::FactorMining)?;
-        let run=tx.query_row(
-            "INSERT INTO mining_runs (model,endpoint,config_hash,config_toml,status,started_at,updated_at,study_id)
-             VALUES (?1,?2,?3,?4,'running',?5,?5,?6) RETURNING *",
-            params![input.model, input.endpoint, input.config_hash, input.config_toml, now(),study_id],
-            MiningRunRecord::read,
-        )?;
-        tx.commit()?;
-        Ok(run)
+        self.write_tx(|tx| {
+            require_phase(&load_study(tx, Some(study_id))?, PhaseKind::FactorMining)?;
+            let run=tx.query_row(
+                "INSERT INTO mining_runs (model,endpoint,config_hash,config_toml,status,started_at,updated_at,study_id)
+                 VALUES (?1,?2,?3,?4,'running',?5,?5,?6) RETURNING *",
+                params![input.model, input.endpoint, input.config_hash, input.config_toml, now(),study_id],
+                MiningRunRecord::read,
+            )?;
+
+            Ok(run)
+        })
     }
     pub fn get_mining_run(&self, run_id: i64) -> Result<MiningRunRecord> {
         let missing = || FactorStoreError::NotFound(format!("mining run #{run_id}"));
@@ -160,27 +160,33 @@ impl FactorStore {
     }
     pub fn update_mining_run(&self, input: UpdateMiningRunInput) -> Result<MiningRunRecord> {
         let target = format!("mining run #{}", input.run_id);
-        self.existing_rw(&target)?.query_row(
-            "UPDATE mining_runs SET status=?1, rounds_completed=?2, total_generated=?3,
-             total_accepted=?4, prompt_tokens=?5, completion_tokens=?6, updated_at=?7 WHERE id=?8 RETURNING *",
-            params![input.status.to_string(), input.rounds_completed, input.total_generated,
-                input.total_accepted, input.prompt_tokens, input.completion_tokens, now(), input.run_id],
-            MiningRunRecord::read,
-        ).optional()?.ok_or(FactorStoreError::NotFound(target))
+        self.require_database(&target)?;
+        self.with_rw(|conn| {
+            conn.query_row(
+                "UPDATE mining_runs SET status=?1, rounds_completed=?2, total_generated=?3,
+                 total_accepted=?4, prompt_tokens=?5, completion_tokens=?6, updated_at=?7 WHERE id=?8 RETURNING *",
+                params![input.status.to_string(), input.rounds_completed, input.total_generated,
+                    input.total_accepted, input.prompt_tokens, input.completion_tokens, now(), input.run_id],
+                MiningRunRecord::read,
+            ).optional()?.ok_or(FactorStoreError::NotFound(target))
+        })
     }
     pub fn record_mining_attempt(
         &self,
         input: CreateMiningAttemptInput<'_>,
     ) -> Result<MiningAttemptRecord> {
-        Ok(self.existing_rw(&format!("mining run #{}", input.run_id))?.query_row(
-            "INSERT INTO mining_attempts (run_id,round_no,candidate_index,factor_id,expr_hash,hypothesis,
-             raw_expr_toml,repair_count,outcome,diagnostic_json,created_at,canonical_hash)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING *",
-            params![input.run_id, input.round_no, input.candidate_index, input.factor_id, input.expr_hash,
-                input.hypothesis, input.raw_expr_toml, input.repair_count,
-                input.outcome.to_string(), input.diagnostic_json, now(), input.canonical_hash],
-            MiningAttemptRecord::read,
-        )?)
+        self.require_database(&format!("mining run #{}", input.run_id))?;
+        self.with_rw(|conn| {
+            Ok(conn.query_row(
+                "INSERT INTO mining_attempts (run_id,round_no,candidate_index,factor_id,expr_hash,hypothesis,
+                 raw_expr_toml,repair_count,outcome,diagnostic_json,created_at,canonical_hash)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING *",
+                params![input.run_id, input.round_no, input.candidate_index, input.factor_id, input.expr_hash,
+                    input.hypothesis, input.raw_expr_toml, input.repair_count,
+                    input.outcome.to_string(), input.diagnostic_json, now(), input.canonical_hash],
+                MiningAttemptRecord::read,
+            )?)
+        })
     }
     pub fn list_mining_attempts(&self, run_id: i64) -> Result<Vec<MiningAttemptRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else {
@@ -200,9 +206,9 @@ impl FactorStore {
         &self,
         input: CreateMiningMessageInput<'_>,
     ) -> Result<MiningMessageRecord> {
-        Ok(self
-            .existing_rw(&format!("mining run #{}", input.run_id))?
-            .query_row(
+        self.require_database(&format!("mining run #{}", input.run_id))?;
+        self.with_rw(|conn| {
+            Ok(conn.query_row(
                 "INSERT INTO mining_messages (run_id,round_no,seq,role,content,reasoning_content,
              parse_error,prompt_tokens,cached_tokens,completion_tokens,llm_ms,created_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) RETURNING *",
@@ -222,6 +228,7 @@ impl FactorStore {
                 ],
                 MiningMessageRecord::read,
             )?)
+        })
     }
 
     pub fn list_mining_messages(&self, run_id: i64) -> Result<Vec<MiningMessageRecord>> {
@@ -404,7 +411,7 @@ impl FactorStore {
         &self,
         canonical_hashes: &[&str],
     ) -> Result<std::collections::HashMap<String, Vec<CanonicalHistoryEntry>>> {
-        if !self.path.try_exists()? {
+        if !self.exists()? {
             return Ok(std::collections::HashMap::new());
         }
         self.lookup_canonical_history_in_study(self.resolve_study(None)?.id, canonical_hashes)

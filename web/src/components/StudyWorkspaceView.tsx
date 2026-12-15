@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySeedInput, StudySeedRunRecord, StudySegment } from '../api/types';
+import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySeedRunRecord, StudySegment } from '../api/types';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
@@ -15,6 +15,7 @@ import type { StudyCombineRunRecord } from '../api/types';
 import { useStudyLabels } from './studyLabels';
 import JobsView from './JobsView';
 import FactorsView from './FactorsView';
+import { FactorImportFields, factorImportDraft, parseFactorImport, type FactorImportDraft } from './FactorImportFields';
 import StudySeedsView from './StudySeedsView';
 
 function Lock() {
@@ -44,7 +45,7 @@ function Overview({ detail, canSeed, onSeed, onVoid }: {
         <span className="muted">
           当前已采纳 <span className="mono">{detail.accepted_expr_count}</span> 个公式因子（共 <span className="mono">{detail.total_factor_count}</span> 项）
         </span>
-        <button type="button" className="button primary" onClick={onSeed}>导入存量种子</button>
+        <button type="button" className="button primary" onClick={onSeed}>导入存量因子</button>
       </div>
     )}
     <div className="factor-grid">
@@ -121,45 +122,16 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const [maxCorr, setMaxCorr] = useState('0.70');
-  const [minFitness, setMinFitness] = useState('1.0');
-  const [minRankIc, setMinRankIc] = useState('0.02');
-  const [minAutocorr, setMinAutocorr] = useState('');
-  const [autoFlipSign, setAutoFlipSign] = useState(true);
+  const settings = useQuery(api.factorImportSettings);
+  const [draft, setDraft] = useState<FactorImportDraft>();
+  const fields = draft ?? factorImportDraft(settings.data?.current);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const corr = Number(maxCorr);
-    const fitness = Number(minFitness);
-    const rankIc = Number(minRankIc);
-    if (!Number.isFinite(corr) || corr <= 0 || corr > 1) {
-      setError('相关性上限需在 (0, 1] 区间内');
-      return;
-    }
-    if (!Number.isFinite(fitness) || !Number.isFinite(rankIc) || rankIc < 0) {
-      setError('请输入有效的最低 Fitness 与最低 RankIC 阈值');
-      return;
-    }
-    let autocorr: number | null = null;
-    if (minAutocorr.trim() !== '') {
-      const parsed = Number(minAutocorr);
-      if (!Number.isFinite(parsed) || parsed < -1 || parsed > 1) {
-        setError('日秩自相关下限需在 [-1, 1] 区间内');
-        return;
-      }
-      autocorr = parsed;
-    }
-    const input: StudySeedInput = {
-      auto_curate: true,
-      max_abs_rank_corr: corr,
-      min_fitness: fitness,
-      min_rank_ic_mean: rankIc,
-      min_autocorr: autocorr,
-      auto_flip_sign: autoFlipSign,
-    };
     setBusy(true);
     setError(undefined);
     try {
+      const input = { auto_curate: true, ...parseFactorImport(fields) };
       onSuccess(await api.seedStudy(study.id, input));
     } catch (cause) {
       setError(errorMessage(cause));
@@ -168,44 +140,19 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
   }
 
   return (
-    <Dialog title="导入存量种子因子" busy={busy} onClose={onClose}>
+    <Dialog title="导入存量因子" busy={busy} onClose={onClose}>
       <form className="dialog-form" onSubmit={(event) => void submit(event)}>
         <div className="dialog-body form-stack">
           <p className="muted">
-            将从全局代表因子池筛选适配 <span className="mono">{study.universe}</span> 的候选种子，并在「{segment.name}」（<span className="mono">{range(segment)}</span>）内执行正交化回测准入，严禁跨越当前样本段边界。
+            将从全局代表因子池筛选适配 <span className="mono">{study.universe}</span> 的候选因子，并在「{segment.name}」（<span className="mono">{range(segment)}</span>）内执行正交化回测准入，严禁跨越当前样本段边界。
           </p>
-          <div className="field-grid two">
-            <label>
-              截面秩相关上限
-              <input className="mono" type="number" step="0.01" min="0.05" max="1"
-                disabled={busy} value={maxCorr} onChange={(e) => setMaxCorr(e.target.value)} />
-            </label>
-            <label>
-              最低 Fitness
-              <input className="mono" type="number" step="0.1"
-                disabled={busy} value={minFitness} onChange={(e) => setMinFitness(e.target.value)} />
-            </label>
-            <label>
-              最低 |RankIC|
-              <input className="mono" type="number" step="0.005" min="0"
-                disabled={busy} value={minRankIc} onChange={(e) => setMinRankIc(e.target.value)} />
-            </label>
-            <label>
-              日秩自相关下限（选填）
-              <input className="mono" type="number" step="0.05" min="-1" max="1" placeholder="如 0.85（控制低换手）"
-                disabled={busy} value={minAutocorr} onChange={(e) => setMinAutocorr(e.target.value)} />
-            </label>
-          </div>
-          <label className="check-label">
-            <input type="checkbox" disabled={busy} checked={autoFlipSign}
-              onChange={(e) => setAutoFlipSign(e.target.checked)} />
-            <span>反向显著信号自动翻转符号后复评导入</span>
-          </label>
+          <ErrorText message={settings.error} retry={settings.retry} />
+          <FactorImportFields fields={fields} onChange={setDraft} busy={busy} />
           <ErrorText message={error} />
         </div>
         <footer className="dialog-footer">
           <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
-          <button type="submit" className="button primary" disabled={busy}>
+          <button type="submit" className="button primary" disabled={busy || settings.loading}>
             {busy ? '正在提交…' : '开始导入'}
           </button>
         </footer>
@@ -296,7 +243,7 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     query.retry();
     refreshStatus();
     onSubviewChange('mining-seeds');
-    notify(`已启动种子导入任务 #${run.id}，可在「种子导入」查看实时进度`, 'green');
+    notify(`已启动因子导入任务 #${run.id}，可在「因子导入」查看实时进度`, 'green');
   }
 
   return <div className="study-workspace">

@@ -1,12 +1,11 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
-use crate::CombineFoldProgress;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use qsuite_core::{RiskStatus, SecurityId, TradeDate};
 use qsuite_data_engine::{DataEngine, DataRequest, DataView};
-use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec};
+use qsuite_eval::{EvalConfig, EvalConfigExt, EvalContext, NeutralizeMode, UniverseSpec};
 use qsuite_factor::{CheckedFactor, FieldSet};
 use qsuite_factor::{FactorSpec, MarketPanel, UniverseMask, check_factor, evaluate_on_panel_from};
 use qsuite_lgbm::{Booster, ImportanceType, LgbmLibrary};
@@ -17,6 +16,13 @@ use crate::{
     FeatureImportanceRow, FeaturePreprocess, FoldModelSnapshot, FoldSummary, LabelMode, WindowMode,
     preprocess,
 };
+
+#[derive(Debug, Clone)]
+pub struct CombineFoldProgress {
+    pub done_folds: usize,
+    pub total_folds: usize,
+    pub fold: FoldSummary,
+}
 
 struct Fold {
     train: Range<usize>,
@@ -383,14 +389,19 @@ pub fn run_combine_with_runtime(
             .as_ref()
             .map(|rows| grid.dataset(rows.clone(), &labels, fold_index, "validation"))
             .transpose()?;
-        let (booster, summary) = Booster::train_with_library(
+        let (booster, summary) = Booster::train_with_cancellation(
             &library,
             &train_x,
             &train_y,
             valid.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice())),
             grid.features,
             &params,
-        )?;
+            &stopped,
+        )
+        .map_err(|error| match error {
+            qsuite_lgbm::LgbmError::Cancelled => CombineError::Cancelled,
+            other => other.into(),
+        })?;
         let pred_cells: Vec<_> = grid
             .cells(fold.pred.clone())
             .filter(|&cell| grid.members[cell])
@@ -724,7 +735,7 @@ mod tests {
             ..CombineConfig::default()
         };
         assert!(matches!(
-            invalid.validate(),
+            invalid.validate().map_err(CombineError::from),
             Err(CombineError::InvalidConfig(_))
         ));
     }

@@ -562,6 +562,8 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .factor-bars .numeric { text-align: right; white-space: nowrap; }
 .factor-bar { display: block; height: 6px; overflow: hidden; border-radius: 4px; background: rgb(255 255 255 / 6%); }
 .factor-bar > span { display: block; height: 100%; border-radius: inherit; background: currentColor; }
+.task-progress { display: grid; gap: 5px; min-width: 176px; }
+.task-progress-meta { display: flex; justify-content: space-between; gap: 10px; font-size: 11.5px; }
 
 @media (max-width: 1023px) {
   .pricing-cards, .settings-grid { grid-template-columns: minmax(0, 1fr); }

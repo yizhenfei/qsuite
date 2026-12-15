@@ -276,6 +276,11 @@ impl HttpClient {
         }
     }
 
+    /// Returns the client's base [`HttpConfig`].
+    pub fn config(&self) -> &HttpConfig {
+        &self.config
+    }
+
     /// Registers a callback for download progress on each request attempt.
     pub fn with_download_progress(mut self, callback: ProgressCallback) -> Self {
         self.download_progress = Some(callback);

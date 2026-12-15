@@ -4,14 +4,15 @@ use std::ffi::{CStr, CString, c_int, c_void};
 use std::fmt;
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::str::FromStr;
+
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum LgbmError {
+    #[error("LightGBM training cancelled")]
+    Cancelled,
     #[error("failed to load LightGBM library: {0}")]
     LibraryLoad(String),
     #[error("invalid LightGBM input: {0}")]
@@ -80,162 +81,17 @@ impl LgbmLibrary {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Objective {
-    Regression,
-    Huber,
-}
-
-impl fmt::Display for Objective {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Regression => "regression",
-            Self::Huber => "huber",
-        })
+pub use qsuite_factor_types::combine::{ImportanceType, Objective, TrainParams, TrainTypeError};
+impl From<TrainTypeError> for LgbmError {
+    fn from(TrainTypeError::InvalidInput(message): TrainTypeError) -> Self {
+        Self::InvalidInput(message)
     }
 }
-
-impl FromStr for Objective {
-    type Err = LgbmError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "regression" => Ok(Self::Regression),
-            "huber" => Ok(Self::Huber),
-            _ => Err(LgbmError::InvalidInput(format!(
-                "unknown objective {value:?}"
-            ))),
-        }
-    }
+fn native_params(params: &TrainParams) -> Result<CString, LgbmError> {
+    params.validate()?;
+    CString::new(params.to_param_string())
+        .map_err(|_| LgbmError::InvalidInput("parameters contain a NUL byte".into()))
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportanceType {
-    Split,
-    Gain,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TrainParams {
-    pub objective: Objective,
-    pub num_boost_round: usize,
-    pub early_stopping_rounds: usize,
-    pub learning_rate: f64,
-    pub num_leaves: i32,
-    pub max_depth: i32,
-    pub min_data_in_leaf: i32,
-    pub feature_fraction: f64,
-    pub bagging_fraction: f64,
-    pub bagging_freq: i32,
-    pub lambda_l1: f64,
-    pub lambda_l2: f64,
-    pub seed: i32,
-    pub num_threads: i32,
-}
-
-impl Default for TrainParams {
-    fn default() -> Self {
-        Self {
-            objective: Objective::Regression,
-            num_boost_round: 100,
-            early_stopping_rounds: 30,
-            learning_rate: 0.05,
-            num_leaves: 15,
-            max_depth: 5,
-            min_data_in_leaf: 50,
-            feature_fraction: 0.8,
-            bagging_fraction: 0.8,
-            bagging_freq: 1,
-            lambda_l1: 0.0,
-            lambda_l2: 1.0,
-            seed: 42,
-            num_threads: 0,
-        }
-    }
-}
-
-impl TrainParams {
-    pub fn validate(&self) -> Result<(), LgbmError> {
-        checked_int(self.num_boost_round, "num_boost_round")?;
-        let checks = [
-            (self.num_boost_round > 0, "num_boost_round must be positive"),
-            (
-                self.learning_rate.is_finite() && self.learning_rate > 0.0,
-                "learning_rate must be positive and finite",
-            ),
-            (
-                (2..=131_072).contains(&self.num_leaves),
-                "num_leaves must be in 2..=131072",
-            ),
-            (
-                self.max_depth == -1 || self.max_depth > 0,
-                "max_depth must be -1 or positive",
-            ),
-            (
-                self.min_data_in_leaf > 0,
-                "min_data_in_leaf must be positive",
-            ),
-            (
-                self.feature_fraction > 0.0 && self.feature_fraction <= 1.0,
-                "feature_fraction must be in (0, 1]",
-            ),
-            (
-                self.bagging_fraction > 0.0 && self.bagging_fraction <= 1.0,
-                "bagging_fraction must be in (0, 1]",
-            ),
-            (self.bagging_freq >= 0, "bagging_freq must be nonnegative"),
-            (
-                self.lambda_l1.is_finite() && self.lambda_l1 >= 0.0,
-                "lambda_l1 must be finite and nonnegative",
-            ),
-            (
-                self.lambda_l2.is_finite() && self.lambda_l2 >= 0.0,
-                "lambda_l2 must be finite and nonnegative",
-            ),
-            (self.num_threads >= 0, "num_threads must be nonnegative"),
-        ];
-        for (valid, message) in checks {
-            if !valid {
-                return Err(LgbmError::InvalidInput(message.into()));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn to_param_string(&self) -> String {
-        let metric = match self.objective {
-            Objective::Regression => "l2",
-            Objective::Huber => "huber",
-        };
-        format!(
-            "objective={} metric={metric} num_iterations={} learning_rate={} num_leaves={} \
-             max_depth={} min_data_in_leaf={} feature_fraction={} bagging_fraction={} \
-             bagging_freq={} lambda_l1={} lambda_l2={} seed={} num_threads={} \
-             verbose=-1 force_col_wise=true deterministic=true",
-            self.objective,
-            self.num_boost_round,
-            self.learning_rate,
-            self.num_leaves,
-            self.max_depth,
-            self.min_data_in_leaf,
-            self.feature_fraction,
-            self.bagging_fraction,
-            self.bagging_freq,
-            self.lambda_l1,
-            self.lambda_l2,
-            self.seed,
-            self.num_threads,
-        )
-    }
-
-    fn native_params(&self) -> Result<CString, LgbmError> {
-        self.validate()?;
-        CString::new(self.to_param_string())
-            .map_err(|_| LgbmError::InvalidInput("parameters contain a NUL byte".into()))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainSummary {
     pub iterations_run: usize,
@@ -280,7 +136,7 @@ impl Dataset {
                 "reference feature count differs from the matrix".into(),
             ));
         }
-        let params = params.native_params()?;
+        let params = native_params(params)?;
         let reference = reference.map_or(ptr::null_mut(), |dataset| dataset.handle.as_ptr());
         let mut handle = ptr::null_mut();
         check_native(api, unsafe {
@@ -374,8 +230,20 @@ impl Booster {
         ncol: usize,
         params: &TrainParams,
     ) -> Result<(Self, TrainSummary), LgbmError> {
+        Self::train_with_cancellation(library, train_x, train_y, valid, ncol, params, || false)
+    }
+
+    pub fn train_with_cancellation(
+        library: &LgbmLibrary,
+        train_x: &[f32],
+        train_y: &[f32],
+        valid: Option<(&[f32], &[f32])>,
+        ncol: usize,
+        params: &TrainParams,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(Self, TrainSummary), LgbmError> {
         let api = &library.0;
-        let native_params = params.native_params()?;
+        let native_params = native_params(params)?;
         let mut train_ds = Dataset::from_matrix(api, train_x, train_y.len(), ncol, params, None)?;
         train_ds.set_label_f32(train_y)?;
         let valid_ds = valid
@@ -418,6 +286,9 @@ impl Booster {
             best_valid_loss: None,
         };
         for iteration in 1..=params.num_boost_round {
+            if stopped() {
+                return Err(LgbmError::Cancelled);
+            }
             let finished = booster.update_one_iter()?;
             summary.iterations_run = iteration;
             if booster.valid_ds.is_some() {
@@ -660,6 +531,24 @@ fn check_native(api: &ffi::RawApi, status: c_int) -> Result<(), LgbmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn training_can_stop_between_boosting_rounds() {
+        let library = LgbmLibrary::load_default().unwrap();
+        let x: Vec<_> = (0..100).map(|value| value as f32).collect();
+        let params = TrainParams {
+            min_data_in_leaf: 2,
+            num_threads: 1,
+            ..TrainParams::default()
+        };
+        let checks = std::cell::Cell::new(0);
+        let result = Booster::train_with_cancellation(&library, &x, &x, None, 1, &params, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        });
+        assert!(matches!(result, Err(LgbmError::Cancelled)));
+        assert_eq!(checks.get(), 2);
+    }
 
     #[test]
     #[allow(clippy::float_arithmetic)]

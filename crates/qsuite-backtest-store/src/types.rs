@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, error::Error, str::FromStr};
 
-use qsuite_backtest::{BacktestMetrics, DailyEquityRow};
 use qsuite_core::TradeDate;
+use qsuite_factor_types::backtest::{BacktestMetrics, DailyEquityRow};
 use rusqlite::{Row, types::Type};
 use rust_decimal::Decimal;
 use serde::Serialize;

@@ -475,7 +475,7 @@ qfactor study void <STUDY>
      - **侧栏顶部常驻当前阶段与推进动作**：左侧面板最上方直接展示当前所处样本段真实名称（如 `当前阶段：因子训练段`）及次级描边按钮 **`推进至 <下一样本段名称> →`**（当已处于末段时显示 **`完成课题`**），在任意子视图工作或折叠菜单时位置固定不跳动，且不与右侧画布工具栏的主按钮产生视觉冲突；
      - **下方采用单展开手风琴菜单（未解锁环节不展开子项）**：课题未配置的环节隐藏；**尚未推进开启的后置环节仅显示带线性锁图标的一级父项，不展开其子菜单**；已解锁的研究环节采用单展开手风琴（Single-Accordion）模式——**同一时刻最多仅展开一个父菜单的子菜单**：
        - **`概览`**（一级独立项）
-       - **`因子挖掘`**（子菜单：**`挖掘任务`**、**`种子导入`**、**`公式因子`**）
+       - **`因子挖掘`**（子菜单：**`挖掘任务`**、**`因子导入`**、**`公式因子`**）
        - **`因子合成`**（子菜单：**`合成任务`**、**`组合模型`**、**`特征重要性`**）
        - **`策略回测`**（子菜单：**`回测记录`**、**`回测对比`**）
        - **`样本外验收`**（一级独立项）
@@ -499,12 +499,13 @@ qfactor study void <STUDY>
 
 | 模块路径 | 核心改动职责 |
 | --- | --- |
-| `crates/qsuite-factor-store` | 新增 `factor` v9 迁移（含 `study_templates` 种子数据与存量基线自动纳管）；实现 `StudyTemplate`、`Study`（含状态分页/搜索）、`StudySegment`、`StudyPhase`、`StudyFactor` 强类型 CRUD、绑定不变量校验器、推进风险提示检查器、按 `current_segment_seq` 裁剪的多样本段因子查询及课题作用域挖掘记忆/去重接口。 |
-| `crates/qsuite-llm` / `bins/qworker` | `MineOrchestrator` 与去重门禁接入 `study_id` 作用域，确保候选去重、覆盖率统计、拥挤簇与避坑查询严格限定于目标课题。 |
+| `crates/qsuite-factor-store` | 新增 `factor` v9/v10/v11/v12 迁移（含 `study_templates` 种子数据、存量基线自动纳管、精选与种子运行表、课题合成任务表 `study_combine_runs` 及 `factor_lgbm_specs.base_factor_id`）；实现 `StudyTemplate`、`Study`、`StudyCombineRun` 等强类型纯 SQLite CRUD、结构化派生变更对比（`CombineDiff`）、池内最优单因子基准查询、绑定不变量校验器与推进风险提示检查器。 |
+| `crates/qsuite-research` | 承载依赖 `DataEngine`、`ComputePool` 与 `qsuite-combine` 的因子库精选（Curation）、课题因子导入（Study Seed）、课题异步因子合成训练归档及阶段推进后的已采纳组合模型新样本段自动评测工作流。 |
+| `crates/qsuite-mining` / `bins/qworker` | `MineOrchestrator` 与去重门禁接入 `study_id` 作用域，确保候选去重、覆盖率统计、拥挤簇与避坑查询严格限定于目标课题。 |
 | `crates/qsuite-backtest-store` / `bins/qbacktest` | 新增 `backtest` v2 迁移（`study_id`, `segment_seq`）；`qbacktest run --study` 实现绑定样本段自动路由与 `> end_c` 后置不可见硬拦截。 |
-| `crates/qsuite-jobs` / `bins/qsuited` | 新增 `jobs` v11 迁移（`study_id`）；提交挖掘任务强制校验 `factor_mining` 处于当前活跃样本段并自动派生 `[eval]` 口径；实现 `/api/study-templates`、`/api/studies/*` 分页查询与 `advance` 定版推进编排。 |
+| `crates/qsuite-jobs` / `bins/qsuited` | 新增 `jobs` v11 迁移（`study_id`）；实现 `/api/study-templates`、`/api/studies/*` 分页查询、FIFO 串行因子合成任务调度（`/api/studies/{target}/combine-runs` 与 `/single-factor-benchmark`）及 `advance` 定版推进编排。 |
 | `bins/qfactor` | 新增 `qfactor study` 子命令组；`create / eval / combine / list / show / status` 全量支持 `--study`、默认课题路由及 `current_segment_seq` 可见性防火墙。 |
-| `web` | 顶栏升级为「研究 ▾ → 研究课题」；实现「研究课题」分页列表页、单课题「顶部阶段推进 + 单展开手风琴左侧栏」工作区、模板驱动的新建课题弹窗、`概览` 页；原样复用并课题化接入 `JobsView`（挖掘任务）与 `FactorsView`（公式因子 + 已解锁样本段切换/对比），`因子合成` / `策略回测` / `样本外验收` 子视图本期留空占位。 |
+| `web` | 顶栏升级为「研究 ▾ → 研究课题」；实现「研究课题」分页列表页、单课题「顶部阶段推进 + 单展开手风琴左侧栏」工作区、模板驱动的新建课题弹窗、`概览` 页、`因子挖掘`（挖掘任务 / 因子导入 / 公式因子）与 `因子合成`（合成任务 / 组合模型 / 特征重要性 + 派生对比与剪枝弹窗）完整闭环，`策略回测` / `样本外验收` 子视图本期留空占位。 |
 
 **核心验收基线**：
 1. **静态不变量与数据库模板完备**：单测覆盖迁移后默认 4 套 `study_templates` 数据完整性，以及样本段日期重叠、研究环节绑定倒挂、`holdout_audit` 未独占末段、已启用课题篡改契约等非法输入的精确报错拦截；
