@@ -7,6 +7,7 @@ type Result<T> = std::result::Result<T, ProtoError>;
 fn date(value: &str) -> TradeDate {
     value.parse().expect("valid anchor date")
 }
+pub const SCREEN_BLOB_BUDGET: usize = MAX_MESSAGE_BYTES - 4 * 1024 * 1024;
 pub const CURATION_FP: FingerprintConfig = FingerprintConfig {
     sample_days: 64,
     coarse_margin: 0.0,
@@ -197,6 +198,9 @@ impl KernelSession<'_> {
                 .map(|fp| WireFingerprint::attach(fp, &mut blobs))
                 .transpose()?;
             items.push(item);
+        }
+        if blobs.len() > SCREEN_BLOB_BUDGET {
+            return Err(ProtoError::TooLarge);
         }
         Ok(CurateInspectOutput {
             meta,
@@ -389,4 +393,243 @@ pub fn seed_score(metrics: SeedScoreMetrics, gates: SeedScoreGates) -> (bool, Op
                 .is_none_or(|min| metrics.positive_year_ratio.is_some_and(|r| r >= min))
     });
     (passed, score)
+}
+
+use qsuite_eval::{PreparedFingerprint, screen_prepared};
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct RepBucket {
+    revision: u64,
+    reps: HashMap<i64, Arc<PreparedFingerprint>>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+pub struct CurationRepCache(Mutex<HashMap<String, RepBucket>>);
+
+impl CurationRepCache {
+    pub(super) fn usage(&self) -> (usize, usize) {
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .fold((0, 0), |(bytes, count), bucket| {
+                (bytes + bucket.bytes, count + bucket.reps.len())
+            })
+    }
+}
+
+impl KernelSession<'_> {
+    pub fn curate_screen(
+        &self,
+        r: CurateScreenBatch,
+        stop: &AtomicBool,
+    ) -> Result<CurateScreenOutput> {
+        use CurateScreenOutput::*;
+        let CurateScreenBatch {
+            fp_config_hash,
+            threshold,
+            fp,
+            base_revision,
+            new_revision,
+            added_reps,
+            removed_rep_ids,
+            candidates,
+            blobs,
+        } = r;
+        if base_revision != 0
+            && self
+                .curation
+                .0
+                .lock()
+                .unwrap()
+                .get(&fp_config_hash)
+                .map(|b| b.revision)
+                != Some(base_revision)
+        {
+            return Ok(NeedsFullSync);
+        }
+        let added = added_reps.len();
+        let jobs = added_reps.into_iter().chain(candidates).collect();
+        let hash = fp_config_hash.clone();
+        let (prepared, _) =
+            self.pool
+                .evaluate_cancellable(jobs, stop, move |rep, stop| -> Result<_> {
+                    check_stop(stop)?;
+                    if rep.fingerprint.fp_config_hash != hash {
+                        return Err(ProtoError::Invalid("curation fingerprint config"));
+                    }
+                    Ok((
+                        rep.factor_id,
+                        Arc::new(PreparedFingerprint::new(rep.fingerprint.unpack(&blobs)?)),
+                    ))
+                });
+        check_stop(stop)?;
+        let mut prepared = prepared.into_iter().collect::<Result<Vec<_>>>()?;
+        let candidates = prepared.split_off(added);
+        let existing = {
+            let mut cache = self.curation.0.lock().unwrap();
+            let bucket = cache.entry(fp_config_hash).or_default();
+            if base_revision == 0 {
+                *bucket = RepBucket::default();
+            } else if bucket.revision != base_revision {
+                return Ok(NeedsFullSync);
+            }
+            for id in removed_rep_ids {
+                if let Some(old) = bucket.reps.remove(&id) {
+                    bucket.bytes -= old.heap_bytes();
+                }
+            }
+            for (id, rep) in prepared {
+                bucket.bytes += rep.heap_bytes();
+                if let Some(old) = bucket.reps.insert(id, rep) {
+                    bucket.bytes -= old.heap_bytes();
+                }
+            }
+            bucket.revision = new_revision;
+            bucket
+                .reps
+                .iter()
+                .map(|(&id, rep)| (id, rep.clone()))
+                .collect::<Vec<_>>()
+        };
+        let positions: HashMap<_, _> = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _))| (*id, index))
+            .collect();
+        let existing = existing
+            .into_iter()
+            .map(|(id, rep)| (positions.get(&id).copied().unwrap_or(usize::MAX), (id, rep)))
+            .collect::<Vec<_>>();
+        let (rows, _) = self.pool.evaluate_cancellable(
+            (0..candidates.len()).collect(),
+            stop,
+            move |idx, stop| -> Result<_> {
+                check_stop(stop)?;
+                let (_, cand) = &candidates[idx];
+                let reps = existing
+                    .iter()
+                    .filter_map(|(position, rep)| (*position > idx).then_some(rep))
+                    .chain(&candidates[..idx])
+                    .map(|(i, p)| (*i, p.as_ref()));
+                let mut hits = screen_prepared(cand.raw(), reps, threshold, &fp)?;
+                hits.sort_by(|a, b| {
+                    b.approx_abs_corr
+                        .total_cmp(&a.approx_abs_corr)
+                        .then(a.id.cmp(&b.id))
+                });
+                Ok(hits
+                    .into_iter()
+                    .map(|hit| CoarseMatchWire {
+                        id: hit.id,
+                        approx_abs_corr: hit.approx_abs_corr,
+                    })
+                    .collect())
+            },
+        );
+        check_stop(stop)?;
+        Ok(Screened {
+            matches: rows.into_iter().collect::<Result<_>>()?,
+        })
+    }
+}
+
+#[test]
+fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
+    let kernel = ComputeKernel::new(
+        Arc::new(SharedDataEngine::new(qsuite_store::DataStore::new(
+            "unused",
+        ))),
+        Arc::new(ComputePool::new(4)),
+        Arc::new(DedupPanelCache::new(1024)),
+    );
+    let stop = AtomicBool::new(false);
+    let run = |base_revision, new_revision, added: &[i64], removed: &[i64], candidates: &[i64]| {
+        let mut blobs = Vec::new();
+        let mut wire = |&factor_id: &i64| WireCurationRep {
+            factor_id,
+            fingerprint: WireFingerprint::attach(test_fingerprint(factor_id), &mut blobs).unwrap(),
+        };
+        let req = CurateScreenBatch {
+            fp_config_hash: "test".into(),
+            threshold: 0.88,
+            fp: CURATION_FP,
+            base_revision,
+            new_revision,
+            added_reps: added.iter().map(&mut wire).collect(),
+            removed_rep_ids: removed.to_vec(),
+            candidates: candidates.iter().map(&mut wire).collect(),
+            blobs,
+        };
+        let msg = MasterToWorker::Request {
+            req_id: 1,
+            manifest_id: None,
+            payload: ComputeRequest::CurateScreen(req),
+        };
+        let MasterToWorker::Request { payload, .. } =
+            MasterToWorker::decode(&msg.encode().unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        let ComputeResponse::CurationScreened(out) = kernel.execute(payload, &stop).unwrap() else {
+            panic!()
+        };
+        out
+    };
+    fn test_fingerprint(id: i64) -> FactorFingerprint {
+        let d = date("2024-01-01");
+        FactorFingerprint {
+            fp_config_hash: "test".into(),
+            data_latest_date: d,
+            start_date: d,
+            end_date: d,
+            universe: "all-stock".into(),
+            neutralize: NeutralizeMode::None,
+            sample_days: 1,
+            security_count: 4,
+            coverage_ratio: 1.0,
+            data: if id == 9 {
+                vec![1, 3, -3, -1]
+            } else {
+                vec![1, 4, -4, -1]
+            },
+        }
+    }
+    use CurateScreenOutput::*;
+    assert!(matches!(run(2, 3, &[], &[], &[1]), NeedsFullSync));
+    let Screened { matches } = run(0, 4, &[9, 7, 3], &[], &[7, 2, 1]) else {
+        panic!()
+    };
+    let mut reps =
+        BTreeMap::from([9, 7, 3].map(|id| (id, PreparedFingerprint::new(test_fingerprint(id)))));
+    for (id, row) in [7, 2, 1].into_iter().zip(matches) {
+        reps.remove(&id);
+        let fp = test_fingerprint(id);
+        let expected =
+            screen_prepared(&fp, reps.iter().map(|(&i, p)| (i, p)), 0.88, &CURATION_FP).unwrap();
+        assert_eq!(
+            row.iter()
+                .map(|h| (h.id, h.approx_abs_corr.to_bits()))
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|h| (h.id, h.approx_abs_corr.to_bits()))
+                .collect::<Vec<_>>()
+        );
+        reps.insert(id, PreparedFingerprint::new(fp));
+    }
+    assert_eq!(kernel.telemetry().dedup_cache_entries, 3);
+    assert!(matches!(run(3, 5, &[], &[7], &[]), NeedsFullSync));
+    let Screened { matches } = run(4, 6, &[8], &[7, 9], &[1]) else {
+        panic!()
+    };
+    assert_eq!(matches[0].iter().map(|m| m.id).collect::<Vec<_>>(), [3, 8]);
+    assert_eq!(kernel.telemetry().dedup_cache_entries, 2);
+    let Screened { matches } = run(0, 7, &[], &[], &[1]) else {
+        panic!()
+    };
+    assert!(matches[0].is_empty());
+    assert_eq!(kernel.curation.usage(), (0, 0));
 }

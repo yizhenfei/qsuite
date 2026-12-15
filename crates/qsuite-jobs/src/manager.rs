@@ -475,7 +475,7 @@ impl JobManager {
     }
 
     pub async fn autoscaler_snapshot(&self) -> crate::AutoscalerSnapshot {
-        self.inner.autoscaler.snapshot()
+        self.inner.autoscaler.snapshot(&self.inner.cluster)
     }
 
     pub async fn update_autoscaler_settings(

@@ -385,6 +385,17 @@ impl PreparedFingerprint {
         Self { raw, norms }
     }
 
+    pub fn raw(&self) -> &FactorFingerprint {
+        &self.raw
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.raw.data.capacity()
+            + self.norms.capacity() * size_of::<i64>()
+            + self.raw.fp_config_hash.capacity()
+            + self.raw.universe.capacity()
+    }
+
     fn matches(&self, other: &FactorFingerprint) -> bool {
         let fp = &self.raw;
         fp.fp_config_hash == other.fp_config_hash

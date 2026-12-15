@@ -391,8 +391,7 @@ async fn cancellation_reaches_worker_and_heartbeat_removes_an_unresponsive_peer(
         loop {
             match spot.recv().await.unwrap() {
                 WsMessage::Ping(data) => spot.send(WsMessage::Pong(data)).await.unwrap(),
-                WsMessage::Binary(bytes) => match decode_frame::<MasterToWorker>(&bytes).unwrap().0
-                {
+                WsMessage::Binary(bytes) => match MasterToWorker::decode(&bytes).unwrap() {
                     MasterToWorker::Request { req_id, .. } => {
                         assert!(active.replace(req_id).is_none());
                         cluster.manager.cancel_job(id).unwrap();
