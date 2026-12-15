@@ -901,9 +901,8 @@ async fn seed_batches_follow_changing_thread_capacity() {
         fn parallel_threads(&self) -> usize {
             match self.sizes.len() {
                 0 => self.kernel.parallel_threads(),
-                1 => 16,
-                2 => 32,
-                _ => 80,
+                1 => 24,
+                _ => 160,
             }
         }
 
@@ -921,7 +920,7 @@ async fn seed_batches_follow_changing_thread_capacity() {
     let server = Server::with_stocks(0, 40).await;
     let store = FactorStore::new(server.dir.path().join("resize.db"));
     seed_study(&store, "source");
-    add_expressions(&store, 241);
+    add_expressions(&store, 325);
     seed_study(&store, "target");
     let run = store
         .create_study_seed_run(
@@ -939,7 +938,7 @@ async fn seed_batches_follow_changing_thread_capacity() {
     store
         .execute_study_seed_run_with_backend(run.id, &mut backend, None)
         .unwrap();
-    assert_eq!(backend.sizes, [16, 32, 64, 128, 1]);
+    assert_eq!(backend.sizes, [128, 192, 5]);
 }
 
 #[tokio::test]

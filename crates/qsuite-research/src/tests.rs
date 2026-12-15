@@ -555,7 +555,7 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
     let mut data = curation_market(&f);
     let pool = ComputePool::new(2);
     let original = expression(store, "-close", FactorSource::Manual);
-    for n in 1..=18 {
+    for n in 1..=130 {
         expression(store, &format!("high * {n}"), FactorSource::Manual);
     }
     let segments = [StudySegmentInput {
@@ -595,8 +595,8 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
     assert!(matches!(execute(&mut data), Interrupted));
     let partial = store.get_study_seed_run(run.id).unwrap();
     assert_eq!(partial.phase, StudySeedRunPhase::Evaluating);
-    assert_eq!(partial.evaluated_count, 16);
-    assert_eq!(partial.candidates_total, 19);
+    assert_eq!(partial.evaluated_count, 128);
+    assert_eq!(partial.candidates_total, 131);
     assert_eq!(partial.quality_passed_count, 1);
     assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=? AND flipped AND eval_report_json IS NOT NULL").unwrap().exists([run.id,original]).unwrap());
     db.execute_batch("DROP TRIGGER take_over_after_chunk;
@@ -608,7 +608,7 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
         .record_study_seed_run_failure(run.id, "test", true)
         .unwrap();
     let queued = store.retry_study_seed_run(run.id).unwrap();
-    assert_eq!(queued.evaluated_count, 16);
+    assert_eq!(queued.evaluated_count, 128);
     stop.store(true, Ordering::Relaxed);
     assert!(matches!(execute(&mut data), Interrupted));
     stop.store(false, Ordering::Relaxed);
@@ -616,7 +616,7 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
         panic!("interrupted")
     };
     assert_eq!(done.status, StudySeedRunStatus::Completed);
-    assert_eq!(done.evaluated_count, 19);
+    assert_eq!(done.evaluated_count, 131);
     assert_eq!(done.deduped_count, 1);
     assert_eq!(done.flipped_count, 1);
     assert_eq!(done.report.unwrap().accepted_count, 1);
@@ -628,7 +628,7 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(counts, (19, 16));
+    assert_eq!(counts, (131, 128));
     assert_eq!(db.query_row("SELECT count(*) FROM study_factors JOIN study_segment_evals USING(study_id,factor_id) WHERE study_id=?",[study.id],|r|r.get::<_,usize>(0)).unwrap(),1);
     assert_fk(&db);
 }
@@ -1008,4 +1008,154 @@ fn curation_replays_priority_demotion_before_later_hits() {
         assert_eq!(row.verdict, CurationVerdict::DupNearIdentical);
         assert_eq!(row.canonical_factor_id, Some(promoted));
     }
+}
+
+#[test]
+fn seed_batch_counts_uncached_jobs_and_bounds_cache_only_checkpoints() {
+    let raw = "[steps]\noutput = 'close'";
+    let checked = super::compile(raw).unwrap();
+    let mut seeds = (1..=1100).map(|id| super::SeedCandidate {
+        id,
+        raw: raw.into(),
+        source: "manual".into(),
+        checked: checked.clone(),
+    });
+    let cached = || super::CachedSeedEval {
+        id: 1,
+        mean: Some(0.0),
+        fitness: None,
+        ir: None,
+        two_sided_turnover: None,
+        detail: None,
+    };
+    let opts = StudySeedOptions::default();
+    let mixed =
+        super::collect_seed_chunk(&mut seeds, 128, &opts, |id| Ok((id % 3 != 0).then(cached)))
+            .unwrap();
+    assert_eq!(mixed.chunk.len(), 384);
+    assert_eq!(
+        mixed
+            .jobs
+            .iter()
+            .map(|job| job.factor_id)
+            .collect::<Vec<_>>(),
+        (1..=128).map(|n| 3 * n).collect::<Vec<_>>()
+    );
+    let hits = super::collect_seed_chunk(&mut seeds, 128, &opts, |_| Ok(Some(cached()))).unwrap();
+    assert!(hits.jobs.is_empty());
+    assert_eq!(hits.chunk.len(), 512);
+    assert_eq!(seeds.next().unwrap().id, 897);
+}
+
+#[test]
+fn seed_exact_replay_ignores_rejected_predecessors_and_includes_gate_equality() {
+    let limit = 0.88_f64;
+    let exact = qsuite_worker_proto::ExactDedupOutput {
+        historical_conflicts_by_pos: [(3, vec![(42, limit)])].into(),
+        intra_round_corrs: vec![
+            (0, 1, limit),
+            (1, 2, 1.0),
+            (0, 2, limit.next_down()),
+            (3, 4, 1.0),
+            (2, 5, limit.next_up()),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        super::replay_seed_conflicts(6, limit, exact).unwrap(),
+        [true, false, true, false, true, false]
+    );
+}
+
+#[test]
+fn seed_split_batches_promote_the_first_winner_for_historical_dedup() {
+    use qsuite_worker_proto::*;
+    use std::sync::atomic::AtomicBool;
+    struct Limited<'a> {
+        inner: &'a mut dyn KernelBackend,
+        eval: Vec<usize>,
+        exact: Vec<usize>,
+        hits: Vec<u64>,
+    }
+    impl KernelBackend for Limited<'_> {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match &req {
+                ComputeRequest::EvalSeeds(b) => {
+                    self.eval.push(b.items.len());
+                    if b.items.len() > 3 {
+                        return Err(ProtoError::TooLarge);
+                    }
+                }
+                ComputeRequest::ExactDedup(b) => {
+                    self.exact.push(b.candidates.len());
+                    if b.candidates.len() > 3 {
+                        return Err(ProtoError::TooLarge);
+                    }
+                    assert_eq!(b.intra_round_pairs.len(), 3);
+                    assert_eq!(b.historical_factors.len(), self.hits.len());
+                }
+                _ => {}
+            }
+            let response = self.inner.execute_request(req, stop)?;
+            if let ComputeResponse::DedupCompleted(out) = &response {
+                self.hits.push(out.dedup.panel_cache_hits as u64);
+                for &(_, _, corr) in &out.intra_round_corrs {
+                    assert_eq!(corr.to_bits(), 1.0_f64.to_bits());
+                }
+            }
+            Ok(response)
+        }
+    }
+    let f = Fixture::new();
+    let mut data = curation_market(&f);
+    let first = expression(&f.store, "close", FactorSource::Manual);
+    for n in 2..=6 {
+        expression(&f.store, &format!("close * {n}"), FactorSource::Manual);
+    }
+    let segments = [StudySegmentInput {
+        name: "train".into(),
+        start_date: "2024-01-03".into(),
+        end_date: Some("2024-01-25".into()),
+    }];
+    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let mut input = study_input("split", &segments, &phases);
+    input.min_list_days = 0;
+    input.neutralize = "none";
+    f.store.create_study(input).unwrap();
+    let run = f
+        .store
+        .create_study_seed_run(
+            Some("split"),
+            &StudySeedOptions {
+                auto_curate: false,
+                min_fitness: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |inner| {
+        let mut backend = Limited {
+            inner,
+            eval: vec![],
+            exact: vec![],
+            hits: vec![],
+        };
+        let StudySeedExecutionOutcome::Completed(done) = f
+            .store
+            .execute_study_seed_run_with_backend(run.id, &mut backend, None)
+            .unwrap()
+        else {
+            panic!("interrupted")
+        };
+        assert_eq!(backend.eval, [6, 3, 3]);
+        assert_eq!(backend.exact, [6, 3, 3]);
+        assert_eq!(backend.hits, [0, 3]);
+        let report = done.report.unwrap();
+        assert_eq!(report.accepted_factor_ids, [first]);
+        assert_eq!(report.corr_rejected, 5);
+    });
 }

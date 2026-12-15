@@ -14,9 +14,6 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, FactorStoreError>;
-fn eval_error(e: EvalError) -> FactorStoreError {
-    FactorStoreError::Storage(e.to_string())
-}
 fn parse_stored<T: std::str::FromStr>(value: String) -> Result<T>
 where
     T::Err: std::fmt::Display,
@@ -366,14 +363,17 @@ struct RepLibrary {
 }
 
 impl RepLibrary {
+    #[allow(clippy::too_many_arguments)]
     fn screen(
         &mut self,
         backend: &mut dyn KernelBackend,
         hash: &str,
+        threshold: f64,
+        fp_cfg: &FingerprintConfig,
         candidates: &[WireCurationRep],
         blobs: &[u8],
         stop: Option<&AtomicBool>,
-    ) -> Result<Vec<Vec<CoarseMatchWire>>> {
+    ) -> std::result::Result<Vec<Vec<CoarseMatchWire>>, ProtoError> {
         use std::hash::{BuildHasher, RandomState};
         if candidates.is_empty() {
             return Ok(Vec::new());
@@ -393,7 +393,9 @@ impl RepLibrary {
             };
             let mut remaining = ids.as_slice();
             loop {
-                check_stop(stop)?;
+                if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                    return Err(ProtoError::Cancelled);
+                }
                 let mut data = Vec::new();
                 let mut added_reps = Vec::new();
 
@@ -404,8 +406,7 @@ impl RepLibrary {
                     }
                     added_reps.push(WireCurationRep {
                         factor_id: id,
-                        fingerprint: WireFingerprint::attach(fp.clone(), &mut data)
-                            .map_err(proto_error)?,
+                        fingerprint: WireFingerprint::attach(fp.clone(), &mut data)?,
                     });
                     remaining = tail;
                 }
@@ -413,10 +414,10 @@ impl RepLibrary {
                 if remaining.is_empty() {
                     for candidate in candidates {
                         let mut item = candidate.clone();
-                        let bytes = item.fingerprint.data.bytes(blobs).map_err(proto_error)?;
+                        let bytes = item.fingerprint.data.bytes(blobs)?;
                         if data.len() + bytes.len() > SCREEN_BLOB_BUDGET {
                             if data.is_empty() {
-                                return Err(proto_error(ProtoError::TooLarge));
+                                return Err(ProtoError::TooLarge);
                             }
                             break;
                         }
@@ -429,8 +430,8 @@ impl RepLibrary {
                 let new_revision = RandomState::new().hash_one(base).max(1);
                 let req = CurateScreenBatch {
                     fp_config_hash: hash.into(),
-                    threshold: 0.88,
-                    fp: FP,
+                    threshold,
+                    fp: fp_cfg.clone(),
                     base_revision: base,
                     new_revision,
                     added_reps,
@@ -438,7 +439,10 @@ impl RepLibrary {
                     candidates: items,
                     blobs: data,
                 };
-                match compute(backend, ComputeRequest::CurateScreen(req), stop)? {
+                match backend.execute_request(
+                    ComputeRequest::CurateScreen(req),
+                    stop.unwrap_or(&AtomicBool::new(false)),
+                )? {
                     ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
                         if !retried && base != 0 =>
                     {
@@ -457,7 +461,7 @@ impl RepLibrary {
                             return Ok(matches);
                         }
                     }
-                    _ => return Err(proto_error(ProtoError::Invalid("curation screen response"))),
+                    _ => return Err(ProtoError::Invalid("curation screen response")),
                 }
             }
         }
@@ -693,7 +697,8 @@ impl Checkpoints<'_, '_, '_> {
                             .libraries
                             .entry(hash.clone())
                             .or_default()
-                            .screen(backend, hash, remaining, &result.blobs, stop)?;
+                            .screen(backend, hash, 0.88, &FP, remaining, &result.blobs, stop)
+                            .map_err(proto_error)?;
                         remaining = &remaining[rows.len()..];
                         matches = rows.into_iter();
                     }
@@ -958,6 +963,90 @@ struct Winner {
     score: (f64, f64),
     flipped: bool,
 }
+fn eval_seed_request(
+    backend: &mut dyn KernelBackend,
+    execution: &SeedExecution<'_>,
+    eval: &EvalConfig,
+    warmup_days: usize,
+    shared_exprs: &[String],
+    jobs: &[EvalSeedItem],
+) -> std::result::Result<ComputeResponse, ProtoError> {
+    let opts = execution.opts;
+    let req = EvalSeedBatch {
+        eval: eval.clone(),
+        warmup_days,
+        shared_exprs: shared_exprs.to_vec(),
+        auto_flip_sign: opts.auto_flip_sign,
+        min_fitness: opts.min_fitness,
+        min_rank_ic_mean: opts.min_rank_ic_mean,
+        min_ir: opts.min_ir,
+        max_two_sided_turnover: opts.max_two_sided_turnover,
+        min_positive_year_ratio: opts.min_positive_year_ratio,
+        items: jobs.to_vec(),
+    };
+    match backend.execute_request(
+        ComputeRequest::EvalSeeds(req),
+        execution.stop.unwrap_or(&AtomicBool::new(false)),
+    ) {
+        Err(ProtoError::TooLarge) if jobs.len() > 1 => {
+            let (left, right) = jobs.split_at(jobs.len() / 2);
+            let left_shared = left.iter().map(|s| s.expr_toml.clone()).collect::<Vec<_>>();
+            let right_shared = right
+                .iter()
+                .map(|s| s.expr_toml.clone())
+                .collect::<Vec<_>>();
+            merge_compute_responses(vec![
+                eval_seed_request(backend, execution, eval, warmup_days, &left_shared, left)?,
+                eval_seed_request(backend, execution, eval, warmup_days, &right_shared, right)?,
+            ])
+        }
+        result => result,
+    }
+}
+
+struct SeedEvalChunk {
+    chunk: Vec<SeedCandidate>,
+    jobs: Vec<EvalSeedItem>,
+    cached_scores: Vec<(Option<CachedSeedEval>, bool)>,
+}
+fn collect_seed_chunk(
+    seeds: &mut impl Iterator<Item = SeedCandidate>,
+    target_jobs: usize,
+    opts: &StudySeedOptions,
+    mut lookup: impl FnMut(i64) -> Result<Option<CachedSeedEval>>,
+) -> Result<SeedEvalChunk> {
+    let mut chunk = Vec::new();
+    let mut jobs = Vec::new();
+    let mut cached_scores = Vec::new();
+
+    for seed in seeds.by_ref().take(target_jobs.saturating_mul(4)) {
+        let cached = lookup(seed.id)?;
+        let flip_only = seed_should_flip(
+            cached.as_ref().and_then(|c| c.mean),
+            opts.auto_flip_sign,
+            opts.min_rank_ic_mean,
+        );
+        if cached.is_none() || flip_only {
+            jobs.push(EvalSeedItem {
+                factor_id: seed.id,
+                expr_toml: seed.raw.clone(),
+                flip_only,
+            });
+        }
+        cached_scores.push((cached, flip_only));
+        chunk.push(seed);
+        if jobs.len() >= target_jobs {
+            break;
+        }
+    }
+
+    Ok(SeedEvalChunk {
+        chunk,
+        jobs,
+        cached_scores,
+    })
+}
+
 fn evaluate_seeds(
     execution: &SeedExecution<'_>,
     db: &mut ResearchSession,
@@ -997,32 +1086,21 @@ fn evaluate_seeds(
         if execution.interrupted(db)? {
             return Ok(None);
         }
-        let chunk_size = backend.parallel_threads().saturating_mul(2).clamp(16, 128);
-        let chunk: Vec<_> = seeds.by_ref().take(chunk_size).collect();
-        let mut jobs = Vec::new();
-        let mut cached_scores = Vec::with_capacity(chunk.len());
-
-        for seed in &chunk {
-            let cached = db.cached_seed_eval(
-                seed.id,
+        let target_jobs = backend
+            .parallel_threads()
+            .saturating_mul(8)
+            .clamp(128, 1024);
+        let SeedEvalChunk {
+            chunk,
+            jobs,
+            cached_scores,
+        } = collect_seed_chunk(&mut seeds, target_jobs, execution.opts, |id| {
+            db.cached_seed_eval(
+                id,
                 &prepared.eval_config_hash,
                 execution.opts.min_positive_year_ratio.is_some(),
-            )?;
-            let flip_only = seed_should_flip(
-                cached.as_ref().and_then(|c| c.mean),
-                execution.opts.auto_flip_sign,
-                execution.opts.min_rank_ic_mean,
-            );
-            if cached.is_none() || flip_only {
-                jobs.push(EvalSeedItem {
-                    factor_id: seed.id,
-                    expr_toml: seed.raw.clone(),
-                    flip_only,
-                });
-            }
-            cached_scores.push((cached, flip_only));
-        }
-
+            )
+        })?;
         let gates = SeedScoreGates {
             min_ic: execution.opts.min_rank_ic_mean,
             min_fitness: execution.opts.min_fitness,
@@ -1033,20 +1111,17 @@ fn evaluate_seeds(
         let mut remote = if jobs.is_empty() {
             Vec::new()
         } else {
-            let req = EvalSeedBatch {
-                eval: prepared.eval.clone(),
-                warmup_days: chunk.iter().map(|s| s.checked.warmup_days).max().unwrap(),
-                shared_exprs: chunk.iter().map(|s| s.raw.clone()).collect(),
-                auto_flip_sign: execution.opts.auto_flip_sign,
-                min_fitness: execution.opts.min_fitness,
-                min_rank_ic_mean: execution.opts.min_rank_ic_mean,
-                min_ir: execution.opts.min_ir,
-                max_two_sided_turnover: execution.opts.max_two_sided_turnover,
-                min_positive_year_ratio: execution.opts.min_positive_year_ratio,
-                items: jobs,
-            };
-            let ComputeResponse::SeedsEvaluated(out) =
-                compute(backend, ComputeRequest::EvalSeeds(req), execution.stop)?
+            let warmup_days = chunk.iter().map(|s| s.checked.warmup_days).max().unwrap();
+            let shared_exprs = chunk.iter().map(|s| s.raw.clone()).collect::<Vec<_>>();
+            let ComputeResponse::SeedsEvaluated(out) = eval_seed_request(
+                backend,
+                execution,
+                &prepared.eval,
+                warmup_days,
+                &shared_exprs,
+                &jobs,
+            )
+            .map_err(proto_error)?
             else {
                 return Err(proto_error(ProtoError::Invalid("expected SeedsEvaluated")));
             };
@@ -1147,7 +1222,6 @@ fn evaluate_seeds(
 struct Accepted {
     raw: String,
     warmup: usize,
-    fp: PreparedFingerprint,
 }
 type SelectedSeeds = Vec<(Winner, FactorFingerprint)>;
 fn unpack_fingerprints(
@@ -1164,7 +1238,7 @@ fn unpack_fingerprints(
         .map(|(id, fp)| Ok((id, fp.unpack(&out.blobs).map_err(proto_error)?)))
         .collect()
 }
-fn orthogonal(
+fn dedup_winners(
     execution: &SeedExecution<'_>,
     db: &ResearchSession,
     store: &FactorStore,
@@ -1215,31 +1289,92 @@ fn orthogonal(
         };
         cached.extend(unpack_fingerprints(out, prepared)?);
     }
-    let mut active = BTreeMap::new();
+    let mut state = SeedDedup {
+        prepared,
+        fp_cfg,
+        limit,
+        library: RepLibrary::default(),
+        active: BTreeMap::new(),
+    };
     for (id, raw, warmup) in accepted {
         let fp = cached
             .remove(&id)
-            .ok_or(ProtoError::Invalid("missing accepted fingerprint"))
-            .map_err(proto_error)?;
-        active.insert(
-            id,
-            Accepted {
-                raw,
-                warmup,
-                fp: PreparedFingerprint::new(fp),
-            },
-        );
+            .ok_or_else(|| proto_error(ProtoError::Invalid("missing accepted fingerprint")))?;
+        state.library.active.insert(id, fp);
+        state.active.insert(id, Accepted { raw, warmup });
     }
-    let mut selected = Vec::new();
-    let mut stashed = BTreeMap::<usize, BTreeSet<String>>::new();
     let total = winners.len();
     let mut winners = winners.into_iter();
+    let mut selected = Vec::new();
+    let mut dedup_chunk = backend.parallel_threads().saturating_mul(4).clamp(64, 512);
+    let no_stop = AtomicBool::new(false);
+    let stop = execution.stop.unwrap_or(&no_stop);
     while winners.len() > 0 {
         if execution.interrupted(db)? {
             return Ok(None);
         }
-        let dedup_chunk = backend.parallel_threads().clamp(8, 32);
-        let chunk = winners.by_ref().take(dedup_chunk).collect::<Vec<_>>();
+        let chunk = &winners.as_slice()[..dedup_chunk.min(winners.len())];
+        let mut stashed = BTreeMap::new();
+        let result = state.screen_chunk(backend, chunk, stop, &mut stashed);
+        for (warmup_days, mut req) in stashed {
+            req.panel_scope = prepared.panel_scope.clone();
+            req.warmup_days = warmup_days;
+            if result.is_err() {
+                req.accepted_promotions.clear();
+            }
+            let ComputeResponse::RoundFinalized =
+                compute(backend, ComputeRequest::FinalizeRound(req), execution.stop)?
+            else {
+                return Err(proto_error(ProtoError::Invalid("expected RoundFinalized")));
+            };
+        }
+        let decisions = match result {
+            Err(ProtoError::TooLarge) if chunk.len() > 1 => {
+                dedup_chunk = chunk.len() / 2;
+                continue;
+            }
+            other => other.map_err(proto_error)?,
+        };
+        for (winner, decision) in winners.by_ref().take(decisions.len()).zip(decisions) {
+            let Some(fp) = decision else {
+                report.corr_rejected += 1;
+                continue;
+            };
+            let seed = &winner.seed;
+            state.active.insert(
+                seed.id,
+                Accepted {
+                    raw: seed.raw.clone(),
+                    warmup: seed.checked.warmup_days,
+                },
+            );
+            state.library.active.insert(seed.id, fp.clone());
+            state.library.added.insert(seed.id);
+            selected.push((winner, fp));
+        }
+        if !execution.record_dedup_progress(db, total - winners.len(), report)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(selected))
+}
+
+struct SeedDedup<'a> {
+    prepared: &'a PrepareSeedEvalOutput,
+    fp_cfg: FingerprintConfig,
+    limit: f64,
+    library: RepLibrary,
+    active: BTreeMap<i64, Accepted>,
+}
+impl SeedDedup<'_> {
+    fn screen_chunk(
+        &mut self,
+        backend: &mut dyn KernelBackend,
+        chunk: &[Winner],
+        stop: &AtomicBool,
+        stashed: &mut BTreeMap<usize, FinalizeRoundBatch>,
+    ) -> std::result::Result<Vec<Option<FactorFingerprint>>, ProtoError> {
+        let prepared = self.prepared;
         let warmup_days = chunk
             .iter()
             .map(|w| w.seed.checked.warmup_days)
@@ -1247,114 +1382,161 @@ fn orthogonal(
             .unwrap();
         let req = RefreshFingerprintsBatch {
             eval: prepared.eval.clone(),
-            fp: fp_cfg.clone(),
+            fp: self.fp_cfg.clone(),
             warmup_days,
             items: chunk
                 .iter()
                 .map(|w| (w.seed.id, w.seed.raw.clone()))
                 .collect(),
         };
-        let ComputeResponse::FingerprintsRefreshed(out) = compute(
-            backend,
-            ComputeRequest::RefreshFingerprints(req),
-            execution.stop,
-        )?
+        stashed.entry(warmup_days).or_default().clear_stash_hashes = chunk
+            .iter()
+            .map(|w| w.seed.checked.expr_hash.clone())
+            .collect();
+        let ComputeResponse::FingerprintsRefreshed(out) =
+            backend.execute_request(ComputeRequest::RefreshFingerprints(req), stop)?
         else {
-            return Err(proto_error(ProtoError::Invalid(
-                "expected FingerprintsRefreshed",
-            )));
+            return Err(ProtoError::Invalid("expected FingerprintsRefreshed"));
         };
-        let mut fps = unpack_fingerprints(out, prepared)?;
-        for winner in chunk {
-            let seed = &winner.seed;
-            stashed
-                .entry(warmup_days)
-                .or_default()
-                .insert(seed.checked.expr_hash.clone());
-            let fp = fps
-                .remove(&seed.id)
-                .ok_or(ProtoError::Invalid("missing seed fingerprint"))
-                .map_err(proto_error)?;
-            let hits = screen_prepared(
-                &fp,
-                active.iter().map(|(&id, r)| (id, &r.fp)),
-                limit,
-                &fp_cfg,
-            )
-            .map_err(eval_error)?;
-            if !hits.is_empty() {
-                let warmup = hits
-                    .iter()
-                    .map(|h| active[&h.id].warmup)
-                    .fold(seed.checked.warmup_days, usize::max);
-                let req = ExactDedupBatch {
-                    eval: prepared.eval.clone(),
-                    fp: fp_cfg.clone(),
-                    warmup_days: warmup,
-                    panel_scope: prepared.panel_scope.clone(),
-                    dedup_gate: DedupGateConfig {
-                        max_abs_rank_corr: limit,
-                        allow_replace: false,
-                        ..Default::default()
-                    },
-                    candidates: vec![DedupCandidateSpec {
-                        candidate_pos: 0,
-                        expr_toml: seed.raw.clone(),
-                        expr_hash: seed.checked.expr_hash.clone(),
-                        historical_suspect_ids: hits.iter().map(|h| h.id).collect(),
-                    }],
-                    historical_factors: hits
-                        .iter()
-                        .map(|h| (h.id, active[&h.id].raw.clone()))
-                        .collect(),
-                    intra_round_pairs: vec![],
-                };
-                let ComputeResponse::DedupCompleted(out) =
-                    compute(backend, ComputeRequest::ExactDedup(req), execution.stop)?
-                else {
-                    return Err(proto_error(ProtoError::Invalid("expected DedupCompleted")));
-                };
-                stashed
-                    .entry(warmup)
-                    .or_default()
-                    .insert(seed.checked.expr_hash.clone());
-                if out
-                    .historical_conflicts_by_pos
-                    .get(&0)
-                    .is_some_and(|c| !c.is_empty())
-                {
-                    report.corr_rejected += 1;
-                    continue;
+        if out.meta.fp_config_hash != prepared.fp_config_hash
+            || out.meta.panel_scope != prepared.panel_scope
+        {
+            return Err(ProtoError::Invalid("seed fingerprint context"));
+        }
+        let mut fps: HashMap<_, _> = out.fingerprints.into_iter().collect();
+        let reps = chunk
+            .iter()
+            .map(|w| {
+                let factor_id = w.seed.id;
+                Ok(WireCurationRep {
+                    factor_id,
+                    fingerprint: fps
+                        .remove(&factor_id)
+                        .ok_or(ProtoError::Invalid("missing seed fingerprint"))?,
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, ProtoError>>()?;
+        let rows = self.library.screen(
+            backend,
+            &prepared.fp_config_hash,
+            self.limit,
+            &self.fp_cfg,
+            &reps,
+            &out.blobs,
+            Some(stop),
+        )?;
+        let mut req = ExactDedupBatch {
+            eval: prepared.eval.clone(),
+            fp: self.fp_cfg.clone(),
+            warmup_days,
+            panel_scope: prepared.panel_scope.clone(),
+            dedup_gate: DedupGateConfig {
+                max_abs_rank_corr: self.limit,
+                allow_replace: false,
+                ..Default::default()
+            },
+            candidates: vec![],
+            historical_factors: Default::default(),
+            intra_round_pairs: vec![],
+        };
+        let mut historical = BTreeMap::new();
+        let mut positions = HashMap::new();
+        let mut suspects = BTreeMap::<usize, Vec<i64>>::new();
+        for (i, hits) in rows.iter().enumerate() {
+            for hit in hits {
+                if let Some(&j) = positions.get(&hit.id) {
+                    req.intra_round_pairs.push((j, i));
+                    suspects.entry(j).or_default();
+                    suspects.entry(i).or_default();
+                } else {
+                    let active = self
+                        .active
+                        .get(&hit.id)
+                        .ok_or(ProtoError::Invalid("unknown historical suspect"))?;
+                    req.warmup_days = req.warmup_days.max(active.warmup);
+                    historical
+                        .entry(hit.id)
+                        .or_insert_with(|| active.raw.clone());
+                    suspects.entry(i).or_default().push(hit.id);
                 }
             }
-            active.insert(
-                seed.id,
-                Accepted {
-                    raw: seed.raw.clone(),
-                    warmup: seed.checked.warmup_days,
-                    fp: PreparedFingerprint::new(fp.clone()),
-                },
-            );
-            selected.push((winner, fp));
+            positions.insert(chunk[i].seed.id, i);
         }
-        if !execution.record_dedup_progress(db, total - winners.len(), report)? {
-            return Ok(None);
+        req.historical_factors = historical.into_iter().collect();
+        for (candidate_pos, historical_suspect_ids) in suspects {
+            let seed = &chunk[candidate_pos].seed;
+            req.candidates.push(DedupCandidateSpec {
+                candidate_pos,
+                expr_toml: seed.raw.clone(),
+                expr_hash: seed.checked.expr_hash.clone(),
+                historical_suspect_ids,
+            });
+        }
+        let accepted = if req.candidates.is_empty() {
+            vec![true; rows.len()]
+        } else {
+            if req.warmup_days != warmup_days {
+                stashed
+                    .entry(req.warmup_days)
+                    .or_default()
+                    .clear_stash_hashes =
+                    req.candidates.iter().map(|c| c.expr_hash.clone()).collect();
+            }
+            let pairs = req.intra_round_pairs.len();
+            let candidates = req.candidates.len();
+            let ComputeResponse::DedupCompleted(exact) =
+                backend.execute_request(ComputeRequest::ExactDedup(req), stop)?
+            else {
+                return Err(ProtoError::Invalid("expected DedupCompleted"));
+            };
+            if exact.intra_round_corrs.len() != pairs
+                || exact.historical_conflicts_by_pos.len() != candidates
+            {
+                return Err(ProtoError::Invalid("missing exact correlations"));
+            }
+            replay_seed_conflicts(rows.len(), self.limit, exact)?
+        };
+        reps.into_iter()
+            .zip(accepted)
+            .enumerate()
+            .map(|(i, (rep, keep))| {
+                if !keep {
+                    return Ok(None);
+                }
+                stashed
+                    .get_mut(&warmup_days)
+                    .unwrap()
+                    .accepted_promotions
+                    .push((chunk[i].seed.checked.expr_hash.clone(), rep.factor_id));
+                rep.fingerprint.unpack(&out.blobs).map(Some)
+            })
+            .collect()
+    }
+}
+
+fn replay_seed_conflicts(
+    len: usize,
+    limit: f64,
+    exact: ExactDedupOutput,
+) -> std::result::Result<Vec<bool>, ProtoError> {
+    let mut earlier = vec![Vec::new(); len];
+    for (j, i, corr) in exact.intra_round_corrs {
+        if j >= i || i >= len {
+            return Err(ProtoError::Invalid("pair position"));
+        }
+        if corr >= limit {
+            earlier[i].push(j);
         }
     }
-    for (warmup_days, hashes) in stashed {
-        let req = FinalizeRoundBatch {
-            panel_scope: prepared.panel_scope.clone(),
-            warmup_days,
-            clear_stash_hashes: hashes.into_iter().collect(),
-            ..Default::default()
-        };
-        let ComputeResponse::RoundFinalized =
-            compute(backend, ComputeRequest::FinalizeRound(req), execution.stop)?
-        else {
-            return Err(proto_error(ProtoError::Invalid("expected RoundFinalized")));
-        };
+    let mut accepted = vec![false; len];
+    for (i, hits) in earlier.iter().enumerate() {
+        accepted[i] = exact
+            .historical_conflicts_by_pos
+            .get(&i)
+            .is_none_or(Vec::is_empty)
+            && !hits.iter().any(|&j| accepted[j]);
     }
-    Ok(Some(selected))
+    Ok(accepted)
 }
 pub fn seed_study(
     store: &FactorStore,
@@ -1502,7 +1684,7 @@ fn execute_seed_inner(
     if !execution.phase(&db, Phase::Deduping)? {
         return Ok(Interrupted);
     }
-    let Some(selected) = orthogonal(
+    let Some(selected) = dedup_winners(
         &execution,
         &db,
         store,

@@ -587,7 +587,7 @@ impl KernelSession<'_> {
     }
     fn exact(
         &mut self,
-        req: ExactDedupBatch,
+        mut req: ExactDedupBatch,
         stop: &AtomicBool,
     ) -> Result<ExactDedupOutput, ProtoError> {
         let mut panels = HashMap::new();
@@ -658,15 +658,26 @@ impl KernelSession<'_> {
                 .collect(),
             ..Default::default()
         };
-        for (a, b) in req.intra_round_pairs {
+        let correlate = move |(a, b): (usize, usize), stop: &AtomicBool| -> Result<_, ProtoError> {
             check_stop(stop)?;
             let panel = |pos| panels.get(&pos).ok_or(ProtoError::Invalid("pair position"));
-            out.intra_round_corrs.push((
+            Ok((
                 a,
                 b,
-                work.perf.correlation(a as i64, panel(b)?, panel(a)?)?,
-            ));
+                panel(b)?.correlate(a as i64, panel(a)?)?.abs_mean_rank_corr,
+            ))
+        };
+        let start = Instant::now();
+        if req.intra_round_pairs.len() > 1 {
+            let (rows, _) = self
+                .pool
+                .evaluate_cancellable(req.intra_round_pairs, stop, correlate);
+            check_stop(stop)?;
+            out.intra_round_corrs = rows.into_iter().collect::<Result<_, _>>()?;
+        } else if let Some(pair) = req.intra_round_pairs.pop() {
+            out.intra_round_corrs.push(correlate(pair, stop)?);
         }
+        work.perf.corr += start.elapsed();
         if req.dedup_gate.allow_replace {
             let ids = out
                 .historical_conflicts_by_pos

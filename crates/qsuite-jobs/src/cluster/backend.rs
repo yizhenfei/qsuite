@@ -294,7 +294,9 @@ impl ClusterComputeBackend {
         for (id, out) in results.into_values() {
             self.touched.insert(id);
             match &out {
-                ComputeResponse::CurationScreened(_) => self.dispatch.affinity = Some(id),
+                ComputeResponse::CurationScreened(_) | ComputeResponse::DedupCompleted(_) => {
+                    self.dispatch.affinity = Some(id)
+                }
                 ComputeResponse::CurationPrepared(v) => {
                     self.dispatch.scope.clone_from(&v.stock_panel_scope)
                 }
@@ -319,8 +321,11 @@ impl ClusterComputeBackend {
                     }
                     self.dispatch.scope.clone_from(&v.meta.panel_scope);
                 }
-                ComputeResponse::FingerprintsComputed(v)
-                | ComputeResponse::FingerprintsRefreshed(v) => {
+                ComputeResponse::FingerprintsComputed(v) => {
+                    self.dispatch.scope.clone_from(&v.meta.panel_scope)
+                }
+                ComputeResponse::FingerprintsRefreshed(v) => {
+                    self.dispatch.affinity = Some(id);
                     self.dispatch.scope.clone_from(&v.meta.panel_scope)
                 }
                 _ => {}
