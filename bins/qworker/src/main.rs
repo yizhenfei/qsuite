@@ -216,7 +216,7 @@ async fn session(
                     WsMessage::Binary(bytes) => bytes,
                     _ => continue,
                 };
-                match decode_frame::<MasterToWorker>(&bytes)?.0 {
+                match MasterToWorker::decode(&bytes)? {
                     MasterToWorker::Request { req_id, payload, manifest_id } => {
                         if deadline.is_some() { continue }
                         if active.0.contains_key(&req_id) {

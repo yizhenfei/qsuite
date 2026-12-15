@@ -887,3 +887,125 @@ fn combine_training_diff_and_holdout_inference() {
         2
     );
 }
+
+#[test]
+fn curation_defers_collisions_and_resyncs_after_worker_change() {
+    use qsuite_worker_proto::*;
+    use std::sync::atomic::AtomicBool;
+    struct Failover<'a, 'b> {
+        session: &'a mut KernelSession<'b>,
+        batches: Vec<Vec<i64>>,
+        screens: Vec<(u64, usize)>,
+        missed: bool,
+    }
+    impl KernelBackend for Failover<'_, '_> {
+        fn parallel_threads(&self) -> usize {
+            32
+        }
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match &req {
+                ComputeRequest::CurateInspect(b) => {
+                    self.batches
+                        .push(b.items.iter().map(|i| i.factor_id).collect());
+                    if self.batches.len() == 1 {
+                        return Err(ProtoError::TooLarge);
+                    }
+                }
+                ComputeRequest::CurateScreen(b) => {
+                    self.screens.push((b.base_revision, b.added_reps.len()));
+                    if b.base_revision != 0 && !self.missed {
+                        let out = KernelSession::with_local_cache(
+                            self.session.data,
+                            self.session.pool,
+                            |cold| cold.execute(req, stop),
+                        )?;
+                        assert!(matches!(
+                            out,
+                            ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
+                        ));
+                        self.missed = true;
+                        return Ok(out);
+                    }
+                }
+                _ => {}
+            }
+            self.session.execute(req, stop)
+        }
+    }
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(4);
+    let ids = [
+        "ts_corr(close,volume,3)",
+        "ts_corr(volume,close,3)",
+        "ts_mean(close,60)",
+        "cs_rank(close) + 0.6 * cs_rank(volume)",
+        "cs_rank(close) + 1.3 * cs_rank(volume)",
+    ]
+    .map(|raw| expression(s, raw, FactorSource::Manual));
+    let snapshot = || {
+        ids.map(|id| {
+            let c = curated(s, id);
+            (
+                c.verdict,
+                c.canonical_factor_id,
+                c.canonical_corr.map(f64::to_bits),
+            )
+        })
+    };
+    let mut opts = CurateOptions {
+        mode: CurationRunMode::FullRebuild,
+        batch_size: Some(1),
+        ..Default::default()
+    };
+    s.curate_factors(&mut data, Some(&pool), &opts).unwrap();
+    let expected = snapshot();
+    assert_eq!(expected[1].1, Some(ids[0]));
+    KernelSession::with_local_cache(&mut data, &pool, |session| {
+        let mut backend = Failover {
+            session,
+            batches: vec![],
+            screens: vec![],
+            missed: false,
+        };
+        assert_eq!(
+            super::target_batch_size(&CurateOptions::default(), &backend),
+            256
+        );
+        opts.batch_size = Some(3);
+        s.curate_factors_with_backend(&mut backend, &opts, None)
+            .unwrap();
+        assert_eq!(backend.batches[0].len(), 3);
+        assert!(!backend.batches[0].contains(&ids[1]));
+        assert!(backend.missed, "{:?}", backend.screens);
+        assert_eq!(backend.screens[2].0, 0);
+        assert!(backend.screens[2].1 > 0);
+        assert_eq!(snapshot(), expected);
+    });
+}
+
+#[test]
+fn curation_replays_priority_demotion_before_later_hits() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let mut data = curation_market(&f);
+    let pool = ComputePool::new(4);
+    let opts = CurateOptions::default();
+    let old = expression(s, "close + low", FactorSource::Llm);
+    s.curate_factors(&mut data, Some(&pool), &opts).unwrap();
+    assert_eq!(curated(s, old).verdict, CurationVerdict::Keep);
+    let promoted = expression(s, "close", FactorSource::Manual);
+    let later = expression(s, "close + 0.9 * low", FactorSource::Manual);
+    s.curate_factors(&mut data, Some(&pool), &opts).unwrap();
+    assert_eq!(curated(s, promoted).verdict, CurationVerdict::Keep);
+    for id in [old, later] {
+        let row = curated(s, id);
+        assert_eq!(row.verdict, CurationVerdict::DupNearIdentical);
+        assert_eq!(row.canonical_factor_id, Some(promoted));
+    }
+}

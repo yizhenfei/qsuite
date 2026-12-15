@@ -92,6 +92,7 @@ pub struct ComputeKernel {
     pub memory: MiningMemory,
     pub panel_cache: Arc<DedupPanelCache>,
     pub stash: EphemeralPanelStash,
+    pub curation: CurationRepCache,
 }
 impl ComputeKernel {
     pub fn num_threads(&self) -> usize {
@@ -109,6 +110,7 @@ impl ComputeKernel {
             pool,
             panel_cache,
             stash: Default::default(),
+            curation: Default::default(),
         }
     }
     pub fn invalidate_factors(&self, ids: &[i64]) {
@@ -135,6 +137,7 @@ impl ComputeKernel {
             pool: &self.pool,
             panel_cache: &self.panel_cache,
             stash: &self.stash,
+            curation: &self.curation,
             memory: Some(&self.memory),
         };
         let result = session.execute(request, stop);
@@ -144,7 +147,11 @@ impl ComputeKernel {
         result
     }
     pub fn telemetry(&self) -> WorkerTelemetry {
-        telemetry(&self.engine.new_session().into(), &self.panel_cache)
+        let mut stats = telemetry(&self.engine.new_session().into(), &self.panel_cache);
+        let (bytes, entries) = self.curation.usage();
+        stats.dedup_cache_used_mb = (self.panel_cache.used_bytes() + bytes) as u64 / 1048576;
+        stats.dedup_cache_entries += entries;
+        stats
     }
 }
 pub fn telemetry(data: &DataEngine, cache: &DedupPanelCache) -> WorkerTelemetry {
@@ -161,6 +168,7 @@ pub struct KernelSession<'a> {
     pub pool: &'a ComputePool,
     pub panel_cache: &'a DedupPanelCache,
     pub stash: &'a EphemeralPanelStash,
+    pub curation: &'a CurationRepCache,
     pub memory: Option<&'a MiningMemory>,
 }
 fn check_stop(stop: &AtomicBool) -> Result<(), ProtoError> {
@@ -248,6 +256,7 @@ impl KernelSession<'_> {
             pool,
             panel_cache: &DedupPanelCache::new(LIMIT),
             stash: &EphemeralPanelStash::new(LIMIT, Duration::from_secs(180)),
+            curation: &CurationRepCache::default(),
             memory: None,
         })
     }
@@ -266,6 +275,7 @@ impl KernelSession<'_> {
             ComputeRequest::CurateInspect(req) => {
                 CurationInspected(self.curate_inspect(req, stop)?)
             }
+            ComputeRequest::CurateScreen(req) => CurationScreened(self.curate_screen(req, stop)?),
             ComputeRequest::PrepareSeedEval(req) => SeedEvalPrepared(self.prepare_seed_eval(req)?),
             ComputeRequest::EvalSeeds(req) => SeedsEvaluated(self.eval_seeds(req, stop)?),
             ComputeRequest::ComputeFingerprints(req) => {

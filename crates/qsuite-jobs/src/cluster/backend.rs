@@ -57,7 +57,7 @@ impl WorkerCluster {
             manifest_id: dispatch.manifest.clone(),
             payload: payload.clone(),
         };
-        let frame = encode_frame(&msg, &[])?;
+        let frame = msg.encode()?;
         let (reply, rx) = oneshot::channel();
         let mut updates = self.updates.subscribe();
         loop {
@@ -120,6 +120,9 @@ impl WorkerCluster {
             Err(_) => Ok(None),
             Ok(Ok(out)) => Ok(Some(out)),
             Ok(Err(e)) if e.cancelled => Err(ProtoError::Cancelled),
+            Ok(Err(e)) if e.message == ProtoError::TooLarge.to_string() => {
+                Err(ProtoError::TooLarge)
+            }
             Ok(Err(e)) => Err(ProtoError::Config(e.message)),
         }
     }
@@ -291,6 +294,7 @@ impl ClusterComputeBackend {
         for (id, out) in results.into_values() {
             self.touched.insert(id);
             match &out {
+                ComputeResponse::CurationScreened(_) => self.dispatch.affinity = Some(id),
                 ComputeResponse::CurationPrepared(v) => {
                     self.dispatch.scope.clone_from(&v.stock_panel_scope)
                 }

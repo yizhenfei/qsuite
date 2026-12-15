@@ -7,7 +7,7 @@ use qsuite_factor_store::{curation::*, *};
 use qsuite_factor_types::eval::FactorFingerprint;
 use qsuite_worker_proto::{CURATION_FP as FP, *};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
@@ -233,26 +233,14 @@ impl Anchor {
         batch: &[Target],
         stop: Option<&AtomicBool>,
     ) -> Result<CurateInspectOutput> {
-        let req = CurateInspectBatch {
-            eval: self.cfg.clone(),
-            fp: FP,
-            warmup_days: batch
-                .iter()
-                .map(|t| t.cand.c.warmup_days)
-                .max()
-                .unwrap_or_default(),
-            items: batch
-                .iter()
-                .map(|t| CurateInspectItem {
-                    factor_id: t.cand.c.factor_id,
-                    expr_toml: t.raw.clone(),
-                    forced: t.cand.forced(),
-                    shortcut: t.shortcut,
-                })
-                .collect(),
-        };
-        let ComputeResponse::CurationInspected(out) =
-            compute(backend, ComputeRequest::CurateInspect(req), stop)?
+        let warmup = batch
+            .iter()
+            .map(|t| t.cand.c.warmup_days)
+            .max()
+            .unwrap_or_default();
+        let ComputeResponse::CurationInspected(out) = self
+            .inspect_request(backend, batch, warmup, stop)
+            .map_err(proto_error)?
         else {
             return Err(proto_error(ProtoError::Invalid(
                 "expected CurationInspected",
@@ -264,6 +252,41 @@ impl Anchor {
         self.cfg = out.resolved_eval.clone();
         self.hash = Some(out.meta.fp_config_hash.clone());
         Ok(out)
+    }
+
+    fn inspect_request(
+        &self,
+        backend: &mut dyn KernelBackend,
+        batch: &[Target],
+        warmup_days: usize,
+        stop: Option<&AtomicBool>,
+    ) -> std::result::Result<ComputeResponse, ProtoError> {
+        let req = CurateInspectBatch {
+            eval: self.cfg.clone(),
+            fp: FP,
+            warmup_days,
+            items: batch
+                .iter()
+                .map(|t| CurateInspectItem {
+                    factor_id: t.cand.c.factor_id,
+                    expr_toml: t.raw.clone(),
+                    forced: t.cand.forced(),
+                    shortcut: t.shortcut,
+                })
+                .collect(),
+        };
+        let response = backend.execute_request(
+            ComputeRequest::CurateInspect(req),
+            stop.unwrap_or(&AtomicBool::new(false)),
+        );
+        if batch.len() > 1 && matches!(response, Err(ProtoError::TooLarge)) {
+            let (left, right) = batch.split_at(batch.len() / 2);
+            return merge_compute_responses(vec![
+                self.inspect_request(backend, left, warmup_days, stop)?,
+                self.inspect_request(backend, right, warmup_days, stop)?,
+            ]);
+        }
+        response
     }
 }
 
@@ -335,11 +358,118 @@ fn targets(
 }
 
 #[derive(Default)]
+struct RepLibrary {
+    active: BTreeMap<i64, FactorFingerprint>,
+    added: BTreeSet<i64>,
+    removed: BTreeSet<i64>,
+    synced_revision: u64,
+}
+
+impl RepLibrary {
+    fn screen(
+        &mut self,
+        backend: &mut dyn KernelBackend,
+        hash: &str,
+        candidates: &[WireCurationRep],
+        blobs: &[u8],
+        stop: Option<&AtomicBool>,
+    ) -> Result<Vec<Vec<CoarseMatchWire>>> {
+        use std::hash::{BuildHasher, RandomState};
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut base = self.synced_revision;
+        let mut retried = false;
+        'retry: loop {
+            let ids = if base == 0 {
+                self.active.keys().copied().collect::<Vec<_>>()
+            } else {
+                self.added.iter().copied().collect()
+            };
+            let mut removed = if base == 0 {
+                vec![]
+            } else {
+                self.removed.iter().copied().collect()
+            };
+            let mut remaining = ids.as_slice();
+            loop {
+                check_stop(stop)?;
+                let mut data = Vec::new();
+                let mut added_reps = Vec::new();
+
+                while let Some((&id, tail)) = remaining.split_first() {
+                    let fp = &self.active[&id];
+                    if !added_reps.is_empty() && data.len() + fp.data.len() > SCREEN_BLOB_BUDGET {
+                        break;
+                    }
+                    added_reps.push(WireCurationRep {
+                        factor_id: id,
+                        fingerprint: WireFingerprint::attach(fp.clone(), &mut data)
+                            .map_err(proto_error)?,
+                    });
+                    remaining = tail;
+                }
+                let mut items = Vec::new();
+                if remaining.is_empty() {
+                    for candidate in candidates {
+                        let mut item = candidate.clone();
+                        let bytes = item.fingerprint.data.bytes(blobs).map_err(proto_error)?;
+                        if data.len() + bytes.len() > SCREEN_BLOB_BUDGET {
+                            if data.is_empty() {
+                                return Err(proto_error(ProtoError::TooLarge));
+                            }
+                            break;
+                        }
+                        item.fingerprint.data.offset = data.len() as u32;
+                        data.extend_from_slice(bytes);
+                        items.push(item);
+                    }
+                }
+                let expected = items.len();
+                let new_revision = RandomState::new().hash_one(base).max(1);
+                let req = CurateScreenBatch {
+                    fp_config_hash: hash.into(),
+                    threshold: 0.88,
+                    fp: FP,
+                    base_revision: base,
+                    new_revision,
+                    added_reps,
+                    removed_rep_ids: std::mem::take(&mut removed),
+                    candidates: items,
+                    blobs: data,
+                };
+                match compute(backend, ComputeRequest::CurateScreen(req), stop)? {
+                    ComputeResponse::CurationScreened(CurateScreenOutput::NeedsFullSync)
+                        if !retried && base != 0 =>
+                    {
+                        retried = true;
+                        base = 0;
+                        continue 'retry;
+                    }
+                    ComputeResponse::CurationScreened(CurateScreenOutput::Screened { matches })
+                        if matches.len() == expected =>
+                    {
+                        base = new_revision;
+                        if expected > 0 {
+                            self.synced_revision = base;
+                            self.added.clear();
+                            self.removed.clear();
+                            return Ok(matches);
+                        }
+                    }
+                    _ => return Err(proto_error(ProtoError::Invalid("curation screen response"))),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct Representatives {
     active: BTreeMap<i64, Candidate>,
     canon: HashMap<String, i64>,
     rank: HashMap<String, i64>,
-    prepared: BTreeMap<i64, PreparedFingerprint>,
+    libraries: HashMap<String, RepLibrary>,
     pending: BTreeMap<i64, FactorFingerprint>,
     redirects: Vec<(i64, i64)>,
     demoted: Vec<FactorCurationRecord>,
@@ -359,7 +489,9 @@ impl Representatives {
             }
         }
         if let Some(fp) = fp {
-            self.prepared.insert(id, PreparedFingerprint::new(fp));
+            let lib = self.libraries.entry(fp.fp_config_hash.clone()).or_default();
+            lib.active.insert(id, fp);
+            lib.added.insert(id);
         }
         self.active.insert(id, cand);
     }
@@ -373,22 +505,18 @@ impl Representatives {
                     .map(|&id| (id, DupRankWrapper, 1.0))
             })
     }
-    fn cluster(
+    fn cluster_with_hits(
         &mut self,
         mut cand: Candidate,
         fp: FactorFingerprint,
+        hits: &[CoarseMatchWire],
     ) -> Result<FactorCurationRecord> {
         let id = cand.c.factor_id;
         let mut conflicts = Vec::new();
         if let Some(hit) = self.static_hit(&cand.c) {
             conflicts.push(hit);
         }
-        let reps = self
-            .prepared
-            .iter()
-            .filter(|(i, _)| self.active[i].c.fp_config_hash.as_ref() == Some(&fp.fp_config_hash))
-            .map(|(&i, p)| (i, p));
-        for hit in screen_prepared(&fp, reps, 0.88, &FP).map_err(eval_error)? {
+        for hit in hits.iter().filter(|hit| self.active.contains_key(&hit.id)) {
             let corr = hit.approx_abs_corr;
             let verdict = if corr >= 0.95 {
                 DupNearIdentical
@@ -415,7 +543,14 @@ impl Representatives {
                 continue;
             }
             let mut old = self.active.remove(&other).unwrap();
-            self.prepared.remove(&other);
+            if let Some(hash) = &old.c.fp_config_hash
+                && let Some(lib) = self.libraries.get_mut(hash)
+            {
+                lib.active.remove(&other);
+                if !lib.added.remove(&other) {
+                    lib.removed.insert(other);
+                }
+            }
             self.pending.remove(&other);
             self.canon.remove(&old.c.canonical_hash);
             self.rank.remove(&old.c.rank_equiv_hash);
@@ -444,16 +579,28 @@ struct Checkpoints<'a, 's, 'cb> {
     on_progress: Option<&'cb mut dyn FnMut(CurationProgress)>,
 }
 
+fn target_batch_size(opts: &CurateOptions, backend: &dyn KernelBackend) -> usize {
+    opts.batch_size.map_or_else(
+        || {
+            backend
+                .parallel_threads()
+                .saturating_mul(8)
+                .clamp(128, 1024)
+        },
+        |n| n.max(1),
+    )
+}
+
 impl Checkpoints<'_, '_, '_> {
     fn evaluate_batch(
         &mut self,
         backend: &mut dyn KernelBackend,
         anchor: &mut Anchor,
-        targets: Vec<Target>,
+        queue: &mut VecDeque<Target>,
+        size: usize,
     ) -> Result<Vec<FactorCurationRecord>> {
-        let mut out = Vec::with_capacity(targets.len());
-        let mut queue = targets.into_iter().peekable();
-        while queue.peek().is_some() {
+        let mut out = Vec::new();
+        while !queue.is_empty() && out.len() < size {
             check_stop(self.opts.stop.as_deref())?;
             if let Some(seed) = self.seed
                 && seed.interrupted(self.db)?
@@ -463,17 +610,18 @@ impl Checkpoints<'_, '_, '_> {
             let mut batch = Vec::new();
             let mut ranks = HashSet::new();
             let mut hashes = HashSet::new();
-            while batch.len() < 128
-                && let Some(t) = queue.peek()
+            let mut deferred = VecDeque::new();
+            while batch.len() + out.len() < size
+                && let Some(mut t) = queue.pop_front()
             {
                 check_stop(self.opts.stop.as_deref())?;
                 let c = &t.cand.c;
-                if !ranks.insert(c.rank_equiv_hash.clone())
-                    || !hashes.insert(c.canonical_hash.clone())
+                if !t.cand.forced()
+                    && (ranks.contains(&c.rank_equiv_hash) || hashes.contains(&c.canonical_hash))
                 {
-                    break;
+                    deferred.push_back(t);
+                    continue;
                 }
-                let mut t = queue.next().unwrap();
                 if let Some((id, v, r)) = self.reps.static_hit(&t.cand.c)
                     && !t.cand.forced()
                     && self.reps.active[&id].priority() < t.cand.priority()
@@ -482,6 +630,8 @@ impl Checkpoints<'_, '_, '_> {
                     out.push(t.cand.c);
                     continue;
                 }
+                ranks.insert(c.rank_equiv_hash.clone());
+                hashes.insert(c.canonical_hash.clone());
                 let c = &mut t.cand.c;
                 c.evidence_start_date = Some(anchor.start.to_string());
                 c.evidence_end_date = Some(anchor.end.to_string());
@@ -490,14 +640,27 @@ impl Checkpoints<'_, '_, '_> {
                     .has_curation_evidence(c, &anchor.cfg.universe.to_string())?;
                 batch.push(t);
             }
+            while let Some(t) = deferred.pop_back() {
+                queue.push_front(t);
+            }
             if batch.is_empty() {
                 continue;
             }
-            let result = anchor.inspect(
-                backend,
-                &batch,
-                self.opts.stop.as_deref().or(self.seed.and_then(|s| s.stop)),
-            )?;
+            let stop = self.opts.stop.as_deref().or(self.seed.and_then(|s| s.stop));
+            let result = anchor.inspect(backend, &batch, stop)?;
+            let candidates = result
+                .items
+                .iter()
+                .filter_map(|item| {
+                    Some(WireCurationRep {
+                        factor_id: item.factor_id,
+                        fingerprint: item.fingerprint.clone()?,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let hash = &result.meta.fp_config_hash;
+            let mut remaining = candidates.as_slice();
+            let mut matches = Vec::new().into_iter();
             for (target, item) in batch.into_iter().zip(result.items) {
                 check_stop(self.opts.stop.as_deref())?;
                 let mut cand = target.cand;
@@ -524,7 +687,18 @@ impl Checkpoints<'_, '_, '_> {
                     .transpose()
                     .map_err(proto_error)?;
                 out.push(if let Some(fp) = fp {
-                    self.reps.cluster(cand, fp)?
+                    if matches.len() == 0 {
+                        let rows = self
+                            .reps
+                            .libraries
+                            .entry(hash.clone())
+                            .or_default()
+                            .screen(backend, hash, remaining, &result.blobs, stop)?;
+                        remaining = &remaining[rows.len()..];
+                        matches = rows.into_iter();
+                    }
+                    self.reps
+                        .cluster_with_hits(cand, fp, &matches.next().unwrap())?
                 } else {
                     cand.c
                 });
@@ -540,17 +714,16 @@ impl Checkpoints<'_, '_, '_> {
         targets: Vec<Target>,
         etf: bool,
     ) -> Result<()> {
-        let mut queue = targets.into_iter();
-        let size = self.opts.batch_size.unwrap_or(128).max(1);
-        while queue.len() > 0 {
+        let mut queue = VecDeque::from(targets);
+        while !queue.is_empty() {
             check_stop(self.opts.stop.as_deref())?;
             if let Some(seed) = self.seed
                 && seed.interrupted(self.db)?
             {
                 return Err(invalid("study seed interrupted"));
             }
-            let batch = queue.by_ref().take(size).collect();
-            let records = self.evaluate_batch(backend, anchor, batch)?;
+            let size = target_batch_size(self.opts, backend);
+            let records = self.evaluate_batch(backend, anchor, &mut queue, size)?;
             let stage = if etf {
                 if anchor.hash.is_none() {
                     anchor.inspect(

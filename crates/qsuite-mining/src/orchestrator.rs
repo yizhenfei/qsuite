@@ -772,6 +772,7 @@ impl<'a> MineOrchestrator<'a> {
             let dedup_gate = &self.config.dedup_gate;
             let local_pool;
             let local_cache;
+            let curation;
             let mut local;
             let compute: &mut dyn ComputeBackend = match &mut *backend {
                 Some(b) => b.as_mut(),
@@ -790,11 +791,13 @@ impl<'a> MineOrchestrator<'a> {
                             &local_cache
                         }
                     };
+                    curation = Default::default();
                     local = KernelSession {
                         data: &mut data,
                         pool,
                         panel_cache,
                         stash: &stash,
+                        curation: &curation,
                         memory: self.memory_budget,
                     };
                     &mut local

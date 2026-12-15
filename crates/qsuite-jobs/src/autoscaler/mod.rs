@@ -71,6 +71,8 @@ pub enum ManagedInstanceLifecycle {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ManagedInstanceView {
+    #[serde(skip)]
+    instance_name: String,
     pub instance_id: String,
     pub name: String,
     pub instance_type: String,
@@ -84,6 +86,19 @@ pub struct ManagedInstanceView {
     pub active_batches: usize,
     pub idle_secs: Option<u64>,
     pub created_at: Option<String>,
+}
+
+impl ManagedInstanceView {
+    fn overlay_worker(&mut self, workers: &[WorkerNodeSnapshot]) {
+        let worker = find_worker(
+            workers,
+            &self.name,
+            &self.instance_name,
+            self.private_ip.as_deref(),
+        );
+        self.worker_connected = worker.is_some();
+        self.active_batches = worker.map_or(0, |w| w.active_batches);
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -121,12 +136,29 @@ pub(crate) fn candidate_cores(cfg: &AutoscalerConfig) -> usize {
         .max(1)
 }
 
-fn matches_worker(inst: &CloudInstance, worker: &WorkerNodeSnapshot) -> bool {
+fn matches_worker(host: &str, name: &str, ip: Option<&str>, worker: &WorkerNodeSnapshot) -> bool {
     worker.hello.kind == WorkerKind::Remote
-        && (worker.hello.name == inst.host_name
-            || worker.hello.name == inst.instance_name
-            || inst.private_ip.as_deref().and_then(|s| s.parse().ok())
-                == Some(worker.peer_addr.ip()))
+        && (worker.hello.name == host
+            || worker.hello.name == name
+            || ip.and_then(|s| s.parse().ok()) == Some(worker.peer_addr.ip()))
+}
+
+fn find_worker<'a>(
+    workers: &'a [WorkerNodeSnapshot],
+    host: &str,
+    name: &str,
+    ip: Option<&str>,
+) -> Option<&'a WorkerNodeSnapshot> {
+    workers
+        .iter()
+        .filter(|w| matches_worker(host, name, ip, w))
+        .max_by_key(|w| {
+            (
+                w.state == WorkerState::Active,
+                w.active_batches,
+                w.worker_id,
+            )
+        })
 }
 
 #[derive(Default)]
@@ -250,8 +282,15 @@ impl CloudAutoscaler {
             .fold(interval, Duration::min)
     }
 
-    pub fn snapshot(&self) -> AutoscalerSnapshot {
-        self.state.lock().unwrap().snapshot.clone()
+    pub fn snapshot(&self, cluster: &WorkerCluster) -> AutoscalerSnapshot {
+        let mut snapshot = self.state.lock().unwrap().snapshot.clone();
+        if !snapshot.instances.is_empty() {
+            let live = cluster.snapshot();
+            for inst in &mut snapshot.instances {
+                inst.overlay_worker(&live.workers);
+            }
+        }
+        snapshot
     }
 
     pub fn update(
@@ -348,6 +387,7 @@ impl Node<'_> {
             ManagedInstanceLifecycle::Booting
         };
         ManagedInstanceView {
+            instance_name: inst.instance_name.clone(),
             instance_id: id.clone(),
             name: if inst.host_name.is_empty() {
                 inst.instance_name.clone()
@@ -440,7 +480,14 @@ impl State {
             .iter()
             .filter(|w| w.hello.kind == WorkerKind::Remote)
         {
-            if instances.iter().any(|i| matches_worker(i, worker)) {
+            if instances.iter().any(|i| {
+                matches_worker(
+                    &i.host_name,
+                    &i.instance_name,
+                    i.private_ip.as_deref(),
+                    worker,
+                )
+            }) {
                 self.managed_workers.push(worker.worker_id);
             } else if worker.state == WorkerState::Active {
                 manual_cores = manual_cores.saturating_add(worker.hello.compute_threads.max(1));
@@ -450,16 +497,12 @@ impl State {
             .iter()
             .map(|inst| Node {
                 inst,
-                worker: workers
-                    .iter()
-                    .filter(|w| matches_worker(inst, w))
-                    .max_by_key(|w| {
-                        (
-                            w.state == WorkerState::Active,
-                            w.active_batches,
-                            w.worker_id,
-                        )
-                    }),
+                worker: find_worker(
+                    workers,
+                    &inst.host_name,
+                    &inst.instance_name,
+                    inst.private_ip.as_deref(),
+                ),
             })
             .collect();
         let reconnect_grace = config
@@ -614,11 +657,14 @@ impl CloudAutoscaler {
                 return Ok(());
             }
             let current = cluster.snapshot();
-            if current
-                .workers
-                .iter()
-                .any(|w| matches_worker(&inst, w) && w.state == WorkerState::Active)
-            {
+            if current.workers.iter().any(|w| {
+                matches_worker(
+                    &inst.host_name,
+                    &inst.instance_name,
+                    inst.private_ip.as_deref(),
+                    w,
+                ) && w.state == WorkerState::Active
+            }) {
                 self.wake.notify_one();
                 continue;
             }
@@ -696,4 +742,55 @@ impl CloudAutoscaler {
         }
         Ok(())
     }
+}
+
+#[test]
+fn live_worker_overlay_tracks_batches_and_disconnects() {
+    let mut inst = ManagedInstanceView {
+        instance_name: "cloud-name".into(),
+        name: "host".into(),
+        instance_id: "id".into(),
+        instance_type: String::new(),
+        zone_id: String::new(),
+        private_ip: None,
+        billing: CloudBillingKind::Spot,
+        lifecycle: ManagedInstanceLifecycle::Running,
+        vcpus: 2,
+        memory_mb: 1024,
+        worker_connected: false,
+        active_batches: 0,
+        idle_secs: None,
+        created_at: None,
+    };
+    let mut worker = WorkerNodeSnapshot {
+        worker_id: 1,
+        hello: qsuite_worker_proto::WorkerHello {
+            name: "cloud-name".into(),
+            kind: WorkerKind::Remote,
+            build_id: String::new(),
+            protocol_version: 1,
+            pid: 1,
+            cpu_cores: 2,
+            compute_threads: 2,
+            total_memory_mb: 1024,
+            field_cache_limit_mb: 0,
+            dedup_cache_limit_mb: 0,
+            cas_disk_limit_mb: 0,
+        },
+        peer_addr: "127.0.0.1:1".parse().unwrap(),
+        connected_at: Utc::now(),
+        state: WorkerState::Active,
+        active_batches: 3,
+        telemetry: Default::default(),
+        active_jobs: Default::default(),
+    };
+    for n in [3, 0, 2] {
+        worker.active_batches = n;
+        inst.overlay_worker(std::slice::from_ref(&worker));
+        assert!(inst.worker_connected);
+        assert_eq!(inst.active_batches, n);
+    }
+    inst.overlay_worker(&[]);
+    assert!(!inst.worker_connected);
+    assert_eq!(inst.active_batches, 0);
 }

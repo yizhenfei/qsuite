@@ -90,6 +90,7 @@ pub enum WorkerToMaster {
 pub enum ComputeRequest {
     PrepareCuration(PrepareCurationRequest),
     CurateInspect(CurateInspectBatch),
+    CurateScreen(CurateScreenBatch),
     PrepareSeedEval(PrepareSeedEvalRequest),
     EvalSeeds(EvalSeedBatch),
     ComputeFingerprints(ComputeFingerprintsBatch),
@@ -102,6 +103,7 @@ pub enum ComputeRequest {
 pub enum ComputeResponse {
     CurationPrepared(PrepareCurationOutput),
     CurationInspected(CurateInspectOutput),
+    CurationScreened(CurateScreenOutput),
     SeedEvalPrepared(PrepareSeedEvalOutput),
     SeedsEvaluated(EvalSeedOutput),
     FingerprintsComputed(ComputeFingerprintsOutput),
@@ -221,6 +223,29 @@ pub struct FinalizeRoundBatch {
     pub invalidated_factor_ids: Vec<i64>,
     pub clear_stash_hashes: Vec<String>,
 }
+impl MasterToWorker {
+    fn attachments(&mut self) -> Option<&mut Vec<u8>> {
+        match self {
+            Self::Request {
+                payload: ComputeRequest::CurateScreen(batch),
+                ..
+            } => Some(&mut batch.blobs),
+            _ => None,
+        }
+    }
+    pub fn encode(mut self) -> Result<Vec<u8>, ProtoError> {
+        let blobs = self.attachments().map(std::mem::take).unwrap_or_default();
+        encode_frame(&self, &[&blobs])
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let (mut msg, blobs) = decode_frame::<Self>(bytes)?;
+        if !blobs.is_empty() {
+            *msg.attachments()
+                .ok_or(ProtoError::Invalid("unexpected attachments"))? = blobs;
+        }
+        Ok(msg)
+    }
+}
 impl WorkerToMaster {
     fn attachments(&mut self) -> Option<&mut Vec<u8>> {
         if let Self::Response {
@@ -279,6 +304,33 @@ pub struct PrepareCurationOutput {
     pub etf_start: TradeDate,
     #[serde(with = "qsuite_eval::display_serde")]
     pub etf_end: TradeDate,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurateScreenBatch {
+    pub fp_config_hash: String,
+    pub threshold: f64,
+    pub fp: FingerprintConfig,
+    pub base_revision: u64,
+    pub new_revision: u64,
+    pub added_reps: Vec<WireCurationRep>,
+    pub removed_rep_ids: Vec<i64>,
+    pub candidates: Vec<WireCurationRep>,
+    pub blobs: Vec<u8>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireCurationRep {
+    pub factor_id: i64,
+    pub fingerprint: WireFingerprint,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum CurateScreenOutput {
+    NeedsFullSync,
+    Screened { matches: Vec<Vec<CoarseMatchWire>> },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoarseMatchWire {
+    pub id: i64,
+    pub approx_abs_corr: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurateInspectBatch {

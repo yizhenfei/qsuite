@@ -491,6 +491,9 @@ async fn disabled_gc_restart_and_release_during_compute() {
         next(&mut ws).await,
         MasterToWorker::Request { .. }
     ));
+    let live = s.manager.autoscaler_snapshot().await;
+    assert!(live.instances[0].worker_connected);
+    assert_eq!(live.instances[0].active_batches, 1);
     let released = s.manager.release_all_autoscaler_instances().await.unwrap();
     assert!(!released.settings.enabled);
     assert!(matches!(next(&mut ws).await, MasterToWorker::Drain { .. }));
