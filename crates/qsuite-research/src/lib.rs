@@ -8,6 +8,7 @@ use qsuite_factor_types::eval::FactorFingerprint;
 use qsuite_worker_proto::{CURATION_FP as FP, *};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
@@ -28,7 +29,34 @@ fn invalid(msg: impl ToString) -> FactorStoreError {
     FactorStoreError::InvalidInput(msg.to_string())
 }
 
+mod combine;
+pub use combine::evaluate_archived_lgbm_factor;
+
 pub trait FactorResearchExt {
+    fn archive_lgbm_factor_in_study(
+        &self,
+        study_id: i64,
+        models_dir: &Path,
+        input: CreateLgbmFactorInput<'_>,
+    ) -> Result<(FactorRecord, i64)>;
+    fn evaluate_accepted_lgbm_on_segment(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+        market: &mut DataEngine,
+        models_dir: &Path,
+        library_path: Option<&Path>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<usize>;
+    fn execute_study_combine_run(
+        &self,
+        run_id: i64,
+        market: &mut DataEngine,
+        models_dir: &Path,
+        library_path: Option<&Path>,
+        compute_threads: Option<usize>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudyCombineRunRecord>;
     fn curate_factors(
         &self,
         data: &mut DataEngine,
@@ -70,6 +98,52 @@ pub trait FactorResearchExt {
     ) -> Result<StudySeedExecutionOutcome>;
 }
 impl FactorResearchExt for FactorStore {
+    fn archive_lgbm_factor_in_study(
+        &self,
+        study_id: i64,
+        models_dir: &Path,
+        input: CreateLgbmFactorInput<'_>,
+    ) -> Result<(FactorRecord, i64)> {
+        combine::archive_lgbm_factor_in_study(self, study_id, models_dir, input)
+    }
+    fn evaluate_accepted_lgbm_on_segment(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+        market: &mut DataEngine,
+        models_dir: &Path,
+        library_path: Option<&Path>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        combine::evaluate_accepted_lgbm_on_segment(
+            self,
+            study_id,
+            segment_seq,
+            market,
+            models_dir,
+            library_path,
+            stop,
+        )
+    }
+    fn execute_study_combine_run(
+        &self,
+        run_id: i64,
+        market: &mut DataEngine,
+        models_dir: &Path,
+        library_path: Option<&Path>,
+        compute_threads: Option<usize>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudyCombineRunRecord> {
+        combine::execute_study_combine_run(
+            self,
+            run_id,
+            market,
+            models_dir,
+            library_path,
+            compute_threads,
+            stop,
+        )
+    }
     fn curate_factors(
         &self,
         data: &mut DataEngine,

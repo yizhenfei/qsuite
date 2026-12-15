@@ -6,6 +6,13 @@ import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import { currentStep, phaseLabels, phases, phaseSeq, resolveSubview } from './study';
+import CombineJobsView from './CombineJobsView';
+import CombineModelsView from './CombineModelsView';
+import CombineImportanceView from './CombineImportanceView';
+import NewCombineModal from './NewCombineModal';
+import type { CombineModalDraft } from './combine';
+import type { StudyCombineRunRecord } from '../api/types';
+import { useStudyLabels } from './studyLabels';
 import JobsView from './JobsView';
 import FactorsView from './FactorsView';
 import { FactorImportFields, factorImportDraft, parseFactorImport, type FactorImportDraft } from './FactorImportFields';
@@ -29,8 +36,9 @@ function Overview({ detail, canSeed, onSeed, onVoid }: {
   onVoid: () => void;
 }) {
   const { study } = detail;
-  const fields = [['股票池', study.universe], ['基准指数', study.benchmark],
-    ['行业中性化', study.neutralize], ['成交价口径', study.exec_price]];
+  const labels = useStudyLabels();
+  const fields = [['股票池', labels.universe(study.universe)], ['基准指数', labels.benchmark(study.benchmark)],
+    ['行业中性化', labels.neutralize(study.neutralize)], ['成交价口径', labels.exec_price(study.exec_price)]];
   return <section className="view" aria-label="概览">
     {canSeed && (
       <div className="toolbar">
@@ -94,7 +102,7 @@ function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess 
         <p>「{current.name}」将定版，环节产出转为只读。推进后将开启「{next.name}」（{range(next)}）。此操作不可撤销。</p>
         {detail.advance_warnings.map((w) => <div key={w.code} className="study-warning amber">{w.message}</div>)}
       </>}
-      {action === 'voided' && <p>作废「{detail.study.name}」将取消所有排队和运行中的挖掘任务。此操作不可撤销。</p>}
+      {action === 'voided' && <p>作废「{detail.study.name}」将取消所有排队和运行中的挖掘与合成任务。此操作不可撤销。</p>}
       {action === 'completed' && <p>完成后「{current.name}」将定版，课题转为只读。</p>}
       <ErrorText message={error} />
     </div>
@@ -168,6 +176,10 @@ interface Props {
 
 export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChange, onJobTabChange,
   onFactorTabChange, status, pending, openMaintenance, notify, refreshStatus }: Props) {
+  const [draft, setDraft] = useState<CombineModalDraft>();
+  const [submitted, setSubmitted] = useState<StudyCombineRunRecord>();
+  const [openModel, setOpenModel] = useState<number>();
+  const [importance, setImportance] = useState<number>();
   const [poll, setPoll] = useState(true);
   const [action, setAction] = useState<Action>();
   const [seeding, setSeeding] = useState(false);
@@ -195,7 +207,14 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   useEffect(() => {
     setAction(undefined);
     setSeeding(false);
+    setDraft(undefined);
   }, [study?.current_segment_seq, study?.status]);
+
+  useEffect(() => {
+    if (view !== 'combine-models') setOpenModel(undefined);
+    if (view !== 'combine-importance') setImportance(undefined);
+    if (view !== 'combine-jobs') setSubmitted(undefined);
+  }, [view]);
 
   if (!study || !detail || !view) return query.loading ? <Empty>正在加载课题…</Empty>
     : <ErrorText message={query.error} retry={query.retry} />;
@@ -204,6 +223,9 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   const next = study.segments.find((s) => s.seq === current.seq + 1);
   const active = study.status === 'active';
   const canCreate = active && phaseSeq(study, 'factor_mining') === current.seq;
+
+  const canCombine = active && phaseSeq(study, 'factor_combine') === current.seq;
+  const combineProps = { study, canCombine, notify, onCreate: setDraft, onMutated: query.retry };
 
   function changed(updated: StudyDetail) {
     setAction(undefined);
@@ -274,8 +296,21 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
         : view === 'mining-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
           onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')} onSeed={canCreate ? () => setSeeding(true) : undefined}
           refreshKey={seedRevision} notify={notify} onMutated={query.retry} />
+        : view === 'combine-jobs' ? <CombineJobsView {...combineProps} key={submitted?.id} submitted={submitted}
+          onModel={(id) => { setOpenModel(id); onSubviewChange('combine-models'); }} />
+        : view === 'combine-models' ? <CombineModelsView {...combineProps} key={current.seq} targetModelId={openModel}
+          onImportance={(id) => { setImportance(id); onSubviewChange('combine-importance'); }} />
+        : view === 'combine-importance' ? <CombineImportanceView {...combineProps} targetModelId={importance} />
         : <section className="surface"><Empty>暂未提供 Web 界面，请通过命令行工具执行（后续专项建设）</Empty></section>}
     </div>
+    {draft && canCombine && <NewCombineModal study={study} draft={draft} onClose={() => setDraft(undefined)}
+      onSubmitted={(run) => {
+        setDraft(undefined);
+        setSubmitted(run);
+        query.retry();
+        onSubviewChange('combine-jobs');
+        notify(`已提交合成任务 #${run.id}`, 'green');
+      }} />}
     {action && active && <AdvanceStudyDialog detail={detail} current={current} next={next} action={action}
       onClose={() => setAction(undefined)} onSuccess={changed} />}
     {seeding && canCreate && <SeedStudyDialog study={study} segment={current}

@@ -28,6 +28,7 @@ pub struct JobsConfig {
     pub worker_server: Option<qsuite_storage::config::WorkerServerConfig>,
     pub worker: qsuite_storage::config::WorkerConfig,
     pub qworker_bin: PathBuf,
+    pub lightgbm_library_path: Option<PathBuf>,
     pub max_concurrent_jobs: usize,
     pub cancel_grace_secs: u64,
     pub shutdown_grace_secs: u64,
@@ -42,6 +43,7 @@ impl JobsConfig {
         Self {
             layout,
             storage: StorageSettings::default(),
+            lightgbm_library_path: None,
             wave_hook: None,
             autoscaler: Default::default(),
             worker_server: None,

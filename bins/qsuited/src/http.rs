@@ -11,19 +11,21 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use qsuite_factor_store::{
-    AdvanceWarning, CreateStudyInput, CurationOverride, CurationRunMode, CurationRunRecord,
-    CurationStats, FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorKind,
-    FactorPage, FactorSortField, FactorSortOrder, FactorSource, FactorStatus, FactorStore,
-    FactorStoreError, ListFactorsQuery, ListStudiesQuery, MiningMessageRecord, StudyDetail,
-    StudyPage, StudyPhaseBinding, StudyRecord, StudySeedOptions, StudySeedRunRecord,
+    AdvanceWarning, CreateStudyCombineRunInput, CreateStudyInput, CurationOverride,
+    CurationRunMode, CurationRunRecord, CurationStats, FactorCurationDetail, FactorCurationRecord,
+    FactorFullDetail, FactorKind, FactorPage, FactorSortField, FactorSortOrder, FactorSource,
+    FactorStatus, FactorStore, FactorStoreError, ListFactorsQuery, ListStudiesQuery,
+    MiningMessageRecord, SingleFactorBenchmark, StudyCombineRunDetail, StudyCombineRunRecord,
+    StudyDetail, StudyPage, StudyPhaseBinding, StudyRecord, StudySeedOptions, StudySeedRunRecord,
     StudySegmentInput, StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
     AutoscalerSnapshot, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind,
-    BackgroundTaskPage, CostPolicy, FactorImportDefaults, JobManager, JobSortField, JobSortOrder,
-    JobStatus, JobStatusFilter, JobsError, MiningDefaults, PricingSourceInput, ServiceStatus,
-    SiteSettings, SubmitBackgroundTaskInput, SubmitMiningJobRequest, UpdateAutoscalerSettingsInput,
-    UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
+    BackgroundTaskPage, CombineRunListFilter, CostPolicy, FactorImportDefaults, JobManager,
+    JobSortField, JobSortOrder, JobStatus, JobStatusFilter, JobsError, MiningDefaults,
+    PricingSourceInput, ServiceStatus, SiteSettings, SubmitBackgroundTaskInput,
+    SubmitMiningJobRequest, UpdateAutoscalerSettingsInput, UpdateSiteSettingsInput,
+    maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::fs::disk_usage;
@@ -61,6 +63,22 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/studies/{target}/advance", post(advance_study))
         .route("/studies/{target}/seed", post(seed_study))
         .route("/studies/{target}/seed-runs", get(list_seed_runs))
+        .route(
+            "/studies/{target}/combine-runs",
+            get(list_combine_runs).post(start_combine_run),
+        )
+        .route(
+            "/studies/{target}/combine-runs/{run_id}",
+            get(get_combine_run),
+        )
+        .route(
+            "/studies/{target}/combine-runs/{run_id}/cancel",
+            post(cancel_combine_run),
+        )
+        .route(
+            "/studies/{target}/single-factor-benchmark",
+            get(single_factor_benchmark),
+        )
         .route(
             "/studies/{target}/seed-runs/{run_id}/cancel",
             post(cancel_seed_run),
@@ -659,6 +677,7 @@ async fn advance_study(
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
         let advanced = manager.advance_study(&target)?;
+        manager.enqueue_post_advance_lgbm_eval(advanced.id, advanced.current_segment_seq)?;
         study_detail(&manager, &manager.factor_store(), &advanced.id.to_string())
     })
     .await
@@ -832,13 +851,13 @@ async fn set_curation_override(
 }
 
 #[derive(Deserialize)]
-struct SeedQuery {
+struct WaitQuery {
     #[serde(default)]
     wait: bool,
 }
 
 async fn seed_study(
-    ApiQuery(query): ApiQuery<SeedQuery>,
+    ApiQuery(query): ApiQuery<WaitQuery>,
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     DefaultJson(mut options): DefaultJson<StudySeedOptions>,
@@ -870,6 +889,78 @@ async fn retry_seed_run(
     ApiPath((target, run_id)): ApiPath<(String, i64)>,
 ) -> Result<Json<StudySeedRunRecord>, ApiError> {
     Ok(Json(manager.retry_study_seed_run(target, run_id).await?))
+}
+
+#[derive(Deserialize)]
+struct CombineRunsQuery {
+    status: Option<CombineRunListFilter>,
+    limit: Option<usize>,
+}
+
+async fn list_combine_runs(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<CombineRunsQuery>,
+) -> Result<Json<Vec<StudyCombineRunRecord>>, ApiError> {
+    Ok(Json(
+        manager
+            .list_study_combine_runs(target, query.status, page_limit(query.limit)?)
+            .await?,
+    ))
+}
+
+async fn start_combine_run(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<WaitQuery>,
+    ApiJson(input): ApiJson<CreateStudyCombineRunInput>,
+) -> Result<(StatusCode, Json<StudyCombineRunRecord>), ApiError> {
+    let run = manager
+        .start_study_combine(target, input, query.wait)
+        .await?;
+    Ok((
+        if query.wait {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },
+        Json(run),
+    ))
+}
+
+async fn get_combine_run(
+    State(manager): State<JobManager>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudyCombineRunDetail>, ApiError> {
+    Ok(Json(manager.get_study_combine_run(target, run_id).await?))
+}
+
+async fn cancel_combine_run(
+    State(manager): State<JobManager>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudyCombineRunRecord>, ApiError> {
+    Ok(Json(
+        manager.cancel_study_combine_run(target, run_id).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct BenchmarkQuery {
+    segment_seq: Option<i32>,
+}
+
+async fn single_factor_benchmark(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<BenchmarkQuery>,
+) -> Result<Json<Option<SingleFactorBenchmark>>, ApiError> {
+    let benchmark = blocking(move || {
+        let store = factor_store(&manager);
+        let study = store.resolve_study(Some(&target))?;
+        store.study_single_factor_benchmark(study.id, query.segment_seq)
+    })
+    .await?;
+    Ok(Json(benchmark))
 }
 
 async fn get_factor(

@@ -722,6 +722,173 @@ fn seed_thresholds_default_for_legacy_options_and_reject_invalid_values() {
 }
 
 #[test]
+fn combine_training_diff_and_holdout_inference() {
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::empty();
+    let s = &f.store;
+    let mut segments = test_segments();
+    segments[0].start_date = "2024-01-11".into();
+    segments[0].end_date = Some("2024-01-17".into());
+    segments[1].start_date = "2024-01-18".into();
+    let phases = [
+        binding(PhaseKind::FactorMining, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let mut contract = study_input("combo", &segments, &phases);
+    contract.neutralize = "market";
+    contract.min_list_days = 0;
+    let study = s.create_study(contract).unwrap();
+    let mut market = curation_market(&f);
+    let models = f.dir.join("models");
+    let mut ids = vec![];
+    for (name, expr) in [("a", "open"), ("b", "high"), ("c", "low")] {
+        let factor = s
+            .create_factor(CreateFactorInput {
+                name: Some(name),
+                source: FactorSource::Manual,
+                ..expr_input(&format!("[steps]\noutput = '{expr} / close'"))
+            })
+            .unwrap();
+        ids.push(factor.id);
+    }
+    Connection::open(s.path())
+        .unwrap()
+        .execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+    let mut input = CreateStudyCombineRunInput {
+        input_factor_ids: Some(ids[..2].to_vec()),
+        combine_config: qsuite_combine::CombineConfig {
+            train_window: 4,
+            valid_window: 0,
+            label_horizon: 1,
+            retrain_every: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    input.combine_config.lgbm.num_boost_round = 3;
+    let first = s.create_study_combine_run(None, &input).unwrap();
+    let stop = AtomicBool::new(true);
+    assert!(matches!(
+        s.execute_study_combine_run(first.id, &mut market, &models, None, Some(1), Some(&stop))
+            .unwrap(),
+        StudyCombineRunRecord {
+            status: StudyCombineRunStatus::Running,
+            ..
+        }
+    ));
+    assert_eq!(
+        s.next_pending_combine_run().unwrap().unwrap().status,
+        StudyCombineRunStatus::Running
+    );
+    let base = s
+        .execute_study_combine_run(first.id, &mut market, &models, None, Some(1), None)
+        .unwrap();
+    assert_eq!(base.status, StudyCombineRunStatus::Completed);
+    assert_eq!(base.done_folds, base.total_folds);
+    assert!(base.done_folds > 1);
+    assert_eq!(
+        s.get_study_combine_run(base.id)
+            .unwrap()
+            .log_text
+            .lines()
+            .count(),
+        base.done_folds
+    );
+    assert_eq!(base.result_factor_name.as_deref(), Some("lgbm_1d_f2_v1"));
+    let base_id = base.result_factor_id.unwrap();
+    let spec = s
+        .get_factor_detail("lgbm_1d_f2_v1")
+        .unwrap()
+        .lgbm_spec
+        .unwrap();
+    assert_eq!(spec.combine_config.lgbm.num_threads, 0);
+    assert_eq!(spec.train_min_list_days, 0);
+    assert!(
+        matches!(s.create_study_combine_run(None,&input),Err(FactorStoreError::Conflict(m)) if m.contains(&format!("#{base_id}")))
+    );
+    input.base_factor_id = Some(base_id);
+    input.input_factor_ids = Some(ids[1..].to_vec());
+    input.combine_config.window_mode = qsuite_combine::WindowMode::Expanding;
+    input.combine_config.lgbm.objective = "huber".parse().unwrap();
+    let next = s.create_study_combine_run(None, &input).unwrap();
+    let diff = next.combine_diff.unwrap();
+    assert_eq!(diff.added_factors[0].id, ids[2]);
+    assert_eq!(diff.removed_factors[0].id, ids[0]);
+    assert_eq!(diff.param_changes.len(), 2);
+    assert_eq!(diff.param_changes[0].before, "滚动窗口");
+    assert_eq!(diff.param_changes[0].after, "扩展窗口");
+    assert_eq!(diff.param_changes[1].field, "lgbm.objective");
+    assert_eq!(diff.param_changes[1].after, "抗噪回归");
+    let second = s
+        .execute_study_combine_run(next.id, &mut market, &models, None, Some(1), None)
+        .unwrap();
+    assert_eq!(second.status, StudyCombineRunStatus::Completed);
+    assert_eq!(second.result_factor_name.as_deref(), Some("lgbm_1d_f2_v2"));
+    assert_eq!(
+        s.get_factor_detail("lgbm_1d_f2_v2")
+            .unwrap()
+            .lgbm_spec
+            .unwrap()
+            .combine_diff,
+        Some(diff)
+    );
+    for name in ["lgbm_1d_f2_v1", "lgbm_1d_f2_v2"] {
+        s.update_factor_status(UpdateStatusInput {
+            target: name,
+            new_status: FactorStatus::Accepted,
+            status_note: None,
+            name: None,
+            description: None,
+        })
+        .unwrap();
+    }
+    assert!(
+        s.get_study_detail("combo")
+            .unwrap()
+            .advance_warnings
+            .iter()
+            .any(|w| w.code == "multiple_accepted_combo_models")
+    );
+    assert!(matches!(
+        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+    s.advance_study("combo").unwrap();
+    let path = models.join(&spec.model_artifacts[0].model_path);
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "corrupt").unwrap();
+    assert!(
+        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("SHA-256")
+    );
+    std::fs::write(path, original).unwrap();
+    assert_eq!(
+        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        s.get_factor_detail("lgbm_1d_f2_v1")
+            .unwrap()
+            .segment_evals
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn curation_defers_collisions_and_resyncs_after_worker_change() {
     use qsuite_worker_proto::*;
     use std::sync::atomic::AtomicBool;

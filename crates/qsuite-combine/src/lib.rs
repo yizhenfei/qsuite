@@ -1,12 +1,12 @@
-mod config;
 mod engine;
 mod preprocess;
 
-pub use config::{CombineConfig, FeaturePreprocess, LabelMode, WindowMode};
 pub use engine::{
-    compute_factor_signals, predict_combo_signals, predict_on_view, run_combine,
-    run_combine_with_library, select_fold_index,
+    CombineFoldProgress, compute_factor_signals, predict_combo_signals, predict_on_view,
+    run_combine, run_combine_with_hooks, run_combine_with_library, run_combine_with_runtime,
+    select_fold_index,
 };
+pub use qsuite_factor_types::combine::*;
 
 use qsuite_eval::EvalError;
 use qsuite_factor::FactorError;
@@ -16,6 +16,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CombineError {
+    #[error("combination training cancelled")]
+    Cancelled,
     #[error("invalid combination configuration: {0}")]
     InvalidConfig(String),
     #[error("insufficient history: need {required} observation days, found {available}")]
@@ -29,11 +31,6 @@ pub enum CombineError {
     #[error("combination data error: {0}")]
     Data(String),
 }
-
-pub use qsuite_factor_types::combine::{
-    CombineFactorMeta, CombineInputFactor, CombineReport, CombineTypeError, FeatureImportanceRow,
-    FoldModelSnapshot, FoldSummary, StoredModelArtifact,
-};
 
 impl From<CombineTypeError> for CombineError {
     fn from(err: CombineTypeError) -> Self {

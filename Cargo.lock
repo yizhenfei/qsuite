@@ -1792,12 +1792,14 @@ dependencies = [
 name = "qsuite-research"
 version = "0.1.0"
 dependencies = [
+ "qsuite-combine",
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-store",
  "qsuite-factor-types",
+ "qsuite-lgbm",
  "qsuite-storage",
  "qsuite-store",
  "qsuite-worker-proto",
@@ -1805,6 +1807,7 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

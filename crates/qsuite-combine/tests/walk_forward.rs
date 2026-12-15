@@ -402,3 +402,73 @@ fn archived_models_reproduce_training_predictions_and_cover_wider_signal_dates()
     assert!(later_day[&dates[0]].is_empty());
     assert_eq!(later_day[&dates[1]].len(), 10);
 }
+
+#[test]
+fn progress_matches_archives_and_cancels_at_fold_boundaries() {
+    use qsuite_combine::{FeatureImportanceRow, run_combine_with_hooks};
+    use qsuite_lgbm::ImportanceType;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, store, dates) = fixture(false);
+    let mut market = qsuite_data_engine::DataEngine::new(store);
+    let (eval, config) = configs(&dates);
+    let mut progress = vec![];
+    let report = run_combine_with_hooks(
+        &mut market,
+        &inputs(),
+        &eval,
+        &config,
+        None,
+        None,
+        Some(&mut |p| progress.push(p)),
+    )
+    .unwrap();
+    assert_eq!(progress.len(), report.folds.len());
+    let lib = LgbmLibrary::load_default().unwrap();
+    let mut active = [0; 2];
+    for (index, p) in progress.iter().enumerate() {
+        assert_eq!(p.done_folds, index + 1);
+        assert_eq!(p.total_folds, report.folds.len());
+        assert_eq!(p.fold, report.folds[index]);
+        let (booster, _) =
+            Booster::load_from_string(&lib, &report.fold_models[index].model_str).unwrap();
+        for (n, gain) in active.iter_mut().zip(
+            booster
+                .feature_importance(p.fold.best_iteration, ImportanceType::Gain)
+                .unwrap(),
+        ) {
+            *n += usize::from(gain > 0.0);
+        }
+    }
+    for row in report.feature_importance {
+        assert_eq!(
+            row.active_folds,
+            active[row.factor_id.unwrap() as usize - 1]
+        );
+        assert_eq!(row.total_folds, progress.len());
+        let mut legacy = serde_json::to_value(row).unwrap();
+        legacy.as_object_mut().unwrap().remove("active_folds");
+        legacy.as_object_mut().unwrap().remove("total_folds");
+        let old: FeatureImportanceRow = serde_json::from_value(legacy).unwrap();
+        assert_eq!((old.active_folds, old.total_folds), (0, 0));
+    }
+    for at in [1, progress.len()] {
+        let stop = AtomicBool::new(false);
+        let mut count = 0;
+        let result = run_combine_with_hooks(
+            &mut market,
+            &inputs(),
+            &eval,
+            &config,
+            None,
+            Some(&stop),
+            Some(&mut |p| {
+                count += 1;
+                if p.done_folds == at {
+                    stop.store(true, Ordering::Release);
+                }
+            }),
+        );
+        assert!(matches!(result, Err(CombineError::Cancelled)));
+        assert_eq!(count, at);
+    }
+}

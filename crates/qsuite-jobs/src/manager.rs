@@ -36,6 +36,8 @@ use tokio::{
 
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
+mod combine_runs;
+pub use combine_runs::CombineRunListFilter;
 mod background;
 use background::ActiveBgHandle;
 mod curation;
@@ -63,6 +65,11 @@ struct Inner {
     bg_shutdown: Mutex<Option<watch::Receiver<bool>>>,
     active_bg_task: Mutex<Option<ActiveBgHandle>>,
     active_seed_tasks: Mutex<HashMap<i64, ActiveSeedHandle>>,
+    combine_runner: tokio::sync::Mutex<()>,
+    active_combine_task: Mutex<Option<(i64, Arc<std::sync::atomic::AtomicBool>)>>,
+    pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
+    combine_wake: Notify,
+    combine_changed: Notify,
     seed_runner: tokio::sync::Mutex<()>,
     seed_wake: Arc<Notify>,
     seed_retry_wakeup: Arc<Notify>,
@@ -318,6 +325,11 @@ impl JobManager {
                 bg_shutdown: Mutex::default(),
                 active_bg_task: Mutex::default(),
                 active_seed_tasks: Mutex::default(),
+                combine_runner: Default::default(),
+                active_combine_task: Default::default(),
+                pending_segment_evals: Default::default(),
+                combine_wake: Notify::new(),
+                combine_changed: Notify::new(),
                 seed_runner: Default::default(),
                 seed_wake: Default::default(),
                 seed_retry_wakeup: Default::default(),
@@ -889,6 +901,8 @@ impl JobManager {
         if !cancelled.is_empty() {
             self.inner.cancellation.send_replace(());
         }
+        self.stop_cancelled_combine_tasks(advanced.id)
+            .map_err(jobs_err_to_factor_store_err)?;
         self.stop_cancelled_seed_tasks(advanced.id)
             .map_err(jobs_err_to_factor_store_err)?;
         Ok(advanced)
@@ -912,6 +926,8 @@ impl JobManager {
             self.inner.cancellation.send_replace(());
         }
         if updated.status != StudyStatus::Active {
+            self.stop_cancelled_combine_tasks(updated.id)
+                .map_err(jobs_err_to_factor_store_err)?;
             self.stop_cancelled_seed_tasks(updated.id)
                 .map_err(jobs_err_to_factor_store_err)?;
         }
@@ -1040,6 +1056,10 @@ impl JobManager {
             let stop = seed_shutdown.clone();
             services.spawn(async move { autoscaler.autoscaler_loop(stop).await });
         }
+        let combine_manager = self.clone();
+        let combine_shutdown = seed_shutdown.clone();
+        self.inner.combine_wake.notify_one();
+        services.spawn(async move { combine_manager.combine_loop(Some(combine_shutdown)).await });
         services.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
         let mut tasks = JoinSet::new();
         let result = 'scheduler: loop {

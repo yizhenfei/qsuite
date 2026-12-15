@@ -508,6 +508,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 9, "research_studies"),
                 ("factor", 10, "factor_curation"),
                 ("factor", 11, "study_seed_runs"),
+                ("factor", 12, "study_combine_runs"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -1647,6 +1648,172 @@ async fn codex_jobs_serialize_without_blocking_openai_jobs() {
         terminal(&manager, id).await;
     }
     stop_scheduler(stop, task).await;
+}
+
+#[path = "common/market.rs"]
+mod market;
+
+async fn wait_combine(
+    store: &FactorStore,
+    id: i64,
+    condition: impl Fn(&qsuite_factor_store::StudyCombineRunRecord) -> bool,
+) {
+    timeout(JOB_TIMEOUT, async {
+        loop {
+            if condition(&store.get_study_combine_run(id).unwrap().run) {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backoff() {
+    use qsuite_factor_store::*;
+    let (_dir, cfg) = fixture(|_| panic!("unexpected wave"));
+    market::fixture(&cfg.layout.market_dir(), 40);
+    let store = FactorStore::new(cfg.layout.db_path());
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "fifo",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            set_default: true,
+            segments: &[StudySegmentInput {
+                name: "training".into(),
+                start_date: "2024-01-11".into(),
+                end_date: None,
+            }],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+        })
+        .unwrap();
+    for expr in ["open", "close"] {
+        store
+            .create_factor(CreateFactorInput {
+                name: None,
+                description: None,
+                expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            })
+            .unwrap();
+    }
+    Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+    for id in 1..=3 {
+        let mut input = CreateStudyCombineRunInput::default();
+        input.combine_config.label_horizon = id;
+        if id == 3 {
+            input.combine_config.train_window = 4;
+            input.combine_config.valid_window = 0;
+            input.combine_config.lgbm.min_data_in_leaf = 1;
+            input.combine_config.lgbm.num_boost_round = 1_000_000;
+            input.combine_config.lgbm.learning_rate = 0.000001;
+            input.combine_config.lgbm.num_threads = 1;
+        }
+        let run = store.create_study_combine_run(None, &input).unwrap();
+        assert_eq!(run.id, id as i64);
+    }
+    store
+        .record_study_combine_run_failure(3, "previous crash", false)
+        .unwrap();
+    let db = Connection::open(store.path()).unwrap();
+    db.execute_batch(
+        "
+        CREATE TABLE attempts(run_id INTEGER NOT NULL);
+        CREATE TRIGGER track_attempt AFTER UPDATE OF started_at ON study_combine_runs
+        BEGIN INSERT INTO attempts VALUES(NEW.id); END;
+        CREATE TRIGGER fail_once BEFORE UPDATE OF started_at ON study_combine_runs
+        WHEN NEW.id=1 AND OLD.consecutive_failures=0
+        BEGIN SELECT RAISE(ABORT,'transient write failure'); END;",
+    )
+    .unwrap();
+    seed_study(&store, "other");
+    let manager = JobManager::new(cfg).unwrap();
+    assert!(matches!(
+        manager.get_study_combine_run("other".into(), 3).await,
+        Err(JobsError::NotFound("study combine run"))
+    ));
+    let (stop, task) = scheduler(&manager);
+    wait_combine(&store, 3, |r| r.started_at.is_some()).await;
+    assert_eq!(
+        store.get_study_combine_run(1).unwrap().run.status,
+        StudyCombineRunStatus::Queued
+    );
+    manager.enqueue_post_advance_lgbm_eval(study.id, 1).unwrap();
+    let cancelled = manager
+        .cancel_study_combine_run("fifo".into(), 3)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, StudyCombineRunStatus::Cancelled);
+    wait_combine(&store, 2, |r| r.status == StudyCombineRunStatus::Failed).await;
+    let first = store.get_study_combine_run(1).unwrap().run;
+    assert_eq!(first.status, StudyCombineRunStatus::Running);
+    assert_eq!(first.consecutive_failures, 1);
+    assert!(
+        first
+            .error_message
+            .unwrap()
+            .contains("transient write failure")
+    );
+    wait_combine(&store, 1, |r| r.status == StudyCombineRunStatus::Failed).await;
+    let mut input = CreateStudyCombineRunInput::default();
+    input.combine_config.label_horizon = 4;
+    let failed = timeout(
+        JOB_TIMEOUT,
+        manager.start_study_combine("fifo".into(), input, true),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(failed.status, StudyCombineRunStatus::Failed);
+    assert_eq!(failed.consecutive_failures, 1);
+    stop_scheduler(stop, task).await;
+    let first = store.get_study_combine_run(1).unwrap();
+    assert_eq!(first.run.status, StudyCombineRunStatus::Failed);
+    assert_eq!(first.run.consecutive_failures, 2);
+    assert!(first.log_text.contains("transient write failure"));
+    assert!(
+        first
+            .run
+            .error_message
+            .unwrap()
+            .contains("insufficient history")
+    );
+    let second = store.get_study_combine_run(2).unwrap();
+    assert_eq!(second.run.consecutive_failures, 1);
+    assert!(second.log_text.contains("insufficient history"));
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(run_id ORDER BY rowid) FROM attempts",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "3,2,1,4"
+    );
 }
 
 fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {

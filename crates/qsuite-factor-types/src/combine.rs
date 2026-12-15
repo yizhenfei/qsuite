@@ -345,6 +345,10 @@ pub struct StoredModelArtifact {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeatureImportanceRow {
+    #[serde(default)]
+    pub active_folds: usize,
+    #[serde(default)]
+    pub total_folds: usize,
     pub factor_id: Option<i64>,
     pub name: String,
     pub expr_hash: String,

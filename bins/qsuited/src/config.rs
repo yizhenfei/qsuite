@@ -37,6 +37,7 @@ impl Config {
         let layout = config::resolve_layout(location, file.paths)?;
         let mut jobs = JobsConfig::new(layout);
         jobs.storage = file.storage;
+        jobs.lightgbm_library_path = file.lightgbm.library_path;
         jobs.autoscaler = file.autoscaler;
         jobs.worker_server = file.worker_server;
         jobs.worker = file.worker;

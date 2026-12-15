@@ -1347,6 +1347,8 @@ fn migrates_v4_and_archives_lgbm_factor() {
             best_valid_loss: Some(0.25),
         }],
         feature_importance: vec![FeatureImportanceRow {
+            active_folds: 1,
+            total_folds: 1,
             factor_id: Some(legacy.id),
             name: "legacy".into(),
             expr_hash: legacy.expr_hash.clone(),
@@ -1385,6 +1387,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         sha256: "checksum".into(),
     }];
     let input = |name, parent_ids, report| CreateLgbmFactorInput {
+        base_factor_id: None,
         name,
         description: Some("walk forward"),
         parent_ids,
@@ -1428,7 +1431,19 @@ fn migrates_v4_and_archives_lgbm_factor() {
     let page = store.list_factors_page(&query).unwrap();
     assert_eq!(page.total, 1);
     assert_eq!(page.items[0].factor.id, factor.id);
-    assert_eq!(page.status_counts.total, 3);
+    assert_eq!(page.status_counts.total, 1);
+    assert_eq!(page.status_counts.evaluated, 1);
+    assert_eq!(
+        store
+            .list_factors_page(&ListFactorsQuery {
+                kind: Some(FactorKind::Expr),
+                ..Default::default()
+            })
+            .unwrap()
+            .status_counts
+            .total,
+        2
+    );
 
     let detail = store.get_factor_detail("lgbm_v1").unwrap();
     assert_eq!(detail.factor.description.as_deref(), Some("walk forward"));
@@ -2428,6 +2443,7 @@ fn segment_visibility_and_production_locks() {
         s.create_lgbm_factor_in_study(
             sid,
             CreateLgbmFactorInput {
+                base_factor_id: None,
                 name: Some("model"),
                 description: None,
                 parent_ids: &parents,
@@ -2685,6 +2701,199 @@ fn seed_run_cancellation_survives_late_failure_and_study_transitions() {
         assert!(store.retry_study_seed_run(id).is_err());
     }
     assert!(store.list_active_study_seed_runs().unwrap().is_empty());
+}
+
+#[test]
+fn v12_preserves_model_specs_and_allows_queued_runs() {
+    let f = Fixture::empty();
+    let mut db = legacy_db(&f, 11);
+    db.execute_batch("INSERT INTO factors(id,name,expr_toml,expr_hash,kind,source,created_at,updated_at) VALUES(1,'old','','old','lgbm','manual','d','d');
+ INSERT INTO factor_lgbm_specs VALUES(1,'all-stock','000300.SH',30,'s','e','{}','[]','[]','[]','[]',17);").unwrap();
+    migrate_factor_schema(&mut db).unwrap();
+    assert_eq!(factor_version(&db), 12);
+    assert_eq!(
+        db.query_row(
+            "SELECT oos_predicted_cells,base_factor_id FROM factor_lgbm_specs",
+            [],
+            |r| Ok((r.get::<_, usize>(0)?, r.get::<_, Option<i64>>(1)?))
+        )
+        .unwrap(),
+        (17, None)
+    );
+    assert_fk(&db);
+}
+
+#[test]
+fn combine_queue_validates_reservations_and_study_boundaries() {
+    use StudyCombineRunStatus::*;
+    let f = Fixture::empty();
+    let s = &f.store;
+    let study = s
+        .create_study(study_input(
+            "queue",
+            &test_segments(),
+            &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorCombine, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+        ))
+        .unwrap();
+    let mut input = CreateStudyCombineRunInput::default();
+    let queue = |i: &CreateStudyCombineRunInput| s.create_study_combine_run(Some("queue"), i);
+    assert!(matches!(
+        queue(&input),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let a = create_accepted(s, "a", "open");
+    let b = create_accepted(s, "b", "high");
+    let c = create(s, "c", "low", &[]).unwrap();
+    for ids in [vec![a.id, a.id], vec![a.id, c.id], vec![a.id, b.id, 999]] {
+        input.input_factor_ids = Some(ids);
+        assert!(matches!(
+            queue(&input),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+    input.input_factor_ids = None;
+    input.combine_config.train_window = 0;
+    assert!(matches!(
+        queue(&input),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    input = Default::default();
+    input.base_factor_id = Some(a.id);
+    assert!(matches!(
+        queue(&input),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    input.base_factor_id = None;
+    input.target_name = Some("BAD".into());
+    assert!(matches!(
+        queue(&input),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    input.target_name = Some(" a ".into());
+    assert!(matches!(
+        queue(&input),
+        Err(FactorStoreError::DuplicateName { .. })
+    ));
+    input.target_name = Some(" combo ".into());
+    let first = queue(&input).unwrap();
+    assert_eq!(first.input_factor_ids, [a.id, b.id]);
+    assert_eq!(first.target_name.as_deref(), Some("combo"));
+    input.target_name = None;
+    input.input_factor_ids = Some(vec![b.id, a.id, b.id]);
+    assert!(
+        matches!(queue(&input),Err(FactorStoreError::Conflict(m)) if m.contains(&format!("#{}",first.id)))
+    );
+    input.combine_config.label_horizon += 1;
+    input.target_name = Some("combo".into());
+    assert!(matches!(queue(&input), Err(FactorStoreError::Conflict(_))));
+    input.target_name = None;
+    let next = queue(&input).unwrap();
+    assert_eq!(s.next_pending_combine_run().unwrap().unwrap().id, first.id);
+    let rows = s
+        .list_study_combine_runs(study.id, Some(Queued), 100)
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].input_factor_ids, [a.id, b.id]);
+    assert!(
+        serde_json::to_value(&rows[0])
+            .unwrap()
+            .get("log_text")
+            .is_none()
+    );
+    let detail = serde_json::to_value(s.get_study_combine_run(next.id).unwrap()).unwrap();
+    assert_eq!(detail["id"], next.id);
+    assert_eq!(detail["log_text"], "");
+    let retry = s
+        .record_study_combine_run_failure(next.id, "retry", false)
+        .unwrap();
+    assert_eq!(retry.consecutive_failures, 1);
+    assert_eq!(s.next_pending_combine_run().unwrap().unwrap().id, next.id);
+    assert_eq!(
+        s.record_study_combine_run_failure(next.id, "failed", true)
+            .unwrap()
+            .status,
+        Failed
+    );
+    let extra = queue(&input).unwrap();
+    assert_eq!(
+        s.cancel_study_combine_run(Some("queue"), extra.id)
+            .unwrap()
+            .status,
+        Cancelled
+    );
+    assert_eq!(
+        s.record_study_combine_run_failure(extra.id, "late", true)
+            .unwrap()
+            .status,
+        Cancelled
+    );
+    assert!(
+        !s.record_study_combine_run_progress(extra.id, 1, 2, "late progress")
+            .unwrap()
+    );
+    assert_eq!(s.list_active_study_combine_runs().unwrap().len(), 1);
+    let warnings = s.get_study_detail("queue").unwrap().advance_warnings;
+    assert!(warnings.iter().any(|w| w.code == "active_combine_runs"));
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.code == "no_accepted_combo_models")
+    );
+    s.advance_study("queue").unwrap();
+    assert_eq!(
+        s.get_study_combine_run(first.id).unwrap().run.status,
+        Cancelled
+    );
+    assert!(s.next_pending_combine_run().unwrap().is_none());
+    assert!(matches!(
+        queue(&input),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+}
+
+#[test]
+fn benchmark_orders_accepted_expressions_within_unlocked_segment() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let id = seed_test_study(s, "split", true).id;
+    assert!(s.study_single_factor_benchmark(id, None).unwrap().is_none());
+    assert!(matches!(
+        s.study_single_factor_benchmark(id, Some(2)),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+    for (name, expr, ir, fitness) in [
+        ("a", "open", 1.0, 5.0),
+        ("b", "high", 2.0, 2.0),
+        ("c", "low", 2.0, 3.0),
+        ("d", "open + high", 2.0, 3.0),
+        ("e", "high + low", 5.0, 9.0),
+    ] {
+        let factor = create(s, name, expr, &[]).unwrap();
+        let mut eval = report(&factor, "stocks");
+        eval.portfolio.ir = Some(ir);
+        eval.portfolio.fitness = Some(fitness);
+        s.save_factor_eval(name, &eval).unwrap();
+        if name != "e" {
+            status(s, name, FactorStatus::Accepted).unwrap();
+        }
+    }
+    let best = s.study_single_factor_benchmark(id, None).unwrap().unwrap();
+    assert_eq!(best.name.as_deref(), Some("c"));
+    assert_eq!(best.segment_seq, 1);
+    assert_eq!(best.rank_ic_ir, Some(0.4));
+    s.advance_study("split").unwrap();
+    assert!(s.study_single_factor_benchmark(id, None).unwrap().is_none());
+    assert_eq!(
+        s.study_single_factor_benchmark(id, Some(1))
+            .unwrap()
+            .unwrap()
+            .factor_id,
+        best.factor_id
+    );
 }
 
 #[test]

@@ -11,6 +11,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum LgbmError {
+    #[error("LightGBM training cancelled")]
+    Cancelled,
     #[error("failed to load LightGBM library: {0}")]
     LibraryLoad(String),
     #[error("invalid LightGBM input: {0}")]
@@ -228,6 +230,18 @@ impl Booster {
         ncol: usize,
         params: &TrainParams,
     ) -> Result<(Self, TrainSummary), LgbmError> {
+        Self::train_with_cancellation(library, train_x, train_y, valid, ncol, params, || false)
+    }
+
+    pub fn train_with_cancellation(
+        library: &LgbmLibrary,
+        train_x: &[f32],
+        train_y: &[f32],
+        valid: Option<(&[f32], &[f32])>,
+        ncol: usize,
+        params: &TrainParams,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(Self, TrainSummary), LgbmError> {
         let api = &library.0;
         let native_params = native_params(params)?;
         let mut train_ds = Dataset::from_matrix(api, train_x, train_y.len(), ncol, params, None)?;
@@ -272,6 +286,9 @@ impl Booster {
             best_valid_loss: None,
         };
         for iteration in 1..=params.num_boost_round {
+            if stopped() {
+                return Err(LgbmError::Cancelled);
+            }
             let finished = booster.update_one_iter()?;
             summary.iterations_run = iteration;
             if booster.valid_ds.is_some() {
@@ -514,6 +531,24 @@ fn check_native(api: &ffi::RawApi, status: c_int) -> Result<(), LgbmError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn training_can_stop_between_boosting_rounds() {
+        let library = LgbmLibrary::load_default().unwrap();
+        let x: Vec<_> = (0..100).map(|value| value as f32).collect();
+        let params = TrainParams {
+            min_data_in_leaf: 2,
+            num_threads: 1,
+            ..TrainParams::default()
+        };
+        let checks = std::cell::Cell::new(0);
+        let result = Booster::train_with_cancellation(&library, &x, &x, None, 1, &params, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        });
+        assert!(matches!(result, Err(LgbmError::Cancelled)));
+        assert_eq!(checks.get(), 2);
+    }
 
     #[test]
     #[allow(clippy::float_arithmetic)]

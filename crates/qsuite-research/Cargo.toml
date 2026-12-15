@@ -6,6 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-combine.workspace = true
+qsuite-lgbm.workspace = true
+qsuite-storage.workspace = true
+sha2.workspace = true
 qsuite-worker-proto.workspace = true
 qsuite-core.workspace = true
 qsuite-data-engine.workspace = true
@@ -17,7 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-qsuite-storage.workspace = true
 qsuite-store.workspace = true
 rusqlite.workspace = true
 rust_decimal.workspace = true
