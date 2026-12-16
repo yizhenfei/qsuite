@@ -27,6 +27,7 @@ fn register(
 ) -> Result<(FactorRecord, i64)> {
     let study = load_study(tx, Some(study_id))?;
     require_phase(&study, PhaseKind::FactorCombine)?;
+    factor_sets::validate_link(tx, study_id, input.factor_set_id)?;
     let report = input.report;
     eval::check_end(
         &study,
@@ -93,8 +94,8 @@ fn register(
             "INSERT INTO factor_lgbm_specs (
                 factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date,
                 train_end_date, combine_config_json, input_factors_json, model_artifacts_json,
-                folds_json, feature_importance_json, oos_predicted_cells,base_factor_id
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                folds_json, feature_importance_json, oos_predicted_cells,base_factor_id,factor_set_id
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 id,
                 config.universe,
@@ -108,7 +109,7 @@ fn register(
                 serde_json::to_string(&report.folds)?,
                 serde_json::to_string(&report.feature_importance)?,
                 report.oos_predicted_cells,
-                input.base_factor_id,
+                input.base_factor_id,input.factor_set_id,
             ],
         )?;
         id
@@ -118,9 +119,17 @@ fn register(
     let eval_id = eval::archive_eval(tx, &study, study.current_segment_seq, &factor, &report.eval)?;
     Ok((factor, eval_id))
 }
-pub(super) fn load_spec(conn: &Connection, id: i64) -> Result<LgbmFactorSpec> {
-    let mut stmt = conn.prepare("SELECT * FROM factor_lgbm_specs WHERE factor_id=?1")?;
-    let mut rows = stmt.query([id])?;
+pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<LgbmFactorSpec> {
+    let mut stmt = conn.prepare(
+        "SELECT l.*,s.id AS study_set_id,s.name AS factor_set_name
+         FROM factor_lgbm_specs l
+         LEFT JOIN study_factor_sets s ON s.study_id=?2 AND s.id=coalesce(
+            (SELECT r.factor_set_id FROM study_combine_runs r
+             WHERE r.study_id=?2 AND r.result_factor_id=l.factor_id AND r.status='completed'
+             ORDER BY r.id DESC LIMIT 1), l.factor_set_id)
+         WHERE l.factor_id=?1",
+    )?;
+    let mut rows = stmt.query([id, study_id])?;
     let row = rows.next()?.ok_or_else(|| {
         FactorStoreError::Storage(format!("missing LightGBM specification for factor #{id}"))
     })?;
@@ -133,6 +142,8 @@ pub(super) fn load_spec(conn: &Connection, id: i64) -> Result<LgbmFactorSpec> {
         None
     };
     Ok(LgbmFactorSpec {
+        factor_set_id: row.get("study_set_id")?,
+        factor_set_name: row.get("factor_set_name")?,
         base_factor_id,
         combine_diff,
         train_universe: row.get("train_universe")?,

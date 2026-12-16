@@ -196,6 +196,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
         .collect();
     let (lgbm, _) = factors
         .create_lgbm_factor(CreateLgbmFactorInput {
+            factor_set_id: None,
             base_factor_id: None,
             name: Some("lgbm_v1"),
             description: None,

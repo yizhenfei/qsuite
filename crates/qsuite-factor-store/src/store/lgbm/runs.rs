@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const RUN_SELECT: &str = "SELECT r.id,r.study_id,r.segment_seq,r.status,r.target_name,r.description,r.base_factor_id,
  r.input_factor_ids_json,r.combine_config_json,r.done_folds,r.total_folds,r.result_factor_id,
- f.name AS result_factor_name,r.error_message,r.consecutive_failures,r.created_at,r.started_at,r.updated_at,r.finished_at
- FROM study_combine_runs r LEFT JOIN factors f ON f.id=r.result_factor_id";
+ f.name AS result_factor_name,r.error_message,r.consecutive_failures,r.created_at,r.started_at,r.updated_at,r.finished_at,r.factor_set_id,s.name AS factor_set_name
+ FROM study_combine_runs r LEFT JOIN study_factor_sets s ON s.id=r.factor_set_id LEFT JOIN factors f ON f.id=r.result_factor_id";
 
 fn read_run(db: &Connection, r: &rusqlite::Row<'_>) -> Result<StudyCombineRunRecord> {
     let input_factor_ids: Vec<i64> =
@@ -25,6 +25,8 @@ fn read_run(db: &Connection, r: &rusqlite::Row<'_>) -> Result<StudyCombineRunRec
         None
     };
     Ok(StudyCombineRunRecord {
+        factor_set_id: r.get("factor_set_id")?,
+        factor_set_name: r.get("factor_set_name")?,
         id: r.get("id")?,
         study_id: r.get("study_id")?,
         segment_seq: r.get("segment_seq")?,
@@ -76,13 +78,18 @@ pub(in crate::store) fn cancel_runs(db: &Connection, study_id: i64, id: Option<i
     Ok(())
 }
 
-fn validated_inputs(db: &Connection, study_id: i64, requested: Option<&[i64]>) -> Result<Vec<i64>> {
+fn validated_inputs(
+    db: &Connection,
+    study_id: i64,
+    requested: Option<&[i64]>,
+    set_id: Option<i64>,
+) -> Result<Vec<i64>> {
     let accepted = db
         .prepare(
             "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
- WHERE sf.study_id=? AND sf.status='accepted' AND f.kind='expr' ORDER BY f.id",
+ WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind='expr' AND (?2 IS NULL OR f.id IN (SELECT factor_id FROM study_factor_set_items WHERE set_id=?2)) ORDER BY f.id",
         )?
-        .query_map([study_id], |r| r.get(0))?
+        .query_map(params![study_id,set_id.filter(|_|requested.is_none())], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     let ids = if let Some(ids) = requested {
         let mut ids = ids.to_vec();
@@ -196,13 +203,19 @@ impl FactorStore {
         {
             return Err(InvalidInput(format!("invalid base model #{base}")));
         }
-            let ids = validated_inputs(tx, study.id, input.input_factor_ids.as_deref())?;
+            factor_sets::validate_link(tx, study.id, input.factor_set_id)?;
+            let ids = validated_inputs(
+                tx,
+                study.id,
+                input.input_factor_ids.as_deref(),
+                input.factor_set_id,
+            )?;
             check_duplicates(tx, study.id, name, &ids, &input.combine_config)?;
             tx.execute(
                 "INSERT INTO study_combine_runs(
                 study_id,segment_seq,status,target_name,description,base_factor_id,
-                input_factor_ids_json,combine_config_json,created_at,updated_at
-             ) VALUES(?1,?2,'queued',?3,?4,?5,?6,?7,?8,?8)",
+                input_factor_ids_json,combine_config_json,created_at,updated_at,factor_set_id
+             ) VALUES(?1,?2,'queued',?3,?4,?5,?6,?7,?8,?8,?9)",
                 params![
                     study.id,
                     study.current_segment_seq,
@@ -212,6 +225,7 @@ impl FactorStore {
                     serde_json::to_string(&ids)?,
                     serde_json::to_string(&input.combine_config)?,
                     now(),
+                    input.factor_set_id,
                 ],
             )?;
             run_record(tx, tx.last_insert_rowid())
@@ -449,6 +463,7 @@ impl FactorStore {
                     name: Some(&name),
                     description: run.description.as_deref(),
                     base_factor_id: run.base_factor_id,
+                    factor_set_id: run.factor_set_id,
                     parent_ids: &run.input_factor_ids,
                     train_min_list_days: study.min_list_days,
                     input_factors,
@@ -532,7 +547,7 @@ impl FactorStore {
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         let models = ids
             .into_iter()
-            .map(|id| Ok((record(&db, study_id, id)?, load_spec(&db, id)?)))
+            .map(|id| Ok((record(&db, study_id, id)?, load_spec(&db, study_id, id)?)))
             .collect::<Result<Vec<_>>>()?;
         Ok((study, models))
     }

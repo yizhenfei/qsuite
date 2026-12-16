@@ -522,7 +522,8 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .factor-search input { padding-right: 34px; }
 .factor-search .icon-button { position: absolute; inset: 50% 6px auto auto; transform: translateY(-50%); font-size: 16px; }
 .factor-table .factor-name { min-width: 160px; max-width: 320px; }
-.factor-name .text-button { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.factor-name .inline-actions { display: flex; flex-wrap: wrap; gap: 4px 8px; max-width: 100%; }
+.factor-name .text-button, .factor-name .factor-kind { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .factor-table tbody .factor-row-selected, .factor-table tbody .factor-row-selected:hover { background: rgb(76 148 255 / 8%); }
 .factor-kind { display: inline-block; border-radius: 20px; padding: 1px 7px; background: rgb(255 255 255 / 6%); font-size: 11px; font-weight: 600; }
 .factor-kind.blue { background: rgb(76 148 255 / 14%); }
@@ -726,3 +727,8 @@ select.work-select, input.work-select:not([type='checkbox']) { width: auto; max-
   .combine-form .field-grid.four { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .combine-form .field-grid label { display: flex; flex-direction: column; justify-content: end; min-width: 0; }
 }
+
+.dialog-body .factor-table input[type='radio'] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: var(--blue); }
+.set-choice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.combine-form .field-grid > label { min-width: 0; }
+.combine-form .dialog-footer { flex-wrap: wrap; }

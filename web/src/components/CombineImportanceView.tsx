@@ -2,7 +2,7 @@ import { useCallback, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
 import type { LgbmFactorSpec } from '../api/types';
-import { Empty, ErrorText, Pagination, useQuery } from './ui';
+import { Dialog, errorMessage, Empty, ErrorText, Pagination, useQuery } from './ui';
 import { loadFactors, toggleId } from './combine';
 import type { CombineViewProps } from './combine';
 import FactorDrawer, { factorName, metric, percent } from './FactorDrawer';
@@ -17,7 +17,7 @@ const filters: [string, (row: Feature) => boolean][] = [
   ['低跨折稳定 (<50%折)', (r) => (stability(r) ?? 1) < 0.5],
 ];
 
-function ImportanceTable({ spec, modelId, modelSelector, ir, canCombine, onCreate, inspect }: Pick<CombineViewProps, 'canCombine' | 'onCreate'> & {
+function ImportanceTable({ study, notify, spec, modelId, modelSelector, ir, canCombine, onCreate, inspect }: Pick<CombineViewProps, 'study' | 'notify' | 'canCombine' | 'onCreate'> & {
   spec: LgbmFactorSpec; modelId: number; modelSelector: ReactNode; ir: Map<number, number | null | undefined>; inspect: (id: number) => void;
 }) {
   const snapshot = new Map(spec.input_factors.map((f) => [f.expr_hash, f.id]));
@@ -27,6 +27,9 @@ function ImportanceTable({ spec, modelId, modelSelector, ir, canCombine, onCreat
   });
   const maxGain = Math.max(0.0001, ...rows.map((r) => r.gain_share));
   const allInputIds = rows.flatMap((r) => r.id ?? []);
+  const [saving, setSaving] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
   const [selectedIds, select] = useState(() => new Set(allInputIds));
   const [filter, setFilter] = useState(0);
   const [search, setSearch] = useState('');
@@ -40,10 +43,47 @@ function ImportanceTable({ spec, modelId, modelSelector, ir, canCombine, onCreat
   const visible = rows.filter((r) => filters[filter][1](r)
     && `#${r.id ?? ''} ${r.name}`.toLowerCase().includes(search.trim().toLowerCase())).sort((a, b) => score(b) - score(a));
   return <>
+    {saving && canCombine && <Dialog title="将所选特征保存为因子集" busy={busy} onClose={() => setSaving(false)}>
+      <form className="dialog-form" onSubmit={async e => {
+        e.preventDefault();
+        if (busy) return;
+        const data = new FormData(e.currentTarget);
+        const name = String(data.get('name')).trim();
+        if (!name) return setError('请输入因子集名称');
+        setBusy(true);
+        setError(undefined);
+        try {
+          const created = await api.createStudyFactorSet(study.id, {
+            name, description: String(data.get('description')).trim() || null,
+            source_kind: 'model_prune', source_model_id: modelId, factor_ids: Array.from(selectedIds),
+          });
+          notify(`已保存因子集「${created.name}」`, 'green');
+          setSaving(false);
+        } catch (cause) {
+          setError(errorMessage(cause));
+        } finally {
+          setBusy(false);
+        }
+      }}>
+        <fieldset className="dialog-body form-stack" disabled={busy}>
+          <label>因子集名称<input required name="name" defaultValue={`模型#${modelId}_精简_${selectedIds.size}项`} /></label>
+          <label>说明备注<input name="description" defaultValue={`从组合模型 #${modelId} 筛选保留 ${selectedIds.size} / ${rows.length} 项入模特征`} /></label>
+          <ErrorText message={error} />
+        </fieldset>
+        <footer className="dialog-footer">
+          <button type="button" className="button" disabled={busy} onClick={() => setSaving(false)}>取消</button>
+          <button className="button primary" disabled={busy}>保存因子集</button>
+        </footer>
+      </form>
+    </Dialog>}
     <div className="surface combine-model-bar toolbar">
       <div className="toolbar-actions study-tools"><span className="muted nowrap">目标组合模型</span>{modelSelector}</div>
       {canCombine && <div className="toolbar-actions">
         <span className="muted">保留 <strong className="mono">{selectedIds.size}</strong> / {rows.length} 项{selectedIds.size < rows.length ? `（已剔除 ${rows.length - selectedIds.size} 项）` : ''}</span>
+        <button className="button" disabled={!selectedIds.size} onClick={() => {
+          setError(undefined);
+          setSaving(true);
+        }}>保存为因子集</button>
         <button className="button primary" disabled={selectedIds.size < 2} onClick={() => onCreate({
           baseFactorId: modelId, baseFactorFeatureIds: allInputIds, initialFeatureIds: Array.from(selectedIds),
           initialConfig: spec.combine_config,
@@ -118,7 +158,7 @@ export default function CombineImportanceView({ study, targetModelId, notify, on
     <ErrorText message={formulas.error} retry={formulas.retry} />
     <ErrorText message={detail.error} retry={detail.retry} />
     {models.loading ? <Empty>正在加载模型…</Empty> : !list.length ? <section className="surface"><Empty>暂无组合模型，请先在「合成任务」提交训练</Empty></section>
-      : modelId != null && (spec ? <ImportanceTable key={modelId} spec={spec} modelId={modelId} modelSelector={selector}
+      : modelId != null && (spec ? <ImportanceTable study={study} notify={notify} key={modelId} spec={spec} modelId={modelId} modelSelector={selector}
           inspect={setOpened} ir={formulas.data ?? new Map()} {...props} />
         : <section className="surface"><Empty>{detail.loading ? '正在加载特征…' : '暂无特征重要性数据'}</Empty></section>)}
     {opened != null && <FactorDrawer studyId={study.id} canEditStatus={false} id={opened} notify={notify}

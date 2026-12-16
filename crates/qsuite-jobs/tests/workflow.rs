@@ -510,6 +510,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 10, "factor_curation"),
                 ("factor", 11, "study_seed_runs"),
                 ("factor", 12, "study_combine_runs"),
+                ("factor", 13, "study_factor_sets"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),

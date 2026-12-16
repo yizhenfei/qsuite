@@ -619,7 +619,19 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
     assert_eq!(done.evaluated_count, 131);
     assert_eq!(done.deduped_count, 1);
     assert_eq!(done.flipped_count, 1);
-    assert_eq!(done.report.unwrap().accepted_count, 1);
+    let report = done.report.unwrap();
+    assert_eq!(report.accepted_count, 1);
+    let sets = store.list_study_factor_sets(study.id).unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].name, format!("导入批次 #{}", run.id));
+    assert_eq!(sets[0].source_seed_run_id, Some(run.id));
+    assert_eq!(
+        store
+            .get_study_factor_set(Some(&study.name), sets[0].id)
+            .unwrap()
+            .factor_ids,
+        report.accepted_factor_ids
+    );
     assert!(matches!(execute(&mut data), Completed(_)));
     let counts: (usize, usize) = db
         .query_row(

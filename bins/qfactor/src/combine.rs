@@ -244,6 +244,7 @@ pub(super) fn execute(
             study_id.unwrap(),
             &layout.models_artifacts_dir(),
             CreateLgbmFactorInput {
+                factor_set_id: None,
                 base_factor_id: None,
                 name: args.name.as_deref(),
                 description: args.desc.as_deref(),

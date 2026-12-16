@@ -1,5 +1,5 @@
 import { api } from '../api/client';
-import type { CombineConfig, FactorListItem, StudyRecord } from '../api/types';
+import type { FactorSetFilterSpec, StudyFactorSetRecord, CombineConfig, FactorListItem, StudyRecord } from '../api/types';
 import type { Notify } from './ui';
 
 export const targets = { cs_rank: '截面收益排名', excess_return: '截面超额收益' };
@@ -8,6 +8,7 @@ export const windows = { rolling: '滚动窗口', expanding: '扩展窗口' };
 export const objectives = { regression: '均方误差', huber: '抗噪回归 (Huber)' };
 
 export interface CombineModalDraft {
+  factorSetId?: number | null;
   baseFactorId?: number | null;
   baseFactorFeatureIds?: number[];
   initialFeatureIds?: number[];
@@ -42,4 +43,44 @@ export function toggleId(ids: Set<number>, id: number) {
   if (next.has(id)) next.delete(id);
   else next.add(id);
   return next;
+}
+
+export const priorities = {
+  fitness: '按 Fitness 优先', ir: '按单因子 IR 优先',
+  abs_rank_ic_ir: '按 |RankIC IR| 优先', low_turnover: '按低双边换手优先',
+};
+
+export function formatFactorSetLineage(set: StudyFactorSetRecord): string {
+  switch (set.source_kind) {
+    case 'seed_import': return set.source_seed_run_id ? `因子导入 #${set.source_seed_run_id}` : '因子导入';
+    case 'model_prune': return set.source_model_id ? `模型 #${set.source_model_id} 剪枝` : '模型特征剪枝';
+    case 'manual': return '手动挑选';
+    case 'derived': {
+      const base = set.parent_set_id ? `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}` : '全部已采纳';
+      const op = set.spec.combine_op;
+      const verb = { union: '并入', intersect: '交集', subtract: '排除' };
+      const extra = op && set.secondary_set_id ? ` ${verb[op]} ${set.secondary_set_name ?? '#' + set.secondary_set_id}` : '';
+      return base + extra + ' 派生';
+    }
+  }
+}
+
+export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
+  const tags: string[] = [];
+  const add = (label: string, value?: number | null, ratio = false) => {
+    if (value != null) tags.push(label + ' ' + (ratio ? Number((value * 100).toFixed(6)) + '%' : value));
+  };
+  add('IR ≥', s.min_ir);
+  add('Fitness ≥', s.min_fitness);
+  add('|RankIC| ≥', s.min_abs_rank_ic);
+  add('换手 ≥', s.min_two_sided_turnover, true);
+  add('换手 ≤', s.max_two_sided_turnover, true);
+  add('自相关 ≥', s.min_autocorr);
+  add('自相关 ≤', s.max_autocorr);
+  add('正收益年 ≥', s.min_positive_year_ratio, true);
+  add('秩相关 ≤', s.max_abs_rank_corr);
+  if (s.max_abs_rank_corr != null) tags.push(priorities[s.priority ?? 'fitness']);
+  if (s.include_ids?.length) tags.push(`指定纳入 ${s.include_ids.length} 项`);
+  if (s.exclude_ids?.length) tags.push(`手动排除 ${s.exclude_ids.length} 项`);
+  return tags;
 }

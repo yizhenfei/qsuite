@@ -90,7 +90,7 @@ impl FactorStore {
                             check_end(
                                 &study,
                                 study.current_segment_seq,
-                                &lgbm::load_spec(tx, id)?.train_end_date,
+                                &lgbm::load_spec(tx, study.id, id)?.train_end_date,
                             )?;
                             StudyFactorOrigin::Combined
                         }
@@ -303,7 +303,7 @@ impl FactorStore {
         }
         let segment_evals = segment_evals(&tx, &study, id)?;
         let lgbm_spec = (factor.kind == FactorKind::Lgbm)
-            .then(|| lgbm::load_spec(&tx, id))
+            .then(|| lgbm::load_spec(&tx, study.id, id))
             .transpose()?;
         Ok(FactorDetailParts {
             curation: curation::lookup(&tx, id)?,

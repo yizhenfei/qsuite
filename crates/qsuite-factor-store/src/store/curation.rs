@@ -1042,6 +1042,21 @@ impl SeedExecution<'_> {
                 ],
             )?;
             let saved = seed_run_by_id(&tx, run_id)?;
+            if !report.accepted_factor_ids.is_empty() {
+                let summary = format!(
+                    "秩相关≤{:.2}，Fitness≥{:.2}，|RankIC|≥{:.3}",
+                    saved.options.max_abs_rank_corr,
+                    saved.options.min_fitness,
+                    saved.options.min_rank_ic_mean,
+                );
+                factor_sets::create_seed_import_set(
+                    &tx,
+                    study.id,
+                    run_id,
+                    &summary,
+                    &report.accepted_factor_ids,
+                )?;
+            }
             tx.commit()?;
             Ok(Completed(saved))
         })

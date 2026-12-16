@@ -3,6 +3,7 @@ import type {
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
   BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
   AutoscalerSnapshot, UpdateAutoscalerSettingsInput,
+  StudyFactorSetRecord, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
   CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
@@ -128,6 +129,18 @@ export const api = {
   updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
   setDefaultStudy: (id: number) => write<StudyDetail>(`/studies/${id}/set-default`, 'POST'),
   advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
+  studyFactorSets: (studyId: number, signal?: AbortSignal) =>
+    request<StudyFactorSetRecord[]>(`/studies/${studyId}/factor-sets`, { signal }),
+  previewStudyFactorSet: (studyId: number, spec: FactorSetFilterSpec, signal?: AbortSignal) =>
+    request<FactorSetPreview>(`/studies/${studyId}/factor-sets/preview`, { method: 'POST', body: JSON.stringify(spec), signal }),
+  createStudyFactorSet: (studyId: number, input: CreateStudyFactorSetInput) =>
+    write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets`, 'POST', input),
+  studyFactorSet: (studyId: number, setId: number, signal?: AbortSignal) =>
+    request<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}`, { signal }),
+  updateStudyFactorSet: (studyId: number, setId: number, input: UpdateStudyFactorSetInput) =>
+    write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}`, 'PUT', input),
+  deleteStudyFactorSet: (studyId: number, setId: number) =>
+    write<{ id: number; deleted: boolean }>(`/studies/${studyId}/factor-sets/${setId}`, 'DELETE'),
   studyCombineRuns: (studyId: number, params: { status?: CombineRunListFilter; limit?: number } = {}, signal?: AbortSignal) =>
     request<StudyCombineRunRecord[]>(`/studies/${studyId}/combine-runs${queryString(params)}`, { signal }),
   startStudyCombineRun: (studyId: number, input: CreateStudyCombineRunInput) =>
