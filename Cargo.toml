@@ -12,6 +12,7 @@ members = [
     "crates/qsuite-factor-store",
     "crates/qsuite-research",
     "crates/qsuite-strategy-sdk",
+    "crates/qsuite-strategy-compiler",
     "crates/qsuite-backtest",
     "crates/qsuite-backtest-store",
     "crates/qsuite-plugin-loader",
@@ -75,6 +76,7 @@ qsuite-factor = { path = "crates/qsuite-factor" }
 qsuite-factor-types = { path = "crates/qsuite-factor-types" }
 qsuite-eval = { path = "crates/qsuite-eval" }
 qsuite-factor-store = { path = "crates/qsuite-factor-store" }
+qsuite-strategy-compiler = { path = "crates/qsuite-strategy-compiler" }
 qsuite-research = { path = "crates/qsuite-research" }
 qsuite-strategy-sdk = { path = "crates/qsuite-strategy-sdk" }
 qsuite-backtest = { path = "crates/qsuite-backtest" }

@@ -1,0 +1,236 @@
+use super::{
+    ApiError, ApiJson, ApiPath, ApiQuery, JobManager, JobsError, Json, LogQuery, Router, State,
+    StatusCode, StudyRecord, StudyStatus, Value, blocking, factor_store, get, json, page_limit,
+    post,
+};
+use qsuite_backtest_store::{
+    BacktestCompareItem, BacktestRunDetail, BacktestRunPage, BacktestStore, BacktestTaskRecord,
+    BacktestTaskRequest, BacktestTradePage,
+};
+use qsuite_jobs::LogChunk;
+use serde::Deserialize;
+
+pub(super) fn routes() -> Router<JobManager> {
+    Router::new()
+        .route("/studies/{target}/backtest-tasks", get(tasks).post(submit))
+        .route(
+            "/studies/{target}/backtest-tasks/{task_id}/cancel",
+            post(cancel),
+        )
+        .route("/studies/{target}/backtest-tasks/{task_id}/logs", get(logs))
+        .route("/studies/{target}/backtests", get(runs))
+        .route("/studies/{target}/backtests/compare", get(compare))
+        .route(
+            "/studies/{target}/backtests/{run_id}",
+            get(detail).delete(delete),
+        )
+        .route("/studies/{target}/backtests/{run_id}/trades", get(trades))
+}
+
+async fn in_study<T: Send + 'static>(
+    manager: JobManager,
+    target: String,
+    work: impl FnOnce(BacktestStore, StudyRecord) -> qsuite_jobs::Result<T> + Send + 'static,
+) -> Result<Json<T>, ApiError> {
+    blocking(move || {
+        let study = factor_store(&manager).resolve_study(Some(&target))?;
+        work(manager.backtest_store()?, study).map(Json)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ListParams {
+    segment_seq: Option<i32>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    q: Option<String>,
+}
+
+impl ListParams {
+    fn segment(&self, study: &StudyRecord) -> qsuite_jobs::Result<Option<i32>> {
+        if self
+            .segment_seq
+            .is_some_and(|seq| seq > study.current_segment_seq)
+        {
+            return Err(JobsError::Invalid("segment is not unlocked".into()));
+        }
+        Ok(self.segment_seq)
+    }
+}
+
+async fn tasks(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ListParams>,
+) -> Result<Json<Vec<BacktestTaskRecord>>, ApiError> {
+    let limit = page_limit(query.limit)?;
+    in_study(manager, target, move |store, study| {
+        Ok(store.list_backtest_tasks_in_study(
+            study.id,
+            study.current_segment_seq,
+            query.segment(&study)?,
+            limit,
+        )?)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StrategyTarget {
+    Id(i64),
+    Name(String),
+}
+
+#[derive(Deserialize)]
+struct SubmitBody {
+    name: Option<String>,
+    #[serde(alias = "strategy_id")]
+    strategy: StrategyTarget,
+    strategy_build_id: Option<i64>,
+    request: Option<BacktestTaskRequest>,
+    #[serde(flatten)]
+    fields: BacktestTaskRequest,
+}
+
+async fn submit(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<SubmitBody>,
+) -> Result<(StatusCode, Json<BacktestTaskRecord>), ApiError> {
+    let strategy = match body.strategy {
+        StrategyTarget::Id(id) => id.to_string(),
+        StrategyTarget::Name(name) => name,
+    };
+    let task = manager
+        .submit_backtest_task(
+            target,
+            body.name,
+            strategy,
+            body.strategy_build_id,
+            body.request.unwrap_or(body.fields),
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn cancel(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<BacktestTaskRecord>, ApiError> {
+    Ok(Json(
+        manager.cancel_backtest_task_in_study(target, id).await?,
+    ))
+}
+
+async fn logs(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+    ApiQuery(query): ApiQuery<LogQuery>,
+) -> Result<Json<LogChunk>, ApiError> {
+    Ok(Json(
+        manager
+            .read_backtest_task_logs(target, id, query.offset, query.limit)
+            .await?,
+    ))
+}
+
+async fn runs(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<ListParams>,
+) -> Result<Json<BacktestRunPage>, ApiError> {
+    let limit = page_limit(query.limit)?;
+    in_study(manager, target, move |store, study| {
+        Ok(store.list_runs_page_in_study(
+            study.id,
+            study.current_segment_seq,
+            query.segment(&study)?,
+            query.q.as_deref(),
+            limit,
+            query.offset.unwrap_or_default(),
+        )?)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct CompareParams {
+    ids: String,
+}
+
+async fn compare(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(query): ApiQuery<CompareParams>,
+) -> Result<Json<Vec<BacktestCompareItem>>, ApiError> {
+    let ids = query
+        .ids
+        .split(',')
+        .map(|s| s.trim().parse::<i64>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| JobsError::Invalid("invalid run IDs".into()))?;
+    in_study(manager, target, move |store, study| {
+        Ok(store.compare_runs_in_study(study.id, study.current_segment_seq, &ids)?)
+    })
+    .await
+}
+
+async fn detail(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<BacktestRunDetail>, ApiError> {
+    in_study(manager, target, move |store, study| {
+        Ok(store.get_run_detail_in_study(study.id, study.current_segment_seq, id)?)
+    })
+    .await
+}
+
+async fn delete(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        manager.db_pool().write_tx(|tx| {
+            let study = qsuite_factor_store::FactorStore::resolve_study_in(tx, Some(&target))?;
+            if study.status != StudyStatus::Active {
+                return Err(JobsError::Conflict(
+                    "课题已结束或已作废，不可删除回测记录".into(),
+                ));
+            }
+            BacktestStore::delete_run_in_study_in(tx, study.id, study.current_segment_seq, id)?;
+            Ok::<_, JobsError>(())
+        })?;
+        Ok::<_, JobsError>(Json(json!({"deleted": true, "id": id})))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TradeParams {
+    q: Option<String>,
+    side: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn trades(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+    ApiQuery(query): ApiQuery<TradeParams>,
+) -> Result<Json<BacktestTradePage>, ApiError> {
+    let limit = page_limit(query.limit)?;
+    in_study(manager, target, move |store, study| {
+        Ok(store.list_run_trades_in_study(
+            study.id,
+            study.current_segment_seq,
+            id,
+            query.q.as_deref(),
+            query.side.as_deref(),
+            limit,
+            query.offset.unwrap_or_default(),
+        )?)
+    })
+    .await
+}

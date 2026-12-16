@@ -7,19 +7,20 @@ use std::{
     thread,
 };
 
-use qsuite_backtest::{
-    BacktestConfig, BacktestMetrics, BacktestResult, DailyEquityRow, FillRecord,
-};
 use qsuite_core::TradeDate;
 use qsuite_factor_store::{CreateFactorInput, CreateMiningRunInput, FactorSource, FactorStore};
+use qsuite_factor_types::backtest::{
+    BacktestMetrics, BacktestRunInput, DailyEquityRow, StoredTradeInput,
+};
 use qsuite_jobs::{CostPolicy, JobManager, JobStatus, JobsConfig, SubmitMiningJobRequest};
 use qsuite_storage::{PathSource, StorageLayout, sqlite};
-use qsuite_strategy_sdk::{Side, StrategyMeta, Symbol};
+
 use rusqlite::Connection;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 use super::*;
+mod workbench_tests;
 
 fn date(value: &str) -> TradeDate {
     value.parse().unwrap()
@@ -29,16 +30,16 @@ fn decimal(value: &str) -> Decimal {
     value.parse().unwrap()
 }
 
-fn result() -> BacktestResult {
+fn result() -> BacktestRunInput {
     let start = date("2024-01-02");
     let end = date("2024-01-03");
-    let config = BacktestConfig::new(start, end);
+    let initial_cash = Decimal::from(1_000_000);
     let final_equity = decimal("999995.0001");
     let metrics = BacktestMetrics {
         trading_days: 2,
         start_date: start,
         end_date: end,
-        initial_cash: config.initial_cash,
+        initial_cash,
         final_equity,
         total_return: Some(-0.0000049999),
         annualized_return: None,
@@ -74,9 +75,9 @@ fn result() -> BacktestResult {
     let equity_curve = vec![
         DailyEquityRow {
             trade_date: start,
-            cash: config.initial_cash,
+            cash: initial_cash,
             market_value: Decimal::ZERO,
-            total_equity: config.initial_cash,
+            total_equity: initial_cash,
             daily_return: None,
             benchmark_close: None,
             benchmark_nav: None,
@@ -97,23 +98,24 @@ fn result() -> BacktestResult {
             turnover_amount: decimal("1000.0000"),
         },
     ];
-    BacktestResult {
-        strategy_meta: StrategyMeta {
-            name: "strategy".into(),
-            version: "1.2.3".into(),
-            description: "demo".into(),
-        },
-        config,
+    BacktestRunInput {
+        strategy_name: "strategy".into(),
+        strategy_version: "1.2.3".into(),
+        strategy_description: "demo".into(),
+        start_date: start,
+        end_date: end,
+        benchmark: Some("000300.SH".into()),
+        initial_cash,
+        config_json: serde_json::json!({"initial_cash":initial_cash.to_string()}),
         params: [("window".into(), "10".into())].into(),
         data_latest_date: date("2024-02-01"),
         metrics,
         equity_curve,
-        orders: vec![],
-        fills: vec![FillRecord {
+        trades: vec![StoredTradeInput {
             order_id: 42,
             trade_date: end,
-            symbol: Symbol::from_str("510300.SH"),
-            side: Side::Buy,
+            security_id: "510300.SH".into(),
+            side: "Buy".into(),
             qty: 100,
             price: decimal("10.0000"),
             amount: decimal("1000.0000"),
@@ -122,9 +124,6 @@ fn result() -> BacktestResult {
             transfer_fee: decimal("0.0100"),
             slippage_cost: Decimal::ZERO,
         }],
-        final_positions: vec![],
-        settlement_events: vec![],
-        logs: vec![],
     }
 }
 
@@ -165,7 +164,7 @@ fn both_stores_can_write_after_initializing_in_either_order() {
         }
         let price_id = price_id.unwrap_or_else(create_price);
         let saved = backtests
-            .save_run(Some("trial"), "test-hash", &result())
+            .save_run(Some("trial"), "test-hash", result())
             .unwrap();
         let volume_id = create_factor(
             &factors,
@@ -291,7 +290,7 @@ fn concurrent_readers_and_stores_share_one_database() {
             let result = result();
             for index in 0..WRITES {
                 backtests
-                    .save_run(Some(&format!("trial {index}")), "test-hash", &result)
+                    .save_run(Some(&format!("trial {index}")), "test-hash", result.clone())
                     .unwrap();
             }
         });
@@ -317,7 +316,7 @@ fn concurrent_readers_and_stores_share_one_database() {
     assert_eq!(backtests.list_runs(None).unwrap().len(), WRITES);
     let run = backtests.get_run("trial 0").unwrap();
     assert_eq!(run.equity_curve.len(), result().equity_curve.len());
-    assert_eq!(run.trades.len(), result().fills.len());
+    assert_eq!(run.trades.len(), result().trades.len());
 
     let db = sqlite::open_read_only(&path, &Default::default()).unwrap();
     let runs = |model| {
@@ -345,7 +344,9 @@ fn saves_lists_gets_exports_and_deletes_runs() {
     let path = root.path().join("qsuite.db");
     let store = BacktestStore::open(&path).unwrap();
     let result = result();
-    let saved = store.save_run(Some("trial"), "test-hash", &result).unwrap();
+    let saved = store
+        .save_run(Some("trial"), "test-hash", result.clone())
+        .unwrap();
     assert_eq!(saved.plugin_sha256, "test-hash");
     assert_eq!(saved.strategy_description, "demo");
     assert_eq!(saved.final_equity, "999995.0001");
@@ -354,7 +355,7 @@ fn saves_lists_gets_exports_and_deletes_runs() {
     assert_eq!(saved.params, result.params);
     assert!(chrono::DateTime::parse_from_rfc3339(&saved.created_at).is_ok());
 
-    let newer = store.save_run(None, "test-hash", &result).unwrap();
+    let newer = store.save_run(None, "test-hash", result.clone()).unwrap();
     assert!(store.list_runs(Some(0)).unwrap().is_empty());
     assert_eq!(
         store.list_runs(Some(1)).unwrap(),
@@ -410,14 +411,16 @@ fn rejects_duplicate_names_and_rolls_back_partial_writes() {
     let root = tempfile::tempdir().unwrap();
     let store = BacktestStore::open(root.path().join("backtest.db")).unwrap();
     let mut result = result();
-    let original = store.save_run(Some("trial"), "original", &result).unwrap();
+    let original = store
+        .save_run(Some("trial"), "original", result.clone())
+        .unwrap();
     assert!(matches!(
-        store.save_run(Some("trial"), "changed", &result),
+        store.save_run(Some("trial"), "changed", result.clone()),
         Err(BacktestStoreError::DuplicateName(name)) if name == "trial"
     ));
     result.equity_curve.push(result.equity_curve[0].clone());
     assert!(matches!(
-        store.save_run(Some("broken"), "failed", &result),
+        store.save_run(Some("broken"), "failed", result.clone()),
         Err(BacktestStoreError::Sqlite(_))
     ));
     assert_eq!(store.list_runs(None).unwrap(), [original]);
@@ -431,15 +434,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 3 WHERE namespace = 'backtest' AND version = 2",
+        "UPDATE schema_migrations SET version = 4 WHERE namespace = 'backtest' AND version = 3",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 3,
-            supported: 2
+            found: 4,
+            supported: 3
         })
     ));
 }
@@ -478,13 +481,13 @@ fn study_runs_respect_segment_and_limit() {
     let data = result();
     let save = |study, seq| {
         store
-            .save_run_in_study(Some(study), Some(seq), None, "test", &data)
+            .save_run_in_study(Some(study), Some(seq), None, "test", data.clone())
             .unwrap()
     };
     let first = save(1, 1);
     let last = save(1, 2);
     save(2, 1);
-    let unbound = store.save_run(None, "test", &data).unwrap();
+    let unbound = store.save_run(None, "test", data.clone()).unwrap();
     assert_eq!((unbound.study_id, unbound.segment_seq), (None, None));
     assert_eq!((first.study_id, first.segment_seq), (Some(1), Some(1)));
     let reader = BacktestStore::from_pool(pool).unwrap();
@@ -493,4 +496,14 @@ fn study_runs_respect_segment_and_limit() {
         [first]
     );
     assert_eq!(store.list_runs_in_study(1, None, Some(1)).unwrap(), [last]);
+}
+
+#[test]
+fn backtest_input_round_trips_exactly() {
+    let mut input = result();
+    input.equity_curve[1].benchmark_close = Some(decimal("123456789012345.1234567890123"));
+    let encoded = serde_json::to_vec(&input).unwrap();
+    let decoded: BacktestRunInput = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, input);
+    assert_eq!(decoded.trades[0].price.scale(), 4);
 }

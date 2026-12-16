@@ -28,7 +28,7 @@ impl JobManager {
         on_waiting: Option<Box<dyn Fn() + Send + Sync>>,
         run: impl FnOnce(&mut dyn KernelBackend) -> Result<T>,
     ) -> Result<T> {
-        if self.inner.cluster.is_serving() {
+        if matches!(workload, WorkloadId::BacktestTask(_)) || self.inner.cluster.is_serving() {
             let mut backend =
                 ClusterComputeBackend::new(self.inner.cluster.clone(), workload, cancel, drain);
             if let Some(callback) = on_waiting {

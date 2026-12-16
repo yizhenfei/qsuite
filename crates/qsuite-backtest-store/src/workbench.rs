@@ -1,0 +1,258 @@
+use crate::{BacktestRunSummary, StoredBacktestTrade};
+use qsuite_factor_types::backtest::DailyEquityRow;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyCompileStatus {
+    Never,
+    Building,
+    Succeeded,
+    Failed,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StrategyFilterStatus {
+    Ready,
+    Failed,
+    Never,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BacktestTaskStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyFactorSlot {
+    pub slot: String,
+    pub description: String,
+    pub required: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyParamSpec {
+    pub key: String,
+    pub default_value: String,
+    pub description: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompilerDiagnostic {
+    pub level: String,
+    pub message: String,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub rendered: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyBuildSummary {
+    pub id: i64,
+    pub strategy_id: i64,
+    pub build_seq: i64,
+    pub source_sha256: String,
+    pub plugin_sha256: String,
+    pub artifact_rel_path: String,
+    pub abi_version: u32,
+    pub meta_name: String,
+    pub meta_version: String,
+    pub meta_description: String,
+    pub factor_slots: Vec<StrategyFactorSlot>,
+    pub param_specs: Vec<StrategyParamSpec>,
+    pub compile_duration_ms: u64,
+    pub created_at: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyBuildRecord {
+    pub id: i64,
+    pub strategy_id: i64,
+    pub build_seq: i64,
+    pub source_sha256: String,
+    pub plugin_sha256: String,
+    pub artifact_rel_path: String,
+    pub abi_version: u32,
+    pub meta_name: String,
+    pub meta_version: String,
+    pub meta_description: String,
+    pub factor_slots: Vec<StrategyFactorSlot>,
+    pub param_specs: Vec<StrategyParamSpec>,
+    pub compile_duration_ms: u64,
+    pub created_at: String,
+    pub source_code: String,
+    pub compiler_output: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategySummary {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub factor_slots: Vec<StrategyFactorSlot>,
+    pub param_specs: Vec<StrategyParamSpec>,
+    pub last_compile_status: StrategyCompileStatus,
+    pub last_compiled_at: Option<String>,
+    pub latest_build: Option<StrategyBuildSummary>,
+    pub run_count: usize,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyRecord {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub factor_slots: Vec<StrategyFactorSlot>,
+    pub param_specs: Vec<StrategyParamSpec>,
+    pub last_compile_status: StrategyCompileStatus,
+    pub last_compiled_at: Option<String>,
+    pub latest_build: Option<StrategyBuildSummary>,
+    pub run_count: usize,
+    pub created_at: String,
+    pub updated_at: String,
+    pub source_code: String,
+    pub last_compile_output: String,
+    pub last_diagnostics: Vec<CompilerDiagnostic>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyDetail {
+    pub strategy: StrategyRecord,
+    pub latest_build: Option<StrategyBuildRecord>,
+    pub builds: Vec<StrategyBuildSummary>,
+    pub run_count: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct StrategyStatusCounts {
+    pub total: usize,
+    pub ready: usize,
+    pub failed: usize,
+    pub never: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StrategyPage {
+    pub items: Vec<StrategySummary>,
+    pub total: usize,
+    pub counts: StrategyStatusCounts,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListStrategiesQuery {
+    pub status: Option<StrategyFilterStatus>,
+    pub query: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CreateStrategyInput {
+    pub name: String,
+    pub description: String,
+    pub factor_slots: Vec<StrategyFactorSlot>,
+    pub param_specs: Vec<StrategyParamSpec>,
+    pub source_code: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UpdateStrategyInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub factor_slots: Option<Vec<StrategyFactorSlot>>,
+    pub param_specs: Option<Vec<StrategyParamSpec>>,
+    pub source_code: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RecordBuildSuccessInput {
+    pub source_sha256: String,
+    pub plugin_sha256: String,
+    pub artifact_rel_path: String,
+    pub abi_version: u32,
+    pub meta_name: String,
+    pub meta_version: String,
+    pub meta_description: String,
+    pub factor_slots: Vec<StrategyFactorSlot>,
+    pub param_specs: Vec<StrategyParamSpec>,
+    pub compile_duration_ms: u64,
+    pub source_code: String,
+    pub compiler_output: String,
+    pub diagnostics: Vec<CompilerDiagnostic>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RecordBuildFailureInput {
+    pub compiler_output: String,
+    pub diagnostics: Vec<CompilerDiagnostic>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestFactorBinding {
+    pub slot: String,
+    pub factor_id: i64,
+    pub factor_name: Option<String>,
+    #[serde(default)]
+    pub factor_kind: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestRunDetail {
+    pub summary: BacktestRunSummary,
+    pub equity_curve: Vec<DailyEquityRow>,
+    pub build_seq: Option<i64>,
+    pub trade_count: usize,
+    pub frozen_source_code: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestCompareItem {
+    pub summary: BacktestRunSummary,
+    pub equity_curve: Vec<DailyEquityRow>,
+    pub build_seq: Option<i64>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestRunPage {
+    pub items: Vec<BacktestRunSummary>,
+    pub total: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestTradePage {
+    pub items: Vec<StoredBacktestTrade>,
+    pub total: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BacktestTaskRequest {
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub initial_cash: Option<String>,
+    pub commission_rate: Option<String>,
+    pub min_commission: Option<String>,
+    pub etf_min_commission: Option<String>,
+    pub stamp_duty: Option<String>,
+    pub dividend_tax: Option<String>,
+    pub transfer_fee_rate: Option<String>,
+    pub slippage_bps: Option<String>,
+    pub max_volume_ratio: Option<String>,
+    pub factor_bindings: Vec<BacktestFactorBinding>,
+    pub params: BTreeMap<String, String>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BacktestTaskRecord {
+    pub id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub name: Option<String>,
+    pub strategy_id: i64,
+    pub strategy_name: String,
+    pub strategy_build_id: i64,
+    pub build_seq: i64,
+    pub artifact_rel_path: String,
+    pub status: BacktestTaskStatus,
+    pub request: BacktestTaskRequest,
+    pub run_id: Option<i64>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub updated_at: String,
+}
+impl Default for ListStrategiesQuery {
+    fn default() -> Self {
+        Self {
+            status: None,
+            query: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}

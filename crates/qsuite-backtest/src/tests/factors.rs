@@ -119,3 +119,20 @@ impl Strategy for Observe {
         Ok(())
     }
 }
+
+#[test]
+fn cancelled_backtest_does_not_read_market_or_initialize_strategy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let date = day("2024-01-05");
+    let mut strategy = Observe::default();
+    let result = BacktestEngine::run_with_options::<_, Vec<u8>>(
+        &DataStore::new(tmp.path()),
+        BacktestConfig::new(date, date),
+        &mut strategy,
+        &BTreeMap::new(),
+        None,
+        Some(&std::sync::atomic::AtomicBool::new(true)),
+    );
+    assert!(matches!(result, Err(BacktestError::Cancelled)));
+    assert!(strategy.seen.is_empty());
+}

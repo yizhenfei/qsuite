@@ -621,6 +621,13 @@ pub fn select_fold_index(folds: &[(TradeDate, TradeDate)], obs_date: TradeDate) 
         .unwrap_or_else(|| started.saturating_sub(1))
 }
 
+fn check_cancelled(stop: &AtomicBool) -> Result<(), CombineError> {
+    if stop.load(Ordering::Acquire) {
+        Err(CombineError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
 type Signals = BTreeMap<TradeDate, Vec<(SecurityId, f64)>>;
 
 #[allow(clippy::too_many_arguments)]
@@ -636,6 +643,35 @@ pub fn predict_combo_signals(
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
 ) -> Result<Signals, CombineError> {
+    predict_combo_signals_cancellable(
+        store,
+        start,
+        end,
+        universe,
+        benchmark,
+        min_list_days,
+        preprocess,
+        factor_specs,
+        fold_models,
+        library_path,
+        &AtomicBool::new(false),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn predict_combo_signals_cancellable(
+    store: &mut DataEngine,
+    start: TradeDate,
+    end: TradeDate,
+    universe: &UniverseSpec,
+    benchmark: Option<SecurityId>,
+    min_list_days: i32,
+    preprocess: FeaturePreprocess,
+    factor_specs: &[FactorSpec],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    stop: &AtomicBool,
+) -> Result<Signals, CombineError> {
+    check_cancelled(stop)?;
     if factor_specs.len() < 2 {
         return Err(CombineError::InvalidConfig(
             "at least two input factors are required".into(),
@@ -665,7 +701,15 @@ pub fn predict_combo_signals(
         fields: FieldSet::from_batch(&checked),
         sim_context: None,
     })?;
-    predict_on_view(view, preprocess, &checked, fold_models, library_path)
+    predict_on_view_with_runtime(
+        view,
+        preprocess,
+        &checked,
+        fold_models,
+        library_path,
+        None,
+        || stop.load(Ordering::Acquire),
+    )
 }
 pub fn predict_on_view(
     view: &DataView,
@@ -789,6 +833,29 @@ pub fn compute_factor_signals(
     min_list_days: i32,
     spec: &FactorSpec,
 ) -> Result<Signals, CombineError> {
+    compute_factor_signals_cancellable(
+        store,
+        start,
+        end,
+        universe,
+        benchmark,
+        min_list_days,
+        spec,
+        &AtomicBool::new(false),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn compute_factor_signals_cancellable(
+    store: &mut DataEngine,
+    start: TradeDate,
+    end: TradeDate,
+    universe: &UniverseSpec,
+    benchmark: Option<SecurityId>,
+    min_list_days: i32,
+    spec: &FactorSpec,
+    stop: &AtomicBool,
+) -> Result<Signals, CombineError> {
+    check_cancelled(stop)?;
     let factor = check_factor(spec)?;
     let view = store.prepare(&DataRequest {
         eval_start: start,
@@ -809,12 +876,14 @@ pub fn compute_factor_signals(
         return Ok(dates.iter().map(|&date| (date, Vec::new())).collect());
     }
 
+    check_cancelled(stop)?;
     let output = evaluate_on_panel_from(&factor, panel, mask, first)?;
-    Ok(dates
+    dates
         .iter()
         .zip(output.values.chunks_exact(securities))
         .enumerate()
         .map(|(row, (&date, values))| {
+            check_cancelled(stop)?;
             let daily = panel
                 .securities
                 .iter()
@@ -825,9 +894,9 @@ pub fn compute_factor_signals(
                 })
                 .map(|(_, (security, &score))| (security.security_id, score))
                 .collect();
-            (date, daily)
+            Ok((date, daily))
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]

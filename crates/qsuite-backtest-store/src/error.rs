@@ -5,6 +5,8 @@ use qsuite_storage::StorageError;
 #[derive(Debug)]
 pub enum BacktestStoreError {
     UnsupportedVersion { found: i64, supported: i64 },
+    InvalidInput(String),
+    Conflict(String),
     NotFound(String),
     DuplicateName(String),
     Sqlite(rusqlite::Error),
@@ -22,8 +24,10 @@ impl fmt::Display for BacktestStoreError {
                     "unsupported database version {found} (maximum {supported})"
                 )
             }
-            Self::NotFound(target) => write!(f, "backtest run {target:?} not found"),
-            Self::DuplicateName(name) => write!(f, "backtest run name {name:?} already exists"),
+            Self::InvalidInput(e) => write!(f, "invalid input: {e}"),
+            Self::Conflict(e) => write!(f, "conflict: {e}"),
+            Self::NotFound(target) => write!(f, "{target:?} not found"),
+            Self::DuplicateName(name) => write!(f, "name {name:?} already exists"),
             Self::Sqlite(error) => error.fmt(f),
             Self::Json(error) => error.fmt(f),
             Self::Io(error) => error.fmt(f),

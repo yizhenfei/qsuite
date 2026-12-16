@@ -1,3 +1,5 @@
+#[cfg(feature = "backtest")]
+mod backtest;
 mod combine;
 mod curation;
 use crate::*;
@@ -157,6 +159,10 @@ impl ComputeKernel {
             curation: &self.curation,
             memory: Some(&self.memory),
         };
+        #[cfg(feature = "backtest")]
+        if let ComputeRequest::RunBacktest(req) = request {
+            return session.run_backtest(*req, stop, self.lgbm_library_path.as_deref());
+        }
         let release = finalize
             || matches!(
                 request,
@@ -315,6 +321,9 @@ impl KernelSession<'_> {
                 CombineCompleted(Box::new(self.run_combine(req, stop, on_progress)?))
             }
             ComputeRequest::EvalLgbm(req) => LgbmEvaluated(Box::new(self.eval_lgbm(req, stop)?)),
+            ComputeRequest::RunBacktest(_) => {
+                return Err(ProtoError::Invalid("backtest requires qworker"));
+            }
             ComputeRequest::PrepareCuration(req) => CurationPrepared(self.prepare_curation(req)?),
             ComputeRequest::CurateInspect(req) => {
                 CurationInspected(self.curate_inspect(req, stop)?)

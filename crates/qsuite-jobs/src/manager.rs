@@ -39,6 +39,8 @@ const FETCH_TIMEOUT_SECS: u64 = 30;
 mod combine_runs;
 pub use combine_runs::CombineRunListFilter;
 mod background;
+mod backtests;
+mod strategies;
 use background::ActiveBgHandle;
 mod curation;
 mod seed_runs;
@@ -64,6 +66,10 @@ struct Inner {
     bg_runner_lock: Arc<tokio::sync::Mutex<()>>,
     bg_shutdown: Mutex<Option<watch::Receiver<bool>>>,
     active_bg_task: Mutex<Option<ActiveBgHandle>>,
+    bt_runner_lock: tokio::sync::Mutex<()>,
+    bt_changes: watch::Sender<()>,
+    active_bt_task: Mutex<Option<backtests::ActiveBtHandle>>,
+    compile_lock: tokio::sync::Mutex<()>,
     active_seed_tasks: Mutex<HashMap<i64, ActiveSeedHandle>>,
     combine_runner: tokio::sync::Mutex<()>,
     active_combine_task: Mutex<Option<(i64, combine_runs::ActiveCombineHandle)>>,
@@ -272,6 +278,8 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
+        qsuite_backtest_store::BacktestStore::from_pool(store.pool().clone())?
+            .recover_interrupted_backtest_tasks("服务重启，在途回测任务已中断")?;
         let factors = FactorStore::from_pool(store.pool().clone());
         let _ = factors.recover_stale_curation_runs();
         factors
@@ -324,6 +332,10 @@ impl JobManager {
                 bg_runner_lock: Arc::default(),
                 bg_shutdown: Mutex::default(),
                 active_bg_task: Mutex::default(),
+                bt_runner_lock: Default::default(),
+                active_bt_task: Mutex::default(),
+                bt_changes: watch::channel(()).0,
+                compile_lock: Default::default(),
                 active_seed_tasks: Mutex::default(),
                 combine_runner: Default::default(),
                 active_combine_task: Default::default(),
@@ -587,6 +599,11 @@ impl JobManager {
             || !self.inner.pending_segment_evals.lock().unwrap().is_empty();
         let combine_cores = if combine_active { unit_cores } else { 0 };
         Ok(mining_cores
+            .saturating_add(
+                self.backtest_store()?
+                    .count_active_backtest_tasks()?
+                    .saturating_mul(4),
+            )
             .saturating_add(curation_cores)
             .saturating_add(seed_cores)
             .saturating_add(combine_cores))
@@ -701,7 +718,8 @@ impl JobManager {
             version: env!("CARGO_PKG_VERSION"),
             uptime_secs: self.inner.started.elapsed().as_secs(),
             running_jobs: job_counts[&JobStatus::Running],
-            active_background_tasks: self.store().active_background_tasks()?,
+            active_background_tasks: self.store().active_background_tasks()?
+                + self.backtest_store()?.count_active_backtest_tasks()? as u64,
             job_counts,
             max_concurrent_jobs: cluster.cluster_max_concurrent_jobs,
             local_max_concurrent_jobs: cluster.local_max_concurrent_jobs,
@@ -896,12 +914,19 @@ impl JobManager {
         &self,
         target: &str,
     ) -> std::result::Result<StudyRecord, FactorStoreError> {
-        let (advanced, cancelled) = self.db_pool().write_tx(|tx| {
+        let (advanced, cancelled, bt_ids) = self.db_pool().write_tx(|tx| {
             let advanced = FactorStore::advance_study_in(tx, target)?;
             let cancelled = Store::cancel_study_jobs_in(tx, advanced.id)
                 .map_err(jobs_err_to_factor_store_err)?;
-            Ok::<_, FactorStoreError>((advanced, cancelled))
+            let bt_ids = qsuite_backtest_store::BacktestStore::cancel_active_backtest_tasks_in(
+                tx,
+                advanced.id,
+                "课题阶段推进或状态变更，自动取消在途回测",
+            )
+            .map_err(|e| jobs_err_to_factor_store_err(e.into()))?;
+            Ok::<_, FactorStoreError>((advanced, cancelled, bt_ids))
         })?;
+        self.signal_backtest_cancellation(&bt_ids);
         if !cancelled.is_empty() {
             self.inner.cancellation.send_replace(());
         }
@@ -919,15 +944,26 @@ impl JobManager {
         target: &str,
         input: UpdateStudyInput<'_>,
     ) -> std::result::Result<StudyRecord, FactorStoreError> {
-        let (updated, cancelled) = self.db_pool().write_tx(|tx| {
+        let (updated, cancelled, bt_ids) = self.db_pool().write_tx(|tx| {
             let updated = FactorStore::update_study_in(tx, target, input)?;
             let cancelled = if input.status == Some(StudyStatus::Voided) {
                 Store::cancel_study_jobs_in(tx, updated.id).map_err(jobs_err_to_factor_store_err)?
             } else {
                 Vec::new()
             };
-            Ok::<_, FactorStoreError>((updated, cancelled))
+            let bt_ids = if updated.status != StudyStatus::Active {
+                qsuite_backtest_store::BacktestStore::cancel_active_backtest_tasks_in(
+                    tx,
+                    updated.id,
+                    "课题阶段推进或状态变更，自动取消在途回测",
+                )
+                .map_err(|e| jobs_err_to_factor_store_err(e.into()))?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, FactorStoreError>((updated, cancelled, bt_ids))
         })?;
+        self.signal_backtest_cancellation(&bt_ids);
         if !cancelled.is_empty() {
             self.inner.cancellation.send_replace(());
         }
@@ -995,6 +1031,9 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
+        self.backtest_store()?
+            .recover_interrupted_backtest_tasks("服务重启，在途回测任务已中断")?;
+
         self.recover_background_tasks()?;
         let paths = self.store().recover_running_jobs()?;
         for (id, path) in &paths {
@@ -1054,6 +1093,7 @@ impl JobManager {
         }
         drop(runner);
         self.ensure_bg_runner();
+        self.ensure_bt_runner();
         self.inner.seed_wake.notify_one();
         let mut services = JoinSet::new();
         let manager = self.clone();
@@ -1094,6 +1134,7 @@ impl JobManager {
                 Some(result) = tasks.join_next() => report_task(result),
             }
         };
+
         self.inner.seed_shutdown.send_replace(true);
         self.inner.autoscaler.interrupt();
         self.inner
@@ -1105,6 +1146,7 @@ impl JobManager {
             report_task(result);
         }
         let _drained = self.inner.bg_runner_lock.lock().await;
+        let _bt_drained = self.inner.bt_runner_lock.lock().await;
         while let Some(result) = services.join_next().await {
             report_task(result);
         }

@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+qsuite-backtest-store.workspace = true
+qsuite-strategy-compiler.workspace = true
 qsuite-research.workspace = true
 qsuite-mining.workspace = true
 qsuite-data-engine.workspace = true
@@ -39,9 +41,6 @@ tokio.workspace = true
 toml = { workspace = true, features = ["display"] }
 tracing = "0.1"
 ureq.workspace = true
-
-[dev-dependencies]
-qsuite-backtest-store.workspace = true
 
 [lints]
 workspace = true

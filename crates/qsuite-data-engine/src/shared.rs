@@ -200,6 +200,9 @@ pub struct SharedDataEngine {
 }
 
 impl SharedDataEngine {
+    pub fn store(&self) -> &DataStore {
+        &self.store
+    }
     pub fn new(store: DataStore) -> Self {
         Self::with_field_cache_bytes(store, 0)
     }

@@ -8,9 +8,10 @@ use std::{
     path::Path,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredTradeInput {
     pub order_id: u64,
+    #[serde(with = "iso_date")]
     pub trade_date: TradeDate,
     pub security_id: String,
     pub side: String,
@@ -23,13 +24,16 @@ pub struct StoredTradeInput {
     pub slippage_cost: Decimal,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunInput {
     pub strategy_name: String,
     pub strategy_version: String,
     pub strategy_description: String,
+    #[serde(with = "iso_date")]
     pub start_date: TradeDate,
+    #[serde(with = "iso_date")]
     pub end_date: TradeDate,
+    #[serde(with = "iso_date")]
     pub data_latest_date: TradeDate,
     pub benchmark: Option<String>,
     pub initial_cash: Decimal,
@@ -39,7 +43,7 @@ pub struct BacktestRunInput {
     pub equity_curve: Vec<DailyEquityRow>,
     pub trades: Vec<StoredTradeInput>,
 }
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyEquityRow {
     #[serde(with = "iso_date")]
     pub trade_date: TradeDate,
@@ -50,7 +54,7 @@ pub struct DailyEquityRow {
     #[serde(with = "exact_decimal")]
     pub total_equity: Decimal,
     pub daily_return: Option<f64>,
-    #[serde(serialize_with = "serialize_optional_decimal")]
+    #[serde(with = "optional_decimal")]
     pub benchmark_close: Option<Decimal>,
     pub benchmark_nav: Option<f64>,
     pub drawdown: f64,
@@ -59,12 +63,7 @@ pub struct DailyEquityRow {
     pub turnover_amount: Decimal,
 }
 
-fn serialize_optional_decimal<S: serde::Serializer>(
-    value: &Option<Decimal>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    value.map(|value| value.to_string()).serialize(serializer)
-}
+use optional_string as optional_decimal;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectStats {

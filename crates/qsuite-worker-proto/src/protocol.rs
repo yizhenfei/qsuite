@@ -1,4 +1,4 @@
-use crate::{ProtoError, WireFingerprint, decode_frame, encode_frame};
+use crate::{BlobRef, ProtoError, WireFingerprint, decode_frame, encode_frame};
 pub use crate::{gate::*, memory::*, perf::*};
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_eval::{
@@ -151,6 +151,7 @@ pub struct EvalLgbmOutput {
 pub enum ComputeRequest {
     RunCombine(RunCombineRequest),
     EvalLgbm(EvalLgbmRequest),
+    RunBacktest(Box<RunBacktestRequest>),
     PrepareCuration(PrepareCurationRequest),
     CurateInspect(CurateInspectBatch),
     CurateScreen(CurateScreenBatch),
@@ -166,6 +167,7 @@ pub enum ComputeRequest {
 pub enum ComputeResponse {
     CombineCompleted(Box<RunCombineOutput>),
     LgbmEvaluated(Box<EvalLgbmOutput>),
+    BacktestCompleted(Box<RunBacktestOutput>),
     CurationPrepared(PrepareCurationOutput),
     CurationInspected(CurateInspectOutput),
     CurationScreened(CurateScreenOutput),
@@ -291,6 +293,10 @@ pub struct FinalizeRoundBatch {
 impl MasterToWorker {
     fn attachments(&mut self) -> Option<&mut Vec<u8>> {
         match self {
+            Self::Request {
+                payload: ComputeRequest::RunBacktest(req),
+                ..
+            } => Some(&mut req.blobs),
             Self::Request {
                 payload: ComputeRequest::CurateScreen(batch),
                 ..
@@ -500,4 +506,111 @@ pub struct EvalSeedWinner {
     pub fitness: f64,
     pub ir: f64,
     pub report: FactorEvalReport,
+}
+
+use qsuite_factor_types::combine::{FeaturePreprocess, FoldModelSnapshot};
+use rust_decimal::Decimal;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WireBacktestFactorSource {
+    Expr {
+        expr_toml: String,
+    },
+    Lgbm {
+        preprocess: FeaturePreprocess,
+        train_universe: UniverseSpec,
+        #[serde(with = "qsuite_eval::display_serde")]
+        train_benchmark: SecurityId,
+        train_min_list_days: i32,
+        input_exprs: Vec<String>,
+        fold_models: Vec<FoldModelSnapshot>,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireBacktestFactor {
+    pub slots: Vec<String>,
+    pub source: WireBacktestFactorSource,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunBacktestRequest {
+    pub plugin_sha256: String,
+    pub plugin_blob: BlobRef,
+    #[serde(skip)]
+    pub blobs: Vec<u8>,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub start_date: TradeDate,
+    #[serde(with = "qsuite_eval::optional_display")]
+    pub end_date: Option<TradeDate>,
+    pub lookback_days: usize,
+    pub study_universe: UniverseSpec,
+    #[serde(with = "qsuite_eval::optional_display")]
+    pub study_benchmark: Option<SecurityId>,
+    pub study_min_list_days: i32,
+    #[serde(with = "qsuite_eval::optional_display")]
+    pub benchmark: Option<SecurityId>,
+    pub stamp_duty: String,
+    pub dividend_tax: String,
+    pub initial_cash: Decimal,
+    pub commission_rate: Decimal,
+    pub min_commission: Decimal,
+    pub etf_min_commission: Decimal,
+    pub transfer_fee_rate: Decimal,
+    pub slippage_bps: Decimal,
+    pub max_volume_ratio: Decimal,
+    pub mounted_factors: Vec<WireBacktestFactor>,
+    pub params: BTreeMap<String, String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunBacktestOutput {
+    pub panel_scope: String,
+    pub run: qsuite_factor_types::backtest::BacktestRunInput,
+    pub logs: String,
+}
+
+#[test]
+fn backtest_request_uses_binary_plugin_attachment() {
+    let bytes: Vec<_> = (0..=255u8).cycle().take(100_000).collect();
+    let id = "000300.SH".parse().unwrap();
+    let request = MasterToWorker::Request {
+        req_id: 42,
+        manifest_id: None,
+        payload: ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
+            plugin_sha256: "hash".into(),
+            plugin_blob: BlobRef {
+                offset: 0,
+                len: bytes.len() as u32,
+            },
+            blobs: bytes.clone(),
+            start_date: "2024-01-02".parse().unwrap(),
+            end_date: None,
+            lookback_days: 250,
+            study_universe: UniverseSpec::AllStock,
+            study_benchmark: Some(id),
+            study_min_list_days: 60,
+            benchmark: Some(id),
+            stamp_duty: "historical".into(),
+            dividend_tax: "statutory".into(),
+            initial_cash: Decimal::from(1000000),
+            commission_rate: Decimal::new(25, 5),
+            min_commission: Decimal::from(5),
+            etf_min_commission: Decimal::from(5),
+            transfer_fee_rate: Decimal::new(1, 5),
+            slippage_bps: Decimal::new(12345, 7),
+            max_volume_ratio: Decimal::new(1, 1),
+            mounted_factors: Vec::new(),
+            params: BTreeMap::new(),
+        })),
+    };
+    let frame = request.encode().unwrap();
+    let (json, raw) = decode_frame::<serde_json::Value>(&frame).unwrap();
+    assert_eq!(raw, bytes);
+    assert!(json.to_string().len() < 2000);
+    let MasterToWorker::Request {
+        payload: ComputeRequest::RunBacktest(decoded),
+        ..
+    } = MasterToWorker::decode(&frame).unwrap()
+    else {
+        panic!("unexpected request")
+    };
+    assert_eq!(decoded.plugin_blob.bytes(&decoded.blobs).unwrap(), bytes);
+    assert_eq!(decoded.slippage_bps, Decimal::new(12345, 7));
 }

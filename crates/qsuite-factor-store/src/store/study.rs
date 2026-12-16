@@ -266,7 +266,10 @@ impl FactorStore {
             .open_ro_if_exists()?
             .ok_or_else(|| StudyNotFound(target.unwrap_or(DEFAULT_MISSING).trim().into()))?;
         let tx = conn.transaction()?;
-        load_study(&tx, Some(resolve_id(&tx, target)?))
+        Self::resolve_study_in(&tx, target)
+    }
+    pub fn resolve_study_in(tx: &Connection, target: Option<&str>) -> Result<StudyRecord> {
+        load_study(tx, Some(resolve_id(tx, target)?))
     }
 
     pub fn list_study_templates(&self) -> Result<Vec<StudyTemplateRecord>> {

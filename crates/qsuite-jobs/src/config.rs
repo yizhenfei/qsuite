@@ -28,6 +28,8 @@ pub struct JobsConfig {
     pub worker_server: Option<qsuite_storage::config::WorkerServerConfig>,
     pub worker: qsuite_storage::config::WorkerConfig,
     pub qworker_bin: PathBuf,
+    pub qbacktest_bin: PathBuf,
+    pub cargo_bin: PathBuf,
     pub lightgbm_library_path: Option<PathBuf>,
     pub max_concurrent_jobs: usize,
     pub cancel_grace_secs: u64,
@@ -38,21 +40,45 @@ pub struct JobsConfig {
     pub usd_to_cny: Decimal,
 }
 
+fn sibling_binary(name: &str) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| name.into())
+}
+
+fn cargo_binary() -> PathBuf {
+    let name = format!("cargo{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("CARGO")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join(&name))
+                .find(|p| p.is_file())
+        })
+        .or_else(|| {
+            std::env::home_dir()
+                .map(|dir| dir.join(".cargo/bin").join(name))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| "cargo".into())
+}
+
 impl JobsConfig {
     pub fn new(layout: StorageLayout) -> Self {
         Self {
             layout,
             storage: StorageSettings::default(),
+            qworker_bin: sibling_binary("qworker"),
+            qbacktest_bin: sibling_binary("qbacktest"),
+            cargo_bin: cargo_binary(),
             lightgbm_library_path: None,
             wave_hook: None,
             autoscaler: Default::default(),
             worker_server: None,
             worker: Default::default(),
-            qworker_bin: std::env::current_exe()
-                .ok()
-                .map(|p| p.with_file_name(format!("qworker{}", std::env::consts::EXE_SUFFIX)))
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| "qworker".into()),
             max_concurrent_jobs: 5,
             cancel_grace_secs: 15,
             shutdown_grace_secs: 300,

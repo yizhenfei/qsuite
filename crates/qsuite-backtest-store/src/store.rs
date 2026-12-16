@@ -13,6 +13,14 @@ use crate::{
     types::equity_from_row,
 };
 
+mod runs;
+mod strategies;
+mod tasks;
+pub use strategies::valid_strategy_slot;
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
 const NAMESPACE: &str = "backtest";
 pub const BACKTEST_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -26,6 +34,12 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "backtest_study_binding",
         sql: include_str!("backtest_study_binding.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 3,
+        name: "strategy_workbench",
+        sql: include_str!("schema_v3.sql"),
     },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
@@ -69,102 +83,171 @@ impl BacktestStore {
         plugin_sha256: &str,
         result: impl Into<BacktestRunInput>,
     ) -> Result<BacktestRunSummary> {
+        self.save_run_with_lineage(
+            study_id,
+            segment_seq,
+            name,
+            plugin_sha256,
+            None,
+            None,
+            &[],
+            result,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_run_with_lineage(
+        &self,
+        study_id: Option<i64>,
+        segment_seq: Option<i32>,
+        name: Option<&str>,
+        plugin_sha256: &str,
+        strategy_id: Option<i64>,
+        strategy_build_id: Option<i64>,
+        factor_bindings: &[crate::BacktestFactorBinding],
+        result: impl Into<BacktestRunInput>,
+    ) -> Result<BacktestRunSummary> {
+        self.pool.write_tx(|tx| {
+            Self::save_run_with_lineage_in(
+                tx,
+                study_id,
+                segment_seq,
+                name,
+                plugin_sha256,
+                strategy_id,
+                strategy_build_id,
+                factor_bindings,
+                result,
+            )
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn save_run_with_lineage_in(
+        tx: &Connection,
+        study_id: Option<i64>,
+        segment_seq: Option<i32>,
+        name: Option<&str>,
+        plugin_sha256: &str,
+        strategy_id: Option<i64>,
+        strategy_build_id: Option<i64>,
+        factor_bindings: &[crate::BacktestFactorBinding],
+        result: impl Into<BacktestRunInput>,
+    ) -> Result<BacktestRunSummary> {
         let result = result.into();
         let config_json = serde_json::to_string(&result.config_json)?;
         let params_json = serde_json::to_string(&result.params)?;
         let metrics_json = serde_json::to_string(&result.metrics)?;
         let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
 
-        self.pool.write_tx(|tx| {
-            let changed = tx.execute(
-                "INSERT INTO backtest_runs (
-                name, strategy_name, strategy_version, strategy_description, plugin_sha256,
-                start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
-                config_json, params_json, metrics_json, created_at, study_id, segment_seq
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
-             ON CONFLICT(name) DO NOTHING",
-                params![
-                    name,
-                    result.strategy_name,
-                    result.strategy_version,
-                    result.strategy_description,
-                    plugin_sha256,
-                    result.start_date.to_string(),
-                    result.end_date.to_string(),
-                    result.data_latest_date.to_string(),
-                    result.benchmark,
-                    result.initial_cash.to_string(),
-                    result.metrics.final_equity.to_string(),
-                    config_json,
-                    params_json,
-                    metrics_json,
-                    created_at,
-                    study_id,
-                    segment_seq,
-                ],
-            )?;
-            if changed == 0 {
-                return Err(BacktestStoreError::DuplicateName(
-                    name.unwrap_or_default().into(),
+        let strategy_id = if let Some(build) = strategy_build_id {
+            let (owner, hash): (i64, String) = tx
+                .query_row(
+                    "SELECT strategy_id,plugin_sha256 FROM strategy_builds WHERE id=?",
+                    [build],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| BacktestStoreError::NotFound(format!("build {build}")))?;
+            if strategy_id.is_some_and(|id| id != owner) || hash != plugin_sha256 {
+                return Err(BacktestStoreError::InvalidInput(
+                    "strategy or plugin does not match build".into(),
                 ));
             }
+            Some(owner)
+        } else {
+            strategy_id
+        };
+        let changed = tx.execute(
+            "INSERT INTO backtest_runs (
+                name, strategy_name, strategy_version, strategy_description, plugin_sha256,
+                start_date, end_date, data_latest_date, benchmark, initial_cash, final_equity,
+                config_json, params_json, metrics_json, created_at, study_id, segment_seq,
+                strategy_id, strategy_build_id, factor_bindings_json
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+             ON CONFLICT(name) DO NOTHING",
+            params![
+                name,
+                result.strategy_name,
+                result.strategy_version,
+                result.strategy_description,
+                plugin_sha256,
+                result.start_date.to_string(),
+                result.end_date.to_string(),
+                result.data_latest_date.to_string(),
+                result.benchmark,
+                result.initial_cash.to_string(),
+                result.metrics.final_equity.to_string(),
+                config_json,
+                params_json,
+                metrics_json,
+                created_at,
+                study_id,
+                segment_seq,
+                strategy_id,
+                strategy_build_id,
+                serde_json::to_string(factor_bindings)?,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(BacktestStoreError::DuplicateName(
+                name.unwrap_or_default().into(),
+            ));
+        }
 
-            let id = tx.last_insert_rowid();
-            {
-                let mut insert = tx.prepare(
-                    "INSERT INTO backtest_equity (
+        let id = tx.last_insert_rowid();
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO backtest_equity (
                     run_id, trade_date, cash, market_value, total_equity, daily_return,
                     benchmark_close, benchmark_nav, drawdown, position_count, turnover_amount
                  ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                )?;
-                for row in &result.equity_curve {
-                    insert.execute(params![
-                        id,
-                        row.trade_date.to_string(),
-                        row.cash.to_string(),
-                        row.market_value.to_string(),
-                        row.total_equity.to_string(),
-                        row.daily_return,
-                        row.benchmark_close.map(|close| close.to_string()),
-                        row.benchmark_nav,
-                        row.drawdown,
-                        row.position_count,
-                        row.turnover_amount.to_string(),
-                    ])?;
-                }
+            )?;
+            for row in &result.equity_curve {
+                insert.execute(params![
+                    id,
+                    row.trade_date.to_string(),
+                    row.cash.to_string(),
+                    row.market_value.to_string(),
+                    row.total_equity.to_string(),
+                    row.daily_return,
+                    row.benchmark_close.map(|close| close.to_string()),
+                    row.benchmark_nav,
+                    row.drawdown,
+                    row.position_count,
+                    row.turnover_amount.to_string(),
+                ])?;
             }
-            {
-                let mut insert = tx.prepare(
-                    "INSERT INTO backtest_trades (
+        }
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO backtest_trades (
                     run_id, order_id, trade_date, security_id, side, qty, price, amount,
                     commission, stamp_duty, transfer_fee, slippage_cost
                  ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                )?;
-                for trade in &result.trades {
-                    insert.execute(params![
-                        id,
-                        trade.order_id,
-                        trade.trade_date.to_string(),
-                        trade.security_id,
-                        trade.side,
-                        trade.qty,
-                        trade.price.to_string(),
-                        trade.amount.to_string(),
-                        trade.commission.to_string(),
-                        trade.stamp_duty.to_string(),
-                        trade.transfer_fee.to_string(),
-                        trade.slippage_cost.to_string(),
-                    ])?;
-                }
-            }
-
-            let summary = tx.query_row(
-                "SELECT * FROM backtest_runs WHERE id = ?1",
-                [id],
-                BacktestRunSummary::from_row,
             )?;
-            Ok(summary)
-        })
+            for trade in &result.trades {
+                insert.execute(params![
+                    id,
+                    trade.order_id,
+                    trade.trade_date.to_string(),
+                    trade.security_id,
+                    trade.side,
+                    trade.qty,
+                    trade.price.to_string(),
+                    trade.amount.to_string(),
+                    trade.commission.to_string(),
+                    trade.stamp_duty.to_string(),
+                    trade.transfer_fee.to_string(),
+                    trade.slippage_cost.to_string(),
+                ])?;
+            }
+        }
+
+        let summary = tx.query_row(
+            "SELECT * FROM backtest_runs WHERE id = ?1",
+            [id],
+            BacktestRunSummary::from_row,
+        )?;
+        Ok(summary)
     }
 
     pub fn list_runs(&self, limit: Option<usize>) -> Result<Vec<BacktestRunSummary>> {

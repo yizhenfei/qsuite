@@ -17,6 +17,8 @@ import JobsView from './JobsView';
 import FactorsView from './FactorsView';
 import { FactorImportFields, factorImportDraft, parseFactorImport, type FactorImportDraft } from './FactorImportFields';
 import StudySeedsView from './StudySeedsView';
+import StudyBacktestsView from './StudyBacktestsView';
+import StudyBacktestCompareView from './StudyBacktestCompareView';
 
 function Lock() {
   return <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
@@ -163,6 +165,8 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
 
 interface Props {
   route: StudyRoute;
+  openLibrary: () => void;
+  onCompare: (ids: number[]) => void;
   onStudyLoaded: (name: string) => void;
   onSubviewChange: (view: StudySubview, options?: { replace: boolean }) => void;
   onJobTabChange: (tab: JobTab) => void;
@@ -175,7 +179,7 @@ interface Props {
 }
 
 export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChange, onJobTabChange,
-  onFactorTabChange, status, pending, openMaintenance, notify, refreshStatus }: Props) {
+  onFactorTabChange, status, pending, openMaintenance, notify, refreshStatus, openLibrary, onCompare }: Props) {
   const [draft, setDraft] = useState<CombineModalDraft>();
   const [submitted, setSubmitted] = useState<StudyCombineRunRecord>();
   const [openModel, setOpenModel] = useState<number>();
@@ -287,6 +291,8 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     <div className="study-canvas view">
       <ErrorText message={query.error} retry={query.retry} />
       {view === 'overview' ? <Overview detail={detail} canSeed={canCreate} onSeed={() => setSeeding(true)} onVoid={() => setAction('voided')} />
+        : view === 'backtest-runs' ? <StudyBacktestsView key={current.seq} study={study} openLibrary={openLibrary} onCompare={onCompare} />
+        : view === 'backtest-compare' ? <StudyBacktestCompareView study={study} compareIds={route.compareIds} />
         : view === 'mining-jobs' ? <JobsView study={study} jobCounts={detail.job_counts} canCreate={canCreate}
           tab={route.jobTab} onTabChange={onJobTabChange} onMutated={query.retry} status={status} pending={pending}
           openMaintenance={openMaintenance} refreshStatus={refreshStatus} notify={notify} />

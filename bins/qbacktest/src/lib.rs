@@ -2,7 +2,7 @@ mod cli;
 mod factor;
 mod render;
 
-pub use factor::{FactorError, resolve_factors};
+pub use factor::{FactorError, resolve_factors, resolve_in_study};
 
 use std::{
     collections::BTreeMap,
@@ -59,7 +59,10 @@ impl From<BacktestError> for Failure {
 impl From<BacktestStoreError> for Failure {
     fn from(error: BacktestStoreError) -> Self {
         let code = match error {
-            BacktestStoreError::NotFound(_) | BacktestStoreError::DuplicateName(_) => 2,
+            BacktestStoreError::InvalidInput(_) => 1,
+            BacktestStoreError::Conflict(_)
+            | BacktestStoreError::NotFound(_)
+            | BacktestStoreError::DuplicateName(_) => 2,
             _ => 3,
         };
         Self(code, error.to_string())
@@ -104,15 +107,17 @@ pub fn run_with_io(
 }
 
 fn execute(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result<(), Failure> {
+    if let Command::Inspect { strategy, format } = cli.command {
+        render::inspection(stdout, format, &inspect_plugin(strategy)?)?;
+        return Ok(());
+    }
     let (layout, settings, lightgbm) = config::resolve_with_settings_and_lightgbm(cli.config)
         .map_err(|e| Failure(1, e.to_string()))?;
     let sqlite = SqliteConfig::from(&settings);
     let db = layout.db_path();
     match cli.command {
         Command::Run(args) => run(&args, &layout, &sqlite, &lightgbm, stdout, stderr)?,
-        Command::Inspect { strategy, format } => {
-            render::inspection(stdout, format, &inspect_plugin(strategy)?)?;
-        }
+        Command::Inspect { .. } => unreachable!(),
         Command::List {
             study,
             limit,
@@ -230,8 +235,8 @@ fn run(
     let mut config = args.config(start, end, benchmark);
     config.validate()?;
     let study_id = study.as_ref().map(|s| s.id);
-    config.factors = factor::resolve_in_study(
-        study_id,
+    let (mounted, factor_bindings) = factor::resolve_in_study(
+        study.as_ref(),
         &args.factors,
         layout,
         sqlite,
@@ -246,6 +251,7 @@ fn run(
         };
         Failure(code, error.to_string())
     })?;
+    config.factors = mounted;
     let params = load_params(args)?;
     let mut strategy = DynamicStrategy::load(&args.strategy)?;
     let log_file = args.log_file.as_deref().map(open_log_file).transpose()?;
@@ -272,11 +278,14 @@ fn run(
     let sha = strategy.plugin_sha256();
     let saved = if args.save {
         Some(
-            BacktestStore::open_with_config(layout.db_path(), sqlite)?.save_run_in_study(
+            BacktestStore::open_with_config(layout.db_path(), sqlite)?.save_run_with_lineage(
                 study_id,
                 study.as_ref().map(|s| s.current_segment_seq),
                 args.name.as_deref(),
                 sha,
+                args.strategy_id,
+                args.strategy_build_id,
+                &factor_bindings,
                 &result,
             )?,
         )

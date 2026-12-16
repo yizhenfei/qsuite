@@ -1476,6 +1476,7 @@ dependencies = [
  "qsuite-plugin-loader",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-strategy-compiler",
  "qsuite-strategy-sdk",
  "rust_decimal",
  "serde",
@@ -1543,13 +1544,11 @@ name = "qsuite-backtest-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "qsuite-backtest",
  "qsuite-core",
  "qsuite-factor-store",
  "qsuite-factor-types",
  "qsuite-jobs",
  "qsuite-storage",
- "qsuite-strategy-sdk",
  "rusqlite",
  "rust_decimal",
  "serde",
@@ -1697,6 +1696,7 @@ dependencies = [
  "qsuite-research",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-strategy-compiler",
  "qsuite-worker-proto",
  "rusqlite",
  "rust_decimal",
@@ -1842,6 +1842,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qsuite-strategy-compiler"
+version = "0.1.0"
+dependencies = [
+ "qsuite-backtest-store",
+ "qsuite-storage",
+ "qsuite-strategy-sdk",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "qsuite-strategy-sdk"
 version = "0.1.0"
 
@@ -1850,6 +1864,7 @@ name = "qsuite-worker-proto"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "qsuite-backtest",
  "qsuite-combine",
  "qsuite-core",
  "qsuite-data-engine",
@@ -1857,11 +1872,15 @@ dependencies = [
  "qsuite-factor",
  "qsuite-factor-types",
  "qsuite-lgbm",
+ "qsuite-plugin-loader",
  "qsuite-store",
+ "qsuite-strategy-sdk",
+ "rust_decimal",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
+ "tempfile",
  "thiserror",
  "tokio",
  "toml",
@@ -1886,6 +1905,7 @@ dependencies = [
  "qsuite-pricing",
  "qsuite-storage",
  "qsuite-store",
+ "qsuite-strategy-compiler",
  "qsuite-worker-proto",
  "rpassword",
  "rusqlite",

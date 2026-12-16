@@ -31,6 +31,8 @@ pub enum JobsError {
     Invalid(String),
     #[error("{0} was not found")]
     NotFound(&'static str),
+    #[error("{0} was not found")]
+    NotFoundOwned(String),
     #[error("{0}")]
     Conflict(String),
     #[error("{0}")]
@@ -45,6 +47,22 @@ pub enum JobsError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Pricing(#[from] qsuite_pricing::PricingError),
+}
+
+impl From<qsuite_backtest_store::BacktestStoreError> for JobsError {
+    fn from(error: qsuite_backtest_store::BacktestStoreError) -> Self {
+        use qsuite_backtest_store::BacktestStoreError::*;
+        match error {
+            InvalidInput(message) => Self::Invalid(message),
+            NotFound(message) => Self::NotFoundOwned(message),
+            DuplicateName(message) | Conflict(message) => Self::Conflict(message),
+            Sqlite(e) => Self::Database(e),
+            Storage(e) => Self::Storage(e),
+            Io(e) => Self::Io(e),
+            Json(e) => Self::Json(e),
+            UnsupportedVersion { .. } => Self::Io(std::io::Error::other(error)),
+        }
+    }
 }
 
 impl From<qsuite_factor_store::FactorStoreError> for JobsError {

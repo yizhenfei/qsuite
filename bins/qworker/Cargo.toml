@@ -10,7 +10,7 @@ clap.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-eval.workspace = true
 qsuite-storage = { workspace = true, default-features = false }
-qsuite-worker-proto.workspace = true
+qsuite-worker-proto = {workspace=true, features=["backtest"]}
 sha2.workspace = true
 tokio.workspace = true
 toml.workspace = true

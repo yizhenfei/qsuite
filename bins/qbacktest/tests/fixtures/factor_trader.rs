@@ -30,7 +30,11 @@ impl Strategy for FactorTrader {
             ));
         }
         let symbol = ctx
-            .factors("lgbm_v1")
+            .factors(if ctx.factors("signal").is_empty() {
+                "lgbm_v1"
+            } else {
+                "signal"
+            })
             .iter()
             .max_by(|a, b| a.value.total_cmp(&b.value))
             .ok_or("missing LightGBM predictions")?

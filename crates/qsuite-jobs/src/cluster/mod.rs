@@ -53,6 +53,7 @@ type Reply = Result<ComputeResponse, ComputeErrorWire>;
 pub(crate) enum WorkloadId {
     MiningJob(i64),
     BackgroundTask(i64),
+    BacktestTask(i64),
     CurationRun(i64),
     SeedRun(i64),
     CombineRun(i64),

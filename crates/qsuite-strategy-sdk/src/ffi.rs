@@ -369,6 +369,7 @@ lifecycle_callbacks!(plugin_descriptor);
 #[macro_export]
 macro_rules! export_strategy {
     ($strategy:ty $(,)?) => {
+        #[allow(unsafe_code)]
         #[unsafe(no_mangle)]
         pub extern "C" fn qbt_plugin_entry() -> $crate::ffi::PluginDescriptor {
             $crate::ffi::make_plugin_descriptor::<$strategy>()

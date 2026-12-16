@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     io::{self, Write},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use qsuite_core::TradeDate;
@@ -47,15 +48,33 @@ impl BacktestEngine {
 
     pub fn run_with_log_writer<S: Strategy, W: Write>(
         store: &DataStore,
-        mut config: BacktestConfig,
+        config: BacktestConfig,
         strategy: &mut S,
         params: &BTreeMap<String, String>,
         log_writer: Option<&mut W>,
     ) -> Result<BacktestResult, BacktestError> {
+        Self::run_with_options(store, config, strategy, params, log_writer, None)
+    }
+    pub fn run_with_options<S: Strategy, W: Write>(
+        store: &DataStore,
+        mut config: BacktestConfig,
+        strategy: &mut S,
+        params: &BTreeMap<String, String>,
+        log_writer: Option<&mut W>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<BacktestResult, BacktestError> {
+        let check_stop = || {
+            if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                Err(BacktestError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
         config.validate()?;
         for daily in config.factors.values_mut().flat_map(BTreeMap::values_mut) {
             daily.sort_by_key(|factor| factor.symbol);
         }
+        check_stop()?;
         let market = MarketView::load_with_benchmark(
             store,
             config.start_date,
@@ -84,6 +103,7 @@ impl BacktestEngine {
         };
         let strategy_meta = strategy.metadata();
         ctx.phase(TradingPhase::Init)?;
+        check_stop()?;
         let init = strategy.init(&mut ctx, params);
         ctx.callback_result("init", init)?;
 
@@ -93,6 +113,7 @@ impl BacktestEngine {
         let benchmark_initial_close =
             benchmark.and_then(|sym| ctx.market.benchmark_initial_close(sym));
         for (index, &date) in trading_days.iter().enumerate() {
+            check_stop()?;
             ctx.date = date;
             ctx.next_date = trading_days.get(index + 1).copied();
             settlement_events.extend(ctx.account.settle_before_trading(

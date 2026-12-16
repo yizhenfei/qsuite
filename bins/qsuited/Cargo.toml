@@ -16,6 +16,7 @@ axum.workspace = true
 clap.workspace = true
 chrono.workspace = true
 qsuite-backtest-store.workspace = true
+qsuite-strategy-compiler.workspace = true
 qsuite-factor-store.workspace = true
 qsuite-jobs.workspace = true
 qsuite-worker-proto.workspace = true

@@ -497,6 +497,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
             [
                 ("backtest", 1, "init_backtests"),
                 ("backtest", 2, "backtest_study_binding"),
+                ("backtest", 3, "strategy_workbench"),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),

@@ -4,11 +4,14 @@ use qsuite_core::TradeDate;
 use qsuite_factor_types::backtest::{BacktestMetrics, DailyEquityRow};
 use rusqlite::{Row, types::Type};
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BacktestRunSummary {
+    pub strategy_id: Option<i64>,
+    pub strategy_build_id: Option<i64>,
+    pub factor_bindings: Vec<crate::BacktestFactorBinding>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub id: i64,
@@ -33,6 +36,9 @@ impl BacktestRunSummary {
     pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get("id")?,
+            strategy_id: row.get("strategy_id")?,
+            strategy_build_id: row.get("strategy_build_id")?,
+            factor_bindings: json_column(row, "factor_bindings_json")?,
             study_id: row.get("study_id")?,
             segment_seq: row.get("segment_seq")?,
             name: row.get("name")?,
@@ -54,14 +60,14 @@ impl BacktestRunSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredBacktestRun {
     pub summary: BacktestRunSummary,
     pub equity_curve: Vec<DailyEquityRow>,
     pub trades: Vec<StoredBacktestTrade>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredBacktestTrade {
     pub order_id: u64,
     pub trade_date: String,
@@ -129,11 +135,14 @@ pub(crate) fn equity_from_row(row: &Row<'_>) -> rusqlite::Result<DailyEquityRow>
     })
 }
 
-fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+pub(crate) fn json_column<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    column: &str,
+) -> rusqlite::Result<T> {
     text_column(row, column, |value| serde_json::from_str::<T>(value))
 }
 
-fn text_column<T, E: Error + Send + Sync + 'static>(
+pub(crate) fn text_column<T, E: Error + Send + Sync + 'static>(
     row: &Row<'_>,
     column: &str,
     parse: impl FnOnce(&str) -> Result<T, E>,

@@ -145,7 +145,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
     setBusy(true);
     setError(undefined);
     try {
-      onSubmitted(await api.startStudyCombine(study.id, {
+      onSubmitted(await api.startStudyCombineRun(study.id, {
         target_name: target || null, description: String(form.get('description')).trim() || null,
         base_factor_id: draft.baseFactorId ?? null, input_factor_ids: subset ? Array.from(selectedIds) : null,
         combine_config: { ...config, embargo_days: config.embargo_days ?? config.label_horizon + 1 },

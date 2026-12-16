@@ -194,6 +194,12 @@ impl From<JobDataSession> for DataEngine {
     }
 }
 impl DataEngine {
+    pub fn store(&self) -> &DataStore {
+        self.shared().store()
+    }
+    pub fn shared(&self) -> &Arc<SharedDataEngine> {
+        &self.session.shared
+    }
     pub fn prepare_shared(&mut self, c: &DataRequest) -> Result<Arc<DataView>, DataEngineError> {
         self.prepare(c)?;
         Ok(self.session.resident.as_ref().unwrap().view.clone())

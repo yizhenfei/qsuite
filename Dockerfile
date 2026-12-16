@@ -53,6 +53,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     gnupg \
+    gcc \
+    libc6-dev \
     libgomp1 \
     libstdc++6 \
     python3 \
@@ -73,6 +75,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=lgbm-fetcher /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
 RUN ldconfig
+
+COPY --from=rust-builder /usr/local/rustup /usr/local/rustup
+COPY --from=rust-builder /usr/local/cargo/bin/cargo /usr/local/cargo/bin/rustc /usr/local/cargo/bin/
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH="/usr/local/cargo/bin:${PATH}"
 
 # Frequently updated application layer placed last for fast incremental push/pull
 COPY --from=rust-builder \

@@ -122,6 +122,7 @@ impl Worker {
                 Ok(ComputeResponse::CurationPrepared(out)) => Some(&out.stock_panel_scope),
                 Ok(ComputeResponse::CurationInspected(out)) => Some(&out.meta.panel_scope),
                 Ok(ComputeResponse::SeedEvalPrepared(out)) => Some(&out.panel_scope),
+                Ok(ComputeResponse::BacktestCompleted(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::SeedsEvaluated(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CandidatesEvaluated(out)) => Some(&out.meta.panel_scope),
                 Ok(
