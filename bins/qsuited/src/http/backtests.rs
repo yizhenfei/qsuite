@@ -192,17 +192,17 @@ async fn delete(
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<Value>, ApiError> {
     blocking(move || {
-        let _transition = manager.lock_study_transition();
-        let study = factor_store(&manager).resolve_study(Some(&target))?;
-        if study.status != StudyStatus::Active {
-            return Err(JobsError::Conflict(
-                "课题已结束或已作废，不可删除回测记录".into(),
-            ));
-        }
-        manager
-            .backtest_store()?
-            .delete_run_in_study(study.id, study.current_segment_seq, id)?;
-        Ok(Json(json!({"deleted": true, "id": id})))
+        manager.db_pool().write_tx(|tx| {
+            let study = qsuite_factor_store::FactorStore::resolve_study_in(tx, Some(&target))?;
+            if study.status != StudyStatus::Active {
+                return Err(JobsError::Conflict(
+                    "课题已结束或已作废，不可删除回测记录".into(),
+                ));
+            }
+            BacktestStore::delete_run_in_study_in(tx, study.id, study.current_segment_seq, id)?;
+            Ok::<_, JobsError>(())
+        })?;
+        Ok::<_, JobsError>(Json(json!({"deleted": true, "id": id})))
     })
     .await
 }

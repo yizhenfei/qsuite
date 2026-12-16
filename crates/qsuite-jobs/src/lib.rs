@@ -1,5 +1,9 @@
+mod autoscaler;
+pub use autoscaler::*;
 mod background;
 pub use background::*;
+mod cluster;
+pub use cluster::{ClusterStatusSnapshot, WorkerNodeSnapshot, WorkerState};
 pub mod config;
 mod job_logs;
 pub mod maintenance;
@@ -11,13 +15,13 @@ pub use mining_defaults::MiningDefaults;
 pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};
 pub use manager::{
-    JobManager, LogChunk, ProviderKeyStatus, ServiceStatus, SiteSettings, SiteSettingsValues,
-    UpdateSiteSettingsInput,
+    CombineRunListFilter, JobManager, LogChunk, ProviderKeyStatus, ServiceStatus, SiteSettings,
+    SiteSettingsValues, UpdateSiteSettingsInput,
 };
 pub use store::{
-    CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,
-    JobStatus, JobStatusFilter, LlmModelInput, LlmModelRecord, LlmProviderInput, LlmProviderRecord,
-    MaintenanceEvent, PricingSource, PricingSourceInput, RoundMetrics, Store,
+    CostPolicy, EventPayload, FactorImportDefaults, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField,
+    JobSortOrder, JobStatus, JobStatusFilter, LlmModelInput, LlmModelRecord, LlmProviderInput,
+    LlmProviderRecord, MaintenanceEvent, PricingSource, PricingSourceInput, RoundMetrics, Store,
     SubmitMiningJobRequest, WindowSnapshot,
 };
 

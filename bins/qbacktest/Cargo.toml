@@ -16,7 +16,7 @@ qsuite-eval.workspace = true
 qsuite-factor.workspace = true
 qsuite-factor-store.workspace = true
 qsuite-plugin-loader.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { workspace = true, features = ["sqlite"] }
 qsuite-store.workspace = true
 qsuite-strategy-sdk.workspace = true
 rust_decimal.workspace = true

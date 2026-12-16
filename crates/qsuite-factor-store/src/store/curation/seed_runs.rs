@@ -97,12 +97,10 @@ impl FactorStore {
         &self,
         write: impl FnOnce(&Connection) -> Result<i64>,
     ) -> Result<StudySeedRunRecord> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = write(&tx)?;
-        let run = seed_run_by_id(&tx, id)?;
-        tx.commit()?;
-        Ok(run)
+        self.write_tx(|tx| {
+            let id = write(tx)?;
+            seed_run_by_id(tx, id)
+        })
     }
 
     pub fn create_study_seed_run(
@@ -181,6 +179,21 @@ impl FactorStore {
         )
     }
 
+    pub fn estimate_study_seed_candidates(&self, study_id: i64) -> Result<usize> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        Ok(conn.query_row(
+            "SELECT count(*) FROM factors f
+             LEFT JOIN factor_curations c ON c.factor_id = f.id
+             WHERE f.kind = 'expr'
+               AND NOT EXISTS (SELECT 1 FROM study_factors sf WHERE sf.study_id = ?1 AND sf.factor_id = f.id)
+               AND COALESCE(c.manual_override, '') != 'force_skip'
+               AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict IN ('keep', 'empirical_deadwood'))",
+            [study_id], |r| r.get(0),
+        )?)
+    }
+
     pub fn list_active_study_seed_runs(&self) -> Result<Vec<StudySeedRunRecord>> {
         self.query_seed_runs(
             "SELECT * FROM study_seed_runs WHERE status IN ('queued','running') ORDER BY id",
@@ -235,11 +248,7 @@ impl FactorStore {
     }
 
     pub fn cancel_active_study_seed_runs_for_study(&self, study_id: i64) -> Result<usize> {
-        let mut db = self.open_rw()?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let count = cancel_study_seeds(&tx, study_id)?;
-        tx.commit()?;
-        Ok(count)
+        self.write_tx(|tx| cancel_study_seeds(tx, study_id))
     }
 
     pub fn retry_study_seed_run(&self, run_id: i64) -> Result<StudySeedRunRecord> {

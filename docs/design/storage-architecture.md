@@ -43,7 +43,7 @@
 | `layout` | 定义 `StorageLayout` 标准目录结构、从 `home_dir` 确定性派生各子路径与权限初始化。 |
 | `config` | 统一配置发现与优先级解析（`CLI > 环境变量 > 配置文件`，无隐式默认），供 `qsuited` 与各 CLI 共用。 |
 | `fs` | 崩溃安全的原子文件写入（`atomic_write_bytes` / `atomic_write_file`）、安全目录创建、进程独占文件锁（`InstanceLock`）与磁盘可用空间查询。 |
-| `sqlite` | 统一 SQLite 打开参数与 PRAGMA 基线、命名空间化 `schema_migrations` 迁移引擎、存量旧库基线纳管（Baseline Adoption）、在线热备（`VACUUM INTO`）与自维护原语（`wal_checkpoint` / `optimize` / `quick_check`）。 |
+| `sqlite` | 统一 SQLite 打开参数与 PRAGMA 基线、进程内共享读写连接池 `SqlitePool`（单条 `Mutex<Connection>` 常驻写连接 + 池化只读 WAL 连接）、命名空间化 `schema_migrations` 迁移引擎、存量旧库基线纳管（Baseline Adoption）、在线热备（`VACUUM INTO`）与自维护原语（`wal_checkpoint` / `optimize` / `quick_check`）。 |
 
 ---
 
@@ -215,23 +215,25 @@ disk_warn_free_percent = 15        # 或剩余比例低于 15% 触发告警
 | `temp_store` | `MEMORY` | 排序与临时表优先使用内存，减少磁盘 I/O。 |
 | `cache_size` | `-65536`（64 MiB） | 提升常驻服务热数据命中率。 |
 
-### 5.3 `qsuited` 进程内读写分离连接模型
+### 5.3 `qsuited` 进程内统一共享连接池（`SqlitePool`）与跨命名空间原子事务
 
-针对当前 `qsuite-jobs` 使用单一 `Mutex<Connection>` 在异步路径中直接持锁的问题，改造为 **专用 Writer 线程 + 只读连接池** 模式：
+在无状态分布式 `qworker` 架构下，所有 SQLite 读写全部集中在 `qsuited` 唯一有状态控制面内。`qsuited` 启动时打开全局唯一的 `qsuite_storage::sqlite::SqlitePool` 实例，集中完成 `factor` 与 `jobs` 命名空间迁移，并将同一连接池句柄共享给 `qsuite_jobs::Store`、`FactorStore`（`FactorStore::from_pool`）与 `BacktestStore`（`BacktestStore::from_pool`）：
 
 ```mermaid
 flowchart LR
-    API["Axum HTTP Handlers"] -->|读请求| ReadPool["Read-Only Pool (SQLITE_OPEN_READONLY)"]
-    API -->|写请求| WriteCh["Bounded Write Channel"]
-    Sched["Scheduler / Pricing / Maintenance"] -->|写请求| WriteCh
-    WriteCh --> Writer["Dedicated Writer Thread (IMMEDIATE Tx)"]
+    API["Axum HTTP Handlers"] -->|并发读| ReadPool["Pooled Read-Only Connections (WAL)"]
+    API -->|写事务| Writer["Shared Writer Mutex<Connection> (IMMEDIATE Tx)"]
+    Orch["MineOrchestrator / Research / Scheduler"] -->|并发读| ReadPool
+    Orch -->|写事务| Writer
+    Maint["StorageMaintenanceWorker"] -->|WAL Checkpoint / Optimize| Writer
     ReadPool --> DB[("db/qsuite.db (WAL)")]
     Writer --> DB
-    Sub["Child Process (qfactor mine)"] -->|WAL + busy_timeout| DB
 ```
 
-- **写路径**：由独立专用线程持有唯一可写连接，所有写事务统一使用 `TransactionBehavior::Immediate` 并保持短事务提交，彻底消除进程内写锁竞争且绝不阻塞 `tokio` 异步运行时。
-- **读路径**：维护小型只读连接池（`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`，默认 4 个连接），高频 `GET /api/jobs`、`GET /api/jobs/{id}/metrics` 等查询与后台写入完全并行。
+- **单写连接串行化（零 `SQLITE_BUSY`、零 `'static` 深拷贝）**：全进程所有写操作（任务调度、多波次并发挖掘落库、精选与种子检查点、Web 端元数据变更及后台 WAL 截断）统一经由 `SqlitePool` 内的唯一可写连接在 `TransactionBehavior::Immediate` 下短事务串行提交，持久复用 `prepare_cached` 预编译语句缓存，无需旁路互斥锁或 `'static` 闭包拷贝。
+- **池化只读并发**：维护固定容量的只读连接池（`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`，默认 4 条），高频 Web 轮询与后台落库完全并行互不阻塞。
+- **跨命名空间原子事务**：依托共享 `SqlitePool::write_tx`，跨模块联动（如研究课题单向推进 `advance_study`、课题作废 `update_study` 同步取消在途挖掘任务与种子批跑、后台治理任务绑定精选运行记录）均在同一个 `BEGIN IMMEDIATE ... COMMIT` 事务内原子校验并提交，任一前置校验失败自动整体回滚。
+- **离线 CLI 惰性兼容**：`qfactor` 等离线命令行工具仍可按路径惰性构造 `FactorStore::with_config`，保持“库文件不存在时只读命令不隐式创建空库、`--dry-run` 不触发迁移写盘”的体验。
 
 ### 5.4 命名空间化 Schema 迁移引擎（`schema_migrations`）
 

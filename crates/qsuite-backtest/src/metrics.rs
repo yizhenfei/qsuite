@@ -2,84 +2,14 @@
 
 use std::collections::BTreeMap;
 
+use crate::order::RejectCounters;
 use qsuite_core::TradeDate;
+pub use qsuite_factor_types::backtest::{BacktestMetrics, YearlyMetrics};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
-use serde::{Deserialize, Serialize};
 
 use crate::{DailyEquityRow, FillRecord, RejectStats, SettlementEvent, broker::Broker};
 
 const DAYS_PER_YEAR: f64 = 252.0;
-
-macro_rules! metrics_types {
-    ($($(#[$attr:meta])* $field:ident: $ty:ty),+ $(,)?) => {
-        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-        pub struct BacktestMetrics {
-            $($(#[$attr])* pub $field: $ty,)+
-            pub yearly: Vec<YearlyMetrics>,
-        }
-
-        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-        pub struct YearlyMetrics {
-            pub year: i32,
-            $($(#[$attr])* pub $field: $ty,)+
-        }
-
-        impl YearlyMetrics {
-            fn with_years(self, yearly: Vec<Self>) -> BacktestMetrics {
-                BacktestMetrics { $($field: self.$field,)+ yearly }
-            }
-        }
-    };
-}
-
-metrics_types! {
-    trading_days: usize,
-    #[serde(with = "iso_date")]
-    start_date: TradeDate,
-    #[serde(with = "iso_date")]
-    end_date: TradeDate,
-    #[serde(with = "exact_decimal")]
-    initial_cash: Decimal,
-    #[serde(with = "exact_decimal")]
-    final_equity: Decimal,
-    total_return: Option<f64>,
-    annualized_return: Option<f64>,
-    benchmark_total_return: Option<f64>,
-    benchmark_annualized_return: Option<f64>,
-    excess_return: Option<f64>,
-    annualized_excess_return: Option<f64>,
-    annualized_volatility: Option<f64>,
-    sharpe_ratio: Option<f64>,
-    sortino_ratio: Option<f64>,
-    max_drawdown: f64,
-    #[serde(with = "optional_string")]
-    max_drawdown_peak_date: Option<TradeDate>,
-    #[serde(with = "optional_string")]
-    max_drawdown_trough_date: Option<TradeDate>,
-    #[serde(with = "optional_string")]
-    max_drawdown_recovery_date: Option<TradeDate>,
-    max_drawdown_days: usize,
-    calmar_ratio: Option<f64>,
-    information_ratio: Option<f64>,
-    daily_win_rate: Option<f64>,
-    total_fills: usize,
-    closed_trades: usize,
-    trade_win_rate: Option<f64>,
-    profit_loss_ratio: Option<f64>,
-    avg_daily_turnover: Option<f64>,
-    annualized_turnover: Option<f64>,
-    #[serde(with = "exact_decimal")]
-    total_commission: Decimal,
-    #[serde(with = "exact_decimal")]
-    total_stamp_duty: Decimal,
-    #[serde(default, with = "exact_decimal")]
-    total_dividend_tax: Decimal,
-    #[serde(with = "exact_decimal")]
-    total_transfer_fee: Decimal,
-    #[serde(with = "exact_decimal")]
-    total_slippage_cost: Decimal,
-    reject_stats: RejectStats,
-}
 
 pub(crate) fn calculate(
     rows: &mut [DailyEquityRow],
@@ -460,57 +390,6 @@ fn sample_std_dev(values: &[f64]) -> Option<f64> {
         .sum::<f64>()
         / (values.len() - 1) as f64;
     (variance > 0.0).then(|| variance.sqrt())
-}
-
-macro_rules! string_serde {
-    ($module:ident, $ty:ident) => {
-        pub(crate) mod $module {
-            use super::$ty;
-            use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-            pub fn serialize<S: Serializer>(value: &$ty, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_str(value)
-            }
-
-            pub fn deserialize<'de, D: Deserializer<'de>>(
-                deserializer: D,
-            ) -> Result<$ty, D::Error> {
-                String::deserialize(deserializer)?
-                    .parse()
-                    .map_err(D::Error::custom)
-            }
-        }
-    };
-}
-
-string_serde!(iso_date, TradeDate);
-string_serde!(exact_decimal, Decimal);
-
-pub(crate) mod optional_string {
-    use std::{fmt::Display, str::FromStr};
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
-
-    pub fn serialize<S: Serializer, T: Display>(
-        value: &Option<T>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        value
-            .as_ref()
-            .map(ToString::to_string)
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>, T: FromStr>(
-        deserializer: D,
-    ) -> Result<Option<T>, D::Error>
-    where
-        T::Err: Display,
-    {
-        Option::<String>::deserialize(deserializer)?
-            .map(|value| value.parse().map_err(D::Error::custom))
-            .transpose()
-    }
 }
 
 pub(crate) fn format_percent(value: f64) -> String {

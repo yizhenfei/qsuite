@@ -1,10 +1,11 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use qsuite_core::{RiskStatus, SecurityId, TradeDate};
 use qsuite_data_engine::{DataEngine, DataRequest, DataView};
-use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec};
+use qsuite_eval::{EvalConfig, EvalConfigExt, EvalContext, NeutralizeMode, UniverseSpec};
 use qsuite_factor::{CheckedFactor, FieldSet};
 use qsuite_factor::{FactorSpec, MarketPanel, UniverseMask, check_factor, evaluate_on_panel_from};
 use qsuite_lgbm::{Booster, ImportanceType, LgbmLibrary};
@@ -15,6 +16,13 @@ use crate::{
     FeatureImportanceRow, FeaturePreprocess, FoldModelSnapshot, FoldSummary, LabelMode, WindowMode,
     preprocess,
 };
+
+#[derive(Debug, Clone)]
+pub struct CombineFoldProgress {
+    pub done_folds: usize,
+    pub total_folds: usize,
+    pub fold: FoldSummary,
+}
 
 struct Fold {
     train: Range<usize>,
@@ -210,6 +218,7 @@ fn normalize_importance(rows: &mut [FeatureImportanceRow], fold_count: usize) {
         if total_split > 0.0 {
             row.split_share = row.split / total_split;
         }
+        row.total_folds = fold_count;
         row.gain /= n;
         row.split /= n;
     }
@@ -232,7 +241,65 @@ pub fn run_combine_with_library(
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
 ) -> Result<CombineReport, CombineError> {
+    run_combine_with_hooks(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        None,
+        None,
+    )
+}
+
+pub fn run_combine_with_hooks(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    stop: Option<&AtomicBool>,
+    on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
+) -> Result<CombineReport, CombineError> {
+    run_combine_with_runtime(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        None,
+        || stop.is_some_and(|s| s.load(Ordering::Acquire)),
+        on_fold,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_combine_with_runtime(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool,
+    mut on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
+) -> Result<CombineReport, CombineError> {
+    let check_stop = || {
+        if stopped() {
+            Err(CombineError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_stop()?;
     combine_config.validate()?;
+    let mut params = combine_config.lgbm.clone();
+    if params.num_threads == 0
+        && let Some(threads) = compute_threads
+    {
+        params.num_threads = i32::try_from(threads)
+            .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
+    }
     if inputs.len() < 2 {
         return Err(CombineError::InvalidConfig(
             "at least two input factors are required".into(),
@@ -276,6 +343,7 @@ pub fn run_combine_with_library(
     let mut factors = Vec::with_capacity(inputs.len());
     let mut feature_importance = Vec::with_capacity(inputs.len());
     for (feature, (input, checked)) in inputs.iter().zip(checked).enumerate() {
+        check_stop()?;
         let output = evaluate_on_panel_from(&checked, panel, ctx.mask(), feature_start_idx)?;
         grid.set_feature(feature, &output.values, combine_config.preprocess);
         factors.push(CombineFactorMeta {
@@ -292,6 +360,8 @@ pub fn run_combine_with_library(
             gain_share: 0.0,
             split: 0.0,
             split_share: 0.0,
+            active_folds: 0,
+            total_folds: 0,
         });
     }
 
@@ -308,7 +378,10 @@ pub fn run_combine_with_library(
     let mut folds = Vec::new();
     let mut fold_models = Vec::new();
     let library = LgbmLibrary::load(library_path)?;
-    for (fold_index, fold) in schedule(oos_start..oos_end, combine_config).enumerate() {
+    let scheduled: Vec<_> = schedule(oos_start..oos_end, combine_config).collect();
+    let total_folds = scheduled.len();
+    for (fold_index, fold) in scheduled.into_iter().enumerate() {
+        check_stop()?;
         let (train_x, train_y) =
             grid.dataset(fold.train.clone(), &labels, fold_index, "training")?;
         let valid = fold
@@ -316,14 +389,19 @@ pub fn run_combine_with_library(
             .as_ref()
             .map(|rows| grid.dataset(rows.clone(), &labels, fold_index, "validation"))
             .transpose()?;
-        let (booster, summary) = Booster::train_with_library(
+        let (booster, summary) = Booster::train_with_cancellation(
             &library,
             &train_x,
             &train_y,
             valid.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice())),
             grid.features,
-            &combine_config.lgbm,
-        )?;
+            &params,
+            &stopped,
+        )
+        .map_err(|error| match error {
+            qsuite_lgbm::LgbmError::Cancelled => CombineError::Cancelled,
+            other => other.into(),
+        })?;
         let pred_cells: Vec<_> = grid
             .cells(fold.pred.clone())
             .filter(|&cell| grid.members[cell])
@@ -335,12 +413,14 @@ pub fn run_combine_with_library(
             grid.features,
             summary.best_iteration,
         )?;
+        check_stop()?;
         for (&cell, prediction) in pred_cells.iter().zip(predictions) {
             oos_signal[cell - oos_offset] = prediction;
         }
         let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
         let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
         for ((row, gain), split) in feature_importance.iter_mut().zip(gain).zip(split) {
+            row.active_folds += usize::from(gain > 0.0);
             row.gain += gain;
             row.split += split;
         }
@@ -353,7 +433,7 @@ pub fn run_combine_with_library(
             best_iteration: summary.best_iteration,
             model_str: booster.save_model_to_string(summary.best_iteration)?,
         });
-        folds.push(FoldSummary {
+        let fold_summary = FoldSummary {
             fold_index,
             train_start: dates[fold.train.start],
             train_end: dates[fold.train.end - 1],
@@ -367,10 +447,19 @@ pub fn run_combine_with_library(
             iterations_run: summary.iterations_run,
             best_iteration: summary.best_iteration,
             best_valid_loss: summary.best_valid_loss,
-        });
+        };
+        if let Some(callback) = on_fold.as_mut() {
+            callback(CombineFoldProgress {
+                done_folds: fold_index + 1,
+                total_folds,
+                fold: fold_summary.clone(),
+            });
+        }
+        folds.push(fold_summary);
     }
     normalize_importance(&mut feature_importance, folds.len());
     let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
+    check_stop()?;
     let eval = ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, total_warmup, eval_config)?;
     Ok(CombineReport {
         combo_hash,
@@ -399,6 +488,13 @@ pub fn select_fold_index(folds: &[(TradeDate, TradeDate)], obs_date: TradeDate) 
         .unwrap_or_else(|| started.saturating_sub(1))
 }
 
+fn check_cancelled(stop: &AtomicBool) -> Result<(), CombineError> {
+    if stop.load(Ordering::Acquire) {
+        Err(CombineError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
 type Signals = BTreeMap<TradeDate, Vec<(SecurityId, f64)>>;
 
 #[allow(clippy::too_many_arguments)]
@@ -414,6 +510,35 @@ pub fn predict_combo_signals(
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
 ) -> Result<Signals, CombineError> {
+    predict_combo_signals_cancellable(
+        store,
+        start,
+        end,
+        universe,
+        benchmark,
+        min_list_days,
+        preprocess,
+        factor_specs,
+        fold_models,
+        library_path,
+        &AtomicBool::new(false),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn predict_combo_signals_cancellable(
+    store: &mut DataEngine,
+    start: TradeDate,
+    end: TradeDate,
+    universe: &UniverseSpec,
+    benchmark: Option<SecurityId>,
+    min_list_days: i32,
+    preprocess: FeaturePreprocess,
+    factor_specs: &[FactorSpec],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    stop: &AtomicBool,
+) -> Result<Signals, CombineError> {
+    check_cancelled(stop)?;
     if factor_specs.len() < 2 {
         return Err(CombineError::InvalidConfig(
             "at least two input factors are required".into(),
@@ -443,7 +568,7 @@ pub fn predict_combo_signals(
         fields: FieldSet::from_batch(&checked),
         sim_context: None,
     })?;
-    predict_on_view(view, preprocess, &checked, fold_models, library_path)
+    predict_on_view_cancellable(view, preprocess, &checked, fold_models, library_path, stop)
 }
 pub fn predict_on_view(
     view: &DataView,
@@ -452,6 +577,24 @@ pub fn predict_on_view(
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
 ) -> Result<Signals, CombineError> {
+    predict_on_view_cancellable(
+        view,
+        preprocess,
+        checked,
+        fold_models,
+        library_path,
+        &AtomicBool::new(false),
+    )
+}
+fn predict_on_view_cancellable(
+    view: &DataView,
+    preprocess: FeaturePreprocess,
+    checked: &[CheckedFactor],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    stop: &AtomicBool,
+) -> Result<Signals, CombineError> {
+    check_cancelled(stop)?;
     if checked.len() < 2 || fold_models.is_empty() {
         return Err(CombineError::InvalidConfig(
             "prediction requires two inputs and a fold model".into(),
@@ -472,6 +615,7 @@ pub fn predict_on_view(
 
     let mut grid = FeatureGrid::new(panel, mask, first, checked.len())?;
     for (feature, factor) in checked.iter().enumerate() {
+        check_cancelled(stop)?;
         let output = evaluate_on_panel_from(factor, panel, mask, first)?;
         grid.set_feature(feature, &output.values, preprocess);
     }
@@ -486,6 +630,7 @@ pub fn predict_on_view(
     boosters.resize_with(models.len(), || None);
     let mut signals = BTreeMap::new();
     for (row, &date) in dates.iter().enumerate() {
+        check_cancelled(stop)?;
         let cells: Vec<_> = grid
             .cells(row..row + 1)
             .filter(|&cell| grid.members[cell])
@@ -528,6 +673,29 @@ pub fn compute_factor_signals(
     min_list_days: i32,
     spec: &FactorSpec,
 ) -> Result<Signals, CombineError> {
+    compute_factor_signals_cancellable(
+        store,
+        start,
+        end,
+        universe,
+        benchmark,
+        min_list_days,
+        spec,
+        &AtomicBool::new(false),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn compute_factor_signals_cancellable(
+    store: &mut DataEngine,
+    start: TradeDate,
+    end: TradeDate,
+    universe: &UniverseSpec,
+    benchmark: Option<SecurityId>,
+    min_list_days: i32,
+    spec: &FactorSpec,
+    stop: &AtomicBool,
+) -> Result<Signals, CombineError> {
+    check_cancelled(stop)?;
     let factor = check_factor(spec)?;
     let view = store.prepare(&DataRequest {
         eval_start: start,
@@ -548,12 +716,14 @@ pub fn compute_factor_signals(
         return Ok(dates.iter().map(|&date| (date, Vec::new())).collect());
     }
 
+    check_cancelled(stop)?;
     let output = evaluate_on_panel_from(&factor, panel, mask, first)?;
-    Ok(dates
+    dates
         .iter()
         .zip(output.values.chunks_exact(securities))
         .enumerate()
         .map(|(row, (&date, values))| {
+            check_cancelled(stop)?;
             let daily = panel
                 .securities
                 .iter()
@@ -564,9 +734,9 @@ pub fn compute_factor_signals(
                 })
                 .map(|(_, (security, &score))| (security.security_id, score))
                 .collect();
-            (date, daily)
+            Ok((date, daily))
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -646,7 +816,7 @@ mod tests {
             ..CombineConfig::default()
         };
         assert!(matches!(
-            invalid.validate(),
+            invalid.validate().map_err(CombineError::from),
             Err(CombineError::InvalidConfig(_))
         ));
     }

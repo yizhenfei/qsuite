@@ -208,11 +208,12 @@ impl StorageMaintenanceWorker {
         let path = self.manager.layout().db_path();
         let checkpoint = (|| -> Result<_> {
             fs::metadata(&path)?;
-            let connection = sqlite::open_read_write(&path, &SqliteConfig::from(&self.settings))?;
-            if let Err(error) = sqlite::optimize(&connection) {
-                tracing::warn!(%error, "SQLite optimize failed");
-            }
-            Ok(sqlite::wal_checkpoint_truncate(&connection)?)
+            self.manager.db_pool().with_writer(|connection| {
+                if let Err(error) = sqlite::optimize(connection) {
+                    tracing::warn!(%error, "SQLite optimize failed");
+                }
+                Ok(sqlite::wal_checkpoint_truncate(connection)?)
+            })
         })();
 
         let failure = match checkpoint {
@@ -413,7 +414,8 @@ pub fn backup_now(
     for stage in &stages[1..] {
         let copy = staged_backup(stage);
         fs::copy(&source, &copy)?;
-        File::open(copy)?.sync_all()?;
+        let copied = File::open(&copy)?;
+        qsuite_storage::fs::sync_file_for_path(&copied, &copy)?;
     }
 
     let expired = if replace {
@@ -444,8 +446,8 @@ pub fn backup_now(
             .map_err(|error| error.error)?;
     }
     #[cfg(unix)]
-    for parent in &parents {
-        parent.sync_all()?;
+    for (parent, target) in parents.iter().zip(&targets) {
+        qsuite_storage::fs::sync_file_for_path(parent, backup_parent(target))?;
     }
 
     let timestamp_path = layout.db_dir().join(BACKUP_TIMESTAMP_FILE);
@@ -645,6 +647,6 @@ fn rotate_backups(dir: &Path, expired: Vec<PathBuf>) -> Result<()> {
         }
     }
     #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
+    qsuite_storage::fs::sync_dir_for_path(dir)?;
     Ok(())
 }

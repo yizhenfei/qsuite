@@ -1,27 +1,13 @@
 mod batch;
 pub use batch::{BatchPoolStats, ComputePool, default_compute_threads, evaluate_batch};
+use qsuite_core::TradeDate;
 mod config;
 mod eval_batch;
 mod forward;
 pub use eval_batch::{EvalBatch, ScreenedEvaluation};
 use forward::ForwardReturns;
 mod dedup;
-mod display_serde {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::{fmt::Display, str::FromStr};
-    pub fn serialize<T: Display, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(v)
-    }
-    pub fn deserialize<'de, T: FromStr, D: Deserializer<'de>>(d: D) -> Result<T, D::Error>
-    where
-        T::Err: Display,
-    {
-        String::deserialize(d)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
+pub use qsuite_factor_types::display_serde;
 #[cfg(test)]
 mod fingerprint_tests;
 #[allow(clippy::float_arithmetic)]
@@ -37,11 +23,11 @@ pub use dedup::*;
 pub use metrics::{
     IcPeriodRow, IcSummary, PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
-use qsuite_core::TradeDate;
+
 use qsuite_data_engine::DataEngine;
 pub use qsuite_data_engine::{DataEngineError as EvalError, PrepareStats};
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, ParamValue, check_factor};
-use serde::{Deserialize, Serialize};
+
 use sha2::{Digest, Sha256};
 pub use sim::{ConstraintStats, DailyEvalRow};
 use std::collections::BTreeMap;
@@ -53,48 +39,15 @@ pub use timing::{
 };
 pub use universe::EvalContext;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvalSummaryConfig {
-    #[serde(with = "crate::display_serde")]
-    pub start_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
-    pub end_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
-    pub data_latest_date: TradeDate,
-    pub trading_days: usize,
-    pub warmup_days: usize,
-    pub universe: String,
-    #[serde(default = "default_benchmark_string")]
-    pub benchmark: String,
-    pub min_list_days: i32,
-    pub neutralize: NeutralizeMode,
-    pub exec_price: ExecPriceMode,
-    pub truncation: f64,
-    pub decay: usize,
-    pub booksize: f64,
-    pub ic_horizon: usize,
-    pub quantiles: bool,
-}
-fn default_benchmark_string() -> String {
-    qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
+pub use qsuite_factor_types::eval::{EvalSummaryConfig, FactorEvalReport};
+fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Value>) -> String {
+    config_hash(c, params).expect("serializable eval config")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FactorEvalReport {
-    pub expr_hash: String,
-    pub eval_config_hash: String,
-    pub param_overrides_json: String,
-    pub config: EvalSummaryConfig,
-    pub ic: IcSummary,
-    pub rank_ic: IcSummary,
-    pub portfolio: PortfolioMetrics,
-    pub constraints: ConstraintStats,
-    pub yearly_breakdown: Vec<YearlyMetrics>,
-    pub quantiles: Option<QuantileSummary>,
-    pub daily: Vec<DailyEvalRow>,
-    pub ic_series: Vec<IcPeriodRow>,
-}
-fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Value>) -> String {
+fn config_hash(
+    c: &EvalSummaryConfig,
+    params: &BTreeMap<String, serde_json::Value>,
+) -> Result<String, serde_json::Error> {
     let bytes = serde_json::to_vec(&(
         c.start_date.to_string(),
         c.end_date.to_string(),
@@ -110,10 +63,34 @@ fn fingerprint(c: &EvalSummaryConfig, params: &BTreeMap<String, serde_json::Valu
         c.ic_horizon,
         c.quantiles,
         params,
-    ))
-    .expect("serializable eval config");
-    format!("{:x}", Sha256::digest(bytes))
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
+
+pub fn seed_config_hash(
+    view: &qsuite_data_engine::DataView,
+    c: &EvalConfig,
+) -> Result<String, serde_json::Error> {
+    let summary = EvalSummaryConfig {
+        start_date: view.eval_dates[0],
+        end_date: *view.eval_dates.last().unwrap(),
+        data_latest_date: view.latest,
+        trading_days: view.eval_dates.len(),
+        warmup_days: 0,
+        universe: c.universe.to_string(),
+        benchmark: view.benchmark.to_string(),
+        min_list_days: c.min_list_days,
+        neutralize: c.neutralize.unwrap(),
+        exec_price: c.exec_price,
+        truncation: c.truncation,
+        decay: c.decay,
+        booksize: c.booksize,
+        ic_horizon: c.ic_horizon,
+        quantiles: c.quantiles,
+    };
+    config_hash(&summary, &BTreeMap::new())
+}
+
 pub fn evaluate_factor_report(
     store: &mut DataEngine,
     spec: &FactorSpec,
@@ -128,7 +105,7 @@ pub fn evaluate_factor_report_with_timing(
     config: &EvalConfig,
 ) -> Result<(FactorEvalReport, EvalTiming), EvalError> {
     let started = Instant::now();
-    config.mode()?;
+    config.validate_mode()?;
     let (effective, checked) = prepare_factor(spec, config)?;
     let check_factor_us = dur_us(started.elapsed());
     let (ctx, load) = EvalContext::load_with_timing(
@@ -413,20 +390,18 @@ fn report_params(
     params
 }
 
-fn build_report(
+fn summary_config(
     context: &EvalContext,
-    sample: &universe::Sample<'_>,
-    sim: sim::Simulation,
-    expr_hash: String,
-    warmup_days: usize,
-    params: BTreeMap<String, serde_json::Value>,
     config: &EvalConfig,
-) -> FactorEvalReport {
-    let summary = EvalSummaryConfig {
-        start_date: sample.dates[0],
-        end_date: *sample.dates.last().expect("settlement date"),
+    dates: &[TradeDate],
+    trading_days: usize,
+    warmup_days: usize,
+) -> EvalSummaryConfig {
+    EvalSummaryConfig {
+        start_date: dates[0],
+        end_date: *dates.last().expect("settlement date"),
         data_latest_date: context.latest,
-        trading_days: sim.daily.len(),
+        trading_days,
         warmup_days,
         universe: config.universe.to_string(),
         benchmark: context.benchmark.to_string(),
@@ -438,7 +413,32 @@ fn build_report(
         booksize: config.booksize,
         ic_horizon: config.ic_horizon,
         quantiles: config.quantiles,
-    };
+    }
+}
+
+impl EvalContext<'_> {
+    pub fn base_eval_config_hash(&self, config: &EvalConfig) -> String {
+        let summary = summary_config(
+            self,
+            config,
+            &self.eval_dates,
+            self.obs_dates.len(),
+            self.max_warmup_days,
+        );
+        fingerprint(&summary, &BTreeMap::new())
+    }
+}
+
+fn build_report(
+    context: &EvalContext,
+    sample: &universe::Sample<'_>,
+    sim: sim::Simulation,
+    expr_hash: String,
+    warmup_days: usize,
+    params: BTreeMap<String, serde_json::Value>,
+    config: &EvalConfig,
+) -> FactorEvalReport {
+    let summary = summary_config(context, config, &sample.dates, sim.daily.len(), warmup_days);
     FactorEvalReport {
         expr_hash,
         eval_config_hash: fingerprint(&summary, &params),

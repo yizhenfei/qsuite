@@ -5,6 +5,7 @@ use qsuite_store::StoreError;
 
 #[derive(Debug)]
 pub enum BacktestError {
+    Cancelled,
     Store(StoreError),
     Core(CoreError),
     InvalidConfig(String),
@@ -20,6 +21,7 @@ impl fmt::Display for BacktestError {
             Self::Store(error) => error.fmt(f),
             Self::Core(error) => error.fmt(f),
             Self::InvalidConfig(message) => write!(f, "invalid backtest configuration: {message}"),
+            Self::Cancelled => f.write_str("backtest cancelled"),
             Self::EmptyTradingRange => f.write_str("backtest range contains no trading days"),
             Self::BenchmarkNotFound(id) => write!(f, "benchmark {id} not found"),
             Self::StrategyError(message) => write!(f, "strategy error: {message}"),

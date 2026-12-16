@@ -5,13 +5,32 @@ use std::path::PathBuf;
 
 pub const DEFAULT_USD_TO_CNY: Decimal = Decimal::from_parts(668, 0, 0, false, 2);
 
+pub struct WaveContext<'a> {
+    pub job: &'a crate::Job,
+    pub protocol: &'a str,
+    pub endpoint: &'a str,
+    pub api_key: &'a str,
+    pub model: &'a str,
+    pub supports_temperature: bool,
+    pub supports_json_object: bool,
+    pub progress: &'a dyn Fn(serde_json::Value),
+    pub log: &'a dyn Fn(String),
+    pub stop: &'a std::sync::atomic::AtomicBool,
+    pub drain: &'a std::sync::atomic::AtomicBool,
+}
+pub type WaveHook = std::sync::Arc<dyn Fn(WaveContext<'_>) -> i32 + Send + Sync>;
 #[derive(Clone)]
 pub struct JobsConfig {
     pub layout: StorageLayout,
     pub storage: StorageSettings,
+    pub wave_hook: Option<WaveHook>,
+    pub autoscaler: qsuite_storage::config::AutoscalerConfig,
+    pub worker_server: Option<qsuite_storage::config::WorkerServerConfig>,
+    pub worker: qsuite_storage::config::WorkerConfig,
     pub qworker_bin: PathBuf,
     pub qbacktest_bin: PathBuf,
     pub cargo_bin: PathBuf,
+    pub lightgbm_library_path: Option<PathBuf>,
     pub max_concurrent_jobs: usize,
     pub cancel_grace_secs: u64,
     pub shutdown_grace_secs: u64,
@@ -55,6 +74,11 @@ impl JobsConfig {
             qworker_bin: sibling_binary("qworker"),
             qbacktest_bin: sibling_binary("qbacktest"),
             cargo_bin: cargo_binary(),
+            lightgbm_library_path: None,
+            wave_hook: None,
+            autoscaler: Default::default(),
+            worker_server: None,
+            worker: Default::default(),
             max_concurrent_jobs: 5,
             cancel_grace_secs: 15,
             shutdown_grace_secs: 300,

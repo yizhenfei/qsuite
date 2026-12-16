@@ -26,10 +26,11 @@
 
 | 路径 | 类型 | 依赖的内部包 | `unsafe_code` 策略 | 职责说明 |
 | --- | --- | --- | --- | --- |
-| `crates/qsuite-pricing` | Library | `qsuite-llm` | `forbid` | 分时段（忙时/闲时）模型定价模型、全十进制精确费用计算、报价网页抓取与正文清洗、调用 LLM 解析结构化价目表、时段完整性校验与规范化 Diff 比对。 |
-| `crates/qsuite-jobs` | Library | `qsuite-pricing` | `forbid` | 持续挖掘任务领域模型、SQLite 持久化、时间窗口边际成本熔断器、子进程波次接力与退避重试、维护事件存储与审批流、增量日志读写与崩溃恢复。 |
-| `bins/qsuited` | Binary | `qsuite-jobs`, `qsuite-pricing` | `forbid` | `qsuited.toml` 与 CLI 配置解析、基于 `tokio` + `axum` 的 HTTP JSON API、静态前端资源托管与优雅退出。 |
-| `web/` | Frontend | 无（独立 Vite 工程） | — | React + TypeScript + Vite 控制台（任务看板、维护任务/事件、模型报价配置），构建产物至 `web/dist/` 由 `qsuited` 直接托管。 |
+| `crates/qsuite-llm-client` | Library | 无（零内部领域依赖） | `forbid` | 通用大模型调用客户端层（OpenAI 兼容 HTTP 接口与 Codex CLI 子进程封装、Token 用量统计、`LlmConfig` 参数校验），不耦合任何行情或因子评测逻辑。 |
+| `crates/qsuite-pricing` | Library | `qsuite-llm-client` | `forbid` | 分时段（忙时/闲时）模型定价模型、全十进制精确费用计算、报价网页抓取与正文清洗、调用 LLM 解析结构化价目表、时段完整性校验与规范化 Diff 比对。 |
+| `crates/qsuite-jobs` | Library | `qsuite-core`, `qsuite-storage`, `qsuite-store`, `qsuite-factor-types`, `qsuite-factor-store`, `qsuite-worker-proto`, `qsuite-research`, `qsuite-mining`, `qsuite-llm-client`, `qsuite-pricing` | `forbid` | 持续挖掘与后台任务领域模型、SQLite 持久化、时间窗口边际成本熔断器、`WorkerCluster` 分布式无状态算力调度与内网 WS/CAS 服务端、维护事件审批流与增量日志管理（彻底剥离 `qsuite-combine`、`qsuite-lgbm`、`qsuite-backtest`、`qsuite-strategy-sdk`）。 |
+| `bins/qsuited` | Binary | `qsuite-jobs`, `qsuite-pricing`, `qsuite-factor-store`, `qsuite-backtest-store`, `qsuite-storage`, `qsuite-store` | `forbid` | `qsuited.toml` 与 CLI 配置解析、基于 `tokio` + `axum` 的 HTTP JSON API、静态前端资源托管与优雅退出。 |
+| `web/` | Frontend | 无（独立 Vite 工程） | — | React + TypeScript + Vite 控制台（任务看板、算力节点状态、维护任务/事件、模型报价配置），构建产物至 `web/dist/` 由 `qsuited` 直接托管。 |
 
 ## 3. 持续因子挖掘与时间窗口边际成本熔断
 

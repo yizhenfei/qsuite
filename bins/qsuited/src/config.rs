@@ -37,6 +37,10 @@ impl Config {
         let layout = config::resolve_layout(location, file.paths)?;
         let mut jobs = JobsConfig::new(layout);
         jobs.storage = file.storage;
+        jobs.lightgbm_library_path = file.lightgbm.library_path;
+        jobs.autoscaler = file.autoscaler;
+        jobs.worker_server = file.worker_server;
+        jobs.worker = file.worker;
         jobs.qworker_bin = file.binaries.qworker.unwrap_or(jobs.qworker_bin);
         jobs.qbacktest_bin = file.binaries.qbacktest.unwrap_or(jobs.qbacktest_bin);
         jobs.cargo_bin = file.binaries.cargo.unwrap_or(jobs.cargo_bin);
@@ -142,6 +146,8 @@ mod tests {
             "[paths]\ndata_root = 'data'",
             "[paths]\ndb_path = 'db'",
             "[binaries]\nunknown = true",
+            "[autoscaler]\nunknown = true",
+            "[autoscaler.aliyun]\nunknown = true",
             "[worker]\nunknown = true",
             "[llm]\nendpoint = 'https://mining.example.test/v1'",
             "[llm]\nmodel = 'mining'",

@@ -6,10 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde.workspace = true
+qsuite-factor-types.workspace = true
 qsuite-core.workspace = true
 qsuite-factor.workspace = true
 qsuite-data-engine.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 

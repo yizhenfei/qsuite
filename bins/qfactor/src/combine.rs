@@ -2,27 +2,23 @@ use super::{EvalOptions, Failure, report};
 use clap::Args;
 use qsuite_combine::{
     CombineConfig, CombineError, CombineInputFactor, FeatureImportanceRow, FeaturePreprocess,
-    FoldModelSnapshot, LabelMode, StoredModelArtifact, WindowMode, predict_on_view,
-    run_combine_with_library,
+    LabelMode, WindowMode, run_combine_with_library,
 };
 use qsuite_data_engine::DataEngine;
 use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport};
 use qsuite_factor::FactorSpec;
-use qsuite_factor::{FieldSet, check_factor};
+use qsuite_factor::FieldSet;
 use qsuite_factor_store::{
     CreateLgbmFactorInput, FactorKind, FactorRecord, FactorStatus, FactorStore, FactorStoreError,
     LgbmFactorSpec, LgbmInputFactorSnapshot, ListFactorsQuery, PhaseKind, validate_factor_name,
 };
 use qsuite_lgbm::{LgbmError, Objective, TrainParams};
-use qsuite_storage::{
-    StorageLayout,
-    fs::{atomic_write_bytes, ensure_dir},
-};
+use qsuite_research::{FactorResearchExt, evaluate_archived_lgbm_factor};
+use qsuite_storage::StorageLayout;
 use report::Align::{Left, Right};
-use sha2::{Digest, Sha256};
+
 use std::{
-    collections::{HashMap, HashSet},
-    fs::{self, File},
+    collections::HashSet,
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -174,7 +170,9 @@ pub(super) fn execute(
         args.status = Some(FactorStatus::Accepted);
     }
     let config = args.config();
-    config.validate()?;
+    config
+        .validate()
+        .map_err(qsuite_combine::CombineError::from)?;
     let factors = if args.targets.is_empty() {
         store
             .list_factors(&ListFactorsQuery {
@@ -242,66 +240,20 @@ pub(super) fn execute(
                 expr_toml: factor.expr_toml.clone(),
             })
             .collect();
-        let prefix = &result.combo_hash[..16];
-        let models_dir = layout.models_artifacts_dir();
-        let combo_dir = models_dir.join(prefix);
-        let storage_error = |error: qsuite_storage::StorageError| Failure(2, error.to_string());
-        ensure_dir(&combo_dir, 0o750).map_err(storage_error)?;
-        let archive_lock = File::open(&combo_dir)?;
-        archive_lock.lock()?;
-        let mut written = Vec::new();
-        let model_artifacts = result
-            .fold_models
-            .iter()
-            .map(|model| {
-                let model_path = format!("{prefix}/fold_{}.txt", model.fold_index);
-                let path = models_dir.join(&model_path);
-                let bytes = model.model_str.as_bytes();
-                match fs::read(&path) {
-                    Ok(existing) if existing == bytes => {}
-                    Ok(_) => {
-                        return Err(Failure(
-                            2,
-                            format!("model archive differs at {}", path.display()),
-                        ));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        atomic_write_bytes(&path, bytes).map_err(storage_error)?;
-                        written.push(path);
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-                Ok(StoredModelArtifact {
-                    fold_index: model.fold_index,
-                    pred_start: model.pred_start,
-                    pred_end: model.pred_end,
-                    best_iteration: model.best_iteration,
-                    model_path,
-                    sha256: format!("{:x}", Sha256::digest(bytes)),
-                })
-            })
-            .collect::<Result<Vec<_>, Failure>>();
-        let saved = model_artifacts.and_then(|model_artifacts| {
-            Ok(store.create_lgbm_factor_in_study(
-                study_id.unwrap(),
-                CreateLgbmFactorInput {
-                    name: args.name.as_deref(),
-                    description: args.desc.as_deref(),
-                    parent_ids: &parent_ids,
-                    train_min_list_days: scope.config.min_list_days,
-                    input_factors: &input_factors,
-                    model_artifacts: &model_artifacts,
-                    report: &result,
-                },
-            )?)
-        });
-        if saved.is_err() {
-            for path in written {
-                let _ = fs::remove_file(path);
-            }
-        }
-        drop(archive_lock);
-        let (saved, _) = saved?;
+        let (saved, _) = store.archive_lgbm_factor_in_study(
+            study_id.unwrap(),
+            &layout.models_artifacts_dir(),
+            CreateLgbmFactorInput {
+                base_factor_id: None,
+                name: args.name.as_deref(),
+                description: args.desc.as_deref(),
+                parent_ids: &parent_ids,
+                train_min_list_days: scope.config.min_list_days,
+                input_factors: &input_factors,
+                model_artifacts: &[],
+                report: &result,
+            },
+        )?;
         report::record(out, &saved)?;
     }
     if let Some(path) = args.json {
@@ -419,85 +371,23 @@ pub(super) fn evaluate(
     factor: &FactorRecord,
     spec: &LgbmFactorSpec,
 ) -> Result<FactorEvalReport, Failure> {
-    let models_dir = layout.models_artifacts_dir();
-    let models = spec
-        .model_artifacts
-        .iter()
-        .map(|artifact| {
-            let relative = Path::new(&artifact.model_path);
-            if relative.as_os_str().is_empty()
-                || relative
-                    .components()
-                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err(Failure(
-                    2,
-                    format!("invalid model artifact path: {}", relative.display()),
-                ));
-            }
-            let path = models_dir.join(relative);
-            let bytes = fs::read(&path).map_err(|error| {
-                Failure(2, format!("cannot read model {}: {error}", path.display()))
-            })?;
-            if format!("{:x}", Sha256::digest(&bytes)) != artifact.sha256 {
-                return Err(Failure(
-                    2,
-                    format!("SHA-256 mismatch for model {}", path.display()),
-                ));
-            }
-            let model_str = String::from_utf8(bytes).map_err(|error| {
-                Failure(2, format!("invalid model text {}: {error}", path.display()))
-            })?;
-            Ok(FoldModelSnapshot {
-                fold_index: artifact.fold_index,
-                pred_start: artifact.pred_start,
-                pred_end: artifact.pred_end,
-                best_iteration: artifact.best_iteration,
-                model_str,
-            })
-        })
-        .collect::<Result<Vec<_>, Failure>>()?;
-    let checked = inputs(spec)?;
-    let dates = context.obs_dates();
-    let signals = predict_on_view(
-        context.0,
-        spec.combine_config.preprocess,
-        &checked,
-        &models,
+    evaluate_archived_lgbm_factor(
+        spec,
+        &layout.models_artifacts_dir(),
         library_path,
-    )?;
-    let securities = &context.panel().securities;
-    let columns: HashMap<_, _> = securities
-        .iter()
-        .enumerate()
-        .map(|(column, security)| (security.security_id, column))
-        .collect();
-    let mut values = vec![f64::NAN; dates.len() * securities.len()];
-    for (row, date) in dates.iter().enumerate() {
-        if let Some(daily) = signals.get(date) {
-            for (security, value) in daily {
-                if let Some(&column) = columns.get(security) {
-                    values[row * securities.len() + column] = *value;
-                }
-            }
-        }
-    }
-    Ok(context.evaluate_signal_matrix(&values, &factor.expr_hash, warmup_days(spec), config)?)
+        context,
+        config,
+        factor,
+    )
+    .map_err(|error| match error {
+        FactorStoreError::Storage(message) => Failure(2, message),
+        other => other.into(),
+    })
 }
 
 pub(super) fn warmup_days(spec: &LgbmFactorSpec) -> usize {
-    spec.input_factors
-        .iter()
-        .map(|factor| factor.warmup_days)
-        .max()
-        .unwrap_or(0)
-}
-fn inputs(spec: &LgbmFactorSpec) -> Result<Vec<qsuite_factor::CheckedFactor>, Failure> {
-    spec.input_factors
-        .iter()
-        .map(|s| Ok(check_factor(&FactorSpec::parse_toml(&s.expr_toml)?)?))
-        .collect()
+    spec.warmup_days()
 }
 pub(super) fn fields(spec: &LgbmFactorSpec) -> Result<FieldSet, Failure> {
-    Ok(FieldSet::from_batch(&inputs(spec)?))
+    Ok(FieldSet::from_batch(&spec.checked_inputs()?))
 }

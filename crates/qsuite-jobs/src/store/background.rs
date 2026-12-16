@@ -59,17 +59,33 @@ fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
 }
 
 impl Store {
+    pub(crate) fn has_running_curation(&self) -> Result<bool> {
+        Ok(self
+            .pool
+            .read()
+            .prepare("SELECT 1 FROM factor_curation_runs WHERE status='running'")?
+            .exists([])?)
+    }
+
+    pub(crate) fn list_active_background_tasks(&self) -> Result<Vec<BackgroundTask>> {
+        many(
+            &self.pool.read(),
+            "SELECT * FROM background_tasks WHERE status IN ('queued','running') ORDER BY id",
+            [],
+            task_row,
+        )
+    }
+
     pub(crate) fn active_background_tasks(&self) -> Result<u64> {
-        Ok(self.read().query_row(
-            "SELECT (SELECT count(*) FROM background_tasks WHERE status IN ('queued','running'))
-                  + (SELECT count(*) FROM backtest_tasks WHERE status IN ('queued','running'))",
+        Ok(self.pool.read().query_row(
+            "SELECT count(*) FROM background_tasks WHERE status IN ('queued','running')",
             [],
             |r| r.get(0),
         )?)
     }
 
     pub(crate) fn background_checkpoint(&self, id: i64) -> Result<Checkpoint> {
-        Ok(self.read().query_row(
+        Ok(self.pool.read().query_row(
             "SELECT checkpoint_json FROM background_tasks WHERE id=?",
             [id],
             |row| json_field(row, "checkpoint_json"),
@@ -77,7 +93,7 @@ impl Store {
     }
 
     pub(crate) fn get_background_task(&self, id: i64) -> Result<BackgroundTask> {
-        get(&self.read(), id)
+        get(&self.pool.read(), id)
     }
 
     pub(crate) fn list_background_tasks(
@@ -87,7 +103,7 @@ impl Store {
         limit: u32,
         offset: u64,
     ) -> Result<BackgroundTaskPage> {
-        let reader = self.read();
+        let reader = self.pool.read();
         let tx = reader.unchecked_transaction()?;
         let kind = kind.map(|k| k.to_string());
         let status = filter.map(|f| f.to_string());
@@ -135,7 +151,7 @@ impl Store {
     }
 
     pub(crate) fn start_direct_curation(&self, mode: CurationRunMode) -> Result<CurationRunRecord> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             require_available(tx, false)?;
             Ok(FactorStore::start_curation_run_in(tx, mode)?)
         })
@@ -146,7 +162,7 @@ impl Store {
         options: CurationParams,
         total: usize,
     ) -> Result<BackgroundTask> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             require_available(tx, true)?;
             let title = match options.mode {
                 CurationRunMode::FullRebuild => "因子库全量重刷",
@@ -166,7 +182,7 @@ impl Store {
         next: BackgroundTaskStatus,
     ) -> Result<BackgroundTask> {
         use BackgroundTaskStatus::*;
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let current = get(tx, id)?;
             let stage = match (current.status, next) {
                 (Queued, Paused) => "已暂停",
@@ -185,18 +201,18 @@ impl Store {
     }
 
     pub fn recover_running_background_tasks(&self) -> Result<usize> {
-        self.write(|tx| Ok(tx.execute("UPDATE background_tasks SET status='queued', stage='服务重启待自动续跑',updated_at=? WHERE status='running'", [now()])?))
+        self.pool.write_tx(|tx| Ok(tx.execute("UPDATE background_tasks SET status='queued', stage='服务重启待自动续跑',updated_at=? WHERE status='running'", [now()])?))
     }
 
     pub(crate) fn claim_background_task(&self) -> Result<Option<(BackgroundTask, Checkpoint)>> {
-        self.write(|tx| Ok(tx.query_row("UPDATE background_tasks SET status='running',started_at=coalesce(started_at,?1),
+        self.pool.write_tx(|tx| Ok(tx.query_row("UPDATE background_tasks SET status='running',started_at=coalesce(started_at,?1),
             stage='准备锚定行情面板',updated_at=?1,error_message=NULL
             WHERE id=(SELECT id FROM background_tasks WHERE status='queued' ORDER BY id LIMIT 1) RETURNING *",
             [now()], |r| Ok((task_row(r)?, json_field(r,"checkpoint_json")?))).optional()?))
     }
 
     pub(crate) fn reset_background_curation(&self, id: i64) -> Result<()> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             FactorStore::reset_curation_in(tx)?;
             let initialized = Checkpoint { initialized:true, wave:None };
             if tx.execute("UPDATE background_tasks SET checkpoint_json=?,updated_at=? WHERE id=? AND status='running'",
@@ -208,7 +224,7 @@ impl Store {
     }
 
     pub(crate) fn start_background_wave(&self, task: BackgroundTask) -> Result<i64> {
-        self.write(move |tx| {
+        self.pool.write_tx(move |tx| {
             let run = FactorStore::start_curation_run_in(tx, CurationRunMode::Incremental)?;
             let checkpoint = Checkpoint {
                 initialized: true,
@@ -229,7 +245,8 @@ impl Store {
         task: BackgroundTask,
         checkpoint: Option<Checkpoint>,
     ) -> Result<()> {
-        self.write(move |tx| save_task(tx, task, checkpoint))
+        self.pool
+            .write_tx(move |tx| save_task(tx, task, checkpoint))
     }
 }
 

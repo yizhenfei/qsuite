@@ -31,23 +31,6 @@ use std::{
 use timing::dur_us;
 pub use timing::{ContextLoadTiming, PanelLoadTimingSummary};
 
-mod display_serde {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use std::{fmt::Display, str::FromStr};
-    pub fn serialize<T: Display, S: Serializer>(v: &T, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(v)
-    }
-
-    pub fn deserialize<'de, T: FromStr, D: Deserializer<'de>>(d: D) -> Result<T, D::Error>
-    where
-        T::Err: Display,
-    {
-        String::deserialize(d)?
-            .parse()
-            .map_err(serde::de::Error::custom)
-    }
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Restrictions(u8);
 
@@ -211,6 +194,12 @@ impl From<JobDataSession> for DataEngine {
     }
 }
 impl DataEngine {
+    pub fn store(&self) -> &DataStore {
+        self.shared().store()
+    }
+    pub fn shared(&self) -> &Arc<SharedDataEngine> {
+        &self.session.shared
+    }
     pub fn prepare_shared(&mut self, c: &DataRequest) -> Result<Arc<DataView>, DataEngineError> {
         self.prepare(c)?;
         Ok(self.session.resident.as_ref().unwrap().view.clone())

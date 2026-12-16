@@ -2,6 +2,7 @@ pub mod config;
 pub mod error;
 pub mod fs;
 pub mod layout;
+#[cfg(feature = "sqlite")]
 pub mod sqlite;
 
 pub use config::{LightgbmConfig, PathsConfig, StorageSettings, TushareConfig};

@@ -1,4 +1,4 @@
-pub const CURRENT_DB_VERSION: i32 = 11;
+pub const CURRENT_DB_VERSION: i32 = 12;
 
 mod error;
 #[macro_use]
@@ -7,7 +7,7 @@ mod store;
 
 pub use error::FactorStoreError;
 pub use store::mining::*;
-pub use store::{FACTOR_MIGRATIONS, FactorStore, migrate_factor_schema};
+pub use store::{FACTOR_MIGRATIONS, FactorStore, curation, migrate_factor_schema};
 pub use types::*;
 
 #[cfg(test)]

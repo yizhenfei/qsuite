@@ -1,0 +1,37 @@
+[package]
+name = "qsuite-worker-proto"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+backtest = ["dep:qsuite-backtest", "dep:qsuite-plugin-loader", "dep:qsuite-strategy-sdk", "dep:qsuite-combine", "dep:tempfile"]
+
+[dependencies]
+qsuite-backtest = { workspace = true, optional = true }
+qsuite-plugin-loader = { workspace = true, optional = true }
+qsuite-strategy-sdk = { workspace = true, optional = true }
+qsuite-combine = { workspace = true, optional = true }
+rust_decimal.workspace = true
+tempfile = { workspace = true, optional = true }
+qsuite-factor-types.workspace = true
+qsuite-core.workspace = true
+qsuite-data-engine.workspace = true
+qsuite-factor.workspace = true
+qsuite-eval.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+toml = { workspace = true, features = ["display"] }
+sha2.workspace = true
+base64.workspace = true
+subtle.workspace = true
+zstd.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+qsuite-store.workspace = true
+
+[lints]
+workspace = true

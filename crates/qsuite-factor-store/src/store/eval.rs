@@ -1,5 +1,5 @@
 use super::*;
-use qsuite_eval::FactorEvalReport;
+use qsuite_factor_types::eval::FactorEvalReport;
 
 // Keep each archive column beside its report value. The same column list drives
 // both the insert and the update, so refreshing a report replaces every field.
@@ -58,54 +58,55 @@ impl FactorStore {
         target: &str,
         report: &FactorEvalReport,
     ) -> Result<(FactorRecord, i64)> {
-        let mut conn = self.existing_rw(target)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let study = load_study(&tx, Some(study_id))?;
-        let start = report.config.start_date.to_string();
-        let end = report.config.end_date.to_string();
-        let seq = segment_seq.unwrap_or_else(|| {
-            study
-                .segments
-                .iter()
-                .find(|s| {
-                    s.seq <= study.current_segment_seq
-                        && s.start_date <= start
-                        && s.end_date.as_ref().is_none_or(|max| &end <= max)
-                })
-                .map_or(study.current_segment_seq, |s| s.seq)
-        });
-        check_end(&study, seq, &end)?;
-        let id = resolve(&tx, target)?;
-        let factor = match record(&tx, study_id, id) {
-            Ok(f) => f,
-            Err(FactorStoreError::NotFound(_)) => {
-                let (kind, source): (String, String) =
-                    tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?;
-                let kind = parse_stored(kind)?;
-                require_phase(&study, production_phase(kind))?;
-                let origin = match kind {
-                    FactorKind::Lgbm => {
-                        check_end(
-                            &study,
-                            study.current_segment_seq,
-                            &lgbm::load_spec(&tx, id)?.train_end_date,
-                        )?;
-                        StudyFactorOrigin::Combined
-                    }
-                    FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
-                    FactorKind::Expr => StudyFactorOrigin::Manual,
-                };
-                attach(&tx, study_id, id, origin)?;
-                record(&tx, study_id, id)?
-            }
-            Err(e) => return Err(e),
-        };
-        let eval_id = archive_eval(&tx, &study, seq, &factor, report)?;
-        let factor = record(&tx, study_id, id)?;
-        tx.commit()?;
-        Ok((factor, eval_id))
+        self.require_database(target)?;
+        self.write_tx(|tx| {
+            let study = load_study(tx, Some(study_id))?;
+            let start = report.config.start_date.to_string();
+            let end = report.config.end_date.to_string();
+            let seq = segment_seq.unwrap_or_else(|| {
+                study
+                    .segments
+                    .iter()
+                    .find(|s| {
+                        s.seq <= study.current_segment_seq
+                            && s.start_date <= start
+                            && s.end_date.as_ref().is_none_or(|max| &end <= max)
+                    })
+                    .map_or(study.current_segment_seq, |s| s.seq)
+            });
+            check_end(&study, seq, &end)?;
+            let id = resolve(tx, target)?;
+            let factor = match record(tx, study_id, id) {
+                Ok(f) => f,
+                Err(FactorStoreError::NotFound(_)) => {
+                    let (kind, source): (String, String) =
+                        tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                    let kind = parse_stored(kind)?;
+                    require_phase(&study, production_phase(kind))?;
+                    let origin = match kind {
+                        FactorKind::Lgbm => {
+                            check_end(
+                                &study,
+                                study.current_segment_seq,
+                                &lgbm::load_spec(tx, id)?.train_end_date,
+                            )?;
+                            StudyFactorOrigin::Combined
+                        }
+                        FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
+                        FactorKind::Expr => StudyFactorOrigin::Manual,
+                    };
+                    attach(tx, study_id, id, origin)?;
+                    record(tx, study_id, id)?
+                }
+                Err(e) => return Err(e),
+            };
+            let eval_id = archive_eval(tx, &study, seq, &factor, report)?;
+            let factor = record(tx, study_id, id)?;
+
+            Ok((factor, eval_id))
+        })
     }
     pub fn list_factors(&self, query: &ListFactorsQuery) -> Result<Vec<FactorListItem>> {
         Ok(self.read_factor_page(query, false)?.items)
@@ -218,7 +219,7 @@ impl FactorStore {
                     |row| row.get(0),
                 )?
                 .collect::<rusqlite::Result<_>>()?;
-            page.status_counts = status_counts(&tx, study.id)?;
+            page.status_counts = status_counts(&tx, study.id, query.kind)?;
         }
         Ok(page)
     }
@@ -316,7 +317,7 @@ impl FactorStore {
     }
 }
 
-fn check_seq(study: &StudyRecord, seq: i32) -> Result<()> {
+pub(super) fn check_seq(study: &StudyRecord, seq: i32) -> Result<()> {
     if !(1..=study.current_segment_seq).contains(&seq) {
         return Err(FactorStoreError::StudyBoundaryViolation(format!(
             "segment {seq} is locked (current_segment_seq = {})",
@@ -368,15 +369,19 @@ pub(super) fn like_pattern(keyword: &str) -> Option<String> {
     Some(pattern)
 }
 
-fn status_counts(conn: &Connection, study_id: i64) -> Result<FactorStatusCounts> {
+fn status_counts(
+    conn: &Connection,
+    study_id: i64,
+    kind: Option<FactorKind>,
+) -> Result<FactorStatusCounts> {
     let mut counts = FactorStatusCounts::default();
     let mut stmt = conn.prepare(
-        "SELECT status, count(*)
-             FROM study_factors
-             WHERE study_id=?
-             GROUP BY status",
+        "SELECT sf.status, count(*)
+             FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+             WHERE sf.study_id=?1 AND (?2 IS NULL OR f.kind=?2)
+             GROUP BY sf.status",
     )?;
-    let mut rows = stmt.query([study_id])?;
+    let mut rows = stmt.query(params![study_id, kind.map(|k| k.to_string())])?;
     while let Some(row) = rows.next()? {
         let count = row.get::<_, usize>(1)?;
         match parse_stored(row.get(0)?)? {

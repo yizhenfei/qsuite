@@ -4,7 +4,7 @@ use crate::{
     types::{json_column, text_column},
     workbench::*,
 };
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -211,43 +211,45 @@ impl BacktestStore {
             &input.factor_slots,
             &input.param_specs,
         )?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let sql = "INSERT INTO strategies (
+        self.pool.write_tx(|tx| {
+            let sql = "INSERT INTO strategies (
                 name, description, source_code, factor_slots_json, param_specs_json,
                 created_at, updated_at
              )
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)
              ON CONFLICT(name) DO NOTHING";
-        if tx.execute(
-            sql,
-            params![
-                name,
-                input.description,
-                input.source_code,
-                serde_json::to_string(&input.factor_slots)?,
-                serde_json::to_string(&input.param_specs)?,
-                now()
-            ],
-        )? == 0
-        {
-            return Err(Error::DuplicateName(name.into()));
-        }
-        let result = detail(&tx, tx.last_insert_rowid())?;
-        tx.commit()?;
-        Ok(result)
+            if tx.execute(
+                sql,
+                params![
+                    name,
+                    input.description,
+                    input.source_code,
+                    serde_json::to_string(&input.factor_slots)?,
+                    serde_json::to_string(&input.param_specs)?,
+                    now()
+                ],
+            )? == 0
+            {
+                return Err(Error::DuplicateName(name.into()));
+            }
+            detail(tx, tx.last_insert_rowid())
+        })
     }
 
     pub fn get_strategy_detail(&self, target: &str) -> Result<StrategyDetail> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
         detail(&tx, strategy_id(&tx, target)?)
     }
 
     pub fn get_strategy_build(&self, target: &str, build_id: i64) -> Result<StrategyBuildRecord> {
-        build(&self.conn, strategy_id(&self.conn, target)?, build_id)
+        let conn = self.pool.read();
+        build(&conn, strategy_id(&conn, target)?, build_id)
     }
 
     pub fn list_strategies(&self, q: &ListStrategiesQuery) -> Result<StrategyPage> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
         let filter =
             "WHERE (instr(lower(name),lower(?1))>0 OR instr(lower(description),lower(?1))>0)";
         let search = q.query.as_deref().unwrap_or_default().trim();
@@ -287,68 +289,70 @@ impl BacktestStore {
         target: &str,
         input: &UpdateStrategyInput,
     ) -> Result<StrategyDetail> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let id = strategy_id(&tx, target)?;
-        let old = detail(&tx, id)?.strategy;
-        let name = input.name.as_deref().unwrap_or(&old.name).trim();
-        let description = input.description.as_ref().unwrap_or(&old.description);
-        let source = input.source_code.as_ref().unwrap_or(&old.source_code);
-        let slots = input.factor_slots.as_ref().unwrap_or(&old.factor_slots);
-        let specs = input.param_specs.as_ref().unwrap_or(&old.param_specs);
-        validate(name, source, slots, specs)?;
-        let sql = "UPDATE OR IGNORE strategies
-             SET name=?, description=?, source_code=?, factor_slots_json=?, param_specs_json=?, updated_at=?
-             WHERE id=?";
-        if tx.execute(
-            sql,
-            params![
-                name,
-                description,
-                source,
-                serde_json::to_string(slots)?,
-                serde_json::to_string(specs)?,
-                now(),
-                id
-            ],
-        )? == 0
-        {
-            return Err(Error::DuplicateName(name.into()));
-        }
-        let result = detail(&tx, id)?;
-        tx.commit()?;
-        Ok(result)
+        self.pool.write_tx(|tx| {
+            let id = strategy_id(tx, target)?;
+            let old = detail(tx, id)?.strategy;
+            let name = input.name.as_deref().unwrap_or(&old.name).trim();
+            let description = input.description.as_ref().unwrap_or(&old.description);
+            let source = input.source_code.as_ref().unwrap_or(&old.source_code);
+            let slots = input.factor_slots.as_ref().unwrap_or(&old.factor_slots);
+            let specs = input.param_specs.as_ref().unwrap_or(&old.param_specs);
+            validate(name, source, slots, specs)?;
+            let sql = "UPDATE OR IGNORE strategies
+                 SET name=?, description=?, source_code=?, factor_slots_json=?, param_specs_json=?, updated_at=?
+                 WHERE id=?";
+            if tx.execute(
+                sql,
+                params![
+                    name,
+                    description,
+                    source,
+                    serde_json::to_string(slots)?,
+                    serde_json::to_string(specs)?,
+                    now(),
+                    id
+                ],
+            )? == 0
+            {
+                return Err(Error::DuplicateName(name.into()));
+            }
+            detail(tx, id)
+        })
     }
 
     pub fn delete_strategy(&self, target: &str) -> Result<()> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let id = strategy_id(&tx, target)?;
-        if tx.execute(
-            "DELETE FROM strategies
+        self.pool.write_tx(|tx| {
+            let id = strategy_id(tx, target)?;
+            if tx.execute(
+                "DELETE FROM strategies
              WHERE id=?1
              AND NOT EXISTS(SELECT 1 FROM backtest_runs
              WHERE strategy_id=?1)
              AND NOT EXISTS(SELECT 1 FROM backtest_tasks
              WHERE strategy_id=?1)",
-            [id],
-        )? == 0
-        {
-            return Err(Error::Conflict(format!(
-                "strategy {id} referenced by a run or task"
-            )));
-        }
-        tx.commit()?;
-        Ok(())
+                [id],
+            )? == 0
+            {
+                return Err(Error::Conflict(format!(
+                    "strategy {id} referenced by a run or task"
+                )));
+            }
+
+            Ok(())
+        })
     }
 
     pub fn mark_strategy_building(&self, id: i64) -> Result<()> {
-        if self.conn.execute(
-            "UPDATE strategies SET last_compile_status='building',updated_at=? WHERE id=?",
-            params![now(), id],
-        )? == 0
-        {
-            return Err(Error::NotFound(format!("strategy {id}")));
-        }
-        Ok(())
+        self.pool.write_tx(|tx| {
+            if tx.execute(
+                "UPDATE strategies SET last_compile_status='building',updated_at=? WHERE id=?",
+                params![now(), id],
+            )? == 0
+            {
+                return Err(Error::NotFound(format!("strategy {id}")));
+            }
+            Ok(())
+        })
     }
 
     pub fn record_strategy_build_success(
@@ -357,57 +361,56 @@ impl BacktestStore {
         b: &RecordBuildSuccessInput,
     ) -> Result<StrategyBuildRecord> {
         validate_snapshot(&b.source_code, &b.factor_slots, &b.param_specs)?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let time = now();
-        let sql = "INSERT INTO strategy_builds (
-                strategy_id, build_seq, source_code, source_sha256, plugin_sha256, artifact_rel_path, abi_version, meta_name, meta_version, meta_description,
-                factor_slots_json, param_specs_json, compiler_output, compile_duration_ms, created_at
-             )
-             SELECT ?1, COALESCE((SELECT MAX(build_seq)
-             FROM strategy_builds
-             WHERE strategy_id=?1),0)+1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
-             FROM strategies
-             WHERE id=?1";
-        let changed = tx.execute(
-            sql,
-            params![
-                id,
-                b.source_code,
-                b.source_sha256,
-                b.plugin_sha256,
-                b.artifact_rel_path,
-                b.abi_version,
-                b.meta_name,
-                b.meta_version,
-                b.meta_description,
-                serde_json::to_string(&b.factor_slots)?,
-                serde_json::to_string(&b.param_specs)?,
-                b.compiler_output,
-                b.compile_duration_ms,
-                time
-            ],
-        )?;
-        if changed == 0 {
-            return Err(Error::NotFound(format!("strategy {id}")));
-        }
-        let build_id = tx.last_insert_rowid();
-        let sql = "UPDATE strategies
-             SET latest_build_id=?1, last_compile_status='succeeded', last_compile_output=?2,
-                 last_diagnostics_json=?3, last_compiled_at=?4, updated_at=?4
-             WHERE id=?5";
-        tx.execute(
-            sql,
-            params![
-                build_id,
-                b.compiler_output,
-                serde_json::to_string(&b.diagnostics)?,
-                time,
-                id
-            ],
-        )?;
-        let result = build(&tx, id, build_id)?;
-        tx.commit()?;
-        Ok(result)
+        self.pool.write_tx(|tx| {
+            let time = now();
+            let sql = "INSERT INTO strategy_builds (
+                    strategy_id, build_seq, source_code, source_sha256, plugin_sha256, artifact_rel_path, abi_version, meta_name, meta_version, meta_description,
+                    factor_slots_json, param_specs_json, compiler_output, compile_duration_ms, created_at
+                 )
+                 SELECT ?1, COALESCE((SELECT MAX(build_seq)
+                 FROM strategy_builds
+                 WHERE strategy_id=?1),0)+1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+                 FROM strategies
+                 WHERE id=?1";
+            let changed = tx.execute(
+                sql,
+                params![
+                    id,
+                    b.source_code,
+                    b.source_sha256,
+                    b.plugin_sha256,
+                    b.artifact_rel_path,
+                    b.abi_version,
+                    b.meta_name,
+                    b.meta_version,
+                    b.meta_description,
+                    serde_json::to_string(&b.factor_slots)?,
+                    serde_json::to_string(&b.param_specs)?,
+                    b.compiler_output,
+                    b.compile_duration_ms,
+                    time
+                ],
+            )?;
+            if changed == 0 {
+                return Err(Error::NotFound(format!("strategy {id}")));
+            }
+            let build_id = tx.last_insert_rowid();
+            let sql = "UPDATE strategies
+                 SET latest_build_id=?1, last_compile_status='succeeded', last_compile_output=?2,
+                     last_diagnostics_json=?3, last_compiled_at=?4, updated_at=?4
+                 WHERE id=?5";
+            tx.execute(
+                sql,
+                params![
+                    build_id,
+                    b.compiler_output,
+                    serde_json::to_string(&b.diagnostics)?,
+                    time,
+                    id
+                ],
+            )?;
+            build(tx, id, build_id)
+        })
     }
 
     pub fn record_strategy_build_failure(
@@ -418,18 +421,20 @@ impl BacktestStore {
         let sql = "UPDATE strategies
              SET last_compile_status='failed', last_compile_output=?1, last_diagnostics_json=?2, last_compiled_at=?3, updated_at=?3
              WHERE id=?4";
-        if self.conn.execute(
-            sql,
-            params![
-                b.compiler_output,
-                serde_json::to_string(&b.diagnostics)?,
-                now(),
-                id
-            ],
-        )? == 0
-        {
-            return Err(Error::NotFound(format!("strategy {id}")));
-        }
-        Ok(())
+        self.pool.write_tx(|tx| {
+            if tx.execute(
+                sql,
+                params![
+                    b.compiler_output,
+                    serde_json::to_string(&b.diagnostics)?,
+                    now(),
+                    id
+                ],
+            )? == 0
+            {
+                return Err(Error::NotFound(format!("strategy {id}")));
+            }
+            Ok(())
+        })
     }
 }

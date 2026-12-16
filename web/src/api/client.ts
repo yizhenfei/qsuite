@@ -2,13 +2,16 @@ import type {
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
   BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
+  AutoscalerSnapshot, UpdateAutoscalerSettingsInput,
+  CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
   StudyTemplate, StudyStatus, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind, BackgroundTaskPage,
   CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, EventStatus,
   FactorCurationDetail, FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
+  FactorImportDefaults, FactorImportSettings,
+  MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput, WorkerNode,
   StudySeedInput, StudySeedRunRecord, SubmitBackgroundTaskInput, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
 } from './types';
 
@@ -112,6 +115,11 @@ export const api = {
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
   logout: () => write<{ authenticated: false }>('/auth/logout', 'POST'),
   status: (signal?: AbortSignal) => request<ServiceStatus>('/status', { signal }),
+  autoscaler: (signal?: AbortSignal) => request<AutoscalerSnapshot>('/autoscaler', { signal }),
+  updateAutoscalerSettings: (input: UpdateAutoscalerSettingsInput) =>
+    write<AutoscalerSnapshot>('/autoscaler/settings', 'PUT', input),
+  releaseAllAutoscalerInstances: () => write<AutoscalerSnapshot>('/autoscaler/release-all', 'POST'),
+  workers: (signal?: AbortSignal) => request<WorkerNode[]>('/workers', { signal }),
   studyTemplates: (signal: AbortSignal) => request<StudyTemplate[]>('/study-templates', { signal }),
   studies: (params: { status?: StudyStatus; universe?: string; q?: string; limit?: number; offset?: number }, signal: AbortSignal) =>
     request<StudyPage>(`/studies${queryString(params)}`, { signal }),
@@ -120,6 +128,16 @@ export const api = {
   updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
   setDefaultStudy: (id: number) => write<StudyDetail>(`/studies/${id}/set-default`, 'POST'),
   advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
+  studyCombineRuns: (studyId: number, params: { status?: CombineRunListFilter; limit?: number } = {}, signal?: AbortSignal) =>
+    request<StudyCombineRunRecord[]>(`/studies/${studyId}/combine-runs${queryString(params)}`, { signal }),
+  startStudyCombineRun: (studyId: number, input: CreateStudyCombineRunInput) =>
+    write<StudyCombineRunRecord>(`/studies/${studyId}/combine-runs`, 'POST', input),
+  studyCombineRun: (studyId: number, runId: number, signal?: AbortSignal) =>
+    request<StudyCombineRunDetail>(`/studies/${studyId}/combine-runs/${runId}`, { signal }),
+  cancelStudyCombineRun: (studyId: number, runId: number) =>
+    write<StudyCombineRunRecord>(`/studies/${studyId}/combine-runs/${runId}/cancel`, 'POST'),
+  singleFactorBenchmark: (studyId: number, segmentSeq?: number, signal?: AbortSignal) =>
+    request<SingleFactorBenchmark | null>(`/studies/${studyId}/single-factor-benchmark${queryString({ segment_seq: segmentSeq })}`, { signal }),
   seedStudy: (id: number, input?: StudySeedInput) => write<StudySeedRunRecord>(`/studies/${id}/seed`, 'POST', input ?? {}),
   studySeedRuns: (id: number, signal?: AbortSignal) => request<StudySeedRunRecord[]>(`/studies/${id}/seed-runs`, { signal }),
   cancelStudySeedRun: (studyId: number, runId: number) => write<StudySeedRunRecord>(`/studies/${studyId}/seed-runs/${runId}/cancel`, 'POST'),
@@ -179,6 +197,8 @@ export const api = {
   updateParser: (input: PricingParserSetting) => write<PricingParserSetting>('/settings/pricing-parser', 'PUT', input),
   miningUniverses: (signal: AbortSignal) => request<MiningUniverse[]>('/mining/universes', { signal }),
   miningBenchmarks: (signal: AbortSignal) => request<MiningBenchmark[]>('/mining/benchmarks', { signal }),
+  factorImportSettings: (signal?: AbortSignal) => request<FactorImportSettings>('/settings/factor-import', { signal }),
+  updateFactorImportSettings: (input: FactorImportDefaults) => write<FactorImportSettings>('/settings/factor-import', 'PUT', input),
   miningSettings: (signal: AbortSignal) => request<MiningSettings>('/settings/mining', { signal }),
   updateMiningSettings: (input: MiningSettingsInput) => write<MiningSettings>('/settings/mining', 'PUT', input),
   siteSettings: (signal: AbortSignal) => request<SiteSettings>('/settings/site', { signal }),

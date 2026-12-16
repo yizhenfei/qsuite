@@ -1,8 +1,8 @@
 # 全局策略库、在线 Rust 策略编译与课题策略回测工作台设计
 
-本文档定义 QSuite 贯穿**「全局策略库在线开发编译 → 研究课题因子槽位挂载与回测调参 → 多版本绩效与净值对比」**的完整架构设计，涵盖领域模型、内置 SDK 离线极速编译器、不可变构建版本溯源、因子槽位别名挂载、异步回测子进程调度、SQLite Schema 迁移、HTTP API 契约及 Web 控制台交互规范。
+本文档定义 QSuite 贯穿**「全局策略库在线开发编译 → 研究课题因子槽位挂载与回测调参 → 多版本绩效与净值对比」**的完整架构设计，涵盖领域模型、内置 SDK 离线极速编译器、不可变构建版本溯源、因子槽位别名挂载、无状态 `qworker` 算力集群回测卸载、共享 `SqlitePool` 跨表原子状态机、HTTP API 契约及 Web 控制台交互规范。
 
-底层回测撮合制度与全定点账本遵循[回测引擎与命令行工具 `qbacktest` 设计](backtest.md)，策略生命周期与 `#[repr(C)]` FFI 协议遵循[策略回调函数与 SDK API 设计](strategy-sdk.md)，研究课题多样本段可见性防火墙遵循[研究课题（`Study`）与可配置「样本段 × 研究环节」架构设计](study-workflow.md)，目录与单库治理遵循[常驻服务数据库与文件存储正式架构设计](storage-architecture.md)。
+底层回测撮合制度与全定点账本遵循[回测引擎与命令行工具 `qbacktest` 设计](backtest.md)，策略生命周期与 `#[repr(C)]` FFI 协议遵循[策略回调函数与 SDK API 设计](strategy-sdk.md)，无状态算力节点协议与弹性调度遵循[`qworker` 无状态纯算力节点与分布式算力集群设计](qworker.md)，研究课题多样本段可见性防火墙遵循[研究课题（`Study`）与可配置「样本段 × 研究环节」架构设计](study-workflow.md)，目录与单库治理遵循[常驻服务数据库与文件存储正式架构设计](storage-architecture.md)。
 
 ## 设计状态与变更约定
 
@@ -21,9 +21,9 @@
 3. **编译即冻结不可变构建版本（`StrategyBuild`），回测 100% 精确溯源**：
    - 每次编译并通过 ABI 校验后，自动生成单调递增的不可变构建版本（`v1, v2, ...`），固化当时的源码快照、`plugin_sha256`、动态库产物、从插件提取的 `StrategyMeta` 以及槽位/参数契约快照；
    - 研究课题内的每一次回测均精确绑定具体的 `strategy_build_id`，即便后续在策略库继续编辑草稿或编译新版本，历史回测记录依然可 100% 还原当时的源码与二进制指纹。
-4. **严格安全边界与子进程故障隔离**：
-   - 生成的用户策略临时工程默认开启 `[lints.rust] unsafe_code = "deny"`（SDK `export_strategy!` 导出入口内部单独豁免 `#[allow(unsafe_code)]`），确保策略业务代码保持 safe Rust；
-   - 插件 ABI 检查（`qbacktest inspect`）与历史回测执行（`qbacktest run`）一律由 `qsuited` 在受管独立子进程中执行，支持超时保护、实时日志落盘与随时硬取消（`kill`），杜绝用户策略中的死循环、高内存分配或异常退出波及 `qsuited` 主服务进程。
+4. **控制面与算力面彻底分离（重计算 100% 卸载至 `qworker`）**：
+   - 生成的用户策略临时工程默认开启 `[lints.rust] unsafe_code = "deny"`（SDK `export_strategy!` 导出入口内部单独豁免 `#[allow(unsafe_code)]`），编译后通过受超时保护的 `qbacktest inspect` 独立子进程提取 `StrategyMeta`，保证无远程节点在线时的代码编辑迭代依然保持亚秒级响应；
+   - **所有历史回测行情加载、挂载因子/LightGBM 信号求值与 `BacktestEngine` 撮合模拟一律卸载至无状态 `qworker` 执行**（`qsuited` 控制面不链接 `qsuite-backtest` 或 `qsuite-plugin-loader`，绝不在主节点加载全市场 Parquet）：动态库二进制通过 `QSW1` 二进制附件段下发至 `qworker`，复用 `qworker` 的 `SharedDataEngine`（远程节点透明走 `CasMarketStore` 按需拉取）与 `ComputePool` 多核并行求值信号，支持交易日粒度的毫秒级协作取消、断连自动重派及 `CloudAutoscaler` 弹性扩缩容唤醒。
 5. **严守课题样本段单向推进防火墙**：
    - 课题内发起回测、查询回测列表与任务、读取净值曲线/成交明细及多运行对比，严格受 `study.current_segment_seq` 约束，禁止越界读取或触碰未解锁的后置样本段。
 
@@ -40,14 +40,14 @@ flowchart LR
         Draft -->|"编译构建 + ABI 校验"| Compiler --> Build
     end
 
-    subgraph StudyScope["研究课题 Study (锁定股票池 / 基准 / 当前样本段)"]
+    subgraph StudyScope["研究课题 Study (控制面编排 + 无状态 qworker 算力面执行)"]
         Factors["本课题已采纳因子 / LightGBM 组合模型"]
-        Task["异步回测任务 (backtest_tasks → qbacktest 子进程)"]
+        Task["异步回测任务 (backtest_tasks → WorkerCluster / qworker)"]
         Run["持久化回测报告 (backtest_runs / equity / trades)"]
         Compare["详情抽屉 (净值/回撤/成交/源码) & 多回测对比"]
         Factors -->|"槽位映射 slot=factor"| Task
-        Build -->|"选定构建版本"| Task
-        Task -->|"全定点真实制度撮合"| Run --> Compare
+        Build -->|"QSW1 二进制附件下发"| Task
+        Task -->|"SharedDataEngine 并行算信号 + 全定点撮合"| Run --> Compare
     end
 ```
 
@@ -212,15 +212,16 @@ CREATE INDEX idx_backtest_tasks_status ON backtest_tasks(status, id ASC);
 - `qbacktest`：未配置时自动优先解析 `qsuited` 同目录下的 `qbacktest` 可执行文件（与 `qworker` 解析规则一致），回退至 `PATH` 中的 `qbacktest`；
 - `cargo`：未配置时优先取 `PATH` 中的 `cargo`，回退至 `~/.cargo/bin/cargo`。
 
-### 5.2 异步回测队列与课题生命周期联动
+### 5.2 无状态 `qworker` 回测计算卸载、自动扩缩容与课题原子联动
 
-- **`JobManager` 回测任务执行器**：
-  - 独立维护串行/受控并发的后台回测 runner（避免与 LLM 挖掘 `qworker` 互相饿死）；
-  - 任务启动时标记 `running`，拉起 `qbacktest --config <cfg> run <artifact_path> --study <study_id> ... --log-file <task_log> --save --format json`，解析产出的 `run_id` 回填至 `backtest_tasks.run_id` 并置为 `completed`；
-  - 支持用户点击取消（向在途 `qbacktest` 子进程发送终止信号并标记 `cancelled`）；`qsuited` 启动自检时将意外中断遗留的 `running` 任务收敛为 `failed`（提示服务重启中断，可一键重跑）。
-- **与课题推进（`Advance`）和作废（`Void`）联动**：
+- **`WorkerCluster` 回测卸载流水线（`WorkloadId::BacktestTask` + `ComputeRequest::RunBacktest`）**：
+  - `qsuited` 控制面仅从共享 `SqlitePool` 读取课题边界、策略构建二进制与挂载因子公式/折模型元数据，将策略 `.dylib`/`.so` 封装进 `QSW1` 帧原始二进制附件段（`BlobRef`，零 Base64 膨胀）派发至 `WorkerCluster`；
+  - `qworker` 校验 `plugin_sha256` 后，先利用节点内常驻 **`ComputePool` + `SharedDataEngine`** 多核并行计算全部挂载公式因子（`Expr`）与 LightGBM 组合模型（`Lgbm`）的日频截面信号，再在临时沙盒文件上加载 `DynamicStrategy` 驱动 `BacktestEngine::run_with_options`（远程 Spot 算力机通过 `CasMarketStore` 透明按需拉取行情、分红配股与证券档案 Parquet 分片）；
+  - 当主节点 `local_max_concurrent_jobs = 0` 且暂无远程 `qworker` 在线时，回测任务在 `WorkerCluster` 上安全挂起等待（自动向 `run.log` 写入等待算力提示，同时计入 `demand_cores` 触发 `CloudAutoscaler` 拉起云端算力机），**绝不回退在 `qsuited` 进程内硬算**；
+  - 支持毫秒级取消（通过 `MasterToWorker::Cancel` 置位 `qworker` 侧 `AtomicBool`，立即中断因子面板求值或逐日撮合循环）与 Spot 节点抢占断连自动透明重派；结果回传后由 `qsuited` 在单次 `SqlitePool` 写事务内原子完成 `backtest_runs` 落库与 `backtest_tasks` 完结（`save_and_complete_backtest_task`）。
+- **与课题推进（`Advance`）和作废（`Void`）的跨命名空间原子联动**：
   - `GET /api/studies/{target}` 计算 `advance_warnings` 时，若检测到本课题存在 `queued` / `running` 的回测任务，追加非阻断风险提示；
-  - 执行 `POST /api/studies/{target}/advance` 或将课题更新为 `voided` 时，自动取消该课题所有未完成的 `backtest_tasks`。
+  - 执行 `POST /api/studies/{target}/advance` 或将课题更新为非活跃态时，在共享 `SqlitePool` 的同一写事务内调用 `BacktestStore::cancel_active_backtest_tasks_in` 原子取消在途回测任务并向 `WorkerCluster` 发送取消信号。
 
 ### 5.3 HTTP API 端点清单
 
@@ -286,9 +287,10 @@ CREATE INDEX idx_backtest_tasks_status ON backtest_tasks(status, id ASC);
 | --- | --- |
 | `crates/qsuite-strategy-sdk` | `export_strategy!` 导出入口补充 `#[allow(unsafe_code)]`，配合沙盒工程 `unsafe_code = "deny"` 拦截用户侧手写 `unsafe`。 |
 | `crates/qsuite-strategy-compiler` *(新增)* | 内嵌 SDK 源码释放、3 套起始策略模板、离线 `cargo build` 编译沙盒、JSON 编译诊断解析与 `qbacktest inspect` 子进程 ABI 验证。 |
-| `crates/qsuite-backtest-store` | 新增 `backtest` v3 迁移（`strategies`、`strategy_builds`、`backtest_tasks` 及 `backtest_runs` 溯源列），实现分页查询、构建版本管理、成交明细分页检索与多运行对比查询。 |
-| `bins/qbacktest` | 支持 `--factor [<SLOT>=]<ID_OR_NAME>` 槽位挂载、课题公式因子 `(universe, benchmark, min_list_days)` 口径对齐，以及 `--strategy-id` / `--strategy-build-id` 溯源入库。 |
-| `crates/qsuite-storage` / `crates/qsuite-jobs` / `bins/qsuited` | `[binaries]` 新增可选 `qbacktest` / `cargo`；`JobManager` 实现异步回测子进程调度、日志读取、取消及课题推进/作废联动；`http.rs` 暴露策略库与课题回测 REST API。 |
+| `crates/qsuite-backtest-store` | 基于共享 `SqlitePool` 与 `qsuite-factor-types` 纯数据契约（零 `qsuite-backtest` 引擎耦合）新增 `backtest` v3 迁移（`strategies`、`strategy_builds`、`backtest_tasks` 及 `backtest_runs` 溯源列），提供策略构建版本管理、回测落库与任务完结单事务提交及跨命名空间原子取消接口。 |
+| `crates/qsuite-backtest` / `bins/qbacktest` | `BacktestEngine` 新增逐交易日 `AtomicBool` 协作取消检查；`qbacktest` 支持无配置离线 `inspect`、`--factor [<SLOT>=]<ID_OR_NAME>` 槽位挂载、课题公式因子口径对齐及策略构建溯源入库。 |
+| `crates/qsuite-worker-proto` / `bins/qworker` | 新增 `ComputeRequest::RunBacktest`（`QSW1` 二进制插件附件传输、`ComputePool` 多核并行计算挂载公式/LightGBM 信号、驱动 `DynamicStrategy` + `BacktestEngine` 及可选 `[lightgbm]` 动态库配置）。 |
+| `crates/qsuite-storage` / `crates/qsuite-jobs` / `bins/qsuited` | `[binaries]` 新增可选 `qbacktest` / `cargo`；`JobManager` 通过 `WorkerCluster`（`WorkloadId::BacktestTask`）调度无状态回测并与 `CloudAutoscaler` `demand_cores` 及课题原子状态流转联动；`http.rs` 暴露策略库与课题回测 REST API。 |
 | `web` | 顶栏「研究 ▾ → 策略库」、策略列表与在线编辑编译工作台、课题内「回测记录」（发起弹窗、任务日志、SVG 净值详情抽屉）与「回测对比」视图。 |
 
 **核心验收基线**：

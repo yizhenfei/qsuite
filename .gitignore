@@ -6,5 +6,7 @@ qsuite.db
 qsuite.db-shm
 qsuite.db-wal
 qsuited.toml
+qworker.toml
+.local-qworker.toml
 .qsuited/
 .dev-home/

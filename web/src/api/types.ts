@@ -142,24 +142,103 @@ export interface RelatedFactorSummary {
   fitness: number | null;
 }
 
+export type WindowMode = 'rolling' | 'expanding';
+export type LabelMode = 'excess_return' | 'cs_rank';
+export type FeaturePreprocess = 'none' | 'cs_zscore' | 'cs_rank';
+export type LgbmObjective = 'regression' | 'huber';
+
+export interface LgbmTrainParams {
+  objective: LgbmObjective;
+  num_boost_round: number;
+  early_stopping_rounds: number;
+  learning_rate: number;
+  num_leaves: number;
+  max_depth: number;
+  min_data_in_leaf: number;
+  feature_fraction: number;
+  bagging_fraction: number;
+  bagging_freq: number;
+  lambda_l1: number;
+  lambda_l2: number;
+  seed: number;
+  num_threads: number;
+}
+
+export interface CombineConfig {
+  window_mode: WindowMode;
+  train_window: number;
+  valid_window: number;
+  retrain_every: number;
+  embargo_days: number | null;
+  label_horizon: number;
+  label_mode: LabelMode;
+  preprocess: FeaturePreprocess;
+  lgbm: LgbmTrainParams;
+}
+
+export interface CombineFactorRef { id: number; name: string }
+export interface CombineParamChange { field: string; label: string; before: string; after: string }
+export interface CombineDiff {
+  base_factor_id: number;
+  base_factor_name: string | null;
+  base_feature_count: number;
+  current_feature_count: number;
+  added_factors: CombineFactorRef[];
+  removed_factors: CombineFactorRef[];
+  param_changes: CombineParamChange[];
+}
+
+export type StudyCombineRunStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
+export type CombineRunListFilter = StudyCombineRunStatus | 'ended';
+
+export interface CreateStudyCombineRunInput {
+  target_name: string | null;
+  description: string | null;
+  base_factor_id: number | null;
+  input_factor_ids: number[] | null;
+  combine_config: CombineConfig;
+}
+
+export interface StudyCombineRunRecord extends CreateStudyCombineRunInput {
+  id: number;
+  study_id: number;
+  segment_seq: number;
+  status: StudyCombineRunStatus;
+  input_factor_ids: number[];
+  combine_diff: CombineDiff | null;
+  done_folds: number;
+  total_folds: number;
+  result_factor_id: number | null;
+  result_factor_name: string | null;
+  error_message: string | null;
+  consecutive_failures: number;
+  created_at: string;
+  started_at: string | null;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+export interface StudyCombineRunDetail extends StudyCombineRunRecord { log_text: string }
+export interface SingleFactorBenchmark {
+  factor_id: number;
+  name: string | null;
+  segment_seq: number;
+  ir: number | null;
+  fitness: number | null;
+  rank_ic_ir: number | null;
+  ann_excess_return: number;
+}
+
 export interface LgbmFactorSpec {
+  base_factor_id?: number | null;
+  combine_diff?: CombineDiff | null;
   train_universe: string;
   train_benchmark: string;
   train_min_list_days: number;
   train_start_date: string;
   train_end_date: string;
   oos_predicted_cells: number;
-  combine_config: {
-    window_mode: 'rolling' | 'expanding';
-    train_window: number;
-    valid_window: number;
-    retrain_every: number;
-    embargo_days: number | null;
-    label_horizon: number;
-    label_mode: 'excess_return' | 'cs_rank';
-    preprocess: 'none' | 'cs_zscore' | 'cs_rank';
-    lgbm: Record<string, unknown>;
-  };
+  combine_config: CombineConfig;
   input_factors: { id: number | null; name: string; expr_hash: string; warmup_days: number; expr_toml: string }[];
   folds: {
     fold_index: number;
@@ -177,6 +256,8 @@ export interface LgbmFactorSpec {
     best_valid_loss: number | null;
   }[];
   feature_importance: {
+    active_folds?: number;
+    total_folds?: number;
     factor_id: number | null;
     name: string;
     expr_hash: string;
@@ -225,11 +306,36 @@ export interface StorageStatus {
   active_alerts?: JsonValue[];
 }
 
+export interface WorkerNode {
+  worker_id: number;
+  name: string;
+  kind: 'local' | 'remote';
+  peer_addr: string;
+  connected_at: string;
+  state: 'active' | 'draining';
+  cpu_cores: number;
+  compute_threads: number;
+  total_memory_mb: number;
+  active_batches: number;
+  active_jobs: number[];
+  field_cache_used_mb: number;
+  field_cache_limit_mb: number;
+  dedup_cache_used_mb: number;
+  dedup_cache_limit_mb: number;
+  cas_disk_used_mb: number;
+  cas_disk_limit_mb: number;
+  warm_scopes_count: number;
+}
+
 export interface ServiceStatus {
   version: string;
   uptime_secs: number;
   job_counts: Record<JobStatus, number>;
   max_concurrent_jobs: number;
+  local_max_concurrent_jobs: number;
+  cluster_max_concurrent_jobs: number;
+  online_remote_workers: number;
+  total_compute_threads: number;
   running_jobs: number;
   active_background_tasks?: number;
   pending_maintenance_events: number;
@@ -257,6 +363,7 @@ export interface SubmitJobInput {
 }
 
 export interface Job extends CostPolicy {
+  active_workers?: string[];
   study_id?: number | null;
   id: number;
   model_id: number;
@@ -398,6 +505,22 @@ export interface MiningBenchmark {
   daily_end: string;
 }
 
+export interface FactorImportDefaults {
+  min_ir: number | null;
+  min_fitness: number;
+  min_rank_ic_mean: number;
+  max_two_sided_turnover: number | null;
+  max_abs_rank_corr: number;
+  min_positive_year_ratio: number | null;
+  min_autocorr: number | null;
+  auto_flip_sign: boolean;
+}
+
+export interface FactorImportSettings {
+  current: FactorImportDefaults;
+  defaults: FactorImportDefaults;
+}
+
 export interface MiningSettingsInput {
   config_toml: string;
   window_secs: number;
@@ -406,6 +529,54 @@ export interface MiningSettingsInput {
 export interface MiningSettings {
   current: MiningSettingsInput;
   defaults: MiningSettingsInput;
+}
+
+export interface AutoscalerRuntimeSettings {
+  enabled: boolean;
+  max_instances: number;
+  idle_shutdown_secs: number;
+  allow_pay_as_you_go_fallback: boolean;
+}
+
+export type UpdateAutoscalerSettingsInput = Partial<AutoscalerRuntimeSettings>;
+
+export interface AutoscalerProviderInfo {
+  region_id: string;
+  instance_types: string[];
+  vswitch_count: number;
+  custom_image_id: string | null;
+  cluster_id: string;
+}
+
+export type CloudBillingKind = 'spot' | 'pay_as_you_go';
+export type ManagedInstanceLifecycle = 'booting' | 'running' | 'draining';
+
+export interface ManagedInstanceView {
+  instance_id: string;
+  name: string;
+  instance_type: string;
+  zone_id: string;
+  private_ip: string | null;
+  billing: CloudBillingKind;
+  lifecycle: ManagedInstanceLifecycle;
+  vcpus: number;
+  memory_mb: number;
+  worker_connected: boolean;
+  active_batches: number;
+  idle_secs: number | null;
+  created_at: string | null;
+}
+
+export interface AutoscalerSnapshot {
+  configured: boolean;
+  settings: AutoscalerRuntimeSettings;
+  defaults: AutoscalerRuntimeSettings;
+  provider: AutoscalerProviderInfo | null;
+  desired_instances: number;
+  demand_cores: number;
+  instances: ManagedInstanceView[];
+  last_action: string | null;
+  last_error: string | null;
 }
 
 export interface SiteSettings {

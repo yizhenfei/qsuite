@@ -38,7 +38,8 @@ fn draft() -> CreateStrategyInput {
 
 #[test]
 fn reject_ambiguous_or_invalid_drafts() {
-    let db = BacktestStore::open(":memory:").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = BacktestStore::open(tmp.path().join("workbench.db")).unwrap();
     for name in ["123", "  ", " 42 ", &"字".repeat(129)] {
         assert!(matches!(
             db.create_strategy(&CreateStrategyInput {
@@ -87,7 +88,8 @@ fn build(db: &BacktestStore, id: i64) -> StrategyBuildRecord {
 
 #[test]
 fn builds_survive_draft_edits_and_failures() {
-    let db = BacktestStore::open(":memory:").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let db = BacktestStore::open(tmp.path().join("workbench.db")).unwrap();
     let d = db.create_strategy(&draft()).unwrap();
     let id = d.strategy.id;
     assert_eq!(d.strategy.name, "sample");
@@ -148,11 +150,12 @@ fn builds_survive_draft_edits_and_failures() {
     assert!(db.get_strategy_detail("sample").is_err());
 }
 
-fn seeded() -> (BacktestStore, StrategyBuildRecord) {
-    let db = BacktestStore::open(":memory:").unwrap();
+fn seeded() -> (tempfile::TempDir, BacktestStore, StrategyBuildRecord) {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = BacktestStore::open(tmp.path().join("workbench.db")).unwrap();
     let id = db.create_strategy(&draft()).unwrap().strategy.id;
     let b = build(&db, id);
-    (db, b)
+    (tmp, db, b)
 }
 fn save(db: &BacktestStore, b: &StrategyBuildRecord, study: i64, seq: i32) -> i64 {
     db.save_run_with_lineage(
@@ -163,14 +166,14 @@ fn save(db: &BacktestStore, b: &StrategyBuildRecord, study: i64, seq: i32) -> i6
         Some(b.strategy_id),
         Some(b.id),
         &[],
-        &result(),
+        result(),
     )
     .unwrap()
     .id
 }
 #[test]
 fn run_queries_obey_visibility_and_preserve_order() {
-    let (db, b) = seeded();
+    let (_tmp, db, b) = seeded();
     let a = save(&db, &b, 1, 1);
     let next = save(&db, &b, 1, 2);
     let foreign = save(&db, &b, 2, 1);
@@ -222,7 +225,7 @@ fn run_queries_obey_visibility_and_preserve_order() {
 #[test]
 fn tasks_claim_finish_cancel_and_recover() {
     use BacktestTaskStatus::*;
-    let (db, b) = seeded();
+    let (_tmp, db, b) = seeded();
     let queue = |study, seq| {
         db.create_backtest_task(study, seq, None, b.strategy_id, b.id, &Default::default())
             .unwrap()
@@ -268,12 +271,18 @@ fn tasks_claim_finish_cancel_and_recover() {
     let fifth = queue(2, 1);
     assert_eq!(claim().id, third);
     assert_eq!(db.count_active_backtest_tasks_in_study(1).unwrap(), 2);
+    assert_eq!(db.count_active_backtest_tasks().unwrap(), 3);
     assert_eq!(
         db.cancel_active_backtest_tasks_in_study(1, "advance")
             .unwrap(),
         [third, fourth]
     );
     assert!(db.fail_backtest_task(third, "late").is_err());
+    assert!(
+        db.save_and_complete_backtest_task(third, "sha", result())
+            .is_err()
+    );
+    assert_eq!(db.list_runs(None).unwrap().len(), 1);
     assert_eq!(claim().id, fifth);
     let last = queue(2, 1);
     assert_eq!(db.recover_interrupted_backtest_tasks("restart").unwrap(), 1);

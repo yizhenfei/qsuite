@@ -1,13 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySeedInput, StudySeedRunRecord, StudySegment } from '../api/types';
+import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySeedRunRecord, StudySegment } from '../api/types';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import { currentStep, phaseLabels, phases, phaseSeq, resolveSubview } from './study';
+import CombineJobsView from './CombineJobsView';
+import CombineModelsView from './CombineModelsView';
+import CombineImportanceView from './CombineImportanceView';
+import NewCombineModal from './NewCombineModal';
+import type { CombineModalDraft } from './combine';
+import type { StudyCombineRunRecord } from '../api/types';
+import { useStudyLabels } from './studyLabels';
 import JobsView from './JobsView';
 import FactorsView from './FactorsView';
+import { FactorImportFields, factorImportDraft, parseFactorImport, type FactorImportDraft } from './FactorImportFields';
 import StudySeedsView from './StudySeedsView';
 import StudyBacktestsView from './StudyBacktestsView';
 import StudyBacktestCompareView from './StudyBacktestCompareView';
@@ -30,8 +38,9 @@ function Overview({ detail, canSeed, onSeed, onVoid }: {
   onVoid: () => void;
 }) {
   const { study } = detail;
-  const fields = [['股票池', study.universe], ['基准指数', study.benchmark],
-    ['行业中性化', study.neutralize], ['成交价口径', study.exec_price]];
+  const labels = useStudyLabels();
+  const fields = [['股票池', labels.universe(study.universe)], ['基准指数', labels.benchmark(study.benchmark)],
+    ['行业中性化', labels.neutralize(study.neutralize)], ['成交价口径', labels.exec_price(study.exec_price)]];
   return <section className="view" aria-label="概览">
     {canSeed && (
       <div className="toolbar">
@@ -95,7 +104,7 @@ function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess 
         <p>「{current.name}」将定版，环节产出转为只读。推进后将开启「{next.name}」（{range(next)}）。此操作不可撤销。</p>
         {detail.advance_warnings.map((w) => <div key={w.code} className="study-warning amber">{w.message}</div>)}
       </>}
-      {action === 'voided' && <p>作废「{detail.study.name}」将取消所有排队和运行中的挖掘任务。此操作不可撤销。</p>}
+      {action === 'voided' && <p>作废「{detail.study.name}」将取消所有排队和运行中的挖掘与合成任务。此操作不可撤销。</p>}
       {action === 'completed' && <p>完成后「{current.name}」将定版，课题转为只读。</p>}
       <ErrorText message={error} />
     </div>
@@ -115,67 +124,16 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const [minIr, setMinIr] = useState('0.80');
-  const [minFitness, setMinFitness] = useState('0.25');
-  const [minRankIc, setMinRankIc] = useState('0.015');
-  const [maxTurnover, setMaxTurnover] = useState('1.20');
-  const [maxCorr, setMaxCorr] = useState('0.60');
-  const [minPositiveYearRatio, setMinPositiveYearRatio] = useState('0.60');
-  const [minAutocorr, setMinAutocorr] = useState('');
-  const [autoFlipSign, setAutoFlipSign] = useState(true);
+  const settings = useQuery(api.factorImportSettings);
+  const [draft, setDraft] = useState<FactorImportDraft>();
+  const fields = draft ?? factorImportDraft(settings.data?.current);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const optionalNumber = (value: string) => value.trim() ? Number(value) : null;
-    const ir = optionalNumber(minIr);
-    const fitness = Number(minFitness);
-    const rankIc = Number(minRankIc);
-    const turnover = optionalNumber(maxTurnover);
-    const corr = Number(maxCorr);
-    const ratio = optionalNumber(minPositiveYearRatio);
-    const autocorr = optionalNumber(minAutocorr);
-    if (ir !== null && !Number.isFinite(ir)) {
-      setError('请输入有效的最低 IR');
-      return;
-    }
-    if (!minFitness.trim() || !Number.isFinite(fitness)) {
-      setError('请输入有效的最低 Fitness');
-      return;
-    }
-    if (!minRankIc.trim() || !Number.isFinite(rankIc) || rankIc < 0) {
-      setError('最低 |RankIC| 需为非负数');
-      return;
-    }
-    if (turnover !== null && (!Number.isFinite(turnover) || turnover < 0)) {
-      setError('最大双边换手需为非负数');
-      return;
-    }
-    if (!Number.isFinite(corr) || corr <= 0 || corr > 1) {
-      setError('截面秩相关上限需在 (0, 1] 区间内');
-      return;
-    }
-    if (ratio !== null && (!Number.isFinite(ratio) || ratio < 0 || ratio > 1)) {
-      setError('正收益年份占比需在 [0, 1] 区间内');
-      return;
-    }
-    if (autocorr !== null && (!Number.isFinite(autocorr) || autocorr < -1 || autocorr > 1)) {
-      setError('日秩自相关下限需在 [-1, 1] 区间内');
-      return;
-    }
-    const input: StudySeedInput = {
-      auto_curate: true,
-      min_ir: ir,
-      max_two_sided_turnover: turnover,
-      min_positive_year_ratio: ratio,
-      max_abs_rank_corr: corr,
-      min_fitness: fitness,
-      min_rank_ic_mean: rankIc,
-      min_autocorr: autocorr,
-      auto_flip_sign: autoFlipSign,
-    };
     setBusy(true);
     setError(undefined);
     try {
+      const input = { auto_curate: true, ...parseFactorImport(fields) };
       onSuccess(await api.seedStudy(study.id, input));
     } catch (cause) {
       setError(errorMessage(cause));
@@ -190,53 +148,13 @@ function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
           <p className="muted">
             将从全局代表因子池筛选适配 <span className="mono">{study.universe}</span> 的候选因子，并在「{segment.name}」（<span className="mono">{range(segment)}</span>）内执行正交化回测准入，严禁跨越当前样本段边界。
           </p>
-          <div className="field-grid two">
-            <label>
-              最低 IR
-              <input className="mono" type="number" step="any"
-                disabled={busy} value={minIr} onChange={(e) => setMinIr(e.target.value)} />
-            </label>
-            <label>
-              最低 Fitness
-              <input className="mono" type="number" step="any" required
-                disabled={busy} value={minFitness} onChange={(e) => setMinFitness(e.target.value)} />
-            </label>
-            <label>
-              最低 |RankIC|
-              <input className="mono" type="number" step="any" required min="0"
-                disabled={busy} value={minRankIc} onChange={(e) => setMinRankIc(e.target.value)} />
-            </label>
-            <label>
-              最大双边换手
-              <input className="mono" type="number" step="any" min="0" placeholder="不限"
-                disabled={busy} value={maxTurnover} onChange={(e) => setMaxTurnover(e.target.value)} />
-            </label>
-            <label>
-              截面秩相关上限
-              <input className="mono" type="number" step="any" required min="0" max="1"
-                disabled={busy} value={maxCorr} onChange={(e) => setMaxCorr(e.target.value)} />
-            </label>
-            <label>
-              正收益年份占比
-              <input className="mono" type="number" step="any" min="0" max="1" placeholder="不限"
-                disabled={busy} value={minPositiveYearRatio} onChange={(e) => setMinPositiveYearRatio(e.target.value)} />
-            </label>
-            <label>
-              日秩自相关下限
-              <input className="mono" type="number" step="any" min="-1" max="1" placeholder="如 0.85（不限）"
-                disabled={busy} value={minAutocorr} onChange={(e) => setMinAutocorr(e.target.value)} />
-            </label>
-            <label className="check-label">
-              <input type="checkbox" disabled={busy} checked={autoFlipSign}
-                onChange={(e) => setAutoFlipSign(e.target.checked)} />
-              <span>反向显著信号自动翻转符号后复评导入</span>
-            </label>
-          </div>
+          <ErrorText message={settings.error} retry={settings.retry} />
+          <FactorImportFields fields={fields} onChange={setDraft} busy={busy} />
           <ErrorText message={error} />
         </div>
         <footer className="dialog-footer">
           <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
-          <button type="submit" className="button primary" disabled={busy}>
+          <button type="submit" className="button primary" disabled={busy || settings.loading}>
             {busy ? '正在提交…' : '开始导入'}
           </button>
         </footer>
@@ -262,6 +180,10 @@ interface Props {
 
 export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChange, onJobTabChange,
   onFactorTabChange, status, pending, openMaintenance, notify, refreshStatus, openLibrary, onCompare }: Props) {
+  const [draft, setDraft] = useState<CombineModalDraft>();
+  const [submitted, setSubmitted] = useState<StudyCombineRunRecord>();
+  const [openModel, setOpenModel] = useState<number>();
+  const [importance, setImportance] = useState<number>();
   const [poll, setPoll] = useState(true);
   const [action, setAction] = useState<Action>();
   const [seeding, setSeeding] = useState(false);
@@ -289,7 +211,14 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   useEffect(() => {
     setAction(undefined);
     setSeeding(false);
+    setDraft(undefined);
   }, [study?.current_segment_seq, study?.status]);
+
+  useEffect(() => {
+    if (view !== 'combine-models') setOpenModel(undefined);
+    if (view !== 'combine-importance') setImportance(undefined);
+    if (view !== 'combine-jobs') setSubmitted(undefined);
+  }, [view]);
 
   if (!study || !detail || !view) return query.loading ? <Empty>正在加载课题…</Empty>
     : <ErrorText message={query.error} retry={query.retry} />;
@@ -298,6 +227,9 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   const next = study.segments.find((s) => s.seq === current.seq + 1);
   const active = study.status === 'active';
   const canCreate = active && phaseSeq(study, 'factor_mining') === current.seq;
+
+  const canCombine = active && phaseSeq(study, 'factor_combine') === current.seq;
+  const combineProps = { study, canCombine, notify, onCreate: setDraft, onMutated: query.retry };
 
   function changed(updated: StudyDetail) {
     setAction(undefined);
@@ -370,8 +302,21 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
         : view === 'mining-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
           onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')} onSeed={canCreate ? () => setSeeding(true) : undefined}
           refreshKey={seedRevision} notify={notify} onMutated={query.retry} />
+        : view === 'combine-jobs' ? <CombineJobsView {...combineProps} key={submitted?.id} submitted={submitted}
+          onModel={(id) => { setOpenModel(id); onSubviewChange('combine-models'); }} />
+        : view === 'combine-models' ? <CombineModelsView {...combineProps} key={current.seq} targetModelId={openModel}
+          onImportance={(id) => { setImportance(id); onSubviewChange('combine-importance'); }} />
+        : view === 'combine-importance' ? <CombineImportanceView {...combineProps} targetModelId={importance} />
         : <section className="surface"><Empty>暂未提供 Web 界面，请通过命令行工具执行（后续专项建设）</Empty></section>}
     </div>
+    {draft && canCombine && <NewCombineModal study={study} draft={draft} onClose={() => setDraft(undefined)}
+      onSubmitted={(run) => {
+        setDraft(undefined);
+        setSubmitted(run);
+        query.retry();
+        onSubviewChange('combine-jobs');
+        notify(`已提交合成任务 #${run.id}`, 'green');
+      }} />}
     {action && active && <AdvanceStudyDialog detail={detail} current={current} next={next} action={action}
       onClose={() => setAction(undefined)} onSuccess={changed} />}
     {seeding && canCreate && <SeedStudyDialog study={study} segment={current}

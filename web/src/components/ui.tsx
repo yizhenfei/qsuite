@@ -36,7 +36,9 @@ type Reader<T> = (signal: AbortSignal) => Promise<T>;
 
 export function useQuery<T>(
   read: Reader<T>,
-  { refresh = 0, interval, enabled = true }: { refresh?: number; interval?: number; enabled?: boolean } = {},
+  { refresh = 0, interval, enabled = true }: {
+    refresh?: number; interval?: number | ((data: T) => number | undefined); enabled?: boolean;
+  } = {},
 ) {
   const [snapshot, setSnapshot] = useState<{ read: Reader<T>; data?: T; error?: string }>();
   const [retryCount, setRetryCount] = useState(0);
@@ -45,9 +47,11 @@ export function useQuery<T>(
     const controller = new AbortController();
     let timer: number | undefined;
 
+    let delay = typeof interval === 'number' ? interval : undefined;
     async function load() {
       try {
         const data = await read(controller.signal);
+        if (!controller.signal.aborted && typeof interval === 'function') delay = interval(data);
         if (!controller.signal.aborted) setSnapshot({ read, data });
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -58,8 +62,8 @@ export function useQuery<T>(
           }));
         }
       } finally {
-        if (!controller.signal.aborted && interval !== undefined) {
-          timer = window.setTimeout(load, interval);
+        if (!controller.signal.aborted && delay !== undefined) {
+          timer = window.setTimeout(load, delay);
         }
       }
     }

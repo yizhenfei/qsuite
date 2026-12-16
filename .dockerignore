@@ -1,0 +1,19 @@
+# Build artifacts and caches
+/target/
+/web/node_modules/
+/web/dist/
+
+# Git & local dev sandboxes
+.git/
+.github/
+.dev-home/
+.qsuited/
+.DS_Store
+
+# Local databases & runtime configs containing secrets
+*.db
+*.db-shm
+*.db-wal
+qsuited.toml
+qworker.toml
+.local-qworker.toml

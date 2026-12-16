@@ -7,9 +7,9 @@ rust-version.workspace = true
 
 [dependencies]
 chrono.workspace = true
-qsuite-backtest.workspace = true
+qsuite-factor-types.workspace = true
 qsuite-core.workspace = true
-qsuite-storage.workspace = true
+qsuite-storage = { workspace = true, features = ["sqlite"] }
 rusqlite.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
@@ -19,7 +19,6 @@ serde_json.features = ["float_roundtrip"]
 [dev-dependencies]
 qsuite-factor-store.workspace = true
 qsuite-jobs.workspace = true
-qsuite-strategy-sdk.workspace = true
 tempfile = "3"
 
 [lints]

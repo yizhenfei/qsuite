@@ -2,6 +2,7 @@ use super::{Failure, report};
 use clap::{Args, Subcommand};
 use qsuite_core::SecurityId;
 use qsuite_factor_store::*;
+use qsuite_research::FactorResearchExt;
 use report::Align::{Left, Right};
 use rusqlite::{Connection, OpenFlags};
 use std::io::{BufRead, BufReader, Read, Write};

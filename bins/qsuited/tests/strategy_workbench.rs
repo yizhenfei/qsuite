@@ -13,19 +13,8 @@ use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_store::DataStore;
 use qsuited::http::build_router;
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    fs,
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
-use tokio::{
-    io::AsyncReadExt,
-    net::{TcpListener, TcpStream},
-    time::timeout,
-};
+use std::{collections::BTreeMap, fs, path::PathBuf, process::Command, time::Duration};
+use tokio::time::timeout;
 use tower::ServiceExt as _;
 
 async fn request(
@@ -133,15 +122,9 @@ fn market_fixture(layout: &StorageLayout) -> Vec<TradeDate> {
     dates
 }
 
-fn qbacktest() -> PathBuf {
+fn binary(name: &str) -> PathBuf {
     let output = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--offline",
-            "-p",
-            "qbacktest",
-            "--message-format=json",
-        ])
+        .args(["build", "--offline", "-p", name, "--message-format=json"])
         .output()
         .unwrap();
     assert!(
@@ -154,41 +137,25 @@ fn qbacktest() -> PathBuf {
         .lines()
         .find_map(|line| {
             let msg: Value = serde_json::from_str(line).ok()?;
-            if msg["target"]["name"] == "qbacktest" {
+            if msg["target"]["name"] == name {
                 return msg["executable"].as_str().map(PathBuf::from);
             }
             None
         })
-        .expect("qbacktest executable")
+        .expect("compiled executable")
 }
 
-fn test_binary(dir: &Path, port: u16) -> PathBuf {
-    let path = dir.join("qbacktest");
-    fs::write(
-        &path,
-        format!(
-            r#"#!/usr/bin/env python3
-import os, socket, sys, time
-args = sys.argv[1:]
-if '--name' in args:
-    name = args[args.index('--name') + 1]
-    if name == 'slow':
-        sock = socket.create_connection(('127.0.0.1', {port}))
-        time.sleep(60)
-        sys.exit(1)
-    if name == 'bad-json':
-        print('invalid')
-        sys.exit(0)
-    if name == 'bad-exit':
-        sys.exit('error: synthetic failure')
-os.execv({real}, [{real}] + args)
-"#,
-            real = serde_json::to_string(&qbacktest()).unwrap()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    path
+fn remote(manager: &JobManager, bin: &std::path::Path) -> tokio::process::Child {
+    let dir = &manager.layout().home_dir;
+    let path = dir.join("remote.toml");
+    let addr = manager.cluster_status().worker_server_addr.unwrap();
+    fs::write(&path,format!("[node]\nmaster='{addr}'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=2\n",dir.join("remote").display())).unwrap();
+    tokio::process::Command::new(bin)
+        .arg("--config")
+        .arg(path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
 }
 
 async fn compile(router: &Router) -> (i64, i64, Value) {
@@ -217,7 +184,7 @@ async fn compile(router: &Router) -> (i64, i64, Value) {
         router,
         Method::POST,
         &format!("{uri}/compile"),
-        None,
+        Some(json!({"source_code":created["strategy"]["source_code"].as_str().unwrap().replace("self.top_k = params",r#"_ctx.log(LogLevel::Info, "remote strategy init"); self.top_k = params"#)})),
         StatusCode::OK,
     )
     .await;
@@ -225,7 +192,7 @@ async fn compile(router: &Router) -> (i64, i64, Value) {
     assert_eq!(build["build_seq"], 1, "{compiled}");
     let build_id = build["id"].as_i64().unwrap();
     let source = build["source_code"].clone();
-    assert_eq!(source, created["strategy"]["source_code"]);
+    assert!(source.as_str().unwrap().contains("remote strategy init"));
     assert_eq!(
         get(
             router,
@@ -299,22 +266,25 @@ async fn submit(router: &Router, tasks: &str, body: Value) -> i64 {
     task["id"].as_i64().unwrap()
 }
 
-async fn started(listener: &TcpListener) -> TcpStream {
-    timeout(Duration::from_secs(45), listener.accept())
-        .await
-        .unwrap()
-        .unwrap()
-        .0
-}
-
-async fn terminated(mut socket: TcpStream) {
-    assert_eq!(
-        timeout(Duration::from_secs(5), socket.read(&mut [0]))
-            .await
-            .unwrap()
-            .unwrap(),
-        0
-    );
+async fn wait_task(manager: &JobManager, id: i64, waiting: bool) {
+    use qsuite_backtest_store::BacktestTaskStatus::*;
+    let store = manager.backtest_store().unwrap();
+    let mut changes = manager.backtest_updates();
+    let path = manager.backtest_task_log_path(id);
+    timeout(
+        Duration::from_secs(30),
+        changes.wait_for(|_| {
+            let record = store.get_backtest_task(id).unwrap();
+            matches!(record.status, Completed | Failed | Cancelled)
+                || (waiting && fs::read_to_string(&path).is_ok_and(|s| s.contains("等待算力节点")))
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    if waiting {
+        assert_eq!(store.get_backtest_task(id).unwrap().status, Running);
+    }
 }
 
 fn task(list: &Value, id: i64) -> &Value {
@@ -392,10 +362,22 @@ async fn strategy_workbench() {
     let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
     let dates = market_fixture(&layout);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = JobsConfig::new(layout);
-    cfg.qbacktest_bin = test_binary(dir.path(), listener.local_addr().unwrap().port());
+    cfg.max_concurrent_jobs = 0;
+    cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        heartbeat_interval_secs: 1,
+        heartbeat_timeout_secs: 8,
+    });
+    cfg.qbacktest_bin = binary("qbacktest");
+    let worker_bin = binary("qworker");
     let manager = JobManager::new(cfg).unwrap();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(shutdown).await }
+    });
     let router = build_router(manager.clone(), dir.path().join("web"));
     let (strategy, build, source) = compile(&router).await;
     let study_id = study(&router, "primary", &dates).await;
@@ -435,6 +417,12 @@ async fn strategy_workbench() {
         .await;
     }
     let first = submit(&router, &tasks, body("baseline")).await;
+    wait_task(&manager, first, true).await;
+    assert!(manager.demand_cores().unwrap() >= 4);
+    assert_eq!(manager.cluster_status().local_max_concurrent_jobs, 0);
+    assert!(manager.cluster_status().workers.is_empty());
+    assert_eq!(get(&router, &runs).await["total"], 0);
+    let mut worker = remote(&manager, &worker_bin);
     let second = submit(
         &router,
         &tasks,
@@ -444,25 +432,73 @@ async fn strategy_workbench() {
         }),
     )
     .await;
-    let malformed = submit(&router, &tasks, body("bad-json")).await;
-    let failed = submit(&router, &tasks, body("bad-exit")).await;
-    let slow = submit(&router, &tasks, body("slow")).await;
-    let process = started(&listener).await;
-    let queued = submit(&router, &tasks, body("pending")).await;
+    let mut bad_input = body("invalid");
+    bad_input["params"] = json!({"top_k":"0"});
+    let failed = submit(&router, &tasks, bad_input).await;
+    wait_task(&manager, failed, false).await;
     let list = get(&router, &tasks).await;
     let a = completed(&list, first);
     let b = completed(&list, second);
+    let cluster = manager.cluster_status();
+    assert!(
+        cluster.workers[0]
+            .telemetry
+            .warm_scopes
+            .iter()
+            .any(|scope| scope.starts_with("backtest:"))
+    );
+    let home = &manager.layout().home_dir;
+    assert!(!home.join(".local-qworker.toml").exists());
+    let cache = home.join("remote");
+    let manifest = DataStore::new(&cache).read_manifest().unwrap();
+    assert!(
+        cache
+            .join(&manifest.tables.daily_bar.unwrap().partitions[0].path)
+            .is_file()
+    );
+    let saved = manager
+        .backtest_store()
+        .unwrap()
+        .get_run(&b.to_string())
+        .unwrap();
+    assert_eq!(saved.equity_curve.len(), 21);
+    assert_eq!(saved.equity_curve[0].trade_date, dates[72]);
+    assert_eq!(saved.equity_curve[0].total_equity, Decimal::from(1_000_000));
+    assert_eq!(
+        saved.equity_curve[20].benchmark_close,
+        Some(Decimal::from(1092))
+    );
+    assert_eq!(saved.trades.len(), saved.summary.metrics.total_fills);
+    let trade = &saved.trades[0];
+    assert_eq!(trade.trade_date, dates[73].to_string());
+    assert_eq!(trade.security_id, "600008.SH");
+    assert_eq!(trade.price.parse::<Decimal>().unwrap(), Decimal::from(805));
+    let logs = fs::read_to_string(manager.backtest_task_log_path(first)).unwrap();
+    assert!(logs.contains("remote strategy init"), "{logs}");
+    assert_eq!(logs.matches("等待算力节点").count(), 1);
+    worker.kill().await.unwrap();
+    let slow = submit(&router, &tasks, body("slow")).await;
+    wait_task(&manager, slow, true).await;
+    let queued = submit(&router, &tasks, body("pending")).await;
+    let list = get(&router, &tasks).await;
+
     assert_eq!(task(&list, second)["request"]["params"]["top_k"], "2");
-    assert_eq!(task(&list, malformed)["status"], "failed");
-    assert_eq!(task(&list, failed)["error_message"], "synthetic failure");
+
+    assert_eq!(task(&list, failed)["status"], "failed");
     assert_eq!(task(&list, slow)["status"], "running");
     assert_eq!(task(&list, queued)["status"], "queued");
     assert_eq!(
         get(&router, &format!("{tasks}/{queued}/logs")).await["file_size"],
         0
     );
-    let logs = get(&router, &format!("{tasks}/{failed}/logs?offset=7&limit=9")).await;
-    assert_eq!(logs["content"], "synthetic");
+    let logs = get(&router, &format!("{tasks}/{failed}/logs")).await;
+    assert!(
+        logs["content"]
+            .as_str()
+            .unwrap()
+            .contains("调仓参数超出范围"),
+        "{logs}"
+    );
     assert_eq!(
         get(&router, &format!("{tasks}/{first}/logs")).await["eof"],
         true
@@ -526,10 +562,15 @@ async fn strategy_workbench() {
     )
     .await;
     assert_eq!(advanced["study"]["current_segment_seq"], 2);
-    terminated(process).await;
+
     let list = get(&router, &tasks).await;
     assert_eq!(task(&list, slow)["status"], "cancelled");
     assert_eq!(task(&list, queued)["status"], "cancelled");
+    assert!(
+        fs::read_to_string(manager.backtest_task_log_path(queued))
+            .unwrap()
+            .contains("回测任务已取消")
+    );
     api(
         &router,
         Method::DELETE,
@@ -539,8 +580,12 @@ async fn strategy_workbench() {
     )
     .await;
     let third = submit(&router, &tasks, body("holdout")).await;
+    wait_task(&manager, third, true).await;
+    let mut worker = remote(&manager, &worker_bin);
+    wait_task(&manager, third, false).await;
+    worker.kill().await.unwrap();
     let slow = submit(&router, &tasks, body("slow")).await;
-    let process = started(&listener).await;
+    wait_task(&manager, slow, true).await;
     let cancelled = api(
         &router,
         Method::POST,
@@ -550,7 +595,7 @@ async fn strategy_workbench() {
     )
     .await;
     assert_eq!(cancelled["status"], "cancelled");
-    terminated(process).await;
+
     assert!(
         get(&router, &format!("{tasks}/{slow}/logs")).await["content"]
             .as_str()
@@ -587,14 +632,9 @@ async fn strategy_workbench() {
     .await;
 
     let slow = submit(&router, &tasks, body("slow")).await;
-    let process = started(&listener).await;
-    let (stop, shutdown) = tokio::sync::watch::channel(false);
-    let scheduler = tokio::spawn({
-        let manager = manager.clone();
-        async move { manager.run_scheduler(shutdown).await }
-    });
+    wait_task(&manager, slow, true).await;
     stop.send_replace(true);
-    terminated(process).await;
+
     timeout(Duration::from_secs(5), scheduler)
         .await
         .unwrap()
@@ -607,8 +647,13 @@ async fn strategy_workbench() {
         "服务关闭，回测任务已中断"
     );
 
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(shutdown).await }
+    });
     let slow = submit(&router, &tasks, body("slow")).await;
-    let process = started(&listener).await;
+    wait_task(&manager, slow, true).await;
     api(
         &router,
         Method::PUT,
@@ -617,7 +662,7 @@ async fn strategy_workbench() {
         StatusCode::OK,
     )
     .await;
-    terminated(process).await;
+
     assert_eq!(
         task(&get(&router, &tasks).await, slow)["status"],
         "cancelled"
@@ -630,4 +675,10 @@ async fn strategy_workbench() {
         StatusCode::CONFLICT,
     )
     .await;
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), scheduler)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

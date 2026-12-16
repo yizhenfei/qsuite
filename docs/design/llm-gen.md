@@ -17,7 +17,7 @@
 1. **`qfactor` 作为唯一状态机与信息防火墙**：研究循环完全由本地 `qfactor` 进程驱动，外部 LLM 仅作为无状态的“公式生成器”，通过受控接口接收脱敏上下文并输出候选因子表达式，无法直接访问本地文件系统、数据库或任意评测命令。
 2. **彻底盲测（Blind Alpha Discovery）**：外部 LLM 仅知道自己在为“横截面股票排序策略”设计日频因子，**严禁向其暴露目标市场、具体股票池、回测起止年份、池内绝对股票数及任何验证集/测试集信息**，从根源阻断大模型调用预训练记忆对特定指数或历史风格进行事后拟合。
 3. **先质检、后去重**：绝大多数生成因子会止步于语法检查或训练集质量门槛；将相关性去重放在 Gate 1 通过之后，既大幅降低去重开销，又能保留 `rejected` 记录用于 `expr_hash` 拦截与迭代负样本反馈。
-4. **网络隔离边界**：`qsuite-factor`、`qsuite-eval` 与 `qsuite-factor-store` 继续保持 100% 离线、无网络依赖；所有外部 LLM HTTP 调用、Prompt 组装与信息遮罩逻辑封装在独立库 crate `crates/qsuite-llm` 中。
+4. **网络与计算分层隔离边界**：`qsuite-factor`、`qsuite-eval` 与 `qsuite-factor-store` 继续保持 100% 离线、无网络依赖；通用大模型 HTTP / Codex CLI 客户端封装在零领域耦合的 `crates/qsuite-llm-client` 中，Prompt 组装、信息遮罩与研究循环编排封装在 `crates/qsuite-mining` 中。
 
 ### 1.2 Workspace 模块增量划分
 
@@ -25,15 +25,16 @@
 | --- | --- | --- | --- |
 | `crates/qsuite-factor` | Library | `qsuite-core`, `qsuite-store` | 新增 AST 复杂度度量（节点数、嵌套深度、参数数），提供纯 DSL 元数据（字段、算子签名与类型规则）供脱敏上下文组装复用。 |
 | `crates/qsuite-eval` | Library | `qsuite-core`, `qsuite-store`, `qsuite-factor` | 新增截面标准化 Rank 指纹提取器（抽样 `i8` 量化）与两阶段相关性去重引擎（内存粗筛 + 全量严格交集精算），纯离线运行。 |
-| `crates/qsuite-factor-store` | Library | `qsuite-core`, `qsuite-factor`, `qsuite-eval` | SQLite Schema 升级至 `user_version = 2`，新增 `factor_fingerprints`、`mining_runs` 与 `mining_attempts` 三张表及匿名摘要查询接口。 |
-| `crates/qsuite-llm`（新增） | Library | `qsuite-core`, `qsuite-factor`, `qsuite-eval`, `qsuite-factor-store` | 信息防火墙与脱敏上下文组装器、OpenAI-compatible HTTP 客户端（复用 `ureq`）、结构化输出解析与自动修复、Gate 1/Gate 2 裁决与研究循环编排器。 |
+| `crates/qsuite-factor-store` | Library | `qsuite-core`, `qsuite-factor`, `qsuite-factor-types`, `qsuite-storage` | SQLite Schema 升级，维护 `factor_fingerprints`、`mining_runs`、`mining_attempts` 与 `mining_messages` 表及匿名摘要查询接口，零计算引擎与网络依赖。 |
+| `crates/qsuite-llm-client` | Library | 无（零内部领域依赖） | OpenAI-compatible HTTP 客户端（复用 `ureq`）、Codex CLI 子进程客户端、Token 用量与 `LlmConfig` 校验。 |
+| `crates/qsuite-mining` | Library | `qsuite-core`, `qsuite-data-engine`, `qsuite-factor`, `qsuite-eval`, `qsuite-factor-types`, `qsuite-factor-store`, `qsuite-llm-client` | 信息防火墙与脱敏上下文组装器、结构化输出解析与自动修复、Gate 0/1/2 裁决、单主窗口探测与研究循环编排器。 |
 | `bins/qfactor` | Binary | 上述全部库 crate | 新增 `qfactor dedup` 与 `qfactor mine` 子命令，仅保留 CLI 参数解析、配置加载与终端报告输出。 |
 
 ---
 
 ## 2. 信息防火墙与盲测遮罩规范
 
-为了防止外部 LLM 从直接上下文或旁路反馈中反推出市场、股票池或回测区间，所有发往外部模型的数据必须经过 `qsuite-llm` 的**白名单序列化器**，未在白名单内的字段在类型系统层面不可进入 Prompt。
+为了防止外部 LLM 从直接上下文或旁路反馈中反推出市场、股票池或回测区间，所有发往外部模型的数据必须经过 `qsuite-mining` 的**白名单序列化器**，未在白名单内的字段在类型系统层面不可进入 Prompt。
 
 ### 2.1 上下文白名单（允许发送给 LLM）
 

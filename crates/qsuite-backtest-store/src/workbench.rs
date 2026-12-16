@@ -1,5 +1,5 @@
 use crate::{BacktestRunSummary, StoredBacktestTrade};
-use qsuite_backtest::DailyEquityRow;
+use qsuite_factor_types::backtest::DailyEquityRow;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]

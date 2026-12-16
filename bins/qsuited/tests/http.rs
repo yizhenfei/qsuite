@@ -9,7 +9,7 @@ use qsuite_factor_store::{
     FactorStore, MiningMessageRole, UpdateStatusInput,
 };
 use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
-use qsuite_llm::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
+use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::default_deepseek_schedules;
 use qsuite_storage::{StorageSettings, config};
 use qsuited::http::build_router;
@@ -23,13 +23,11 @@ use tokio::{
 };
 use tower::ServiceExt as _;
 
-fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
+#[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
+mod mining;
+
+fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("qworker");
-    if let Some(script) = script {
-        fs::write(&binary, format!("#!/usr/bin/env python3\n{script}\n")).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    }
     let configuration = dir.path().join("qsuited.toml");
     fs::write(
         &configuration,
@@ -38,7 +36,8 @@ fn fixture(script: Option<&str>) -> (TempDir, JobManager, Router) {
     .unwrap();
     let layout = config::resolve(Some(configuration)).unwrap();
     let manager = JobManager::new(JobsConfig {
-        qworker_bin: binary,
+        wave_hook: hook,
+        qworker_bin: std::env::current_exe().unwrap(),
         cancel_grace_secs: 1,
         ..JobsConfig::new(layout)
     })
@@ -259,10 +258,388 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
     (parent.id, child.id)
 }
 
-fn curation_market(manager: &JobManager) {
+fn combine_study(manager: &JobManager, name: &str) -> i64 {
+    use qsuite_factor_store::*;
+    let store = FactorStore::new(manager.layout().db_path());
+    let study = store
+        .create_study(CreateStudyInput {
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            set_default: false,
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-11".into(),
+                    end_date: Some("2024-01-17".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2024-01-18".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+        })
+        .unwrap();
+    if study.is_default {
+        factor_library(manager);
+        Connection::open(store.path()).unwrap().execute_batch(
+            "UPDATE factor_evals SET data_latest_date='2024-01-17',start_date='2024-01-11',end_date='2024-01-17'"
+        ).unwrap();
+    } else {
+        for expr in ["close", "high"] {
+            store
+                .create_factor_in_study(
+                    study.id,
+                    CreateFactorInput {
+                        name: None,
+                        description: None,
+                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                        parents: &[],
+                        source: FactorSource::Manual,
+                        source_model: None,
+                    },
+                )
+                .unwrap();
+        }
+    }
+    Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+    study.id
+}
+
+fn combine_body(train_window: usize) -> Value {
+    let mut input = qsuite_factor_store::CreateStudyCombineRunInput::default();
+    input.combine_config.train_window = train_window;
+    input.combine_config.valid_window = 0;
+    input.combine_config.label_horizon = 1;
+    input.combine_config.retrain_every = 3;
+    input.combine_config.lgbm.num_boost_round = 3;
+    input.combine_config.lgbm.num_threads = 1;
+    json!(input)
+}
+
+#[tokio::test]
+async fn combine_http_filters_reservations_and_active_cancellation() {
+    let (_dir, manager, router) = fixture(None);
+    let study = combine_study(&manager, "queue");
+    let other = combine_study(&manager, "other");
+    let url = format!("/api/studies/{study}/combine-runs");
+    let store = FactorStore::new(manager.layout().db_path());
+    let active = store
+        .create_study_combine_run(Some("queue"), &Default::default())
+        .unwrap()
+        .id;
+    store.mark_study_combine_run_running(active).unwrap();
+    assert!(
+        store
+            .record_study_combine_run_progress(active, 1, 2, "started")
+            .unwrap()
+    );
+    let queued = store
+        .create_study_combine_run(
+            Some("queue"),
+            &serde_json::from_value(combine_body(4)).unwrap(),
+        )
+        .unwrap();
+    let id = queued.id;
+    api(
+        &router,
+        Method::POST,
+        &url,
+        Some(combine_body(4)),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    for (status, expected) in [("running", active), ("queued", id)] {
+        let runs = get(&router, &format!("{url}?status={status}")).await;
+        assert_eq!(runs.as_array().unwrap().len(), 1);
+        assert_eq!(runs[0]["id"], expected);
+    }
+    assert_eq!(
+        get(&router, &format!("{url}/{active}")).await["log_text"],
+        "started"
+    );
+    api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{other}/combine-runs/{active}"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{other}/combine-runs/{active}/cancel"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    let warnings = get(&router, &format!("/api/studies/{study}")).await;
+    assert!(
+        warnings["advance_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "active_combine_runs")
+    );
+    for run in [id, active] {
+        let cancelled = api(
+            &router,
+            Method::POST,
+            &format!("{url}/{run}/cancel"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(cancelled["status"], "cancelled");
+    }
+    let ended = get(&router, &format!("{url}?status=ended&limit=1")).await;
+    assert_eq!(ended.as_array().unwrap().len(), 1);
+    assert_eq!(ended[0]["id"], id);
+    assert_eq!(
+        get(&router, &format!("{url}?status=cancelled"))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move { manager.run_scheduler(rx).await });
+    let wait_running = |id| {
+        let store = &store;
+        async move {
+            timeout(Duration::from_secs(5), async {
+                while store
+                    .get_study_combine_run(id)
+                    .unwrap()
+                    .run
+                    .consecutive_failures
+                    == 0
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                assert_eq!(
+                    store.get_study_combine_run(id).unwrap().run.status,
+                    qsuite_factor_store::StudyCombineRunStatus::Running
+                );
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let run = api(
+        &router,
+        Method::POST,
+        &url,
+        Some(combine_body(4)),
+        StatusCode::CREATED,
+    )
+    .await;
+    wait_running(run["id"].as_i64().unwrap()).await;
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/studies/{study}"),
+        Some(json!({"status":"voided"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&router, &format!("{url}?status=cancelled"))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let other_url = format!("/api/studies/{other}");
+    let run = api(
+        &router,
+        Method::POST,
+        &format!("{other_url}/combine-runs"),
+        Some(combine_body(4)),
+        StatusCode::CREATED,
+    )
+    .await;
+    wait_running(run["id"].as_i64().unwrap()).await;
+    api(
+        &router,
+        Method::POST,
+        &format!("{other_url}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&router, &format!("{other_url}/combine-runs/{}", run["id"])).await["status"],
+        "cancelled"
+    );
+    tx.send_replace(true);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
+    let (_dir, manager, router) = fixture(None);
+    curation_market(&manager, 25);
+    let study = combine_study(&manager, "combo");
+    let url = format!("/api/studies/{study}");
+    let benchmark = format!("{url}/single-factor-benchmark");
+    let best = get(&router, &benchmark).await;
+    assert_eq!(best["name"], "parent_factor");
+    assert_eq!(best["ir"], 1.25);
+    api(
+        &router,
+        Method::GET,
+        &format!("{benchmark}?segment_seq=2"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let warnings = get(&router, &url).await;
+    assert!(
+        warnings["advance_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "no_accepted_combo_models")
+    );
+    let runs = format!("{url}/combine-runs");
+    let mut models = Vec::new();
+    for window in [4, 5] {
+        let run = timeout(
+            Duration::from_secs(20),
+            api(
+                &router,
+                Method::POST,
+                &format!("{runs}?wait=true"),
+                Some(combine_body(window)),
+                StatusCode::OK,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run["status"], "completed", "{run}");
+        let detail = get(&router, &format!("{runs}/{}", run["id"])).await;
+        assert!(detail["log_text"].as_str().unwrap().contains("Fold 1/"));
+        assert_eq!(detail["done_folds"], detail["total_folds"]);
+        let model = run["result_factor_id"].as_i64().unwrap();
+        models.push(model);
+        api(
+            &router,
+            Method::PUT,
+            &format!("/api/factors/{model}?study_id={study}"),
+            Some(json!({"status":"accepted"})),
+            StatusCode::OK,
+        )
+        .await;
+    }
+    api(
+        &router,
+        Method::POST,
+        &runs,
+        Some(combine_body(4)),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    let page = get(&router, &format!("/api/factors?study_id={study}&kind=lgbm")).await;
+    assert_eq!(
+        page["status_counts"],
+        json!({"total":2,"accepted":2,"evaluated":0,"draft":0,"rejected":0})
+    );
+    let completed = get(&router, &format!("{runs}?status=completed")).await;
+    assert_eq!(completed.as_array().unwrap().len(), 2);
+    assert_eq!(
+        completed,
+        get(&router, &format!("{runs}?status=ended")).await
+    );
+    let warnings = get(&router, &url).await;
+    assert!(
+        warnings["advance_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "multiple_accepted_combo_models")
+    );
+    assert_eq!(warnings["accepted_lgbm_count"], 2);
+    let other = combine_study(&manager, "short");
+    let advanced = api(
+        &router,
+        Method::POST,
+        &format!("{url}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(advanced["study"]["current_segment_seq"], 2);
+    assert!(get(&router, &benchmark).await.is_null());
+    assert_eq!(
+        get(&router, &format!("{benchmark}?segment_seq=1")).await,
+        best
+    );
+
+    let other_runs = format!("/api/studies/{other}/combine-runs");
+    let failed = timeout(
+        Duration::from_secs(20),
+        api(
+            &router,
+            Method::POST,
+            &format!("{other_runs}?wait=true"),
+            Some(combine_body(240)),
+            StatusCode::OK,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["consecutive_failures"], 1);
+    assert!(
+        failed["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("insufficient history")
+    );
+    assert_eq!(
+        get(&router, &format!("{other_runs}?status=failed")).await,
+        json!([failed])
+    );
+    let db = Connection::open(manager.layout().db_path()).unwrap();
+    for model in models {
+        let count:i64 = db.query_row("SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",[study,model],|row|row.get(0)).unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+fn curation_market(manager: &JobManager, days: u8) {
     use qsuite_core::*;
     let market = qsuite_store::DataStore::new(manager.layout().market_dir());
-    let dates: Vec<_> = (1..=12)
+    let dates: Vec<_> = (1..=days)
         .map(|d| TradeDate::from_ymd(2024, 1, d).unwrap())
         .collect();
     market
@@ -276,12 +653,26 @@ fn curation_market(manager: &JobManager) {
         )
         .unwrap();
     let listed = "2010-01-04".parse().unwrap();
-    let mut info =
-        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let index = "000905.SH".parse().unwrap();
+    let mut info = vec![
+        SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap(),
+        SecurityInfo::index(index, "CSI 500", listed, None).unwrap(),
+    ];
+    let mut members = Vec::new();
+    let mut industries = Vec::new();
     let mut bars = Vec::new();
     for i in 0..12u32 {
         let id = format!("6000{i:02}.SH").parse().unwrap();
         info.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        industries.push(SecurityIndustry {
+            security_id: id,
+            in_date: dates[0],
+            out_date: None,
+            sector: "Industry".into(),
+            industry: "Industry".into(),
+            subindustry: "Industry".into(),
+        });
         for (day, &trade_date) in dates.iter().enumerate() {
             let close = 10000 + i * 10 + day as u32 * (i + 1);
             bars.push(DailyBar {
@@ -303,6 +694,25 @@ fn curation_market(manager: &JobManager) {
         }
     }
     market.publish_security_info(&info).unwrap();
+    let index_bars = dates
+        .into_iter()
+        .map(|day| {
+            IndexDailyBar::new(
+                index,
+                day,
+                1.into(),
+                1.into(),
+                1.into(),
+                1.into(),
+                1.into(),
+                100,
+                100.into(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    market.publish_index_tables(&index_bars, &members).unwrap();
+    market.publish_security_industry(&industries).unwrap();
     market
         .publish_market_tables(&[], &[(2024, bars)].into(), true)
         .unwrap();
@@ -311,7 +721,7 @@ fn curation_market(manager: &JobManager) {
 #[tokio::test]
 async fn background_tasks_lifecycle_http() {
     let (_dir, manager, router) = fixture(None);
-    curation_market(&manager);
+    curation_market(&manager, 12);
     let base = "/api/background-tasks";
     let body = json!({"kind":"factor_curation","params":{"mode":"full_rebuild","batch_size":1}});
     api(
@@ -455,7 +865,7 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
     use qsuite_factor_store::{CurationRunMode, CurationRunStatus};
     use qsuite_jobs::BackgroundTaskStatus;
     let (_dir, manager, router) = fixture(None);
-    curation_market(&manager);
+    curation_market(&manager, 12);
     create_study(&router, "recovery").await;
     factor_library(&manager);
     let run = manager
@@ -623,7 +1033,7 @@ async fn curation_and_seed_http() {
         StatusCode::CONFLICT,
     )
     .await;
-    curation_market(&manager);
+    curation_market(&manager, 12);
     let run = api(
         &router,
         Method::POST,
@@ -685,6 +1095,14 @@ async fn curation_and_seed_http() {
     }
     let list = get(&router, &history).await;
     assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    assert!(
+        !manager
+            .layout()
+            .home_dir
+            .join(".local-qworker.toml")
+            .exists()
+    );
     assert_eq!(list[0]["status"], "completed");
     assert_eq!(list[2]["status"], "cancelled");
     api(
@@ -729,9 +1147,11 @@ async fn factors_http_filters_sorts_paginates_and_returns_full_detail() {
         assert_eq!(ids, expected, "{query}");
         assert_eq!(page["total"], expected.len());
         assert_eq!(page["universes"], json!(["stocks"]));
+        let count = usize::from(query != "kind=lgbm");
         assert_eq!(
             page["status_counts"],
-            json!({"total": 2, "draft": 1, "evaluated": 1, "accepted": 0, "rejected": 0})
+            json!({"total": 2 * count, "draft": count, "evaluated": count, "accepted": 0, "rejected": 0}),
+            "{query}"
         );
     }
     let default_page = get(&router, "/api/factors?limit=1").await;
@@ -825,6 +1245,59 @@ async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
     assert_eq!(full["factor"]["description"], Value::Null);
     assert_eq!(full["factor"]["status_note"], "Reviewed");
     assert_eq!(full["factor"]["status"], "accepted");
+}
+
+#[tokio::test]
+async fn factor_import_settings_persist_only_valid_updates() {
+    let (_dir, _manager, router) = fixture(None);
+    let url = "/api/settings/factor-import";
+    let defaults = json!({
+        "min_ir": 1.25, "min_fitness": 1.0, "min_rank_ic_mean": 0.02,
+        "max_two_sided_turnover": 1.40, "max_abs_rank_corr": 0.70,
+        "min_positive_year_ratio": 0.70, "min_autocorr": null, "auto_flip_sign": true
+    });
+    let initial = get(&router, url).await;
+    assert_eq!(initial["current"], defaults);
+    assert_eq!(initial["defaults"], defaults);
+
+    let input = json!({
+        "min_ir": null, "min_fitness": 0.5, "min_rank_ic_mean": 0.0,
+        "max_two_sided_turnover": null, "max_abs_rank_corr": 1.0,
+        "min_positive_year_ratio": null, "min_autocorr": -1.0, "auto_flip_sign": false
+    });
+    let saved = api(
+        &router,
+        Method::PUT,
+        url,
+        Some(input.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(saved["current"], input);
+    assert_eq!(saved["defaults"], defaults);
+    assert_eq!(get(&router, url).await, saved);
+
+    for (field, value) in [
+        ("max_two_sided_turnover", -0.1),
+        ("min_positive_year_ratio", 1.5),
+        ("min_rank_ic_mean", 1.01),
+        ("max_abs_rank_corr", 0.0),
+        ("min_autocorr", -1.01),
+    ] {
+        let mut invalid = input.clone();
+        invalid[field] = json!(value);
+        api(
+            &router,
+            Method::PUT,
+            url,
+            Some(invalid),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(get(&router, url).await, saved);
+    }
+    api(&router, Method::PUT, url, Some(defaults), StatusCode::OK).await;
+    assert_eq!(get(&router, url).await, initial);
 }
 
 #[tokio::test]
@@ -953,25 +1426,157 @@ async fn submit(router: &Router) -> i64 {
 }
 
 #[tokio::test]
+async fn site_settings_allow_control_plane_only() {
+    let (_dir, _manager, router) = fixture(None);
+    let uri = "/api/settings/site";
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"max_concurrent_jobs":0})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["local_max_concurrent_jobs"], 0);
+    assert_eq!(status["cluster_max_concurrent_jobs"], 0);
+    assert_eq!(status["total_compute_threads"], 0);
+    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"max_concurrent_jobs":65})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+}
+
+#[tokio::test]
+async fn remote_worker_serves_job_between_model_requests() {
+    let server = mining::Server::new(0).await;
+    let layout = config::resolve(Some(server.path.clone())).unwrap();
+    mining::seed_study(&FactorStore::new(layout.db_path()), "default");
+    let mut cfg = JobsConfig::new(layout);
+    cfg.max_concurrent_jobs = 0;
+    cfg.qworker_bin = server.dir.path().join("missing-local-worker");
+    cfg.worker_server = Some(config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        ..Default::default()
+    });
+    let manager = JobManager::new(cfg).unwrap();
+    let mut provider = manager.store().get_provider("deepseek").unwrap().input;
+    provider.endpoint.clone_from(&server.endpoint);
+    manager
+        .store()
+        .update_provider("deepseek", &provider)
+        .unwrap();
+    let router = build_router(manager.clone(), server.dir.path().join("web"));
+    assert_eq!(
+        get(&router, "/api/status").await["qworker_available"],
+        false
+    );
+    let (shutdown, rx) = watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(rx).await }
+    });
+    let addr = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(addr) = manager.cluster_status().worker_server_addr {
+                break addr;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let path = server.dir.path().join("remote.toml");
+    qsuite_storage::fs::atomic_write_str(&path, &format!("[node]\nmaster='{addr}'\nname='spot'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=2\n",server.dir.path().join("cache").display())).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let target = exe
+        .ancestors()
+        .find(|p| p.ends_with("deps") || p.ends_with("build"))
+        .unwrap()
+        .parent()
+        .unwrap();
+    let mut worker = tokio::process::Command::new(target.join("qworker"))
+        .arg("--config")
+        .arg(path)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let job = api(&router, Method::POST, "/api/jobs", Some(json!({
+        "model_id":1,
+        "config_toml": mining::CONFIG.replace("[eval]", "[eval]\nend_date = ''").replace("reasoning_effort = \"medium\"", ""),
+        "cost_policy":{"max_cost_per_factor":"1","window_secs":3600}
+    })), StatusCode::CREATED).await;
+    let id = job["id"].as_i64().unwrap();
+    assert_eq!(job["active_workers"], json!([]));
+    mining::respond(server.request().await.0, &["to_raw_number(volume)"]).await;
+    let (_waiting, _) = server.request().await;
+    let workers = get(&router, "/api/workers").await;
+    assert_eq!(workers.as_array().unwrap().len(), 1);
+    let node = &workers[0];
+    assert_eq!(node["kind"], "remote");
+    assert_eq!(node["state"], "active");
+    assert_eq!(node["compute_threads"], 2);
+    assert!(node["cpu_cores"].as_u64().unwrap() > 0);
+    assert_eq!(node["active_batches"], 0);
+    assert_eq!(node["active_jobs"], json!([id]));
+    let status = get(&router, "/api/status").await;
+    assert_eq!(status["online_remote_workers"], 1);
+    assert_eq!(status["cluster_max_concurrent_jobs"], 1);
+    assert_eq!(status["max_concurrent_jobs"], 1);
+    assert_eq!(status["total_compute_threads"], 2);
+    assert_eq!(status["qworker_available"], true);
+    let detail = format!("/api/jobs/{id}");
+    assert_eq!(
+        get(&router, "/api/jobs").await[0]["active_workers"],
+        json!(["spot"])
+    );
+    assert_eq!(
+        get(&router, &detail).await["active_workers"],
+        json!(["spot"])
+    );
+    worker.kill().await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        while !manager.cluster_status().workers.is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let job = get(&router, &detail).await;
+    assert_eq!(job["status"], "running");
+    assert_eq!(job["active_workers"], json!([]));
+    manager.cancel_job(id).unwrap();
+    shutdown.send_replace(true);
+    timeout(Duration::from_secs(10), scheduler)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn jobs_http_exposes_metrics_incremental_logs_and_running_cancellation() {
-    let (_dir, manager, router) = fixture(Some(
-        r#"
-import json, os, sys
-print(json.dumps(dict(event="worker_ready",pid=os.getpid(),compute_threads=1)),flush=True)
-for line in sys.stdin:
-    cmd=json.loads(line)
-    if cmd["cmd"]=="drain":
-        break
-    def emit(event,**data):
-        print(json.dumps(dict(event=event,task_id=cmd["task_id"],**data)),flush=True)
-    if cmd["cmd"]=="cancel_task":
-        emit("task_log",line="stopped-via-cancel")
-        emit("task_finished",exit_code=0,interrupted=True,error=None,stop_reason="stop_requested")
-    else:
-        emit("task_progress",progress={"event":"run_started","run_id":100,"model":"deepseek-flash"})
-        emit("task_progress",progress={"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":4,"accepted":1,"quality_failed":2,"too_correlated":1,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}})
-    "#,
-    ));
+    let (_dir, manager, router) = fixture(Some(std::sync::Arc::new(|w| {
+        (w.progress)(json!({"event":"run_started","run_id":100,"model":"deepseek-flash"}));
+        (w.progress)(
+            json!({"event":"round_completed","run_id":100,"round_no":1,"timestamp":"2026-12-07T06:00:00Z","generated":4,"accepted":1,"quality_failed":2,"too_correlated":1,"input_cache_hit_tokens":10,"input_cache_miss_tokens":20,"output_tokens":30,"timing":{"llm_ms":22}}),
+        );
+        while !w.stop.load(std::sync::atomic::Ordering::Acquire)
+            && !w.drain.load(std::sync::atomic::Ordering::Acquire)
+        {
+            std::thread::sleep(Duration::from_millis(10))
+        }
+        (w.log)("stopped-via-cancel".into());
+        0
+    })));
     assert_eq!(get(&router, "/api/health").await, json!({"status":"ok"}));
     let first = submit(&router).await;
     let second = submit(&router).await;
@@ -1864,6 +2469,79 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
 }
 
 #[tokio::test]
+async fn advancing_past_the_final_segment_keeps_mining_queued() {
+    let (_dir, _manager, router) = study_fixture();
+    let study = api(
+        &router,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name":"single","universe":"000905.SH","neutralize":"sector","set_default":true,
+            "segments":[{"name":"训练","start_date":"2020-01-02","end_date":"2025-01-02"}],
+            "phases":[{"phase_kind":"factor_mining","segment_seq":1}]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let job = submit(&router).await;
+    let error = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{}/advance", study["id"]),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(
+        error["error"]["message"],
+        "already at final segment; mark study completed instead"
+    );
+    let queued = get(&router, &format!("/api/jobs/{job}")).await;
+    assert_eq!(queued["study_id"], study["id"]);
+    assert_eq!(queued["status"], "queued");
+    assert!(queued["stop_reason"].is_null());
+}
+
+#[tokio::test]
+async fn failed_job_cancellation_rolls_back_study_transitions() {
+    let (_dir, manager, router) = study_fixture();
+    let id = create_study(&router, "rollback").await;
+    let url = format!("/api/studies/{id}");
+    let job = submit(&router).await;
+    manager
+        .db_pool()
+        .with_writer(|db| {
+            db.execute_batch(
+                "CREATE TEMP TRIGGER reject_cancel BEFORE UPDATE OF stop_reason ON jobs
+                 WHEN NEW.stop_reason='user_stopped'
+                 BEGIN SELECT RAISE(ABORT, 'cancellation failed'); END;",
+            )
+        })
+        .unwrap();
+    for (method, path, body) in [
+        (Method::POST, format!("{url}/advance"), None),
+        (Method::PUT, url.clone(), Some(json!({"status":"voided"}))),
+    ] {
+        api(
+            &router,
+            method,
+            &path,
+            body,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        let detail = get(&router, &url).await;
+        assert_eq!(detail["study"]["status"], "active");
+        assert_eq!(detail["study"]["current_segment_seq"], 1);
+        assert_eq!(
+            get(&router, &format!("/api/jobs/{job}")).await["status"],
+            "queued"
+        );
+    }
+}
+
+#[tokio::test]
 async fn voiding_study_cancels_its_jobs() {
     let (_dir, _manager, router) = study_fixture();
     create_study(&router, "甲").await;
@@ -2041,4 +2719,90 @@ async fn mining_universes_use_published_coverage_and_legacy_tables() {
         StatusCode::CREATED,
     )
     .await;
+}
+
+#[tokio::test]
+async fn autoscaler_settings_validate_persist_and_release() {
+    let (dir, manager, router) = fixture(None);
+    let uri = "/api/autoscaler";
+    let settings = "/api/autoscaler/settings";
+    let initial = get(&router, uri).await;
+    assert_eq!(initial["configured"], false);
+    assert_eq!(initial["settings"], initial["defaults"]);
+    assert_eq!(initial["settings"]["idle_shutdown_secs"], 600);
+    for bad in [
+        json!({"max_instances":17}),
+        json!({"idle_shutdown_secs":59}),
+        json!({"idle_shutdown_secs":86401}),
+    ] {
+        api(
+            &router,
+            Method::PUT,
+            settings,
+            Some(bad),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    api(
+        &router,
+        Method::PUT,
+        settings,
+        Some(json!({"region_id":"other"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    let mut cfg = JobsConfig::new(manager.layout().clone());
+    cfg.worker_server = Some(config::WorkerServerConfig {
+        bind: Some("127.0.0.1:7879".parse().unwrap()),
+        auth_token: Some("private-token".into()),
+        ..Default::default()
+    });
+    cfg.autoscaler.aliyun = Some(config::AliyunAutoscalerConfig {
+        access_key_id: "private-id".into(),
+        access_key_secret: "private-secret".into(),
+        region_id: "cn-test".into(),
+        master_private_ip: "10.0.0.1".into(),
+        security_group_id: "sg".into(),
+        vswitch_ids: vec!["vsw-a".into()],
+        instance_types: vec!["ecs.c8a.4xlarge".into()],
+        endpoint: Some("http://127.0.0.1:1".into()),
+        ..Default::default()
+    });
+    drop(router);
+    drop(manager);
+    let reload = || {
+        build_router(
+            JobManager::new(cfg.clone()).unwrap(),
+            dir.path().join("web"),
+        )
+    };
+    let router = reload();
+    let expected = json!({"enabled":true,"max_instances":3,"idle_shutdown_secs":120,"allow_pay_as_you_go_fallback":false});
+    let saved = api(
+        &router,
+        Method::PUT,
+        settings,
+        Some(expected.clone()),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(saved["configured"], true);
+    assert_eq!(saved["provider"]["region_id"], "cn-test");
+    assert!(!saved.to_string().contains("private-"));
+    drop(router);
+    let router = reload();
+    assert_eq!(get(&router, uri).await["settings"], expected);
+    let released = api(
+        &router,
+        Method::POST,
+        "/api/autoscaler/release-all",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(released["settings"]["enabled"], false);
+    assert_eq!(released["settings"]["max_instances"], 3);
+    drop(router);
+    assert_eq!(get(&reload(), uri).await["settings"], released["settings"]);
 }

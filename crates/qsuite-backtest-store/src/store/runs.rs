@@ -3,7 +3,7 @@ use crate::{
     BacktestRunSummary, BacktestStoreError as Error, StoredBacktestTrade, types::equity_from_row,
     workbench::*,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
 fn visible(db: &Connection, study: i64, max: i32, id: i64) -> Result<BacktestRunSummary> {
@@ -16,7 +16,7 @@ fn visible(db: &Connection, study: i64, max: i32, id: i64) -> Result<BacktestRun
     .ok_or_else(|| Error::NotFound(format!("run {id}")))
 }
 
-fn curve(db: &Connection, id: i64) -> Result<Vec<qsuite_backtest::DailyEquityRow>> {
+fn curve(db: &Connection, id: i64) -> Result<Vec<qsuite_factor_types::backtest::DailyEquityRow>> {
     Ok(db
         .prepare("SELECT * FROM backtest_equity WHERE run_id=? ORDER BY trade_date")?
         .query_map([id], equity_from_row)?
@@ -32,7 +32,8 @@ impl BacktestStore {
         limit: usize,
         offset: usize,
     ) -> Result<BacktestRunPage> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
         let filter = "FROM backtest_runs
              WHERE study_id=?1
              AND segment_seq<=?2
@@ -62,7 +63,8 @@ impl BacktestStore {
         max: i32,
         id: i64,
     ) -> Result<BacktestRunDetail> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
         let (summary, build_seq, frozen_source_code, trade_count) = tx
             .query_row(
                 "SELECT r.*, b.build_seq, b.source_code,(SELECT count(*)
@@ -104,7 +106,8 @@ impl BacktestStore {
         limit: usize,
         offset: usize,
     ) -> Result<BacktestTradePage> {
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
         visible(&tx, study, max, id)?;
         let filter = "FROM backtest_trades
              WHERE run_id=?1
@@ -134,7 +137,15 @@ impl BacktestStore {
         editable: i32,
         id: i64,
     ) -> Result<BacktestRunSummary> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.pool
+            .write_tx(|tx| Self::delete_run_in_study_in(tx, study, editable, id))
+    }
+    pub fn delete_run_in_study_in(
+        tx: &Connection,
+        study: i64,
+        editable: i32,
+        id: i64,
+    ) -> Result<BacktestRunSummary> {
         let run = tx
             .query_row(
                 "SELECT * FROM backtest_runs WHERE study_id=? AND id=?",
@@ -149,7 +160,7 @@ impl BacktestStore {
             )));
         }
         tx.execute("DELETE FROM backtest_runs WHERE id=?", [id])?;
-        tx.commit()?;
+
         Ok(run)
     }
 
@@ -164,7 +175,8 @@ impl BacktestStore {
                 "comparison requires 2 to 4 distinct run IDs".into(),
             ));
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let conn = self.pool.read();
+        let tx = conn.unchecked_transaction()?;
         ids.iter()
             .map(|&id| {
                 let summary = visible(&tx, study, max, id)?;
