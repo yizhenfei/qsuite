@@ -278,7 +278,7 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
-        qsuite_backtest_store::BacktestStore::from_pool(store.pool().clone())?
+        qsuite_backtest_store::BacktestStore::from_pool(store.pool().clone())
             .recover_interrupted_backtest_tasks("服务重启，在途回测任务已中断")?;
         let factors = FactorStore::from_pool(store.pool().clone());
         let _ = factors.recover_stale_curation_runs();
@@ -597,7 +597,7 @@ impl JobManager {
         }
         Ok(mining_cores
             .saturating_add(
-                self.backtest_store()?
+                self.backtest_store()
                     .count_active_backtest_tasks()?
                     .saturating_mul(4),
             )
@@ -715,7 +715,7 @@ impl JobManager {
             uptime_secs: self.inner.started.elapsed().as_secs(),
             running_jobs: job_counts[&JobStatus::Running],
             active_background_tasks: self.store().active_background_tasks()?
-                + self.backtest_store()?.count_active_backtest_tasks()? as u64,
+                + self.backtest_store().count_active_backtest_tasks()? as u64,
             job_counts,
             max_concurrent_jobs: cluster.cluster_max_concurrent_jobs,
             local_max_concurrent_jobs: cluster.local_max_concurrent_jobs,
@@ -1025,7 +1025,7 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
-        self.backtest_store()?
+        self.backtest_store()
             .recover_interrupted_backtest_tasks("服务重启，在途回测任务已中断")?;
 
         self.recover_background_tasks()?;

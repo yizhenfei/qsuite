@@ -233,7 +233,7 @@ flowchart LR
 - **单写连接串行化（零 `SQLITE_BUSY`、零 `'static` 深拷贝）**：全进程所有写操作（任务调度、多波次并发挖掘落库、精选与种子检查点、Web 端元数据变更及后台 WAL 截断）统一经由 `SqlitePool` 内的唯一可写连接在 `TransactionBehavior::Immediate` 下短事务串行提交，持久复用 `prepare_cached` 预编译语句缓存，无需旁路互斥锁或 `'static` 闭包拷贝。
 - **池化只读并发**：维护固定容量的只读连接池（`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`，默认 4 条），高频 Web 轮询与后台落库完全并行互不阻塞。
 - **跨命名空间原子事务**：依托共享 `SqlitePool::write_tx`，跨模块联动（如研究课题单向推进 `advance_study`、课题作废 `update_study` 同步取消在途挖掘任务与种子批跑、后台治理任务绑定精选运行记录）均在同一个 `BEGIN IMMEDIATE ... COMMIT` 事务内原子校验并提交，任一前置校验失败自动整体回滚。
-- **离线 CLI 惰性兼容**：`qfactor` 等离线命令行工具仍可按路径惰性构造 `FactorStore::with_config`，保持“库文件不存在时只读命令不隐式创建空库、`--dry-run` 不触发迁移写盘”的体验。
+- **离线 CLI 惰性兼容**：`qfactor`、`qbacktest` 等离线命令行工具使用显式带场景前缀的 `FactorStore::open_cli_lazy` / `BacktestStore::open_cli_with_config` 按路径打开连接，既保持“库文件不存在时只读命令不隐式创建空库、`--dry-run` 不触发迁移写盘”的体验，又在 API 命名上与常驻服务的无锁 `from_pool` 形成清晰阻力差。
 
 ### 5.4 命名空间化 Schema 迁移引擎（`schema_migrations`）
 

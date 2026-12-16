@@ -85,7 +85,7 @@ pub fn resolve_in_study(
     }
     let mut bindings = Vec::new();
     let mut resolved = BTreeSet::new();
-    let store = FactorStore::with_config(layout.db_path(), sqlite);
+    let store = FactorStore::open_cli_lazy(layout.db_path(), sqlite);
     let models_dir = layout.models_artifacts_dir();
     let mut engine = qsuite_data_engine::DataEngine::new(market.clone());
     let mut factors = BTreeMap::new();

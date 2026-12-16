@@ -10,7 +10,7 @@ fn migrate_populated_v2() {
     conn.execute("INSERT INTO backtest_runs (name,strategy_name,strategy_version,strategy_description,plugin_sha256,start_date,end_date,data_latest_date,initial_cash,final_equity,config_json,params_json,metrics_json,created_at,study_id,segment_seq)
         VALUES ('old','example','1','','hash','2024-01-02','2024-01-03','2024-02-01','1000000','999995.0001','{}','{}',?1,'2024-02-01',2,1)",[serde_json::to_string(&result().metrics).unwrap()]).unwrap();
     drop(conn);
-    let store = BacktestStore::open(&db).unwrap();
+    let store = BacktestStore::open_cli(&db).unwrap();
     let old = store.get_run("old").unwrap().summary;
     assert_eq!((old.study_id, old.segment_seq), (Some(2), Some(1)));
     assert_eq!(old.metrics, result().metrics);
@@ -39,7 +39,7 @@ fn draft() -> CreateStrategyInput {
 #[test]
 fn reject_ambiguous_or_invalid_drafts() {
     let tmp = tempfile::tempdir().unwrap();
-    let db = BacktestStore::open(tmp.path().join("workbench.db")).unwrap();
+    let db = BacktestStore::open_cli(tmp.path().join("workbench.db")).unwrap();
     for name in ["123", "  ", " 42 ", &"字".repeat(129)] {
         assert!(matches!(
             db.create_strategy(&CreateStrategyInput {
@@ -89,7 +89,7 @@ fn build(db: &BacktestStore, id: i64) -> StrategyBuildRecord {
 #[test]
 fn builds_survive_draft_edits_and_failures() {
     let tmp = tempfile::tempdir().unwrap();
-    let db = BacktestStore::open(tmp.path().join("workbench.db")).unwrap();
+    let db = BacktestStore::open_cli(tmp.path().join("workbench.db")).unwrap();
     let d = db.create_strategy(&draft()).unwrap();
     let id = d.strategy.id;
     assert_eq!(d.strategy.name, "sample");
@@ -152,7 +152,7 @@ fn builds_survive_draft_edits_and_failures() {
 
 fn seeded() -> (tempfile::TempDir, BacktestStore, StrategyBuildRecord) {
     let tmp = tempfile::tempdir().unwrap();
-    let db = BacktestStore::open(tmp.path().join("workbench.db")).unwrap();
+    let db = BacktestStore::open_cli(tmp.path().join("workbench.db")).unwrap();
     let id = db.create_strategy(&draft()).unwrap().strategy.id;
     let b = build(&db, id);
     (tmp, db, b)

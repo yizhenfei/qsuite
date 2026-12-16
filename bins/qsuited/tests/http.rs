@@ -183,7 +183,7 @@ async fn create_study(router: &Router, name: &str) -> i64 {
 }
 
 fn factor_library(manager: &JobManager) -> (i64, i64) {
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let parent = store
         .create_factor(CreateFactorInput {
             name: Some("parent_factor"),
@@ -260,7 +260,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
 
 fn combine_study(manager: &JobManager, name: &str) -> i64 {
     use qsuite_factor_store::*;
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let study = store
         .create_study(CreateStudyInput {
             name,
@@ -348,7 +348,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
     let study = combine_study(&manager, "queue");
     let other = combine_study(&manager, "other");
     let url = format!("/api/studies/{study}/combine-runs");
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let active = store
         .create_study_combine_run(Some("queue"), &Default::default())
         .unwrap()
@@ -872,7 +872,7 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
         .trigger_curation(CurationRunMode::Incremental, true)
         .await
         .unwrap();
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     store
         .create_factor(CreateFactorInput {
             name: None,
@@ -955,7 +955,7 @@ async fn curation_and_seed_http() {
     .await;
     assert_eq!(initial["curation_version"], 0);
     assert_eq!(initial["factor_id"], id);
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let busy = store
         .start_curation_run(qsuite_factor_store::CurationRunMode::Incremental)
         .unwrap();
@@ -1458,7 +1458,7 @@ async fn site_settings_allow_control_plane_only() {
 async fn remote_worker_serves_job_between_model_requests() {
     let server = mining::Server::new(0).await;
     let layout = config::resolve(Some(server.path.clone())).unwrap();
-    mining::seed_study(&FactorStore::new(layout.db_path()), "default");
+    mining::seed_study(&FactorStore::open_cli_default(layout.db_path()), "default");
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.qworker_bin = server.dir.path().join("missing-local-worker");
@@ -1706,7 +1706,7 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
         json!({"job_id": job_id, "runs": []})
     );
 
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let create_run = |model| {
         store
             .create_mining_run(CreateMiningRunInput {

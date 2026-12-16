@@ -26,7 +26,7 @@ impl JobManager {
     ) -> Result<StrategyDetail> {
         let (id, source_code, factor_slots, param_specs) = self
             .blocking(move |manager| {
-                let store = manager.backtest_store()?;
+                let store = manager.backtest_store();
                 let draft = match draft_update {
                     Some(input) => store.update_strategy(&target, &input)?,
                     None => store.get_strategy_detail(&target)?,
@@ -51,7 +51,7 @@ impl JobManager {
             })
             .await;
         self.blocking(move |manager| {
-            let store = manager.backtest_store()?;
+            let store = manager.backtest_store();
             let target = id.to_string();
             store.get_strategy_detail(&target)?;
             match compiled {

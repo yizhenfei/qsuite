@@ -25,7 +25,7 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         Self {
-            store: FactorStore::new(dir.join("factors.db")),
+            store: FactorStore::open_cli_default(dir.join("factors.db")),
             dir,
         }
     }

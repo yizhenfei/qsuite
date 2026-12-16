@@ -743,6 +743,7 @@ fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
 fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
     qsuite_factor_store::migrate_factor_schema(db)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
+    qsuite_backtest_store::migrate_backtest_schema(db)?;
     sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 1 && seed_defaults {
             seed_pricing(tx)?;

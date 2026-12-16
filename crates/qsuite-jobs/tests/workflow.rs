@@ -473,8 +473,8 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         let (_dir, config) = fixture(|_| 1);
         let db_path = config.layout.db_path();
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
-        let backtests = backtest_first.then(|| BacktestStore::open(&db_path).unwrap());
-        let factors = FactorStore::new(db_path.clone());
+        let backtests = backtest_first.then(|| BacktestStore::open_cli(&db_path).unwrap());
+        let factors = FactorStore::open_cli_default(db_path.clone());
         seed_study(&factors, "default");
         let run = factors
             .create_mining_run(CreateMiningRunInput {
@@ -484,7 +484,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 config_toml: "[llm]",
             })
             .unwrap();
-        let backtests = backtests.unwrap_or_else(|| BacktestStore::open(&db_path).unwrap());
+        let backtests = backtests.unwrap_or_else(|| BacktestStore::open_cli(&db_path).unwrap());
         let manager = manager.unwrap_or_else(|| JobManager::new(config.clone()).unwrap());
         let job = submit(&manager, 3600, None);
         let before = migration_records(&db_path);
@@ -564,7 +564,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         assert!(backtests.list_runs(None).unwrap().is_empty());
         assert!(backtests.list_runs(None).unwrap().is_empty());
         assert!(
-            BacktestStore::open(&db_path)
+            BacktestStore::open_cli(&db_path)
                 .unwrap()
                 .list_runs(None)
                 .unwrap()
@@ -1676,7 +1676,7 @@ async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backo
     use qsuite_factor_store::*;
     let (_dir, cfg) = fixture(|_| panic!("unexpected wave"));
     market::fixture(&cfg.layout.market_dir(), 40);
-    let store = FactorStore::new(cfg.layout.db_path());
+    let store = FactorStore::open_cli_default(cfg.layout.db_path());
     let study = store
         .create_study(CreateStudyInput {
             name: "fifo",
@@ -1846,7 +1846,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 fn study_jobs_snapshot_filter_and_cancel() {
     let (_dir, cfg) = fixture(|_| 1);
     let manager = JobManager::new(cfg).unwrap();
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let a = seed_study(&store, "a");
     let b = seed_study(&store, "b");
     let default_job = submit(&manager, 3600, None);
@@ -1923,7 +1923,7 @@ fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
         heartbeat_interval_secs: 1,
         heartbeat_timeout_secs: 8,
     });
-    let store = FactorStore::new(cfg.layout.db_path());
+    let store = FactorStore::open_cli_default(cfg.layout.db_path());
     seed_study(&store, "seed");
     let run = store
         .create_study_seed_run(Some("seed"), &Default::default())

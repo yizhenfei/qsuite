@@ -408,11 +408,11 @@ impl FactorStore {
         }
         Ok(records)
     }
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self::with_config(path, &SqliteConfig::default())
+    pub fn open_cli_default(path: impl Into<PathBuf>) -> Self {
+        Self::open_cli_lazy(path, &SqliteConfig::default())
     }
 
-    pub fn with_config(path: impl Into<PathBuf>, config: &SqliteConfig) -> Self {
+    pub fn open_cli_lazy(path: impl Into<PathBuf>, config: &SqliteConfig) -> Self {
         Self {
             backend: Backend::Lazy {
                 path: path.into(),

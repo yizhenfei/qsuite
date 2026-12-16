@@ -124,14 +124,14 @@ fn execute(cli: Cli, stdout: &mut impl Write, stderr: &mut impl Write) -> Result
             format,
         } => {
             let runs = if let Some(target) = study {
-                let s = FactorStore::with_config(&db, &sqlite).resolve_study(Some(&target))?;
-                BacktestStore::open_with_config(&db, &sqlite)?.list_runs_in_study(
+                let s = FactorStore::open_cli_lazy(&db, &sqlite).resolve_study(Some(&target))?;
+                BacktestStore::open_cli_with_config(&db, &sqlite)?.list_runs_in_study(
                     s.id,
                     Some(s.current_segment_seq),
                     limit,
                 )?
             } else if db.try_exists()? {
-                BacktestStore::open_with_config(&db, &sqlite)?.list_runs(limit)?
+                BacktestStore::open_cli_with_config(&db, &sqlite)?.list_runs(limit)?
             } else {
                 Vec::new()
             };
@@ -165,7 +165,7 @@ fn open_existing(db: &Path, target: &str, sqlite: &SqliteConfig) -> Result<Backt
     if !db.try_exists()? {
         return Err(BacktestStoreError::NotFound(target.into()).into());
     }
-    BacktestStore::open_with_config(db, sqlite).map_err(Failure::from)
+    BacktestStore::open_cli_with_config(db, sqlite).map_err(Failure::from)
 }
 
 fn run(
@@ -181,7 +181,7 @@ fn run(
         .study
         .as_deref()
         .map(|target| {
-            FactorStore::with_config(layout.db_path(), sqlite).resolve_study(Some(target))
+            FactorStore::open_cli_lazy(layout.db_path(), sqlite).resolve_study(Some(target))
         })
         .transpose()?;
     let (start, end, benchmark) = if let Some(s) = &study {
@@ -278,7 +278,7 @@ fn run(
     let sha = strategy.plugin_sha256();
     let saved = if args.save {
         Some(
-            BacktestStore::open_with_config(layout.db_path(), sqlite)?.save_run_with_lineage(
+            BacktestStore::open_cli_with_config(layout.db_path(), sqlite)?.save_run_with_lineage(
                 study_id,
                 study.as_ref().map(|s| s.current_segment_seq),
                 args.name.as_deref(),
