@@ -68,7 +68,7 @@ flowchart LR
 | Crate / Binary | 核心职责与依赖边界 |
 | --- | --- |
 | `crates/qsuite-factor-types` | 定义评测配置/报告、指纹、LightGBM 组合规格、门禁配置（`ComplexityGateConfig` / `QualityGateConfig` / `DedupGateConfig`）、挖掘配置（`MineConfig`）及回测持久化输入的纯数据契约层，切断存储层与协议层对上层业务引擎的反向依赖。 |
-| `crates/qsuite-worker-proto` | 定义编译期 `QSUITE_BUILD_ID`、纯 Rust RFC 6455 WebSocket 编解码（`ws`）、`QSW1` `zstd` + JSON + 二进制附件帧协议（`frame`）、硬件自省探测（`hw`）、`KernelBackend` 统一同步计算抽象（含子批次切分与合并）、无状态纯计算原语（覆盖因子挖掘、全局因子治理、课题种子筛选及研究课题策略回测 `RunBacktest`）及无状态执行内核 `ComputeKernel`（含 `EphemeralPanelStash`）。**零 `rusqlite`、`qsuite-factor-store`、`qsuite-llm-client`、`ureq` 依赖。** |
+| `crates/qsuite-worker-proto` | 定义编译期 `QSUITE_BUILD_ID`、纯 Rust RFC 6455 WebSocket 编解码（`ws`）、`QSW1` `zstd` + JSON + 二进制附件帧协议（`frame`）、硬件自省探测（`hw`）、`KernelBackend` 统一同步计算抽象（含子批次切分与合并）、无状态纯计算原语（覆盖因子挖掘、全局因子治理、课题种子筛选、研究课题因子合成与组合评测 `RunCombine`/`EvalLgbm` 及策略回测 `RunBacktest`）及无状态执行内核 `ComputeKernel`（含 `EphemeralPanelStash`）。**零 `rusqlite`、`qsuite-factor-store`、`qsuite-llm-client`、`ureq` 依赖。** |
 | `crates/qsuite-data-engine` | 提供跨会话三维增量共享的 `SharedDataEngine`（按 `(ManifestId, AssetAxis, TimePartition, BuiltinField)` 切块缓存与 Single-Flight 合并加载）。 |
 | `crates/qsuite-store` | 管理不可变 Parquet 快照与 `MarketFileResolver` 按需解析钩子，支撑远程节点透明触发 CAS 拉取。 |
 | `crates/qsuite-factor-store` | 纯 SQLite 持久化层（零计算引擎、零 `qsuite-worker-proto`、零 `arrow`/`parquet` 依赖），管理研究课题、因子库、因子治理与种子筛选的状态机及批次检查点事务。 |
@@ -121,11 +121,15 @@ flowchart LR
 2. **课题种子筛选（`StudySeedRun`）**：
    - `qsuited` 驱动 `study_seed_runs` 状态机与分块检查点（`study_seed_run_items`）：样本内求值阶段先通过 `PrepareSeedEval` 解析评估配置哈希，在主节点本地直接复用 `factor_evals` 命中记录，仅将缓存未命中或需翻转重评（`flip_only`）的候选打包为 `EvalSeeds` 扇出至 `qworker`；
    - 正交去重阶段复用 `ComputeFingerprints`、`RefreshFingerprints`、`ExactDedup` 与 `FinalizeRound` 完成粗筛与精确截面秩相关复核，最终在 `qsuited` 单事务内写入课题种子。
-3. **研究课题策略回测（`WorkloadId::BacktestTask` / `RunBacktest`）**：
+3. **课题因子合成与推进后组合评测（`StudyCombineRun` / `EvalLgbm`）**：
+   - `qsuited` 从 SQLite 读取课题样本段契约与入模公式因子的 `expr_toml` 快照，按 FIFO 单并发串行经 `WorkerCluster` 向 `qworker` 下发无状态 `RunCombine` 请求（主节点全程零 `DataEngine` 行情加载）；
+   - `qworker` 利用本地 CAS 行情缓存分波次多核并行求值入模特征与截面预处理（与单线程逐位一致）；特征矩阵仅压缩存储可投资有效样本，超过内存阈值（`512 MiB`）时自动按列顺序落盘至匿名临时文件，每折训练按窗口切片读取并在建完 LightGBM `Dataset` 后立即释放 `train_x`/`valid_x` 缓冲，确保数百因子规模下内存峰值可控；训练期间通过 `WorkerToMaster::Progress` 帧流式回传总折数与逐折进度，完成后将 `CombineReport` 与各折模型文本一次性回传 `qsuited` 落盘写库；
+   - 课题推进解锁新样本段后，`qsuited` 读取已采纳组合模型的归档折模型文件，下发无状态 `EvalLgbm` 至 `qworker` 完成样本外推理与六步模拟评测。
+4. **研究课题策略回测（`WorkloadId::BacktestTask` / `RunBacktest`）**：
    - `qsuited` 仅读取 SQLite 中的课题口径、策略构建二进制与挂载的公式因子/LightGBM 折模型元数据，通过 `QSW1` 原始二进制附件下发至 `qworker`；
    - `qworker` 利用 `ComputePool` + `SharedDataEngine` 并行求值所有挂载因子日频信号，并在节点本地驱动 `DynamicStrategy` 与 `BacktestEngine`（远程节点透明经 `CasMarketStore` 按需拉取行情与权益事件 Parquet），将汇总指标、净值序列、成交明细与策略日志回传 `qsuited` 单事务落库。
-4. **本机槽位共享与 `0` 槽位挂起保护**：
-   - `WorkerCluster` 按 `WorkloadId`（`MiningJob` / `BackgroundTask` / `CurationRun` / `SeedRun` / `BacktestTask`）统一计量本机节点并发度：走本机 `qworker` 时后台治理、种子筛选与策略回测同挖掘任务共享 `local_max_concurrent_jobs` 上限，杜绝本机多套全市场面板并发撑爆内存；同时 `/api/workers` 的 `active_jobs` 仅暴露挖掘任务 ID，保持算力归属视图干净；
+5. **本机槽位共享与 `0` 槽位挂起保护**：
+   - `WorkerCluster` 按 `WorkloadId`（`MiningJob` / `BackgroundTask` / `CurationRun` / `SeedRun` / `CombineRun` / `SegmentLgbmEval` / `BacktestTask`）统一计量本机节点并发度：走本机 `qworker` 时后台治理、种子筛选、因子合成与策略回测同挖掘任务共享 `local_max_concurrent_jobs` 上限，杜绝本机多套全市场面板并发撑爆内存；同时 `/api/workers` 的 `active_jobs` 仅暴露挖掘任务 ID，保持算力归属视图干净；
    - 当主节点本机槽位设为 `0` 且暂无远程算力机在线时，`qsuited` **绝不在进程内回退加载全市场行情**，任务自动挂起等待算力（期间计入 `CloudAutoscaler` `demand_cores` 并随时响应暂停、取消与优雅停机排空），远程节点接入或调大本机槽位后毫秒级自动恢复推进。
 
 ---
@@ -167,6 +171,7 @@ flowchart LR
      - **LLM 因子挖掘任务**（大部分时间等待大模型响应，可多路错峰复用 CPU）：每个排队或运行中的挖掘任务计 **`4` 核**；
      - **后台因子库治理任务（`FactorCuration`）**（100% 连续纯 CPU 满载，支持单批跨机扇出）：每个活跃治理任务保底申请 **1 台整机核数（`max(首选机型 vCPU, 16)` 核）**，绝不与满载挖掘任务挤车；且当剩余待扫因子量大时按 $\lceil \text{remaining} / 8 \rceil$ 动态放大核数需求（上限对齐单批有效并行度 `max(batch_cap, unit_cores)`），自动并发拉起多台云实例速战速决；
      - **课题种子导入筛选（`StudySeedRun`）**（100% 连续纯 CPU 回测与正交去重）：每个活跃种子任务同样保底申请 **1 台整机核数（`>= 16` 核）**，并按剩余待评/待去重候选数 $\lceil \text{remaining} / 4 \rceil$（启动排队阶段即从 SQLite 预估候选池规模，无需等首台开机后再串行补机）动态放大至 `128` 核上限；同时 `evaluate_seeds` 与 `orthogonal` 分块大小随当前后端总线程数动态伸缩（分别自适应 `16..=128` 与 `8..=32`），充分喂饱多机集群；
+     - **课题因子合成与跨段组合评测（`StudyCombineRun` / `SegmentLgbmEval`）**（单节点全核并行特征求值 + LightGBM 多线程训练，FIFO 单并发串行执行）：只要存在排队/运行中的合成任务或待执行的推进后组合评测，自动申请 **1 台整机核数（`unit_cores`）** 并立即唤醒 `CloudAutoscaler` 拉起算力机；
    - 只要存在未覆盖的核数缺口且已启用自动扩缩容，按每台实例真实/规格 `vCPU` 核数逐台拉起云实例直至覆盖缺口或达到 `max_instances`（`0..=16`）硬上限。
 2. **多机型 × 多可用区 Spot 优先抢购与按量兜底**：
    - 创建实例时强制设置 `InternetMaxBandwidthOut = 0`（零公网 IP，全程纯私网通信），先按配置的 `instance_types × vswitch_ids` 顺序逐一尝试 `SpotAsPriceGo` 抢占式实例（若遇 `InvalidSystemDiskCategory` 自动在同一候选上从 `cloud_essd` 回退尝试 `cloud_efficiency`）；
