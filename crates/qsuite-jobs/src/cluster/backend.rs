@@ -88,11 +88,14 @@ impl WorkerCluster {
                         self.changed();
                         return Ok(None);
                     }
-                    nodes
-                        .get_mut(&id)
-                        .unwrap()
-                        .pending
-                        .insert(req_id, Pending { workload, reply });
+                    nodes.get_mut(&id).unwrap().pending.insert(
+                        req_id,
+                        Pending {
+                            workload,
+                            reply,
+                            progress_tx: dispatch.progress_tx.clone(),
+                        },
+                    );
                     if let WorkloadId::MiningJob(job) = workload
                         && let Some(last) = self.last_job_workers.lock().unwrap().get_mut(&job)
                     {
@@ -119,6 +122,7 @@ impl WorkerCluster {
         match rx.await {
             Err(_) => Ok(None),
             Ok(Ok(out)) => Ok(Some(out)),
+            Ok(Err(e)) if e.retryable => Err(ProtoError::Storage(e.message)),
             Ok(Err(e)) if e.cancelled => Err(ProtoError::Cancelled),
             Ok(Err(e)) if e.message == ProtoError::TooLarge.to_string() => {
                 Err(ProtoError::TooLarge)
@@ -129,6 +133,7 @@ impl WorkerCluster {
 }
 #[derive(Clone)]
 struct Dispatch {
+    progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     cluster: Arc<WorkerCluster>,
     workload: WorkloadId,
     batch: u64,
@@ -195,6 +200,7 @@ impl ClusterComputeBackend {
                 cluster,
                 workload,
                 on_waiting: None,
+                progress_tx: None,
                 batch: 0,
                 manifest: None,
                 scope: String::new(),
@@ -247,7 +253,11 @@ impl ClusterComputeBackend {
         self.dispatch.affinity = None;
         Ok(ComputeResponse::RoundFinalized)
     }
-    async fn compute(&mut self, req: ComputeRequest) -> Result<ComputeResponse, ProtoError> {
+    async fn compute(
+        &mut self,
+        req: ComputeRequest,
+        progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
+    ) -> Result<ComputeResponse, ProtoError> {
         self.dispatch.batch = self.dispatch.cluster.next_id();
         if let ComputeRequest::FinalizeRound(batch) = req {
             return self.finalize(batch).await;
@@ -280,7 +290,8 @@ impl ClusterComputeBackend {
         let requests = split_compute_request(req, &weights);
         let mut tasks = JoinSet::new();
         for (i, req) in requests.into_iter().enumerate() {
-            let dispatch = self.dispatch.clone();
+            let mut dispatch = self.dispatch.clone();
+            dispatch.progress_tx = progress_tx.clone();
             let target = routes.get(i).map(|r| r.0);
             tasks.spawn(async move { dispatch.run(target, req).await.map(|out| (i, out)) });
         }
@@ -297,6 +308,10 @@ impl ClusterComputeBackend {
                 ComputeResponse::CurationScreened(_) | ComputeResponse::DedupCompleted(_) => {
                     self.dispatch.affinity = Some(id)
                 }
+                ComputeResponse::CombineCompleted(v) => {
+                    self.dispatch.scope.clone_from(&v.panel_scope)
+                }
+                ComputeResponse::LgbmEvaluated(v) => self.dispatch.scope.clone_from(&v.panel_scope),
                 ComputeResponse::CurationPrepared(v) => {
                     self.dispatch.scope.clone_from(&v.stock_panel_scope)
                 }
@@ -354,6 +369,14 @@ impl KernelBackend for ClusterComputeBackend {
         req: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, ProtoError> {
+        self.execute_request_with_progress(req, stop, None)
+    }
+    fn execute_request_with_progress(
+        &mut self,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<ComputeResponse, ProtoError> {
         if stop.load(Ordering::Acquire) {
             return Err(ProtoError::Cancelled);
         }
@@ -366,11 +389,37 @@ impl KernelBackend for ClusterComputeBackend {
                 };
         }
         let mut cancel = self.cancel.clone();
+        let execute = async {
+            let Some(callback) = on_progress else {
+                return self.compute(req, None).await;
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let compute = self.compute(req, Some(tx));
+            tokio::pin!(compute);
+            let mut report = |p| {
+                callback(p);
+                if stop.load(Ordering::Acquire) {
+                    return Err(ProtoError::Cancelled);
+                }
+                Ok(())
+            };
+            loop {
+                tokio::select! {
+                    Some(p) = rx.recv() => report(p)?,
+                    result = &mut compute => {
+                        while let Ok(p) = rx.try_recv() {
+                            report(p)?;
+                        }
+                        return result;
+                    }
+                }
+            }
+        };
         tokio::runtime::Handle::current().block_on(async {
             tokio::select! {
                 biased;
-                Ok(_)=cancel.wait_for(|v|*v)=>Err(ProtoError::Cancelled),
-                result=self.compute(req)=>result
+                Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                result = execute => result,
             }
         })
     }

@@ -677,7 +677,6 @@ async fn advance_study(
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
         let advanced = manager.advance_study(&target)?;
-        manager.enqueue_post_advance_lgbm_eval(advanced.id, advanced.current_segment_seq)?;
         study_detail(&manager, &manager.factor_store(), &advanced.id.to_string())
     })
     .await

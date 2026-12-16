@@ -1652,6 +1652,8 @@ async fn codex_jobs_serialize_without_blocking_openai_jobs() {
 
 #[path = "common/market.rs"]
 mod market;
+#[path = "common/worker.rs"]
+mod worker;
 
 async fn wait_combine(
     store: &FactorStore,
@@ -1673,7 +1675,8 @@ async fn wait_combine(
 #[tokio::test]
 async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backoff() {
     use qsuite_factor_store::*;
-    let (_dir, cfg) = fixture(|_| panic!("unexpected wave"));
+    let (_dir, mut cfg) = fixture(|_| panic!("unexpected wave"));
+    cfg.qworker_bin = worker::binary();
     market::fixture(&cfg.layout.market_dir(), 40);
     let store = FactorStore::new(cfg.layout.db_path());
     let study = store
@@ -2010,6 +2013,7 @@ async fn seed_reply(ws: &mut WebSocket<TcpStream>, req_id: u64, success: bool) {
     } else {
         Err(ComputeErrorWire {
             message: "evaluation failed".into(),
+            retryable: false,
             cancelled: false,
         })
     };

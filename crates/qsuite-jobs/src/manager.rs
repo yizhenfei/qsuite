@@ -66,7 +66,7 @@ struct Inner {
     active_bg_task: Mutex<Option<ActiveBgHandle>>,
     active_seed_tasks: Mutex<HashMap<i64, ActiveSeedHandle>>,
     combine_runner: tokio::sync::Mutex<()>,
-    active_combine_task: Mutex<Option<(i64, Arc<std::sync::atomic::AtomicBool>)>>,
+    active_combine_task: Mutex<Option<(i64, combine_runs::ActiveCombineHandle)>>,
     pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
     combine_wake: Notify,
     combine_changed: Notify,
@@ -518,7 +518,7 @@ impl JobManager {
         .await
     }
 
-    fn demand_cores(&self) -> Result<usize> {
+    pub fn demand_cores(&self) -> Result<usize> {
         use crate::{BackgroundTaskKind, CurationParams};
         use qsuite_factor_store::StudySeedRunPhase as Phase;
 
@@ -583,9 +583,13 @@ impl JobManager {
             seed_cores =
                 seed_cores.saturating_add(remaining.div_ceil(4).clamp(unit_cores, batch_limit));
         }
+        let combine_active = !factors.list_active_study_combine_runs()?.is_empty()
+            || !self.inner.pending_segment_evals.lock().unwrap().is_empty();
+        let combine_cores = if combine_active { unit_cores } else { 0 };
         Ok(mining_cores
             .saturating_add(curation_cores)
-            .saturating_add(seed_cores))
+            .saturating_add(seed_cores)
+            .saturating_add(combine_cores))
     }
 
     async fn autoscaler_loop(&self, mut shutdown: watch::Receiver<bool>) {
@@ -904,6 +908,8 @@ impl JobManager {
         self.stop_cancelled_combine_tasks(advanced.id)
             .map_err(jobs_err_to_factor_store_err)?;
         self.stop_cancelled_seed_tasks(advanced.id)
+            .map_err(jobs_err_to_factor_store_err)?;
+        self.enqueue_post_advance_lgbm_eval(advanced.id, advanced.current_segment_seq)
             .map_err(jobs_err_to_factor_store_err)?;
         Ok(advanced)
     }

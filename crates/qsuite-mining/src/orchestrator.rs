@@ -793,6 +793,7 @@ impl<'a> MineOrchestrator<'a> {
                     };
                     curation = Default::default();
                     local = KernelSession {
+                        lgbm_library_path: None,
                         data: &mut data,
                         pool,
                         panel_cache,

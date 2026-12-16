@@ -1799,7 +1799,6 @@ dependencies = [
  "qsuite-factor",
  "qsuite-factor-store",
  "qsuite-factor-types",
- "qsuite-lgbm",
  "qsuite-storage",
  "qsuite-store",
  "qsuite-worker-proto",
@@ -1851,11 +1850,13 @@ name = "qsuite-worker-proto"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "qsuite-combine",
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-types",
+ "qsuite-lgbm",
  "qsuite-store",
  "serde",
  "serde_json",

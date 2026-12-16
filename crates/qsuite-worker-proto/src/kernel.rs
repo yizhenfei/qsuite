@@ -1,3 +1,4 @@
+mod combine;
 mod curation;
 use crate::*;
 pub use curation::*;
@@ -7,6 +8,7 @@ use qsuite_eval::{
     EvalContext, FactorEvalReport, FactorFingerprint, FingerprintConfig, RecomputedPanelSource,
 };
 use qsuite_factor::{BuiltinField, CheckedFactor, FactorSpec, FieldSet, check_factor};
+use std::path::{Path, PathBuf};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -87,6 +89,7 @@ impl Panels {
     }
 }
 pub struct ComputeKernel {
+    pub lgbm_library_path: Option<PathBuf>,
     pub engine: Arc<SharedDataEngine>,
     pub pool: Arc<ComputePool>,
     pub memory: MiningMemory,
@@ -95,6 +98,10 @@ pub struct ComputeKernel {
     pub curation: CurationRepCache,
 }
 impl ComputeKernel {
+    pub fn with_lgbm_library_path(mut self, path: Option<PathBuf>) -> Self {
+        self.lgbm_library_path = path;
+        self
+    }
     pub fn num_threads(&self) -> usize {
         self.pool.num_threads()
     }
@@ -106,6 +113,7 @@ impl ComputeKernel {
     ) -> Self {
         Self {
             engine,
+            lgbm_library_path: None,
             memory: MiningMemory::new(pool.num_threads()),
             pool,
             panel_cache,
@@ -123,6 +131,14 @@ impl ComputeKernel {
         request: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, ProtoError> {
+        self.execute_with_progress(request, stop, None)
+    }
+    pub fn execute_with_progress(
+        &self,
+        request: ComputeRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<ComputeResponse, ProtoError> {
         let finalize = matches!(request, ComputeRequest::FinalizeRound(_));
         let _permit = if finalize {
             None
@@ -133,6 +149,7 @@ impl ComputeKernel {
         };
         let mut data = self.engine.new_session().into();
         let mut session = KernelSession {
+            lgbm_library_path: self.lgbm_library_path.as_deref(),
             data: &mut data,
             pool: &self.pool,
             panel_cache: &self.panel_cache,
@@ -140,8 +157,13 @@ impl ComputeKernel {
             curation: &self.curation,
             memory: Some(&self.memory),
         };
-        let result = session.execute(request, stop);
-        if finalize {
+        let release = finalize
+            || matches!(
+                request,
+                ComputeRequest::RunCombine(_) | ComputeRequest::EvalLgbm(_)
+            );
+        let result = session.execute_with_progress(request, stop, on_progress);
+        if release {
             data.release_idle_data(self.memory.snapshot().pressure > 0);
         }
         result
@@ -164,6 +186,7 @@ pub fn telemetry(data: &DataEngine, cache: &DedupPanelCache) -> WorkerTelemetry 
     }
 }
 pub struct KernelSession<'a> {
+    pub lgbm_library_path: Option<&'a Path>,
     pub data: &'a mut DataEngine,
     pub pool: &'a ComputePool,
     pub panel_cache: &'a DedupPanelCache,
@@ -250,8 +273,17 @@ impl KernelSession<'_> {
         pool: &ComputePool,
         run: impl FnOnce(&mut KernelSession<'_>) -> T,
     ) -> T {
+        Self::with_local_cache_and_lgbm(data, pool, None, run)
+    }
+    pub fn with_local_cache_and_lgbm<T>(
+        data: &mut DataEngine,
+        pool: &ComputePool,
+        lgbm_library_path: Option<&Path>,
+        run: impl FnOnce(&mut KernelSession<'_>) -> T,
+    ) -> T {
         const LIMIT: usize = 64 * 1024 * 1024;
         run(&mut KernelSession {
+            lgbm_library_path,
             data,
             pool,
             panel_cache: &DedupPanelCache::new(LIMIT),
@@ -266,11 +298,23 @@ impl KernelSession<'_> {
         request: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, ProtoError> {
+        self.execute_with_progress(request, stop, None)
+    }
+    pub fn execute_with_progress(
+        &mut self,
+        request: ComputeRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<ComputeResponse, ProtoError> {
         use ComputeResponse::*;
         if !matches!(request, ComputeRequest::FinalizeRound(_)) {
             check_stop(stop)?
         }
         Ok(match request {
+            ComputeRequest::RunCombine(req) => {
+                CombineCompleted(Box::new(self.run_combine(req, stop, on_progress)?))
+            }
+            ComputeRequest::EvalLgbm(req) => LgbmEvaluated(Box::new(self.eval_lgbm(req, stop)?)),
             ComputeRequest::PrepareCuration(req) => CurationPrepared(self.prepare_curation(req)?),
             ComputeRequest::CurateInspect(req) => {
                 CurationInspected(self.curate_inspect(req, stop)?)

@@ -55,9 +55,12 @@ pub(crate) enum WorkloadId {
     BackgroundTask(i64),
     CurationRun(i64),
     SeedRun(i64),
+    CombineRun(i64),
+    SegmentLgbmEval(i64, i32),
 }
 
 struct Pending {
+    progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     workload: WorkloadId,
     reply: oneshot::Sender<Reply>,
 }
@@ -123,6 +126,7 @@ pub(crate) struct WorkerCluster {
     server: WorkerServerConfig,
     token: String,
     worker: WorkerConfig,
+    lightgbm: Option<PathBuf>,
     root: PathBuf,
     home: PathBuf,
     bin: PathBuf,
@@ -161,6 +165,7 @@ impl WorkerCluster {
             server,
             worker: cfg.worker,
             root: cfg.layout.market_dir(),
+            lightgbm: cfg.lightgbm_library_path.clone(),
             home: cfg.layout.home_dir.clone(),
             bin: cfg.qworker_bin.clone(),
             grace: cfg.shutdown_grace_secs,
@@ -342,6 +347,11 @@ impl WorkerCluster {
             node: LocalNode<'a>,
             market: LocalMarket<'a>,
             worker: WorkerConfig,
+            lightgbm: Option<LocalLightgbm<'a>>,
+        }
+        #[derive(Serialize)]
+        struct LocalLightgbm<'a> {
+            library_path: &'a std::path::Path,
         }
         #[derive(Serialize)]
         struct LocalNode<'a> {
@@ -361,6 +371,10 @@ impl WorkerCluster {
             },
             market: LocalMarket { dir: &self.root },
             worker: self.worker,
+            lightgbm: self
+                .lightgbm
+                .as_deref()
+                .map(|library_path| LocalLightgbm { library_path }),
         })
         .map_err(|_| ProtoError::Config("invalid local worker configuration".into()))?;
         qsuite_storage::fs::atomic_write_str(&path, &settings).map_err(std::io::Error::other)?;

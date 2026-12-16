@@ -37,7 +37,12 @@ impl JobManager {
             run(&mut backend)
         } else {
             let mut data = self.inner.engine.new_session().into();
-            KernelSession::with_local_cache(&mut data, self.pool(), |session| run(session))
+            KernelSession::with_local_cache_and_lgbm(
+                &mut data,
+                self.pool(),
+                self.inner.cfg.lightgbm_library_path.as_deref(),
+                |session| run(session),
+            )
         }
     }
 

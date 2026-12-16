@@ -36,6 +36,14 @@ pub trait FactorResearchExt {
         models_dir: &Path,
         input: CreateLgbmFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)>;
+    fn evaluate_accepted_lgbm_on_segment_with_backend(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+        backend: &mut dyn KernelBackend,
+        models_dir: &Path,
+        stop: Option<&AtomicBool>,
+    ) -> Result<usize>;
     fn evaluate_accepted_lgbm_on_segment(
         &self,
         study_id: i64,
@@ -45,6 +53,13 @@ pub trait FactorResearchExt {
         library_path: Option<&Path>,
         stop: Option<&AtomicBool>,
     ) -> Result<usize>;
+    fn execute_study_combine_run_with_backend(
+        &self,
+        run_id: i64,
+        backend: &mut dyn KernelBackend,
+        models_dir: &Path,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudyCombineRunRecord>;
     fn execute_study_combine_run(
         &self,
         run_id: i64,
@@ -112,13 +127,31 @@ impl FactorResearchExt for FactorStore {
         library_path: Option<&Path>,
         stop: Option<&AtomicBool>,
     ) -> Result<usize> {
-        combine::evaluate_accepted_lgbm_on_segment(
+        let pool = ComputePool::new(default_compute_threads());
+        KernelSession::with_local_cache_and_lgbm(market, &pool, library_path, |backend| {
+            self.evaluate_accepted_lgbm_on_segment_with_backend(
+                study_id,
+                segment_seq,
+                backend,
+                models_dir,
+                stop,
+            )
+        })
+    }
+    fn evaluate_accepted_lgbm_on_segment_with_backend(
+        &self,
+        study_id: i64,
+        segment_seq: i32,
+        backend: &mut dyn KernelBackend,
+        models_dir: &Path,
+        stop: Option<&AtomicBool>,
+    ) -> Result<usize> {
+        combine::evaluate_accepted_lgbm_on_segment_with_backend(
             self,
             study_id,
             segment_seq,
-            market,
+            backend,
             models_dir,
-            library_path,
             stop,
         )
     }
@@ -131,15 +164,23 @@ impl FactorResearchExt for FactorStore {
         compute_threads: Option<usize>,
         stop: Option<&AtomicBool>,
     ) -> Result<StudyCombineRunRecord> {
-        combine::execute_study_combine_run(
-            self,
-            run_id,
-            market,
-            models_dir,
-            library_path,
-            compute_threads,
-            stop,
-        )
+        let pool = ComputePool::new(
+            compute_threads
+                .unwrap_or_else(default_compute_threads)
+                .max(1),
+        );
+        KernelSession::with_local_cache_and_lgbm(market, &pool, library_path, |backend| {
+            self.execute_study_combine_run_with_backend(run_id, backend, models_dir, stop)
+        })
+    }
+    fn execute_study_combine_run_with_backend(
+        &self,
+        run_id: i64,
+        backend: &mut dyn KernelBackend,
+        models_dir: &Path,
+        stop: Option<&AtomicBool>,
+    ) -> Result<StudyCombineRunRecord> {
+        combine::execute_study_combine_run_with_backend(self, run_id, backend, models_dir, stop)
     }
     fn curate_factors(
         &self,

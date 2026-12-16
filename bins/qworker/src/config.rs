@@ -10,6 +10,8 @@ struct File {
     market: Option<Market>,
     #[serde(default)]
     worker: Settings,
+    #[serde(default)]
+    lightgbm: qsuite_storage::config::LightgbmConfig,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,6 +47,7 @@ pub struct Config {
     pub root: PathBuf,
     pub hello: WorkerHello,
     pub idle: u64,
+    pub lightgbm_library_path: Option<PathBuf>,
 }
 fn hostname() -> String {
     std::env::var("HOSTNAME")
@@ -71,6 +74,7 @@ impl Config {
             cas,
             market,
             worker,
+            lightgbm,
         } = toml::from_str(raw).map_err(|_| ProtoError::Config("invalid qworker.toml".into()))?;
         let (kind, root, limit) = match (node.kind.as_deref().unwrap_or("remote"), cas, market) {
             ("remote", Some(c), None) => (
@@ -132,6 +136,7 @@ impl Config {
         };
         Ok(Self {
             master: master.into(),
+            lightgbm_library_path: lightgbm.library_path,
             token: node.auth_token,
             root,
             hello,
@@ -155,6 +160,15 @@ fn defaults_and_strict_sections() {
     assert_eq!(remote.master, "localhost:7879");
     let local = Config::parse(&format!("{node}kind='local'\n[market]\ndir='data'")).unwrap();
     assert_eq!(local.idle, 300);
+    assert_eq!(local.lightgbm_library_path, None);
+    let configured = Config::parse(&format!(
+        "{node}[cas]\ncache_dir='cache'\n[lightgbm]\nlibrary_path='lib/lightgbm.so'"
+    ))
+    .unwrap();
+    assert_eq!(
+        configured.lightgbm_library_path.as_deref(),
+        Some(Path::new("lib/lightgbm.so"))
+    );
     for bad in [
         "",
         "[market]\ndir='d'",

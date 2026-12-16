@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::WorkloadId;
 use qsuite_factor_store::{
     CreateStudyCombineRunInput, StudyCombineRunDetail, StudyCombineRunRecord,
     StudyCombineRunStatus as Status,
@@ -17,6 +18,17 @@ pub enum CombineRunListFilter {
     Cancelled,
     Failed,
     Ended,
+}
+
+pub(super) struct ActiveCombineHandle {
+    stop: Arc<AtomicBool>,
+    cancel: watch::Sender<bool>,
+}
+impl ActiveCombineHandle {
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.cancel.send_replace(true);
+    }
 }
 
 pub(super) struct SegmentEval {
@@ -40,6 +52,7 @@ fn retry_delay(error: &FactorStoreError, failures: usize) -> Option<Duration> {
 impl JobManager {
     fn wake_combine_runner(&self) {
         self.inner.combine_wake.notify_one();
+        self.inner.autoscaler.wake.notify_one();
         if !self.inner.cluster.is_serving() && !*self.inner.seed_shutdown.borrow() {
             let manager = self.clone();
             tokio::spawn(async move { manager.combine_loop(None).await });
@@ -161,13 +174,14 @@ impl JobManager {
     }
 
     fn stop_combine_task(&self, run_id: i64) {
-        if let Some((id, stop)) = self.inner.active_combine_task.lock().unwrap().as_ref()
+        if let Some((id, handle)) = self.inner.active_combine_task.lock().unwrap().as_ref()
             && *id == run_id
         {
-            stop.store(true, Ordering::Release);
+            handle.cancel();
         }
         self.inner.combine_changed.notify_waiters();
         self.inner.combine_wake.notify_one();
+        self.inner.autoscaler.wake.notify_one();
     }
 
     pub fn stop_cancelled_combine_tasks(&self, study_id: i64) -> Result<()> {
@@ -186,20 +200,20 @@ impl JobManager {
         }
         self.inner.combine_changed.notify_waiters();
         self.inner.combine_wake.notify_one();
+        self.inner.autoscaler.wake.notify_one();
         Ok(())
     }
 
-    fn take_ready_segment(
+    fn ready_segment(
         &self,
         now: Instant,
         next_run: Option<i64>,
-    ) -> (Option<SegmentEval>, Option<Instant>) {
-        let mut queue = self.inner.pending_segment_evals.lock().unwrap();
+    ) -> (Option<usize>, Option<Instant>) {
+        let queue = self.inner.pending_segment_evals.lock().unwrap();
         let ready = queue.iter().position(|segment| {
             segment.ready_at <= now && next_run.is_none_or(|id| id > segment.after_run)
         });
-        let segment = ready.and_then(|index| queue.remove(index));
-        (segment, queue.iter().map(|seg| seg.ready_at).min())
+        (ready, queue.iter().map(|seg| seg.ready_at).min())
     }
 
     pub(super) async fn combine_loop(&self, scheduler: Option<watch::Receiver<bool>>) {
@@ -225,9 +239,10 @@ impl JobManager {
                     });
                     let next = runs.into_iter().find(|r| !retries.contains_key(&r.id));
                     let (segment, segment_deadline) =
-                        self.take_ready_segment(now, next.as_ref().map(|r| r.id));
+                        self.ready_segment(now, next.as_ref().map(|r| r.id));
                     if let Some(segment) = segment {
-                        self.evaluate_segment(segment).await;
+                        self.evaluate_segment(segment, &mut shutdown).await;
+                        self.inner.autoscaler.wake.notify_one();
                         continue;
                     }
                     if let Some(run) = next {
@@ -246,6 +261,7 @@ impl JobManager {
                             }
                         }
                         self.inner.combine_changed.notify_waiters();
+                        self.inner.autoscaler.wake.notify_one();
                         continue;
                     }
                     if fallback && retries.is_empty() && segment_deadline.is_none() {
@@ -266,25 +282,46 @@ impl JobManager {
         }
     }
 
-    async fn evaluate_segment(&self, mut segment: SegmentEval) {
-        let SegmentEval {
-            study_id,
-            segment_seq,
-            ..
-        } = segment;
-        let result = self
-            .blocking(move |m| {
-                let mut data = m.inner.engine.new_session().into();
-                Ok(m.factor_store().evaluate_accepted_lgbm_on_segment(
-                    study_id,
-                    segment_seq,
-                    &mut data,
-                    &m.layout().models_artifacts_dir(),
-                    m.inner.cfg.lightgbm_library_path.as_deref(),
-                    None,
-                ))
-            })
-            .await;
+    async fn evaluate_segment(&self, index: usize, shutdown: &mut watch::Receiver<bool>) {
+        let (study_id, segment_seq) = {
+            let queue = self.inner.pending_segment_evals.lock().unwrap();
+            let segment = &queue[index];
+            (segment.study_id, segment.segment_seq)
+        };
+        let rx = shutdown.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let work = self.blocking(move |m| {
+            m.with_backend(
+                WorkloadId::SegmentLgbmEval(study_id, segment_seq),
+                rx,
+                Arc::default(),
+                None,
+                |backend| {
+                    Ok(m.factor_store()
+                        .evaluate_accepted_lgbm_on_segment_with_backend(
+                            study_id,
+                            segment_seq,
+                            backend,
+                            &m.layout().models_artifacts_dir(),
+                            Some(&flag),
+                        ))
+                },
+            )
+        });
+        tokio::pin!(work);
+        let result = tokio::select! {
+            result = &mut work => result,
+            _ = shutdown_requested(shutdown) => {
+                stop.store(true, Ordering::Release);
+                work.await
+            }
+        };
+        if shutting_down(shutdown) {
+            return;
+        }
+        let mut queue = self.inner.pending_segment_evals.lock().unwrap();
+        let mut segment = queue.remove(index).expect("scheduled segment");
         let error = match result {
             Ok(Ok(_)) => return,
             Ok(Err(error)) => error,
@@ -294,11 +331,7 @@ impl JobManager {
         if let Some(delay) = retry_delay(&error, segment.failures) {
             segment.failures += 1;
             segment.ready_at = Instant::now() + delay;
-            self.inner
-                .pending_segment_evals
-                .lock()
-                .unwrap()
-                .push_back(segment);
+            queue.push_back(segment);
         }
     }
 
@@ -309,24 +342,55 @@ impl JobManager {
     ) -> Result<Option<Duration>> {
         let id = run.id;
         let stop = Arc::new(AtomicBool::new(false));
-        *self.inner.active_combine_task.lock().unwrap() = Some((id, stop.clone()));
-        let flag = stop.clone();
+        let (cancel, rx) = watch::channel(false);
+        *self.inner.active_combine_task.lock().unwrap() = Some((
+            id,
+            ActiveCombineHandle {
+                stop: stop.clone(),
+                cancel: cancel.clone(),
+            },
+        ));
         let work = self.blocking(move |m| {
-            let mut data = m.inner.engine.new_session().into();
-            Ok(m.factor_store().execute_study_combine_run(
-                id,
-                &mut data,
-                &m.layout().models_artifacts_dir(),
-                m.inner.cfg.lightgbm_library_path.as_deref(),
-                m.inner.cfg.worker.compute_threads,
-                Some(&flag),
-            ))
+            let logged_waiting = AtomicBool::new(false);
+            let store = m.factor_store();
+            let on_waiting = Box::new(move || {
+                if !logged_waiting.swap(true, Ordering::AcqRel) {
+                    match store.record_study_combine_run_progress(
+                        id,
+                        0,
+                        0,
+                        "正在等待 qworker 算力节点就绪（若已启用弹性云算力将自动开机接入）...\n",
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            cancel.send_replace(true);
+                        }
+                        Err(err) => {
+                            eprintln!("recording study combine run {id} waiting status: {err}")
+                        }
+                    }
+                }
+            });
+            m.with_backend(
+                WorkloadId::CombineRun(id),
+                rx,
+                Arc::default(),
+                Some(on_waiting),
+                |backend| {
+                    Ok(m.factor_store().execute_study_combine_run_with_backend(
+                        id,
+                        backend,
+                        &m.layout().models_artifacts_dir(),
+                        Some(&stop),
+                    ))
+                },
+            )
         });
         tokio::pin!(work);
         let result = tokio::select! {
             result = &mut work => result,
             _ = shutdown_requested(shutdown) => {
-                stop.store(true, Ordering::Release);
+                self.stop_combine_task(id);
                 work.await
             }
         };

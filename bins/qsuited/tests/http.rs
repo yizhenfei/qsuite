@@ -25,6 +25,8 @@ use tower::ServiceExt as _;
 
 #[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
 mod mining;
+#[path = "../../../crates/qsuite-jobs/tests/common/worker.rs"]
+mod worker;
 
 fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
@@ -37,7 +39,7 @@ fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager,
     let layout = config::resolve(Some(configuration)).unwrap();
     let manager = JobManager::new(JobsConfig {
         wave_hook: hook,
-        qworker_bin: std::env::current_exe().unwrap(),
+        qworker_bin: worker::binary(),
         cancel_grace_secs: 1,
         ..JobsConfig::new(layout)
     })
@@ -1496,14 +1498,7 @@ async fn remote_worker_serves_job_between_model_requests() {
     .unwrap();
     let path = server.dir.path().join("remote.toml");
     qsuite_storage::fs::atomic_write_str(&path, &format!("[node]\nmaster='{addr}'\nname='spot'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=2\n",server.dir.path().join("cache").display())).unwrap();
-    let exe = std::env::current_exe().unwrap();
-    let target = exe
-        .ancestors()
-        .find(|p| p.ends_with("deps") || p.ends_with("build"))
-        .unwrap()
-        .parent()
-        .unwrap();
-    let mut worker = tokio::process::Command::new(target.join("qworker"))
+    let mut worker = tokio::process::Command::new(worker::binary())
         .arg("--config")
         .arg(path)
         .kill_on_drop(true)

@@ -2,9 +2,10 @@ mod engine;
 mod preprocess;
 
 pub use engine::{
-    CombineFoldProgress, compute_factor_signals, predict_combo_signals, predict_on_view,
-    run_combine, run_combine_with_hooks, run_combine_with_library, run_combine_with_runtime,
-    select_fold_index,
+    CombineFoldProgress, CombineProgressEvent, compute_factor_signals, predict_combo_signals,
+    predict_on_view, predict_on_view_with_runtime, run_combine, run_combine_with_hooks,
+    run_combine_with_library, run_combine_with_progress, run_combine_with_runtime,
+    select_fold_index, signal_matrix,
 };
 pub use qsuite_factor_types::combine::*;
 
