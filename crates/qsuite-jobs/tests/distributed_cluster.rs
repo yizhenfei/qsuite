@@ -344,6 +344,21 @@ async fn queued_control_plane_wakes_on_remote_hello() {
     respond(server.request().await.0, &["to_raw_number(volume)"]).await;
     let job = cluster.terminal(id).await;
     assert_eq!(job.total_accepted, 1);
+    let (sum, fitness): (f64, f64) = cluster
+        .manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT j.total_fitness, e.fitness FROM jobs j
+         JOIN mining_round_metrics m ON m.job_id=j.id
+         JOIN mining_attempts a ON a.run_id=m.run_id AND a.round_no=m.round_no
+         JOIN factor_evals e ON e.factor_id=a.factor_id
+         WHERE j.id=?1 AND a.outcome='accepted'",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(sum, fitness);
     assert_eq!(job.status, JobStatus::Completed);
     assert!(
         !cluster

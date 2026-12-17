@@ -7,7 +7,7 @@ export type AuthState = {
 export type Decimal = string;
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type JobStatusFilter = JobStatus | 'ended';
-export type JobSortField = 'id' | 'unit_cost';
+export type JobSortField = 'id' | 'unit_cost' | 'fitness_cost';
 export type JobSortOrder = 'asc' | 'desc';
 export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';
 
@@ -379,6 +379,7 @@ export interface Job extends CostPolicy {
   total_rounds: number;
   total_generated: number;
   total_accepted: number;
+  fitness_cost: string | null;
   total_rejected_syntax: number;
   total_hash_dup: number;
   total_quality_failed: number;

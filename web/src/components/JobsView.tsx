@@ -22,6 +22,7 @@ const filterLabels: Record<Filter, string> = {
 const columnSpecs = {
   status: { label: '状态', numeric: false, visible: true },
   average: { label: '单因子成本', title: '任务累计花费 ÷ 有效因子总数（美元按当前汇率折算人民币，点击排序）', numeric: true, visible: true, sort: 'unit_cost' as JobSortField },
+  fitness: { label: 'Fitness成本', title: '任务累计花费 ÷ 有效因子 Fitness 总和（美元按当前汇率折算人民币，点击排序）', numeric: true, visible: true, sort: 'fitness_cost' as JobSortField },
   rounds: { label: '轮次', numeric: true, visible: true },
   marginal: { label: '边际成本', title: '滑动窗口内单个有效因子的边际成本 / 上限（美元折算人民币）', numeric: true, visible: true },
   generated: { label: '总生成', numeric: true, visible: true },
@@ -54,6 +55,10 @@ function savedColumns(): Column[] {
               typeof item.visible === 'boolean' && !result.some((column) => column.key === item.key)) {
             result.push({ key: item.key, visible: item.visible });
           }
+        }
+        const average = result.findIndex(({ key }) => key === 'average');
+        if (average >= 0 && !result.some(({ key }) => key === 'fitness')) {
+          result.splice(average + 1, 0, { key: 'fitness', visible: true });
         }
         return [...result, ...defaults.filter((column) => !result.some(({ key }) => key === column.key))];
       }
@@ -194,14 +199,17 @@ function renderCell(job: Job, key: Column['key'], usdToCny: string): ReactNode {
     case 'hash_dup': return <span className="mono muted">{job.total_hash_dup}</span>;
     case 'rejected_syntax': return <span className="mono muted">{job.total_rejected_syntax}</span>;
     case 'cost': return <Costs job={job} usdToCny={usdToCny} />;
-    case 'average': {
-      if (!job.total_accepted) return <span className="mono muted">—</span>;
-      const tone = unitCostTone(job.total_cost, job.total_accepted, job.currency, usdToCny);
+    case 'average':
+    case 'fitness': {
+      const amount = key === 'fitness' ? job.fitness_cost : job.total_cost;
+      const count = key === 'fitness' ? 1 : job.total_accepted;
+      if (!count || amount == null) return <span className="mono muted">—</span>;
+      const tone = unitCostTone(amount, count, job.currency, usdToCny);
       const usd = isUsd(job.currency);
-      const cny = moneyInCny(job.total_cost, job.currency, usdToCny, job.total_accepted);
-      const orig = averageMoney(job.total_cost, job.total_accepted, job.currency);
+      const cny = moneyInCny(amount, job.currency, usdToCny, count);
+      const orig = averageMoney(amount, count, job.currency);
       return (
-        <div className="unit-cost-cell" title={usd ? `原价 ${orig} · 按 1 USD = ¥${usdToCny} 折算` : `单因子成本 ${cny}`}>
+        <div className="unit-cost-cell" title={usd ? `原价 ${orig} · 按 1 USD = ¥${usdToCny} 折算` : `${columnSpecs[key].label} ${cny}`}>
           <span className={`unit-cost-value mono ${tone}`}>{cny}</span>
           {usd && <span className="unit-cost-orig mono muted">{orig}</span>}
         </div>
@@ -256,10 +264,10 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
     setPage(0);
   }
 
-  function toggleUnitCostSort() {
+  function toggleCostSort(field: JobSortField) {
     setPage(0);
-    if (sort !== 'unit_cost') {
-      setSort('unit_cost');
+    if (sort !== field) {
+      setSort(field);
       setOrder('asc');
     } else if (order === 'asc') {
       setOrder('desc');
@@ -338,15 +346,15 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
             <th scope="col">任务</th>
             {visible.map(({ key }) => {
               const spec: { label: string; title?: string; numeric: boolean; visible: boolean; sort?: JobSortField } = columnSpecs[key];
-              const sortable = spec.sort === 'unit_cost';
-              const active = sortable && sort === 'unit_cost';
+              const sortable = spec.sort;
+              const active = sortable && sort === sortable;
               const ariaSort = sortable ? (active ? (order === 'asc' ? 'ascending' : 'descending') : 'none') : undefined;
               return (
                 <th key={key} scope="col" title={spec.title} aria-sort={ariaSort}
                   className={spec.numeric ? 'numeric' : undefined}>
                   {sortable ? (
                     <button type="button" className={`sort-header ${active ? 'active' : ''}`}
-                      onClick={toggleUnitCostSort}>
+                      onClick={() => toggleCostSort(sortable)}>
                       <span>{spec.label}</span>
                       <span className="sort-indicator mono" aria-hidden="true">
                         {active ? (order === 'asc' ? '↑' : '↓') : '↕'}
