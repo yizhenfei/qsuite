@@ -317,6 +317,7 @@ function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate:
     <>
       {spec.combine_diff && <CombineDiffCard diff={spec.combine_diff} />}
       <FactGrid items={[
+        ...(spec.factor_set_id ? [['输入因子集', spec.factor_set_name ?? '#' + spec.factor_set_id] as [string, string]] : []),
         ['训练股票池 / 基准', <><span className="mono">{labels.universe(spec.train_universe)} / {labels.benchmark(spec.train_benchmark)}</span>
           <span className="muted">至少上市 {spec.train_min_list_days} 天</span></>],
         ['训练区间', <span className="mono">{dateRange(spec.train_start_date, spec.train_end_date)}</span>],

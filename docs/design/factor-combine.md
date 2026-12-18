@@ -162,8 +162,9 @@
        oos_predicted_cells     INTEGER NOT NULL
    );
    ```
-4. **课题级后台合成任务表 `study_combine_runs`（Migration `v12`）**：
-   - 承载 Web 控制台提交的异步单模型训练任务（`1 个合成任务 = 训练 1 个组合模型`），记录 `study_id`、`segment_seq`、`status`（`queued` / `running` / `completed` / `cancelled` / `failed`）、目标模型 `name` / `description`、派生来源 `base_factor_id`、输入因子 ID 集合 `input_factor_ids_json`、`combine_config_json`、折训练进度（`done_folds` / `total_folds`）、训练日志 `log_text`、产出组合模型 `result_factor_id` 及错误信息；
+4. **课题级因子集表 `study_factor_sets` / `study_factor_set_items`（Migration `v13`）与后台合成任务表 `study_combine_runs`（Migration `v12`）**：
+   - **`study_factor_sets`（课题内可复现特征集合与派生谱系）**：将课题 `accepted` 公式因子原料池与模型入模特征集解耦，记录集合名称、说明、来源类型（`seed_import` 因子导入自动成集 / `derived` 指标与截面秩相关正交抽样派生 / `model_prune` 模型特征重要性剪枝回存 / `manual` 手工挑选）、父集合 `parent_set_id`、关联导入任务 `source_seed_run_id` 或组合模型 `source_model_id`、确定性筛选与正交规则快照 `spec_json` 以及确定性成员列表 `study_factor_set_items`（含正交代表折叠计数 `folded_count`）；升级时自动为存量已完成的因子导入任务回填初始因子集。
+   - **`study_combine_runs`**：承载 Web 控制台提交的异步单模型训练任务（`1 个合成任务 = 训练 1 个组合模型`），记录 `study_id`、`segment_seq`、`status`（`queued` / `running` / `completed` / `cancelled` / `failed`）、输入因子集 `factor_set_id`、目标模型 `name` / `description`、派生来源 `base_factor_id`、输入因子 ID 快照 `input_factor_ids_json`、`combine_config_json`、折训练进度（`done_folds` / `total_folds`）、训练日志 `log_text`、产出组合模型 `result_factor_id` 及错误信息（`factor_lgbm_specs` 同步持久化 `factor_set_id`）；
    - 由 `qsuite-jobs` 调用 `qsuite-research` 按 FIFO 串行每次执行 1 个合成任务（`num_threads` 对齐 `compute_threads`，直接共享 `SharedDataEngine` 已驻留内存的 `FieldBlock`），杜绝多模型并发展开全市场特征矩阵导致内存峰值失控。
 
 ## 5. `qfactor` 命令行接口规范

@@ -422,6 +422,9 @@ pub struct LgbmInputFactorSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LgbmFactorSpec {
+    pub factor_set_id: Option<i64>,
+    pub factor_set_name: Option<String>,
+
     #[serde(default)]
     pub base_factor_id: Option<i64>,
     #[serde(default)]
@@ -439,7 +442,11 @@ pub struct LgbmFactorSpec {
     pub oos_predicted_cells: usize,
 }
 
+#[derive(Serialize)]
 pub struct CreateLgbmFactorInput<'a> {
+    #[serde(default)]
+    pub factor_set_id: Option<i64>,
+
     pub base_factor_id: Option<i64>,
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
@@ -762,6 +769,9 @@ controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"r
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateStudyCombineRunInput {
+    #[serde(default)]
+    pub factor_set_id: Option<i64>,
+
     pub target_name: Option<String>,
     pub description: Option<String>,
     pub base_factor_id: Option<i64>,
@@ -770,6 +780,9 @@ pub struct CreateStudyCombineRunInput {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudyCombineRunRecord {
+    pub factor_set_id: Option<i64>,
+    pub factor_set_name: Option<String>,
+
     pub id: i64,
     pub study_id: i64,
     pub segment_seq: i32,
@@ -806,4 +819,116 @@ pub struct SingleFactorBenchmark {
     pub fitness: Option<f64>,
     pub rank_ic_ir: Option<f64>,
     pub ann_excess_return: f64,
+}
+
+controlled_enum!(FactorSetSourceKind,"snake_case",SeedImport=>"seed_import",Derived=>"derived",ModelPrune=>"model_prune",Manual=>"manual");
+controlled_enum!(FactorSetCombineOp,"snake_case",Union=>"union",Intersect=>"intersect",Subtract=>"subtract");
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactorSetPriority {
+    #[default]
+    Fitness,
+    Ir,
+    AbsRankIcIr,
+    LowTurnover,
+}
+fn default_derived_kind() -> FactorSetSourceKind {
+    FactorSetSourceKind::Derived
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct FactorSetFilterSpec {
+    pub parent_set_id: Option<i64>,
+    pub secondary_set_id: Option<i64>,
+    pub combine_op: Option<FactorSetCombineOp>,
+    pub min_ir: Option<f64>,
+    pub min_fitness: Option<f64>,
+    pub min_abs_rank_ic: Option<f64>,
+    pub max_two_sided_turnover: Option<f64>,
+    pub min_two_sided_turnover: Option<f64>,
+    pub min_autocorr: Option<f64>,
+    pub max_autocorr: Option<f64>,
+    pub min_positive_year_ratio: Option<f64>,
+    pub max_abs_rank_corr: Option<f64>,
+    #[serde(default)]
+    pub priority: FactorSetPriority,
+    #[serde(default)]
+    pub include_ids: Vec<i64>,
+    #[serde(default)]
+    pub exclude_ids: Vec<i64>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorSetItemSummary {
+    pub factor_id: i64,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub ir: Option<f64>,
+    pub fitness: Option<f64>,
+    pub rank_ic_mean: Option<f64>,
+    pub rank_ic_ir: Option<f64>,
+    pub ann_excess_return: Option<f64>,
+    pub two_sided_turnover: Option<f64>,
+    pub rank_autocorr_1d: Option<f64>,
+    pub positive_year_ratio: Option<f64>,
+    pub folded_count: usize,
+    pub has_fingerprint: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorSetPreview {
+    pub source_count: usize,
+    pub metric_passed_count: usize,
+    pub corr_folded_count: usize,
+    pub missing_fingerprint_count: usize,
+    pub selected_count: usize,
+    pub mean_ir: Option<f64>,
+    pub mean_fitness: Option<f64>,
+    pub mean_turnover: Option<f64>,
+    pub mean_autocorr: Option<f64>,
+    pub items: Vec<FactorSetItemSummary>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StudyFactorSetRecord {
+    pub id: i64,
+    pub study_id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    pub source_kind: FactorSetSourceKind,
+    pub source_model_id: Option<i64>,
+    pub spec: FactorSetFilterSpec,
+    pub parent_set_id: Option<i64>,
+    pub secondary_set_id: Option<i64>,
+    pub parent_set_name: Option<String>,
+    pub secondary_set_name: Option<String>,
+    pub source_model_name: Option<String>,
+    pub source_seed_run_id: Option<i64>,
+    pub factor_count: usize,
+    pub mean_ir: Option<f64>,
+    pub mean_fitness: Option<f64>,
+    pub mean_turnover: Option<f64>,
+    pub mean_autocorr: Option<f64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StudyFactorSetDetail {
+    #[serde(flatten)]
+    pub set: StudyFactorSetRecord,
+    pub factor_ids: Vec<i64>,
+    pub items: Vec<FactorSetItemSummary>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateStudyFactorSetInput {
+    pub name: String,
+    pub description: Option<String>,
+    #[serde(default = "default_derived_kind")]
+    pub source_kind: FactorSetSourceKind,
+    pub source_model_id: Option<i64>,
+    #[serde(default)]
+    pub spec: FactorSetFilterSpec,
+    pub factor_ids: Option<Vec<i64>>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UpdateStudyFactorSetInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
 }

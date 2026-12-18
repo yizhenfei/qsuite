@@ -1387,6 +1387,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         sha256: "checksum".into(),
     }];
     let input = |name, parent_ids, report| CreateLgbmFactorInput {
+        factor_set_id: None,
         base_factor_id: None,
         name,
         description: Some("walk forward"),
@@ -2443,6 +2444,7 @@ fn segment_visibility_and_production_locks() {
         s.create_lgbm_factor_in_study(
             sid,
             CreateLgbmFactorInput {
+                factor_set_id: None,
                 base_factor_id: None,
                 name: Some("model"),
                 description: None,
@@ -2710,7 +2712,7 @@ fn v12_preserves_model_specs_and_allows_queued_runs() {
     db.execute_batch("INSERT INTO factors(id,name,expr_toml,expr_hash,kind,source,created_at,updated_at) VALUES(1,'old','','old','lgbm','manual','d','d');
  INSERT INTO factor_lgbm_specs VALUES(1,'all-stock','000300.SH',30,'s','e','{}','[]','[]','[]','[]',17);").unwrap();
     migrate_factor_schema(&mut db).unwrap();
-    assert_eq!(factor_version(&db), 12);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_eq!(
         db.query_row(
             "SELECT oos_predicted_cells,base_factor_id FROM factor_lgbm_specs",
@@ -2970,4 +2972,315 @@ fn study_changes_and_seed_cancellation_roll_back_together() {
         assert_eq!(study.status, StudyStatus::Active);
         assert_eq!(store.get_study_seed_run(run.id).unwrap().status, run.status);
     }
+}
+
+#[test]
+fn v13_backfills_only_completed_accepted_expression_members() {
+    let f = Fixture::empty();
+    let mut db = legacy_db(&f, 12);
+    db.execute_batch(r#"
+ INSERT INTO studies(id,name,universe,benchmark,neutralize,exec_price,created_at,updated_at) VALUES(1,'study','all-stock','index','sector','open','d','d');
+ INSERT INTO factors(id,kind,expr_toml,expr_hash,source,canonical_hash,created_at,updated_at)
+ VALUES(1,'expr','','one','manual','one','d','d'),(2,'expr','','two','manual','two','d','d'),(3,'lgbm','','three','manual',NULL,'d','d');
+ INSERT INTO study_factors VALUES(1,1,'accepted',NULL,'seeded','d','d'),(1,2,'rejected',NULL,'manual','d','d'),(1,3,'accepted',NULL,'combined','d','d');
+ INSERT INTO study_seed_runs(study_id,segment_seq,status,options_json,report_json,created_at,updated_at)
+ VALUES(1,1,'completed','{}','{"accepted_factor_ids":[1,1,2,3,999]}','d','d'),
+ (1,1,'completed','{}','broken','d','d'),(1,1,'failed','{}','{"accepted_factor_ids":[1]}','d','d'),
+ (1,1,'completed','{}','{"accepted_factor_ids":[2]}','d','d');
+ "#).unwrap();
+    migrate_factor_schema(&mut db).unwrap();
+    assert_eq!(factor_version(&db), 13);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM study_seed_runs", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM study_factor_sets", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        1
+    );
+    assert!(db.prepare("SELECT 1 FROM study_factor_sets s JOIN study_factor_set_items i ON s.id=i.set_id WHERE s.name='导入批次 #1' AND s.source_kind='seed_import' AND source_seed_run_id=1 AND factor_count=1 AND i.factor_id=1").unwrap().exists([]).unwrap());
+    assert_fk(&db);
+}
+
+#[test]
+fn factor_set_metrics_clustering_and_operations() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = create_accepted(s, "alpha", "open").id;
+    let b = create_accepted(s, "beta", "high").id;
+    let c = create_accepted(s, "gamma", "low").id;
+    let d = create_accepted(s, "delta", "close").id;
+    for name in ["alpha", "beta", "gamma"] {
+        s.set_curation_override(name, Some(CurationOverride::ForceKeep))
+            .unwrap();
+    }
+    let db = Connection::open(s.path()).unwrap();
+    db.execute_batch(r#"UPDATE factor_curations SET rank_autocorr_1d=0.6;
+ UPDATE factor_evals SET two_sided_turnover=0.25,detail_json='{"yearly_breakdown":[{"trading_days":3,"ann_excess_return":1},{"trading_days":2,"ann_excess_return":-1},{"trading_days":0,"ann_excess_return":0}]}';"#).unwrap();
+    let fp = fingerprint("main");
+    s.upsert_fingerprints(&[(a, &fp), (b, &fp), (c, &fingerprint("other"))])
+        .unwrap();
+    let spec = FactorSetFilterSpec {
+        min_ir: Some(1.),
+        max_two_sided_turnover: Some(0.25),
+        min_autocorr: Some(0.6),
+        min_positive_year_ratio: Some(0.5),
+        max_abs_rank_corr: Some(0.9),
+        ..Default::default()
+    };
+    let p = s.preview_study_factor_set(None, &spec).unwrap();
+    assert_eq!(
+        (
+            p.source_count,
+            p.metric_passed_count,
+            p.corr_folded_count,
+            p.missing_fingerprint_count,
+            p.selected_count
+        ),
+        (4, 3, 1, 1, 2)
+    );
+    assert_eq!(p.items[0].factor_id, a);
+    assert_eq!(p.items[0].folded_count, 1);
+    assert!(!p.items[1].has_fingerprint);
+    assert_eq!(p.items[1].positive_year_ratio, Some(0.5));
+    let make = |v| s.create_study_factor_set(None, &serde_json::from_value(v).unwrap());
+    let first = make(json!({"name":" 组合 #1 ","spec":spec,"factor_ids":[a,c]})).unwrap();
+    assert_eq!(first.items[0].folded_count, 1);
+    assert!(matches!(
+        make(json!({"name":"组合 #1"})),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        make(json!({"name":"bad","factor_ids":[a,999]})),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    let second = make(json!({"name":"manual","source_kind":"manual","factor_ids":[c,d]})).unwrap();
+    use FactorSetCombineOp::*;
+    for (op, expected) in [
+        (Union, vec![a, c, d]),
+        (Intersect, vec![c]),
+        (Subtract, vec![a]),
+    ] {
+        let filter = FactorSetFilterSpec {
+            parent_set_id: Some(first.set.id),
+            secondary_set_id: Some(second.set.id),
+            combine_op: Some(op),
+            ..Default::default()
+        };
+        let p = s.preview_study_factor_set(None, &filter).unwrap();
+        assert_eq!(p.source_count, expected.len());
+        assert_eq!(
+            p.items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let adjusted = FactorSetFilterSpec {
+        exclude_ids: vec![a],
+        include_ids: vec![d],
+        ..spec
+    };
+    let p = s.preview_study_factor_set(None, &adjusted).unwrap();
+    assert_eq!(
+        p.items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
+        [c, d]
+    );
+    let other = seed_test_study(s, "another", false);
+    assert!(matches!(
+        s.preview_study_factor_set(
+            Some(&other.name),
+            &FactorSetFilterSpec {
+                parent_set_id: Some(first.set.id),
+                ..Default::default()
+            }
+        ),
+        Err(FactorStoreError::NotFound(_))
+    ));
+    db.execute(
+        "UPDATE studies SET status='completed' WHERE name='test'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        s.delete_study_factor_set(None, first.set.id),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+}
+
+#[test]
+fn seed_completion_creates_import_set_in_target_study() {
+    use curation::{SeedCandidate, SeedExecution, SelectedSeed};
+    let f = Fixture::new();
+    let s = &f.store;
+    let factor = create_accepted(s, "imported", "open");
+    let target = seed_test_study(s, "target", false);
+    let run = s
+        .create_study_seed_run(Some("target"), &Default::default())
+        .unwrap();
+    s.mark_study_seed_run_running(run.id, false).unwrap();
+    let db = Connection::open(s.path()).unwrap();
+    db.execute("INSERT INTO study_seed_run_items(run_id,factor_id,cached_eval_id,updated_at) SELECT ?,factor_id,id,'d' FROM factor_evals WHERE factor_id=?",[run.id,factor.id]).unwrap();
+    let seed = SeedCandidate {
+        id: factor.id,
+        raw: factor.expr_toml.clone(),
+        source: "manual".into(),
+        checked: curation::compile(&factor.expr_toml).unwrap(),
+    };
+    let selected = SelectedSeed {
+        seed,
+        flipped: false,
+        fingerprint: fingerprint("seed"),
+    };
+    let execution = SeedExecution {
+        id: run.id,
+        resume_count: 0,
+        opts: &run.options,
+        stop: None,
+    };
+    let outcome = execution
+        .complete(
+            &mut s.research_session(false).unwrap(),
+            &target,
+            std::iter::once(selected),
+            StudySeedReport {
+                study_id: target.id,
+                segment_seq: 1,
+                ..Default::default()
+            },
+            std::time::Instant::now(),
+        )
+        .unwrap();
+    assert!(matches!(outcome, StudySeedExecutionOutcome::Completed(_)));
+    let sets = s.list_study_factor_sets(target.id).unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].name, format!("导入批次 #{}", run.id));
+    assert_eq!(sets[0].source_kind, FactorSetSourceKind::SeedImport);
+    assert_eq!(sets[0].source_seed_run_id, Some(run.id));
+    assert_eq!(
+        s.get_study_factor_set(Some("target"), sets[0].id)
+            .unwrap()
+            .factor_ids,
+        [factor.id]
+    );
+}
+
+#[test]
+fn factor_set_bounds_visibility_and_combine_membership() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let study = s
+        .create_study(study_input(
+            "bounded",
+            &test_segments(),
+            &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorCombine, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+        ))
+        .unwrap();
+    let a = create_accepted(s, "alpha", "open");
+    let b = create_accepted(s, "beta", "high");
+    create_accepted(s, "gamma", "low");
+    let db = Connection::open(s.path()).unwrap();
+    db.execute(
+        "UPDATE factor_evals SET end_date='2026-01-02' WHERE factor_id=?",
+        [b.id],
+    )
+    .unwrap();
+    let p = s
+        .preview_study_factor_set(
+            None,
+            &FactorSetFilterSpec {
+                min_ir: Some(0.),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(p.metric_passed_count, 2);
+    assert!(p.items.iter().all(|i| i.factor_id != b.id));
+    for spec in [
+        FactorSetFilterSpec {
+            min_ir: Some(f64::NAN),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            max_abs_rank_corr: Some(0.),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            min_two_sided_turnover: Some(-0.1),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            min_autocorr: Some(0.9),
+            max_autocorr: Some(0.2),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            s.preview_study_factor_set(None, &spec),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+    let input = |name: &str, ids: Vec<i64>| CreateStudyFactorSetInput {
+        name: name.into(),
+        description: None,
+        source_kind: FactorSetSourceKind::Manual,
+        source_model_id: None,
+        spec: Default::default(),
+        factor_ids: Some(ids),
+    };
+    for name in ["  ", "a\nb", &"长".repeat(81)] {
+        assert!(matches!(
+            s.create_study_factor_set(None, &input(name, vec![a.id])),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
+    let set = s
+        .create_study_factor_set(None, &input("pool", vec![a.id, b.id]))
+        .unwrap();
+    let run = CreateStudyCombineRunInput {
+        factor_set_id: Some(set.set.id),
+        ..Default::default()
+    };
+    assert_eq!(
+        s.create_study_combine_run(None, &run)
+            .unwrap()
+            .input_factor_ids,
+        [a.id, b.id]
+    );
+    db.execute(
+        "UPDATE study_factors SET status='rejected' WHERE factor_id=?",
+        [b.id],
+    )
+    .unwrap();
+    assert!(matches!(
+        s.create_study_combine_run(None, &run),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    db.execute(
+        "UPDATE studies SET current_segment_seq=2 WHERE id=?",
+        [study.id],
+    )
+    .unwrap();
+    assert!(matches!(
+        s.update_study_factor_set(None, set.set.id, &Default::default()),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+    assert!(matches!(
+        s.create_study_factor_set(None, &input("locked", vec![a.id])),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+    assert_eq!(
+        s.get_study_factor_set(None, set.set.id)
+            .unwrap()
+            .factor_ids
+            .len(),
+        2
+    );
 }

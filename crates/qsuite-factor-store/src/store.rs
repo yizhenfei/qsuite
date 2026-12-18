@@ -12,6 +12,7 @@ mod study;
 use study::{load_study, require_phase};
 pub mod curation;
 mod eval;
+mod factor_sets;
 mod fingerprint;
 mod lgbm;
 pub(crate) mod mining;
@@ -125,6 +126,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 12,
         name: "study_combine_runs",
         sql: include_str!("schema_v12.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 13,
+        name: "study_factor_sets",
+        sql: include_str!("schema_v13.sql"),
     },
 ];
 
