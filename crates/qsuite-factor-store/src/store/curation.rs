@@ -823,7 +823,7 @@ impl SeedExecution<'_> {
     fn is_current(&self, db: &Connection) -> Result<bool> {
         Ok(db
             .prepare_cached(
-                "SELECT 1 FROM study_seed_runs WHERE id=? AND status='running' AND resume_count=?",
+                "SELECT 1 FROM study_seed_runs WHERE task_id=? AND status='running' AND resume_count=?",
             )?
             .exists(params![self.id, self.resume_count])?)
     }
@@ -833,7 +833,7 @@ impl SeedExecution<'_> {
             Ok(!self.stop.is_some_and(|s| s.load(Ordering::Acquire))
                 && conn.execute(
                     "UPDATE study_seed_runs SET phase=?,updated_at=?
-            WHERE id=? AND status='running' AND resume_count=?",
+            WHERE task_id=? AND status='running' AND resume_count=?",
                     params![phase.to_string(), now(), self.id, self.resume_count],
                 )? == 1)
         })
@@ -843,7 +843,7 @@ impl SeedExecution<'_> {
         Ok(db.execute(
             "UPDATE study_seed_runs SET phase='evaluating',candidates_total=?,evaluated_count=?,
              eval_cache_hits=?,signal_passed_count=?,quality_passed_count=?,deduped_count=0,
-             corr_rejected_count=0,updated_at=? WHERE id=? AND status='running' AND resume_count=?",
+             corr_rejected_count=0,updated_at=? WHERE task_id=? AND status='running' AND resume_count=?",
             params![
                 report.candidates_eligible,
                 count,
@@ -926,7 +926,7 @@ impl SeedExecution<'_> {
         db.write(|conn| {
             let changed = conn.execute(
                 "UPDATE study_seed_runs SET deduped_count=?,corr_rejected_count=?,updated_at=?
-                WHERE id=? AND status='running' AND resume_count=?",
+                WHERE task_id=? AND status='running' AND resume_count=?",
                 params![
                     done,
                     report.corr_rejected,
@@ -1031,7 +1031,7 @@ impl SeedExecution<'_> {
             tx.execute(
                 "UPDATE study_seed_runs SET status='completed',phase='completed',accepted_count=?1,
                  flipped_count=?2,already_in_study_count=?3,report_json=?4,finished_at=?5,
-                 updated_at=?5,error_message=NULL,consecutive_failures=0 WHERE id=?6",
+                 updated_at=?5,error_message=NULL,consecutive_failures=0 WHERE task_id=?6",
                 params![
                     report.accepted_count,
                     flipped,

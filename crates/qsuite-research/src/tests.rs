@@ -582,7 +582,7 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
     db.execute_batch(
         "CREATE TRIGGER take_over_after_chunk AFTER UPDATE OF evaluated_count ON study_seed_runs
         WHEN NEW.evaluated_count > 0 BEGIN
-        UPDATE study_seed_runs SET resume_count=resume_count+1 WHERE id=NEW.id;
+        UPDATE study_seed_runs SET resume_count=resume_count+1 WHERE task_id=NEW.task_id;
         END;",
     )
     .unwrap();

@@ -89,8 +89,11 @@ pub const DEFAULT_FIELD_CACHE_MB: usize = 2048;
 #[derive(Debug, Clone, Copy, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
-    pub field_cache_mb: usize,
-    pub dedup_panel_cache_mb: usize,
+    #[serde(skip_serializing)]
+    pub local_enabled: bool,
+    pub memory_limit_mb: Option<u64>,
+    pub field_cache_mb: Option<u64>,
+    pub dedup_panel_cache_mb: Option<u64>,
     pub compute_threads: Option<usize>,
     pub idle_timeout_secs: u64,
 }
@@ -98,8 +101,10 @@ impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
             compute_threads: None,
-            dedup_panel_cache_mb: DEFAULT_DEDUP_PANEL_CACHE_MB,
-            field_cache_mb: DEFAULT_FIELD_CACHE_MB,
+            local_enabled: true,
+            memory_limit_mb: None,
+            dedup_panel_cache_mb: None,
+            field_cache_mb: None,
             idle_timeout_secs: 300,
         }
     }
@@ -535,6 +540,12 @@ fn read_config(mut file: File, path: &Path) -> Result<ConfigFile> {
     config
         .autoscaler
         .validate(config.worker_server.as_ref(), path)?;
+    if config.worker.memory_limit_mb.is_some_and(|mb| mb < 512) {
+        return Err(StorageError::InvalidConfig {
+            path: path.to_path_buf(),
+            location: " ([worker].memory_limit_mb must be at least 512)".into(),
+        });
+    }
     if config.worker.compute_threads == Some(0) {
         return Err(StorageError::InvalidConfig {
             path: path.to_path_buf(),
@@ -659,9 +670,9 @@ mod tests {
     #[test]
     fn worker_field_cache_budget() {
         for (setting, expected) in [
-            ("", 2048),
-            ("field_cache_mb = 4096", 4096),
-            ("field_cache_mb = 0", 0),
+            ("", None),
+            ("field_cache_mb = 4096", Some(4096)),
+            ("field_cache_mb = 0", Some(0)),
         ] {
             let worker: super::WorkerConfig = toml::from_str(setting).unwrap();
             assert_eq!(worker.field_cache_mb, expected);
@@ -673,10 +684,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qsuited.toml");
         for (setting, expected, cache_mb) in [
-            ("", None, 2048),
-            ("compute_threads = 6", Some(6), 2048),
-            ("dedup_panel_cache_mb = 512", None, 512),
-            ("dedup_panel_cache_mb = 0", None, 0),
+            ("", None, None),
+            ("compute_threads = 6", Some(6), None),
+            ("dedup_panel_cache_mb = 512", None, Some(512)),
+            ("dedup_panel_cache_mb = 0", None, Some(0)),
         ] {
             std::fs::write(
                 &path,

@@ -35,6 +35,7 @@ struct Market {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
+    memory_limit_mb: Option<u64>,
     compute_threads: Option<usize>,
     field_cache_mb: Option<u64>,
     dedup_panel_cache_mb: Option<u64>,
@@ -106,6 +107,7 @@ impl Config {
             || node.auth_token.trim().is_empty()
             || node.auth_token.bytes().any(|b| b.is_ascii_control())
             || worker.compute_threads == Some(0)
+            || worker.memory_limit_mb.is_some_and(|mb| mb < 512)
             || root.as_os_str().is_empty()
         {
             return Err(ProtoError::Config("invalid worker settings".into()));
@@ -114,6 +116,7 @@ impl Config {
         let cores = detect_cpu_cores();
         let memory = detect_total_memory_mb();
         let cache = if remote { (memory / 4).max(2048) } else { 2048 };
+        let budget = worker.memory_limit_mb.map(|mb| mb.min(memory));
         let hello = WorkerHello {
             name: node
                 .name
@@ -130,8 +133,12 @@ impl Config {
                 cores.saturating_sub(1).max(1)
             }),
             total_memory_mb: memory,
-            field_cache_limit_mb: worker.field_cache_mb.unwrap_or(cache),
-            dedup_cache_limit_mb: worker.dedup_panel_cache_mb.unwrap_or(cache),
+            field_cache_limit_mb: worker
+                .field_cache_mb
+                .unwrap_or_else(|| budget.map_or(cache, |mb| mb.saturating_mul(2) / 5)),
+            dedup_cache_limit_mb: worker
+                .dedup_panel_cache_mb
+                .unwrap_or_else(|| budget.map_or(cache, |mb| mb / 4)),
             cas_disk_limit_mb: limit,
         };
         Ok(Self {

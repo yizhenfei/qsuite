@@ -144,6 +144,11 @@ fn needs_backfill(conn: &Connection) -> Result<bool> {
 }
 
 pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
+    migrate_factor_namespace(conn)?;
+    qsuite_storage::tasks::migrate_task_schema(conn)?;
+    Ok(())
+}
+pub fn migrate_factor_namespace(conn: &mut Connection) -> Result<()> {
     sqlite::migrate(conn, NAMESPACE, FACTOR_MIGRATIONS)?;
     if !needs_backfill(conn)? {
         return Ok(());
@@ -520,7 +525,7 @@ impl FactorStore {
             )),
             0 => Ok(None),
             version if version == i64::from(CURRENT_DB_VERSION)
-                && (!allow_migration || !needs_backfill(&conn)?) => Ok(Some(conn)),
+                && (!allow_migration || (!needs_backfill(&conn)? && conn.prepare("SELECT 1 FROM pragma_table_info('study_seed_runs') WHERE name='task_id'")?.exists([])?)) => Ok(Some(conn)),
             _ if !allow_migration => Err(FactorStoreError::InvalidInput(
                 "dry run requires the current factor schema".into(),
             )),

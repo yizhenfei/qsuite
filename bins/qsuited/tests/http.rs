@@ -954,8 +954,9 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
     .unwrap();
     let summary = json!({"mode":"full_rebuild","kept_count":0,"low_quality_count":0,"dup_count":0,"detail":{}});
     let checkpoint = json!({"initialized":true,"wave":{"run_id":run.id,"done":0,"active_ms":0,"summary":summary}});
-    conn.execute("INSERT INTO background_tasks(kind,title,status,params_json,checkpoint_json,summary_json,progress_total,created_at,updated_at)
-        VALUES ('factor_curation','recovery','running',?1,?2,?3,3,'now','now')",
+    conn.execute("INSERT INTO tasks(kind,title,status,priority,created_at,enqueued_at,updated_at) VALUES('curation','recovery','running',2,'now','now','now')",[]).unwrap();
+    conn.execute("INSERT INTO background_tasks(task_id,kind,title,status,params_json,checkpoint_json,summary_json,progress_total,created_at,updated_at)
+        VALUES (last_insert_rowid(),'factor_curation','recovery','running',?1,?2,?3,3,'now','now')",
         params![json!({"mode":"full_rebuild","batch_size":1}).to_string(), checkpoint.to_string(), summary.to_string()]).unwrap();
     let id = conn.last_insert_rowid();
     manager.recover_running_jobs().unwrap();
@@ -1804,7 +1805,7 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
     )
     .unwrap();
     db.execute(
-        "UPDATE jobs SET waves_completed = 2, current_run_id = ?2 WHERE id = ?1",
+        "UPDATE jobs SET waves_completed = 2, current_run_id = ?2 WHERE task_id = ?1",
         params![job_id, current.id],
     )
     .unwrap();

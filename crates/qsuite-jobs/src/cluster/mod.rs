@@ -189,7 +189,11 @@ impl WorkerCluster {
         self.wake.notify_one()
     }
     fn local_limit(&self) -> usize {
-        self.limit.load(Ordering::Acquire)
+        if self.worker.local_enabled {
+            self.limit.load(Ordering::Acquire)
+        } else {
+            0
+        }
     }
     pub(crate) fn set_limit(&self, limit: usize) {
         self.limit.store(limit, Ordering::Release);

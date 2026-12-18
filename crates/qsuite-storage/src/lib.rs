@@ -8,3 +8,6 @@ pub mod sqlite;
 pub use config::{LightgbmConfig, PathsConfig, StorageSettings, TushareConfig};
 pub use error::{Result, StorageError};
 pub use layout::{PathSource, StorageLayout};
+
+#[cfg(feature = "sqlite")]
+pub mod tasks;

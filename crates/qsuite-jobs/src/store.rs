@@ -512,7 +512,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         .and_then(|sum| total_cost.checked_div(sum));
     Ok(Job {
         study_id: row.get("study_id")?,
-        id: row.get("id")?,
+        id: row.get("task_id")?,
         kind: row.get("kind")?,
         status,
         title: row.get("title")?,
@@ -678,7 +678,7 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<MaintenanceEvent> {
 }
 
 fn find_job(db: &Connection, id: i64) -> Result<Job> {
-    db.query_row("SELECT * FROM jobs WHERE id = ?1", [id], job_row)
+    db.query_row("SELECT * FROM jobs WHERE task_id = ?1", [id], job_row)
         .optional()?
         .ok_or(JobsError::NotFound("job"))
 }
@@ -756,9 +756,9 @@ fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
 }
 
 fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
-    qsuite_factor_store::migrate_factor_schema(db)
+    qsuite_factor_store::migrate_factor_namespace(db)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
-    qsuite_backtest_store::migrate_backtest_schema(db)?;
+    sqlite::migrate(db, "backtest", qsuite_backtest_store::BACKTEST_MIGRATIONS)?;
     sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 1 && seed_defaults {
             seed_pricing(tx)?;
@@ -771,6 +771,7 @@ fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
         }
         Ok::<_, JobsError>(())
     })?;
+    qsuite_storage::tasks::migrate_task_schema(db)?;
     db.execute(
         "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)
          ON CONFLICT(key) DO NOTHING",
@@ -962,7 +963,7 @@ impl Store {
     pub(crate) fn jobs_missing_effort(&self) -> Result<Vec<(i64, PathBuf)>> {
         many(
             &self.pool.read(),
-            "SELECT id, config_toml_path FROM jobs WHERE reasoning_effort IS NULL AND config_toml_path != ''",
+            "SELECT task_id, config_toml_path FROM jobs WHERE reasoning_effort IS NULL AND config_toml_path != ''",
             [],
             |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
         )
@@ -974,7 +975,7 @@ impl Store {
         }
         self.pool.write_tx(move |tx| {
             let mut update = tx.prepare(
-                "UPDATE jobs SET reasoning_effort = ?1 WHERE id = ?2 AND reasoning_effort IS NULL",
+                "UPDATE jobs SET reasoning_effort = ?1 WHERE task_id = ?2 AND reasoning_effort IS NULL",
             )?;
             for (id, effort) in efforts {
                 update.execute(params![effort, id])?;
@@ -1003,10 +1004,14 @@ impl Store {
         self.pool.with_writer(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let model = find_model(&tx, model_id)?;
+            use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+            let task_id = TaskStore::create_task_in(
+                &tx, TaskKind::Mining,title.as_deref().unwrap_or(&model.display_name),study_id, TaskPriority::Normal, None, &now(),
+            )?;
             tx.execute(
-                "INSERT INTO jobs(title, pricing_model, currency, max_cost_per_factor, window_secs,
+                "INSERT INTO jobs(task_id,title, pricing_model, currency, max_cost_per_factor, window_secs,
                                   max_total_cost, max_total_output_tokens, created_at, updated_at, model_id, reasoning_effort, study_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
+                 VALUES (?12,?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
                 params![
                     title.as_deref().unwrap_or(&model.display_name),
                     model.display_name,
@@ -1017,14 +1022,14 @@ impl Store {
                     policy.max_total_output_tokens,
                     now(),
                     model_id,
-                    reasoning_effort,study_id,
+                    reasoning_effort, study_id, task_id,
                 ],
             )?;
             let id = tx.last_insert_rowid();
             let config_path = std::path::absolute(layout.job_config_path(id))?;
             let log_path = std::path::absolute(layout.job_log_path(id))?;
             tx.execute(
-                "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE id = ?3",
+                "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE task_id = ?3",
                 params![path_text(&config_path)?, path_text(&log_path)?, id],
             )?;
             let job = find_job(&tx, id)?;
@@ -1144,7 +1149,7 @@ impl Store {
                 many(
                     &db,
                     &format!(
-                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY id {dir} LIMIT ?3 OFFSET ?4"
+                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY task_id {dir} LIMIT ?3 OFFSET ?4"
                     ),
                     params![single_status, study_id, limit, offset],
                     job_row,
@@ -1154,7 +1159,7 @@ impl Store {
                 let mut all = many(
                     &db,
                     &format!(
-                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY id DESC"
+                        "SELECT * FROM jobs WHERE {where_clause} AND (?2 IS NULL OR study_id=?2) ORDER BY task_id DESC"
                     ),
                     params![single_status, study_id],
                     job_row,
@@ -1222,7 +1227,7 @@ impl Store {
         self.pool.write_tx(move |tx| {
             let paths = many(
                 tx,
-                "SELECT id, log_path FROM jobs WHERE status = 'running'",
+                "SELECT task_id, log_path FROM jobs WHERE status = 'running'",
                 [],
                 |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
             )?;
@@ -1235,8 +1240,8 @@ impl Store {
         self.pool.write_tx(move |tx| {
             tx.query_row(
                 "UPDATE jobs SET status = 'running', started_at = coalesce(started_at, ?1), updated_at = ?1
-                 WHERE id = (
-                     SELECT q.id FROM jobs q
+                 WHERE task_id = (
+                     SELECT q.task_id FROM jobs q
                      LEFT JOIN llm_models qm ON qm.id = q.model_id
                      LEFT JOIN llm_providers qp ON qp.id = qm.provider_id
                      WHERE q.status = 'queued'
@@ -1249,7 +1254,7 @@ impl Store {
                                WHERE r.status = 'running' AND rp.protocol = 'codex_cli'
                            )
                        )
-                     ORDER BY q.id LIMIT 1
+                     ORDER BY q.task_id LIMIT 1
                  )
                  RETURNING *", [now()], job_row,
             ).optional().map_err(Into::into)
@@ -1280,13 +1285,13 @@ impl Store {
                 JobStatus::Queued => {
                     tx.execute(
                         "UPDATE jobs SET status = 'cancelled', stop_reason = 'user_stopped',
-                        updated_at = ?2, finished_at = ?2 WHERE id = ?1",
+                        updated_at = ?2, finished_at = ?2 WHERE task_id = ?1",
                         params![id, now()],
                     )?;
                 }
                 JobStatus::Running if job.stop_reason.is_none() => {
                     tx.execute(
-                        "UPDATE jobs SET stop_reason = 'user_stopped', updated_at = ?2 WHERE id = ?1",
+                        "UPDATE jobs SET stop_reason = 'user_stopped', updated_at = ?2 WHERE task_id = ?1",
                         params![id, now()],
                     )?;
                 }
@@ -1314,7 +1319,7 @@ impl Store {
             }
             tx.execute(
                 "UPDATE jobs SET consecutive_failures = 0, error_message = NULL,
-                updated_at = ?2 WHERE id = ?1",
+                updated_at = ?2 WHERE task_id = ?1",
                 params![id, now()],
             )?;
             find_job(tx, id)
@@ -1333,7 +1338,7 @@ impl Store {
             }
             tx.execute(
                 "UPDATE jobs SET max_cost_per_factor = ?2, window_secs = ?3,
-                max_total_cost = ?4, max_total_output_tokens = ?5, updated_at = ?6 WHERE id = ?1",
+                max_total_cost = ?4, max_total_output_tokens = ?5, updated_at = ?6 WHERE task_id = ?1",
                 params![
                     id,
                     policy
@@ -1355,7 +1360,7 @@ impl Store {
     pub(crate) fn set_pid(&self, id: i64, pid: Option<u32>) -> Result<()> {
         self.pool.write_tx(move |tx| {
             tx.execute(
-                "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE jobs SET current_pid = ?2, updated_at = ?3 WHERE task_id = ?1",
                 params![id, pid, now()],
             )?;
             Ok(())
@@ -1365,7 +1370,7 @@ impl Store {
     pub(crate) fn set_run(&self, id: i64, run_id: i64) -> Result<()> {
         self.pool.write_tx(move |tx| {
             tx.execute(
-                "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE id = ?1",
+                "UPDATE jobs SET current_run_id = ?2, updated_at = ?3 WHERE task_id = ?1",
                 params![id, run_id, now()],
             )?;
             Ok(())
@@ -1431,7 +1436,7 @@ impl Store {
                      FROM accepted_attempt_fitness
                      WHERE run_id = ?2 AND round_no = ?10 AND study_id = jobs.study_id
                  ) END,
-                 error_message = NULL, updated_at = ?9 WHERE id = ?1",
+                 error_message = NULL, updated_at = ?9 WHERE task_id = ?1",
                 params![
                     job.id,
                     round.run_id,
@@ -1454,7 +1459,7 @@ impl Store {
         self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET current_pid = NULL, active_ms = max(active_ms, ?2),
-                updated_at = ?3 WHERE id = ?1",
+                updated_at = ?3 WHERE task_id = ?1",
                 params![id, active_ms, now()],
             )?;
             Ok(())
@@ -1465,7 +1470,7 @@ impl Store {
         self.pool.write_tx(move |tx| {
             tx.execute(
                 "UPDATE jobs SET waves_completed = waves_completed + 1, current_run_id = NULL,
-                consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE id = ?1",
+                consecutive_failures = 0, error_message = NULL, updated_at = ?2 WHERE task_id = ?1",
                 params![id, now()],
             )?;
             Ok(())
@@ -1477,7 +1482,7 @@ impl Store {
         self.pool.write_tx(move |tx| {
             Ok(tx.query_row(
                 "UPDATE jobs SET consecutive_failures = consecutive_failures + 1,
-                error_message = ?2, updated_at = ?3 WHERE id = ?1 RETURNING consecutive_failures",
+                error_message = ?2, updated_at = ?3 WHERE task_id = ?1 RETURNING consecutive_failures",
                 params![id, message, now()],
                 |row| row.get(0),
             )?)
@@ -1492,7 +1497,7 @@ impl Store {
                 status = CASE WHEN stop_reason = 'user_stopped' THEN 'cancelled'
                     WHEN stop_reason IS NOT NULL AND ?2 IS NULL THEN 'completed' ELSE 'failed' END,
                 current_pid = NULL, error_message = ?2, finished_at = ?3, updated_at = ?3
-                WHERE id = ?1 AND status = 'running'",
+                WHERE task_id = ?1 AND status = 'running'",
                 params![id, error, now()],
             )?;
             Ok(())
@@ -1506,8 +1511,8 @@ impl Store {
     pub(crate) fn terminal_job_logs(&self) -> Result<Vec<TerminalJobLog>> {
         many(
             &self.pool.read(),
-            "SELECT id, log_path, finished_at FROM jobs
-             WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY id",
+            "SELECT task_id, log_path, finished_at FROM jobs
+             WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY task_id",
             [],
             |row| {
                 Ok(TerminalJobLog {

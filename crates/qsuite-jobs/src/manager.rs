@@ -313,7 +313,12 @@ impl JobManager {
         let engine = Arc::new(
             qsuite_data_engine::SharedDataEngine::with_field_cache_bytes(
                 market_data.clone(),
-                cfg.worker.field_cache_mb.saturating_mul(1048576),
+                cfg.worker
+                    .field_cache_mb
+                    .map_or(qsuite_storage::config::DEFAULT_FIELD_CACHE_MB, |mb| {
+                        usize::try_from(mb).unwrap_or(usize::MAX)
+                    })
+                    .saturating_mul(1048576),
             ),
         );
         Ok(Self {

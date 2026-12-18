@@ -360,8 +360,8 @@ fn fitness_cost_sorts_in_cny_before_pagination_and_keeps_missing_last() {
     let cny = submit(&manager, 3600, None);
     let empty = submit(&manager, 3600, None);
     manager.db_pool().write_tx(|tx| -> rusqlite::Result<()> {
-        tx.execute("UPDATE jobs SET total_cost='3',currency='USD',total_accepted=2,total_fitness=2.5 WHERE id=?1",[usd.id])?;
-        tx.execute("UPDATE jobs SET total_cost='6',currency='CNY',total_accepted=1,total_fitness=1 WHERE id=?1",[cny.id])?;
+        tx.execute("UPDATE jobs SET total_cost='3',currency='USD',total_accepted=2,total_fitness=2.5 WHERE task_id=?1",[usd.id])?;
+        tx.execute("UPDATE jobs SET total_cost='6',currency='CNY',total_accepted=1,total_fitness=1 WHERE task_id=?1",[cny.id])?;
         Ok(())
     }).unwrap();
     let page = |order, offset| {
@@ -448,9 +448,9 @@ fn failed_submission_commit_removes_its_job_directory() {
     let manager = JobManager::new(config).unwrap();
     let db = Connection::open(manager.layout().db_path()).unwrap();
     db.execute_batch(
-        "CREATE TABLE rejected_jobs (job_id INTEGER REFERENCES jobs(id) DEFERRABLE INITIALLY DEFERRED);
+        "CREATE TABLE rejected_jobs (job_id INTEGER REFERENCES jobs(task_id) DEFERRABLE INITIALLY DEFERRED);
          CREATE TRIGGER reject_job AFTER INSERT ON jobs BEGIN
-             INSERT INTO rejected_jobs VALUES (-NEW.id);
+             INSERT INTO rejected_jobs VALUES (-NEW.task_id);
          END;",
     )
     .unwrap();
@@ -741,12 +741,12 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
         (&recent, "2026-12-19T00:00:00Z"),
     ] {
         db.execute(
-            "UPDATE jobs SET status = 'completed', finished_at = ?2, total_rounds = 7 WHERE id = ?1",
+            "UPDATE jobs SET status = 'completed', finished_at = ?2, total_rounds = 7 WHERE task_id = ?1",
             params![job.id, finished_at],
         ).unwrap();
     }
     db.execute(
-        "UPDATE jobs SET status = 'running' WHERE id = ?1",
+        "UPDATE jobs SET status = 'running' WHERE task_id = ?1",
         [running.id],
     )
     .unwrap();
@@ -1820,9 +1820,9 @@ async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backo
         "
         CREATE TABLE attempts(run_id INTEGER NOT NULL);
         CREATE TRIGGER track_attempt AFTER UPDATE OF started_at ON study_combine_runs
-        BEGIN INSERT INTO attempts VALUES(NEW.id); END;
+        BEGIN INSERT INTO attempts VALUES(NEW.task_id); END;
         CREATE TRIGGER fail_once BEFORE UPDATE OF started_at ON study_combine_runs
-        WHEN NEW.id=1 AND OLD.consecutive_failures=0
+        WHEN NEW.task_id=1 AND OLD.consecutive_failures=0
         BEGIN SELECT RAISE(ABORT,'transient write failure'); END;",
     )
     .unwrap();

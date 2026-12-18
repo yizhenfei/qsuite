@@ -50,7 +50,8 @@ pub struct BacktestStore {
 }
 
 pub fn migrate_backtest_schema(conn: &mut Connection) -> Result<()> {
-    Ok(sqlite::migrate(conn, NAMESPACE, BACKTEST_MIGRATIONS)?)
+    sqlite::migrate(conn, NAMESPACE, BACKTEST_MIGRATIONS)?;
+    Ok(qsuite_storage::tasks::migrate_task_schema(conn)?)
 }
 
 impl BacktestStore {

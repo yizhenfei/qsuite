@@ -126,7 +126,7 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
          LEFT JOIN study_factor_sets s ON s.study_id=?2 AND s.id=coalesce(
             (SELECT r.factor_set_id FROM study_combine_runs r
              WHERE r.study_id=?2 AND r.result_factor_id=l.factor_id AND r.status='completed'
-             ORDER BY r.id DESC LIMIT 1), l.factor_set_id)
+             ORDER BY r.task_id DESC LIMIT 1), l.factor_set_id)
          WHERE l.factor_id=?1",
     )?;
     let mut rows = stmt.query([id, study_id])?;

@@ -339,10 +339,10 @@ async fn queued_control_plane_wakes_on_remote_hello() {
         .read()
         .query_row(
             "SELECT j.total_fitness, e.fitness FROM jobs j
-         JOIN mining_round_metrics m ON m.job_id=j.id
+         JOIN mining_round_metrics m ON m.job_id=j.task_id
          JOIN mining_attempts a ON a.run_id=m.run_id AND a.round_no=m.round_no
          JOIN factor_evals e ON e.factor_id=a.factor_id
-         WHERE j.id=?1 AND a.outcome='accepted'",
+         WHERE j.task_id=?1 AND a.outcome='accepted'",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )

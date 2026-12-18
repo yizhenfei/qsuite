@@ -1,0 +1,259 @@
+#![cfg(feature = "sqlite")]
+use qsuite_storage::{Result, StorageError, config::WorkerConfig, tasks::*};
+use rusqlite::Connection;
+
+#[test]
+fn migrate_overlapping_keys_and_preserve_children() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON;")?;
+    let tables = [
+        ("jobs", "job_logs", "job_id", "mining"),
+        ("background_tasks", "background_logs", "task_id", "curation"),
+        (
+            "study_seed_runs",
+            "factor_curation_runs",
+            "seed_run_id",
+            "seed",
+        ),
+        ("study_combine_runs", "combine_results", "run_id", "combine"),
+        ("backtest_tasks", "backtest_results", "task_id", "backtest"),
+    ];
+    for (parent, child, key, _) in tables {
+        db.execute_batch(&format!("CREATE TABLE {parent}(id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT, title TEXT,created_at TEXT,updated_at TEXT,total_cost TEXT);
+ CREATE INDEX idx_{parent} ON {parent}(status,id);
+ INSERT INTO {parent} VALUES(1,'running','a','1','2','0.000000000000000001'),(2,'completed','b','3','4','103.100');
+ CREATE TABLE {child}({key} INTEGER REFERENCES {parent}(id) ON DELETE CASCADE,artifact TEXT, UNIQUE({key},artifact));
+ INSERT INTO {child} VALUES(1,'path/a'),(2,'path/b');"))?;
+    }
+    db.execute_batch("CREATE TABLE job_rounds(job_id INTEGER REFERENCES jobs(id),cost TEXT);INSERT INTO job_rounds VALUES(2,'0.1200000000000000001');")?;
+    migrate_task_schema(&mut db)?;
+    migrate_task_schema(&mut db)?;
+    for (i, (parent, child, key, kind)) in tables.into_iter().enumerate() {
+        let mut stmt=db.prepare(&format!("SELECT p.task_id,t.kind,t.status,p.total_cost,c.artifact FROM {parent} p JOIN tasks t USING(task_id) JOIN {child} c ON c.{key}=p.task_id ORDER BY p.task_id"))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, usize>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    2 * i + 1,
+                    kind.into(),
+                    "running".into(),
+                    "0.000000000000000001".into(),
+                    "path/a".into()
+                ),
+                (
+                    2 * i + 2,
+                    kind.into(),
+                    "completed".into(),
+                    "103.100".into(),
+                    "path/b".into()
+                )
+            ]
+        );
+        assert!(db.prepare("SELECT 1 FROM pragma_foreign_key_list(?) WHERE \"table\"='tasks' AND \"from\"='task_id'")?.exists([parent])?);
+    }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))?,
+        10
+    );
+    assert!(
+        db.prepare("SELECT 1 FROM job_rounds WHERE job_id=2 AND cost='0.1200000000000000001'")?
+            .exists([])?
+    );
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    assert!(
+        !db.prepare("SELECT 1 FROM sqlite_temp_schema WHERE name LIKE 'task_%'")?
+            .exists([])?
+    );
+    Ok(())
+}
+#[test]
+fn orphan_rolls_back_all_tables() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=OFF;CREATE TABLE jobs(id INTEGER PRIMARY KEY,title TEXT);INSERT INTO jobs VALUES(1,'ok');
+ CREATE TABLE backtest_tasks(id INTEGER PRIMARY KEY,title TEXT);CREATE TABLE results(task_id INTEGER REFERENCES backtest_tasks(id));INSERT INTO results VALUES(9);PRAGMA foreign_keys=ON;")?;
+    assert!(migrate_task_schema(&mut db).is_err());
+    assert!(db.prepare("SELECT id FROM jobs")?.exists([])?);
+    assert!(
+        !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='tasks'")?
+            .exists([])?
+    );
+    assert!(db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))?);
+    Ok(())
+}
+#[test]
+fn claim_and_checkpoint_fences() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate_task_schema(&mut db)?;
+    let tx = db.transaction()?;
+    use TaskPriority::*;
+    for (priority, time) in [(Low, "0"), (High, "2"), (High, "1"), (High, "1")] {
+        TaskStore::create_task_in(&tx, TaskKind::Seed, "seed", Some(7), priority, None, time)?;
+    }
+    let t = TaskStore::claim_next_task_in(&tx, 1, "3")?.unwrap();
+    assert_eq!((t.task_id, t.state_version, t.run_epoch), (3, 2, 1));
+    assert!(TaskStore::claim_next_task_in(&tx, 1, "3")?.is_none());
+    let mut cp = TaskCheckpoint {
+        task_id: 3,
+        schema_version: 1,
+        commit_seq: 1,
+        cursor_json: "{}".into(),
+        snapshot_ref: None,
+        artifact_refs: None,
+        updated_at: "4".into(),
+    };
+    assert!(TaskStore::upsert_checkpoint_in(&tx, 1, &cp)?);
+    cp.cursor_json = "changed".into();
+    assert!(!TaskStore::upsert_checkpoint_in(&tx, 1, &cp)?);
+    assert_eq!(
+        TaskStore::get_checkpoint_in(&tx, 3)?.unwrap().cursor_json,
+        "{}"
+    );
+    cp.commit_seq = 3;
+    assert!(TaskStore::upsert_checkpoint_in(&tx, 1, &cp).is_err());
+    cp.commit_seq = 2;
+    assert!(TaskStore::upsert_checkpoint_in(&tx, 0, &cp).is_err());
+    assert!(matches!(
+        TaskStore::transition_task_state_in(&tx, 3, 1, TaskStatus::Completed, "4"),
+        Err(StorageError::TaskConflict(3))
+    ));
+    for (version, status) in [
+        (2, TaskStatus::Pausing),
+        (3, TaskStatus::Paused),
+        (4, TaskStatus::Queued),
+    ] {
+        TaskStore::transition_task_state_in(&tx, 3, version, status, "5")?;
+    }
+    for id in [4, 2, 3, 1] {
+        let t = TaskStore::claim_next_task_in(&tx, 4, "6")?.unwrap();
+        assert_eq!(t.task_id, id);
+    }
+    assert!(TaskStore::upsert_checkpoint_in(&tx, 1, &cp).is_err());
+    assert!(TaskStore::upsert_checkpoint_in(&tx, 2, &cp)?);
+    Ok(())
+}
+#[test]
+fn rollup_retention_and_alert_history() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate_task_schema(&mut db)?;
+    let tx = db.transaction()?;
+    for minute in [1, 2] {
+        let m = WorkerMetricBucket {
+            granularity: "1m".into(),
+            worker_id: "local".into(),
+            worker_kind: "local".into(),
+            bucket_utc: format!("2026-12-01T00:0{minute}:00Z"),
+            sample_secs: 30,
+            capacity_thread_secs: 60.,
+            busy_thread_secs: 40.,
+            remaining_core_secs_weighted: 4.,
+            inflight_chunks_peak: minute,
+            memory_used_mb_peak: 4 - minute,
+            memory_limit_mb: 512,
+            cache_hits: 1,
+            cache_requests: 3,
+            memory_wait_ms: 5,
+            completed_core_secs: 6.,
+        };
+        TaskStore::upsert_worker_metric_in(&tx, &m)?;
+    }
+    TaskStore::rollup_worker_metrics_1m_to_1h_in(&tx, "2026-12-01T01:00:00Z")?;
+    assert_eq!(
+        TaskStore::cleanup_worker_metrics_in(&tx, "2026-12-03T00:00:00Z")?,
+        2
+    );
+    assert!(tx.prepare("SELECT 1 FROM worker_metrics WHERE granularity='1h' AND sample_secs=60 AND capacity_thread_secs=120 AND busy_thread_secs=80 AND remaining_core_secs_weighted=8 AND inflight_chunks_peak=2 AND memory_used_mb_peak=3 AND cache_hits=2 AND cache_requests=6 AND memory_wait_ms=10 AND completed_core_secs=12")?.exists([])?);
+    assert_eq!(
+        TaskStore::cleanup_worker_metrics_in(&tx, "2026-12-09T00:00:00Z")?,
+        1
+    );
+    let mut a = SystemAlert {
+        alert_id: 0,
+        target_kind: "worker".into(),
+        target_id: "a".into(),
+        alert_reason: "worker_offline".into(),
+        severity: "error".into(),
+        status: "active".into(),
+        occurrence_count: 1,
+        first_seen_at: "1".into(),
+        last_seen_at: "2".into(),
+        resolved_at: None,
+        detail_json: None,
+    };
+    for status in ["active", "active", "resolved", "active"] {
+        a.status = status.into();
+        TaskStore::upsert_or_resolve_alert_in(&tx, &a)?;
+    }
+    assert!(
+        tx.prepare("SELECT 1 FROM system_alerts WHERE status='resolved' AND occurrence_count=2")?
+            .exists([])?
+    );
+    assert!(
+        tx.prepare("SELECT 1 FROM system_alerts WHERE status='active' AND occurrence_count=1")?
+            .exists([])?
+    );
+    Ok(())
+}
+#[test]
+fn worker_config() {
+    let old: WorkerConfig = toml::from_str("field_cache_mb=512\ndedup_panel_cache_mb=0").unwrap();
+    assert!(old.local_enabled);
+    assert_eq!(old.memory_limit_mb, None);
+    assert_eq!(old.field_cache_mb, Some(512));
+    assert_eq!(old.dedup_panel_cache_mb, Some(0));
+    let new: WorkerConfig = toml::from_str("local_enabled=false\nmemory_limit_mb=1024").unwrap();
+    assert!(!new.local_enabled);
+    assert_eq!(new.memory_limit_mb, Some(1024));
+    assert_eq!(new.field_cache_mb, None);
+}
+
+#[test]
+fn shared_claim_and_event_cursor() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE jobs(id INTEGER PRIMARY KEY,title TEXT,status TEXT,created_at TEXT,updated_at TEXT);
+        INSERT INTO jobs VALUES(7,'mining','queued','1','1');")?;
+    migrate_task_schema(&mut db)?;
+    let tx = db.transaction()?;
+    let task = TaskStore::claim_next_task_in(&tx, 1, "2")?.unwrap();
+    assert_eq!(task.task_id, 7);
+    assert!(
+        tx.prepare("SELECT 1 FROM jobs WHERE task_id=7 AND status='running'")?
+            .exists([])?
+    );
+    let event = TaskEvent {
+        event_id: 0,
+        task_id: 7,
+        run_epoch: 1,
+        event_kind: "status_changed".into(),
+        actor: None,
+        from_status: Some(TaskStatus::Queued),
+        to_status: Some(TaskStatus::Running),
+        stage: None,
+        wait_reason: None,
+        detail_json: None,
+        created_at: "2".into(),
+    };
+    let first = TaskStore::append_task_event_in(&tx, &event)?;
+    let second = TaskStore::append_task_event_in(&tx, &event)?;
+    assert_eq!(
+        TaskStore::list_task_events_in(&tx, 7, first, 1)?[0].event_id,
+        second
+    );
+    tx.execute("UPDATE jobs SET status='completed' WHERE task_id=7", [])?;
+    let done = TaskStore::get_task_in(&tx, 7)?.unwrap();
+    assert_eq!(
+        (done.status, done.run_epoch, done.state_version),
+        (TaskStatus::Completed, 1, 3)
+    );
+    Ok(())
+}
