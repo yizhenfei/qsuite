@@ -96,6 +96,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
         name: "background_tasks",
         sql: include_str!("background_tasks.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 13,
+        name: "job_fitness",
+        sql: include_str!("job_fitness.sql"),
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 
@@ -260,6 +266,8 @@ pub struct Job {
     pub total_rounds: u64,
     pub total_generated: u64,
     pub total_accepted: u64,
+    #[serde(with = "rust_decimal::serde::str_option")]
+    pub fitness_cost: Option<Decimal>,
     pub total_rejected_syntax: u64,
     pub total_hash_dup: u64,
     pub total_quality_failed: u64,
@@ -496,6 +504,12 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         .find(|value| value.as_str() == status)
         .ok_or(rusqlite::Error::InvalidQuery)?;
     let active_ms = row.get::<_, u64>("active_ms")?;
+    let total_cost = decimal_field(row, "total_cost")?;
+    let fitness_cost = row
+        .get::<_, Option<f64>>("total_fitness")?
+        .and_then(|sum| Decimal::try_from(sum).ok())
+        .filter(|sum| *sum > Decimal::ZERO)
+        .and_then(|sum| total_cost.checked_div(sum));
     Ok(Job {
         study_id: row.get("study_id")?,
         id: row.get("id")?,
@@ -533,7 +547,8 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         total_hash_dup: 0,
         total_quality_failed: 0,
         total_too_correlated: 0,
-        total_cost: decimal_field(row, "total_cost")?,
+        total_cost,
+        fitness_cost,
         total_output_tokens: row.get("total_output_tokens")?,
         active_secs: row.get("active_secs")?,
         active_ms,
@@ -743,6 +758,7 @@ fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
 fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
     qsuite_factor_store::migrate_factor_schema(db)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
+    qsuite_backtest_store::migrate_backtest_schema(db)?;
     sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 1 && seed_defaults {
             seed_pricing(tx)?;
@@ -850,6 +866,7 @@ pub enum JobSortField {
     #[default]
     Id,
     UnitCost,
+    FitnessCost,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -884,16 +901,20 @@ pub struct SiteSettingsOverride {
     pub usd_to_cny: Option<Decimal>,
 }
 
-fn job_unit_cost_cny(job: &Job, usd_to_cny: Decimal) -> Option<Decimal> {
-    if job.total_accepted == 0 {
-        return None;
-    }
+fn job_cost_cny(job: &Job, sort: JobSortField, usd_to_cny: Decimal) -> Option<Decimal> {
     let multiplier = if job.currency.eq_ignore_ascii_case("USD") {
         usd_to_cny
     } else {
         Decimal::ONE
     };
-    Some((job.total_cost * multiplier) / Decimal::from(job.total_accepted))
+    match sort {
+        JobSortField::UnitCost => job
+            .total_cost
+            .checked_mul(multiplier)?
+            .checked_div(Decimal::from(job.total_accepted)),
+        JobSortField::FitnessCost => job.fitness_cost?.checked_mul(multiplier),
+        JobSortField::Id => None,
+    }
 }
 
 impl Store {
@@ -1129,7 +1150,7 @@ impl Store {
                     job_row,
                 )?
             }
-            JobSortField::UnitCost => {
+            JobSortField::UnitCost | JobSortField::FitnessCost => {
                 let mut all = many(
                     &db,
                     &format!(
@@ -1140,8 +1161,8 @@ impl Store {
                 )?;
                 let dir = order.unwrap_or(JobSortOrder::Asc);
                 all.sort_by(|a, b| {
-                    let ca = job_unit_cost_cny(a, usd_to_cny);
-                    let cb = job_unit_cost_cny(b, usd_to_cny);
+                    let ca = job_cost_cny(a, sort, usd_to_cny);
+                    let cb = job_cost_cny(b, sort, usd_to_cny);
                     match (ca, cb) {
                         (Some(x), Some(y)) => match dir {
                             JobSortOrder::Asc => x.cmp(&y),
@@ -1405,6 +1426,11 @@ impl Store {
                 "UPDATE jobs SET current_run_id = ?2, total_rounds = total_rounds + 1,
                  total_generated = total_generated + ?3, total_accepted = total_accepted + ?4,
                  total_cost = ?5, total_output_tokens = ?6, active_ms = ?7, stop_reason = ?8,
+                 total_fitness = total_fitness + CASE WHEN ?4 = 0 THEN 0 ELSE (
+                     SELECT CASE WHEN COUNT(fitness) = ?4 THEN SUM(fitness) END
+                     FROM accepted_attempt_fitness
+                     WHERE run_id = ?2 AND round_no = ?10 AND study_id = jobs.study_id
+                 ) END,
                  error_message = NULL, updated_at = ?9 WHERE id = ?1",
                 params![
                     job.id,
@@ -1415,7 +1441,8 @@ impl Store {
                     job.total_output_tokens,
                     job.active_ms,
                     job.stop_reason,
-                    now()
+                    now(),
+                    round.round_no
                 ],
             )?;
             tx.commit()?;

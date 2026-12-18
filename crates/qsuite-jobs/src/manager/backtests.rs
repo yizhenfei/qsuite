@@ -134,8 +134,8 @@ impl JobManager {
     pub fn backtest_updates(&self) -> watch::Receiver<()> {
         self.inner.bt_changes.subscribe()
     }
-    pub fn backtest_store(&self) -> Result<BacktestStore> {
-        Ok(BacktestStore::from_pool(self.db_pool().clone())?)
+    pub fn backtest_store(&self) -> BacktestStore {
+        BacktestStore::from_pool(self.db_pool().clone())
     }
     pub fn backtest_task_log_path(&self, task_id: i64) -> PathBuf {
         self.layout()
@@ -157,7 +157,7 @@ impl JobManager {
             let factors = manager.factor_store();
             let study = factors.resolve_study(Some(&study_target))?;
             validate_window(&study, &mut request)?;
-            let store = manager.backtest_store()?;
+            let store = manager.backtest_store();
             let detail = store.get_strategy_detail(&strategy_target)?;
             let build = match strategy_build_id {
                 Some(id) => store.get_strategy_build(&detail.strategy.id.to_string(), id)?,
@@ -218,7 +218,7 @@ impl JobManager {
     ) -> Result<BacktestTaskRecord> {
         let (task, done) = self
             .blocking(move |manager| {
-                let store = manager.backtest_store()?;
+                let store = manager.backtest_store();
                 manager.visible_task(&store, &study_target, task_id)?;
                 let active = manager.inner.active_bt_task.lock().unwrap();
                 let task = store
@@ -281,7 +281,7 @@ impl JobManager {
     }
     pub fn active_backtest_tasks_in_study(&self, study_id: i64) -> Result<usize> {
         Ok(self
-            .backtest_store()?
+            .backtest_store()
             .count_active_backtest_tasks_in_study(study_id)?)
     }
 
@@ -293,7 +293,7 @@ impl JobManager {
         limit: u64,
     ) -> Result<LogChunk> {
         self.blocking(move |manager| {
-            manager.visible_task(&manager.backtest_store()?, &study_target, task_id)?;
+            manager.visible_task(&manager.backtest_store(), &study_target, task_id)?;
             let path = manager.backtest_task_log_path(task_id);
             if !path.try_exists()? {
                 return Ok(LogChunk {
@@ -329,7 +329,7 @@ impl JobManager {
 
     fn claim_backtest(&self) -> Result<Option<Claim>> {
         let mut active = self.inner.active_bt_task.lock().unwrap();
-        let Some(task) = self.backtest_store()?.claim_next_queued_backtest_task()? else {
+        let Some(task) = self.backtest_store().claim_next_queued_backtest_task()? else {
             return Ok(None);
         };
         let (cancel, _) = watch::channel(false);
@@ -411,7 +411,7 @@ impl JobManager {
         id: i64,
         result: Result<Option<(String, Box<RunBacktestOutput>)>>,
     ) -> Result<()> {
-        let store = self.backtest_store()?;
+        let store = self.backtest_store();
         let path = self.backtest_task_log_path(id);
         let result = result.and_then(|out| {
             if let Some((hash, out)) = out {
@@ -449,7 +449,7 @@ impl JobManager {
             .filter(|s| s.seq == task.segment_seq)
             .ok_or_else(|| JobsError::Conflict("课题阶段已变更".into()))?;
         let build = self
-            .backtest_store()?
+            .backtest_store()
             .get_strategy_build(&task.strategy_id.to_string(), task.strategy_build_id)?;
         let blobs = fs::read(self.layout().home_dir.join(&task.artifact_rel_path))?;
         let benchmark = Some(parse(&study.benchmark)?);

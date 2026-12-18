@@ -6,6 +6,7 @@ import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import { currentStep, phaseLabels, phases, phaseSeq, resolveSubview } from './study';
+import FactorSetsView from './FactorSetsView';
 import CombineJobsView from './CombineJobsView';
 import CombineModelsView from './CombineModelsView';
 import CombineImportanceView from './CombineImportanceView';
@@ -228,6 +229,8 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   const active = study.status === 'active';
   const canCreate = active && phaseSeq(study, 'factor_mining') === current.seq;
 
+  const canManageSets = active && current.seq <= Math.max(phaseSeq(study, 'factor_mining') ?? 0, phaseSeq(study, 'factor_combine') ?? 0);
+  const combineUnlocked = (phaseSeq(study, 'factor_combine') ?? Infinity) <= current.seq;
   const canCombine = active && phaseSeq(study, 'factor_combine') === current.seq;
   const combineProps = { study, canCombine, notify, onCreate: setDraft, onMutated: query.retry };
 
@@ -296,12 +299,16 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
         : view === 'mining-jobs' ? <JobsView study={study} jobCounts={detail.job_counts} canCreate={canCreate}
           tab={route.jobTab} onTabChange={onJobTabChange} onMutated={query.retry} status={status} pending={pending}
           openMaintenance={openMaintenance} refreshStatus={refreshStatus} notify={notify} />
-        : view === 'mining-seeds' ? <StudySeedsView study={study} canCreate={canCreate} refreshKey={seedRevision}
+        : view === 'mining-seeds' ? <StudySeedsView onOpenFactorSets={combineUnlocked ? () => onSubviewChange('combine-sets') : undefined}
+          study={study} canCreate={canCreate} refreshKey={seedRevision}
           onStartSeed={() => setSeeding(true)} onMutated={() => { setSeedRevision((v) => v + 1); query.retry(); refreshStatus(); }}
           notify={notify} />
         : view === 'mining-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
           onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')} onSeed={canCreate ? () => setSeeding(true) : undefined}
           refreshKey={seedRevision} notify={notify} onMutated={query.retry} />
+        : view === 'combine-sets' ? <FactorSetsView study={study} acceptedExprCount={detail.accepted_expr_count}
+          canManageSets={canManageSets} canCombine={canCombine} notify={notify} onMutated={query.retry}
+          onStartCombine={(factorSetId) => setDraft({ factorSetId })} />
         : view === 'combine-jobs' ? <CombineJobsView {...combineProps} key={submitted?.id} submitted={submitted}
           onModel={(id) => { setOpenModel(id); onSubviewChange('combine-models'); }} />
         : view === 'combine-models' ? <CombineModelsView {...combineProps} key={current.seq} targetModelId={openModel}

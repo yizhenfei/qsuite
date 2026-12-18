@@ -20,7 +20,7 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
         std::process::id()
     )));
     std::fs::create_dir(&fixture.0).unwrap();
-    let store = FactorStore::new(fixture.0.join("factors.db"));
+    let store = FactorStore::open_cli_default(fixture.0.join("factors.db"));
     let study = store
         .create_study(CreateStudyInput {
             name: "benchmark",

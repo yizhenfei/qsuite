@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { api } from '../api/client';
 import type { CombineConfig, LgbmTrainParams, StudyRecord, StudyCombineRunRecord } from '../api/types';
 import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
+import { SetTable } from './FactorSetTables';
 import { factorName, metric, percent } from './FactorDrawer';
 import { loadFactors, objectives, preprocessing, targets, toggleId, windows } from './combine';
 import type { CombineModalDraft } from './combine';
@@ -120,7 +121,14 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const segment = study.segments.find((s) => s.seq === study.current_segment_seq)!;
   const pool = useQuery(useCallback((signal: AbortSignal) => loadFactors(study.id, 'expr', signal), [study.id]));
   const [config, setConfig] = useState(draft.initialConfig ?? defaults);
-  const [subset, setSubset] = useState(!!draft.initialFeatureIds);
+  const setsQuery = useQuery(useCallback((signal: AbortSignal) => api.studyFactorSets(study.id, signal), [study.id]));
+  const sets = setsQuery.data ?? [];
+  const [manualMode, setMode] = useState<'set' | 'all' | 'subset'>();
+  const mode = manualMode ?? (draft.factorSetId != null ? 'set' : draft.initialFeatureIds ? 'subset' : sets.length ? 'set' : 'all');
+  const [choice, setChoice] = useState(draft.factorSetId);
+  const chosenSetId = choice ?? sets[0]?.id;
+  const chosenSet = sets.find(s => s.id === chosenSetId);
+  const subset = mode === 'subset';
   const [selection, setSelection] = useState(() => new Set(draft.initialFeatureIds));
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<'ir' | 'fitness'>('ir');
@@ -130,7 +138,8 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const accepted = pool.data ?? [];
   const allIds = accepted.map(({ factor }) => factor.id);
   const selectedIds = new Set(allIds.filter((id) => selection.has(id)));
-  const activeCount = subset ? selectedIds.size : accepted.length;
+  const activeCount = mode === 'set' ? chosenSet?.factor_count ?? 0 : subset ? selectedIds.size : accepted.length;
+  const waiting = !manualMode && draft.factorSetId == null && !draft.initialFeatureIds && setsQuery.loading;
   const base = draft.baseFactorFeatureIds && new Set(draft.baseFactorFeatureIds);
   const filtered = accepted.filter(({ factor }) =>
     `#${factor.id} ${factor.name} ${factor.description ?? ''}`.toLowerCase().includes(search.trim().toLowerCase()))
@@ -138,7 +147,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || activeCount < 2) return;
+    if (busy || waiting || activeCount < 2) return;
     const form = new FormData(event.currentTarget);
     const target = String(form.get('name')).trim();
     if (target && !/^[a-z][a-z0-9_]*$/.test(target)) return setError('模型名称须以小写字母开头，只能包含小写字母、数字和下划线');
@@ -147,6 +156,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
     try {
       onSubmitted(await api.startStudyCombineRun(study.id, {
         target_name: target || null, description: String(form.get('description')).trim() || null,
+        factor_set_id: mode === 'set' ? chosenSetId : null,
         base_factor_id: draft.baseFactorId ?? null, input_factor_ids: subset ? Array.from(selectedIds) : null,
         combine_config: { ...config, embargo_days: config.embargo_days ?? config.label_horizon + 1 },
       }));
@@ -174,13 +184,19 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
         <div className="toolbar">
           <strong>输入特征池（本课题已采纳公式因子）</strong>
           <div className="mode-switch">
-            <button type="button" className={!subset ? 'active' : ''} onClick={() => setSubset(false)}>全部已采纳 ({accepted.length})</button>
+            <button type="button" className={mode === 'set' ? 'active' : ''} onClick={() => setMode('set')}>按因子集选择 ({sets.length})</button>
+            <button type="button" className={mode === 'all' ? 'active' : ''} onClick={() => setMode('all')}>全部已采纳 ({accepted.length})</button>
             <button type="button" className={subset ? 'active' : ''} onClick={() => {
               if (!subset && !selection.size && !draft.initialFeatureIds) setSelection(new Set(allIds));
-              setSubset(true);
-            }}>{subset || draft.initialFeatureIds ? `搜索勾选子集 (${selectedIds.size} / ${accepted.length})` : '搜索勾选子集'}</button>
+              setMode('subset');
+            }}>{subset || draft.initialFeatureIds ? `手动勾选子集 (${selectedIds.size} / ${accepted.length})` : '手动勾选子集'}</button>
           </div>
         </div>
+        <ErrorText message={setsQuery.error} retry={setsQuery.retry} />
+        {setsQuery.loading && <span className="muted">正在加载因子集…</span>}
+        {mode === 'set' && setsQuery.data && (sets.length
+          ? <SetTable sets={sets} selected={chosenSetId} onOpen={setChoice} />
+          : <Empty>请在「因子集」中新建因子集，或切换到「全部已采纳」或「手动勾选子集」。</Empty>)}
         <ErrorText message={pool.error} retry={pool.retry} />
         {pool.loading && <span className="muted">正在加载特征池…</span>}
         {subset && <>
@@ -212,9 +228,9 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
         <Training study={study} config={config} change={setConfig} />
       </fieldset>
       <footer className="dialog-footer study-footer">
-        <ErrorText message={error ?? (pool.data && activeCount < 2 ? '至少选择 2 个输入特征' : undefined)} />
+        <ErrorText message={error ?? ((mode === 'set' ? chosenSet : pool.data) && activeCount < 2 ? '至少选择 2 个输入特征' : undefined)} />
         <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
-        <button type="submit" className="button primary" disabled={busy || activeCount < 2 || config.lgbm.max_depth === 0}>
+        <button type="submit" className="button primary" disabled={busy || waiting || activeCount < 2 || config.lgbm.max_depth === 0}>
           {busy ? '提交中…' : '提交合成任务'}
         </button>
       </footer>

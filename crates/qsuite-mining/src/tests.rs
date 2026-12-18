@@ -901,7 +901,7 @@ impl MiningFixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let data = DataStore::new(dir.join("data"));
-        let store = FactorStore::new(dir.join("factors.db"));
+        let store = FactorStore::open_cli_default(dir.join("factors.db"));
         seed_study(&store, "default");
         let fixture = Self { dir, data, store };
         let start = "1990-12-19".parse().unwrap();

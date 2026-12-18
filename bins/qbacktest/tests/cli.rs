@@ -534,7 +534,7 @@ fn study_run_requires_unlocked_dates_and_saves_binding() {
     )
     .unwrap();
     let db = home.join("db/qsuite.db");
-    let factors = FactorStore::new(&db);
+    let factors = FactorStore::open_cli_default(&db);
     let study = factors
         .create_study(CreateStudyInput {
             name: "trial",

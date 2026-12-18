@@ -124,3 +124,38 @@ async fn hello_ping_and_graceful_idle_or_drain() {
         .unwrap();
     }
 }
+
+#[test]
+fn qworker_binary_links_no_sqlite_or_outbound_llm_http_client() {
+    let cargo = option_env!("CARGO").unwrap_or("cargo");
+    let output = std::process::Command::new(cargo)
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .args([
+            "tree", "--locked", "-p", "qworker", "--edges", "normal", "--prefix", "depth",
+        ])
+        .output()
+        .expect("run cargo tree for qworker");
+    assert!(
+        output.status.success(),
+        "cargo tree failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut stack: Vec<&str> = Vec::new();
+    for line in stdout.lines() {
+        let digits_len = line.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            continue;
+        }
+        let depth: usize = line[..digits_len].parse().unwrap();
+        let pkg = line[digits_len..].split_whitespace().next().unwrap();
+        stack.truncate(depth);
+        stack.push(pkg);
+        assert!(
+            !["libsqlite3-sys", "rusqlite", "ureq"].contains(&pkg),
+            "stateless qworker binary must not link SQLite or outbound LLM HTTP clients; offending chain: {}",
+            stack.join(" -> ")
+        );
+    }
+    assert!(!stack.is_empty(), "empty dependency tree for qworker");
+}

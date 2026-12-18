@@ -146,13 +146,13 @@ fn both_stores_can_write_after_initializing_in_either_order() {
     for factors_first in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("db/qsuite.db");
-        let factors = FactorStore::new(&path);
+        let factors = FactorStore::open_cli_default(&path);
         let create_price = || {
             seed_study(&factors, "default");
             create_factor(&factors, "price", "[steps]\noutput = 'close'", &[])
         };
         let price_id = factors_first.then(create_price);
-        let backtests = BacktestStore::open(&path).unwrap();
+        let backtests = BacktestStore::open_cli(&path).unwrap();
         assert!(backtests.list_runs(None).unwrap().is_empty());
         if !factors_first {
             assert!(
@@ -176,7 +176,7 @@ fn both_stores_can_write_after_initializing_in_either_order() {
         assert_eq!(factors.get_factor("volume").unwrap().id, volume_id);
         assert_eq!(factors.get_factor("volume").unwrap().parent_ids, [price_id]);
         assert_eq!(
-            BacktestStore::open(&path)
+            BacktestStore::open_cli(&path)
                 .unwrap()
                 .get_run("trial")
                 .unwrap()
@@ -190,7 +190,7 @@ const WRITES: usize = 32;
 const FACTOR_PROCESS_DB: &str = "QSUITE_TEST_FACTOR_PROCESS_DB";
 
 fn write_mining_runs(path: &Path, model: &str) {
-    let store = FactorStore::new(path);
+    let store = FactorStore::open_cli_default(path);
     for _ in 0..WRITES {
         store
             .create_mining_run(CreateMiningRunInput {
@@ -217,8 +217,8 @@ fn concurrent_readers_and_stores_share_one_database() {
     let layout = StorageLayout::new(root.path().join("home"), PathSource::Cli);
     let path = layout.db_path();
     let jobs = JobManager::new(JobsConfig::new(layout)).unwrap();
-    let backtests = BacktestStore::open(&path).unwrap();
-    seed_study(&FactorStore::new(&path), "default");
+    let backtests = BacktestStore::open_cli(&path).unwrap();
+    seed_study(&FactorStore::open_cli_default(&path), "default");
     let mut factor_process = Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "tests::factor_writer_subprocess"])
         .env(FACTOR_PROCESS_DB, &path)
@@ -309,7 +309,7 @@ fn concurrent_readers_and_stores_share_one_database() {
         String::from_utf8_lossy(&output.stdout)
     );
 
-    let backtests = BacktestStore::open(&path).unwrap();
+    let backtests = BacktestStore::open_cli(&path).unwrap();
     let stored_jobs = jobs.store().list_jobs(None, 1000, 0).unwrap();
     assert_eq!(stored_jobs.len(), JOB_WRITERS * WRITES);
     assert!(stored_jobs.iter().all(|job| job.config_toml_path.is_file()));
@@ -342,7 +342,7 @@ fn concurrent_readers_and_stores_share_one_database() {
 fn saves_lists_gets_exports_and_deletes_runs() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("qsuite.db");
-    let store = BacktestStore::open(&path).unwrap();
+    let store = BacktestStore::open_cli(&path).unwrap();
     let result = result();
     let saved = store
         .save_run(Some("trial"), "test-hash", result.clone())
@@ -409,7 +409,7 @@ fn saves_lists_gets_exports_and_deletes_runs() {
 #[test]
 fn rejects_duplicate_names_and_rolls_back_partial_writes() {
     let root = tempfile::tempdir().unwrap();
-    let store = BacktestStore::open(root.path().join("backtest.db")).unwrap();
+    let store = BacktestStore::open_cli(root.path().join("backtest.db")).unwrap();
     let mut result = result();
     let original = store
         .save_run(Some("trial"), "original", result.clone())
@@ -430,7 +430,7 @@ fn rejects_duplicate_names_and_rolls_back_partial_writes() {
 fn rejects_unsupported_versions() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("qsuite.db");
-    let store = BacktestStore::open(&path).unwrap();
+    let store = BacktestStore::open_cli(&path).unwrap();
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
@@ -439,7 +439,7 @@ fn rejects_unsupported_versions() {
     )
     .unwrap();
     assert!(matches!(
-        BacktestStore::open(&path),
+        BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
             found: 4,
             supported: 3
@@ -475,9 +475,14 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 #[test]
 fn study_runs_respect_segment_and_limit() {
     let root = tempfile::tempdir().unwrap();
-    let pool =
-        sqlite::SqlitePool::open(root.path().join("backtest.db"), &Default::default(), 1).unwrap();
-    let store = BacktestStore::from_pool(pool.clone()).unwrap();
+    let pool = sqlite::SqlitePool::open_with_init(
+        root.path().join("backtest.db"),
+        &Default::default(),
+        1,
+        crate::migrate_backtest_schema,
+    )
+    .unwrap();
+    let store = BacktestStore::from_pool(pool.clone());
     let data = result();
     let save = |study, seq| {
         store
@@ -490,7 +495,7 @@ fn study_runs_respect_segment_and_limit() {
     let unbound = store.save_run(None, "test", data.clone()).unwrap();
     assert_eq!((unbound.study_id, unbound.segment_seq), (None, None));
     assert_eq!((first.study_id, first.segment_seq), (Some(1), Some(1)));
-    let reader = BacktestStore::from_pool(pool).unwrap();
+    let reader = BacktestStore::from_pool(pool);
     assert_eq!(
         reader.list_runs_in_study(1, Some(1), None).unwrap(),
         [first]

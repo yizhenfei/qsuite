@@ -104,6 +104,7 @@ export default function StudySeedsView({
   refreshKey,
   onStartSeed,
   onMutated,
+  onOpenFactorSets,
   notify,
 }: {
   study: StudyRecord;
@@ -111,6 +112,7 @@ export default function StudySeedsView({
   refreshKey: number;
   onStartSeed: () => void;
   onMutated: () => void;
+  onOpenFactorSets?: () => void;
   notify: Notify;
 }) {
   const [poll, setPoll] = useState(true);
@@ -289,7 +291,9 @@ export default function StudySeedsView({
                           {busy ? '恢复中…' : '断点续跑'}
                         </button>
                       )}
-                      {!isActive(run) && !canRetry && <span className="muted">—</span>}
+                      {!isActive(run) && !canRetry && (run.status === 'completed' && run.accepted_count > 0 && onOpenFactorSets
+                        ? <button type="button" className="text-button blue" onClick={onOpenFactorSets}>查看因子集 →</button>
+                        : <span className="muted">—</span>)}
                     </span>
                   </td>
                 </tr>

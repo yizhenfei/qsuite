@@ -1021,7 +1021,7 @@ fn combine_runs_and_archives_named_factor_pool() {
     assert!(exported.fold_models.is_empty());
 
     use sha2::{Digest, Sha256};
-    let store = qsuite_factor_store::FactorStore::new(dir.join("db/qsuite.db"));
+    let store = qsuite_factor_store::FactorStore::open_cli_default(dir.join("db/qsuite.db"));
     assert_eq!(
         spec.input_factors
             .iter()
@@ -1612,7 +1612,7 @@ fn dedup_build_skips_cached_fingerprints() {
     assert_eq!(first["built"], 1);
     assert_eq!(first["skipped"], 0);
     let hash = first["fp_config_hash"].as_str().unwrap();
-    let store = qsuite_factor_store::FactorStore::new(dir.join("db/qsuite.db"));
+    let store = qsuite_factor_store::FactorStore::open_cli_default(dir.join("db/qsuite.db"));
     let fingerprints = store.list_accepted_fingerprints(hash).unwrap();
     assert_eq!(fingerprints.len(), 1);
     assert_eq!(fingerprints[0].0, 1);
@@ -1680,7 +1680,7 @@ fn dedup_audit_reports_accepted_pairs_once() {
     let initial = dedup_json(dir, "build", &[], "");
     assert_eq!(initial["built"], 1);
     let hash = initial["fp_config_hash"].as_str().unwrap();
-    let store = qsuite_factor_store::FactorStore::new(dir.join("db/qsuite.db"));
+    let store = qsuite_factor_store::FactorStore::open_cli_default(dir.join("db/qsuite.db"));
     let original_width = store.list_accepted_fingerprints(hash).unwrap()[0]
         .1
         .security_count;

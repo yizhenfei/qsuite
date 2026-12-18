@@ -31,7 +31,7 @@ async fn with_store<T: Send + 'static>(
     work: impl FnOnce(BacktestStore) -> Result<T, BacktestStoreError> + Send + 'static,
 ) -> Result<Json<T>, ApiError> {
     blocking(move || {
-        work(manager.backtest_store()?)
+        work(manager.backtest_store())
             .map(Json)
             .map_err(JobsError::from)
     })

@@ -34,7 +34,7 @@ async fn scheduler_runs_curation_and_seed_without_llm() {
     let mut cfg =
         JobsConfig::new(qsuite_storage::config::resolve(Some(server.path.clone())).unwrap());
     cfg.qworker_bin = binary();
-    let store = FactorStore::new(cfg.layout.db_path());
+    let store = FactorStore::open_cli_default(cfg.layout.db_path());
     let study = seed_study(&store, "baseline");
     let stale = store
         .start_curation_run(CurationRunMode::Incremental)
@@ -102,7 +102,7 @@ async fn wait(mut condition: impl FnMut() -> bool) {
 impl Cluster {
     async fn start(server: &Server, local: usize) -> Self {
         let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
-        let store = FactorStore::new(layout.db_path());
+        let store = FactorStore::open_cli_default(layout.db_path());
         if matches!(
             store.resolve_study(Some("default")),
             Err(qsuite_factor_store::FactorStoreError::StudyNotFound(_))
@@ -333,6 +333,21 @@ async fn queued_control_plane_wakes_on_remote_hello() {
     respond(server.request().await.0, &["to_raw_number(volume)"]).await;
     let job = cluster.terminal(id).await;
     assert_eq!(job.total_accepted, 1);
+    let (sum, fitness): (f64, f64) = cluster
+        .manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT j.total_fitness, e.fitness FROM jobs j
+         JOIN mining_round_metrics m ON m.job_id=j.id
+         JOIN mining_attempts a ON a.run_id=m.run_id AND a.round_no=m.round_no
+         JOIN factor_evals e ON e.factor_id=a.factor_id
+         WHERE j.id=?1 AND a.outcome='accepted'",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(sum, fitness);
     assert_eq!(job.status, JobStatus::Completed);
     assert!(
         !cluster
@@ -708,7 +723,7 @@ async fn background_zero_slots_drain_while_waiting() {
     let task = m.get_background_task(id).await.unwrap();
     assert_eq!(task.status, BgStatus::Queued);
     assert_eq!(task.stage, "服务重启待自动续跑");
-    let store = FactorStore::new(m.layout().db_path());
+    let store = FactorStore::open_cli_default(m.layout().db_path());
     let partial = &store.list_curation_runs(1).unwrap()[0];
     assert_eq!(partial.status, CurationRunStatus::Failed);
     assert_eq!(partial.error_message.as_deref(), Some("drain_requested"));
@@ -721,7 +736,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = cluster.manager.clone();
-    let store = FactorStore::new(m.layout().db_path());
+    let store = FactorStore::open_cli_default(m.layout().db_path());
     add_expressions(&store, TOTAL);
     let id = m.submit_background_task(curation_input()).await.unwrap().id;
     wait_background(&m, id, waiting).await;
@@ -776,7 +791,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         TOTAL - drained.progress_done
     );
     check_cache(m, ["resume-a", "resume-b"]);
-    let reference = FactorStore::new(server.dir.path().join("single.db"));
+    let reference = FactorStore::open_cli_default(server.dir.path().join("single.db"));
     seed_study(&reference, "default");
     add_expressions(&reference, TOTAL);
     let mut data =
@@ -813,7 +828,7 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::new(m.layout().db_path());
+    let store = FactorStore::open_cli_default(m.layout().db_path());
     const TOTAL: usize = 48;
     add_expressions(&store, TOTAL);
     seed_study(&store, "destination");
@@ -907,7 +922,7 @@ async fn seed_batches_follow_changing_thread_capacity() {
         }
     }
     let server = Server::with_stocks(0, 40).await;
-    let store = FactorStore::new(server.dir.path().join("resize.db"));
+    let store = FactorStore::open_cli_default(server.dir.path().join("resize.db"));
     seed_study(&store, "source");
     add_expressions(&store, 325);
     seed_study(&store, "target");
@@ -958,7 +973,7 @@ async fn cached_seed_scores_dispatch_only_flips_and_misses() {
     }
 
     let server = Server::with_stocks(0, 40).await;
-    let store = FactorStore::new(server.dir.path().join("cache.db"));
+    let store = FactorStore::open_cli_default(server.dir.path().join("cache.db"));
     seed_study(&store, "source");
     add_expressions(&store, 4);
     let mut backend = Recording {

@@ -12,6 +12,7 @@ mod study;
 use study::{load_study, require_phase};
 pub mod curation;
 mod eval;
+mod factor_sets;
 mod fingerprint;
 mod lgbm;
 pub(crate) mod mining;
@@ -125,6 +126,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 12,
         name: "study_combine_runs",
         sql: include_str!("schema_v12.sql"),
+    },
+    Migration {
+        namespace: NAMESPACE,
+        version: 13,
+        name: "study_factor_sets",
+        sql: include_str!("schema_v13.sql"),
     },
 ];
 
@@ -408,11 +415,11 @@ impl FactorStore {
         }
         Ok(records)
     }
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self::with_config(path, &SqliteConfig::default())
+    pub fn open_cli_default(path: impl Into<PathBuf>) -> Self {
+        Self::open_cli_lazy(path, &SqliteConfig::default())
     }
 
-    pub fn with_config(path: impl Into<PathBuf>, config: &SqliteConfig) -> Self {
+    pub fn open_cli_lazy(path: impl Into<PathBuf>, config: &SqliteConfig) -> Self {
         Self {
             backend: Backend::Lazy {
                 path: path.into(),

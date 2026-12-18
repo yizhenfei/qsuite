@@ -185,7 +185,7 @@ async fn create_study(router: &Router, name: &str) -> i64 {
 }
 
 fn factor_library(manager: &JobManager) -> (i64, i64) {
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let parent = store
         .create_factor(CreateFactorInput {
             name: Some("parent_factor"),
@@ -262,7 +262,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
 
 fn combine_study(manager: &JobManager, name: &str) -> i64 {
     use qsuite_factor_store::*;
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let study = store
         .create_study(CreateStudyInput {
             name,
@@ -350,7 +350,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
     let study = combine_study(&manager, "queue");
     let other = combine_study(&manager, "other");
     let url = format!("/api/studies/{study}/combine-runs");
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let active = store
         .create_study_combine_run(Some("queue"), &Default::default())
         .unwrap()
@@ -533,15 +533,55 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
             .any(|w| w["code"] == "no_accepted_combo_models")
     );
     let runs = format!("{url}/combine-runs");
+    let sets = format!("{url}/factor-sets");
+    let preview = api(
+        &router,
+        Method::POST,
+        &format!("{sets}/preview"),
+        Some(json!({})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(preview["selected_count"], 2);
+    let first = api(
+        &router,
+        Method::POST,
+        &sets,
+        Some(json!({"name":"训练池 #1"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(get(&router, &sets).await[0]["id"], first["id"]);
     let mut models = Vec::new();
     for window in [4, 5] {
+        let set = if window == 4 {
+            first.clone()
+        } else {
+            let prune=api(&router,Method::POST,&sets,Some(json!({"name":"pruned","source_kind":"model_prune","source_model_id":models[0],"factor_ids":first["factor_ids"]})),StatusCode::CREATED).await;
+            assert!(prune["source_model_name"].is_string());
+            api(
+                &router,
+                Method::PUT,
+                &format!("{sets}/{}", prune["id"]),
+                Some(json!({"name":"精简池","description":"test"})),
+                StatusCode::OK,
+            )
+            .await
+        };
+        let set_url = format!("{sets}/{}", set["id"]);
+        assert_eq!(get(&router, &set_url).await, set);
+        let mut body = combine_body(window);
+        body["factor_set_id"] = set["id"].clone();
+        if window == 5 {
+            body["base_factor_id"] = json!(models[0]);
+        }
         let run = timeout(
             Duration::from_secs(20),
             api(
                 &router,
                 Method::POST,
                 &format!("{runs}?wait=true"),
-                Some(combine_body(window)),
+                Some(body),
                 StatusCode::OK,
             ),
         )
@@ -552,6 +592,27 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         assert!(detail["log_text"].as_str().unwrap().contains("Fold 1/"));
         assert_eq!(detail["done_folds"], detail["total_folds"]);
         let model = run["result_factor_id"].as_i64().unwrap();
+        let model_url = format!("/api/factors/{model}?study_id={study}");
+        let spec = get(&router, &model_url).await["lgbm_spec"].clone();
+        for value in [&run, &spec] {
+            assert_eq!(value["factor_set_id"], set["id"]);
+            assert_eq!(value["factor_set_name"], set["name"]);
+            if window == 5 {
+                assert_eq!(value["base_factor_id"], models[0]);
+            }
+        }
+        if window == 5 {
+            assert_eq!(
+                api(&router, Method::DELETE, &set_url, None, StatusCode::OK).await,
+                json!({"id":set["id"],"deleted":true})
+            );
+            let saved = get(&router, &format!("{runs}/{}", run["id"])).await;
+            let spec = get(&router, &model_url).await["lgbm_spec"].clone();
+            for value in [saved, spec] {
+                assert!(value["factor_set_name"].is_null() && value["factor_set_id"].is_null());
+                assert_eq!(value["base_factor_id"], models[0]);
+            }
+        }
         models.push(model);
         api(
             &router,
@@ -874,7 +935,7 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
         .trigger_curation(CurationRunMode::Incremental, true)
         .await
         .unwrap();
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     store
         .create_factor(CreateFactorInput {
             name: None,
@@ -957,7 +1018,7 @@ async fn curation_and_seed_http() {
     .await;
     assert_eq!(initial["curation_version"], 0);
     assert_eq!(initial["factor_id"], id);
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let busy = store
         .start_curation_run(qsuite_factor_store::CurationRunMode::Incremental)
         .unwrap();
@@ -1460,7 +1521,7 @@ async fn site_settings_allow_control_plane_only() {
 async fn remote_worker_serves_job_between_model_requests() {
     let server = mining::Server::new(0).await;
     let layout = config::resolve(Some(server.path.clone())).unwrap();
-    mining::seed_study(&FactorStore::new(layout.db_path()), "default");
+    mining::seed_study(&FactorStore::open_cli_default(layout.db_path()), "default");
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.qworker_bin = server.dir.path().join("missing-local-worker");
@@ -1701,7 +1762,7 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
         json!({"job_id": job_id, "runs": []})
     );
 
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let create_run = |model| {
         store
             .create_mining_run(CreateMiningRunInput {

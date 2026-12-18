@@ -369,7 +369,7 @@ fn execute(
     let (layout, settings, lightgbm, worker) =
         config::resolve_with_settings_lightgbm_and_worker(cli.config)
             .map_err(|e| Failure(1, e.to_string()))?;
-    let factors = FactorStore::with_config(layout.db_path(), &SqliteConfig::from(&settings));
+    let factors = FactorStore::open_cli_lazy(layout.db_path(), &SqliteConfig::from(&settings));
     let market = || DataStore::new(layout.market_dir());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
     let target_study = cli.study.as_deref();

@@ -185,7 +185,7 @@ async fn fixture(server: &Server) -> (JobsConfig, Mock) {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let layout = config::resolve(Some(server.path.clone())).unwrap();
-    common::seed_study(&FactorStore::new(layout.db_path()), "default");
+    common::seed_study(&FactorStore::open_cli_default(layout.db_path()), "default");
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
     cfg.worker_server = Some(WorkerServerConfig {
@@ -670,7 +670,7 @@ async fn batch_fixture(server: &Server, count: usize) -> (Scheduler, Mock) {
     cfg.autoscaler.reconcile_interval_secs = 60;
     cfg.autoscaler.allow_pay_as_you_go_fallback = false;
     mock.lock().unwrap().spot_available = true;
-    add_expressions(&FactorStore::new(cfg.layout.db_path()), count);
+    add_expressions(&FactorStore::open_cli_default(cfg.layout.db_path()), count);
     let s = Scheduler::start(cfg, server).await;
     s.wait(|_| mock.lock().unwrap().reconciles > 0).await;
     (s, mock)

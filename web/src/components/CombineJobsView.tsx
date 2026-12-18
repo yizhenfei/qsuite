@@ -37,6 +37,12 @@ function RunStatus({ run }: { run: Run }) {
   </span>;
 }
 
+function SetBadge({ run }: { run: Run }) {
+  if (!run.factor_set_id) return null;
+  const label = `因子集 ${run.factor_set_name ?? '#' + run.factor_set_id}`;
+  return <span className="factor-kind wrap-anywhere" title={label}>{label}</span>;
+}
+
 function CombineJobDrawer({ run, action, onClose, busy, error }: {
   run: Run; action: (run: Run, drawer: boolean) => ReactNode; onClose: () => void; busy: boolean; error?: string;
 }) {
@@ -48,7 +54,7 @@ function CombineJobDrawer({ run, action, onClose, busy, error }: {
   return <Dialog drawer title={`合成任务 #${run.id}  ${runName(current)}`} busy={busy} onClose={onClose}>
     <div className="drawer-body factor-drawer">
       <div className="toolbar">
-        <div className="toolbar-actions"><RunStatus run={current} /><Progress run={current} /></div>
+        <div className="toolbar-actions"><RunStatus run={current} /><Progress run={current} /><SetBadge run={current} /></div>
         {action(current, true)}
       </div>
       {current.description && <p className="factor-description muted">{current.description}</p>}
@@ -124,7 +130,7 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
       setOpened(undefined);
       const added = new Set(r.combine_diff?.added_factors.map((f) => f.id));
       onCreate({
-        baseFactorId: r.base_factor_id, initialFeatureIds: r.input_factor_ids,
+        factorSetId: r.factor_set_id, baseFactorId: r.base_factor_id, initialFeatureIds: r.input_factor_ids,
         baseFactorFeatureIds: r.combine_diff ? [...r.input_factor_ids.filter((id) => !added.has(id)),
           ...r.combine_diff.removed_factors.map((f) => f.id)] : undefined,
         initialConfig: r.combine_config, initialName: r.target_name ?? '', initialDescription: r.description ?? '',
@@ -155,6 +161,7 @@ export default function CombineJobsView({ study, canCombine, onMutated, onCreate
             <td className="factor-name">
               <div className="inline-actions">
                 <button className="text-button mono">{runName(r)}</button>
+                <SetBadge run={r} />
                 {r.base_factor_id && <span className="factor-kind blue">源自 #{r.base_factor_id}</span>}
               </div>
               {(r.error_message || r.description) && <div className={`truncate ${r.error_message ? 'red' : 'muted'}`}

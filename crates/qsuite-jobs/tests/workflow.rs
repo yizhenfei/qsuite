@@ -3,8 +3,8 @@ use qsuite_backtest_store::BacktestStore;
 use qsuite_factor_store::{CreateMiningRunInput, FactorStore};
 use qsuite_factor_types::mining::MineConfig;
 use qsuite_jobs::{
-    CostPolicy, JOBS_MIGRATIONS, Job, JobManager, JobStatus, JobsConfig, JobsError,
-    PricingSourceInput, Store, SubmitMiningJobRequest, maintain_job_logs,
+    CostPolicy, JOBS_MIGRATIONS, Job, JobManager, JobSortField, JobSortOrder, JobStatus,
+    JobsConfig, JobsError, PricingSourceInput, Store, SubmitMiningJobRequest, maintain_job_logs,
 };
 use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{ModelPriceSchedule, default_deepseek_schedules};
@@ -353,6 +353,76 @@ fn file_submissions_keep_an_independent_config_snapshot() {
 }
 
 #[test]
+fn fitness_cost_sorts_in_cny_before_pagination_and_keeps_missing_last() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    let usd = submit(&manager, 3600, None);
+    let cny = submit(&manager, 3600, None);
+    let empty = submit(&manager, 3600, None);
+    manager.db_pool().write_tx(|tx| -> rusqlite::Result<()> {
+        tx.execute("UPDATE jobs SET total_cost='3',currency='USD',total_accepted=2,total_fitness=2.5 WHERE id=?1",[usd.id])?;
+        tx.execute("UPDATE jobs SET total_cost='6',currency='CNY',total_accepted=1,total_fitness=1 WHERE id=?1",[cny.id])?;
+        Ok(())
+    }).unwrap();
+    let page = |order, offset| {
+        manager
+            .store()
+            .list_jobs_filtered(
+                None,
+                JobSortField::FitnessCost,
+                Some(order),
+                Decimal::from(7),
+                1,
+                offset,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    assert_eq!(page(JobSortOrder::Asc, 0).id, cny.id);
+    let second = page(JobSortOrder::Asc, 1);
+    assert_eq!(second.id, usd.id);
+    assert_eq!(second.fitness_cost, Some(Decimal::new(12, 1)));
+    assert_eq!(page(JobSortOrder::Desc, 0).id, usd.id);
+    assert_eq!(page(JobSortOrder::Desc, 2).id, empty.id);
+    assert_eq!(page(JobSortOrder::Asc, 2).fitness_cost, None);
+}
+
+#[test]
+fn fitness_backfill_uses_only_accepted_mining_segment_scores_for_recorded_rounds() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "
+        CREATE TABLE jobs(id,study_id,total_accepted);
+        INSERT INTO jobs VALUES(1,7,2),(2,7,1);
+        CREATE TABLE mining_round_metrics(job_id,run_id,round_no,accepted);
+        INSERT INTO mining_round_metrics VALUES(1,8,1,2),(2,8,2,1);
+        CREATE TABLE mining_runs(id,study_id);
+        INSERT INTO mining_runs VALUES(8,7);
+        CREATE TABLE mining_attempts(run_id,round_no,factor_id,outcome);
+        INSERT INTO mining_attempts VALUES(8,1,1,'accepted'),(8,1,2,'accepted'),
+            (8,1,1,'hash_dup'),(8,2,3,'accepted'),(8,3,1,'accepted');
+        CREATE TABLE study_phases(study_id,phase_kind,segment_seq);
+        INSERT INTO study_phases VALUES(7,'factor_mining',1),(7,'holdout_audit',2);
+        CREATE TABLE study_segment_evals(study_id,factor_id,segment_seq,eval_id);
+        INSERT INTO study_segment_evals VALUES(7,1,1,1),(7,2,1,2),(7,1,2,3),(9,1,1,3);
+        CREATE TABLE factor_evals(id,fitness);
+        INSERT INTO factor_evals VALUES(1,1.25),(2,1.5),(3,100);
+    ",
+    )
+    .unwrap();
+    db.execute_batch(JOBS_MIGRATIONS[12].sql).unwrap();
+    let sum = |id: i64| {
+        db.query_row("SELECT total_fitness FROM jobs WHERE id=?1", [id], |row| {
+            row.get::<_, Option<f64>>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(sum(1), Some(2.75));
+    assert_eq!(sum(2), None);
+}
+
+#[test]
 fn submission_reuses_job_id_with_an_orphan_snapshot() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
@@ -473,8 +543,8 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         let (_dir, config) = fixture(|_| 1);
         let db_path = config.layout.db_path();
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
-        let backtests = backtest_first.then(|| BacktestStore::open(&db_path).unwrap());
-        let factors = FactorStore::new(db_path.clone());
+        let backtests = backtest_first.then(|| BacktestStore::open_cli(&db_path).unwrap());
+        let factors = FactorStore::open_cli_default(db_path.clone());
         seed_study(&factors, "default");
         let run = factors
             .create_mining_run(CreateMiningRunInput {
@@ -484,7 +554,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 config_toml: "[llm]",
             })
             .unwrap();
-        let backtests = backtests.unwrap_or_else(|| BacktestStore::open(&db_path).unwrap());
+        let backtests = backtests.unwrap_or_else(|| BacktestStore::open_cli(&db_path).unwrap());
         let manager = manager.unwrap_or_else(|| JobManager::new(config.clone()).unwrap());
         let job = submit(&manager, 3600, None);
         let before = migration_records(&db_path);
@@ -510,6 +580,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 10, "factor_curation"),
                 ("factor", 11, "study_seed_runs"),
                 ("factor", 12, "study_combine_runs"),
+                ("factor", 13, "study_factor_sets"),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -522,6 +593,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 10, "llm_defaults"),
                 ("jobs", 11, "job_study_binding"),
                 ("jobs", 12, "background_tasks"),
+                ("jobs", 13, "job_fitness"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -564,7 +636,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         assert!(backtests.list_runs(None).unwrap().is_empty());
         assert!(backtests.list_runs(None).unwrap().is_empty());
         assert!(
-            BacktestStore::open(&db_path)
+            BacktestStore::open_cli(&db_path)
                 .unwrap()
                 .list_runs(None)
                 .unwrap()
@@ -1679,7 +1751,7 @@ async fn combine_scheduler_serializes_recovery_cancellation_evaluation_and_backo
     let (_dir, mut cfg) = fixture(|_| panic!("unexpected wave"));
     cfg.qworker_bin = worker::binary();
     market::fixture(&cfg.layout.market_dir(), 40);
-    let store = FactorStore::new(cfg.layout.db_path());
+    let store = FactorStore::open_cli_default(cfg.layout.db_path());
     let study = store
         .create_study(CreateStudyInput {
             name: "fifo",
@@ -1849,7 +1921,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 fn study_jobs_snapshot_filter_and_cancel() {
     let (_dir, cfg) = fixture(|_| 1);
     let manager = JobManager::new(cfg).unwrap();
-    let store = FactorStore::new(manager.layout().db_path());
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
     let a = seed_study(&store, "a");
     let b = seed_study(&store, "b");
     let default_job = submit(&manager, 3600, None);
@@ -1926,7 +1998,7 @@ fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
         heartbeat_interval_secs: 1,
         heartbeat_timeout_secs: 8,
     });
-    let store = FactorStore::new(cfg.layout.db_path());
+    let store = FactorStore::open_cli_default(cfg.layout.db_path());
     seed_study(&store, "seed");
     let run = store
         .create_study_seed_run(Some("seed"), &Default::default())

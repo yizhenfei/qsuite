@@ -7,7 +7,7 @@ export type AuthState = {
 export type Decimal = string;
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 export type JobStatusFilter = JobStatus | 'ended';
-export type JobSortField = 'id' | 'unit_cost';
+export type JobSortField = 'id' | 'unit_cost' | 'fitness_cost';
 export type JobSortOrder = 'asc' | 'desc';
 export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'superseded' | 'resolved';
 
@@ -191,7 +191,101 @@ export interface CombineDiff {
 export type StudyCombineRunStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed';
 export type CombineRunListFilter = StudyCombineRunStatus | 'ended';
 
+export type FactorSetSourceKind = 'seed_import' | 'derived' | 'model_prune' | 'manual';
+export type FactorSetCombineOp = 'union' | 'intersect' | 'subtract';
+export type FactorSetPriority = 'fitness' | 'ir' | 'abs_rank_ic_ir' | 'low_turnover';
+
+export interface FactorSetFilterSpec {
+  parent_set_id?: number | null;
+  secondary_set_id?: number | null;
+  combine_op?: FactorSetCombineOp | null;
+  min_ir?: number | null;
+  min_fitness?: number | null;
+  min_abs_rank_ic?: number | null;
+  max_two_sided_turnover?: number | null;
+  min_two_sided_turnover?: number | null;
+  min_autocorr?: number | null;
+  max_autocorr?: number | null;
+  min_positive_year_ratio?: number | null;
+  max_abs_rank_corr?: number | null;
+  priority?: FactorSetPriority;
+  include_ids?: number[];
+  exclude_ids?: number[];
+}
+
+export interface FactorSetItemSummary {
+  factor_id: number;
+  name: string | null;
+  description: string | null;
+  ir: number | null;
+  fitness: number | null;
+  rank_ic_mean: number | null;
+  rank_ic_ir: number | null;
+  ann_excess_return: number | null;
+  two_sided_turnover: number | null;
+  rank_autocorr_1d: number | null;
+  positive_year_ratio: number | null;
+  folded_count: number;
+  has_fingerprint: boolean;
+}
+
+export interface FactorSetPreview {
+  source_count: number;
+  metric_passed_count: number;
+  corr_folded_count: number;
+  missing_fingerprint_count: number;
+  selected_count: number;
+  mean_ir: number | null;
+  mean_fitness: number | null;
+  mean_turnover: number | null;
+  mean_autocorr: number | null;
+  items: FactorSetItemSummary[];
+}
+
+export interface StudyFactorSetRecord {
+  id: number;
+  study_id: number;
+  name: string;
+  description: string | null;
+  source_kind: FactorSetSourceKind;
+  source_model_id: number | null;
+  spec: FactorSetFilterSpec;
+  parent_set_id: number | null;
+  secondary_set_id: number | null;
+  parent_set_name: string | null;
+  secondary_set_name: string | null;
+  source_model_name: string | null;
+  source_seed_run_id: number | null;
+  factor_count: number;
+  mean_ir: number | null;
+  mean_fitness: number | null;
+  mean_turnover: number | null;
+  mean_autocorr: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StudyFactorSetDetail extends StudyFactorSetRecord {
+  factor_ids: number[];
+  items: FactorSetItemSummary[];
+}
+
+export interface CreateStudyFactorSetInput {
+  name: string;
+  description?: string | null;
+  source_kind?: FactorSetSourceKind;
+  source_model_id?: number | null;
+  spec?: FactorSetFilterSpec;
+  factor_ids?: number[] | null;
+}
+
+export interface UpdateStudyFactorSetInput {
+  name?: string | null;
+  description?: string | null;
+}
+
 export interface CreateStudyCombineRunInput {
+  factor_set_id?: number | null;
   target_name: string | null;
   description: string | null;
   base_factor_id: number | null;
@@ -200,6 +294,7 @@ export interface CreateStudyCombineRunInput {
 }
 
 export interface StudyCombineRunRecord extends CreateStudyCombineRunInput {
+  factor_set_name?: string | null;
   id: number;
   study_id: number;
   segment_seq: number;
@@ -230,6 +325,8 @@ export interface SingleFactorBenchmark {
 }
 
 export interface LgbmFactorSpec {
+  factor_set_id?: number | null;
+  factor_set_name?: string | null;
   base_factor_id?: number | null;
   combine_diff?: CombineDiff | null;
   train_universe: string;
@@ -379,6 +476,7 @@ export interface Job extends CostPolicy {
   total_rounds: number;
   total_generated: number;
   total_accepted: number;
+  fitness_cost: string | null;
   total_rejected_syntax: number;
   total_hash_dup: number;
   total_quality_failed: number;

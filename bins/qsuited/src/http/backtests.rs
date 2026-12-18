@@ -34,7 +34,7 @@ async fn in_study<T: Send + 'static>(
 ) -> Result<Json<T>, ApiError> {
     blocking(move || {
         let study = factor_store(&manager).resolve_study(Some(&target))?;
-        work(manager.backtest_store()?, study).map(Json)
+        work(manager.backtest_store(), study).map(Json)
     })
     .await
 }

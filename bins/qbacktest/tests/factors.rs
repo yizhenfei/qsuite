@@ -90,7 +90,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     let layout = StorageLayout::new(home.path().into(), PathSource::Cli);
     layout.ensure_dirs().unwrap();
     let (market, dates) = market_fixture(&layout);
-    let factors = FactorStore::new(layout.db_path());
+    let factors = FactorStore::open_cli_default(layout.db_path());
     use qsuite_factor_store::{CreateStudyInput, PhaseKind, StudyPhaseBinding, StudySegmentInput};
     factors
         .create_study(CreateStudyInput {
@@ -196,6 +196,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
         .collect();
     let (lgbm, _) = factors
         .create_lgbm_factor(CreateLgbmFactorInput {
+            factor_set_id: None,
             base_factor_id: None,
             name: Some("lgbm_v1"),
             description: None,
@@ -328,7 +329,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     let inspection: serde_json::Value = serde_json::from_slice(&standalone.stdout).unwrap();
     assert_eq!(inspection["metadata"]["name"], "factor-trader");
     use qsuite_backtest_store::{BacktestStore, CreateStrategyInput, RecordBuildSuccessInput};
-    let store = BacktestStore::open(layout.db_path()).unwrap();
+    let store = BacktestStore::open_cli(layout.db_path()).unwrap();
     let source = include_str!("fixtures/factor_trader.rs");
     let strategy = store
         .create_strategy(&CreateStrategyInput {

@@ -268,7 +268,7 @@ async fn submit(router: &Router, tasks: &str, body: Value) -> i64 {
 
 async fn wait_task(manager: &JobManager, id: i64, waiting: bool) {
     use qsuite_backtest_store::BacktestTaskStatus::*;
-    let store = manager.backtest_store().unwrap();
+    let store = manager.backtest_store();
     let mut changes = manager.backtest_updates();
     let path = manager.backtest_task_log_path(id);
     timeout(
@@ -309,7 +309,7 @@ fn recovery_fails_interrupted_tasks_and_preserves_the_queue() {
     layout.ensure_dirs().unwrap();
     let cfg = JobsConfig::new(layout);
     let manager = JobManager::new(cfg.clone()).unwrap();
-    let store = manager.backtest_store().unwrap();
+    let store = manager.backtest_store();
     let strategy = store
         .create_strategy(&CreateStrategyInput {
             name: "test".into(),
@@ -382,7 +382,7 @@ async fn strategy_workbench() {
     let (strategy, build, source) = compile(&router).await;
     let study_id = study(&router, "primary", &dates).await;
     let other = study(&router, "other", &dates).await;
-    let factor = FactorStore::new(manager.layout().db_path())
+    let factor = FactorStore::open_cli_default(manager.layout().db_path())
         .create_factor_in_study(
             study_id,
             CreateFactorInput {
@@ -456,11 +456,7 @@ async fn strategy_workbench() {
             .join(&manifest.tables.daily_bar.unwrap().partitions[0].path)
             .is_file()
     );
-    let saved = manager
-        .backtest_store()
-        .unwrap()
-        .get_run(&b.to_string())
-        .unwrap();
+    let saved = manager.backtest_store().get_run(&b.to_string()).unwrap();
     assert_eq!(saved.equity_curve.len(), 21);
     assert_eq!(saved.equity_curve[0].trade_date, dates[72]);
     assert_eq!(saved.equity_curve[0].total_equity, Decimal::from(1_000_000));

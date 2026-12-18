@@ -49,21 +49,22 @@ pub struct BacktestStore {
     pool: SqlitePool,
 }
 
+pub fn migrate_backtest_schema(conn: &mut Connection) -> Result<()> {
+    Ok(sqlite::migrate(conn, NAMESPACE, BACKTEST_MIGRATIONS)?)
+}
+
 impl BacktestStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_config(path, &SqliteConfig::default())
+    pub fn open_cli(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_cli_with_config(path, &SqliteConfig::default())
     }
 
-    pub fn open_with_config(path: impl AsRef<Path>, config: &SqliteConfig) -> Result<Self> {
-        let pool = SqlitePool::open_with_init(path, config, 1, |conn| {
-            Ok::<_, BacktestStoreError>(sqlite::migrate(conn, NAMESPACE, BACKTEST_MIGRATIONS)?)
-        })?;
-        Ok(Self { pool })
+    pub fn open_cli_with_config(path: impl AsRef<Path>, config: &SqliteConfig) -> Result<Self> {
+        let pool = SqlitePool::open_with_init(path, config, 1, migrate_backtest_schema)?;
+        Ok(Self::from_pool(pool))
     }
 
-    pub fn from_pool(pool: SqlitePool) -> Result<Self> {
-        pool.with_writer(|conn| sqlite::migrate(conn, NAMESPACE, BACKTEST_MIGRATIONS))?;
-        Ok(Self { pool })
+    pub fn from_pool(pool: SqlitePool) -> Self {
+        Self { pool }
     }
 
     pub fn save_run(
