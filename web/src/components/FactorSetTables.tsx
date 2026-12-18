@@ -14,6 +14,7 @@ function useRows<T>(rows: T[], size: number, match: (row: T) => string, label: s
   return {
     visible: filtered.slice(page * size, (page + 1) * size),
     input: <input type="search" value={search} aria-label={label} placeholder={label}
+      onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.preventDefault(); }}
       onChange={e => { setSearch(e.target.value); setIndex(0); }} />,
     pagination: <Pagination page={page} hasNext={(page + 1) * size < filtered.length} onChange={setIndex} />,
   };
