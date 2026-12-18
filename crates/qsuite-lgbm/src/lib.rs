@@ -159,6 +159,19 @@ impl Dataset {
         })
     }
 
+    fn labeled(
+        library: &LgbmLibrary,
+        x: &[f32],
+        y: &[f32],
+        ncol: usize,
+        params: &TrainParams,
+        reference: Option<&Self>,
+    ) -> Result<Self, LgbmError> {
+        let mut dataset = Self::from_matrix(&library.0, x, y.len(), ncol, params, reference)?;
+        dataset.set_label_f32(y)?;
+        Ok(dataset)
+    }
+
     pub fn set_label_f32(&mut self, labels: &[f32]) -> Result<(), LgbmError> {
         if labels.len() != self.num_data()? || labels.iter().any(|label| !label.is_finite()) {
             return Err(LgbmError::InvalidInput(
@@ -242,19 +255,50 @@ impl Booster {
         params: &TrainParams,
         stopped: impl Fn() -> bool,
     ) -> Result<(Self, TrainSummary), LgbmError> {
-        let api = &library.0;
-        let native_params = native_params(params)?;
-        let mut train_ds = Dataset::from_matrix(api, train_x, train_y.len(), ncol, params, None)?;
-        train_ds.set_label_f32(train_y)?;
+        let train_ds = Dataset::labeled(library, train_x, train_y, ncol, params, None)?;
         let valid_ds = valid
-            .map(|(x, y)| {
-                let mut dataset =
-                    Dataset::from_matrix(api, x, y.len(), ncol, params, Some(&train_ds))?;
-                dataset.set_label_f32(y)?;
-                Ok::<_, LgbmError>(dataset)
-            })
+            .map(|(x, y)| Dataset::labeled(library, x, y, ncol, params, Some(&train_ds)))
             .transpose()?;
+        Self::train_datasets(train_ds, valid_ds, params, stopped)
+    }
 
+    pub fn train_owned_with_cancellation<E>(
+        library: &LgbmLibrary,
+        train_x: Vec<f32>,
+        train_y: Vec<f32>,
+        build_valid: impl FnOnce() -> Result<Option<(Vec<f32>, Vec<f32>)>, E>,
+        ncol: usize,
+        params: &TrainParams,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(Self, TrainSummary), E>
+    where
+        E: From<LgbmError>,
+    {
+        let train_ds = Dataset::labeled(library, &train_x, &train_y, ncol, params, None)?;
+        drop(train_x);
+        drop(train_y);
+        if stopped() {
+            return Err(LgbmError::Cancelled.into());
+        }
+        let valid_ds = if let Some((vx, vy)) = build_valid()? {
+            let dataset = Dataset::labeled(library, &vx, &vy, ncol, params, Some(&train_ds))?;
+            drop(vx);
+            drop(vy);
+            Some(dataset)
+        } else {
+            None
+        };
+        Self::train_datasets(train_ds, valid_ds, params, stopped).map_err(E::from)
+    }
+
+    fn train_datasets(
+        train_ds: Dataset,
+        valid_ds: Option<Dataset>,
+        params: &TrainParams,
+        stopped: impl Fn() -> bool,
+    ) -> Result<(Self, TrainSummary), LgbmError> {
+        let api = &train_ds.api;
+        let native_params = native_params(params)?;
         let mut handle = ptr::null_mut();
         check_native(api, unsafe {
             (api.booster_create)(

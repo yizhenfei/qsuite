@@ -68,7 +68,7 @@ impl Worker {
                 (hello.dedup_cache_limit_mb as usize).saturating_mul(1048576),
             )),
         )
-        .with_lightgbm_library_path(cfg.lightgbm_library_path.clone());
+        .with_lgbm_library_path(cfg.lightgbm_library_path.clone());
         Ok(Self {
             kernel,
             cas,
@@ -81,6 +81,7 @@ impl Worker {
         manifest: Option<String>,
         payload: ComputeRequest,
         flag: &AtomicBool,
+        output: &mpsc::UnboundedSender<WsMessage>,
     ) -> Result<Vec<u8>, ProtoError> {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let _batch = self.cas.as_ref().map(|c| c.pin());
@@ -89,8 +90,23 @@ impl Worker {
                 .as_ref()
                 .map(|cas| cas.sync_manifest(manifest.as_deref()))
                 .transpose()
-                .map_err(|e| ProtoError::Config(e.to_string()))?;
-            self.kernel.execute(payload, flag)
+                .map_err(|e| ProtoError::Storage(e.to_string()))?;
+            self.kernel.execute_with_progress(
+                payload,
+                flag,
+                Some(&mut |KernelProgress { done, total, line }| {
+                    let frame = WorkerToMaster::Progress {
+                        req_id,
+                        done,
+                        total,
+                        line,
+                    }
+                    .encode();
+                    if !frame.is_ok_and(|data| output.send(WsMessage::Binary(data)).is_ok()) {
+                        flag.store(true, Ordering::Release);
+                    }
+                }),
+            )
         }))
         .unwrap_or(Err(ProtoError::Invalid("compute task panicked")));
         let mut telemetry = self.kernel.telemetry();
@@ -101,6 +117,8 @@ impl Worker {
         {
             let mut warm = self.warm.lock().unwrap();
             let scope = match &result {
+                Ok(ComputeResponse::CombineCompleted(out)) => Some(&out.panel_scope),
+                Ok(ComputeResponse::LgbmEvaluated(out)) => Some(&out.panel_scope),
                 Ok(ComputeResponse::CurationPrepared(out)) => Some(&out.stock_panel_scope),
                 Ok(ComputeResponse::CurationInspected(out)) => Some(&out.meta.panel_scope),
                 Ok(ComputeResponse::SeedEvalPrepared(out)) => Some(&out.panel_scope),
@@ -126,6 +144,15 @@ impl Worker {
             telemetry,
         }
         .encode()
+        .or_else(|error| match error {
+            ProtoError::TooLarge => WorkerToMaster::Response {
+                req_id,
+                result: Err(error.into()),
+                telemetry: self.kernel.telemetry(),
+            }
+            .encode(),
+            other => Err(other),
+        })
     }
 }
 
@@ -190,64 +217,65 @@ async fn session(
             return Ok(());
         }
         let grace = tokio::select! {
-            done = &mut writer => return done,
-            _ = shutdown.changed(), if deadline.is_none() => 300,
-            _ = sleep_until(idle + Duration::from_secs(cfg.idle.min(u32::MAX.into()))),
-                if deadline.is_none() && active.0.is_empty() && cfg.idle > 0 => 0,
-            _ = sleep_until(deadline.unwrap_or(idle)), if deadline.is_some() => continue,
-            _ = refresh.tick(), if cfg!(target_os="linux") && !active.0.is_empty() => {
-                let kernel = &worker.kernel;
-                kernel.memory.refresh(&kernel.engine, &kernel.panel_cache, &kernel.pool);
-                continue;
-            }
-            Some((id, result)) = rx.recv() => {
-                active.0.remove(&id);
-                let _ = output.send(WsMessage::Binary(result?));
-                if active.0.is_empty() { idle = Instant::now() }
-                continue;
-            }
-            msg = &mut incoming => {
-                drop(incoming);
-                incoming = Box::pin(read.recv());
-                let bytes = match msg? {
-                    WsMessage::Ping(data) => {
-                        let _ = output.send(WsMessage::Pong(data));
-                        continue;
-                    }
-                    WsMessage::Close(_) => return Err(ProtoError::Invalid("master closed connection")),
-                    WsMessage::Binary(bytes) => bytes,
-                    _ => continue,
-                };
-                match MasterToWorker::decode(&bytes)? {
-                    MasterToWorker::Request { req_id, payload, manifest_id } => {
-                        if deadline.is_some() { continue }
-                        if active.0.contains_key(&req_id) {
-                            return Err(ProtoError::Invalid("duplicate request"));
-                        }
-                        let flag = Arc::new(AtomicBool::new(false));
-                        active.0.insert(req_id, flag.clone());
-                        let worker = worker.clone();
-                        let tx = tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let result = worker.execute(req_id, manifest_id, payload, &flag);
-                            let _ = tx.send((req_id, result));
-                        });
-                        continue;
-                    }
-                    MasterToWorker::Cancel { req_id } => {
-                        if let Some(flag) = active.0.get(&req_id) {
-                            flag.store(true, Ordering::Release);
-                        }
-                        continue;
-                    }
-                    MasterToWorker::InvalidateFactors { factor_ids } => {
-                        worker.kernel.invalidate_factors(&factor_ids);
-                        continue;
-                    }
-                    MasterToWorker::Drain { grace_secs } => grace_secs,
-                }
-            }
-        };
+                   done = &mut writer => return done,
+                   _ = shutdown.changed(), if deadline.is_none() => 300,
+                   _ = sleep_until(idle + Duration::from_secs(cfg.idle.min(u32::MAX.into()))),
+                       if deadline.is_none() && active.0.is_empty() && cfg.idle > 0 => 0,
+                   _ = sleep_until(deadline.unwrap_or(idle)), if deadline.is_some() => continue,
+                   _ = refresh.tick(), if cfg!(target_os="linux") && !active.0.is_empty() => {
+                       let kernel = &worker.kernel;
+                       kernel.memory.refresh(&kernel.engine, &kernel.panel_cache, &kernel.pool);
+                       continue;
+                   }
+                   Some((id, result)) = rx.recv() => {
+                       active.0.remove(&id);
+                       let _ = output.send(WsMessage::Binary(result?));
+                       if active.0.is_empty() { idle = Instant::now() }
+                       continue;
+                   }
+                   msg = &mut incoming => {
+                       drop(incoming);
+                       incoming = Box::pin(read.recv());
+                       let bytes = match msg? {
+                           WsMessage::Ping(data) => {
+                               let _ = output.send(WsMessage::Pong(data));
+                               continue;
+                           }
+                           WsMessage::Close(_) => return Err(ProtoError::Invalid("master closed connection")),
+                           WsMessage::Binary(bytes) => bytes,
+                           _ => continue,
+                       };
+                       match MasterToWorker::decode(&bytes)? {
+                           MasterToWorker::Request { req_id, payload, manifest_id } => {
+                               if deadline.is_some() { continue }
+                               if active.0.contains_key(&req_id) {
+                                   return Err(ProtoError::Invalid("duplicate request"));
+                               }
+                               let flag = Arc::new(AtomicBool::new(false));
+                               active.0.insert(req_id, flag.clone());
+                               let worker = worker.clone();
+                               let tx = tx.clone();
+        let output=output.clone();
+                               tokio::task::spawn_blocking(move || {
+                                   let result = worker.execute(req_id, manifest_id, payload, &flag,&output);
+                                   let _ = tx.send((req_id, result));
+                               });
+                               continue;
+                           }
+                           MasterToWorker::Cancel { req_id } => {
+                               if let Some(flag) = active.0.get(&req_id) {
+                                   flag.store(true, Ordering::Release);
+                               }
+                               continue;
+                           }
+                           MasterToWorker::InvalidateFactors { factor_ids } => {
+                               worker.kernel.invalidate_factors(&factor_ids);
+                               continue;
+                           }
+                           MasterToWorker::Drain { grace_secs } => grace_secs,
+                       }
+                   }
+               };
         if deadline.is_none() {
             deadline = Some(Instant::now() + Duration::from_secs(grace.min(u32::MAX.into())));
             let _ = output.send(WsMessage::Binary(WorkerToMaster::Draining.encode()?));

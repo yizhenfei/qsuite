@@ -14,7 +14,6 @@ use qsuite_storage::config::WorkerServerConfig;
 use qsuite_worker_proto::{ws::*, *};
 use rust_decimal::Decimal;
 use std::{
-    path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
@@ -24,19 +23,9 @@ use tokio::{
     sync::watch,
     time::{sleep, timeout},
 };
-fn binary() -> PathBuf {
-    if let Some(path) = option_env!("CARGO_BIN_EXE_qworker") {
-        return PathBuf::from(path);
-    }
-    let exe = std::env::current_exe().unwrap();
-    exe.ancestors()
-        .skip(1)
-        .find(|p| p.ends_with("deps") || p.ends_with("build"))
-        .and_then(|p| p.parent())
-        .map(|p| p.join("qworker"))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| panic!("missing sibling qworker for {}", exe.display()))
-}
+#[path = "common/worker.rs"]
+mod worker;
+use worker::binary;
 #[tokio::test]
 async fn scheduler_runs_curation_and_seed_without_llm() {
     use qsuite_factor_store::{CurationRunMode, CurationRunStatus, StudySeedOptions};
@@ -1070,4 +1059,218 @@ async fn cached_seed_scores_dispatch_only_flips_and_misses() {
     let db = rusqlite::Connection::open(store.path()).unwrap();
     assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=1 AND eval_cache_hit AND cached_eval_id IS NOT NULL AND eval_report_json IS NULL").unwrap().exists([run.id]).unwrap());
     assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=2 AND eval_cache_hit AND flipped AND cached_eval_id IS NULL AND eval_report_json IS NOT NULL").unwrap().exists([run.id]).unwrap());
+}
+
+#[tokio::test]
+async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
+    use qsuite_factor_store::*;
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = m.factor_store();
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "combo",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            set_default: false,
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-11".into(),
+                    end_date: Some("2024-01-17".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2024-01-18".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+        })
+        .unwrap();
+    for expr in ["close", "ts_ret(close, 2)"] {
+        store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    name: None,
+                    description: None,
+                    expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+    }
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+        [study.id],
+    )
+    .unwrap();
+    db.execute_batch(
+        "CREATE TABLE streamed(done INTEGER, total INTEGER);
+         CREATE TRIGGER track_progress AFTER UPDATE OF done_folds ON study_combine_runs
+         WHEN NEW.status='running' AND NEW.total_folds>0
+         BEGIN INSERT INTO streamed VALUES(NEW.done_folds,NEW.total_folds); END;",
+    )
+    .unwrap();
+    let mut input = CreateStudyCombineRunInput::default();
+    input.combine_config.train_window = 4;
+    input.combine_config.valid_window = 0;
+    input.combine_config.label_horizon = 1;
+    input.combine_config.retrain_every = 2;
+    input.combine_config.lgbm.num_boost_round = 4;
+    input.combine_config.lgbm.min_data_in_leaf = 2;
+    let waiting = |id| {
+        store
+            .get_study_combine_run(id)
+            .unwrap()
+            .log_text
+            .contains("正在等待 qworker")
+    };
+    let first = m
+        .start_study_combine(study.name.clone(), input.clone(), false)
+        .await
+        .unwrap();
+    wait(|| waiting(first.id)).await;
+    assert!(m.demand_cores().unwrap() > 0);
+    assert_eq!(
+        m.cancel_study_combine_run(study.name.clone(), first.id)
+            .await
+            .unwrap()
+            .status,
+        StudyCombineRunStatus::Cancelled
+    );
+    assert_eq!(m.demand_cores().unwrap(), 0);
+    let run = m
+        .start_study_combine(study.name.clone(), input, false)
+        .await
+        .unwrap();
+    wait(|| waiting(run.id)).await;
+    let detail = || store.get_study_combine_run(run.id).unwrap();
+    let mut spot = mock_worker(&cluster).await;
+    let req_id = timeout(Duration::from_secs(8), async {
+        loop {
+            match spot.recv().await.unwrap() {
+                WsMessage::Ping(data) => spot.send(WsMessage::Pong(data)).await.unwrap(),
+                WsMessage::Binary(bytes) => {
+                    let MasterToWorker::Request {
+                        req_id,
+                        payload: ComputeRequest::RunCombine(_),
+                        ..
+                    } = MasterToWorker::decode(&bytes).unwrap()
+                    else {
+                        panic!("expected RunCombine")
+                    };
+                    break req_id;
+                }
+                _ => panic!("unexpected frame"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    spot.send(WsMessage::Binary(
+        WorkerToMaster::Progress {
+            req_id,
+            done: 1,
+            total: 99,
+            line: "interrupted fold\n".into(),
+        }
+        .encode()
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    wait(|| detail().run.done_folds == 1).await;
+    assert_eq!(detail().run.status, StudyCombineRunStatus::Running);
+    assert_eq!(detail().run.total_folds, 99);
+    drop(spot);
+    wait(|| m.cluster_status().workers.is_empty()).await;
+    let mut worker = cluster.remote("training", 4).await;
+    wait(|| {
+        !matches!(
+            detail().run.status,
+            StudyCombineRunStatus::Queued | StudyCombineRunStatus::Running
+        )
+    })
+    .await;
+    let StudyCombineRunDetail { run, log_text, .. } = detail();
+    assert_eq!(run.status, StudyCombineRunStatus::Completed, "{log_text}");
+    assert!(run.done_folds > 1);
+    assert_eq!(run.total_folds, run.done_folds);
+    assert!(log_text.contains("正在使用 4 线程"));
+    assert!(log_text.contains("Fold 1/"));
+    assert_eq!(log_text.matches("正在等待 qworker").count(), 1);
+    let streamed: Vec<usize> = db
+        .prepare("SELECT done FROM streamed WHERE total=? ORDER BY rowid")
+        .unwrap()
+        .query_map([run.total_folds], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        streamed,
+        [0, 0]
+            .into_iter()
+            .chain(1..=run.total_folds)
+            .collect::<Vec<_>>()
+    );
+    let id = run.result_factor_id.unwrap().to_string();
+    let factor = || {
+        store
+            .get_factor_detail_in_study(Some(study.id), &id)
+            .unwrap()
+    };
+    let spec = factor().lgbm_spec.unwrap();
+    assert_eq!(spec.model_artifacts.len(), run.total_folds);
+    for artifact in spec.model_artifacts {
+        assert!(
+            m.layout()
+                .models_artifacts_dir()
+                .join(artifact.model_path)
+                .is_file()
+        );
+    }
+    store
+        .update_factor_status_in_study(
+            study.id,
+            UpdateStatusInput {
+                target: &id,
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: None,
+                description: None,
+            },
+        )
+        .unwrap();
+    worker.kill().await.unwrap();
+    wait(|| m.cluster_status().workers.is_empty()).await;
+    assert_eq!(m.advance_study(&study.name).unwrap().current_segment_seq, 2);
+    assert!(m.demand_cores().unwrap() > 0);
+    assert_eq!(factor().segment_evals.len(), 1);
+    let _eval = cluster.remote("holdout", 2).await;
+    wait(|| factor().segment_evals.len() == 2 && m.demand_cores().unwrap() == 0).await;
+    check_cache(m, ["training", "holdout"]);
+    cluster.finish().await;
 }

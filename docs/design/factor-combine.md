@@ -16,10 +16,10 @@
 | --- | --- | --- | --- |
 | `crates/qsuite-factor-types` | Library | `forbid` | 承载 `CombineConfig`、`TrainParams`、`FeatureImportanceRow`（含 `active_folds` / `total_folds`）、`FoldSummary`、`CombineReport` 等纯数据契约，供存储层与计算层共享。 |
 | `crates/qsuite-lgbm` | Library | `allow`（唯一豁免） | 通过 `libloading` 运行期动态加载 `lib_lightgbm`，提供零泄漏 RAII Safe API（`Dataset`、`Booster`、早停、批量预测、特征重要性及模型文本序列化/重载）。 |
-| `crates/qsuite-combine` | Library | `forbid` | 批量计算输入公式因子矩阵、执行每日独立截面预处理、构建无未来函数远期收益/排名标签、调度 Walk-Forward 滚动训练（含逐折进度回调与协作式取消）并导出每折模型文本；同时提供回测/实盘共用的组合选折推理（`predict_combo_signals`）与单因子求值（`compute_factor_signals`）。 |
+| `crates/qsuite-combine` | Library | `forbid` | 按线程波次多核并行计算输入公式因子矩阵与每日独立截面预处理（与单线程逐位一致）、构建无未来函数远期收益/排名标签、调度 Walk-Forward 滚动训练（含阶段与逐折进度回调及协作式取消）并导出每折模型文本；同时提供回测/实盘共用的组合选折推理（`predict_combo_signals`）与单因子求值（`compute_factor_signals`）。 |
 | `crates/qsuite-eval` | Library | `forbid` | 在 `EvalContext` 上新增 `evaluate_signal_matrix` 入口，将组合推理产出的 `[obs_days × securities]` 矩阵送入标准六步模拟与指标统计链路，确保与公式因子评测 100% 同口径。 |
 | `crates/qsuite-factor-store` | Library | `forbid` | 纯 SQLite 持久化层：在统一 `factors` 表维护 `kind` 列（`expr` \| `lgbm`）、1:1 扩展表 `factor_lgbm_specs`（含 `base_factor_id` 与结构化 `CombineDiff`）及后台合成任务表 `study_combine_runs`（Migration `v12`），零重计算引擎依赖。 |
-| `crates/qsuite-research` / `crates/qsuite-jobs` | Library | `forbid` | `qsuite-research` 编排基于 `DataEngine` 的 `execute_study_combine_run` 训练归档与阶段推进后的已采纳组合模型自动样本段评测；`qsuite-jobs` 按 FIFO 单并发串行调度合成任务。 |
+| `crates/qsuite-worker-proto` / `crates/qsuite-research` / `crates/qsuite-jobs` | Library | `forbid` | `qsuite-worker-proto` 提供无状态 `RunCombine` / `EvalLgbm` 计算原语与 `WorkerToMaster::Progress` 实时进度帧；`qsuite-research` 通过 `KernelBackend` 编排模型归档与写库；`qsuite-jobs` 经 `WorkerCluster` 将重计算 100% 派发至 `qworker` 按 FIFO 串行执行，并联动 `CloudAutoscaler` 按需拉起弹性算力机。 |
 | `bins/qfactor` | Binary | `forbid` | 新增 `qfactor combine` 命令训练并注册 `kind = 'lgbm'` 因子；`qfactor list / show / status / eval` 统一支持 `expr` 与 `lgbm` 两类因子。 |
 | `crates/qsuite-strategy-sdk` / `qsuite-plugin-loader` / `qsuite-backtest` / `bins/qbacktest` | Library + Binary | 保持现有隔离 | SDK 升级至 ABI v2，提供零拷贝、按阶段防未来函数的 `ctx.factors(name)` / `ctx.factor(name, symbol)`；`qbacktest run` 通过 `--factor <id_or_name>` 挂载任意因子（按 `kind` 自动分派公式求值或 LightGBM 选折推理）。 |
 
@@ -165,7 +165,7 @@
 4. **课题级因子集表 `study_factor_sets` / `study_factor_set_items`（Migration `v13`）与后台合成任务表 `study_combine_runs`（Migration `v12`）**：
    - **`study_factor_sets`（课题内可复现特征集合与派生谱系）**：将课题 `accepted` 公式因子原料池与模型入模特征集解耦，记录集合名称、说明、来源类型（`seed_import` 因子导入自动成集 / `derived` 指标与截面秩相关正交抽样派生 / `model_prune` 模型特征重要性剪枝回存 / `manual` 手工挑选）、父集合 `parent_set_id`、关联导入任务 `source_seed_run_id` 或组合模型 `source_model_id`、确定性筛选与正交规则快照 `spec_json` 以及确定性成员列表 `study_factor_set_items`（含正交代表折叠计数 `folded_count`）；升级时自动为存量已完成的因子导入任务回填初始因子集。
    - **`study_combine_runs`**：承载 Web 控制台提交的异步单模型训练任务（`1 个合成任务 = 训练 1 个组合模型`），记录 `study_id`、`segment_seq`、`status`（`queued` / `running` / `completed` / `cancelled` / `failed`）、输入因子集 `factor_set_id`、目标模型 `name` / `description`、派生来源 `base_factor_id`、输入因子 ID 快照 `input_factor_ids_json`、`combine_config_json`、折训练进度（`done_folds` / `total_folds`）、训练日志 `log_text`、产出组合模型 `result_factor_id` 及错误信息（`factor_lgbm_specs` 同步持久化 `factor_set_id`）；
-   - 由 `qsuite-jobs` 调用 `qsuite-research` 按 FIFO 串行每次执行 1 个合成任务（`num_threads` 对齐 `compute_threads`，直接共享 `SharedDataEngine` 已驻留内存的 `FieldBlock`），杜绝多模型并发展开全市场特征矩阵导致内存峰值失控。
+   - 控制面 `qsuited` 绝不在本进程内加载全市场行情或训练模型，而是按 FIFO 单并发串行经 `WorkerCluster` 下发无状态 `RunCombine` 请求至 `qworker` 算力节点（同时计入 `demand_cores` 自动唤醒 `CloudAutoscaler` 弹性扩容）；`qworker` 分波次多核并行计算入模特征，采用紧凑有效样本网格并在超阈值（`512 MiB`）时自动按列落盘至匿名临时文件、每折建完 `Dataset` 即释放训练/验证缓冲，再以节点全核训练各折 LightGBM 并实时流式回传阶段与折进度，最终将各折模型文本压缩回传 `qsuited` 统一落盘归档。
 
 ## 5. `qfactor` 命令行接口规范
 

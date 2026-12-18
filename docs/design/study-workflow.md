@@ -501,10 +501,10 @@ qfactor study void <STUDY>
 | 模块路径 | 核心改动职责 |
 | --- | --- |
 | `crates/qsuite-factor-store` | 新增 `factor` v9/v10/v11/v12/v13 迁移（含 `study_templates` 种子数据、存量基线自动纳管、精选与种子运行表、课题合成任务表 `study_combine_runs`、`factor_lgbm_specs.base_factor_id` 及课题因子集表 `study_factor_sets` / `study_factor_set_items`）；实现 `StudyFactorSet` 指标/半衰期筛选与采样秩指纹正交抽样预览及快照持久化、`StudyCombineRun` CRUD、结构化派生变更对比（`CombineDiff`）与推进风险提示检查器。 |
-| `crates/qsuite-research` | 承载依赖 `DataEngine`、`ComputePool` 与 `qsuite-combine` 的因子库精选（Curation）、课题因子导入（Study Seed）、课题异步因子合成训练归档及阶段推进后的已采纳组合模型新样本段自动评测工作流。 |
-| `crates/qsuite-mining` / `bins/qworker` | `MineOrchestrator` 与去重门禁接入 `study_id` 作用域，确保候选去重、覆盖率统计、拥挤簇与避坑查询严格限定于目标课题。 |
+| `crates/qsuite-research` | 基于 `KernelBackend` 统一编排因子库精选（Curation）、课题因子导入（Study Seed）、课题异步因子合成训练模型归档及阶段推进后的已采纳组合模型新样本段自动评测状态流转，将重度计算 100% 卸载至 `qworker`。 |
+| `crates/qsuite-mining` / `bins/qworker` | `MineOrchestrator` 与去重门禁接入 `study_id` 作用域，确保候选去重、覆盖率统计、拥挤簇与避坑查询严格限定于目标课题；无状态 `qworker` 承载挖掘求值、因子治理、种子筛选、多核并行特征合成训练（`RunCombine`）与组合模型推理评测（`EvalLgbm`）。 |
 | `crates/qsuite-backtest-store` / `bins/qbacktest` | 新增 `backtest` v2 迁移（`study_id`, `segment_seq`）；`qbacktest run --study` 实现绑定样本段自动路由与 `> end_c` 后置不可见硬拦截。 |
-| `crates/qsuite-jobs` / `bins/qsuited` | 新增 `jobs` v11 迁移（`study_id`）；实现 `/api/study-templates`、`/api/studies/*` 分页查询、FIFO 串行因子合成任务调度（`/api/studies/{target}/combine-runs` 与 `/single-factor-benchmark`）及 `advance` 定版推进编排。 |
+| `crates/qsuite-jobs` / `bins/qsuited` | 新增 `jobs` v11 迁移（`study_id`）；实现 `/api/study-templates`、`/api/studies/*` 分页查询、经 `WorkerCluster` + `CloudAutoscaler` 调度的 FIFO 串行因子合成任务（`/api/studies/{target}/combine-runs` 与 `/single-factor-benchmark`）及 `advance` 定版推进编排。 |
 | `bins/qfactor` | 新增 `qfactor study` 子命令组；`create / eval / combine / list / show / status` 全量支持 `--study`、默认课题路由及 `current_segment_seq` 可见性防火墙。 |
 | `web` | 顶栏升级为「研究 ▾ → 研究课题」；实现「研究课题」分页列表页、单课题「顶部阶段推进 + 单展开手风琴左侧栏」工作区、模板驱动的新建课题弹窗、`概览` 页、`因子挖掘`（挖掘任务 / 因子导入 / 公式因子）与 `因子合成`（因子集 / 合成任务 / 组合模型 / 特征重要性）双向闭环。 |
 

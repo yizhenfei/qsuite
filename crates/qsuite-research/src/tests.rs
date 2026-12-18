@@ -797,18 +797,26 @@ fn combine_training_diff_and_holdout_inference() {
         s.next_pending_combine_run().unwrap().unwrap().status,
         StudyCombineRunStatus::Running
     );
-    let base = s
-        .execute_study_combine_run(first.id, &mut market, &models, None, Some(1), None)
+    let pool = ComputePool::new(1);
+    let base =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut market, &pool, |backend| {
+            s.execute_study_combine_run_with_backend(first.id, backend, &models, None)
+        })
         .unwrap();
     assert_eq!(base.status, StudyCombineRunStatus::Completed);
     assert_eq!(base.done_folds, base.total_folds);
     assert!(base.done_folds > 1);
-    assert_eq!(
-        s.get_study_combine_run(base.id)
+    let log = s.get_study_combine_run(base.id).unwrap().log_text;
+    let mut lines = log.lines();
+    assert!(lines.next().unwrap().starts_with("行情面板就绪"));
+    assert!(
+        lines
+            .next()
             .unwrap()
-            .log_text
-            .lines()
-            .count(),
+            .starts_with("特征矩阵与远期标签构建完成")
+    );
+    assert_eq!(
+        lines.filter(|line| line.starts_with("Fold ")).count(),
         base.done_folds
     );
     assert_eq!(base.result_factor_name.as_deref(), Some("lgbm_1d_f2_v1"));

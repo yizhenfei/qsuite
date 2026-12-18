@@ -6,13 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-backtest = ["dep:qsuite-backtest", "dep:qsuite-plugin-loader", "dep:qsuite-strategy-sdk", "dep:qsuite-combine", "dep:tempfile"]
+backtest = ["dep:qsuite-backtest", "dep:qsuite-plugin-loader", "dep:qsuite-strategy-sdk", "dep:tempfile"]
 
 [dependencies]
+qsuite-combine.workspace = true
+qsuite-lgbm.workspace = true
 qsuite-backtest = { workspace = true, optional = true }
 qsuite-plugin-loader = { workspace = true, optional = true }
 qsuite-strategy-sdk = { workspace = true, optional = true }
-qsuite-combine = { workspace = true, optional = true }
 rust_decimal.workspace = true
 tempfile = { workspace = true, optional = true }
 qsuite-factor-types.workspace = true

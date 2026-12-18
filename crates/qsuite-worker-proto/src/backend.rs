@@ -6,6 +6,15 @@ pub trait KernelBackend {
         1
     }
 
+    fn execute_request_with_progress(
+        &mut self,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<ComputeResponse, ProtoError> {
+        let _ = on_progress;
+        self.execute_request(req, stop)
+    }
     fn execute_request(
         &mut self,
         req: ComputeRequest,
@@ -24,6 +33,14 @@ impl KernelBackend for KernelSession<'_> {
     ) -> Result<ComputeResponse, ProtoError> {
         self.execute(req, stop)
     }
+    fn execute_request_with_progress(
+        &mut self,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<ComputeResponse, ProtoError> {
+        self.execute_with_progress(req, stop, on_progress)
+    }
 }
 impl KernelBackend for ComputeKernel {
     fn parallel_threads(&self) -> usize {
@@ -36,6 +53,14 @@ impl KernelBackend for ComputeKernel {
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, ProtoError> {
         self.execute(req, stop)
+    }
+    fn execute_request_with_progress(
+        &mut self,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<ComputeResponse, ProtoError> {
+        self.execute_with_progress(req, stop, on_progress)
     }
 }
 fn append_blobs(

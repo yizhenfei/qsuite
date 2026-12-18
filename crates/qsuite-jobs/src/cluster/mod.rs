@@ -56,9 +56,12 @@ pub(crate) enum WorkloadId {
     BacktestTask(i64),
     CurationRun(i64),
     SeedRun(i64),
+    CombineRun(i64),
+    SegmentLgbmEval(i64, i32),
 }
 
 struct Pending {
+    progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     workload: WorkloadId,
     reply: oneshot::Sender<Reply>,
 }
@@ -162,8 +165,8 @@ impl WorkerCluster {
             updates: watch::channel(()).0,
             server,
             worker: cfg.worker,
-            lightgbm: cfg.lightgbm_library_path.clone(),
             root: cfg.layout.market_dir(),
+            lightgbm: cfg.lightgbm_library_path.clone(),
             home: cfg.layout.home_dir.clone(),
             bin: cfg.qworker_bin.clone(),
             grace: cfg.shutdown_grace_secs,
@@ -344,8 +347,8 @@ impl WorkerCluster {
         struct LocalConfig<'a> {
             node: LocalNode<'a>,
             market: LocalMarket<'a>,
-            lightgbm: Option<LocalLightgbm<'a>>,
             worker: WorkerConfig,
+            lightgbm: Option<LocalLightgbm<'a>>,
         }
         #[derive(Serialize)]
         struct LocalLightgbm<'a> {

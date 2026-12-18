@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 qsuite-combine.workspace = true
-qsuite-lgbm.workspace = true
 qsuite-storage.workspace = true
 sha2.workspace = true
 qsuite-worker-proto.workspace = true

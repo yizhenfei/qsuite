@@ -312,6 +312,20 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                                 }
                             }
                         }
+                        WorkerToMaster::Progress {
+                            req_id,
+                            done,
+                            total,
+                            line,
+                        } => {
+                            if let Some(tx) = node
+                                .pending
+                                .get(&req_id)
+                                .and_then(|p| p.progress_tx.as_ref())
+                            {
+                                let _ = tx.send(KernelProgress { done, total, line });
+                            }
+                        }
                         WorkerToMaster::Log { .. } => {}
                         WorkerToMaster::Hello(_) => {
                             return Err(ProtoError::Invalid("duplicate hello"));

@@ -40,6 +40,8 @@ pub struct WorkerTelemetry {
 pub struct ComputeErrorWire {
     pub message: String,
     pub cancelled: bool,
+    #[serde(default)]
+    pub retryable: bool,
 }
 impl From<ProtoError> for ComputeErrorWire {
     fn from(e: ProtoError) -> Self {
@@ -48,6 +50,12 @@ impl From<ProtoError> for ComputeErrorWire {
                 ProtoError::Config(message) | ProtoError::Parse(message) => message.clone(),
                 _ => e.to_string(),
             },
+            retryable: matches!(
+                &e,
+                ProtoError::Storage(_)
+                    | ProtoError::Io(_)
+                    | ProtoError::Eval(qsuite_eval::EvalError::DataError(_))
+            ),
             cancelled: matches!(e, ProtoError::Cancelled),
         }
     }
@@ -84,10 +92,65 @@ pub enum WorkerToMaster {
         result: Result<ComputeResponse, ComputeErrorWire>,
         telemetry: WorkerTelemetry,
     },
+    Progress {
+        req_id: u64,
+        done: usize,
+        total: usize,
+        line: String,
+    },
     Draining,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KernelProgress {
+    pub done: usize,
+    pub total: usize,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireCombineInputFactor {
+    pub id: Option<i64>,
+    pub name: String,
+    pub expr_toml: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCombineRequest {
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub segment_start: TradeDate,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub segment_end: Option<TradeDate>,
+    pub eval_template: EvalConfig,
+    pub combine_config: qsuite_combine::CombineConfig,
+    pub inputs: Vec<WireCombineInputFactor>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunCombineOutput {
+    pub panel_scope: String,
+    pub report: qsuite_combine::CombineReport,
+    pub fold_models: Vec<qsuite_combine::FoldModelSnapshot>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalLgbmRequest {
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub segment_start: TradeDate,
+    #[serde(default, with = "qsuite_eval::optional_display")]
+    pub segment_end: Option<TradeDate>,
+    pub eval_template: EvalConfig,
+    pub factor_expr_hash: String,
+    pub preprocess: qsuite_combine::FeaturePreprocess,
+    pub inputs: Vec<WireCombineInputFactor>,
+    pub fold_models: Vec<qsuite_combine::FoldModelSnapshot>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalLgbmOutput {
+    pub panel_scope: String,
+    pub report: FactorEvalReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeRequest {
+    RunCombine(RunCombineRequest),
+    EvalLgbm(EvalLgbmRequest),
     RunBacktest(Box<RunBacktestRequest>),
     PrepareCuration(PrepareCurationRequest),
     CurateInspect(CurateInspectBatch),
@@ -102,6 +165,8 @@ pub enum ComputeRequest {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ComputeResponse {
+    CombineCompleted(Box<RunCombineOutput>),
+    LgbmEvaluated(Box<EvalLgbmOutput>),
     BacktestCompleted(Box<RunBacktestOutput>),
     CurationPrepared(PrepareCurationOutput),
     CurationInspected(CurateInspectOutput),

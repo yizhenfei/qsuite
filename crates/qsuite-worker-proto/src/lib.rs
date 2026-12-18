@@ -15,7 +15,7 @@ pub use protocol::*;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub const QSUITE_BUILD_ID: &str = env!("QSUITE_RESOLVED_BUILD_ID");
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const EXIT_UPGRADE_REQUIRED: i32 = 75;
 pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
     !expected.trim().is_empty()
@@ -45,6 +45,8 @@ pub enum ProtoError {
     Parse(String),
     #[error("invalid mining config: {0}")]
     Config(String),
+    #[error("{0}")]
+    Storage(String),
     #[error("compute cancelled")]
     Cancelled,
 }
@@ -54,4 +56,45 @@ fn auth() {
     assert!(!verify_auth_token("secret", "secre"));
     assert!(!verify_auth_token("secret", "Secret"));
     assert!(!verify_auth_token(" ", " "));
+}
+
+impl From<qsuite_combine::CombineError> for ProtoError {
+    fn from(error: qsuite_combine::CombineError) -> Self {
+        use qsuite_combine::CombineError::*;
+        use qsuite_lgbm::LgbmError;
+        match error {
+            Cancelled | Lgbm(LgbmError::Cancelled) => Self::Cancelled,
+            Lgbm(LgbmError::LibraryLoad(_)) => Self::Storage(error.to_string()),
+            Eval(e) => Self::Eval(e),
+            Factor(e) => Self::Factor(e),
+            _ => Self::Parse(error.to_string()),
+        }
+    }
+}
+
+#[test]
+fn combine_errors_keep_cancellation_and_storage_retryability() {
+    use qsuite_combine::CombineError;
+    assert!(matches!(
+        ProtoError::from(CombineError::Cancelled),
+        ProtoError::Cancelled
+    ));
+    let wire = |e| ComputeErrorWire::from(ProtoError::from(e));
+    let load = wire(CombineError::Lgbm(qsuite_lgbm::LgbmError::LibraryLoad(
+        "missing library".into(),
+    )));
+    assert!(load.retryable && !load.cancelled);
+    assert!(load.message.contains("missing library"));
+    for e in [
+        CombineError::InvalidConfig("invalid horizon".into()),
+        CombineError::InsufficientHistory {
+            required: 10,
+            available: 2,
+        },
+    ] {
+        let message = e.to_string();
+        let failure = wire(e);
+        assert!(!failure.cancelled && !failure.retryable);
+        assert_eq!(failure.message, message);
+    }
 }

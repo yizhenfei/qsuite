@@ -1,20 +1,14 @@
 use super::{Result, invalid, parse_stored};
-use qsuite_combine::{
-    CombineError, CombineFoldProgress, CombineInputFactor, CombineReport, FoldModelSnapshot,
-    StoredModelArtifact, predict_on_view, run_combine_with_runtime,
-};
-use qsuite_data_engine::DataEngine;
-use qsuite_eval::{
-    EvalConfig, EvalConfigExt, EvalContext, EvalError, FactorEvalReport, NeutralizeMode,
-    UniverseSpec,
-};
-use qsuite_factor::{FactorSpec, FieldSet};
+use qsuite_combine::{CombineReport, FoldModelSnapshot, StoredModelArtifact, predict_on_view};
+use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, NeutralizeMode};
 use qsuite_factor_store::*;
 use qsuite_storage::fs::{atomic_write_bytes, ensure_dir};
+use qsuite_worker_proto::{
+    ComputeRequest, ComputeResponse, EvalLgbmRequest, KernelBackend, KernelProgress, ProtoError,
+    RunCombineRequest, WireCombineInputFactor,
+};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::Cell,
-    collections::HashMap,
     fs::{self, File},
     io,
     path::Path,
@@ -29,44 +23,20 @@ fn eval_error(error: EvalError) -> FactorStoreError {
     }
 }
 
-fn combine_error(error: CombineError) -> FactorStoreError {
+fn combine_error(error: ProtoError) -> FactorStoreError {
     match error {
-        CombineError::Factor(e) => FactorStoreError::Factor(e),
-        CombineError::Eval(e) => eval_error(e),
-        CombineError::Lgbm(qsuite_lgbm::LgbmError::LibraryLoad(_)) => {
-            FactorStoreError::Storage(error.to_string())
-        }
-        CombineError::Cancelled => FactorStoreError::Interrupted(error.to_string()),
-        CombineError::InvalidConfig(_)
-        | CombineError::InsufficientHistory { .. }
-        | CombineError::Data(_)
-        | CombineError::Lgbm(_) => invalid(error),
+        ProtoError::Eval(e) => eval_error(e),
+        ProtoError::TooLarge => invalid(error),
+        other => super::proto_error(other),
     }
 }
 
-fn segment_config(study: &StudyRecord, seq: i32, data: &mut DataEngine) -> Result<EvalConfig> {
+fn segment_template(study: &StudyRecord, seq: i32) -> Result<EvalConfig> {
     let seg = study
         .segment(seq)
         .ok_or_else(|| invalid("missing study segment"))?;
-    let mut calendar = EvalConfig::new(parse_stored("1990-01-01".into())?);
-    calendar.universe = UniverseSpec::AllStock;
-    let mut req = calendar
-        .data_request(0, FieldSet::new())
-        .map_err(eval_error)?;
-    req.sim_context = None;
-    let dates = &data.prepare(&req).map_err(eval_error)?.eval_dates;
-    if dates.len() < 3 {
-        return Err(invalid("evaluation requires three trading days"));
-    }
-    let latest = *dates.last().unwrap();
-    let end = seg
-        .end_date
-        .clone()
-        .map(parse_stored)
-        .transpose()?
-        .unwrap_or(latest);
-    let mut cfg = EvalConfig::new(dates[1].max(parse_stored(seg.start_date.clone())?));
-    cfg.end = Some(end.min(latest));
+    let mut cfg = EvalConfig::new(parse_stored(seg.start_date.clone())?);
+    cfg.end = seg.end_date.clone().map(parse_stored).transpose()?;
     cfg.universe = parse_stored(study.universe.clone())?;
     cfg.benchmark = Some(parse_stored(study.benchmark.clone())?);
     cfg.min_list_days = study.min_list_days;
@@ -161,27 +131,23 @@ pub fn evaluate_archived_lgbm_factor(
     config: &EvalConfig,
     factor: &FactorRecord,
 ) -> Result<FactorEvalReport> {
-    evaluate_checked(
-        spec,
-        models_dir,
+    let checked = spec.checked_inputs()?;
+    let models = read_models(spec, models_dir)?;
+    let signals = predict_on_view(
+        context.0,
+        spec.combine_config.preprocess,
+        &checked,
+        &models,
         library_path,
-        context,
-        config,
-        factor,
-        &spec.checked_inputs()?,
     )
+    .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+    let values = qsuite_combine::signal_matrix(context, signals);
+    context
+        .evaluate_signal_matrix(&values, &factor.expr_hash, spec.warmup_days(), config)
+        .map_err(eval_error)
 }
-fn evaluate_checked(
-    spec: &LgbmFactorSpec,
-    models_dir: &Path,
-    library_path: Option<&Path>,
-    context: &EvalContext,
-    config: &EvalConfig,
-    factor: &FactorRecord,
-    checked: &[qsuite_factor::CheckedFactor],
-) -> Result<FactorEvalReport> {
-    let models = spec
-        .model_artifacts
+fn read_models(spec: &LgbmFactorSpec, models_dir: &Path) -> Result<Vec<FoldModelSnapshot>> {
+    spec.model_artifacts
         .iter()
         .map(|artifact| {
             let relative = Path::new(&artifact.model_path);
@@ -216,103 +182,73 @@ fn evaluate_checked(
                 model_str,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
-
-    let dates = context.obs_dates();
-    let signals = predict_on_view(
-        context.0,
-        spec.combine_config.preprocess,
-        checked,
-        &models,
-        library_path,
-    )
-    .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
-    let securities = &context.panel().securities;
-    let columns: HashMap<_, _> = securities
-        .iter()
-        .enumerate()
-        .map(|(column, security)| (security.security_id, column))
-        .collect();
-    let mut values = vec![f64::NAN; dates.len() * securities.len()];
-    for (row, date) in dates.iter().enumerate() {
-        if let Some(daily) = signals.get(date) {
-            for (security, value) in daily {
-                if let Some(&column) = columns.get(security) {
-                    values[row * securities.len() + column] = *value;
-                }
-            }
-        }
-    }
-    context
-        .evaluate_signal_matrix(&values, &factor.expr_hash, spec.warmup_days(), config)
-        .map_err(eval_error)
+        .collect()
 }
 
-fn stopped(stop: Option<&AtomicBool>) -> bool {
-    stop.is_some_and(|s| s.load(Ordering::Acquire))
-}
-
-pub(super) fn execute_study_combine_run(
+pub(super) fn execute_study_combine_run_with_backend(
     store: &FactorStore,
     run_id: i64,
-    market: &mut DataEngine,
+    backend: &mut dyn KernelBackend,
     models_dir: &Path,
-    library_path: Option<&Path>,
-    compute_threads: Option<usize>,
     stop: Option<&AtomicBool>,
 ) -> Result<StudyCombineRunRecord> {
+    let local = AtomicBool::new(false);
+    let stop = stop.unwrap_or(&local);
     let run = store.mark_study_combine_run_running(run_id)?;
-    if run.status != StudyCombineRunStatus::Running || stopped(stop) {
+    if run.status != StudyCombineRunStatus::Running || stop.load(Ordering::Acquire) {
         return Ok(run);
     }
     let (study, factors) = store.study_combine_inputs(&run)?;
-    let cfg = segment_config(&study, run.segment_seq, market)?;
+    let eval_template = segment_template(&study, run.segment_seq)?;
     let inputs = factors
         .iter()
-        .map(|f| {
-            Ok(CombineInputFactor {
-                id: Some(f.id),
-                name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
-                spec: FactorSpec::parse_toml(&f.expr_toml).map_err(FactorStoreError::Factor)?,
-            })
+        .map(|f| WireCombineInputFactor {
+            id: Some(f.id),
+            name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
+            expr_toml: f.expr_toml.clone(),
         })
-        .collect::<Result<Vec<_>>>()?;
-    let failure = Cell::new(None);
-    let cancelled = Cell::new(false);
-    let mut progress = |p: CombineFoldProgress| {
-        let line = format!(
-            "Fold {}/{}  {}..{}  best_iteration={}\n",
-            p.done_folds, p.total_folds, p.fold.pred_start, p.fold.pred_end, p.fold.best_iteration
-        );
-
-        match store.record_study_combine_run_progress(run_id, p.done_folds, p.total_folds, &line) {
+        .collect();
+    let req = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: eval_template.start,
+        segment_end: eval_template.end,
+        eval_template,
+        combine_config: run.combine_config,
+        inputs,
+    });
+    let mut failure = None;
+    let mut progress = |p: KernelProgress| {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        match store.record_study_combine_run_progress(run_id, p.done, p.total, &p.line) {
             Ok(true) => {}
-            Ok(false) => cancelled.set(true),
+            Ok(false) => stop.store(true, Ordering::Release),
             Err(e) => {
-                failure.set(Some(e));
-                cancelled.set(true);
+                failure = Some(e);
+                stop.store(true, Ordering::Release);
             }
         }
     };
-    let should_stop = || stopped(stop) || cancelled.get();
-    let result = run_combine_with_runtime(
-        market,
-        &inputs,
-        &cfg,
-        &run.combine_config,
-        library_path,
-        compute_threads,
-        should_stop,
-        Some(&mut progress),
-    );
-    if let Some(e) = failure.take() {
+    let result = backend.execute_request_with_progress(req, stop, Some(&mut progress));
+    if let Some(e) = failure {
         return Err(e);
     }
-
-    if should_stop() || matches!(result, Err(CombineError::Cancelled)) {
+    if stop.load(Ordering::Acquire) || matches!(result, Err(ProtoError::Cancelled)) {
         return Ok(store.get_study_combine_run(run_id)?.run);
     }
-    let report = result.map_err(combine_error)?;
+    let ComputeResponse::CombineCompleted(output) = result.map_err(combine_error)? else {
+        return Err(invalid("expected CombineCompleted"));
+    };
+    let mut report = output.report;
+    report.fold_models = output.fold_models;
+    if report.combo_hash.len() != 64
+        || !report.combo_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || report.factors.len() != factors.len()
+        || report.fold_models.is_empty()
+        || report.fold_models.len() != report.folds.len()
+    {
+        return Err(invalid("invalid combination result"));
+    }
     let snapshots = report
         .factors
         .iter()
@@ -326,7 +262,7 @@ pub(super) fn execute_study_combine_run(
         })
         .collect::<Vec<_>>();
     let saved = with_archive(models_dir, &report, |model_artifacts| {
-        store.complete_study_combine_run(run_id, &report, &snapshots, model_artifacts, stop)
+        store.complete_study_combine_run(run_id, &report, &snapshots, model_artifacts, Some(stop))
     });
     match saved {
         Ok(Some(run)) => Ok(run),
@@ -337,47 +273,58 @@ pub(super) fn execute_study_combine_run(
     }
 }
 
-pub(super) fn evaluate_accepted_lgbm_on_segment(
+pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
     store: &FactorStore,
     study_id: i64,
     segment_seq: i32,
-    market: &mut DataEngine,
+    backend: &mut dyn KernelBackend,
     models_dir: &Path,
-    library_path: Option<&Path>,
     stop: Option<&AtomicBool>,
 ) -> Result<usize> {
+    let local = AtomicBool::new(false);
+    let stop = stop.unwrap_or(&local);
     let (study, models) = store.pending_lgbm_evaluations(study_id, segment_seq)?;
-    if models.is_empty() || stopped(stop) {
+    if models.is_empty() || stop.load(Ordering::Acquire) {
         return Ok(0);
     }
-    let cfg = segment_config(&study, segment_seq, market)?;
+    let eval_template = segment_template(&study, segment_seq)?;
     let mut count = 0;
     for (factor, spec) in models {
-        if stopped(stop) {
+        if stop.load(Ordering::Acquire) {
             break;
         }
-        let id = factor.id;
-        let checked = spec.checked_inputs()?;
-        let ctx = EvalContext::prepare(
-            market,
-            &cfg,
-            spec.warmup_days(),
-            FieldSet::from_batch(&checked),
-        )
-        .map_err(eval_error)?;
-        let report = evaluate_checked(
-            &spec,
-            models_dir,
-            library_path,
-            &ctx,
-            &cfg,
-            &factor,
-            &checked,
+        let fold_models = read_models(&spec, models_dir)?;
+        let inputs = spec
+            .input_factors
+            .into_iter()
+            .map(|f| WireCombineInputFactor {
+                id: f.id,
+                name: f.name,
+                expr_toml: f.expr_toml,
+            })
+            .collect();
+        let req = ComputeRequest::EvalLgbm(EvalLgbmRequest {
+            segment_start: eval_template.start,
+            segment_end: eval_template.end,
+            eval_template: eval_template.clone(),
+            factor_expr_hash: factor.expr_hash,
+            preprocess: spec.combine_config.preprocess,
+            inputs,
+            fold_models,
+        });
+        let result = backend.execute_request_with_progress(req, stop, None);
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let ComputeResponse::LgbmEvaluated(output) = result.map_err(combine_error)? else {
+            return Err(invalid("expected LgbmEvaluated"));
+        };
+        store.save_factor_eval_in_study(
+            study_id,
+            Some(segment_seq),
+            &factor.id.to_string(),
+            &output.report,
         )?;
-        if stopped(stop) {
-            break;
-        }
-        store.save_factor_eval_in_study(study_id, Some(segment_seq), &id.to_string(), &report)?;
         count += 1;
     }
     Ok(count)

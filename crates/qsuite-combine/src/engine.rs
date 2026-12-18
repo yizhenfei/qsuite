@@ -1,5 +1,7 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
@@ -22,6 +24,13 @@ pub struct CombineFoldProgress {
     pub done_folds: usize,
     pub total_folds: usize,
     pub fold: FoldSummary,
+}
+
+#[derive(Debug, Clone)]
+pub struct CombineProgressEvent {
+    pub done_folds: usize,
+    pub total_folds: usize,
+    pub line: String,
 }
 
 struct Fold {
@@ -58,11 +67,25 @@ fn investable(panel: &MarketPanel, mask: &UniverseMask, row: usize, col: usize) 
         && panel.risk_status[row * panel.securities.len() + col] == Some(RiskStatus::Normal)
 }
 
+const MAX_FEATURE_WAVE: usize = 16;
+const IN_MEMORY_GRID_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+
+enum FeatureStorage {
+    InMemory(Vec<f32>),
+    Spilled(File),
+}
+
+fn grid_io(error: std::io::Error) -> CombineError {
+    CombineError::Data(format!("feature grid temporary file: {error}"))
+}
+
 struct FeatureGrid {
+    rows: usize,
     securities: usize,
     features: usize,
-    members: Vec<bool>,
-    values: Vec<f32>,
+    row_offsets: Vec<usize>,
+    sample_cells: Vec<usize>,
+    storage: FeatureStorage,
 }
 
 impl FeatureGrid {
@@ -71,68 +94,193 @@ impl FeatureGrid {
         mask: &UniverseMask,
         start: usize,
         features: usize,
+        max_in_memory_bytes: usize,
     ) -> Result<Self, CombineError> {
         let securities = panel.securities.len();
-        let cells = (panel.dates.len() - start) * securities;
-        let len = cells
+        let rows = panel.dates.len() - start;
+        let mut row_offsets = Vec::with_capacity(rows + 1);
+        let mut sample_cells = Vec::new();
+        row_offsets.push(0);
+        for row in 0..rows {
+            for col in 0..securities {
+                if investable(panel, mask, start + row, col) {
+                    sample_cells.push(row * securities + col);
+                }
+            }
+            row_offsets.push(sample_cells.len());
+        }
+        let bytes = sample_cells
+            .len()
             .checked_mul(features)
+            .and_then(|len| len.checked_mul(size_of::<f32>()))
             .ok_or_else(|| CombineError::Data("feature matrix size overflow".into()))?;
-        let members = (start..panel.dates.len())
-            .flat_map(|row| (0..securities).map(move |col| investable(panel, mask, row, col)))
-            .collect();
+        let storage = if bytes <= max_in_memory_bytes {
+            FeatureStorage::InMemory(vec![f32::NAN; sample_cells.len() * features])
+        } else {
+            FeatureStorage::Spilled(tempfile::tempfile().map_err(grid_io)?)
+        };
         Ok(Self {
+            rows,
             securities,
             features,
-            members,
-            values: vec![f32::NAN; len],
+            row_offsets,
+            sample_cells,
+            storage,
         })
     }
 
-    fn set_feature(&mut self, feature: usize, values: &[f64], mode: FeaturePreprocess) {
+    fn samples(&self, rows: Range<usize>) -> Range<usize> {
+        self.row_offsets[rows.start]..self.row_offsets[rows.end]
+    }
+
+    fn preprocess(&self, values: &[f64], mode: FeaturePreprocess) -> Vec<f32> {
+        let mut column = vec![f32::NAN; self.sample_cells.len()];
         let mut section = Vec::with_capacity(self.securities);
-        for row_start in (0..self.members.len()).step_by(self.securities) {
-            let row = row_start..row_start + self.securities;
+        for row in 0..self.rows {
             section.clear();
-            section.extend(row.filter_map(|cell| {
-                (self.members[cell] && values[cell].is_finite()).then_some((cell, values[cell]))
+            section.extend(self.samples(row..row + 1).filter_map(|sample| {
+                let value = values[self.sample_cells[sample]];
+                value.is_finite().then_some((sample, value))
             }));
             match mode {
                 FeaturePreprocess::None => {}
                 FeaturePreprocess::CsZscore => preprocess::zscore(&mut section),
                 FeaturePreprocess::CsRank => preprocess::rank(&mut section),
             }
-            for &(cell, value) in &section {
-                self.values[cell * self.features + feature] = finite_f32(value);
+            for &(sample, value) in &section {
+                column[sample] = finite_f32(value);
+            }
+        }
+        column
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate(
+        panel: &MarketPanel,
+        mask: &UniverseMask,
+        start: usize,
+        checked: &[CheckedFactor],
+        mode: FeaturePreprocess,
+        threads: usize,
+        stopped: &(impl Fn() -> bool + Sync),
+        max_in_memory_bytes: usize,
+    ) -> Result<Self, CombineError> {
+        let mut grid = Self::new(panel, mask, start, checked.len(), max_in_memory_bytes)?;
+        let wave_size = threads.clamp(1, MAX_FEATURE_WAVE);
+        let mut buffer = Vec::new();
+        for (wave, chunk) in checked.chunks(wave_size).enumerate() {
+            check_stop(stopped)?;
+            let columns =
+                qsuite_eval::evaluate_batch(chunk.iter().collect(), wave_size, |factor| {
+                    check_stop(stopped)?;
+                    let raw = evaluate_on_panel_from(factor, panel, mask, start)?;
+                    Ok::<_, CombineError>(grid.preprocess(&raw.values, mode))
+                });
+            check_stop(stopped)?;
+            for (offset, column) in columns.into_iter().enumerate() {
+                let column = column?;
+                match &mut grid.storage {
+                    FeatureStorage::InMemory(values) => {
+                        let feature = wave * wave_size + offset;
+                        for (sample, value) in column.into_iter().enumerate() {
+                            values[sample * grid.features + feature] = value;
+                        }
+                    }
+                    FeatureStorage::Spilled(file) => {
+                        for chunk in column.chunks(64 * 1024) {
+                            buffer.clear();
+                            buffer.extend(chunk.iter().map(|v| v.to_ne_bytes()));
+                            file.write_all(buffer.as_flattened()).map_err(grid_io)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(grid)
+    }
+
+    fn feature_rows(
+        &mut self,
+        samples: Range<usize>,
+        selected: impl ExactSizeIterator<Item = usize> + Clone,
+    ) -> Result<Vec<f32>, CombineError> {
+        let features = self.features;
+        let len = selected.len() * features;
+        match &mut self.storage {
+            FeatureStorage::InMemory(values) => {
+                let mut out = Vec::with_capacity(len);
+                for sample in selected {
+                    out.extend_from_slice(&values[sample * features..(sample + 1) * features]);
+                }
+                Ok(out)
+            }
+            FeatureStorage::Spilled(file) => {
+                let mut out = vec![f32::NAN; len];
+                if len == 0 {
+                    return Ok(out);
+                }
+                let mut column = vec![[0_u8; size_of::<f32>()]; samples.len()];
+                for feature in 0..features {
+                    let offset =
+                        (feature * self.sample_cells.len() + samples.start) * size_of::<f32>();
+                    file.seek(SeekFrom::Start(offset as u64)).map_err(grid_io)?;
+                    file.read_exact(column.as_flattened_mut())
+                        .map_err(grid_io)?;
+                    for (row, sample) in selected.clone().enumerate() {
+                        out[row * features + feature] =
+                            f32::from_ne_bytes(column[sample - samples.start]);
+                    }
+                }
+                Ok(out)
             }
         }
     }
 
-    fn cells(&self, rows: Range<usize>) -> Range<usize> {
-        rows.start * self.securities..rows.end * self.securities
-    }
-
-    fn feature_rows(&self, cells: impl Iterator<Item = usize>) -> Vec<f32> {
-        cells
-            .flat_map(|cell| &self.values[cell * self.features..(cell + 1) * self.features])
-            .copied()
-            .collect()
+    fn predict_rows(
+        &mut self,
+        samples: Range<usize>,
+        booster: &Booster,
+        best_iteration: usize,
+    ) -> Result<Vec<f64>, CombineError> {
+        let matrix;
+        let features = self.features;
+        let x = match &self.storage {
+            FeatureStorage::InMemory(values) => {
+                &values[samples.start * features..samples.end * features]
+            }
+            FeatureStorage::Spilled(_) => {
+                matrix = self.feature_rows(samples.clone(), samples.clone())?;
+                &matrix[..]
+            }
+        };
+        Ok(booster.predict_row_major_f32(x, samples.len(), features, best_iteration)?)
     }
 
     fn dataset(
-        &self,
+        &mut self,
         rows: Range<usize>,
         labels: &[f32],
         fold_index: usize,
         stage: &str,
     ) -> Result<(Vec<f32>, Vec<f32>), CombineError> {
-        let cells = self.cells(rows).filter(|&cell| labels[cell].is_finite());
-        let y: Vec<_> = cells.clone().map(|cell| labels[cell]).collect();
-        if y.is_empty() {
+        let samples = self.samples(rows);
+        let selected: Vec<_> = samples.clone().filter(|&s| labels[s].is_finite()).collect();
+        if selected.is_empty() {
             return Err(CombineError::Data(format!(
                 "fold {fold_index} has no usable {stage} samples"
             )));
         }
-        Ok((self.feature_rows(cells), y))
+        let x = self.feature_rows(samples, selected.iter().copied())?;
+        let y = selected.into_iter().map(|s| labels[s]).collect();
+        Ok((x, y))
+    }
+}
+
+fn check_stop(stopped: &impl Fn() -> bool) -> Result<(), CombineError> {
+    if stopped() {
+        Err(CombineError::Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -143,20 +291,20 @@ fn finite_f32(value: f64) -> f32 {
 
 fn forward_labels(grid: &FeatureGrid, prices: &[f64], horizon: usize, mode: LabelMode) -> Vec<f32> {
     let n = grid.securities;
-    let mut labels = vec![f32::NAN; grid.members.len()];
+    let mut labels = vec![f32::NAN; grid.sample_cells.len()];
     let mut section = Vec::with_capacity(n);
-    for row in 0..(prices.len() / n).saturating_sub(1 + horizon) {
+    for row in 0..grid.rows.saturating_sub(1 + horizon) {
         section.clear();
-        for col in 0..n {
-            let cell = row * n + col;
-            if grid.members[cell] {
-                let start = prices[(row + 1) * n + col];
-                let end = prices[(row + 1 + horizon) * n + col];
-                if start.is_finite() && start > 0.0 && end.is_finite() && end > 0.0 {
-                    let ret = end / start - 1.0;
-                    if ret.is_finite() {
-                        section.push((cell, ret));
-                    }
+        for sample in grid.samples(row..row + 1) {
+            let cell = grid.sample_cells[sample];
+            let row = cell / n;
+            let col = cell % n;
+            let start = prices[(row + 1) * n + col];
+            let end = prices[(row + 1 + horizon) * n + col];
+            if start.is_finite() && start > 0.0 && end.is_finite() && end > 0.0 {
+                let ret = end / start - 1.0;
+                if ret.is_finite() {
+                    section.push((sample, ret));
                 }
             }
         }
@@ -171,8 +319,8 @@ fn forward_labels(grid: &FeatureGrid, prices: &[f64], horizon: usize, mode: Labe
             LabelMode::CsRank if section.len() >= 2 => preprocess::rank(&mut section),
             _ => continue,
         }
-        for &(cell, value) in &section {
-            labels[cell] = finite_f32(value);
+        for &(sample, value) in &section {
+            labels[sample] = finite_f32(value);
         }
     }
     labels
@@ -281,22 +429,69 @@ pub fn run_combine_with_runtime(
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
     compute_threads: Option<usize>,
-    stopped: impl Fn() -> bool,
-    mut on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
+    stopped: impl Fn() -> bool + Sync,
+    on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
 ) -> Result<CombineReport, CombineError> {
-    let check_stop = || {
-        if stopped() {
-            Err(CombineError::Cancelled)
-        } else {
-            Ok(())
-        }
-    };
+    run_inner(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        compute_threads,
+        stopped,
+        on_fold,
+        None,
+        IN_MEMORY_GRID_LIMIT_BYTES,
+    )
+    .map(|(_, report, _)| report)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn run_combine_with_progress(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool + Sync,
+    on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+) -> Result<(String, CombineReport), CombineError> {
+    run_inner(
+        store,
+        inputs,
+        eval_config,
+        combine_config,
+        library_path,
+        compute_threads,
+        stopped,
+        None,
+        on_progress,
+        IN_MEMORY_GRID_LIMIT_BYTES,
+    )
+    .map(|(scope, report, _)| (scope, report))
+}
+#[allow(clippy::too_many_arguments)]
+fn run_inner(
+    store: &mut DataEngine,
+    inputs: &[CombineInputFactor],
+    eval_config: &EvalConfig,
+    combine_config: &CombineConfig,
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool + Sync,
+    mut on_fold: Option<&mut dyn FnMut(CombineFoldProgress)>,
+    mut on_progress: Option<&mut dyn FnMut(CombineProgressEvent)>,
+    max_in_memory_bytes: usize,
+) -> Result<(String, CombineReport, Vec<f64>), CombineError> {
+    let check_stop = || check_stop(&stopped);
     check_stop()?;
     combine_config.validate()?;
     let mut params = combine_config.lgbm.clone();
-    if params.num_threads == 0
-        && let Some(threads) = compute_threads
-    {
+    let threads = compute_threads
+        .unwrap_or_else(qsuite_eval::default_compute_threads)
+        .max(1);
+    if params.num_threads == 0 {
         params.num_threads = i32::try_from(threads)
             .map_err(|_| CombineError::InvalidConfig("thread count too large".into()))?;
     }
@@ -339,13 +534,36 @@ pub fn run_combine_with_runtime(
         return Err(CombineError::Data("market panel has no securities".into()));
     }
 
-    let mut grid = FeatureGrid::new(panel, ctx.mask(), feature_start_idx, inputs.len())?;
+    let oos_start = history_days;
+    let oos_end = oos_start + ctx.obs_dates().len();
+    let scheduled: Vec<_> = schedule(oos_start..oos_end, combine_config).collect();
+    let total_folds = scheduled.len();
+    check_stop()?;
+    if let Some(callback) = &mut on_progress {
+        callback(CombineProgressEvent {
+            done_folds: 0,
+            total_folds,
+            line: format!(
+                "行情面板就绪（{n} 只证券 × {} 评估日，共 {total_folds} 折），正在使用 {threads} 线程并行计算 {} 项入模特征...\n",
+                ctx.obs_dates().len(),
+                inputs.len()
+            ),
+        });
+        check_stop()?;
+    }
+    let mut grid = FeatureGrid::evaluate(
+        panel,
+        ctx.mask(),
+        feature_start_idx,
+        &checked,
+        combine_config.preprocess,
+        threads,
+        &stopped,
+        max_in_memory_bytes,
+    )?;
     let mut factors = Vec::with_capacity(inputs.len());
     let mut feature_importance = Vec::with_capacity(inputs.len());
-    for (feature, (input, checked)) in inputs.iter().zip(checked).enumerate() {
-        check_stop()?;
-        let output = evaluate_on_panel_from(&checked, panel, ctx.mask(), feature_start_idx)?;
-        grid.set_feature(feature, &output.values, combine_config.preprocess);
+    for (input, checked) in inputs.iter().zip(checked) {
         factors.push(CombineFactorMeta {
             id: input.id,
             name: input.name.clone(),
@@ -371,50 +589,59 @@ pub fn run_combine_with_runtime(
         combine_config.label_horizon,
         combine_config.label_mode,
     );
-    let oos_start = history_days;
-    let oos_end = oos_start + ctx.obs_dates().len();
+    check_stop()?;
+    if let Some(callback) = &mut on_progress {
+        callback(CombineProgressEvent {
+            done_folds: 0,
+            total_folds,
+            line: format!(
+                "特征矩阵与远期标签构建完成，开始 LightGBM 滚动训练（共 {total_folds} 折）...\n"
+            ),
+        });
+        check_stop()?;
+    }
     let oos_offset = oos_start * n;
     let mut oos_signal = vec![f64::NAN; ctx.obs_dates().len() * n];
     let mut folds = Vec::new();
     let mut fold_models = Vec::new();
     let library = LgbmLibrary::load(library_path)?;
-    let scheduled: Vec<_> = schedule(oos_start..oos_end, combine_config).collect();
-    let total_folds = scheduled.len();
+
     for (fold_index, fold) in scheduled.into_iter().enumerate() {
         check_stop()?;
         let (train_x, train_y) =
             grid.dataset(fold.train.clone(), &labels, fold_index, "training")?;
-        let valid = fold
-            .valid
-            .as_ref()
-            .map(|rows| grid.dataset(rows.clone(), &labels, fold_index, "validation"))
-            .transpose()?;
-        let (booster, summary) = Booster::train_with_cancellation(
+        let train_samples = train_y.len();
+        let mut valid_samples = 0;
+        let features = grid.features;
+        let (booster, summary) = Booster::train_owned_with_cancellation(
             &library,
-            &train_x,
-            &train_y,
-            valid.as_ref().map(|(x, y)| (x.as_slice(), y.as_slice())),
-            grid.features,
+            train_x,
+            train_y,
+            || {
+                let valid = fold
+                    .valid
+                    .as_ref()
+                    .map(|rows| grid.dataset(rows.clone(), &labels, fold_index, "validation"))
+                    .transpose()?;
+                valid_samples = valid.as_ref().map_or(0, |(_, y)| y.len());
+                Ok(valid)
+            },
+            features,
             &params,
             &stopped,
         )
         .map_err(|error| match error {
-            qsuite_lgbm::LgbmError::Cancelled => CombineError::Cancelled,
-            other => other.into(),
+            CombineError::Lgbm(qsuite_lgbm::LgbmError::Cancelled) => CombineError::Cancelled,
+            other => other,
         })?;
-        let pred_cells: Vec<_> = grid
-            .cells(fold.pred.clone())
-            .filter(|&cell| grid.members[cell])
-            .collect();
-        let pred_x = grid.feature_rows(pred_cells.iter().copied());
-        let predictions = booster.predict_row_major_f32(
-            &pred_x,
-            pred_cells.len(),
-            grid.features,
-            summary.best_iteration,
-        )?;
+        let pred_samples = grid.samples(fold.pred.clone());
+        let predictions =
+            grid.predict_rows(pred_samples.clone(), &booster, summary.best_iteration)?;
         check_stop()?;
-        for (&cell, prediction) in pred_cells.iter().zip(predictions) {
+        for (&cell, prediction) in grid.sample_cells[pred_samples.clone()]
+            .iter()
+            .zip(predictions)
+        {
             oos_signal[cell - oos_offset] = prediction;
         }
         let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
@@ -433,6 +660,7 @@ pub fn run_combine_with_runtime(
             best_iteration: summary.best_iteration,
             model_str: booster.save_model_to_string(summary.best_iteration)?,
         });
+        drop(booster);
         let fold_summary = FoldSummary {
             fold_index,
             train_start: dates[fold.train.start],
@@ -441,9 +669,9 @@ pub fn run_combine_with_runtime(
             valid_end: fold.valid.as_ref().map(|rows| dates[rows.end - 1]),
             pred_start,
             pred_end,
-            train_samples: train_y.len(),
-            valid_samples: valid.as_ref().map_or(0, |(_, y)| y.len()),
-            pred_samples: pred_cells.len(),
+            train_samples,
+            valid_samples,
+            pred_samples: pred_samples.len(),
             iterations_run: summary.iterations_run,
             best_iteration: summary.best_iteration,
             best_valid_loss: summary.best_valid_loss,
@@ -455,25 +683,43 @@ pub fn run_combine_with_runtime(
                 fold: fold_summary.clone(),
             });
         }
+        if let Some(callback) = &mut on_progress {
+            let done_folds = fold_index + 1;
+            callback(CombineProgressEvent {
+                done_folds,
+                total_folds,
+                line: format!(
+                    "Fold {done_folds}/{total_folds}  {pred_start}..{pred_end}  best_iteration={}\n",
+                    summary.best_iteration
+                ),
+            });
+        }
+        check_stop()?;
         folds.push(fold_summary);
     }
+    drop(grid);
+    drop(labels);
     normalize_importance(&mut feature_importance, folds.len());
     let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
     check_stop()?;
     let eval = ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, total_warmup, eval_config)?;
-    Ok(CombineReport {
-        combo_hash,
-        factors,
-        combine_config: combine_config.clone(),
-        eval,
-        folds,
-        fold_models,
-        feature_importance,
-        oos_predicted_cells: oos_signal
-            .iter()
-            .filter(|signal| signal.is_finite())
-            .count(),
-    })
+    Ok((
+        ctx.panel_cache_scope(eval_config),
+        CombineReport {
+            combo_hash,
+            factors,
+            combine_config: combine_config.clone(),
+            eval,
+            folds,
+            fold_models,
+            feature_importance,
+            oos_predicted_cells: oos_signal
+                .iter()
+                .filter(|signal| signal.is_finite())
+                .count(),
+        },
+        oos_signal,
+    ))
 }
 
 pub fn select_fold_index(folds: &[(TradeDate, TradeDate)], obs_date: TradeDate) -> usize {
@@ -568,7 +814,15 @@ pub fn predict_combo_signals_cancellable(
         fields: FieldSet::from_batch(&checked),
         sim_context: None,
     })?;
-    predict_on_view_cancellable(view, preprocess, &checked, fold_models, library_path, stop)
+    predict_on_view_with_runtime(
+        view,
+        preprocess,
+        &checked,
+        fold_models,
+        library_path,
+        None,
+        || stop.load(Ordering::Acquire),
+    )
 }
 pub fn predict_on_view(
     view: &DataView,
@@ -577,24 +831,26 @@ pub fn predict_on_view(
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
 ) -> Result<Signals, CombineError> {
-    predict_on_view_cancellable(
+    predict_on_view_with_runtime(
         view,
         preprocess,
         checked,
         fold_models,
         library_path,
-        &AtomicBool::new(false),
+        None,
+        || false,
     )
 }
-fn predict_on_view_cancellable(
+pub fn predict_on_view_with_runtime(
     view: &DataView,
     preprocess: FeaturePreprocess,
     checked: &[CheckedFactor],
     fold_models: &[FoldModelSnapshot],
     library_path: Option<&Path>,
-    stop: &AtomicBool,
+    compute_threads: Option<usize>,
+    stopped: impl Fn() -> bool + Sync,
 ) -> Result<Signals, CombineError> {
-    check_cancelled(stop)?;
+    check_stop(&stopped)?;
     if checked.len() < 2 || fold_models.is_empty() {
         return Err(CombineError::InvalidConfig(
             "prediction requires two inputs and a fold model".into(),
@@ -613,13 +869,19 @@ fn predict_on_view_cancellable(
         return Ok(dates.iter().map(|&date| (date, Vec::new())).collect());
     }
 
-    let mut grid = FeatureGrid::new(panel, mask, first, checked.len())?;
-    for (feature, factor) in checked.iter().enumerate() {
-        check_cancelled(stop)?;
-        let output = evaluate_on_panel_from(factor, panel, mask, first)?;
-        grid.set_feature(feature, &output.values, preprocess);
-    }
-
+    let threads = compute_threads
+        .unwrap_or_else(qsuite_eval::default_compute_threads)
+        .max(1);
+    let mut grid = FeatureGrid::evaluate(
+        panel,
+        mask,
+        first,
+        checked,
+        preprocess,
+        threads,
+        &stopped,
+        IN_MEMORY_GRID_LIMIT_BYTES,
+    )?;
     let mut models: Vec<_> = fold_models.iter().collect();
     models.sort_by_key(|model| model.pred_start);
     let folds: Vec<_> = models
@@ -630,12 +892,9 @@ fn predict_on_view_cancellable(
     boosters.resize_with(models.len(), || None);
     let mut signals = BTreeMap::new();
     for (row, &date) in dates.iter().enumerate() {
-        check_cancelled(stop)?;
-        let cells: Vec<_> = grid
-            .cells(row..row + 1)
-            .filter(|&cell| grid.members[cell])
-            .collect();
-        if cells.is_empty() {
+        check_stop(&stopped)?;
+        let samples = grid.samples(row..row + 1);
+        if samples.is_empty() {
             signals.insert(date, Vec::new());
             continue;
         }
@@ -646,15 +905,10 @@ fn predict_on_view_cancellable(
             Some(booster) => booster,
             slot => slot.insert(Booster::load_from_string(&library, &snapshot.model_str)?.0),
         };
-        let features = grid.feature_rows(cells.iter().copied());
-        let scores = booster.predict_row_major_f32(
-            &features,
-            cells.len(),
-            grid.features,
-            snapshot.best_iteration,
-        )?;
-        let daily = cells
-            .into_iter()
+        let scores = grid.predict_rows(samples.clone(), booster, snapshot.best_iteration)?;
+        let daily = grid.sample_cells[samples]
+            .iter()
+            .copied()
             .zip(scores)
             .filter(|(_, score)| score.is_finite())
             .map(|(cell, score)| (panel.securities[cell % grid.securities].security_id, score))
@@ -664,6 +918,26 @@ fn predict_on_view_cancellable(
     Ok(signals)
 }
 
+pub fn signal_matrix(context: &EvalContext, signals: Signals) -> Vec<f64> {
+    let dates = context.obs_dates();
+    let securities = &context.panel().securities;
+    let columns: std::collections::HashMap<_, _> = securities
+        .iter()
+        .enumerate()
+        .map(|(column, security)| (security.security_id, column))
+        .collect();
+    let mut values = vec![f64::NAN; dates.len() * securities.len()];
+    for (row, date) in dates.iter().enumerate() {
+        if let Some(daily) = signals.get(date) {
+            for (security, value) in daily {
+                if let Some(&column) = columns.get(security) {
+                    values[row * securities.len() + column] = *value;
+                }
+            }
+        }
+    }
+    values
+}
 pub fn compute_factor_signals(
     store: &mut DataEngine,
     start: TradeDate,
@@ -740,8 +1014,116 @@ pub fn compute_factor_signals_cancellable(
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spill_threshold_and_sparse_selection_across_feature_waves() {
+        let (_dir, store, dates) = common::fixture(false);
+        let (eval, _) = common::configs(&dates);
+        let checked: Vec<_> = common::inputs()
+            .iter()
+            .cycle()
+            .take(MAX_FEATURE_WAVE + 1)
+            .map(|input| check_factor(&input.spec).unwrap())
+            .collect();
+        let mut data = DataEngine::new(store);
+        let ctx =
+            EvalContext::prepare(&mut data, &eval, 3, FieldSet::from_batch(&checked)).unwrap();
+        let panel = ctx.panel();
+        let evaluate = |threads, limit| {
+            FeatureGrid::evaluate(
+                panel,
+                ctx.mask(),
+                panel.eval_start_idx,
+                &checked,
+                FeaturePreprocess::None,
+                threads,
+                &|| false,
+                limit,
+            )
+            .unwrap()
+        };
+        let mut memory = evaluate(1, usize::MAX);
+        assert!(memory.sample_cells.len() < memory.rows * memory.securities);
+        let bytes = memory.sample_cells.len() * checked.len() * size_of::<f32>();
+        let at_limit = FeatureGrid::new(
+            panel,
+            ctx.mask(),
+            panel.eval_start_idx,
+            checked.len(),
+            bytes,
+        )
+        .unwrap();
+        assert!(matches!(at_limit.storage, FeatureStorage::InMemory(_)));
+        let mut spilled = evaluate(64, bytes - 1);
+        assert!(matches!(spilled.storage, FeatureStorage::Spilled(_)));
+        let mut labels = vec![1.0; memory.sample_cells.len()];
+        for label in labels.iter_mut().step_by(3) {
+            *label = f32::NAN;
+        }
+        let extract = |grid: &mut FeatureGrid| {
+            let (x, y) = grid.dataset(4..25, &labels, 0, "training").unwrap();
+            (x.into_iter().map(f32::to_bits).collect::<Vec<_>>(), y)
+        };
+        assert_eq!(extract(&mut memory), extract(&mut spilled));
+    }
+
+    #[test]
+    fn spilled_walk_forward_matches_in_memory_bit_for_bit() {
+        let (_dir, store, dates) = common::fixture(false);
+        let (eval, mut config) = common::configs(&dates);
+        let inputs = common::inputs();
+        for mode in [
+            FeaturePreprocess::None,
+            FeaturePreprocess::CsZscore,
+            FeaturePreprocess::CsRank,
+        ] {
+            config.preprocess = mode;
+            let run = |limit| {
+                run_inner(
+                    &mut DataEngine::new(store.clone()),
+                    &inputs,
+                    &eval,
+                    &config,
+                    None,
+                    Some(2),
+                    || false,
+                    None,
+                    None,
+                    limit,
+                )
+                .unwrap()
+            };
+            let (_, memory, expected) = run(usize::MAX);
+            let (_, spilled, actual) = run(0);
+            assert!(expected.iter().any(|v| v.is_nan()));
+            assert!(expected.iter().any(|v| v.is_finite()));
+            assert!(
+                expected
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(actual.iter().map(|v| v.to_bits()))
+            );
+            assert_eq!(memory.folds, spilled.folds);
+            for (a, b) in memory.folds.iter().zip(&spilled.folds) {
+                assert_eq!(
+                    a.best_valid_loss.map(f64::to_bits),
+                    b.best_valid_loss.map(f64::to_bits)
+                );
+            }
+            assert_eq!(memory.fold_models, spilled.fold_models);
+            assert_eq!(memory.feature_importance, spilled.feature_importance);
+            assert_eq!(
+                serde_json::to_vec(&memory.eval).unwrap(),
+                serde_json::to_vec(&spilled.eval).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn fold_selection_covers_boundaries_and_gaps() {
@@ -822,17 +1204,19 @@ mod tests {
     }
 
     #[test]
-    fn preprocessing_keeps_missing_and_excluded_features_nan() {
+    fn preprocessing_omits_excluded_cells_and_keeps_missing_features_nan() {
         for mode in [
             FeaturePreprocess::None,
             FeaturePreprocess::CsRank,
             FeaturePreprocess::CsZscore,
         ] {
-            let mut grid = FeatureGrid {
+            let grid = FeatureGrid {
+                rows: 2,
                 securities: 5,
                 features: 1,
-                members: vec![true, true, true, true, false, true, true, true, true, false],
-                values: vec![f32::NAN; 10],
+                row_offsets: vec![0, 4, 8],
+                sample_cells: vec![0, 1, 2, 3, 5, 6, 7, 8],
+                storage: FeatureStorage::InMemory(vec![]),
             };
             let values = [
                 1.0,
@@ -846,32 +1230,27 @@ mod tests {
                 f64::NEG_INFINITY,
                 100.0,
             ];
-            grid.set_feature(0, &values, mode);
+            let column = grid.preprocess(&values, mode);
             let expected = match mode {
                 FeaturePreprocess::None => [1.0, 2.0],
                 FeaturePreprocess::CsRank => [-0.5, 0.5],
                 FeaturePreprocess::CsZscore => [-1.0, 1.0],
             };
-            assert_eq!(grid.values[..2], expected);
-            assert_eq!(grid.values[5..7], [expected[1], expected[0]]);
-            assert!(
-                grid.values[2..5]
-                    .iter()
-                    .chain(&grid.values[7..])
-                    .all(|x| x.is_nan())
-            );
+            assert_eq!(column[..2], expected);
+            assert_eq!(column[4..6], [expected[1], expected[0]]);
+            assert!(column[2..4].iter().chain(&column[6..]).all(|x| x.is_nan()));
         }
     }
 
     #[test]
     fn labels_use_next_execution_and_settlement_prices() {
         let grid = FeatureGrid {
+            rows: 4,
             securities: 3,
             features: 1,
-            members: vec![
-                true, true, false, true, false, false, true, true, true, true, true, true,
-            ],
-            values: vec![],
+            row_offsets: vec![0, 2, 3, 6, 9],
+            sample_cells: vec![0, 1, 3, 6, 7, 8, 9, 10, 11],
+            storage: FeatureStorage::InMemory(vec![]),
         };
         let prices = [
             1.0, 1.0, 1.0, 10.0, 20.0, 10.0, 11.0, 18.0, 100.0, 22.0, 9.0, 100.0,
@@ -879,9 +1258,8 @@ mod tests {
         let labels = forward_labels(&grid, &prices, 1, LabelMode::ExcessReturn);
         assert!((labels[0] - 0.1).abs() < f32::EPSILON);
         assert!((labels[1] + 0.1).abs() < f32::EPSILON);
-        assert!(labels[2].is_nan());
-        assert_eq!(labels[3], 0.0);
-        assert!(labels[4..].iter().all(|label| label.is_nan()));
+        assert_eq!(labels[2], 0.0);
+        assert!(labels[3..].iter().all(|label| label.is_nan()));
 
         let labels = forward_labels(&grid, &prices, 1, LabelMode::CsRank);
         assert_eq!(labels[..2], [0.5, -0.5]);
