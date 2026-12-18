@@ -188,6 +188,7 @@ async fn fixture(server: &Server) -> (JobsConfig, Mock) {
     common::seed_study(&FactorStore::open_cli_default(layout.db_path()), "default");
     let mut cfg = JobsConfig::new(layout);
     cfg.max_concurrent_jobs = 0;
+    cfg.shutdown_grace_secs = 1;
     cfg.worker_server = Some(WorkerServerConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         auth_token: Some("worker-token".into()),

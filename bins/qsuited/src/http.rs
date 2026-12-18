@@ -383,7 +383,10 @@ impl From<JobsError> for ApiError {
             JobsError::NotFound(_) | JobsError::NotFoundOwned(_) => {
                 (StatusCode::NOT_FOUND, "not_found")
             }
-            JobsError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            JobsError::Conflict(_)
+            | JobsError::Storage(qsuite_storage::StorageError::TaskConflict(_)) => {
+                (StatusCode::CONFLICT, "conflict")
+            }
             JobsError::External(_)
             | JobsError::Pricing(
                 qsuite_pricing::PricingError::Fetch(_) | qsuite_pricing::PricingError::Llm(_),

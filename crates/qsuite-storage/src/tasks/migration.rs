@@ -40,6 +40,17 @@ pub fn migrate_task_schema(db: &mut Connection) -> Result<()> {
             changed = true;
             rebuild(&tx, table, kind)?;
         }
+        if tx
+            .prepare("SELECT 1 FROM pragma_table_info('study_seed_runs') WHERE name='task_id'")?
+            .exists([])?
+        {
+            tx.execute_batch("DROP INDEX IF EXISTS idx_study_seed_runs_one_active;
+                CREATE TABLE IF NOT EXISTS study_seed_inputs(
+                    task_id INTEGER PRIMARY KEY REFERENCES study_seed_runs(task_id) ON DELETE CASCADE,
+                    candidate_ids_json TEXT NOT NULL,
+                    end_date TEXT NOT NULL
+                );")?;
+        }
         if changed {
             validate(&tx)?;
         }

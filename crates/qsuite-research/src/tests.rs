@@ -574,10 +574,9 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
         ..Default::default()
     };
     let run = store.create_study_seed_run(Some("resume"), &opts).unwrap();
-    assert!(matches!(
-        store.create_study_seed_run(Some("resume"), &opts),
-        Err(FactorStoreError::Conflict(_))
-    ));
+    let concurrent = store.create_study_seed_run(Some("resume"), &opts).unwrap();
+    assert_ne!(run.id, concurrent.id);
+    store.cancel_study_seed_run(concurrent.id).unwrap();
     let db = Connection::open(store.path()).unwrap();
     db.execute_batch(
         "CREATE TRIGGER take_over_after_chunk AFTER UPDATE OF evaluated_count ON study_seed_runs

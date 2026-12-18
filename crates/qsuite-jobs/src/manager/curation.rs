@@ -4,22 +4,10 @@ use qsuite_factor_store::{
     CurateOptions, CurationRunMode, CurationRunRecord, StudySeedOptions, StudySeedReport,
 };
 use qsuite_research::FactorResearchExt;
-use qsuite_worker_proto::{KernelBackend, KernelSession};
+use qsuite_worker_proto::KernelBackend;
 use std::sync::atomic::AtomicBool;
 
 impl JobManager {
-    fn pool(&self) -> &qsuite_eval::ComputePool {
-        self.inner.pool.get_or_init(|| {
-            qsuite_eval::ComputePool::new(
-                self.inner
-                    .cfg
-                    .worker
-                    .compute_threads
-                    .unwrap_or_else(qsuite_eval::default_compute_threads),
-            )
-        })
-    }
-
     pub(super) fn with_backend<T>(
         &self,
         workload: WorkloadId,
@@ -28,22 +16,12 @@ impl JobManager {
         on_waiting: Option<Box<dyn Fn() + Send + Sync>>,
         run: impl FnOnce(&mut dyn KernelBackend) -> Result<T>,
     ) -> Result<T> {
-        if matches!(workload, WorkloadId::BacktestTask(_)) || self.inner.cluster.is_serving() {
-            let mut backend =
-                ClusterComputeBackend::new(self.inner.cluster.clone(), workload, cancel, drain);
-            if let Some(callback) = on_waiting {
-                backend = backend.with_on_waiting(callback);
-            }
-            run(&mut backend)
-        } else {
-            let mut data = self.inner.engine.new_session().into();
-            KernelSession::with_local_cache_and_lgbm(
-                &mut data,
-                self.pool(),
-                self.inner.cfg.lightgbm_library_path.as_deref(),
-                |session| run(session),
-            )
+        let mut backend =
+            ClusterComputeBackend::new(self.inner.cluster.clone(), workload, cancel, drain);
+        if let Some(callback) = on_waiting {
+            backend = backend.with_on_waiting(callback);
         }
+        run(&mut backend)
     }
 
     pub async fn trigger_curation(
@@ -64,6 +42,21 @@ impl JobManager {
                 let id = run.id;
                 let task = tokio::spawn(async move {
                     let _guard = guard;
+                    let standalone = if manager
+                        .inner
+                        .daemon
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        None
+                    } else {
+                        Some(manager.inner.scheduler.lock().await)
+                    };
+                    let mut listeners =
+                        if standalone.is_some() && !manager.inner.cluster.is_serving() {
+                            Some(manager.inner.cluster.serve().await?)
+                        } else {
+                            None
+                        };
                     let result = manager
                         .blocking(move |m| {
                             let drain = m.inner.direct_drain.clone();
@@ -86,6 +79,10 @@ impl JobManager {
                             )
                         })
                         .await;
+                    if let Some(listeners) = listeners.as_mut() {
+                        manager.inner.cluster.shutdown().await;
+                        listeners.shutdown().await;
+                    }
                     if let Err(err) = &result {
                         let message = err.to_string();
                         manager

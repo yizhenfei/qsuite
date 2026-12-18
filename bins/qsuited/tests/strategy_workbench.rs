@@ -302,7 +302,7 @@ fn completed(list: &Value, id: i64) -> i64 {
 }
 
 #[test]
-fn recovery_fails_interrupted_tasks_and_preserves_the_queue() {
+fn recovery_requeues_interrupted_backtests_and_preserves_the_queue() {
     use qsuite_backtest_store::{BacktestTaskStatus, CreateStrategyInput, RecordBuildSuccessInput};
     let dir = tempfile::tempdir().unwrap();
     let layout = StorageLayout::new(dir.path().to_owned(), PathSource::Cli);
@@ -339,11 +339,8 @@ fn recovery_fails_interrupted_tasks_and_preserves_the_queue() {
     drop(manager);
     let restarted = JobManager::new(cfg).unwrap();
     let interrupted = store.get_backtest_task(first).unwrap();
-    assert_eq!(interrupted.status, BacktestTaskStatus::Failed);
-    assert_eq!(
-        interrupted.error_message.as_deref(),
-        Some("服务重启，在途回测任务已中断")
-    );
+    assert_eq!(interrupted.status, BacktestTaskStatus::Queued);
+    assert!(interrupted.error_message.is_none());
     assert_eq!(
         store.get_backtest_task(second).unwrap().status,
         BacktestTaskStatus::Queued
@@ -351,8 +348,8 @@ fn recovery_fails_interrupted_tasks_and_preserves_the_queue() {
     store.claim_next_queued_backtest_task().unwrap().unwrap();
     restarted.recover_running_jobs().unwrap();
     assert_eq!(
-        store.get_backtest_task(second).unwrap().status,
-        BacktestTaskStatus::Failed
+        store.get_backtest_task(first).unwrap().status,
+        BacktestTaskStatus::Queued
     );
 }
 
@@ -435,7 +432,9 @@ async fn strategy_workbench() {
     let mut bad_input = body("invalid");
     bad_input["params"] = json!({"top_k":"0"});
     let failed = submit(&router, &tasks, bad_input).await;
-    wait_task(&manager, failed, false).await;
+    for id in [first, second, failed] {
+        wait_task(&manager, id, false).await;
+    }
     let list = get(&router, &tasks).await;
     let a = completed(&list, first);
     let b = completed(&list, second);
@@ -476,16 +475,19 @@ async fn strategy_workbench() {
     let slow = submit(&router, &tasks, body("slow")).await;
     wait_task(&manager, slow, true).await;
     let queued = submit(&router, &tasks, body("pending")).await;
+    wait_task(&manager, queued, true).await;
     let list = get(&router, &tasks).await;
 
     assert_eq!(task(&list, second)["request"]["params"]["top_k"], "2");
 
     assert_eq!(task(&list, failed)["status"], "failed");
     assert_eq!(task(&list, slow)["status"], "running");
-    assert_eq!(task(&list, queued)["status"], "queued");
-    assert_eq!(
-        get(&router, &format!("{tasks}/{queued}/logs")).await["file_size"],
-        0
+    assert_eq!(task(&list, queued)["status"], "running");
+    assert!(
+        get(&router, &format!("{tasks}/{queued}/logs")).await["file_size"]
+            .as_u64()
+            .unwrap()
+            > 0
     );
     let logs = get(&router, &format!("{tasks}/{failed}/logs")).await;
     assert!(
@@ -637,11 +639,8 @@ async fn strategy_workbench() {
         .unwrap()
         .unwrap();
     let list = get(&router, &tasks).await;
-    assert_eq!(task(&list, slow)["status"], "failed");
-    assert_eq!(
-        task(&list, slow)["error_message"],
-        "服务关闭，回测任务已中断"
-    );
+    assert_eq!(task(&list, slow)["status"], "running");
+    assert!(task(&list, slow)["run_id"].is_null());
 
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let scheduler = tokio::spawn({

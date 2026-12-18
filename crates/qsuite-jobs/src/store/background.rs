@@ -184,41 +184,6 @@ impl Store {
         })
     }
 
-    pub(crate) fn transition_background_task(
-        &self,
-        id: i64,
-        next: BackgroundTaskStatus,
-    ) -> Result<BackgroundTask> {
-        use BackgroundTaskStatus::*;
-        self.pool.write_tx(move |tx| {
-            let current = get(tx, id)?;
-            let stage = match (current.status, next) {
-                (Queued, Paused) => "已暂停",
-                (Queued | Paused, Cancelled) => "已取消",
-                (Paused | Failed, Queued) => {
-                    require_available(tx, false)?;
-                    "排队等待续跑"
-                }
-                _ => return Err(JobsError::Conflict(format!("cannot transition background task from {} to {next}", current.status))),
-            };
-            let time = now();
-            tx.execute("UPDATE background_tasks SET status=?,stage=?,error_message=NULL,finished_at=?,updated_at=? WHERE task_id=?",
-                params![next.to_string(), stage, (next == Cancelled).then_some(&time), time, id])?;
-            get(tx, id)
-        })
-    }
-
-    pub fn recover_running_background_tasks(&self) -> Result<usize> {
-        self.pool.write_tx(|tx| Ok(tx.execute("UPDATE background_tasks SET status='queued', stage='服务重启待自动续跑',updated_at=? WHERE status='running'", [now()])?))
-    }
-
-    pub(crate) fn claim_background_task(&self) -> Result<Option<(BackgroundTask, Checkpoint)>> {
-        self.pool.write_tx(|tx| Ok(tx.query_row("UPDATE background_tasks SET status='running',started_at=coalesce(started_at,?1),
-            stage='准备锚定行情面板',updated_at=?1,error_message=NULL
-            WHERE task_id=(SELECT task_id FROM background_tasks WHERE status='queued' ORDER BY task_id LIMIT 1) RETURNING *",
-            [now()], |r| Ok((task_row(r)?, json_field(r,"checkpoint_json")?))).optional()?))
-    }
-
     pub(crate) fn reset_background_curation(&self, id: i64) -> Result<()> {
         self.pool.write_tx(move |tx| {
             FactorStore::reset_curation_in(tx)?;

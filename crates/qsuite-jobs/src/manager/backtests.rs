@@ -1,6 +1,6 @@
 use super::{
     JobManager, JobsError, LogChunk, PhaseKind, Result, StudyRecord, TradeDate, job_logs,
-    shutdown_requested, shutting_down,
+    shutdown_requested,
 };
 use crate::cluster::WorkloadId;
 use qsuite_backtest_store::{
@@ -25,29 +25,6 @@ use std::{
     },
 };
 use tokio::sync::watch;
-
-pub(super) struct ActiveBtHandle {
-    task_id: i64,
-    cancel: watch::Sender<bool>,
-    done: watch::Sender<bool>,
-}
-
-struct ActiveGuard(JobManager);
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        if let Some(active) = self.0.inner.active_bt_task.lock().unwrap().take() {
-            active.done.send_replace(true);
-            self.0.inner.bt_changes.send_replace(());
-        }
-    }
-}
-
-struct Claim {
-    task: BacktestTaskRecord,
-    cancel: watch::Sender<bool>,
-    _guard: ActiveGuard,
-}
 
 fn date(value: &str) -> Result<TradeDate> {
     value
@@ -195,7 +172,7 @@ impl JobManager {
             })?;
             manager.inner.bt_changes.send_replace(());
             manager.inner.autoscaler.wake.notify_one();
-            manager.ensure_bt_runner();
+            manager.wake_tasks();
             Ok(task)
         })
         .await
@@ -216,48 +193,24 @@ impl JobManager {
         study_target: String,
         task_id: i64,
     ) -> Result<BacktestTaskRecord> {
-        let (task, done) = self
-            .blocking(move |manager| {
-                let store = manager.backtest_store();
-                manager.visible_task(&store, &study_target, task_id)?;
-                let active = manager.inner.active_bt_task.lock().unwrap();
-                let task = store
-                    .cancel_backtest_task(task_id)?
-                    .ok_or(JobsError::NotFound("backtest task"))?;
-                let done = active.as_ref().filter(|h| h.task_id == task_id).map(|h| {
-                    h.cancel.send_replace(true);
-                    h.done.subscribe()
-                });
-                drop(active);
-                if done.is_none() {
-                    manager.log_queued_cancellation(task_id);
-                }
-                Ok((task, done))
-            })
-            .await?;
-        if let Some(mut rx) = done {
-            let _ = rx.wait_for(|&done| done).await;
-        }
-        Ok(task)
+        self.blocking(move |manager| {
+            manager.visible_task(&manager.backtest_store(), &study_target, task_id)?;
+            manager.cancel_current(task_id)?;
+            Ok(())
+        })
+        .await?;
+        self.wait_control(task_id).await?;
+        self.log_queued_cancellation(task_id);
+        Ok(self.backtest_store().get_backtest_task(task_id)?)
     }
 
     pub(super) fn signal_backtest_cancellation(&self, ids: &[i64]) {
-        if ids.is_empty() {
-            return;
-        }
-        let active_id = self
-            .inner
-            .active_bt_task
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|h| ids.contains(&h.task_id))
-            .map(|h| {
-                h.cancel.send_replace(true);
-                h.task_id
-            });
         for &id in ids {
-            if Some(id) != active_id {
+            self.signal(id, super::ControlSignal::Cancel);
+            let path = self.backtest_task_log_path(id);
+            if path.exists() {
+                append_log(&path, "[qsuited] 回测任务已取消");
+            } else {
                 self.log_queued_cancellation(id);
             }
         }
@@ -309,53 +262,14 @@ impl JobManager {
         .await
     }
 
-    pub(super) fn ensure_bt_runner(&self) {
-        let manager = self.clone();
-        let mut shutdown = self.inner.seed_shutdown.subscribe();
-        tokio::spawn(async move {
-            let _runner = manager.inner.bt_runner_lock.lock().await;
-            while !shutting_down(&shutdown) {
-                match manager.run_next_backtest_task(&mut shutdown).await {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(error) => {
-                        tracing::error!(%error, "backtest task runner failed");
-                        break;
-                    }
-                }
-            }
-        });
-    }
-
-    fn claim_backtest(&self) -> Result<Option<Claim>> {
-        let mut active = self.inner.active_bt_task.lock().unwrap();
-        let Some(task) = self.backtest_store().claim_next_queued_backtest_task()? else {
-            return Ok(None);
-        };
-        let (cancel, _) = watch::channel(false);
-        *active = Some(ActiveBtHandle {
-            task_id: task.id,
-            cancel: cancel.clone(),
-            done: watch::channel(false).0,
-        });
-        Ok(Some(Claim {
-            task,
-            cancel,
-            _guard: ActiveGuard(self.clone()),
-        }))
-    }
-
-    async fn run_next_backtest_task(&self, shutdown: &mut watch::Receiver<bool>) -> Result<bool> {
-        let Some(Claim {
-            task,
-            cancel,
-            _guard,
-        }) = self.blocking(|m| m.claim_backtest()).await?
-        else {
-            return Ok(false);
-        };
-        let id = task.id;
-        let rx = cancel.subscribe();
+    pub(super) async fn run_backtest(
+        &self,
+        id: i64,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let task = self.backtest_store().get_backtest_task(id)?;
+        let (cancel, rx) = watch::channel(false);
+        let mut control = self.control.clone().unwrap();
         let work = self.blocking(move |m| m.dispatch_backtest(task, rx));
         tokio::pin!(work);
         let result = tokio::select! {
@@ -363,13 +277,19 @@ impl JobManager {
             _ = shutdown_requested(shutdown) => {
                 cancel.send_replace(true);
                 let _ = work.await;
-                Err(JobsError::External("服务关闭，回测任务已中断".into()))
+                return Ok(());
+            }
+            _ = super::control_requested(&mut control) => {
+                cancel.send_replace(true);
+                let _ = work.await;
+                append_log(&self.backtest_task_log_path(id),"[qsuited] 回测任务已取消");
+                return Ok(());
             }
             result = &mut work => result
         };
         self.blocking(move |m| m.finish_backtest(id, result))
             .await?;
-        Ok(true)
+        Ok(())
     }
 
     fn dispatch_backtest(

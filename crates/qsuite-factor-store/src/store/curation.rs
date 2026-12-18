@@ -321,7 +321,7 @@ impl FactorStore {
     }
 
     pub fn fail_curation_run(&self, run_id: i64, err: &str) -> Result<()> {
-        self.with_rw(|conn| {
+        self.write_tx(|conn| {
             conn.execute("UPDATE factor_curation_runs SET status='failed',error_message=?,finished_at=? WHERE id=? AND status='running'",params![err,now(),run_id])?;
             Ok(())
         })
@@ -330,7 +330,7 @@ impl FactorStore {
         if matches!(&self.backend, Backend::Lazy {path,..} if !path.exists()) {
             return Ok(0);
         }
-        self.with_rw(|conn| {
+        self.write_tx(|conn| {
             Ok(conn.execute("UPDATE factor_curation_runs SET status='failed',error_message='interrupted by restart',finished_at=? WHERE status='running'",[now()])?)
         })
     }
@@ -436,17 +436,25 @@ impl ResearchSession {
             SessionBackend::Shared {
                 read_only: true, ..
             } => Err(invalid("read-only research session")),
-            SessionBackend::Shared { pool, .. } => pool.with_writer(|conn| work(conn)),
+            SessionBackend::Shared { pool, .. } => pool.write_tx(|tx| work(tx)),
         }
     }
 
-    fn with_writer<T>(&mut self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    fn write_tx<T>(
+        &mut self,
+        work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         match &mut self.0 {
-            SessionBackend::Local(conn) => work(conn),
+            SessionBackend::Local(conn) => {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let out = work(&tx)?;
+                tx.commit()?;
+                Ok(out)
+            }
             SessionBackend::Shared {
                 read_only: true, ..
             } => Err(invalid("read-only research session")),
-            SessionBackend::Shared { pool, .. } => pool.with_writer(work),
+            SessionBackend::Shared { pool, .. } => pool.write_tx(work),
         }
     }
 }
@@ -517,11 +525,10 @@ impl FactorStore {
 }
 impl ResearchSession {
     pub fn reset_curation(&mut self, id: i64) -> Result<()> {
-        self.with_writer(|db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            require_running(&tx, id)?;
-            reset_curations(&tx)?;
-            tx.commit()?;
+        self.write_tx(|tx| {
+            require_running(tx, id)?;
+            reset_curations(tx)?;
+
             Ok(())
         })
     }
@@ -594,18 +601,17 @@ impl ResearchSession {
         seed: Option<&SeedExecution<'_>>,
         start: Instant,
     ) -> Result<()> {
-        self.with_writer(|db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write_tx(|tx| {
             check_stop(opts.stop.as_deref())?;
             if let Some(seed) = seed
-                && seed.should_stop(&tx)?
+                && seed.should_stop(tx)?
             {
                 return Err(invalid("study seed interrupted"));
             }
-            require_running(&tx, run.id)?;
+            require_running(tx, run.id)?;
             for c in batch.records.iter().chain(batch.demoted) {
                 tx.prepare_cached("DELETE FROM factor_fingerprints WHERE factor_id=?1 AND fp_config_hash=(SELECT fp_config_hash FROM factor_curations WHERE factor_id=?1)")?.execute([c.factor_id])?;
-                save(&tx, c)?;
+                save(tx, c)?;
             }
             for &(old, new) in batch.redirects {
                 tx.execute(
@@ -614,7 +620,7 @@ impl ResearchSession {
                 )?;
             }
             FactorStore::write_fingerprints(
-                &tx,
+                tx,
                 &batch
                     .pending
                     .iter()
@@ -627,19 +633,18 @@ impl ResearchSession {
                     params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash,
                         run.scanned_from_id, run.scanned_to_id, run.scanned_count, run.kept_count, run.dup_count,
                         run.low_quality_count, run.elapsed_ms, serde_json::to_string(&run.detail)?, run.id])?;
-            tx.commit()?;
+
 
             Ok(())
         })
     }
     pub fn complete_curation(&mut self, run: &CurationRunRecord) -> Result<()> {
-        self.with_writer(|db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            require_running(&tx, run.id)?;
+        self.write_tx(|tx| {
+            require_running(tx, run.id)?;
             tx.execute("UPDATE factor_curation_runs SET status='completed', stock_anchor_range=?, etf_anchor_range=?,
                     stock_fp_hash=?, etf_fp_hash=?, elapsed_ms=?, finished_at=? WHERE id=?",
                     params![run.stock_anchor_range, run.etf_anchor_range, run.stock_fp_hash, run.etf_fp_hash, run.elapsed_ms, run.finished_at, run.id])?;
-            tx.commit()?;
+
 
             Ok(())
         })
@@ -743,7 +748,32 @@ impl ResearchSession {
         end: TradeDate,
         execution: &SeedExecution<'_>,
     ) -> Result<Vec<SeedCandidate>> {
-        self.read(|db| {
+        let snapshot = self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT candidate_ids_json,end_date FROM study_seed_inputs WHERE task_id=?",
+                    [execution.id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?)
+        })?;
+        if let Some((ids, stamp)) = snapshot {
+            if stamp != end.to_string() {
+                return Err(invalid("seed market window changed"));
+            }
+            return self.read(|db|{
+                let mut stmt=db.prepare("SELECT f.id,f.expr_toml,f.source FROM json_each(?) i LEFT JOIN factors f ON f.id=i.value ORDER BY i.key")?;
+                let mut rows=stmt.query([ids])?;
+                let mut seeds=Vec::new();
+                while let Some(row)=rows.next()? {
+                    check_stop(execution.stop)?;
+                    let raw:String=row.get(1)?;
+                    seeds.push(SeedCandidate{id:row.get(0)?,checked:compile(&raw).map_err(FactorStoreError::Factor)?,raw,source:row.get(2)?});
+                }
+                Ok(seeds)
+            });
+        }
+        let seeds=self.read(|db| {
             let scope = if study.universe == "all-etf" {
                 "etf_only"
             } else {
@@ -780,7 +810,20 @@ impl ResearchSession {
                 }
             }
             Ok(seeds)
-        })
+        })?;
+        check_stop(execution.stop)?;
+        let ids = serde_json::to_string(&seeds.iter().map(|s| s.id).collect::<Vec<_>>())?;
+        self.write(|db| {
+            if !execution.is_current(db)? {
+                return Err(invalid("inactive seed run"));
+            }
+            db.execute(
+                "INSERT INTO study_seed_inputs(task_id,candidate_ids_json,end_date) VALUES(?,?,?)",
+                params![execution.id, ids, end.to_string()],
+            )?;
+            Ok(())
+        })?;
+        Ok(seeds)
     }
 
     pub fn cached_seed_eval(
@@ -875,9 +918,8 @@ impl SeedExecution<'_> {
         report: &mut StudySeedReport,
         count: &mut usize,
     ) -> Result<bool> {
-        db.with_writer(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !self.is_current(&tx)? {
+        db.write_tx(|tx| {
+            if !self.is_current(tx)? {
                 return Ok(false);
             }
             let mut insert = tx.prepare_cached("INSERT INTO study_seed_run_items(run_id,factor_id,signal_passed,
@@ -910,11 +952,7 @@ impl SeedExecution<'_> {
                 report.quality_passed += usize::from(item.score.is_some());
             }
             drop(insert);
-            if !self.progress(&tx, report, *count)? {
-                return Ok(false);
-            }
-            tx.commit()?;
-            Ok(true)
+            self.progress(tx, report, *count)
         })
     }
     pub fn record_dedup_progress(
@@ -950,12 +988,11 @@ impl SeedExecution<'_> {
         use StudySeedExecutionOutcome::*;
         let run_id = self.id;
         let seq = report.segment_seq;
-        db.with_writer(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if self.should_stop(&tx)? {
+        db.write_tx(|tx| {
+            if self.should_stop(tx)? {
                 return Ok(Interrupted);
             }
-            let current = load_study(&tx, Some(study.id))?;
+            let current = load_study(tx, Some(study.id))?;
             require_phase(&current, PhaseKind::FactorMining)?;
             if (
                 current.status,
@@ -1018,14 +1055,14 @@ impl SeedExecution<'_> {
                     let r = serde_json::from_str(
                         &json.ok_or_else(|| invalid("missing checkpointed evaluation"))?,
                     )?;
-                    eval::archive_eval(&tx, study, seq, &record(&tx, study.id, id)?, &r)?;
+                    eval::archive_eval(tx, study, seq, &record(tx, study.id, id)?, &r)?;
                 }
-                FactorStore::write_fingerprints(&tx, &[(id, &fp)])?;
+                FactorStore::write_fingerprints(tx, &[(id, &fp)])?;
                 report.accepted_factor_ids.push(id);
             }
             report.accepted_count = report.accepted_factor_ids.len();
             report.elapsed_ms = started.elapsed().as_millis() as u64;
-            if self.should_stop(&tx)? {
+            if self.should_stop(tx)? {
                 return Ok(Interrupted);
             }
             tx.execute(
@@ -1041,7 +1078,7 @@ impl SeedExecution<'_> {
                     run_id
                 ],
             )?;
-            let saved = seed_run_by_id(&tx, run_id)?;
+            let saved = seed_run_by_id(tx, run_id)?;
             if !report.accepted_factor_ids.is_empty() {
                 let summary = format!(
                     "秩相关≤{:.2}，Fitness≥{:.2}，|RankIC|≥{:.3}",
@@ -1050,14 +1087,14 @@ impl SeedExecution<'_> {
                     saved.options.min_rank_ic_mean,
                 );
                 factor_sets::create_seed_import_set(
-                    &tx,
+                    tx,
                     study.id,
                     run_id,
                     &summary,
                     &report.accepted_factor_ids,
                 )?;
             }
-            tx.commit()?;
+
             Ok(Completed(saved))
         })
     }

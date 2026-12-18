@@ -9,6 +9,11 @@ mod job_logs;
 pub mod maintenance;
 pub mod manager;
 mod mining_defaults;
+mod permits;
+pub use manager::{
+    ControlSignal, TaskCapabilities, TaskContext, TaskExecutor, TaskManager, TaskOutcome,
+};
+pub use permits::{LlmPermit, ProviderPermitPool};
 pub mod store;
 pub use mining_defaults::MiningDefaults;
 

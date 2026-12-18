@@ -694,8 +694,13 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
     );
     let db = Connection::open(manager.layout().db_path()).unwrap();
     for model in models {
-        let count:i64 = db.query_row("SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",[study,model],|row|row.get(0)).unwrap();
-        assert_eq!(count, 1);
+        timeout(Duration::from_secs(20),async {
+            loop {
+                let count:i64 = db.query_row("SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",[study,model],|row|row.get(0)).unwrap();
+                if count!=0 {assert_eq!(count,1);break}
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
     }
 }
 
@@ -1045,13 +1050,27 @@ async fn curation_and_seed_http() {
     assert_eq!(queued["study_id"], study);
     let id = queued["id"].as_i64().unwrap();
     let action = format!("{history}/{id}");
-    api(&router, Method::POST, &seed, None, StatusCode::CONFLICT).await;
+    let second = api(&router, Method::POST, &seed, None, StatusCode::OK).await;
+    assert_ne!(second["id"], id);
+    api(
+        &router,
+        Method::POST,
+        &format!("{history}/{}/cancel", second["id"]),
+        None,
+        StatusCode::OK,
+    )
+    .await;
     timeout(Duration::from_secs(5), async {
         loop {
             let list = get(&router, &history).await;
-            assert_eq!(list[0]["id"], id);
-            if list[0]["consecutive_failures"] == 1 {
-                assert!(list[0]["error_message"].is_string());
+            let current = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap();
+            if current["consecutive_failures"] == 1 {
+                assert!(current["error_message"].is_string());
                 break;
             }
             sleep(Duration::from_millis(10)).await;
@@ -1069,7 +1088,7 @@ async fn curation_and_seed_http() {
     .await;
     assert_eq!(retry["id"], id);
     assert_eq!(retry["consecutive_failures"], 0);
-    assert_eq!(retry["status"], "queued");
+    assert_eq!(retry["status"], "running");
     let other = create_study(&router, "unrelated").await;
     api(
         &router,
@@ -1089,12 +1108,21 @@ async fn curation_and_seed_http() {
     .await;
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["phase"], "cancelled");
-    api(
+    let new = api(
         &router,
         Method::POST,
         &format!("{action}/retry"),
         None,
-        StatusCode::CONFLICT,
+        StatusCode::OK,
+    )
+    .await;
+    assert_ne!(new["id"], id);
+    api(
+        &router,
+        Method::POST,
+        &format!("{history}/{}/cancel", new["id"]),
+        None,
+        StatusCode::OK,
     )
     .await;
     curation_market(&manager, 12);
@@ -1158,10 +1186,9 @@ async fn curation_and_seed_http() {
         assert_eq!(report["evaluated_count"], report["candidates_total"]);
     }
     let list = get(&router, &history).await;
-    assert_eq!(list.as_array().unwrap().len(), 3);
-    assert_eq!(get(&router, "/api/workers").await, json!([]));
+    assert_eq!(list.as_array().unwrap().len(), 5);
     assert!(
-        !manager
+        manager
             .layout()
             .home_dir
             .join(".local-qworker.toml")

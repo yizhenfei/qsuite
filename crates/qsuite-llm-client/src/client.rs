@@ -63,7 +63,7 @@ impl TokenUsage {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionResponse {
     pub content: String,
     pub reasoning_content: Option<String>,
@@ -127,11 +127,13 @@ pub trait LlmProvider {
     }
 }
 
+pub type RequestGuard = Box<dyn Fn() -> Result<Box<dyn Send>, LlmError> + Send + Sync>;
 pub struct OpenAiCompatClient {
     cfg: LlmConfig,
     api_key: String,
     agent: ureq::Agent,
     cancelled: Arc<AtomicBool>,
+    request_guard: Option<crate::client::RequestGuard>,
     log: Option<Box<dyn Fn(String) + Send + Sync>>,
 }
 
@@ -163,6 +165,7 @@ impl OpenAiCompatClient {
             agent,
             cancelled: Arc::default(),
             log: None,
+            request_guard: None,
         })
     }
 
@@ -175,6 +178,10 @@ impl OpenAiCompatClient {
         }
     }
 
+    pub fn with_request_guard(mut self, guard: crate::client::RequestGuard) -> Self {
+        self.request_guard = Some(guard);
+        self
+    }
     pub fn with_log(mut self, log: impl Fn(String) + Send + Sync + 'static) -> Self {
         self.log = Some(Box::new(log));
         self
@@ -291,7 +298,15 @@ impl LlmProvider for OpenAiCompatClient {
         let max_attempts = self.cfg.max_retries + 1;
         loop {
             let delay_ms = 500 << attempt.min(4);
-            match self.send(&authorization, &body) {
+            let sent = {
+                let _permit = self
+                    .request_guard
+                    .as_ref()
+                    .map(|acquire| acquire())
+                    .transpose()?;
+                self.send(&authorization, &body)
+            };
+            match sent {
                 Ok(body) => match parse_completion_with_retryability(&body) {
                     Ok(completion) => return Ok(completion),
                     Err((error, true)) if attempt < self.cfg.max_retries => {

@@ -41,44 +41,37 @@ pub use combine_runs::CombineRunListFilter;
 mod background;
 mod backtests;
 mod strategies;
-use background::ActiveBgHandle;
+mod tasks;
+pub use TaskManager as JobManager;
+pub use tasks::{ControlSignal, TaskCapabilities, TaskContext, TaskExecutor, TaskOutcome};
 mod curation;
 mod seed_runs;
 mod wave;
-use seed_runs::ActiveSeedHandle;
 
 #[derive(Clone)]
-pub struct JobManager {
+pub struct TaskManager {
+    store: Store,
+    control: Option<watch::Receiver<ControlSignal>>,
     inner: Arc<Inner>,
 }
 
 struct Inner {
+    base_pool: SqlitePool,
     cfg: JobsConfig,
     autoscaler: crate::autoscaler::CloudAutoscaler,
     runtime: std::sync::RwLock<SiteSettingsValues>,
-    store: Store,
     scheduler: tokio::sync::Mutex<()>,
+    daemon: std::sync::atomic::AtomicBool,
     cluster: Arc<crate::cluster::WorkerCluster>,
     fingerprint_index: Arc<qsuite_mining::FingerprintIndex>,
     engine: Arc<qsuite_data_engine::SharedDataEngine>,
-    pool: std::sync::OnceLock<qsuite_eval::ComputePool>,
     wake: Arc<Notify>,
-    bg_runner_lock: Arc<tokio::sync::Mutex<()>>,
-    bg_shutdown: Mutex<Option<watch::Receiver<bool>>>,
-    active_bg_task: Mutex<Option<ActiveBgHandle>>,
-    bt_runner_lock: tokio::sync::Mutex<()>,
+    active: Mutex<HashMap<i64, watch::Sender<ControlSignal>>>,
+    recovered: std::sync::atomic::AtomicUsize,
     bt_changes: watch::Sender<()>,
-    active_bt_task: Mutex<Option<backtests::ActiveBtHandle>>,
     compile_lock: tokio::sync::Mutex<()>,
-    active_seed_tasks: Mutex<HashMap<i64, ActiveSeedHandle>>,
-    combine_runner: tokio::sync::Mutex<()>,
-    active_combine_task: Mutex<Option<(i64, combine_runs::ActiveCombineHandle)>>,
     pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
-    combine_wake: Notify,
     combine_changed: Notify,
-    seed_runner: tokio::sync::Mutex<()>,
-    seed_wake: Arc<Notify>,
-    seed_retry_wakeup: Arc<Notify>,
     seed_shutdown: watch::Sender<bool>,
     direct_runner: Arc<tokio::sync::Mutex<()>>,
     direct_drain: Arc<std::sync::atomic::AtomicBool>,
@@ -94,6 +87,8 @@ struct Inner {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SiteSettingsValues {
+    pub max_active_tasks: u32,
+    pub local_enabled: bool,
     pub max_concurrent_jobs: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
@@ -101,6 +96,8 @@ pub struct SiteSettingsValues {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SiteSettings {
+    pub max_active_tasks: u32,
+    pub local_enabled: bool,
     pub max_concurrent_jobs: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
@@ -109,6 +106,8 @@ pub struct SiteSettings {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateSiteSettingsInput {
+    pub max_active_tasks: Option<u32>,
+    pub local_enabled: Option<bool>,
     pub max_concurrent_jobs: Option<usize>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub usd_to_cny: Option<Decimal>,
@@ -218,6 +217,7 @@ fn validate_effort(llm: &toml::Table, model: &crate::LlmModelRecord) -> Result<(
 
 #[derive(Clone)]
 struct WaveCommand {
+    provider_id: String,
     api_model: String,
     protocol: String,
     endpoint: String,
@@ -278,10 +278,7 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
-        qsuite_backtest_store::BacktestStore::from_pool(store.pool().clone())
-            .recover_interrupted_backtest_tasks("服务重启，在途回测任务已中断")?;
         let factors = FactorStore::from_pool(store.pool().clone());
-        let _ = factors.recover_stale_curation_runs();
         factors
             .list_study_templates()
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
@@ -296,11 +293,14 @@ impl JobManager {
             .collect();
         store.backfill_efforts(efforts)?;
         let saved = store.get_site_settings()?;
+        let legacy = saved
+            .max_concurrent_jobs
+            .filter(|&n| n <= 64)
+            .unwrap_or(cfg.max_concurrent_jobs);
         let runtime = SiteSettingsValues {
-            max_concurrent_jobs: saved
-                .max_concurrent_jobs
-                .filter(|&n| n <= 64)
-                .unwrap_or(cfg.max_concurrent_jobs),
+            max_active_tasks: saved.max_active_tasks.filter(|&n| n > 0).unwrap_or(32),
+            local_enabled: legacy > 0,
+            max_concurrent_jobs: legacy,
             usd_to_cny: saved
                 .usd_to_cny
                 .filter(|rate| *rate > Decimal::ZERO)
@@ -321,35 +321,27 @@ impl JobManager {
                     .saturating_mul(1048576),
             ),
         );
-        Ok(Self {
+        let manager = Self {
+            store: store.clone(),
+            control: None,
             inner: Arc::new(Inner {
+                base_pool: store.pool().clone(),
                 autoscaler: crate::autoscaler::CloudAutoscaler::new(&cfg, &store)?,
                 cfg,
                 runtime: std::sync::RwLock::new(runtime),
                 codex_probe_cache: Mutex::default(),
-                store,
                 scheduler: tokio::sync::Mutex::new(()),
+                daemon: Default::default(),
                 cluster,
                 engine,
-                pool: Default::default(),
                 fingerprint_index: Default::default(),
                 wake,
-                bg_runner_lock: Arc::default(),
-                bg_shutdown: Mutex::default(),
-                active_bg_task: Mutex::default(),
-                bt_runner_lock: Default::default(),
-                active_bt_task: Mutex::default(),
+                active: Default::default(),
+                recovered: Default::default(),
                 bt_changes: watch::channel(()).0,
                 compile_lock: Default::default(),
-                active_seed_tasks: Mutex::default(),
-                combine_runner: Default::default(),
-                active_combine_task: Default::default(),
                 pending_segment_evals: Default::default(),
-                combine_wake: Notify::new(),
                 combine_changed: Notify::new(),
-                seed_runner: Default::default(),
-                seed_wake: Default::default(),
-                seed_retry_wakeup: Default::default(),
                 seed_shutdown: watch::channel(false).0,
                 direct_runner: Default::default(),
                 direct_drain: Default::default(),
@@ -361,11 +353,17 @@ impl JobManager {
                 calendar: Mutex::new(CalendarCache::default()),
                 started: Instant::now(),
             }),
-        })
+        };
+        let count = manager.recover_running_jobs()?;
+        manager
+            .inner
+            .recovered
+            .store(count, std::sync::atomic::Ordering::Release);
+        Ok(manager)
     }
 
     pub fn store(&self) -> &Store {
-        &self.inner.store
+        &self.store
     }
 
     pub fn db_pool(&self) -> &SqlitePool {
@@ -652,9 +650,13 @@ impl JobManager {
             .expect("site settings lock")
             .clone();
         SiteSettings {
+            max_active_tasks: current.max_active_tasks,
+            local_enabled: current.local_enabled,
             max_concurrent_jobs: current.max_concurrent_jobs,
             usd_to_cny: current.usd_to_cny,
             defaults: SiteSettingsValues {
+                max_active_tasks: 32,
+                local_enabled: self.inner.cfg.max_concurrent_jobs > 0,
                 max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
                 usd_to_cny: self.inner.cfg.usd_to_cny,
             },
@@ -675,13 +677,27 @@ impl JobManager {
             return Err(JobsError::Invalid("usd_to_cny must be positive".into()));
         }
         let mut runtime = self.inner.runtime.write().expect("site settings lock");
+        if input.max_active_tasks == Some(0) {
+            return Err(JobsError::Invalid(
+                "max_active_tasks must be positive".into(),
+            ));
+        }
+        let local = input
+            .max_concurrent_jobs
+            .unwrap_or(runtime.max_concurrent_jobs);
+        let local = match input.local_enabled {
+            Some(false) => 0,
+            Some(true) => local.max(1),
+            None => local,
+        };
         let next = SiteSettingsValues {
-            max_concurrent_jobs: input
-                .max_concurrent_jobs
-                .unwrap_or(runtime.max_concurrent_jobs),
+            local_enabled: local > 0,
+            max_concurrent_jobs: local,
+            max_active_tasks: input.max_active_tasks.unwrap_or(runtime.max_active_tasks),
             usd_to_cny: input.usd_to_cny.unwrap_or(runtime.usd_to_cny),
         };
         let saved = crate::store::SiteSettingsOverride {
+            max_active_tasks: Some(next.max_active_tasks),
             max_concurrent_jobs: Some(next.max_concurrent_jobs),
             usd_to_cny: Some(next.usd_to_cny),
         };
@@ -689,10 +705,15 @@ impl JobManager {
         *runtime = next.clone();
         self.inner.cluster.set_limit(next.max_concurrent_jobs);
         drop(runtime);
+        self.inner.wake.notify_one();
         Ok(SiteSettings {
+            max_active_tasks: next.max_active_tasks,
+            local_enabled: next.local_enabled,
             max_concurrent_jobs: next.max_concurrent_jobs,
             usd_to_cny: next.usd_to_cny,
             defaults: SiteSettingsValues {
+                max_active_tasks: 32,
+                local_enabled: self.inner.cfg.max_concurrent_jobs > 0,
                 max_concurrent_jobs: self.inner.cfg.max_concurrent_jobs,
                 usd_to_cny: self.inner.cfg.usd_to_cny,
             },
@@ -983,17 +1004,44 @@ impl JobManager {
 
     pub fn cancel_study_jobs(&self, study_id: i64) -> Result<Vec<Job>> {
         let jobs = self.store().cancel_study_jobs(study_id)?;
-        self.inner.cancellation.send_replace(());
+        self.signal_cancelled(study_id)?;
         Ok(jobs)
     }
 
     pub fn cancel_job(&self, id: i64) -> Result<Job> {
-        let job = self.store().request_cancel(id)?;
-        self.inner.cancellation.send_replace(());
-        Ok(job)
+        let task = self.task(id)?;
+        if task.kind != qsuite_storage::tasks::TaskKind::Mining {
+            return Err(JobsError::NotFound("job"));
+        }
+        if matches!(
+            task.status,
+            qsuite_storage::tasks::TaskStatus::Completed
+                | qsuite_storage::tasks::TaskStatus::Failed
+                | qsuite_storage::tasks::TaskStatus::Cancelled
+        ) {
+            return Err(JobsError::Conflict("job is already stopped".into()));
+        }
+        self.cancel_current(id)?;
+        self.store().get_job(id)
     }
 
     pub fn retry_job(&self, id: i64) -> Result<Job> {
+        let task = self.task(id)?;
+        if task.kind != qsuite_storage::tasks::TaskKind::Mining {
+            return Err(JobsError::NotFound("job"));
+        }
+        if matches!(
+            task.status,
+            qsuite_storage::tasks::TaskStatus::Failed
+                | qsuite_storage::tasks::TaskStatus::Completed
+                | qsuite_storage::tasks::TaskStatus::Cancelled
+        ) {
+            let new = self.retry(
+                id,
+                &format!("job-{}", Utc::now().timestamp_nanos_opt().unwrap()),
+            )?;
+            return self.store().get_job(new.task_id);
+        }
         let job = self.store().request_retry(id)?;
         let seq = self
             .inner
@@ -1036,11 +1084,7 @@ impl JobManager {
     }
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
-        self.backtest_store()
-            .recover_interrupted_backtest_tasks("服务重启，在途回测任务已中断")?;
-
-        self.recover_background_tasks()?;
-        let paths = self.store().recover_running_jobs()?;
+        let paths = self.recover_tasks()?;
         for (id, path) in &paths {
             let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
             if let Err(error) = log.write_if(
@@ -1059,7 +1103,11 @@ impl JobManager {
             self.inner.wake.notify_one();
             self.inner.autoscaler.wake.notify_one();
         }
-        Ok(paths.len())
+        Ok(paths.len()
+            + self
+                .inner
+                .recovered
+                .swap(0, std::sync::atomic::Ordering::AcqRel))
     }
 
     pub async fn read_logs(&self, job_id: i64, offset: u64, limit: u64) -> Result<LogChunk> {
@@ -1075,104 +1123,51 @@ impl JobManager {
             .await
     }
 
-    pub async fn run_scheduler(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    pub async fn run_scheduler(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
         let _guard = self
             .inner
             .scheduler
             .try_lock()
             .map_err(|_| JobsError::Conflict("scheduler already running".into()))?;
-        let mut listeners = self.inner.cluster.serve().await?;
-
-        let runner = self.inner.bg_runner_lock.lock().await;
+        self.inner
+            .daemon
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.inner.seed_shutdown.send_replace(false);
         self.inner
             .direct_drain
             .store(false, std::sync::atomic::Ordering::Release);
-        self.inner.seed_shutdown.send_replace(false);
-        let seed_shutdown = self.inner.seed_shutdown.subscribe();
-        *self.inner.bg_shutdown.lock().unwrap() = Some(seed_shutdown.clone());
-        if let Err(error) = self.recover_background_tasks() {
-            self.inner.cluster.shutdown().await;
-            listeners.shutdown().await;
-            *self.inner.bg_shutdown.lock().unwrap() = None;
-            return Err(error);
-        }
-        drop(runner);
-        self.ensure_bg_runner();
-        self.ensure_bt_runner();
-        self.inner.seed_wake.notify_one();
+        self.blocking(|m| m.recover_running_jobs()).await?;
+        let mut listeners = self.inner.cluster.serve().await?;
         let mut services = JoinSet::new();
-        let manager = self.clone();
         if self.inner.cfg.autoscaler.aliyun.is_some() {
-            let autoscaler = self.clone();
-            let stop = seed_shutdown.clone();
-            services.spawn(async move { autoscaler.autoscaler_loop(stop).await });
+            let manager = self.clone();
+            let stop = self.inner.seed_shutdown.subscribe();
+            services.spawn(async move { manager.autoscaler_loop(stop).await });
         }
-        let combine_manager = self.clone();
-        let combine_shutdown = seed_shutdown.clone();
-        self.inner.combine_wake.notify_one();
-        services.spawn(async move { combine_manager.combine_loop(Some(combine_shutdown)).await });
-        services.spawn(async move { manager.seed_loop(Some(seed_shutdown)).await });
-        let mut tasks = JoinSet::new();
-        let result = 'scheduler: loop {
-            if shutting_down(&shutdown) {
-                break Ok(());
-            }
-            while tasks.len() < self.cluster_max_concurrent_jobs() && !shutting_down(&shutdown) {
-                match self.blocking(|manager| manager.store().claim_job()).await {
-                    Ok(Some(job)) => {
-                        let manager = self.clone();
-                        let shutdown = shutdown.clone();
-
-                        tasks.spawn(async move { manager.run_job(job, shutdown).await });
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        tasks.abort_all();
-                        while tasks.join_next().await.is_some() {}
-                        break 'scheduler Err(error);
-                    }
-                }
-            }
-            tokio::select! {
-                _ = shutdown_requested(&mut shutdown) => break Ok(()),
-                _ = self.inner.wake.notified() => {}
-                Some(result) = tasks.join_next() => report_task(result),
-            }
-        };
-
+        let result = self.dispatch(shutdown, false).await;
         self.inner.seed_shutdown.send_replace(true);
         self.inner.autoscaler.interrupt();
         self.inner
             .direct_drain
             .store(true, std::sync::atomic::Ordering::Release);
-        self.drain_background();
         self.inner.cluster.changed();
-        while let Some(result) = tasks.join_next().await {
-            report_task(result);
-        }
-        let _drained = self.inner.bg_runner_lock.lock().await;
-        let _bt_drained = self.inner.bt_runner_lock.lock().await;
         while let Some(result) = services.join_next().await {
             report_task(result);
         }
         let _direct = self.inner.direct_runner.lock().await;
         self.inner.cluster.shutdown().await;
         listeners.shutdown().await;
-        *self.inner.bg_shutdown.lock().unwrap() = None;
+        self.inner
+            .daemon
+            .store(false, std::sync::atomic::Ordering::Release);
         result
     }
-
-    async fn run_job(&self, claimed: Job, shutdown: watch::Receiver<bool>) {
-        let id = claimed.id;
-        if let Err(error) = self.run_job_inner(claimed, shutdown).await {
-            eprintln!("qsuited job {id}: {error}");
-            if let Err(store_error) = self.stop_job(id, Some(error.to_string())).await {
-                eprintln!("qsuited could not update job {id}: {store_error}");
-            }
-        }
-    }
-
-    async fn run_job_inner(&self, claimed: Job, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    async fn run_job_inner(
+        &self,
+        claimed: Job,
+        mut shutdown: watch::Receiver<bool>,
+        ctx: &TaskContext,
+    ) -> Result<()> {
         let mut cancellation = self.inner.cancellation.subscribe();
         let id = claimed.id;
         let log = RollingLog::new(claimed.log_path, self.inner.cfg.storage.job_log_max_bytes);
@@ -1201,7 +1196,14 @@ impl JobManager {
             )
             .await?;
             let exit = self
-                .run_wave(&job, &wave, &log, shutdown.clone(), cancellation.clone())
+                .run_wave(
+                    &job,
+                    &wave,
+                    &log,
+                    shutdown.clone(),
+                    cancellation.clone(),
+                    ctx,
+                )
                 .await?;
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
@@ -1319,6 +1321,7 @@ impl JobManager {
         secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         secrets.dedup();
         Ok(WaveCommand {
+            provider_id: provider.id.clone(),
             api_model: model.input.api_model.clone(),
             protocol: provider.protocol.clone(),
             endpoint: provider.endpoint.clone(),
@@ -1536,6 +1539,10 @@ fn report_task(result: std::result::Result<(), tokio::task::JoinError>) {
 fn elapsed_active_ms(job: &Job, start: Instant, end: Instant) -> u64 {
     job.active_ms
         .saturating_add(u64::try_from((end - start).as_millis()).unwrap_or(u64::MAX))
+}
+
+async fn control_requested(signal: &mut watch::Receiver<ControlSignal>) {
+    let _ = signal.wait_for(|s| *s != ControlSignal::Run).await;
 }
 
 async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {

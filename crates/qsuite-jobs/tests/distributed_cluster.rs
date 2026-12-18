@@ -320,14 +320,47 @@ async fn remote_fanout_cas_and_capacity() {
 }
 
 #[tokio::test]
-async fn queued_control_plane_wakes_on_remote_hello() {
+async fn mining_releases_provider_before_waiting_for_compute() {
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let mut settings = m.store().get_provider("deepseek").unwrap().input;
+    settings.max_concurrent_requests = Some(1);
+    m.store().update_provider("deepseek", &settings).unwrap();
+    let first = cluster.submit();
+    let (one, _) = server.request().await;
+    let second = cluster.submit();
+    wait(|| m.store().get_job(second).unwrap().current_run_id.is_some()).await;
+    assert!(
+        timeout(Duration::from_millis(100), server.listener.accept())
+            .await
+            .is_err()
+    );
+    respond(one, &["to_raw_number(volume)"]).await;
+    let (two, _) = server.request().await;
+    assert_eq!(m.store().get_job(first).unwrap().total_rounds, 0);
+    respond(two, &["ts_ret(low, 2)"]).await;
+    assert!(
+        timeout(Duration::from_millis(150), server.listener.accept())
+            .await
+            .is_err()
+    );
+    for id in [first, second] {
+        m.cancel_job(id).unwrap();
+        assert_eq!(cluster.terminal(id).await.status, JobStatus::Cancelled);
+    }
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn running_control_plane_wakes_on_remote_hello() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let id = cluster.submit();
     sleep(Duration::from_millis(100)).await;
     assert_eq!(
         cluster.manager.store().get_job(id).unwrap().status,
-        JobStatus::Queued
+        JobStatus::Running
     );
     let _a = cluster.remote("spot", 2).await;
     respond(server.request().await.0, &["to_raw_number(volume)"]).await;
@@ -444,6 +477,8 @@ async fn interrupted_batch_waits_for_capacity_and_resumes_on_settings_change() {
     cluster
         .manager
         .update_site_settings(UpdateSiteSettingsInput {
+            max_active_tasks: None,
+            local_enabled: None,
             max_concurrent_jobs: Some(1),
             usd_to_cny: None,
         })
@@ -545,6 +580,8 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
     cluster
         .manager
         .update_site_settings(UpdateSiteSettingsInput {
+            max_active_tasks: None,
+            local_enabled: None,
             max_concurrent_jobs: Some(0),
             usd_to_cny: None,
         })
@@ -748,8 +785,24 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
             .status,
         BgStatus::Paused
     );
-    m.resume_background_task(id).await.unwrap();
+    let checkpoint = |id| {
+        m.db_pool()
+            .read()
+            .query_row(
+                "SELECT commit_seq FROM task_checkpoints WHERE task_id=?",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let before = checkpoint(id);
+    assert_eq!(
+        m.task(id).unwrap().status,
+        qsuite_storage::tasks::TaskStatus::Paused
+    );
+    assert_eq!(m.resume_background_task(id).await.unwrap().id, id);
     wait_background(&m, id, waiting).await;
+    assert!(checkpoint(id) > before);
     let (mut a, mut b) = tokio::join!(cluster.remote("bg-a", 2), cluster.remote("bg-b", 2));
     wait_background(&m, id, |t| {
         t.progress_done > 0 && t.stage == "评估股票域因子"

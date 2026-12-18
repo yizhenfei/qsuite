@@ -48,6 +48,7 @@ impl JobManager {
         log: &RollingLog,
         mut shutdown: watch::Receiver<bool>,
         mut cancellation: watch::Receiver<()>,
+        ctx: &TaskContext,
     ) -> Result<WaveExit> {
         let start = Instant::now();
         let id = job.id;
@@ -62,7 +63,8 @@ impl JobManager {
         let mut task = tokio::task::spawn_blocking({
             let m = self.clone();
             let (wave, job, log, ctrl) = (wave.clone(), job.clone(), log.clone(), control.clone());
-            move || m.mine(&job, wave, log, ctrl, start)
+            let ctx = ctx.clone();
+            move || m.mine(&job, wave, log, ctrl, start, ctx)
         });
         let mut deadline = None;
         let result = loop {
@@ -97,6 +99,7 @@ impl JobManager {
         log: RollingLog,
         control: Arc<Control>,
         start: Instant,
+        ctx: TaskContext,
     ) -> Result<WaveExit> {
         let write = {
             let wave = wave.clone();
@@ -147,6 +150,13 @@ impl JobManager {
             }
             config.llm.api_key = Some(wave.api_key.clone());
             config.validate()?;
+            let pending = Arc::new(Mutex::new(None));
+            let request_guard = guard(
+                ctx.clone(),
+                wave.provider_id.clone(),
+                control.clone(),
+                pending.clone(),
+            );
             let client: Box<dyn LlmProvider> = if wave.protocol == "codex_cli" {
                 let mut client =
                     CodexCliClient::from_config(config.llm.clone())?.with_log(logger.clone());
@@ -154,12 +164,19 @@ impl JobManager {
                     client = client.with_output_schema(MINING_CANDIDATES_JSON_SCHEMA);
                 }
                 *control.abort.lock().unwrap() = Some(Box::new(client.cancel_handle()));
-                Box::new(client)
+                Box::new(client.with_request_guard(request_guard))
             } else {
                 let client =
                     OpenAiCompatClient::from_config(config.llm.clone())?.with_log(logger.clone());
                 *control.abort.lock().unwrap() = Some(Box::new(client.cancel_handle()));
-                Box::new(client)
+                Box::new(client.with_request_guard(request_guard))
+            };
+            let client = LimitedClient {
+                manager: self,
+                id: job.id,
+                pending,
+                client: client.as_ref(),
+                control: &control,
             };
             let store = self.factor_store();
             let backend = crate::cluster::ClusterComputeBackend::new(
@@ -199,7 +216,7 @@ impl JobManager {
             };
             Ok(miner
                 .run_with_hooks(
-                    client.as_ref(),
+                    &client,
                     job.current_run_id,
                     Some(&mut started),
                     Some(&mut completed),
@@ -302,4 +319,103 @@ impl JobManager {
         }
         Ok(false)
     }
+}
+
+use qsuite_llm_client::{ChatMessage, CompletionResponse, LlmError as ClientError};
+use rusqlite::{OptionalExtension, params};
+use sha2::{Digest, Sha256};
+struct LimitedClient<'a> {
+    manager: &'a JobManager,
+    id: i64,
+    pending: PendingRequest,
+    client: &'a dyn LlmProvider,
+    control: &'a Control,
+}
+fn journal_error(e: impl std::fmt::Display) -> ClientError {
+    ClientError::Config(format!("LLM journal: {e}"))
+}
+impl LlmProvider for LimitedClient<'_> {
+    fn complete(
+        &self,
+        system: &str,
+        user: &str,
+    ) -> std::result::Result<CompletionResponse, ClientError> {
+        self.complete_messages(&[ChatMessage::system(system), ChatMessage::user(user)])
+    }
+    fn complete_messages(
+        &self,
+        messages: &[ChatMessage],
+    ) -> std::result::Result<CompletionResponse, ClientError> {
+        let db = self.manager.db_pool();
+        let id = self.id;
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(messages).map_err(journal_error)?)
+        );
+        let (run,round):(i64,i64)=db.read().query_row("SELECT r.id,r.rounds_completed+1 FROM mining_runs r JOIN jobs j ON j.current_run_id=r.id WHERE j.task_id=?",[id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(journal_error)?;
+        let saved=db.read().query_row("SELECT digest,response_json FROM mining_requests WHERE task_id=? AND run_id=? AND round_no=?",[id,run,round],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional().map_err(journal_error)?;
+        if let Some((prior, response)) = saved {
+            if prior != digest {
+                return Err(journal_error("input changed during recovery"));
+            }
+            return serde_json::from_str(&response.ok_or_else(|| {
+                journal_error("unconfirmed request requires manual reconciliation")
+            })?)
+            .map_err(journal_error);
+        }
+        *self.pending.lock().unwrap() = Some((run, round, digest));
+        let response = self.client.complete_messages(messages);
+        match &response {
+            Ok(value) => {
+                let json = serde_json::to_string(value).map_err(journal_error)?;
+                db.write_tx(|tx|tx.execute("UPDATE mining_requests SET response_json=? WHERE task_id=? AND run_id=? AND round_no=?",params![json,id,run,round])).map_err(journal_error)?;
+            }
+            Err(_) if self.control.stop.load(Ordering::Acquire) => {}
+            Err(_) => {
+                db.write_tx(|tx| {
+                    tx.execute(
+                        "DELETE FROM mining_requests WHERE task_id=? AND run_id=? AND round_no=?",
+                        [id, run, round],
+                    )
+                })
+                .map_err(journal_error)?;
+            }
+        }
+        response
+    }
+}
+
+type PendingRequest = Arc<Mutex<Option<(i64, i64, String)>>>;
+fn guard(
+    ctx: TaskContext,
+    provider: String,
+    control: Arc<Control>,
+    pending: PendingRequest,
+) -> qsuite_llm_client::client::RequestGuard {
+    Box::new(move || {
+        let mut cancel = control.cancel.subscribe();
+        ctx.set_wait_reason(Some("等待模型请求额度"))
+            .map_err(journal_error)?;
+        let acquired = tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                _=cancel.wait_for(|stop|*stop)=>Err(ClientError::Http("cancelled".into())),
+                p=ctx.acquire_llm_permit(&provider)=>p.map_err(journal_error),
+            }
+        });
+        ctx.set_wait_reason(None).map_err(journal_error)?;
+        let permit = acquired?;
+        if let Some((run, round, digest)) = pending.lock().unwrap().take() {
+            ctx.manager
+                .db_pool()
+                .write_tx(|tx| {
+                    tx.execute(
+                "INSERT INTO mining_requests(task_id,run_id,round_no,digest) VALUES(?,?,?,?)",
+                params![ctx.task.task_id, run, round, digest],
+            )
+                })
+                .map_err(journal_error)?;
+        }
+        Ok(Box::new(permit))
+    })
 }

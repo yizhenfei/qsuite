@@ -161,7 +161,7 @@ impl FactorStore {
     pub fn update_mining_run(&self, input: UpdateMiningRunInput) -> Result<MiningRunRecord> {
         let target = format!("mining run #{}", input.run_id);
         self.require_database(&target)?;
-        self.with_rw(|conn| {
+        self.write_tx(|conn| {
             conn.query_row(
                 "UPDATE mining_runs SET status=?1, rounds_completed=?2, total_generated=?3,
                  total_accepted=?4, prompt_tokens=?5, completion_tokens=?6, updated_at=?7 WHERE id=?8 RETURNING *",
@@ -176,7 +176,7 @@ impl FactorStore {
         input: CreateMiningAttemptInput<'_>,
     ) -> Result<MiningAttemptRecord> {
         self.require_database(&format!("mining run #{}", input.run_id))?;
-        self.with_rw(|conn| {
+        self.write_tx(|conn| {
             Ok(conn.query_row(
                 "INSERT INTO mining_attempts (run_id,round_no,candidate_index,factor_id,expr_hash,hypothesis,
                  raw_expr_toml,repair_count,outcome,diagnostic_json,created_at,canonical_hash)
@@ -207,7 +207,7 @@ impl FactorStore {
         input: CreateMiningMessageInput<'_>,
     ) -> Result<MiningMessageRecord> {
         self.require_database(&format!("mining run #{}", input.run_id))?;
-        self.with_rw(|conn| {
+        self.write_tx(|conn| {
             Ok(conn.query_row(
                 "INSERT INTO mining_messages (run_id,round_no,seq,role,content,reasoning_content,
              parse_error,prompt_tokens,cached_tokens,completion_tokens,llm_ms,created_at)

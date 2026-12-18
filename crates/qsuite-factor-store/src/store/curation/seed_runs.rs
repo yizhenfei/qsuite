@@ -42,21 +42,6 @@ pub(super) fn seed_run_by_id(db: &Connection, id: i64) -> Result<StudySeedRunRec
     )
 }
 
-fn require_available(db: &Connection, study_id: i64, except: Option<i64>) -> Result<()> {
-    if db
-        .prepare(
-            "SELECT 1 FROM study_seed_runs WHERE study_id=? AND task_id IS NOT ?
-         AND status IN ('queued','running')",
-        )?
-        .exists(params![study_id, except])?
-    {
-        return Err(FactorStoreError::Conflict(
-            "study seed already in progress".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn close_curation(db: &Connection, id: i64) -> Result<()> {
     db.execute(
         "UPDATE factor_curation_runs SET status='failed',error_message='seed interrupted',
@@ -67,17 +52,10 @@ fn close_curation(db: &Connection, id: i64) -> Result<()> {
 }
 
 pub(in crate::store) fn cancel_study_seeds(db: &Connection, study_id: i64) -> Result<usize> {
-    let id = db
-        .query_row(
-            "SELECT task_id FROM study_seed_runs WHERE study_id=? AND status IN ('queued','running')",
-            [study_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match id {
-        Some(id) => cancel_run(db, id),
-        None => Ok(0),
-    }
+    let ids=db.prepare("SELECT task_id FROM study_seed_runs WHERE study_id=? AND status IN ('queued','running')")?
+        .query_map([study_id],|r|r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+    ids.into_iter()
+        .try_fold(0, |count, id| Ok(count + cancel_run(db, id)?))
 }
 
 fn cancel_run(db: &Connection, id: i64) -> Result<usize> {
@@ -128,7 +106,6 @@ impl FactorStore {
             {
                 return Err(invalid("invalid seed thresholds"));
             }
-            require_available(db, id, None)?;
             use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
             let task_id = TaskStore::create_task_in(
                 db,
@@ -279,7 +256,6 @@ impl FactorStore {
                     "mining segment changed".into(),
                 ));
             }
-            require_available(db, run.study_id, Some(run_id))?;
             db.execute(
                 "UPDATE study_seed_runs SET status='queued',phase='queued',consecutive_failures=0,
                 error_message=NULL,finished_at=NULL,updated_at=? WHERE task_id=?",
