@@ -17,13 +17,16 @@ const filters: [string, (row: Feature) => boolean][] = [
   ['低跨折稳定 (<50%折)', (r) => (stability(r) ?? 1) < 0.5],
 ];
 
-function ImportanceTable({ study, notify, spec, modelId, modelSelector, ir, canCombine, onCreate, inspect }: Pick<CombineViewProps, 'study' | 'notify' | 'canCombine' | 'onCreate'> & {
-  spec: LgbmFactorSpec; modelId: number; modelSelector: ReactNode; ir: Map<number, number | null | undefined>; inspect: (id: number) => void;
+function ImportanceTable({ study, notify, spec, modelId, modelSelector, metrics, canCombine, onCreate, inspect }: Pick<CombineViewProps, 'study' | 'notify' | 'canCombine' | 'onCreate'> & {
+  spec: LgbmFactorSpec; modelId: number; modelSelector: ReactNode;
+  metrics: Map<number, { ir: number | null | undefined; turnover: number | null | undefined }>;
+  inspect: (id: number) => void;
 }) {
   const snapshot = new Map(spec.input_factors.map((f) => [f.expr_hash, f.id]));
   const rows = spec.feature_importance.map((r) => {
     const id = r.factor_id ?? snapshot.get(r.expr_hash);
-    return { ...r, id, ir: id == null ? null : ir.get(id) };
+    const info = id == null ? undefined : metrics.get(id);
+    return { ...r, id, ir: info?.ir ?? null, turnover: info?.turnover ?? null };
   });
   const maxGain = Math.max(0.0001, ...rows.map((r) => r.gain_share));
   const allInputIds = rows.flatMap((r) => r.id ?? []);
@@ -38,6 +41,7 @@ function ImportanceTable({ study, notify, spec, modelId, modelSelector, ir, canC
   const score = (r: typeof rows[number]) => {
     if (sort === 'stability') return stability(r) ?? -1;
     if (sort === 'ir') return r.ir ?? -Infinity;
+    if (sort === 'turnover') return r.turnover ?? -Infinity;
     return sort === 'split_share' ? r.split_share : r.gain_share;
   };
   const visible = rows.filter((r) => filters[filter][1](r)
@@ -98,6 +102,8 @@ function ImportanceTable({ study, notify, spec, modelId, modelSelector, ir, canC
       {canCombine && <div className="toolbar-actions">
         <button className="button" onClick={() => select(new Set(rows.flatMap((r) =>
           r.id != null && selectedIds.has(r.id) && r.gain_share >= 0.005 ? [r.id] : [])))}>一键剔除尾部 (&lt;0.5%)</button>
+        <button className="button" onClick={() => select(new Set(rows.flatMap((r) =>
+          r.id != null && selectedIds.has(r.id) && (stability(r) ?? 1) >= 0.5 ? [r.id] : [])))}>一键剔除低稳定 (&lt;50%折)</button>
         <button className="button" onClick={() => select(new Set(allInputIds))}>重置全选</button>
       </div>}
     </div>
@@ -107,12 +113,14 @@ function ImportanceTable({ study, notify, spec, modelId, modelSelector, ir, canC
       <select aria-label="特征排序" value={sort} onChange={(e) => { setSort(e.target.value); setPage(0); }}>
         <option value="gain_share">按 Gain 贡献占比降序</option><option value="split_share">按 Split 分裂次数占比降序</option>
         <option value="stability">按跨折有效率降序</option><option value="ir">按单因子 IR 降序</option>
+        <option value="turnover">按双边换手降序</option>
       </select>
     </div>
     <div className="surface table-scroll">
       <table className="data-table factor-table compact">
         <thead><tr>{canCombine && <th />}<th>ID</th><th>入模公式因子</th><th>跨折平均 Gain 占比</th>
-          <th className="numeric">Split 占比</th><th className="numeric">跨折有效折数</th><th className="numeric">单因子 IR</th></tr></thead>
+          <th className="numeric">Split 占比</th><th className="numeric">跨折有效折数</th><th className="numeric">单因子 IR</th>
+          <th className="numeric">双边换手</th></tr></thead>
         <tbody>{visible.slice(page * 20, page * 20 + 20).map((r) => {
           const id = r.id;
           return <tr key={r.expr_hash}>
@@ -126,6 +134,7 @@ function ImportanceTable({ study, notify, spec, modelId, modelSelector, ir, canC
             <td className="numeric mono">{percent(r.split_share)}</td>
             <td className="numeric mono">{stability(r) == null ? '—' : `${r.active_folds} / ${r.total_folds} 折`}</td>
             <td className="numeric mono">{metric(r.ir)}</td>
+            <td className="numeric mono">{percent(r.turnover)}</td>
           </tr>;
         })}</tbody>
       </table>
@@ -139,7 +148,9 @@ export default function CombineImportanceView({ study, targetModelId, notify, on
   CombineViewProps & { targetModelId?: number }) {
   const models = useQuery(useCallback((signal: AbortSignal) => loadFactors(study.id, 'lgbm', signal), [study.id]));
   const formulas = useQuery(useCallback(async (signal: AbortSignal) =>
-    new Map((await loadFactors(study.id, 'expr', signal)).map((r) => [r.factor.id, r.eval?.ir])), [study.id]));
+    new Map((await loadFactors(study.id, 'expr', signal)).map((r) => [
+      r.factor.id, { ir: r.eval?.ir, turnover: r.eval?.two_sided_turnover },
+    ])), [study.id]));
   const [choice, setChoice] = useState(targetModelId);
   const [opened, setOpened] = useState<number>();
   const list = models.data ?? [];
@@ -159,7 +170,7 @@ export default function CombineImportanceView({ study, targetModelId, notify, on
     <ErrorText message={detail.error} retry={detail.retry} />
     {models.loading ? <Empty>正在加载模型…</Empty> : !list.length ? <section className="surface"><Empty>暂无组合模型，请先在「合成任务」提交训练</Empty></section>
       : modelId != null && (spec ? <ImportanceTable study={study} notify={notify} key={modelId} spec={spec} modelId={modelId} modelSelector={selector}
-          inspect={setOpened} ir={formulas.data ?? new Map()} {...props} />
+          inspect={setOpened} metrics={formulas.data ?? new Map()} {...props} />
         : <section className="surface"><Empty>{detail.loading ? '正在加载特征…' : '暂无特征重要性数据'}</Empty></section>)}
     {opened != null && <FactorDrawer studyId={study.id} canEditStatus={false} id={opened} notify={notify}
       onNavigate={setOpened} onClose={() => setOpened(undefined)} onUpdated={() => { formulas.retry(); models.retry(); onMutated(); }} />}

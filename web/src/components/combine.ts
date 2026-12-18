@@ -1,5 +1,5 @@
 import { api } from '../api/client';
-import type { FactorSetFilterSpec, StudyFactorSetRecord, CombineConfig, FactorListItem, StudyRecord } from '../api/types';
+import type { FactorSetFilterSpec, FactorSetItemSummary, StudyFactorSetRecord, CombineConfig, FactorListItem, StudyRecord } from '../api/types';
 import type { Notify } from './ui';
 
 export const targets = { cs_rank: '截面收益排名', excess_return: '截面超额收益' };
@@ -83,4 +83,22 @@ export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
   if (s.include_ids?.length) tags.push(`指定纳入 ${s.include_ids.length} 项`);
   if (s.exclude_ids?.length) tags.push(`手动排除 ${s.exclude_ids.length} 项`);
   return tags;
+}
+
+export function summarizeCycleMix(items: Pick<FactorSetItemSummary, 'rank_autocorr_1d' | 'two_sided_turnover'>[]): string {
+  let fast = 0;
+  let mid = 0;
+  let slow = 0;
+  for (const item of items) {
+    if (item.rank_autocorr_1d != null) {
+      if (item.rank_autocorr_1d >= 0.7) slow++;
+      else if (item.rank_autocorr_1d <= 0.5) fast++;
+      else mid++;
+    } else if (item.two_sided_turnover != null) {
+      if (item.two_sided_turnover <= 0.4) slow++;
+      else if (item.two_sided_turnover >= 0.8) fast++;
+      else mid++;
+    }
+  }
+  return fast + mid + slow ? `快 ${fast} / 中 ${mid} / 慢 ${slow}` : '—';
 }

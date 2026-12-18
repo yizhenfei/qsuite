@@ -134,7 +134,13 @@ export default function CombineModelsView({ study, canCombine, onCreate, onMutat
         if (!lgbm_spec) return;
         setSelected(undefined);
         const ids = lgbm_spec.input_factors.flatMap((input) => input.id ?? []);
-        onCreate({ baseFactorId: factor.id, initialFeatureIds: ids, baseFactorFeatureIds: ids, initialConfig: lgbm_spec.combine_config });
+        onCreate({
+          factorSetId: lgbm_spec.factor_set_id,
+          baseFactorId: factor.id,
+          initialFeatureIds: ids,
+          baseFactorFeatureIds: ids,
+          initialConfig: lgbm_spec.combine_config,
+        });
       } : undefined} />}
   </section>;
 }

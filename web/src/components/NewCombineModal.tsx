@@ -124,7 +124,8 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const setsQuery = useQuery(useCallback((signal: AbortSignal) => api.studyFactorSets(study.id, signal), [study.id]));
   const sets = setsQuery.data ?? [];
   const [manualMode, setMode] = useState<'set' | 'all' | 'subset'>();
-  const mode = manualMode ?? (draft.factorSetId != null ? 'set' : draft.initialFeatureIds ? 'subset' : sets.length ? 'set' : 'all');
+  const hasDraftSet = draft.factorSetId != null && (!setsQuery.data || sets.some(s => s.id === draft.factorSetId));
+  const mode = manualMode ?? (hasDraftSet ? 'set' : draft.initialFeatureIds ? 'subset' : sets.length ? 'set' : 'all');
   const [choice, setChoice] = useState(draft.factorSetId);
   const chosenSetId = choice ?? sets[0]?.id;
   const chosenSet = sets.find(s => s.id === chosenSetId);
@@ -139,7 +140,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const allIds = accepted.map(({ factor }) => factor.id);
   const selectedIds = new Set(allIds.filter((id) => selection.has(id)));
   const activeCount = mode === 'set' ? chosenSet?.factor_count ?? 0 : subset ? selectedIds.size : accepted.length;
-  const waiting = !manualMode && draft.factorSetId == null && !draft.initialFeatureIds && setsQuery.loading;
+  const waiting = !manualMode && (draft.factorSetId != null || !draft.initialFeatureIds) && setsQuery.loading;
   const base = draft.baseFactorFeatureIds && new Set(draft.baseFactorFeatureIds);
   const filtered = accepted.filter(({ factor }) =>
     `#${factor.id} ${factor.name} ${factor.description ?? ''}`.toLowerCase().includes(search.trim().toLowerCase()))

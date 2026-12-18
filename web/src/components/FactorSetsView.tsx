@@ -4,7 +4,7 @@ import { api } from '../api/client';
 import type { FactorSetFilterSpec, StudyRecord } from '../api/types';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
-import { formatFactorSetLineage, formatFactorSetRules } from './combine';
+import { formatFactorSetLineage, formatFactorSetRules, summarizeCycleMix } from './combine';
 import FactorDrawer, { metric, percent } from './FactorDrawer';
 import NewFactorSetModal from './NewFactorSetModal';
 import { MemberTable, SetTable } from './FactorSetTables';
@@ -133,11 +133,14 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
             <button type="submit" className={action === 'edit' ? 'button primary' : 'button danger'} disabled={busy}>{action === 'edit' ? '保存' : '确认删除'}</button>
           </div>
         </form> : detail.description && <p className="factor-description muted">{detail.description}</p>}
-        <dl className="factor-grid">{[
-          ['来源谱系', formatFactorSetLineage(detail)], ['包含因子', `${detail.factor_count} 项`],
-          ['均值 IR / Fitness', metric(detail.mean_ir) + ' / ' + metric(detail.mean_fitness)],
-          ['均值双边换手 / 自相关', percent(detail.mean_turnover) + ' / ' + metric(detail.mean_autocorr)],
-        ].map(([label, value]) => <div className="surface factor-card" key={label}><dt className="muted">{label}</dt><dd>{value}</dd></div>)}</dl>
+        <dl className="factor-grid">
+          <div className="surface factor-card"><dt className="muted">来源谱系</dt><dd>{formatFactorSetLineage(detail)}</dd></div>
+          <div className="surface factor-card"><dt className="muted">包含因子</dt><dd>{detail.factor_count} 项</dd></div>
+          <div className="surface factor-card"><dt className="muted">均值 IR / Fitness</dt><dd>{metric(detail.mean_ir)} / {metric(detail.mean_fitness)}</dd></div>
+          <div className="surface factor-card"><dt className="muted">均值双边换手 / 自相关</dt>
+            <dd>{percent(detail.mean_turnover)} / {metric(detail.mean_autocorr)}</dd>
+            <dd className="muted mono">{summarizeCycleMix(detail.items)}</dd></div>
+        </dl>
         {!!rules.length && <section className="surface factor-card"><h3>筛选与正交规则</h3>
           <div className="toolbar-actions">{rules.map(rule => <span key={rule}>{rule}</span>)}</div></section>}
         <MemberTable items={detail.items} onOpen={setFactor} />

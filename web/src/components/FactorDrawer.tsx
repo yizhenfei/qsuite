@@ -346,7 +346,22 @@ function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate:
         </ul>
       </section>
       <section className="surface">
-        <div className="panel-heading bordered"><h3 className="strong">逐折训练记录</h3></div>
+        <div className="panel-heading bordered">
+          <h3 className="strong">逐折训练记录</h3>
+          {spec.folds.length > 0 && (() => {
+            const iters = spec.folds.map((f) => f.best_iteration).sort((a, b) => a - b);
+            const mid = Math.floor(iters.length / 2);
+            const median = iters.length % 2 ? iters[mid] : Math.round((iters[mid - 1] + iters[mid]) / 2);
+            const maxRound = spec.combine_config.lgbm.num_boost_round;
+            const earlyCount = iters.filter((n) => n <= 5).length;
+            const cappedCount = iters.filter((n) => n >= maxRound).length;
+            return <div className="toolbar-actions mono muted">
+              <span>早停中位 {median} 轮 ({iters[0]}~{iters[iters.length - 1]})</span>
+              {earlyCount > 0 && <span className="amber">极早停(≤5轮) {earlyCount} 折</span>}
+              {cappedCount > 0 && <span className="amber">触顶({maxRound}轮) {cappedCount} 折</span>}
+            </div>;
+          })()}
+        </div>
         {spec.folds.length ? <div className="table-scroll">
           <table className="data-table compact" aria-label="逐折训练记录">
             <thead><tr>

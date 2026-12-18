@@ -4,7 +4,7 @@ import { api } from '../api/client';
 import type { FactorSetFilterSpec as Spec, FactorSetItemSummary, StudyFactorSetDetail, StudyFactorSetRecord, StudyRecord } from '../api/types';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { metric, percent } from './FactorDrawer';
-import { priorities, toggleId } from './combine';
+import { priorities, summarizeCycleMix, toggleId } from './combine';
 import { MemberTable, SetTable } from './FactorSetTables';
 
 const presets: [string, Spec][] = [
@@ -148,6 +148,8 @@ export default function NewFactorSetModal({ study, sets, acceptedExprCount, init
             <div><dt className="muted">最终入选</dt><dd><strong className="green mono">{count} 项</strong></dd></div>
             <div><dt className="muted">入选均值 IR / 换手</dt>
               <dd>{metric(mean(selectedItems, 'ir'))} / {percent(mean(selectedItems, 'two_sided_turnover'))}</dd></div>
+            <div><dt className="muted">周期分布（快/中/慢）</dt>
+              <dd className="mono">{summarizeCycleMix(selectedItems)}</dd></div>
           </dl>
           <MemberTable items={preview.items} excluded={excluded} onToggle={id => setExcluded(toggleId(excluded, id))} />
         </>}
