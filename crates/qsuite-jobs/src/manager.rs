@@ -99,6 +99,7 @@ pub struct SiteSettingsValues {
     pub max_active_tasks: u32,
     pub local_enabled: bool,
     pub max_concurrent_jobs: usize,
+    pub configured_max_concurrent_jobs: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
 }
@@ -114,6 +115,7 @@ pub struct SiteSettings {
     pub max_active_tasks: u32,
     pub local_enabled: bool,
     pub max_concurrent_jobs: usize,
+    pub configured_max_concurrent_jobs: usize,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
     pub defaults: SiteSettingsValues,
@@ -138,15 +140,21 @@ pub struct UpdateSiteSettingsInput {
 
 impl SiteSettingsValues {
     fn resolve(cfg: &JobsConfig, saved: &crate::store::SiteSettingsOverride) -> Self {
-        let limit = saved.max_concurrent_jobs.unwrap_or(cfg.max_concurrent_jobs);
+        let configured = saved
+            .max_concurrent_jobs
+            .filter(|&n| n > 0)
+            .or_else(|| (cfg.max_concurrent_jobs > 0).then_some(cfg.max_concurrent_jobs))
+            .unwrap_or(1);
         let enabled = saved
             .local_enabled
-            .unwrap_or(cfg.worker.local_enabled && limit > 0);
+            .or_else(|| saved.max_concurrent_jobs.map(|limit| limit > 0))
+            .unwrap_or(cfg.worker.local_enabled && cfg.max_concurrent_jobs > 0);
         Self {
             state_version: saved.state_version.max(1),
             max_active_tasks: saved.max_active_tasks.unwrap_or(32),
             local_enabled: enabled,
-            max_concurrent_jobs: if enabled { limit.max(1) } else { 0 },
+            max_concurrent_jobs: if enabled { configured } else { 0 },
+            configured_max_concurrent_jobs: configured,
             compute_threads: saved.compute_threads.or(cfg.worker.compute_threads),
             memory_limit_mb: saved.memory_limit_mb.or(cfg.worker.memory_limit_mb),
             field_cache_mb: saved.field_cache_mb.or(cfg.worker.field_cache_mb),
@@ -213,6 +221,7 @@ impl SiteSettingsValues {
             dedup_panel_cache_mb: self.dedup_panel_cache_mb,
             idle_timeout_secs: self.idle_timeout_secs,
             max_concurrent_jobs: self.max_concurrent_jobs,
+            configured_max_concurrent_jobs: self.configured_max_concurrent_jobs,
             usd_to_cny: self.usd_to_cny,
             defaults: Self::resolve(cfg, &Default::default()),
         }
@@ -747,6 +756,11 @@ impl JobManager {
                 "max_concurrent_jobs must be between 0 and 64".into(),
             ));
         }
+        if input.local_enabled == Some(true) && input.max_concurrent_jobs == Some(0) {
+            return Err(JobsError::Invalid(
+                "max_concurrent_jobs must be between 1 and 64 when local_enabled is true".into(),
+            ));
+        }
         if let Some(rate) = input.usd_to_cny
             && rate <= Decimal::ZERO
         {
@@ -762,11 +776,18 @@ impl JobManager {
         let mut saved = self.store().get_site_settings()?;
         saved.state_version = runtime.state_version + 1;
         saved.max_active_tasks = input.max_active_tasks.or(saved.max_active_tasks);
-        saved.max_concurrent_jobs = input.max_concurrent_jobs.or(saved.max_concurrent_jobs);
-        saved.local_enabled = input
-            .local_enabled
-            .or_else(|| input.max_concurrent_jobs.map(|n| n > 0))
-            .or(saved.local_enabled);
+        match input.max_concurrent_jobs {
+            Some(0) => {
+                saved.local_enabled = Some(false);
+            }
+            Some(limit) => {
+                saved.max_concurrent_jobs = Some(limit);
+                saved.local_enabled = input.local_enabled.or(Some(true));
+            }
+            None => {
+                saved.local_enabled = input.local_enabled.or(saved.local_enabled);
+            }
+        }
         saved.compute_threads = input.compute_threads.or(saved.compute_threads);
         saved.memory_limit_mb = input.memory_limit_mb.or(saved.memory_limit_mb);
         saved.field_cache_mb = input.field_cache_mb.or(saved.field_cache_mb);

@@ -40,6 +40,7 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
     setValues(Object.fromEntries(resources.map(([key]) => [key, String(data[key] ?? '')])));
   }
   const [maxConcurrent, setMaxConcurrent] = useState('');
+  const [lastPositiveLimit, setLastPositiveLimit] = useState('1');
   const [usdToCny, setUsdToCny] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -48,6 +49,7 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
     if (!query.data) return;
     fill(query.data);
     setMaxConcurrent(String(query.data.max_concurrent_jobs));
+    setLastPositiveLimit(String(query.data.configured_max_concurrent_jobs || 1));
     setUsdToCny(query.data.usd_to_cny);
   }, [query.data]);
 
@@ -66,6 +68,9 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
     const limit = Number(maxConcurrent.trim());
     if (!/^\d+$/.test(maxConcurrent.trim()) || !Number.isSafeInteger(limit) || limit < 0 || limit > 64) {
       return setError('本机挖掘并发上限须为 0–64 之间的整数');
+    }
+    if (local && limit === 0) {
+      return setError('启用本机计算时，挖掘并发上限须为 1–64 之间的整数');
     }
     if (values.memory_limit_mb && Number(values.field_cache_mb) + Number(values.dedup_panel_cache_mb) > Number(values.memory_limit_mb)) {
       return setError('字段缓存和去重面板缓存之和不能超过内存上限');
@@ -100,8 +105,37 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
     fill(query.data.defaults);
     setValues(current => Object.fromEntries(resources.map(([key]) => [key, current[key] || String(query.data?.[key] ?? '')])));
     setMaxConcurrent(String(query.data.defaults.max_concurrent_jobs));
+    setLastPositiveLimit(String(query.data.defaults.configured_max_concurrent_jobs || 1));
     setUsdToCny(query.data.defaults.usd_to_cny);
     setError(undefined);
+  }
+
+  function handleLocalToggle(checked: boolean) {
+    setLocal(checked);
+    const trimmed = maxConcurrent.trim();
+    const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+    if (!checked) {
+      if (Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 64) {
+        setLastPositiveLimit(String(parsed));
+      }
+      setMaxConcurrent('0');
+    } else if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      setMaxConcurrent(lastPositiveLimit || String(query.data?.configured_max_concurrent_jobs || 1));
+    }
+  }
+
+  function handleMaxConcurrentChange(raw: string) {
+    setMaxConcurrent(raw);
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return;
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 64) return;
+    if (parsed === 0) {
+      setLocal(false);
+    } else {
+      setLastPositiveLimit(String(parsed));
+      setLocal(true);
+    }
   }
 
   const storage = status?.storage;
@@ -117,7 +151,7 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
             <span className="muted">保存后实时生效，无需重启服务</span>
           </div>
 
-          <label><input type="checkbox" checked={local} disabled={busy} onChange={e => setLocal(e.target.checked)} /> 启用本机计算</label>
+          <label><input type="checkbox" checked={local} disabled={busy} onChange={e => handleLocalToggle(e.target.checked)} /> 启用本机计算</label>
           <div className="field-grid two">
             {resources.map(([key,title]) => <label key={key}>{title}
               <input type="number" min={key === 'memory_limit_mb' ? 512 : ['compute_threads','max_active_tasks'].includes(key) ? 1 : 0} max={key === 'max_active_tasks' ? 4294967295 : Number.MAX_SAFE_INTEGER}
@@ -127,7 +161,7 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
             <label>本机挖掘并发上限
               <input className="mono" type="number" min={0} max={64} step={1} required
                 disabled={query.loading || busy} value={maxConcurrent}
-                onChange={(event) => setMaxConcurrent(event.target.value)} />
+                onChange={(event) => handleMaxConcurrentChange(event.target.value)} />
               <span className="settings-hint muted">
                 默认 {query.data?.defaults.max_concurrent_jobs ?? '—'}
               </span>

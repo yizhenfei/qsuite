@@ -689,9 +689,11 @@ export interface SiteResources {
 }
 export interface SiteSettings extends SiteResources {
   max_concurrent_jobs: number;
+  configured_max_concurrent_jobs: number;
   usd_to_cny: Decimal;
   defaults: SiteResources & {
     max_concurrent_jobs: number;
+    configured_max_concurrent_jobs: number;
     usd_to_cny: Decimal;
   };
 }

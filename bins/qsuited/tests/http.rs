@@ -1756,11 +1756,53 @@ async fn site_settings_allow_control_plane_only() {
         &router,
         Method::PUT,
         uri,
+        Some(json!({"local_enabled":true,"max_concurrent_jobs":5})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 5);
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"local_enabled":true,"max_concurrent_jobs":0})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 5);
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"local_enabled":false,"max_concurrent_jobs":0})),
+        StatusCode::OK,
+    )
+    .await;
+    let disabled = get(&router, uri).await;
+    assert_eq!(disabled["local_enabled"], false);
+    assert_eq!(disabled["max_concurrent_jobs"], 0);
+    assert_eq!(disabled["configured_max_concurrent_jobs"], 5);
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"local_enabled":true})),
+        StatusCode::OK,
+    )
+    .await;
+    let restored = get(&router, uri).await;
+    assert_eq!(restored["local_enabled"], true);
+    assert_eq!(restored["max_concurrent_jobs"], 5);
+    api(
+        &router,
+        Method::PUT,
+        uri,
         Some(json!({"max_concurrent_jobs":0})),
         StatusCode::OK,
     )
     .await;
     assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+    assert_eq!(get(&router, uri).await["configured_max_concurrent_jobs"], 5);
     let status = get(&router, "/api/status").await;
     assert_eq!(status["local_max_concurrent_jobs"], 0);
     assert_eq!(status["cluster_max_concurrent_jobs"], 0);
