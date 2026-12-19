@@ -641,6 +641,30 @@ exit 1"#,
                 .complete("", ""),
             Err(LlmError::Config(_))
         ));
+
+        // Simulate user-mode binfmt emulation (e.g. OrbStack Linux amd64) where spawning a
+        // missing target/interpreter exits with code 127 and empty stdout/stderr.
+        let (_dir, emulated_127) = mock("exit 127");
+        assert_eq!(
+            probe_codex_login_status(&emulated_127.endpoint)
+                .detail
+                .as_deref(),
+            Some("未安装 CLI")
+        );
+        assert!(matches!(
+            CodexCliClient::from_config(emulated_127)
+                .unwrap()
+                .with_log(|_| panic!("unexpected retry on exit 127"))
+                .complete("", ""),
+            Err(LlmError::Config(_))
+        ));
+
+        assert_eq!(
+            probe_codex_login_status("qsuite-nonexistent-codex-cli-xyz")
+                .detail
+                .as_deref(),
+            Some("未安装 CLI")
+        );
     }
 
     #[test]

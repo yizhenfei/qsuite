@@ -27,6 +27,64 @@ pub const MINING_CANDIDATES_JSON_SCHEMA: &str = r#"{
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(25);
 
+fn is_executable_file(path: &Path) -> io::Result<()> {
+    let meta = path.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "codex CLI path is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "codex CLI binary is not executable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_binary_exists(binary: &Path) -> io::Result<()> {
+    if binary.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "codex CLI binary not found",
+        ));
+    }
+    if binary.components().count() > 1
+        || binary
+            .to_string_lossy()
+            .contains(['/', std::path::MAIN_SEPARATOR])
+    {
+        return is_executable_file(binary);
+    }
+    let dirs: Vec<_> = match env::var_os("PATH") {
+        Some(paths) => env::split_paths(&paths).collect(),
+        None => ["/usr/bin", "/bin"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    };
+    let mut denied = None;
+    for dir in dirs {
+        match is_executable_file(&dir.join(binary)) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = Some(e),
+            Err(_) => {}
+        }
+    }
+    Err(denied.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} not found in PATH", binary.display()),
+        )
+    }))
+}
+
 pub fn resolve_codex_binary(endpoint: &str) -> PathBuf {
     let name = match endpoint.trim() {
         "" => "codex",
@@ -42,18 +100,10 @@ pub fn resolve_codex_binary(endpoint: &str) -> PathBuf {
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
         dirs.extend([home.join(".local/bin"), home.join(".npm-global/bin")]);
     }
-    dirs.extend(["/data/app/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    dirs.extend(["/data/app/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
     for dir in dirs {
         let path = dir.join(name);
-        let Ok(meta) = path.metadata() else { continue };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 == 0 {
-                continue;
-            }
-        }
-        if meta.is_file() {
+        if is_executable_file(&path).is_ok() {
             return path;
         }
     }
@@ -109,6 +159,7 @@ fn capture(
     timeout: Duration,
     cancelled: Option<&AtomicBool>,
 ) -> io::Result<Output> {
+    ensure_binary_exists(Path::new(command.get_program()))?;
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -142,6 +193,12 @@ fn capture(
         {
             return Err(e);
         }
+    }
+    if status.code() == Some(127) && stdout.trim().is_empty() && stderr.trim().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "codex CLI exited with status 127 (command not found)",
+        ));
     }
     Ok(Output {
         status,
