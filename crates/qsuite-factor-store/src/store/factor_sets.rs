@@ -347,15 +347,27 @@ fn populate_positive_year_ratios(
     Ok(())
 }
 
+fn study_fingerprint_bounds(study: &StudyRecord) -> (&str, Option<&str>) {
+    let min_start = study
+        .segments
+        .first()
+        .map_or("", |seg| seg.start_date.as_str());
+    let max_end = study
+        .current_segment()
+        .and_then(|seg| seg.end_date.as_deref());
+    (min_start, max_end)
+}
+
 fn populate_has_fingerprint(
     db: &Connection,
-    universe: &str,
+    study: &StudyRecord,
     items: &mut [FactorSetItemSummary],
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
+    let (min_start, max_end) = study_fingerprint_bounds(study);
     let ids: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
     let mut present: HashSet<i64> = HashSet::with_capacity(ids.len());
     for chunk in ids.chunks(SQL_BATCH_SIZE) {
@@ -363,11 +375,20 @@ fn populate_has_fingerprint(
         let placeholders = vec!["?"; chunk.len()].join(",");
         let mut stmt = db.prepare_cached(&format!(
             "SELECT DISTINCT factor_id FROM factor_fingerprints
-             WHERE universe = ?1 AND factor_id IN ({placeholders})"
+             WHERE universe = ?1
+               AND neutralize = ?2
+               AND start_date >= ?3
+               AND (?4 IS NULL OR end_date <= ?4)
+               AND sample_days > 0
+               AND security_count > 0
+               AND factor_id IN ({placeholders})"
         ))?;
-        stmt.raw_bind_parameter(1, universe)?;
+        stmt.raw_bind_parameter(1, &study.universe)?;
+        stmt.raw_bind_parameter(2, &study.neutralize)?;
+        stmt.raw_bind_parameter(3, min_start)?;
+        stmt.raw_bind_parameter(4, max_end)?;
         for (idx, fid) in chunk.iter().enumerate() {
-            stmt.raw_bind_parameter(idx + 2, fid)?;
+            stmt.raw_bind_parameter(idx + 5, fid)?;
         }
         let mut rows = stmt.raw_query();
         while let Some(r) = rows.next()? {
@@ -545,25 +566,39 @@ impl Signal {
 
 fn dominant_fingerprint_group(
     db: &Connection,
-    universe: &str,
+    study: &StudyRecord,
     ids: &[i64],
     stop: Option<&AtomicBool>,
 ) -> Result<Option<(String, usize, usize)>> {
-    let mut groups: HashMap<(String, usize, usize), (usize, String)> = HashMap::new();
+    let (min_start, max_end) = study_fingerprint_bounds(study);
+    let preferred_seq = [PhaseKind::FactorMining, PhaseKind::FactorCombine]
+        .into_iter()
+        .filter_map(|k| study.phase_segment_seq(k))
+        .filter(|&seq| seq <= study.current_segment_seq)
+        .max()
+        .unwrap_or(study.current_segment_seq);
+    let preferred_seg = study.segment(preferred_seq);
+    let mut groups: HashMap<(String, usize, usize), (bool, usize, String)> = HashMap::new();
     for chunk in ids.chunks(SQL_BATCH_SIZE) {
         check_stop(stop)?;
         let placeholders = vec!["?"; chunk.len()].join(",");
         let mut stmt = db.prepare_cached(&format!(
-            "SELECT fp_config_hash, sample_days, security_count, data_latest_date
+            "SELECT fp_config_hash, sample_days, security_count, data_latest_date, start_date, end_date
              FROM factor_fingerprints
              WHERE universe = ?1
+               AND neutralize = ?2
+               AND start_date >= ?3
+               AND (?4 IS NULL OR end_date <= ?4)
                AND sample_days > 0
                AND security_count > 0
                AND factor_id IN ({placeholders})"
         ))?;
-        stmt.raw_bind_parameter(1, universe)?;
+        stmt.raw_bind_parameter(1, &study.universe)?;
+        stmt.raw_bind_parameter(2, &study.neutralize)?;
+        stmt.raw_bind_parameter(3, min_start)?;
+        stmt.raw_bind_parameter(4, max_end)?;
         for (idx, fid) in chunk.iter().enumerate() {
-            stmt.raw_bind_parameter(idx + 2, fid)?;
+            stmt.raw_bind_parameter(idx + 5, fid)?;
         }
         let mut rows = stmt.raw_query();
         while let Some(r) = rows.next()? {
@@ -573,17 +608,28 @@ fn dominant_fingerprint_group(
                 r.get::<_, usize>(2)?,
             );
             let date: String = r.get(3)?;
-            let entry = groups.entry(key).or_insert((0, String::new()));
-            entry.0 += 1;
-            if date > entry.1 {
-                entry.1 = date;
+            let start_date: String = r.get(4)?;
+            let end_date: String = r.get(5)?;
+            let exact_seg = preferred_seg.is_some_and(|seg| {
+                seg.start_date == start_date
+                    && seg
+                        .end_date
+                        .as_deref()
+                        .is_none_or(|seg_end| seg_end == end_date)
+            });
+            let entry = groups.entry(key).or_insert((false, 0, String::new()));
+            entry.0 |= exact_seg;
+            entry.1 += 1;
+            if date > entry.2 {
+                entry.2 = date;
             }
         }
     }
     Ok(groups
         .into_iter()
-        .max_by(|(ka, (ca, da)), (kb, (cb, db_date))| {
+        .max_by(|(ka, (ea, ca, da)), (kb, (eb, cb, db_date))| {
             ca.cmp(cb)
+                .then_with(|| ea.cmp(eb))
                 .then_with(|| da.cmp(db_date))
                 .then_with(|| kb.0.cmp(&ka.0))
                 .then_with(|| kb.1.cmp(&ka.1))
@@ -655,7 +701,7 @@ fn decode_batch_parallel(
 fn cluster(
     blobs_dir: &Path,
     db: &Connection,
-    universe: &str,
+    study: &StudyRecord,
     items: &mut Vec<FactorSetItemSummary>,
     limit: f64,
     stop: Option<&AtomicBool>,
@@ -664,12 +710,13 @@ fn cluster(
         return Ok(0);
     }
     let ids: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
-    let Some((hash, days, width)) = dominant_fingerprint_group(db, universe, &ids, stop)? else {
+    let Some((hash, days, width)) = dominant_fingerprint_group(db, study, &ids, stop)? else {
         for item in items.iter_mut() {
             item.has_fingerprint = false;
         }
         return Ok(items.len());
     };
+    let (min_start, max_end) = study_fingerprint_bounds(study);
     let candidates = std::mem::take(items);
     let mut reps: Vec<(usize, Signal)> = Vec::new();
     let mut missing = 0usize;
@@ -682,16 +729,22 @@ fn cluster(
              FROM factor_fingerprints
              WHERE fp_config_hash = ?1
                AND universe = ?2
-               AND sample_days = ?3
-               AND security_count = ?4
+               AND neutralize = ?3
+               AND start_date >= ?4
+               AND (?5 IS NULL OR end_date <= ?5)
+               AND sample_days = ?6
+               AND security_count = ?7
                AND factor_id IN ({placeholders})"
         ))?;
         stmt.raw_bind_parameter(1, &hash)?;
-        stmt.raw_bind_parameter(2, universe)?;
-        stmt.raw_bind_parameter(3, days)?;
-        stmt.raw_bind_parameter(4, width)?;
+        stmt.raw_bind_parameter(2, &study.universe)?;
+        stmt.raw_bind_parameter(3, &study.neutralize)?;
+        stmt.raw_bind_parameter(4, min_start)?;
+        stmt.raw_bind_parameter(5, max_end)?;
+        stmt.raw_bind_parameter(6, days)?;
+        stmt.raw_bind_parameter(7, width)?;
         for (idx, item) in micro.iter().enumerate() {
-            stmt.raw_bind_parameter(idx + 5, item.factor_id)?;
+            stmt.raw_bind_parameter(idx + 8, item.factor_id)?;
         }
         let mut raw_blobs = Vec::with_capacity(micro.len());
         let mut rows = stmt.raw_query();
@@ -803,8 +856,7 @@ fn evaluate_set(
                 "当前指标达标候选共 {candidate_len} 项，超过实时正交聚类上限 {MAX_CLUSTER_CANDIDATES} 项，请先补充指标下限或设置正交前候选上限"
             )));
         }
-        missing_fingerprint_count =
-            cluster(blobs_dir, db, &study.universe, &mut items, limit, stop)?;
+        missing_fingerprint_count = cluster(blobs_dir, db, study, &mut items, limit, stop)?;
         corr_folded_count = candidate_len - items.len();
     }
 
@@ -838,7 +890,7 @@ fn evaluate_set(
     if for_preview {
         populate_positive_year_ratios(db, &mut items, all, stop)?;
         if s.max_abs_rank_corr.is_none() || added_manual {
-            populate_has_fingerprint(db, &study.universe, &mut items, stop)?;
+            populate_has_fingerprint(db, study, &mut items, stop)?;
         }
     }
 
@@ -900,7 +952,7 @@ fn records(
         }
         if include_items {
             populate_positive_year_ratios(db, &mut items, &all, None)?;
-            populate_has_fingerprint(db, &study.universe, &mut items, None)?;
+            populate_has_fingerprint(db, study, &mut items, None)?;
             sort(&mut items, spec.priority);
         }
         let set = StudyFactorSetRecord {

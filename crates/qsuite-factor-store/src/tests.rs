@@ -3069,8 +3069,11 @@ fn factor_set_metrics_clustering_and_operations() {
     let db = Connection::open(s.path()).unwrap();
     db.execute_batch(r#"UPDATE factor_curations SET rank_autocorr_1d=0.6;
  UPDATE factor_evals SET two_sided_turnover=0.25,detail_json='{"yearly_breakdown":[{"trading_days":3,"ann_excess_return":1},{"trading_days":2,"ann_excess_return":-1},{"trading_days":0,"ann_excess_return":0}]}';"#).unwrap();
-    let fp = fingerprint("main");
-    s.upsert_fingerprints(&[(a, &fp), (b, &fp), (c, &fingerprint("other"))])
+    let mut fp = fingerprint("main");
+    fp.neutralize = NeutralizeMode::Sector;
+    let mut other_fp = fingerprint("other");
+    other_fp.neutralize = NeutralizeMode::Sector;
+    s.upsert_fingerprints(&[(a, &fp), (b, &fp), (c, &other_fp)])
         .unwrap();
     let spec = FactorSetFilterSpec {
         min_ir: Some(1.),
@@ -3763,8 +3766,10 @@ fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel
         tx.commit().unwrap();
     }
 
-    let fp_a = fingerprint("cluster_cfg");
+    let mut fp_a = fingerprint("cluster_cfg");
+    fp_a.neutralize = NeutralizeMode::Sector;
     let mut fp_b = fingerprint("cluster_cfg");
+    fp_b.neutralize = NeutralizeMode::Sector;
     fp_b.data = vec![127, -128, 0, 127, -128, 0];
     let top_a = total as i64;
     let top_b = (total - 1) as i64;
@@ -3990,4 +3995,236 @@ fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
         .unwrap();
     assert_eq!(raw.compressed_blob, bytes);
     assert_fingerprint_eq(&raw.decode().unwrap().1, &fp);
+}
+
+#[test]
+fn factor_set_correlation_clustering_isolates_future_and_other_study_fingerprints() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let study_a = s
+        .create_study(CreateStudyInput {
+            name: "study_a",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: Some("2024-06-28".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2024-07-01".into(),
+                    end_date: Some("2024-12-31".into()),
+                },
+            ],
+            phases: &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorCombine, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+            set_default: true,
+        })
+        .unwrap();
+    let study_b = s
+        .create_study(CreateStudyInput {
+            name: "study_b",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-07-01".into(),
+                    end_date: Some("2024-12-31".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2025-01-02".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorCombine, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+            set_default: false,
+        })
+        .unwrap();
+
+    let expr1 = "[steps]\noutput = 'ts_ret(close, 7) * 1.123'";
+    let expr2 = "[steps]\noutput = 'where(list_days > 1640, ts_ret(close, 7), cs_rank(volume))'";
+    let mut ids = Vec::new();
+    for (name, expr) in [("f1", expr1), ("f2", expr2)] {
+        let rec_a = s
+            .create_factor_in_study(
+                study_a.id,
+                CreateFactorInput {
+                    name: Some(name),
+                    ..expr_input(expr)
+                },
+            )
+            .unwrap();
+        let rec_b = s
+            .create_factor_in_study(
+                study_b.id,
+                CreateFactorInput {
+                    name: Some(name),
+                    ..expr_input(expr)
+                },
+            )
+            .unwrap();
+        assert_eq!(rec_a.id, rec_b.id);
+
+        let mut ev_a = report(&rec_a, "000300.SH");
+        ev_a.config.start_date = "2024-01-02".parse().unwrap();
+        ev_a.config.end_date = "2024-06-28".parse().unwrap();
+        ev_a.config.data_latest_date = "2024-12-31".parse().unwrap();
+        ev_a.config.neutralize = NeutralizeMode::Market;
+        s.save_factor_eval_in_study(study_a.id, Some(1), &rec_a.id.to_string(), &ev_a)
+            .unwrap();
+        let target = rec_a.id.to_string();
+        s.update_factor_status_in_study(
+            study_a.id,
+            UpdateStatusInput {
+                target: &target,
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: None,
+                description: None,
+            },
+        )
+        .unwrap();
+
+        let mut ev_b = report(&rec_b, "000300.SH");
+        ev_b.config.start_date = "2024-07-01".parse().unwrap();
+        ev_b.config.end_date = "2024-12-31".parse().unwrap();
+        ev_b.config.data_latest_date = "2024-12-31".parse().unwrap();
+        ev_b.config.neutralize = NeutralizeMode::Market;
+        s.save_factor_eval_in_study(study_b.id, Some(1), &target, &ev_b)
+            .unwrap();
+        s.update_factor_status_in_study(
+            study_b.id,
+            UpdateStatusInput {
+                target: &target,
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: None,
+                description: None,
+            },
+        )
+        .unwrap();
+        ids.push(rec_a.id);
+    }
+
+    let filter = FactorSetFilterSpec {
+        max_abs_rank_corr: Some(0.9),
+        ..Default::default()
+    };
+
+    // 1. Before any fingerprints exist: both missing=2, folded=0, selected=2.
+    let pa0 = s
+        .preview_study_factor_set(Some("study_a"), &filter)
+        .unwrap();
+    assert_eq!(
+        (
+            pa0.missing_fingerprint_count,
+            pa0.corr_folded_count,
+            pa0.selected_count
+        ),
+        (2, 0, 2)
+    );
+
+    // 2. Build fingerprints only for Study B (2024-07-01..2024-12-31, highly correlated) + a mismatched neutralize in Study A's dates.
+    let fp_b = FactorFingerprint {
+        fp_config_hash: "fp_b_h2".into(),
+        data_latest_date: "2024-12-31".parse().unwrap(),
+        start_date: "2024-07-01".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        universe: "000300.SH".into(),
+        neutralize: NeutralizeMode::Market,
+        sample_days: 2,
+        security_count: 3,
+        coverage_ratio: 1.0,
+        data: vec![-100, 0, 100, -100, 0, 100],
+    };
+    let mut fp_wrong_neut = fp_b.clone();
+    fp_wrong_neut.fp_config_hash = "fp_a_sector".into();
+    fp_wrong_neut.start_date = "2024-01-02".parse().unwrap();
+    fp_wrong_neut.end_date = "2024-06-28".parse().unwrap();
+    fp_wrong_neut.neutralize = NeutralizeMode::Sector;
+    s.upsert_fingerprints(&[
+        (ids[0], &fp_b),
+        (ids[1], &fp_b),
+        (ids[0], &fp_wrong_neut),
+        (ids[1], &fp_wrong_neut),
+    ])
+    .unwrap();
+
+    // Study A MUST NOT use Study B's future holdout fingerprints or mismatched neutralize fingerprints.
+    let pa1 = s
+        .preview_study_factor_set(Some("study_a"), &filter)
+        .unwrap();
+    assert_eq!(
+        (
+            pa1.missing_fingerprint_count,
+            pa1.corr_folded_count,
+            pa1.selected_count
+        ),
+        (2, 0, 2)
+    );
+    assert!(pa1.items.iter().all(|item| !item.has_fingerprint));
+    let pb1 = s
+        .preview_study_factor_set(Some("study_b"), &filter)
+        .unwrap();
+    assert_eq!(
+        (
+            pb1.missing_fingerprint_count,
+            pb1.corr_folded_count,
+            pb1.selected_count
+        ),
+        (0, 1, 1)
+    );
+
+    // 3. Build fingerprints for Study A (2024-01-02..2024-06-28, orthogonal): A selects 2, B still selects 1.
+    let mut fp_a1 = fp_b.clone();
+    fp_a1.fp_config_hash = "fp_a_h1".into();
+    fp_a1.start_date = "2024-01-02".parse().unwrap();
+    fp_a1.end_date = "2024-06-28".parse().unwrap();
+    fp_a1.data = vec![-100, 0, 100, -100, 0, 100];
+    let mut fp_a2 = fp_a1.clone();
+    fp_a2.data = vec![100, 0, -100, -100, 0, 100]; // dot = 0 => corr = 0.0
+    s.upsert_fingerprints(&[(ids[0], &fp_a1), (ids[1], &fp_a2)])
+        .unwrap();
+
+    let pa2 = s
+        .preview_study_factor_set(Some("study_a"), &filter)
+        .unwrap();
+    assert_eq!(
+        (
+            pa2.missing_fingerprint_count,
+            pa2.corr_folded_count,
+            pa2.selected_count
+        ),
+        (0, 0, 2)
+    );
+    let pb2 = s
+        .preview_study_factor_set(Some("study_b"), &filter)
+        .unwrap();
+    assert_eq!(
+        (
+            pb2.missing_fingerprint_count,
+            pb2.corr_folded_count,
+            pb2.selected_count
+        ),
+        (0, 1, 1)
+    );
 }
