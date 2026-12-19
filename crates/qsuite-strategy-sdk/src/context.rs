@@ -150,6 +150,9 @@ fn target_qty(
     }
     let delta = i128::from(target) - projected;
     let qty = Qty::try_from(delta.abs()).map_err(|_| "order quantity overflow")?;
+    if qty == 0 {
+        return Ok(None);
+    }
     let (side, qty) = if delta > 0 {
         let info = ctx.security_info(symbol).ok_or("missing security info")?;
         if info.min_order_qty < 0 || info.order_qty_step <= 0 {
@@ -159,8 +162,17 @@ fn target_qty(
             Side::Buy,
             round_buy_qty(qty, info.min_order_qty, info.order_qty_step),
         )
-    } else {
+    } else if target == 0 {
         (Side::Sell, qty)
+    } else {
+        let info = ctx.security_info(symbol).ok_or("missing security info")?;
+        if info.order_qty_step <= 0 {
+            return Err("invalid sell lot rules".into());
+        }
+        (
+            Side::Sell,
+            (qty / info.order_qty_step) * info.order_qty_step,
+        )
     };
     if qty == 0 {
         return Ok(None);

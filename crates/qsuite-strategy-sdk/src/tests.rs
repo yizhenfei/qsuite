@@ -361,12 +361,21 @@ fn target_qty_accounts_for_open_orders_rounds_buys_and_allows_odd_lot_exit() {
     assert_eq!(ctx.order_target_qty(sym, 550, kind), Ok(Some(42)));
     assert_eq!(ctx.requests, [OrderRequest::new(sym, Side::Buy, 200, kind)]);
     ctx.orders.clear();
+    assert_eq!(ctx.order_target_qty(sym, 150, OrderType::Market), Ok(None));
+    assert_eq!(
+        ctx.order_target_qty(sym, 100, OrderType::Market),
+        Ok(Some(42))
+    );
+    assert_eq!(
+        ctx.requests[1],
+        OrderRequest::new(sym, Side::Sell, 100, OrderType::Market)
+    );
     assert_eq!(
         ctx.order_target_qty(sym, 0, OrderType::Market),
         Ok(Some(42))
     );
     assert_eq!(
-        ctx.requests[1],
+        ctx.requests[2],
         OrderRequest::new(sym, Side::Sell, 215, OrderType::Market)
     );
     assert!(ctx.logs.is_empty());
