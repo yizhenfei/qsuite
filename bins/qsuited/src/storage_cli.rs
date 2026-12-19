@@ -61,7 +61,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let db = layout.db_path().canonicalize()?;
             let db_bytes = fs::metadata(&db)?.len();
             let wal_bytes = wal_size(&db)?;
-            let active_blobs = migrate::check_source_database(&db, &(&settings).into())?;
+            let active_blobs = check_live_or_closed_database(&db, &(&settings).into())?;
             for sha in &active_blobs {
                 qsuite_storage::blobs::verify_blob(&layout.blobs_dir(), sha)?;
             }
@@ -222,6 +222,16 @@ fn wal_size(db: &Path) -> std::io::Result<u64> {
     }
 }
 
+fn shm_exists(db: &Path) -> std::io::Result<bool> {
+    let mut path = db.as_os_str().to_owned();
+    path.push("-shm");
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn has_market_manifest(market: &Path) -> Result<bool> {
     match market.join(qsuite_store::MANIFEST_FILE).symlink_metadata() {
         Ok(_) => Ok(true),
@@ -232,6 +242,20 @@ fn has_market_manifest(market: &Path) -> Result<bool> {
 
 fn check_database(db: &Connection) -> Result<()> {
     check_database_schema(db, "main")
+}
+
+fn check_live_or_closed_database(
+    path: &Path,
+    cfg: &sqlite::SqliteConfig,
+) -> Result<std::collections::BTreeSet<String>> {
+    if wal_size(path)? == 0 && !shm_exists(path)? {
+        let result = check_immutable_database(path, cfg);
+        if wal_size(path)? == 0 && !shm_exists(path)? {
+            return result;
+        }
+    }
+    let db = sqlite::open_read_only(path, cfg)?;
+    check_database_connection(&db)
 }
 
 fn check_immutable_database(

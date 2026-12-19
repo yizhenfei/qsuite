@@ -13,7 +13,6 @@ use rusqlite::{Connection, OpenFlags};
 use super::{Result, nearest_existing_dir, path_text};
 
 mod database;
-pub(super) use database::check_source_database;
 
 const STAGE: &str = ".storage-migration";
 const STAGE_MARKER: &str = "in-progress";

@@ -1142,16 +1142,73 @@ fn check_reads_wal_foreign_keys_without_writing_database_sidecars() {
     for home in [&live, &interrupted] {
         let mut before = BTreeMap::new();
         collect_files(home, &mut before);
+        before.remove(&home.join("db/qsuite.db-shm"));
+        let missing_tmp = root.path().join("missing-temp-dir");
         fails(
             cli(root.path())
+                .env("TMPDIR", &missing_tmp)
                 .args(["storage", "check", "--config"])
                 .arg(storage_config(root.path(), home))
                 .output()
                 .unwrap(),
             "foreign_key_check",
         );
+        assert!(!missing_tmp.exists());
         let mut after = BTreeMap::new();
         collect_files(home, &mut after);
+        after.remove(&home.join("db/qsuite.db-shm"));
         assert_eq!(before, after);
     }
+}
+
+#[test]
+fn check_succeeds_on_active_wal_database_without_temp_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join("db")).unwrap();
+    let db_path = home.join("db/qsuite.db");
+    let writer = Connection::open(&db_path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE events(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+             INSERT INTO events(payload) VALUES ('initial');",
+        )
+        .unwrap();
+    assert!(home.join("db/qsuite.db-wal").metadata().unwrap().len() > 0);
+    let config = storage_config(root.path(), &home);
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_writer = std::sync::Arc::clone(&stop);
+    let writer_thread = std::thread::spawn(move || {
+        let mut seq = 0_u64;
+        while !stop_writer.load(std::sync::atomic::Ordering::Relaxed) {
+            seq += 1;
+            writer
+                .execute(
+                    "INSERT INTO events(payload) VALUES (?1)",
+                    [format!("row-{seq}")],
+                )
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        writer
+    });
+
+    let output = cli(root.path())
+        .env("TMPDIR", root.path().join("missing-temp-dir"))
+        .args(["storage", "check", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _writer = writer_thread.join().unwrap();
+
+    let stdout = success(output);
+    assert!(
+        stdout.contains("Database integrity and foreign keys: ok"),
+        "{stdout}"
+    );
+    assert!(!root.path().join("missing-temp-dir").exists());
 }
