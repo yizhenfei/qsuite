@@ -378,6 +378,10 @@ impl ComputeScheduler {
                     (!retained_capable || !self.surplus.contains(id)) && eligible(**id, &nodes[id])
                 })
                 .collect();
+            if exact && b.pinned_worker.is_none() && !memory_retry {
+                let available = dedup_workers(nodes, local, ComputeKind::ExactDedup);
+                candidates.retain(|(id, _)| available(&nodes[id]));
+            }
             if memory_retry {
                 let score = |id: u64| {
                     let n = &nodes[&id];

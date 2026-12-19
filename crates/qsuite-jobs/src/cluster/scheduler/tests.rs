@@ -162,10 +162,8 @@ async fn exact_dedup_fans_out_with_reversed_replies_even_when_scale_down_is_pend
     assert_eq!(actual.historical_conflicts_by_pos.len(), 4);
 }
 
-#[test]
-fn screen_fingerprint_attachments_are_accounted_once() {
-    let n = 1024 * 1024;
-    let b = CurateScreenBatch {
+fn screen_batch_with_blobs(blobs: Vec<u8>) -> CurateScreenBatch {
+    CurateScreenBatch {
         bucket_key: None,
         include_intra_candidates: true,
         scope: ScreenScope::Bucket,
@@ -178,8 +176,14 @@ fn screen_fingerprint_attachments_are_accounted_once() {
         added_reps: vec![],
         removed_rep_ids: vec![],
         candidates: vec![],
-        blobs: vec![255; n],
-    };
+        blobs,
+    }
+}
+
+#[test]
+fn screen_fingerprint_attachments_are_accounted_once() {
+    let n = 1024 * 1024;
+    let b = screen_batch_with_blobs(vec![255; n]);
     assert!(serde_json::to_value(&b).unwrap().get("blobs").is_none());
     let input = Input::new(ComputeRequest::CurateScreen(b), None).unwrap();
     assert!((n..n + 1024).contains(&input.bytes));
@@ -661,6 +665,75 @@ fn supply_is_capped_and_cleared_only_for_the_current_epoch() {
 }
 
 #[tokio::test]
+async fn pinned_screen_replans_when_training_starts_and_keeps_a_single_worker() {
+    let (_dir, c) = cluster();
+    c.set_limit(0);
+    let _local = attach(&c, 1);
+    let mut target = attach(&c, 2);
+    let mut sibling = attach(&c, 3);
+    let mut backend = backend(&c);
+    let job = tokio::task::spawn_blocking(move || {
+        let stop = AtomicBool::new(false);
+        let ids = |b: &mut ClusterComputeBackend| {
+            b.screen_nodes(&stop)
+                .unwrap()
+                .into_iter()
+                .map(|n| n.worker_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&mut backend), [2, 3]);
+        let train = |id, workload| {
+            let (reply, rx) = oneshot::channel();
+            let mut nodes = c.nodes.lock().unwrap();
+            let node = nodes.get_mut(&id).unwrap();
+            node.telemetry.memory_pressure = true;
+            node.pending.insert(
+                99,
+                Pending {
+                    workload,
+                    reply,
+                    load: None,
+                    progress_tx: None,
+                },
+            );
+            rx
+        };
+        let _combine = train(2, WorkloadId::CombineRun(42));
+        let payload = ComputeRequest::CurateScreen(screen_batch_with_blobs(vec![]));
+        assert!(
+            matches!(backend.execute_on_worker(2,payload,&stop), Err(ProtoError::Storage(message)) if message=="pinned worker 2 unavailable")
+        );
+        assert_eq!(ids(&mut backend), [3]);
+        let _gru = train(3, WorkloadId::GruRun(43));
+        assert_eq!(ids(&mut backend), [2, 3]);
+        c.nodes.lock().unwrap().remove(&2);
+        assert_eq!(ids(&mut backend), [3]);
+        c.nodes.lock().unwrap().get_mut(&3).unwrap().pending.clear();
+        assert_eq!(ids(&mut backend), [3]);
+        c.nodes
+            .lock()
+            .unwrap()
+            .get_mut(&3)
+            .unwrap()
+            .hello
+            .capabilities
+            .compute_kinds
+            .retain(|&kind| kind != ComputeKind::CurateScreen);
+        assert!(matches!(
+            backend.screen_nodes(&stop),
+            Err(ProtoError::CapabilityUnavailable(_))
+        ));
+        assert!(c.scheduler.lock().unwrap().batches.is_empty());
+    });
+    tokio::select! {
+        result = job => result.unwrap(),
+        Some(_) = target.recv() => panic!("screen reached the training worker"),
+        Some(_) = sibling.recv() => panic!("pinned screen spilled to a sibling"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("screen plan stalled"),
+    }
+}
+
+#[tokio::test]
 async fn pinned_shard_never_spills_to_a_sibling_on_disconnect() {
     let (_dir, c) = cluster();
     let mut sibling = attach(&c, 1);
@@ -1071,6 +1144,42 @@ async fn indivisible_memory_failure_is_bounded_even_with_cloud_enabled() {
         .unwrap();
     assert_eq!(wait, None);
 }
+#[test]
+fn exact_work_avoids_training_even_when_the_trainer_has_a_free_slot() {
+    let mut s = ComputeScheduler::default();
+    let mut nodes = BTreeMap::from([(1, node(1, 16).0), (2, node(2, 16).0)]);
+    let input =
+        Arc::new(Input::new(ComputeRequest::ExactDedup(exact_sample(false)), None).unwrap());
+    s.submit(batch(1, 1, input), TaskPriority::Normal);
+    let (reply, _rx) = oneshot::channel();
+    nodes.get_mut(&1).unwrap().pending.insert(
+        99,
+        Pending {
+            workload: WorkloadId::CombineRun(2),
+            load: Some(Load {
+                estimate: 0.001,
+                threads: 16,
+                serial: false,
+                report_seq: 0,
+            }),
+            progress_tx: None,
+            reply,
+        },
+    );
+    let now = Instant::now();
+    assert_eq!(s.next(&mut nodes, true, now).unwrap().unwrap().worker, 2);
+    nodes
+        .get_mut(&2)
+        .unwrap()
+        .hello
+        .capabilities
+        .compute_kinds
+        .retain(|&kind| kind != ComputeKind::ExactDedup);
+    assert_eq!(s.next(&mut nodes, true, now).unwrap().unwrap().worker, 1);
+    nodes.get_mut(&2).unwrap().state = WorkerState::Draining;
+    assert_eq!(s.next(&mut nodes, true, now).unwrap().unwrap().worker, 1);
+}
+
 #[test]
 fn scaling_candidates_receive_no_new_chunks_until_retained_again() {
     let mut scheduler = ComputeScheduler::default();

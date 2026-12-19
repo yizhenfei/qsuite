@@ -471,12 +471,18 @@ impl Dispatch {
             let (local, online, capable) = {
                 let nodes = cluster.nodes.lock().unwrap();
                 let local_enabled = cluster.local_limit() > 0;
+                let screen = (pinned_worker.is_some()
+                    && matches!(payload, Some(ComputeRequest::CurateScreen(_))))
+                .then(|| dedup_workers(&nodes, local_enabled, ComputeKind::CurateScreen));
                 let mut local = false;
                 let mut online = false;
                 let mut capable = false;
                 for (&id, n) in nodes.iter() {
                     local |= !n.remote() && (n.active() || n.manual);
-                    if n.usable(local_enabled) && pinned_worker.is_none_or(|target| target == id) {
+                    if n.usable(local_enabled)
+                        && pinned_worker.is_none_or(|target| target == id)
+                        && screen.as_ref().is_none_or(|eligible| eligible(n))
+                    {
                         online = true;
                         if payload.is_none_or(|req| n.hello.capabilities.supports(req)) {
                             capable = true;
@@ -553,9 +559,10 @@ impl Dispatch {
             if self.workers_ready(&mut state, None, None, false).await? {
                 let nodes = self.cluster.nodes.lock().unwrap();
                 let local = self.cluster.local_limit() > 0;
+                let eligible = dedup_workers(&nodes, local, ComputeKind::CurateScreen);
                 let shards: Vec<_> = nodes
                     .iter()
-                    .filter(|(_, n)| n.usable(local))
+                    .filter(|(_, n)| eligible(n))
                     .map(|(&worker_id, n)| ScreenShardNode {
                         worker_id,
                         memory_limit_mb: n.hello.memory_limit_mb.max(512),
@@ -563,6 +570,11 @@ impl Dispatch {
                     .collect();
                 if !shards.is_empty() {
                     return Ok(shards);
+                }
+                if nodes.values().any(|n| n.usable(local)) {
+                    return Err(ProtoError::CapabilityUnavailable(
+                        "no qworker supports CurateScreen".into(),
+                    ));
                 }
             }
             let _ = timeout(Duration::from_millis(100), updates.changed()).await;

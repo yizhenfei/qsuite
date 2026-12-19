@@ -153,6 +153,26 @@ impl Node {
         }
     }
 }
+fn dedup_workers(
+    nodes: &BTreeMap<u64, Node>,
+    local: bool,
+    kind: ComputeKind,
+) -> impl Fn(&Node) -> bool {
+    let capable = move |node: &Node| {
+        node.usable(local) && node.hello.capabilities.compute_kinds.contains(&kind)
+    };
+    let training = |node: &Node| {
+        node.pending.values().any(|p| {
+            matches!(
+                p.workload,
+                WorkloadId::CombineRun(_) | WorkloadId::GruRun(_)
+            )
+        })
+    };
+    let has_alternative = nodes.values().any(|n| capable(n) && !training(n));
+    move |node| capable(node) && (!has_alternative || !training(node))
+}
+
 #[derive(Default)]
 struct JobWorkers {
     batch: u64,
