@@ -180,9 +180,35 @@ if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "docker image inspect registry:
   docker save registry:2 | gzip -3 | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" "gunzip | docker load"
 fi
 
-log "确保远端私有 registry 容器已启动..."
-ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" \
-  "cd '${DEPLOY_COMPOSE_DIR}' && docker compose up -d registry"
+log "确保远端私有 registry 容器已启动并清理悬空层索引..."
+ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" <<'REMOTE_REGISTRY_PREP'
+set -euo pipefail
+cd "$1"
+docker compose up -d registry
+removed="$(docker exec qsuite-registry sh -c '
+root=/var/lib/registry/docker/registry/v2
+count=0
+for link_dir in "$root"/repositories/*/_layers/sha256/*; do
+  [ -d "$link_dir" ] || continue
+  d="${link_dir##*/}"
+  pre="$(printf "%.2s" "$d")"
+  if [ ! -f "$root/blobs/sha256/$pre/$d/data" ]; then
+    rm -rf "$link_dir"
+    count=$((count + 1))
+  fi
+done
+echo "$count"
+')"
+if [ "${removed}" -gt 0 ]; then
+  docker restart qsuite-registry >/dev/null
+fi
+for _ in $(seq 1 30); do
+  if curl --noproxy '*' -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+REMOTE_REGISTRY_PREP
 
 # 5. 传输产物并在远端装配镜像 + 推入远端本地 registry
 if [[ "${FULL_IMAGE}" -eq 1 ]]; then
@@ -451,9 +477,34 @@ for digest in dict.fromkeys(to_delete):
 PY
 
 docker exec qsuite-registry /bin/registry garbage-collect /etc/docker/registry/config.yml >/dev/null 2>&1 || true
+# registry:2 的 garbage-collect 仅删除 blobs/ 数据文件，不会同步清理 repositories/*/_layers/ 下的软索引及内存缓存；
+# 若不清理悬空 _layers 链接并刷新实例，后续重推复用同一层时 HEAD 会误判 Layer already exists 而 GET 返回 0 字节。
+removed_after_gc="$(docker exec qsuite-registry sh -c '
+root=/var/lib/registry/docker/registry/v2
+count=0
+for link_dir in "$root"/repositories/*/_layers/sha256/*; do
+  [ -d "$link_dir" ] || continue
+  d="${link_dir##*/}"
+  pre="$(printf "%.2s" "$d")"
+  if [ ! -f "$root/blobs/sha256/$pre/$d/data" ]; then
+    rm -rf "$link_dir"
+    count=$((count + 1))
+  fi
+done
+echo "$count"
+')"
+if [ "${removed_after_gc}" -gt 0 ]; then
+  docker restart qsuite-registry >/dev/null
+  for _ in $(seq 1 30); do
+    if curl --noproxy '*' -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1; then
+      break
+    fi
+    sleep 1
+  done
+fi
 docker image prune -f >/dev/null 2>&1 || true
 
-# 端到端校验 latest 与当前 SHA 在 GC 后仍具备完整 linux/amd64 manifest 及全部层 blob，杜绝算力机拉取 404
+# 端到端校验 latest 与当前 SHA 在 GC 后仍具备完整 linux/amd64 manifest 及全部真实磁盘层 blob，杜绝算力机拉取 404 或 0 字节空包
 python3 - "${CURRENT_SHA}" "latest" <<'PY'
 import json, sys, urllib.request
 
@@ -483,11 +534,16 @@ for tag in dict.fromkeys(sys.argv[1:]):
         if not amd64:
             raise SystemExit(f"registry 校验失败: qsuite:{tag} 缺少 linux/amd64 子 manifest")
         doc = get_manifest(amd64[0])
-    blobs = [doc["config"]["digest"], *(layer["digest"] for layer in doc.get("layers") or [])]
-    for digest in blobs:
-        req = urllib.request.Request(f"{REPO}/blobs/{digest}", method="HEAD")
-        with opener.open(req, timeout=5):
-            pass
+    for item in [doc["config"], *(doc.get("layers") or [])]:
+        digest, expected = item["digest"], item["size"]
+        # 使用带 Range 的 GET 强制 registry:2 打开底层磁盘 blob 文件并校验真实长度，绕过仅查 _layers 索引的 HEAD 假阳性
+        req = urllib.request.Request(f"{REPO}/blobs/{digest}", headers={"Range": "bytes=0-0"})
+        with opener.open(req, timeout=5) as resp:
+            cr = resp.headers.get("Content-Range", "")
+            actual = int(cr.split("/")[-1]) if "/" in cr else int(resp.headers.get("Content-Length", "0"))
+            body = resp.read()
+            if expected > 0 and (len(body) != 1 or actual != expected):
+                raise SystemExit(f"registry 校验失败: blob {digest} 磁盘大小异常 (expected={expected}, actual={actual}, read={len(body)})")
 PY
 REMOTE_RESTART
 
