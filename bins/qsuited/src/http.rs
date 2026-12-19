@@ -745,9 +745,17 @@ struct UpdateStudyBody {
 
 async fn update_study(
     State(manager): State<JobManager>,
+    axum::Extension(principal): axum::Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiJson(body): ApiJson<UpdateStudyBody>,
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
+    if body.status.is_some() && principal.role != qsuite_storage::config::ApiTokenRole::Admin {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "forbidden_role",
+            "changing study status requires admin role (perform in Web console)".into(),
+        ));
+    }
     blocking(move || {
         let updated = manager.update_study(
             &target,

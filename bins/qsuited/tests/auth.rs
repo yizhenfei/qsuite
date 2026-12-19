@@ -286,6 +286,17 @@ async fn bearer(
     token: &str,
     cookie: &str,
 ) -> (u16, Value) {
+    bearer_body(router, method, path, token, cookie, json!({})).await
+}
+
+async fn bearer_body(
+    router: &Router,
+    method: &str,
+    path: &str,
+    token: &str,
+    cookie: &str,
+    payload: Value,
+) -> (u16, Value) {
     let req = Request::builder()
         .method(method)
         .uri(path)
@@ -294,7 +305,7 @@ async fn bearer(
         .header(header::AUTHORIZATION, format!("bEaReR {token}"))
         .header(header::COOKIE, cookie)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{}"))
+        .body(Body::from(payload.to_string()))
         .unwrap();
     let (parts, body) = router.clone().oneshot(req).await.unwrap().into_parts();
     assert!(!parts.headers.contains_key(header::SET_COOKIE));
@@ -410,4 +421,69 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
             .await
             .1
     );
+
+    let (status, created) = bearer_body(
+        &router,
+        "POST",
+        "/api/studies",
+        &research,
+        "",
+        json!({
+            "name": "rbac_status_guard",
+            "universe": "000300.SH",
+            "neutralize": "sector",
+            "segments": [
+                {"name": "train", "start_date": "2024-01-02", "end_date": "2024-06-28"},
+                {"name": "holdout", "start_date": "2024-07-01", "end_date": "2024-12-31"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_mining", "segment_seq": 1},
+                {"phase_kind": "holdout_audit", "segment_seq": 2}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    let study_url = format!("/api/studies/{}", created["id"]);
+
+    let (status, updated) = bearer_body(
+        &router,
+        "PUT",
+        &study_url,
+        &research,
+        "",
+        json!({"description": "research metadata update"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{updated}");
+    assert_eq!(updated["study"]["description"], "research metadata update");
+
+    for target_status in ["voided", "completed"] {
+        let (status, err) = bearer_body(
+            &router,
+            "PUT",
+            &study_url,
+            &research,
+            "",
+            json!({"status": target_status}),
+        )
+        .await;
+        assert_eq!(status, 403, "{target_status}: {err}");
+        assert_eq!(err["error"]["code"], "forbidden_role");
+    }
+    let (status, current) = bearer(&router, "GET", &study_url, &research, "").await;
+    assert_eq!(status, 200);
+    assert_eq!(current["study"]["status"], "active");
+
+    let (status, voided) = bearer_body(
+        &router,
+        "PUT",
+        &study_url,
+        &admin,
+        "",
+        json!({"status": "voided"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{voided}");
+    assert_eq!(voided["study"]["status"], "voided");
 }
