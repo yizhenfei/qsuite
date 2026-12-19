@@ -42,6 +42,7 @@ struct Asset {
 
 #[derive(Default)]
 struct Assets {
+    configs: BTreeMap<i64, String>,
     files: BTreeMap<PathBuf, Asset>,
     dirs: BTreeSet<PathBuf>,
 }
@@ -79,7 +80,12 @@ pub fn run(options: Options) -> Result<()> {
     }
     let (preview, copied_bytes) = {
         let mut conn = Connection::open_in_memory()?;
-        let summary = sources.import(&mut conn, &layout, Some((&mut assets, state.as_deref())))?;
+        let summary = sources.import(
+            &mut conn,
+            &layout,
+            Some((&mut assets, state.as_deref())),
+            None,
+        )?;
         let bytes = available_space(&layout.db_dir(), &sources, &assets)?;
         (summary, bytes)
     };
@@ -88,7 +94,7 @@ pub fn run(options: Options) -> Result<()> {
     } else {
         let stage = layout.home_dir.join(STAGE);
         create_stage(&stage)?;
-        match apply(&stage, &sources, &layout, &assets) {
+        match apply(&stage, &sources, &layout, &mut assets) {
             Ok(result) => {
                 if let Err(error) = fs::remove_dir_all(&stage) {
                     tracing::warn!(path = %stage.display(), %error, "could not remove migration staging directory");
@@ -124,7 +130,7 @@ pub fn run(options: Options) -> Result<()> {
     }
     println!(
         "Verified {} files ({copied_bytes} source bytes including databases)",
-        assets.files.len()
+        assets.files.len() + assets.configs.len()
     );
     println!();
     println!("[paths]");
@@ -139,7 +145,7 @@ fn apply(
     stage: &Path,
     sources: &database::Sources,
     layout: &StorageLayout,
-    assets: &Assets,
+    assets: &mut Assets,
 ) -> Result<database::Summary> {
     let staged = StorageLayout::new(stage.to_path_buf(), PathSource::Derived);
     storage_fs::ensure_dir(&staged.db_dir(), 0o700)?;
@@ -167,9 +173,15 @@ fn apply(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
     )?;
     conn.pragma_update(None, "journal_mode", "MEMORY")?;
-    let summary = sources.import(&mut conn, layout, None)?;
+    let summary = sources.import(&mut conn, layout, None, Some(assets))?;
+    let model_hashes = qsuite_factor_store::active_model_blob_hashes_in(&conn)?;
     conn.close().map_err(|(_, error)| error)?;
     assets.copy_to(stage)?;
+    for sha in model_hashes {
+        let path = qsuite_storage::blobs::blob_path(&staged.blobs_dir(), &sha)?;
+        let relative = path.strip_prefix(stage)?.to_owned();
+        assets.add_file(path, relative)?;
+    }
     sources.verify_unchanged()?;
     file.sync_all()?;
 
@@ -203,6 +215,11 @@ fn apply(
 
 fn available_space(target: &Path, sources: &database::Sources, assets: &Assets) -> Result<u128> {
     let bytes = sources.bytes()
+        + assets
+            .configs
+            .values()
+            .map(|s| s.len() as u128)
+            .sum::<u128>()
         + assets
             .files
             .values()

@@ -1,6 +1,6 @@
 use super::*;
 use FactorStoreError::{Conflict, InvalidInput, StudyBoundaryViolation};
-use qsuite_factor_types::combine::{CombineReport, StoredModelArtifact};
+use qsuite_factor_types::combine::CombineReport;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const RUN_SELECT: &str = "SELECT r.task_id,r.study_id,r.segment_seq,r.status,r.target_name,r.description,r.base_factor_id,
@@ -454,7 +454,7 @@ impl FactorStore {
         run_id: i64,
         report: &CombineReport,
         input_factors: &[LgbmInputFactorSnapshot],
-        model_artifacts: &[StoredModelArtifact],
+        model_blob_sha256: &str,
         stop: Option<&AtomicBool>,
     ) -> Result<Option<StudyCombineRunRecord>> {
         self.write_tx(|tx| {
@@ -483,7 +483,7 @@ impl FactorStore {
                     parent_ids: &run.input_factor_ids,
                     train_min_list_days: study.min_list_days,
                     input_factors,
-                    model_artifacts,
+                    model_blob_sha256,
                     report,
                 },
             )?;

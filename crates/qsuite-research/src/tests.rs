@@ -708,7 +708,7 @@ fn combine_training_diff_and_holdout_inference() {
     contract.min_list_days = 0;
     let study = s.create_study(contract).unwrap();
     let mut market = curation_market(&f);
-    let models = f.dir.join("models");
+    let blobs = f.dir.join("blobs");
     let mut ids = vec![];
     for (name, expr) in [("a", "open"), ("b", "high"), ("c", "low")] {
         let factor = s
@@ -742,7 +742,7 @@ fn combine_training_diff_and_holdout_inference() {
     let first = s.create_study_combine_run(None, &input).unwrap();
     let stop = AtomicBool::new(true);
     assert!(matches!(
-        s.execute_study_combine_run(first.id, &mut market, &models, None, Some(1), Some(&stop))
+        s.execute_study_combine_run(first.id, &mut market, &blobs, None, Some(1), Some(&stop))
             .unwrap(),
         StudyCombineRunRecord {
             status: StudyCombineRunStatus::Running,
@@ -756,7 +756,7 @@ fn combine_training_diff_and_holdout_inference() {
     let pool = ComputePool::new(1);
     let base =
         qsuite_worker_proto::KernelSession::with_local_cache(&mut market, &pool, |backend| {
-            s.execute_study_combine_run_with_backend(first.id, backend, &models, None)
+            s.execute_study_combine_run_with_backend(first.id, backend, &blobs, None)
         })
         .unwrap();
     assert_eq!(base.status, StudyCombineRunStatus::Completed);
@@ -801,7 +801,7 @@ fn combine_training_diff_and_holdout_inference() {
     assert_eq!(diff.param_changes[1].field, "lgbm.objective");
     assert_eq!(diff.param_changes[1].after, "抗噪回归");
     let second = s
-        .execute_study_combine_run(next.id, &mut market, &models, None, Some(1), None)
+        .execute_study_combine_run(next.id, &mut market, &blobs, None, Some(1), None)
         .unwrap();
     assert_eq!(second.status, StudyCombineRunStatus::Completed);
     assert_eq!(second.result_factor_name.as_deref(), Some("lgbm_1d_f2_v2"));
@@ -831,27 +831,27 @@ fn combine_training_diff_and_holdout_inference() {
             .any(|w| w.code == "multiple_accepted_combo_models")
     );
     assert!(matches!(
-        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None),
+        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &blobs, None, None),
         Err(FactorStoreError::StudyBoundaryViolation(_))
     ));
     s.advance_study("combo").unwrap();
-    let path = models.join(&spec.model_artifacts[0].model_path);
+    let path = qsuite_storage::blobs::blob_path(&blobs, &spec.model_blob_sha256).unwrap();
     let original = std::fs::read(&path).unwrap();
     std::fs::write(&path, "corrupt").unwrap();
     assert!(
-        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
+        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &blobs, None, None)
             .unwrap_err()
             .to_string()
             .contains("SHA-256")
     );
     std::fs::write(path, original).unwrap();
     assert_eq!(
-        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
+        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &blobs, None, None)
             .unwrap(),
         2
     );
     assert_eq!(
-        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &models, None, None)
+        s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &blobs, None, None)
             .unwrap(),
         0
     );

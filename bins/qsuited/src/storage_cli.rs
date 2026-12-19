@@ -61,7 +61,11 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let db = layout.db_path().canonicalize()?;
             let db_bytes = fs::metadata(&db)?.len();
             let wal_bytes = wal_size(&db)?;
-            migrate::check_source_database(&db, &(&settings).into())?;
+            let active_blobs = migrate::check_source_database(&db, &(&settings).into())?;
+            for sha in &active_blobs {
+                qsuite_storage::blobs::verify_blob(&layout.blobs_dir(), sha)?;
+            }
+            println!("Model blobs: ok ({} verified)", active_blobs.len());
             let home_disk = disk_usage(&layout.home_dir)?;
             let backup_disk = disk_usage(&nearest_existing_dir(&layout.backup_dir)?)?;
 
@@ -119,11 +123,11 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 sqlite::vacuum_into(&db, &temporary.db_path())?;
                 temporary
             } else {
-                layout
+                layout.clone()
             };
             drop(db);
             let store = Store::open(&store_layout, &settings, false)?;
-            let jobs = maintain_job_logs(&store, &settings, Utc::now(), dry_run)?;
+            let jobs = maintain_job_logs(&store, &layout, &settings, Utc::now(), dry_run)?;
             println!(
                 "{}job logs: {} compressed, {} deleted",
                 if dry_run { "Dry run, " } else { "" },
@@ -155,6 +159,32 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
                 report.deleted_parquet_files,
                 report.freed_bytes,
                 report.pruned_manifests
+            );
+            let prefix = if dry_run { "Dry run, " } else { "" };
+            let active_blobs = qsuite_factor_store::FactorStore::from_pool(store.pool().clone())
+                .active_model_blob_hashes()?;
+            let blobs_report = qsuite_storage::blobs::gc_unreferenced_blobs(
+                &layout.blobs_dir(),
+                &active_blobs,
+                qsuite_jobs::maintenance::MODEL_BLOB_GC_MIN_AGE,
+                dry_run,
+            )?;
+            println!(
+                "{prefix}model blobs: {} files, {} bytes",
+                blobs_report.deleted_blobs, blobs_report.freed_bytes
+            );
+            let active_sources =
+                qsuite_backtest_store::BacktestStore::from_pool(store.pool().clone())
+                    .active_strategy_source_hashes()?;
+            let compiler = qsuite_strategy_compiler::StrategyCompiler::new(
+                layout.clone(),
+                "cargo",
+                "qbacktest",
+            );
+            let strat_report = compiler.gc_cache(&active_sources, dry_run)?;
+            println!(
+                "{prefix}strategy cache: {} plugins, {} dirs, {} bytes",
+                strat_report.deleted_plugins, strat_report.deleted_dirs, strat_report.freed_bytes
             );
             if !jobs.failures.is_empty() {
                 return Err(format!(
@@ -204,7 +234,10 @@ fn check_database(db: &Connection) -> Result<()> {
     check_database_schema(db, "main")
 }
 
-fn check_immutable_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<()> {
+fn check_immutable_database(
+    path: &Path,
+    cfg: &sqlite::SqliteConfig,
+) -> Result<std::collections::BTreeSet<String>> {
     let mut uri = read_only_uri(path)?;
     uri.push_str("&immutable=1");
     let db = Connection::open_with_flags(
@@ -223,11 +256,12 @@ fn check_immutable_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<(
     check_database_connection(&db)
 }
 
-fn check_database_connection(db: &Connection) -> Result<()> {
+fn check_database_connection(db: &Connection) -> Result<std::collections::BTreeSet<String>> {
     let tx = db.unchecked_transaction()?;
     check_database(&tx)?;
+    let hashes = qsuite_factor_store::active_model_blob_hashes_in(&tx)?;
     tx.commit()?;
-    Ok(())
+    Ok(hashes)
 }
 
 fn read_only_uri(path: &Path) -> Result<String> {

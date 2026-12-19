@@ -126,7 +126,7 @@
 
 为实现**研究、回测与未来实盘共用同一套模型资产与推理路径**（不生成仅用于回测的中间打分 Parquet）：
 
-1. **归档位置**：`StorageLayout::models_artifacts_dir()` 指向 `<home_dir>/artifacts/models/`。每折模型文本通过 `atomic_write_bytes` 原子写入 `<home_dir>/artifacts/models/<spec_hash[..16]>/fold_<fold_index>.txt`，并记录相对路径与 SHA-256。
+1. **统一 CAS 归档位置**：`StorageLayout::blobs_dir()` 指向 `<home_dir>/blobs/`。组合因子的全折模型快照（`Vec<FoldModelSnapshot>`）序列化后经 `zstd` 压缩打包为单个不可变内容寻址对象，通过 `qsuite_storage::blobs::put_blob` 原子写入 `<home_dir>/blobs/<sha256[..2]>/<sha256>`，并在 `factor_lgbm_specs.model_blob_sha256` 中仅记录该 64 位小写 SHA-256 指纹（零磁盘路径存储，与未来 GRU 等神经网络权重共用同一套 CAS 增量热备与引用计数 GC 底座）。
 2. **按观察日选折规则**（`select_fold_index`）：在任意区间 `[start, end]`（实际加载观察日 `[prev_trade_date(start) ..= end]`）推理时，对每个观察日 `obs_date`：
    - 若 `obs_date < first_fold.pred_start`（更久远的历史）：使用**最旧一折（fold 0）**；
    - 若 `obs_date > last_fold.pred_end`（更新的行情 / 未来实盘）：使用**最新一折（last fold）**；
@@ -144,11 +144,12 @@
 2. **复用 `factor_parents` 与 `factor_evals`**：
    - `qfactor combine` 注册 `kind = 'lgbm'` 因子时，自动将所有输入公式因子的 `id` 写入 `factor_parents`（作为该组合因子的父节点）；
    - 训练完的样本外评测报告直接通过 `factor_evals` 持久化，状态自动置为 `evaluated`；后续对该组合因子执行 `qfactor eval` 换区间或换评测口径时，新评测记录同样写入 `factor_evals`。
-3. **新增 1:1 实现扩展表 `factor_lgbm_specs`**：
+3. **新增 1:1 实现扩展表 `factor_lgbm_specs`**（经 Migration `v14: lgbm_model_blobs` 将原多文件 `model_artifacts_json` 升级为单列 CAS 指纹 `model_blob_sha256`）：
    ```sql
    CREATE TABLE factor_lgbm_specs (
        factor_id               INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
        base_factor_id          INTEGER REFERENCES factors(id), -- 派生来源组合模型 ID（Migration v12 新增）
+       factor_set_id           INTEGER,                        -- 输入因子集 ID（Migration v13 新增）
        train_universe          TEXT NOT NULL,
        train_benchmark         TEXT NOT NULL,
        train_min_list_days     INTEGER NOT NULL,
@@ -156,7 +157,7 @@
        train_end_date          TEXT NOT NULL,
        combine_config_json     TEXT NOT NULL,
        input_factors_json      TEXT NOT NULL, -- 输入因子元数据与完整 expr_toml 快照
-       model_artifacts_json    TEXT NOT NULL, -- 每折 fold_index, pred_start, pred_end, best_iteration, model_path, sha256
+       model_blob_sha256       TEXT NOT NULL, -- 全折 zstd 压缩模型包在 blobs/ CAS 中的 64 位 SHA-256（Migration v14）
        folds_json              TEXT NOT NULL, -- 每折训练/验证/预测样本数与早停 loss 摘要
        feature_importance_json TEXT NOT NULL, -- 跨折平均 gain / split / active_folds 重要性排名
        oos_predicted_cells     INTEGER NOT NULL

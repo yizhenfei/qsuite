@@ -213,7 +213,12 @@ fn online_backup_includes_committed_wal_and_rotates_daily_and_weekly_copies() {
     assert!(fourth.iter().all(|path| path.is_file()));
     assert!(unrelated.is_file());
     assert_eq!(
-        maintenance_timestamps(layout).last_backup_at,
+        worker
+            .manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_backup_at,
         Some(at(13, 19))
     );
 }
@@ -306,7 +311,12 @@ fn same_date_backups_survive_failures_before_publication() {
     }
     assert!(previous.iter().all(|path| path.is_file()));
     assert_eq!(
-        maintenance_timestamps(layout).last_backup_at,
+        worker
+            .manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_backup_at,
         Some(at(13, 19))
     );
 }
@@ -332,11 +342,21 @@ fn backup_failure_preserves_both_tiers_and_worker_recovers_on_success() {
     let failed = alert(&worker, BACKUP_FAILED.kind).unwrap();
     assert!(failed.summary.contains("already exists"));
     assert_eq!(
-        maintenance_timestamps(layout).last_backup_at,
+        worker
+            .manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_backup_at,
         Some(at(6, 19))
     );
     assert_eq!(
-        maintenance_timestamps(layout).last_quick_check_at,
+        worker
+            .manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_quick_check_at,
         Some(sunday)
     );
     assert!(first.iter().all(|path| path.is_file()));
@@ -355,11 +375,21 @@ fn backup_failure_preserves_both_tiers_and_worker_recovers_on_success() {
     assert!(!first[0].exists());
     assert!(first[1].is_file());
     assert_eq!(
-        maintenance_timestamps(layout).last_backup_at,
+        worker
+            .manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_backup_at,
         Some(at(14, 19))
     );
     assert_eq!(
-        maintenance_timestamps(layout).last_quick_check_at,
+        worker
+            .manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_quick_check_at,
         Some(sunday)
     );
 }
@@ -379,7 +409,15 @@ fn explicit_backup_leaves_existing_paths_and_sqlite_sidecars_untouched() {
     let source_sidecar = layout.db_dir().join("qsuite.db-journal");
     assert!(backup(&source_sidecar).is_err());
     assert!(!source_sidecar.exists());
-    assert!(maintenance_timestamps(layout).last_backup_at.is_none());
+    assert!(
+        worker
+            .manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_backup_at
+            .is_none()
+    );
 
     fs::remove_file(orphan).unwrap();
     assert_eq!(backup(&target).unwrap(), std::slice::from_ref(&target));
@@ -387,8 +425,13 @@ fn explicit_backup_leaves_existing_paths_and_sqlite_sidecars_untouched() {
     assert!(backup(&target).is_err());
     assert_eq!(fs::read_to_string(target).unwrap(), "existing destination");
     assert_eq!(
-        maintenance_timestamps(layout).last_backup_at,
-        Some(at(6, 19))
+        worker
+            .manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_backup_at,
+        None
     );
 }
 
@@ -426,7 +469,7 @@ fn worker_truncates_wal_and_resolves_its_alert_after_readers_release() {
     reader_transaction.commit().unwrap();
 
     let today = at(7, 19).date_naive();
-    let mut state = read_state(&layout.db_dir().join(WORKER_STATE_FILE)).unwrap();
+    let mut state = worker.manager.store().get_maintenance_state().unwrap();
     assert!(worker.checkpoint_and_optimize(today, &mut state).is_none());
     assert_eq!(
         fs::metadata(layout.db_dir().join("qsuite.db-wal"))
@@ -506,4 +549,138 @@ fn worker_leaves_read_only_market_untouched() {
     assert!(alert(&worker, STORAGE_ALERT.kind).is_none());
     assert!(orphan.is_file());
     assert_eq!(fs::read_dir(manifest.parent().unwrap()).unwrap().count(), 2);
+}
+
+#[test]
+fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
+    use qsuite_storage::blobs::{blob_path, read_blob};
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let layout = StorageLayout::new(home.clone(), PathSource::Cli);
+    let settings = StorageSettings {
+        backup_keep_daily: 1,
+        backup_keep_weekly: 1,
+        ..Default::default()
+    };
+    layout.ensure_dirs().unwrap();
+    let mut db = Connection::open(layout.db_path()).unwrap();
+    sqlite::migrate(
+        &mut db,
+        "factor",
+        &qsuite_factor_store::FACTOR_MIGRATIONS[..13],
+    )
+    .unwrap();
+    sqlite::migrate(
+        &mut db,
+        "backtest",
+        &qsuite_backtest_store::BACKTEST_MIGRATIONS[..3],
+    )
+    .unwrap();
+    sqlite::migrate(&mut db, "jobs", &crate::JOBS_MIGRATIONS[..14]).unwrap();
+    db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at)
+        VALUES(7,'lgbm','','combo','manual','d','d');
+        INSERT INTO jobs(id,title,pricing_model,currency,max_cost_per_factor,window_secs,created_at,updated_at,config_toml_path)
+        VALUES(1,'mine','model','USD','1',10,'d','d','missing/config.toml');").unwrap();
+    let model = "tree\nversion=v4\n";
+    let raw = serde_json::json!([{"fold_index":0,"pred_start":"2025-01-02","pred_end":"2025-01-03","best_iteration":3,
+        "model_path":"combo/fold_0.txt","sha256":format!("{:x}",Sha256::digest(model.as_bytes()))}]);
+    db.execute("INSERT INTO factor_lgbm_specs(factor_id,train_universe,train_benchmark,train_min_list_days,
+        train_start_date,train_end_date,combine_config_json,input_factors_json,model_artifacts_json,
+        folds_json,feature_importance_json,oos_predicted_cells) VALUES(7,'all-stock','index',30,'s','e','{}','[]',?1,'[]','[]',1)",[raw.to_string()]).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut db).unwrap();
+    drop(db);
+    for (name, text) in [
+        ("jobs/1/run.log", "mining"),
+        ("jobs/1/run.log.1.gz", "segment"),
+        ("artifacts/backtests/tasks/2/run.log", "backtest"),
+        ("artifacts/models/combo/fold_0.txt", model),
+        (
+            "db/.storage-maintenance.json",
+            r#"{"last_quick_check_at":"2026-12-01T19:00:00Z"}"#,
+        ),
+        ("db/.last-backup-at.json", r#""2026-12-02T19:00:00Z""#),
+        (".local-qworker.toml", "stale"),
+    ] {
+        let path = home.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    assert!(matches!(
+        Store::open(&layout, &settings, false),
+        Err(JobsError::Invalid(_))
+    ));
+    assert!(home.join("artifacts/models/combo/fold_0.txt").exists());
+    fs::write(home.join("jobs/1/config.toml"), "[llm]").unwrap();
+    let store = Store::open(&layout, &settings, false).unwrap();
+    assert_eq!(store.get_job(1).unwrap().config_toml, "[llm]");
+    assert_eq!(
+        fs::read_to_string(layout.task_log_path(1)).unwrap(),
+        "mining"
+    );
+    assert_eq!(
+        fs::read_to_string(layout.task_log_dir(1).join("run.log.1.gz")).unwrap(),
+        "segment"
+    );
+    assert_eq!(
+        fs::read_to_string(layout.task_log_path(2)).unwrap(),
+        "backtest"
+    );
+    let times = store.maintenance_timestamps().unwrap();
+    assert_eq!(times.last_quick_check_at, Some(at(1, 19)));
+    assert_eq!(times.last_backup_at, Some(at(2, 19)));
+    for retired in [
+        "jobs",
+        "artifacts",
+        "db/.storage-maintenance.json",
+        "db/.last-backup-at.json",
+        ".local-qworker.toml",
+    ] {
+        assert!(!home.join(retired).exists());
+    }
+    let sha = qsuite_factor_store::active_model_blob_hashes_in(&store.pool().read())
+        .unwrap()
+        .pop_first()
+        .unwrap();
+    let bytes = read_blob(&layout.blobs_dir(), &sha).unwrap();
+    let folds = qsuite_factor_types::combine::decode_fold_models_blob(&bytes).unwrap();
+    assert_eq!(folds[0].model_str, model);
+    fs::remove_dir_all(&layout.backup_dir).unwrap();
+    let dest = root.path().join("manual.db");
+    backup_now(&layout, &settings, at(5, 19), Some(&dest)).unwrap();
+    assert!(dest.is_file());
+    assert!(!layout.backup_dir.exists());
+    assert_eq!(
+        store.maintenance_timestamps().unwrap().last_backup_at,
+        Some(at(2, 19))
+    );
+    let backups = backup_now(&layout, &settings, at(6, 19), None).unwrap();
+    assert_eq!(read_blob(&layout.backup_blobs_dir(), &sha).unwrap(), bytes);
+    fs::remove_file(blob_path(&layout.blobs_dir(), &sha).unwrap()).unwrap();
+    assert!(backup_now_with_store(&store, &layout, &settings, at(7, 19), None).is_err());
+    assert!(backups.iter().all(|path| path.is_file()));
+    assert_eq!(
+        store.maintenance_timestamps().unwrap().last_backup_at,
+        Some(at(6, 19))
+    );
+    store
+        .pool()
+        .write_tx(|tx| {
+            tx.execute("DELETE FROM factor_lgbm_specs", [])?;
+            Ok::<_, JobsError>(())
+        })
+        .unwrap();
+    backup_now_with_store(&store, &layout, &settings, at(7, 19), None).unwrap();
+    assert_eq!(read_blob(&layout.backup_blobs_dir(), &sha).unwrap(), bytes);
+    backup_now_with_store(&store, &layout, &settings, at(13, 19), None).unwrap();
+    assert!(
+        !blob_path(&layout.backup_blobs_dir(), &sha)
+            .unwrap()
+            .exists()
+    );
+    store.set_last_backup_at(at(11, 19)).unwrap();
+    assert_eq!(
+        store.maintenance_timestamps().unwrap().last_backup_at,
+        Some(at(13, 19))
+    );
 }

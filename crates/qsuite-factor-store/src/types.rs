@@ -1,6 +1,6 @@
 use crate::FactorStoreError;
 use qsuite_factor_types::combine::{
-    CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary, StoredModelArtifact,
+    CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
@@ -440,7 +440,7 @@ pub struct LgbmFactorSpec {
     pub train_end_date: String,
     pub combine_config: CombineConfig,
     pub input_factors: Vec<LgbmInputFactorSnapshot>,
-    pub model_artifacts: Vec<StoredModelArtifact>,
+    pub model_blob_sha256: String,
     pub folds: Vec<FoldSummary>,
     pub feature_importance: Vec<FeatureImportanceRow>,
     pub oos_predicted_cells: usize,
@@ -457,7 +457,7 @@ pub struct CreateLgbmFactorInput<'a> {
     pub parent_ids: &'a [i64],
     pub train_min_list_days: i32,
     pub input_factors: &'a [LgbmInputFactorSnapshot],
-    pub model_artifacts: &'a [StoredModelArtifact],
+    pub model_blob_sha256: &'a str,
     pub report: &'a CombineReport,
 }
 

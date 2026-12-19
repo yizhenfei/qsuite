@@ -33,7 +33,7 @@ pub trait FactorResearchExt {
     fn archive_lgbm_factor_in_study(
         &self,
         study_id: i64,
-        models_dir: &Path,
+        blobs_dir: &Path,
         input: CreateLgbmFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)>;
     fn evaluate_accepted_lgbm_on_segment_with_backend(
@@ -41,7 +41,7 @@ pub trait FactorResearchExt {
         study_id: i64,
         segment_seq: i32,
         backend: &mut dyn KernelBackend,
-        models_dir: &Path,
+        blobs_dir: &Path,
         stop: Option<&AtomicBool>,
     ) -> Result<usize>;
     fn evaluate_accepted_lgbm_on_segment(
@@ -49,7 +49,7 @@ pub trait FactorResearchExt {
         study_id: i64,
         segment_seq: i32,
         market: &mut DataEngine,
-        models_dir: &Path,
+        blobs_dir: &Path,
         library_path: Option<&Path>,
         stop: Option<&AtomicBool>,
     ) -> Result<usize>;
@@ -57,14 +57,14 @@ pub trait FactorResearchExt {
         &self,
         run_id: i64,
         backend: &mut dyn KernelBackend,
-        models_dir: &Path,
+        blobs_dir: &Path,
         stop: Option<&AtomicBool>,
     ) -> Result<StudyCombineRunRecord>;
     fn execute_study_combine_run(
         &self,
         run_id: i64,
         market: &mut DataEngine,
-        models_dir: &Path,
+        blobs_dir: &Path,
         library_path: Option<&Path>,
         compute_threads: Option<usize>,
         stop: Option<&AtomicBool>,
@@ -113,17 +113,17 @@ impl FactorResearchExt for FactorStore {
     fn archive_lgbm_factor_in_study(
         &self,
         study_id: i64,
-        models_dir: &Path,
+        blobs_dir: &Path,
         input: CreateLgbmFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)> {
-        combine::archive_lgbm_factor_in_study(self, study_id, models_dir, input)
+        combine::archive_lgbm_factor_in_study(self, study_id, blobs_dir, input)
     }
     fn evaluate_accepted_lgbm_on_segment(
         &self,
         study_id: i64,
         segment_seq: i32,
         market: &mut DataEngine,
-        models_dir: &Path,
+        blobs_dir: &Path,
         library_path: Option<&Path>,
         stop: Option<&AtomicBool>,
     ) -> Result<usize> {
@@ -133,7 +133,7 @@ impl FactorResearchExt for FactorStore {
                 study_id,
                 segment_seq,
                 backend,
-                models_dir,
+                blobs_dir,
                 stop,
             )
         })
@@ -143,7 +143,7 @@ impl FactorResearchExt for FactorStore {
         study_id: i64,
         segment_seq: i32,
         backend: &mut dyn KernelBackend,
-        models_dir: &Path,
+        blobs_dir: &Path,
         stop: Option<&AtomicBool>,
     ) -> Result<usize> {
         combine::evaluate_accepted_lgbm_on_segment_with_backend(
@@ -151,7 +151,7 @@ impl FactorResearchExt for FactorStore {
             study_id,
             segment_seq,
             backend,
-            models_dir,
+            blobs_dir,
             stop,
         )
     }
@@ -159,7 +159,7 @@ impl FactorResearchExt for FactorStore {
         &self,
         run_id: i64,
         market: &mut DataEngine,
-        models_dir: &Path,
+        blobs_dir: &Path,
         library_path: Option<&Path>,
         compute_threads: Option<usize>,
         stop: Option<&AtomicBool>,
@@ -170,17 +170,17 @@ impl FactorResearchExt for FactorStore {
                 .max(1),
         );
         KernelSession::with_local_cache_and_lgbm(market, &pool, library_path, |backend| {
-            self.execute_study_combine_run_with_backend(run_id, backend, models_dir, stop)
+            self.execute_study_combine_run_with_backend(run_id, backend, blobs_dir, stop)
         })
     }
     fn execute_study_combine_run_with_backend(
         &self,
         run_id: i64,
         backend: &mut dyn KernelBackend,
-        models_dir: &Path,
+        blobs_dir: &Path,
         stop: Option<&AtomicBool>,
     ) -> Result<StudyCombineRunRecord> {
-        combine::execute_study_combine_run_with_backend(self, run_id, backend, models_dir, stop)
+        combine::execute_study_combine_run_with_backend(self, run_id, backend, blobs_dir, stop)
     }
     fn curate_factors(
         &self,

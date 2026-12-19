@@ -41,6 +41,14 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
         name: "strategy_workbench",
         sql: include_str!("schema_v3.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 4,
+        name: "strategy_source_builds",
+        sql: "ALTER TABLE strategy_builds DROP COLUMN artifact_rel_path;
+              ALTER TABLE strategy_builds DROP COLUMN plugin_sha256;
+              ALTER TABLE strategy_builds DROP COLUMN abi_version;",
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 
@@ -141,17 +149,17 @@ impl BacktestStore {
         let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
 
         let strategy_id = if let Some(build) = strategy_build_id {
-            let (owner, hash): (i64, String) = tx
+            let owner: i64 = tx
                 .query_row(
-                    "SELECT strategy_id,plugin_sha256 FROM strategy_builds WHERE id=?",
+                    "SELECT strategy_id FROM strategy_builds WHERE id=?",
                     [build],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| r.get(0),
                 )
                 .optional()?
                 .ok_or_else(|| BacktestStoreError::NotFound(format!("build {build}")))?;
-            if strategy_id.is_some_and(|id| id != owner) || hash != plugin_sha256 {
+            if strategy_id.is_some_and(|id| id != owner) {
                 return Err(BacktestStoreError::InvalidInput(
-                    "strategy or plugin does not match build".into(),
+                    "strategy does not match build".into(),
                 ));
             }
             Some(owner)

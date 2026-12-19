@@ -856,7 +856,7 @@ fn factor_page_handles_missing_and_empty_databases() {
     std::fs::create_dir_all(&fixture.dir).unwrap();
     let mut conn = Connection::open(store.path()).unwrap();
     check_empty();
-    qsuite_storage::sqlite::migrate(&mut conn, "factor", FACTOR_MIGRATIONS).unwrap();
+    migrate_factor_namespace(&mut conn).unwrap();
     check_empty();
 }
 
@@ -913,7 +913,7 @@ fn v7_backfills_only_llm_factors_from_the_earliest_attempt() {
          (2,1,1,0,1,'a','hash_dup','{}','end'),
          (3,1,1,1,2,'b','hash_dup','{}','end');"
     ).unwrap();
-    migrate(&mut db, "factor", FACTOR_MIGRATIONS).unwrap();
+    migrate_factor_namespace(&mut db).unwrap();
     let models = db
         .prepare("SELECT source_model FROM factors ORDER BY id")
         .unwrap()
@@ -1269,7 +1269,6 @@ fn v2_migrates_and_persists_mining_audit() {
 fn migrates_v4_and_archives_lgbm_factor() {
     use qsuite_factor_types::combine::{
         CombineConfig, CombineFactorMeta, CombineReport, FeatureImportanceRow, FoldSummary,
-        StoredModelArtifact,
     };
 
     let fixture = Fixture::empty();
@@ -1378,14 +1377,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
             expr_toml: momentum.expr_toml,
         },
     ];
-    let artifacts = [StoredModelArtifact {
-        fold_index: 0,
-        pred_start: date,
-        pred_end: date,
-        best_iteration: 4,
-        model_path: "archive/fold_0.txt".into(),
-        sha256: "checksum".into(),
-    }];
+    let model_sha = "a".repeat(64);
     let input = |name, parent_ids, report| CreateLgbmFactorInput {
         factor_set_id: None,
         base_factor_id: None,
@@ -1394,7 +1386,7 @@ fn migrates_v4_and_archives_lgbm_factor() {
         parent_ids,
         train_min_list_days: 30,
         input_factors: &snapshots,
-        model_artifacts: &artifacts,
+        model_blob_sha256: &model_sha,
         report,
     };
 
@@ -1460,13 +1452,13 @@ fn migrates_v4_and_archives_lgbm_factor() {
     assert_eq!(spec.train_min_list_days, 30);
     assert_eq!(spec.combine_config.train_window, 20);
     assert_eq!(spec.input_factors[1].expr_toml, snapshots[1].expr_toml);
-    assert_eq!(spec.model_artifacts, artifacts);
+    assert_eq!(spec.model_blob_sha256, model_sha);
     assert_eq!(spec.folds, combo.folds);
     assert_eq!(spec.feature_importance, combo.feature_importance);
     let full = store.get_factor_full_detail("lgbm_v1").unwrap();
     assert_eq!(full.evals[0].summary.id, eval_id);
     assert_eq!(full.evals[0].detail.yearly_breakdown[0].year, 2025);
-    assert_eq!(full.lgbm_spec.unwrap().model_artifacts, artifacts);
+    assert_eq!(full.lgbm_spec.unwrap().model_blob_sha256, model_sha);
 
     assert!(matches!(
         store.create_lgbm_factor(input(Some("lgbm_v1"), &parents, &combo)),
@@ -1951,7 +1943,7 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
             (1,1,1,'fallback','[','complexity_exceeded','{}','a'),
             (1,1,2,NULL,'[','parse_error','{}','a')", [&ca.expr_hash, a]).unwrap();
         if raw {
-            migrate(&mut db, "factor", FACTOR_MIGRATIONS).unwrap();
+            migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..13]).unwrap();
         } else {
             migrate_factor_schema(&mut db).unwrap();
         }
@@ -2120,10 +2112,34 @@ fn populated_v8_preserves_hash_and_backfills_missing_hash() {
     assert_fk(&db);
 }
 
+fn migrate_legacy_model_fixture(f: &Fixture, db: &mut Connection) {
+    use sha2::{Digest, Sha256};
+
+    let legacy = f.dir.join("artifacts/models");
+    let blobs = f.dir.join("blobs");
+    let text = b"tree\nversion=v4\n";
+    std::fs::create_dir_all(legacy.join("combo")).unwrap();
+    std::fs::write(legacy.join("combo/fold_0.txt"), text).unwrap();
+    let artifacts = serde_json::json!([{
+        "fold_index": 0, "pred_start": "2021-01-04", "pred_end": "2021-01-05",
+        "best_iteration": 1, "model_path": "combo/fold_0.txt",
+        "sha256": format!("{:x}", Sha256::digest(text))
+    }]);
+    db.execute(
+        "UPDATE factor_lgbm_specs SET model_artifacts_json=?1",
+        [artifacts.to_string()],
+    )
+    .unwrap();
+    migrate_factor_namespace_with_paths(db, Some(&legacy), Some(&blobs)).unwrap();
+    let hashes = FactorStore::active_model_blob_hashes_in(db).unwrap();
+    assert_eq!(hashes.len(), 1);
+    qsuite_storage::blobs::verify_blob(&blobs, hashes.first().unwrap()).unwrap();
+}
+
 #[test]
 fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
     let f = Fixture::empty();
-    let db = legacy_db(&f, 7);
+    let mut db = legacy_db(&f, 7);
     db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,status_note,source,created_at,updated_at) VALUES
  (7,'expr','formula','h','accepted','keep','llm','old','new'),
  (9,'lgbm','','combo','rejected','drop','manual','old','new'),
@@ -2137,6 +2153,7 @@ fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
  WITH data(id,fid,u,d) AS (VALUES(11,7,'all-etf','2019-01-01'),(12,7,'all-etf','2020-01-01'),(13,7,'all-etf','2021-01-01'),(14,7,'all-stock','2022-01-01'),(15,9,'all-stock','2023-01-01'))
  INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
  SELECT id,fid,id,d,d,d,1,u,'000905.SH',30,'market','vwap',0,0,1,1,'{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}',d FROM data;").unwrap();
+    migrate_legacy_model_fixture(&f, &mut db);
     let study = f.store.resolve_study(None).unwrap();
     assert_eq!(study.id, 1);
     assert_eq!(study.name, "legacy_baseline");
@@ -2451,7 +2468,7 @@ fn segment_visibility_and_production_locks() {
                 parent_ids: &parents,
                 train_min_list_days: 60,
                 input_factors: &[],
-                model_artifacts: &[],
+                model_blob_sha256: &"b".repeat(64),
                 report: &combo,
             },
         )
@@ -2711,6 +2728,7 @@ fn v12_preserves_model_specs_and_allows_queued_runs() {
     let mut db = legacy_db(&f, 11);
     db.execute_batch("INSERT INTO factors(id,name,expr_toml,expr_hash,kind,source,created_at,updated_at) VALUES(1,'old','','old','lgbm','manual','d','d');
  INSERT INTO factor_lgbm_specs VALUES(1,'all-stock','000300.SH',30,'s','e','{}','[]','[]','[]','[]',17);").unwrap();
+    migrate_legacy_model_fixture(&f, &mut db);
     migrate_factor_schema(&mut db).unwrap();
     assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_eq!(
@@ -2989,7 +3007,7 @@ fn v13_backfills_only_completed_accepted_expression_members() {
  (1,1,'completed','{}','{"accepted_factor_ids":[2]}','d','d');
  "#).unwrap();
     migrate_factor_schema(&mut db).unwrap();
-    assert_eq!(factor_version(&db), 13);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_eq!(
         db.query_row("SELECT count(*) FROM study_seed_runs", [], |r| r
             .get::<_, usize>(0))
@@ -3396,5 +3414,97 @@ fn batched_curation_evidence_agrees_with_scalar_lookup_across_chunks() {
         db.curation_evidence_ids(&[a.id], end, "funds")
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn v13_models_migrate_losslessly_and_failures_roll_back() {
+    use qsuite_factor_types::combine::{FoldModelSnapshot, decode_fold_models_blob};
+    use qsuite_storage::blobs::{blob_path, read_blob};
+    use sha2::{Digest, Sha256};
+
+    let f = Fixture::empty();
+    let legacy = f.dir.join("artifacts/models");
+    let blobs = f.dir.join("blobs");
+    let relative = "0123456789abcdef/fold_0.txt";
+    let path = legacy.join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(f.dir.join("db")).unwrap();
+    let db_path = f.dir.join("db/qsuite.db");
+    let mut db = Connection::open(&db_path).unwrap();
+    assert!(active_model_blob_hashes_in(&db).unwrap().is_empty());
+    qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..13]).unwrap();
+    db.execute_batch(
+        "INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at)
+        VALUES(7,'lgbm','','combo','manual','d','d');",
+    )
+    .unwrap();
+    let text = "tree\nversion=v4\n";
+    let raw = serde_json::json!([{
+        "fold_index":0,"pred_start":"2025-01-02","pred_end":"2025-01-03","best_iteration":3,
+        "model_path": relative,"sha256": format!("{:x}", Sha256::digest(text.as_bytes()))
+    }])
+    .to_string();
+    db.execute("INSERT INTO factor_lgbm_specs(factor_id, train_universe, train_benchmark, train_min_list_days,
+        train_start_date,train_end_date,combine_config_json,input_factors_json,model_artifacts_json,
+        folds_json,feature_importance_json,oos_predicted_cells) VALUES(7,'all-stock','index',30,'s','e','{}','[]',?1,'[]','[]',1)",[&raw]).unwrap();
+    assert!(migrate_factor_namespace_with_paths(&mut db, None, None).is_err());
+    std::fs::write(&path, "corrupt").unwrap();
+    assert!(
+        migrate_factor_namespace(&mut db)
+            .unwrap_err()
+            .to_string()
+            .contains("SHA-256 mismatch")
+    );
+    assert_eq!(factor_version(&db), 13);
+    assert!(
+        db.prepare("SELECT model_blob_sha256 FROM factor_lgbm_specs")
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT model_artifacts_json FROM factor_lgbm_specs",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        raw
+    );
+
+    std::fs::write(&path, text).unwrap();
+    migrate_factor_namespace(&mut db).unwrap();
+    assert_eq!(factor_version(&db), 14);
+    assert!(
+        db.prepare("SELECT model_artifacts_json FROM factor_lgbm_specs")
+            .is_err()
+    );
+    let sha: String = db
+        .query_row(
+            "SELECT model_blob_sha256 FROM factor_lgbm_specs WHERE factor_id=7",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        blob_path(&blobs, &sha).unwrap(),
+        blobs.join(&sha[..2]).join(&sha)
+    );
+    let bundle = read_blob(&blobs, &sha).unwrap();
+    assert_eq!(
+        decode_fold_models_blob(&bundle).unwrap(),
+        [FoldModelSnapshot {
+            fold_index: 0,
+            pred_start: "2025-01-02".parse().unwrap(),
+            pred_end: "2025-01-03".parse().unwrap(),
+            best_iteration: 3,
+            model_str: text.into(),
+        }]
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    assert_eq!(
+        FactorStore::open_cli_default(db_path)
+            .active_model_blob_hashes()
+            .unwrap(),
+        std::collections::BTreeSet::from([sha])
     );
 }

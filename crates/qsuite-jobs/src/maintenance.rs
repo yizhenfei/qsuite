@@ -9,10 +9,10 @@ use std::{
 use chrono::{DateTime, Datelike, NaiveDate, TimeDelta, Timelike, Utc, Weekday};
 use qsuite_storage::{
     StorageLayout, StorageSettings,
-    fs::{DiskUsage, atomic_write_bytes, disk_usage, ensure_dir},
+    fs::{DiskUsage, disk_usage, ensure_dir},
     sqlite::{self, SqliteConfig},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use tempfile::{TempDir, TempPath};
 use tokio::sync::watch;
 
@@ -22,50 +22,22 @@ use crate::{JobManager, JobsError, Result, Store, maintain_job_logs};
 #[path = "maintenance_tests.rs"]
 mod tests;
 
-const BACKUP_TIMESTAMP_FILE: &str = ".last-backup-at.json";
-const WORKER_STATE_FILE: &str = ".storage-maintenance.json";
+pub const MODEL_BLOB_GC_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 const SQLITE_SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 const WAL_FAILURE_DAYS: u32 = 3;
 const MARKET_GC_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default, Deserialize, Serialize)]
-struct MaintenanceState {
+#[serde(default)]
+pub(crate) struct MaintenanceState {
     last_daily_date: Option<NaiveDate>,
-    last_quick_check_at: Option<DateTime<Utc>>,
+    pub(crate) last_quick_check_at: Option<DateTime<Utc>>,
     wal_failure_days: u32,
 }
 
 pub struct MaintenanceTimestamps {
     pub last_backup_at: Option<DateTime<Utc>>,
     pub last_quick_check_at: Option<DateTime<Utc>>,
-}
-
-pub fn maintenance_timestamps(layout: &StorageLayout) -> MaintenanceTimestamps {
-    MaintenanceTimestamps {
-        last_backup_at: read_state(&layout.db_dir().join(BACKUP_TIMESTAMP_FILE)),
-        last_quick_check_at: read_state::<MaintenanceState>(
-            &layout.db_dir().join(WORKER_STATE_FILE),
-        )
-        .and_then(|state| state.last_quick_check_at),
-    }
-}
-
-fn read_state<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let result = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
-        Err(error) if error.kind() == ErrorKind::NotFound => return None,
-        Err(error) => Err(error),
-    };
-    result
-        .inspect_err(|error| {
-            tracing::warn!(path = %path.display(), %error, "could not read storage maintenance state");
-        })
-        .ok()
-}
-
-fn write_state(path: &Path, value: &impl Serialize) -> Result<()> {
-    atomic_write_bytes(path, &serde_json::to_vec(value)?)?;
-    Ok(())
 }
 
 pub struct StorageMaintenanceWorker {
@@ -125,8 +97,14 @@ impl StorageMaintenanceWorker {
         }
 
         let layout = self.manager.layout();
-        let state_path = layout.db_dir().join(WORKER_STATE_FILE);
-        let mut state: MaintenanceState = read_state(&state_path).unwrap_or_default();
+        let store = self.manager.store();
+        let mut state = match store.get_maintenance_state() {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::warn!(%error,"could not read storage maintenance state");
+                return;
+            }
+        };
         let today = now.date_naive();
         if state.last_daily_date.is_some_and(|date| date >= today) {
             return;
@@ -134,7 +112,7 @@ impl StorageMaintenanceWorker {
 
         let wal_issue = self.checkpoint_and_optimize(today, &mut state);
         if self.settings.backup_enabled && !backup_tiers(layout, &self.settings, today).is_empty() {
-            let failures = match backup_now(layout, &self.settings, now, None) {
+            let failures = match backup_now_with_store(store, layout, &self.settings, now, None) {
                 Ok(paths) => {
                     tracing::info!(?paths, "SQLite backup published");
                     Vec::new()
@@ -146,18 +124,28 @@ impl StorageMaintenanceWorker {
         if quick_check_due(&state, &self.settings, today) {
             self.check_integrity(now, &mut state);
         }
-        if let Err(error) = maintain_job_logs(self.manager.store(), &self.settings, now, false) {
+        if let Err(error) = maintain_job_logs(store, layout, &self.settings, now, false) {
             tracing::error!(%error, "job log maintenance failed");
         }
 
         let storage_issues: Vec<_> = wal_issue
             .into_iter()
             .chain(self.collect_market_snapshots())
+            .chain(
+                self.collect_model_blobs()
+                    .err()
+                    .map(|e| format!("Model blob maintenance failed: {e}")),
+            )
+            .chain(
+                self.collect_strategy_cache()
+                    .err()
+                    .map(|e| format!("Strategy cache maintenance failed: {e}")),
+            )
             .collect();
         update_alert(self.alert_sink(), STORAGE_ALERT, &storage_issues);
 
         state.last_daily_date = Some(today);
-        if let Err(error) = write_state(&state_path, &state) {
+        if let Err(error) = store.set_maintenance_state(&state) {
             tracing::error!(%error, "could not save storage maintenance state");
         }
     }
@@ -238,12 +226,7 @@ impl StorageMaintenanceWorker {
     }
 
     fn check_integrity(&self, now: DateTime<Utc>, state: &mut MaintenanceState) {
-        let failures = match sqlite::open_read_only(
-            &self.manager.layout().db_path(),
-            &SqliteConfig::from(&self.settings),
-        )
-        .and_then(|connection| sqlite::quick_check(&connection))
-        {
+        let failures = match sqlite::quick_check(&self.manager.db_pool().read()) {
             Ok(diagnostics) => {
                 state.last_quick_check_at = Some(now);
                 if diagnostics == ["ok"] {
@@ -255,6 +238,26 @@ impl StorageMaintenanceWorker {
             Err(error) => vec![error.to_string()],
         };
         update_alert(self.alert_sink(), DB_INTEGRITY_ERROR, &failures);
+    }
+
+    fn collect_model_blobs(&self) -> Result<()> {
+        let keep = self.manager.factor_store().active_model_blob_hashes()?;
+        qsuite_storage::blobs::gc_unreferenced_blobs(
+            &self.manager.layout().blobs_dir(),
+            &keep,
+            MODEL_BLOB_GC_MIN_AGE,
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn collect_strategy_cache(&self) -> Result<()> {
+        let keep = self
+            .manager
+            .backtest_store()
+            .active_strategy_source_hashes()?;
+        self.manager.strategy_compiler().gc_cache(&keep, false)?;
+        Ok(())
     }
 
     fn collect_market_snapshots(&self) -> Option<String> {
@@ -371,6 +374,26 @@ pub fn backup_now(
     now: DateTime<Utc>,
     dest: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    backup_impl(None, layout, settings, now, dest)
+}
+
+pub fn backup_now_with_store(
+    store: &Store,
+    layout: &StorageLayout,
+    settings: &StorageSettings,
+    now: DateTime<Utc>,
+    dest: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    backup_impl(Some(store), layout, settings, now, dest)
+}
+
+fn backup_impl(
+    store: Option<&Store>,
+    layout: &StorageLayout,
+    settings: &StorageSettings,
+    now: DateTime<Utc>,
+    dest: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
     let date = now.date_naive();
     let tiers = backup_tiers(layout, settings, date);
     let targets = if let Some(dest) = dest {
@@ -390,7 +413,7 @@ pub fn backup_now(
         ));
     }
 
-    let _lock = backup_lock(layout)?;
+    let _lock = dest.is_none().then(|| backup_lock(layout)).transpose()?;
     let mut stages = Vec::new();
     let replace = dest.is_none();
     for target in &targets {
@@ -407,10 +430,26 @@ pub fn backup_now(
     }
 
     let source = staged_backup(&stages[0]);
-    let connection = sqlite::open_read_only(&layout.db_path(), &SqliteConfig::from(settings))?;
-    connection.pragma_update(None, "query_only", false)?;
-    sqlite::vacuum_into(&connection, &source)?;
-    drop(connection);
+    let config = SqliteConfig::from(settings);
+    if let Some(store) = store {
+        let target = source.clone();
+        store
+            .pool()
+            .with_writer(move |conn| sqlite::vacuum_into(conn, &target))?;
+    } else {
+        let connection = sqlite::open_read_only(&layout.db_path(), &config)?;
+        connection.pragma_update(None, "query_only", false)?;
+        sqlite::vacuum_into(&connection, &source)?;
+    }
+    if replace {
+        let staged = sqlite::open_read_only(&source, &config)?;
+        let active = qsuite_factor_store::active_model_blob_hashes_in(&staged)?;
+        qsuite_storage::blobs::sync_blobs_incremental(
+            &layout.blobs_dir(),
+            &layout.backup_blobs_dir(),
+            &active,
+        )?;
+    }
     for stage in &stages[1..] {
         let copy = staged_backup(stage);
         fs::copy(&source, &copy)?;
@@ -450,12 +489,8 @@ pub fn backup_now(
         qsuite_storage::fs::sync_file_for_path(parent, backup_parent(target))?;
     }
 
-    let timestamp_path = layout.db_dir().join(BACKUP_TIMESTAMP_FILE);
-    let last: Option<DateTime<Utc>> = read_state(&timestamp_path);
-    if last.is_none_or(|last| last < now)
-        && let Err(error) = write_state(&timestamp_path, &now)
-    {
-        tracing::warn!(%error, "could not record SQLite backup time");
+    if !replace {
+        return Ok(targets);
     }
     for (tier, expired) in tiers.iter().zip(expired) {
         if let Err(error) = rotate_backups(&tier.dir, expired) {
@@ -463,7 +498,43 @@ pub fn backup_now(
             break;
         }
     }
+    if let Err(error) = prune_backup_blobs(layout, &config) {
+        tracing::warn!(%error,"could not prune backup blobs");
+    }
+    let recorded = match store {
+        Some(store) => store.set_last_backup_at(now),
+        None => Store::open(layout, settings, false).and_then(|s| s.set_last_backup_at(now)),
+    };
+    if let Err(error) = recorded {
+        tracing::warn!(%error,"could not record SQLite backup time");
+    }
     Ok(targets)
+}
+
+fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<()> {
+    let mut keep = std::collections::BTreeSet::new();
+    for dir in [layout.backup_daily_dir(), layout.backup_weekly_dir()] {
+        if !dir.try_exists()? {
+            continue;
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if entry.file_type()?.is_file() && name.starts_with("qsuite-") && name.ends_with(".db")
+            {
+                let conn = sqlite::open_read_only(&entry.path(), config)?;
+                keep.extend(qsuite_factor_store::active_model_blob_hashes_in(&conn)?);
+            }
+        }
+    }
+    qsuite_storage::blobs::gc_unreferenced_blobs(
+        &layout.backup_blobs_dir(),
+        &keep,
+        Duration::ZERO,
+        false,
+    )?;
+    Ok(())
 }
 
 const DAILY_FORMAT: &str = "%Y-%m-%d";
@@ -542,9 +613,7 @@ fn validate_backup_target(path: &Path, replace: bool) -> Result<()> {
         ))
     })?;
     let name = name.to_string_lossy();
-    if SQLITE_SIDECARS.iter().any(|suffix| name.ends_with(suffix))
-        || matches!(name.as_ref(), WORKER_STATE_FILE | BACKUP_TIMESTAMP_FILE)
-    {
+    if SQLITE_SIDECARS.iter().any(|suffix| name.ends_with(suffix)) {
         return Err(JobsError::Invalid(format!(
             "backup destination uses a reserved file name: {}",
             path.display()

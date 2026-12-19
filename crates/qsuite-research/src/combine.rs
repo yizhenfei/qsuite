@@ -1,16 +1,15 @@
 use super::{Result, invalid, parse_stored};
-use qsuite_combine::{CombineReport, FoldModelSnapshot, StoredModelArtifact, predict_on_view};
+use qsuite_combine::{
+    FoldModelSnapshot, decode_fold_models_blob, encode_fold_models_blob, predict_on_view,
+};
 use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, NeutralizeMode};
 use qsuite_factor_store::*;
-use qsuite_storage::fs::{atomic_write_bytes, ensure_dir};
+use qsuite_storage::blobs::{put_blob, read_blob};
 use qsuite_worker_proto::{
     ComputeRequest, ComputeResponse, EvalLgbmRequest, KernelBackend, KernelProgress, ProtoError,
     RunCombineRequest, WireCombineInputFactor,
 };
-use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
-    io,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -49,90 +48,37 @@ fn segment_template(study: &StudyRecord, seq: i32) -> Result<EvalConfig> {
     Ok(cfg)
 }
 
-fn with_archive<T>(
-    models_dir: &Path,
-    result: &CombineReport,
-    save: impl FnOnce(&[StoredModelArtifact]) -> Result<Option<T>>,
-) -> Result<Option<T>> {
-    let prefix = &result.combo_hash[..16];
-
-    let combo_dir = models_dir.join(prefix);
-
-    ensure_dir(&combo_dir, 0o750)?;
-    let archive_lock = File::open(&combo_dir)?;
-    archive_lock.lock()?;
-    let mut written = Vec::new();
-    let model_artifacts = result
-        .fold_models
-        .iter()
-        .map(|model| {
-            let model_path = format!("{prefix}/fold_{}.txt", model.fold_index);
-            let path = models_dir.join(&model_path);
-            let bytes = model.model_str.as_bytes();
-            match fs::read(&path) {
-                Ok(existing) if existing == bytes => {}
-                Ok(_) => {
-                    return Err(FactorStoreError::Storage(format!(
-                        "model archive differs at {}",
-                        path.display()
-                    )));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    atomic_write_bytes(&path, bytes)?;
-                    written.push(path);
-                }
-                Err(error) => return Err(error.into()),
-            }
-            Ok(StoredModelArtifact {
-                fold_index: model.fold_index,
-                pred_start: model.pred_start,
-                pred_end: model.pred_end,
-                best_iteration: model.best_iteration,
-                model_path,
-                sha256: format!("{:x}", Sha256::digest(bytes)),
-            })
-        })
-        .collect::<Result<Vec<_>>>();
-
-    let saved = model_artifacts.and_then(|artifacts| save(&artifacts));
-    if !matches!(saved, Ok(Some(_))) {
-        for path in written {
-            let _ = fs::remove_file(path);
-        }
-    }
-    drop(archive_lock);
-    saved
+fn write_models(blobs_dir: &Path, folds: &[FoldModelSnapshot]) -> Result<String> {
+    let bundle = encode_fold_models_blob(folds).map_err(invalid)?;
+    Ok(put_blob(blobs_dir, &bundle)?)
 }
 
 pub(super) fn archive_lgbm_factor_in_study(
     store: &FactorStore,
     study_id: i64,
-    models_dir: &Path,
+    blobs_dir: &Path,
     input: CreateLgbmFactorInput<'_>,
 ) -> Result<(FactorRecord, i64)> {
-    with_archive(models_dir, input.report, |model_artifacts| {
-        store
-            .create_lgbm_factor_in_study(
-                study_id,
-                CreateLgbmFactorInput {
-                    model_artifacts,
-                    ..input
-                },
-            )
-            .map(Some)
-    })?
-    .ok_or_else(|| FactorStoreError::Storage("archive interrupted".into()))
+    let sha = write_models(blobs_dir, &input.report.fold_models)?;
+    store.create_lgbm_factor_in_study(
+        study_id,
+        CreateLgbmFactorInput {
+            model_blob_sha256: &sha,
+            ..input
+        },
+    )
 }
+
 pub fn evaluate_archived_lgbm_factor(
     spec: &LgbmFactorSpec,
-    models_dir: &Path,
+    blobs_dir: &Path,
     library_path: Option<&Path>,
     context: &EvalContext,
     config: &EvalConfig,
     factor: &FactorRecord,
 ) -> Result<FactorEvalReport> {
     let checked = spec.checked_inputs()?;
-    let models = read_models(spec, models_dir)?;
+    let models = read_models(spec, blobs_dir)?;
     let signals = predict_on_view(
         context.0,
         spec.combine_config.preprocess,
@@ -146,50 +92,16 @@ pub fn evaluate_archived_lgbm_factor(
         .evaluate_signal_matrix(&values, &factor.expr_hash, spec.warmup_days(), config)
         .map_err(eval_error)
 }
-fn read_models(spec: &LgbmFactorSpec, models_dir: &Path) -> Result<Vec<FoldModelSnapshot>> {
-    spec.model_artifacts
-        .iter()
-        .map(|artifact| {
-            let relative = Path::new(&artifact.model_path);
-            if relative.as_os_str().is_empty()
-                || relative
-                    .components()
-                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err(FactorStoreError::Storage(format!(
-                    "invalid model artifact path: {}",
-                    relative.display()
-                )));
-            }
-            let path = models_dir.join(relative);
-            let bytes = fs::read(&path).map_err(|error| {
-                FactorStoreError::Storage(format!("cannot read model {}: {error}", path.display()))
-            })?;
-            if format!("{:x}", Sha256::digest(&bytes)) != artifact.sha256 {
-                return Err(FactorStoreError::Storage(format!(
-                    "SHA-256 mismatch for model {}",
-                    path.display()
-                )));
-            }
-            let model_str = String::from_utf8(bytes).map_err(|error| {
-                FactorStoreError::Storage(format!("invalid model text {}: {error}", path.display()))
-            })?;
-            Ok(FoldModelSnapshot {
-                fold_index: artifact.fold_index,
-                pred_start: artifact.pred_start,
-                pred_end: artifact.pred_end,
-                best_iteration: artifact.best_iteration,
-                model_str,
-            })
-        })
-        .collect()
+fn read_models(spec: &LgbmFactorSpec, blobs_dir: &Path) -> Result<Vec<FoldModelSnapshot>> {
+    let bytes = read_blob(blobs_dir, &spec.model_blob_sha256)?;
+    decode_fold_models_blob(&bytes).map_err(|e| FactorStoreError::Storage(e.to_string()))
 }
 
 pub(super) fn execute_study_combine_run_with_backend(
     store: &FactorStore,
     run_id: i64,
     backend: &mut dyn KernelBackend,
-    models_dir: &Path,
+    blobs_dir: &Path,
     stop: Option<&AtomicBool>,
 ) -> Result<StudyCombineRunRecord> {
     let local = AtomicBool::new(false);
@@ -261,9 +173,8 @@ pub(super) fn execute_study_combine_run_with_backend(
             expr_toml: f.expr_toml.clone(),
         })
         .collect::<Vec<_>>();
-    let saved = with_archive(models_dir, &report, |model_artifacts| {
-        store.complete_study_combine_run(run_id, &report, &snapshots, model_artifacts, Some(stop))
-    });
+    let sha = write_models(blobs_dir, &report.fold_models)?;
+    let saved = store.complete_study_combine_run(run_id, &report, &snapshots, &sha, Some(stop));
     match saved {
         Ok(Some(run)) => Ok(run),
         Ok(None) | Err(FactorStoreError::Interrupted(_)) => {
@@ -278,7 +189,7 @@ pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
     study_id: i64,
     segment_seq: i32,
     backend: &mut dyn KernelBackend,
-    models_dir: &Path,
+    blobs_dir: &Path,
     stop: Option<&AtomicBool>,
 ) -> Result<usize> {
     let local = AtomicBool::new(false);
@@ -293,7 +204,7 @@ pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let fold_models = read_models(&spec, models_dir)?;
+        let fold_models = read_models(&spec, blobs_dir)?;
         let inputs = spec
             .input_factors
             .into_iter()

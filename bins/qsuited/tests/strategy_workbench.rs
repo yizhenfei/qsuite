@@ -336,8 +336,17 @@ fn recovery_requeues_interrupted_backtests_and_preserves_the_queue() {
     let first = enqueue();
     let second = enqueue();
     store.claim_next_queued_backtest_task().unwrap().unwrap();
+    manager.db_pool().write_tx(|tx|{
+        tx.execute("INSERT INTO task_checkpoints(task_id,commit_seq,schema_version,snapshot_ref,cursor_json,updated_at)
+            VALUES(?1,1,1,'artifacts/strategies/old.so',json_object('build',?2,'segment',1,'request',json('{}')),'t')",rusqlite::params![first,build.id])?;
+        Ok::<_,qsuite_jobs::JobsError>(())
+    }).unwrap();
     drop(manager);
     let restarted = JobManager::new(cfg).unwrap();
+    let (reference,source):(Option<String>,String)=restarted.db_pool().read().query_row(
+        "SELECT snapshot_ref,json_extract(cursor_json,'$.source_sha256') FROM task_checkpoints WHERE task_id=?",[first],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert!(reference.is_none());
+    assert_eq!(source, build.source_sha256);
     let interrupted = store.get_backtest_task(first).unwrap();
     assert_eq!(interrupted.status, BacktestTaskStatus::Queued);
     assert!(interrupted.error_message.is_none());
@@ -413,6 +422,7 @@ async fn strategy_workbench() {
         )
         .await;
     }
+    fs::remove_dir_all(manager.layout().strategies_cache_dir()).unwrap();
     let first = submit(&router, &tasks, body("baseline")).await;
     wait_task(&manager, first, true).await;
     assert!(manager.scheduler_demand().scalable_core_secs() > 0.);
@@ -447,7 +457,7 @@ async fn strategy_workbench() {
             .any(|scope| scope.starts_with("backtest:"))
     );
     let home = &manager.layout().home_dir;
-    assert!(!home.join(".local-qworker.toml").exists());
+    assert!(!manager.layout().local_worker_config_path().exists());
     let cache = home.join("remote");
     let manifest = DataStore::new(&cache).read_manifest().unwrap();
     assert!(
@@ -469,6 +479,17 @@ async fn strategy_workbench() {
     assert_eq!(trade.security_id, "600008.SH");
     assert_eq!(trade.price.parse::<Decimal>().unwrap(), Decimal::from(805));
     let logs = fs::read_to_string(manager.backtest_task_log_path(first)).unwrap();
+    assert!(logs.contains("透明编译"), "{logs}");
+    assert_eq!(
+        manager
+            .backtest_store()
+            .get_strategy_detail("momentum")
+            .unwrap()
+            .latest_build
+            .unwrap()
+            .build_seq,
+        1
+    );
     assert!(logs.contains("remote strategy init"), "{logs}");
     assert_eq!(logs.matches("等待算力节点").count(), 1);
     worker.kill().await.unwrap();

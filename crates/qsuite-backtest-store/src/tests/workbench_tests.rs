@@ -18,6 +18,52 @@ fn migrate_populated_v2() {
     assert!(old.factor_bindings.is_empty());
 }
 
+#[test]
+fn v4_preserves_build_source_and_records_runtime_plugin_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("v3.db");
+    let mut conn = Connection::open(&path).unwrap();
+    sqlite::migrate(&mut conn, "backtest", &BACKTEST_MIGRATIONS[..3]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO strategies(id,name,source_code,created_at,updated_at)
+         VALUES (1,'sample','draft','d','d');
+         INSERT INTO strategy_builds(id,strategy_id,build_seq,source_code,source_sha256,
+             plugin_sha256,artifact_rel_path,abi_version,meta_name,meta_version,
+             meta_description,compile_duration_ms,created_at)
+         VALUES (7,1,1,'frozen','source','old','old.so',1,'sample','1','',1,'d');
+         UPDATE strategies SET latest_build_id=7 WHERE id=1;",
+    )
+    .unwrap();
+    let db = BacktestStore::open_cli(&path).unwrap();
+    let build = db.get_strategy_build("sample", 7).unwrap();
+    assert_eq!(build.source_code, "frozen");
+    assert_eq!(build.source_sha256, "source");
+    assert!(
+        !conn
+            .prepare(
+                "SELECT 1 FROM pragma_table_info('strategy_builds')
+                 WHERE name IN ('artifact_rel_path','plugin_sha256','abi_version')",
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    let save = |id| {
+        db.save_run_with_lineage(
+            None,
+            None,
+            None,
+            "rebuilt",
+            Some(id),
+            Some(7),
+            &[],
+            result(),
+        )
+    };
+    assert!(matches!(save(2), Err(BacktestStoreError::InvalidInput(_))));
+    assert_eq!(save(1).unwrap().plugin_sha256, "rebuilt");
+}
+
 fn draft() -> CreateStrategyInput {
     CreateStrategyInput {
         name: " sample ".into(),
@@ -77,7 +123,7 @@ fn build(db: &BacktestStore, id: i64) -> StrategyBuildRecord {
         id,
         &RecordBuildSuccessInput {
             source_code: draft.source_code,
-            plugin_sha256: "sha".into(),
+            source_sha256: "a".repeat(64),
             factor_slots: draft.factor_slots,
             param_specs: draft.param_specs,
             ..Default::default()
@@ -146,7 +192,12 @@ fn builds_survive_draft_edits_and_failures() {
             (1, 1, 1, 1)
         );
     }
+    assert_eq!(
+        db.active_strategy_source_hashes().unwrap(),
+        std::collections::BTreeSet::from(["a".repeat(64)])
+    );
     db.delete_strategy("sample").unwrap();
+    assert!(db.active_strategy_source_hashes().unwrap().is_empty());
     assert!(db.get_strategy_detail("sample").is_err());
 }
 
@@ -193,6 +244,7 @@ fn run_queries_obey_visibility_and_preserve_order() {
     );
     let detail = db.get_run_detail_in_study(1, 1, a).unwrap();
     assert_eq!(detail.trade_count, 1);
+    assert_eq!(detail.summary.plugin_sha256, "sha");
     assert_eq!(detail.frozen_source_code.as_deref(), Some("original"));
     assert_eq!(detail.equity_curve, result().equity_curve);
     let trades = |id, side, offset| {
@@ -249,6 +301,7 @@ fn tasks_claim_finish_cancel_and_recover() {
     let running = claim();
     assert_eq!((running.id, running.status), (first, Running));
     assert!(running.started_at.is_some());
+    assert_eq!(running.build_source_sha256, b.source_sha256);
     let run = save(&db, &b, 1, 1);
     assert_eq!(
         db.complete_backtest_task(first, run).unwrap().status,

@@ -60,7 +60,7 @@ def production_layout(args):
         )
         if source is None:
             if args.empty_market and args.empty_db:
-                return None, None, ()
+                return None, None, None, ()
             raise ValueError(f"no production config in {config_dir}; use --source-config")
     source = source.absolute()
     if not source.is_file():
@@ -85,7 +85,7 @@ def production_layout(args):
         resolve_path("cache_dir", home / "cache"),
         resolve_path("backup_dir", home / "backups"),
     )
-    return source, market, protected
+    return source, home, market, protected
 
 
 def at_or_below(path, parent):
@@ -145,6 +145,20 @@ def copy_market(source, target, with_raw):
                 entry.chmod(entry.stat().st_mode | stat.S_IWUSR)
 
 
+def copy_blobs(prod_home, target_blobs):
+    source = (prod_home / "blobs").resolve(strict=True)
+    optimized = ["--reflink=auto"] if sys.platform == "linux" else ["-c"]
+    if subprocess.run(["cp", "-a", *optimized, source, target_blobs], stderr=subprocess.PIPE).returncode:
+        remove_copy(target_blobs)
+        subprocess.run(["cp", "-a", source, target_blobs], check=True)
+    enable_directory_access(target_blobs)
+    for directory, children, files in os.walk(target_blobs):
+        for name in children + files:
+            entry = Path(directory) / name
+            if entry.is_symlink() and not entry.resolve().is_relative_to(target_blobs.parent):
+                raise ValueError(f"blob symlink would point outside the sandbox: {entry}")
+
+
 def backup_database(source, dest):
     qsuited = shutil.which("qsuited")
     if qsuited is None:
@@ -170,7 +184,7 @@ def initialize(args):
     if os.path.lexists(output_config):
         raise ValueError(f"config already exists: {output_config}")
 
-    source, prod_market, protected = production_layout(args)
+    source, prod_home, prod_market, protected = production_layout(args)
     target = (args.dir or root / ".dev-home").resolve()
     for path in protected:
         if at_or_below(target, path) or at_or_below(path, target):
@@ -201,6 +215,7 @@ def initialize(args):
     marker = target / ".qsuite-init"
     reserved = False
     db_created = False
+    blobs_created = False
     market_created = False
     published = False
     try:
@@ -218,6 +233,9 @@ def initialize(args):
                 copy_market(prod_market, market, args.with_raw)
         if not args.empty_db:
             backup_database(source, db / "qsuite.db")
+            if prod_home is not None and (prod_home / "blobs").is_dir():
+                blobs_created = True
+                copy_blobs(prod_home, target / "blobs")
 
         with tempfile.TemporaryDirectory(prefix=".qsuite-config.", dir=root) as stage:
             config = Path(stage) / "qsuited.toml"
@@ -227,6 +245,8 @@ def initialize(args):
             published = True
     finally:
         if not published:
+            if blobs_created:
+                remove_copy(target / "blobs")
             if market_created:
                 remove_copy(market)
             if db_created:

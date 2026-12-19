@@ -85,3 +85,56 @@ fn home_flag_is_rejected() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("unexpected argument '--home'"), "{stderr}");
 }
+
+#[test]
+fn daemon_daily_file_requires_explicit_log_directory() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    for explicit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("qsuited.toml");
+        let log = if explicit {
+            "log_dir = 'home/logs'"
+        } else {
+            ""
+        };
+        fs::write(&config, format!("[paths]\nhome_dir = 'home'\n{log}\n")).unwrap();
+        let stderr = dir.path().join("stderr");
+        let mut daemon = Command::new(env!("CARGO_BIN_EXE_qsuited"))
+            .args(["--bind", "127.0.0.1:0", "--config"])
+            .arg(config)
+            .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) && daemon.try_wait().unwrap().is_none() {
+            if fs::read_to_string(&stderr)
+                .unwrap()
+                .contains("qsuited listening")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = daemon.kill();
+        daemon.wait().unwrap();
+        let output = fs::read_to_string(stderr).unwrap();
+        assert!(output.contains("qsuited listening"), "{output}");
+        let logs = dir.path().join("home/logs");
+        let files = fs::read_dir(&logs)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("qsuited.log."))
+            .count();
+        assert_eq!(files, usize::from(explicit));
+        if explicit {
+            assert!(
+                fs::read_to_string(logs.join(format!("qsuited.log.{}", Utc::now().date_naive())))
+                    .unwrap()
+                    .contains("qsuited listening")
+            );
+        }
+    }
+}

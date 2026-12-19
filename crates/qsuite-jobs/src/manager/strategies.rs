@@ -5,6 +5,11 @@ use qsuite_backtest_store::{
 use qsuite_strategy_compiler::{CompileOutcome, StrategyCompiler};
 
 impl JobManager {
+    pub(crate) fn strategy_compiler(&self) -> StrategyCompiler {
+        let cfg = &self.inner.cfg;
+        StrategyCompiler::new(cfg.layout.clone(), &cfg.cargo_bin, &cfg.qbacktest_bin)
+    }
+
     pub async fn compile_strategy(
         &self,
         target: String,
@@ -43,10 +48,7 @@ impl JobManager {
             .await?;
         let compiled = self
             .blocking(move |manager| {
-                let cfg = &manager.inner.cfg;
-                let compiler =
-                    StrategyCompiler::new(cfg.layout.clone(), &cfg.cargo_bin, &cfg.qbacktest_bin);
-                let outcome = compiler.compile(&source_code)?;
+                let outcome = manager.strategy_compiler().compile(&source_code)?;
                 Ok((outcome, source_code))
             })
             .await;
@@ -58,15 +60,13 @@ impl JobManager {
                 Ok((
                     CompileOutcome::Succeeded {
                         source_sha256,
-                        plugin_sha256,
-                        artifact_rel_path,
-                        abi_version,
                         meta_name,
                         meta_version,
                         meta_description,
                         diagnostics,
                         compiler_output,
                         duration_ms,
+                        ..
                     },
                     source_code,
                 )) => {
@@ -74,9 +74,6 @@ impl JobManager {
                         id,
                         &RecordBuildSuccessInput {
                             source_sha256,
-                            plugin_sha256,
-                            artifact_rel_path,
-                            abi_version,
                             meta_name,
                             meta_version,
                             meta_description,

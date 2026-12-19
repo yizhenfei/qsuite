@@ -13,7 +13,7 @@ use qsuite_store::hash_and_size_file;
 use rusqlite::{Connection, params};
 
 use super::super::{check_database_connection, check_immutable_database, read_only_uri};
-use super::{Assets, Result, checked_absolute, disjoint, path_text, regular_file};
+use super::{Assets, Result, checked_absolute, disjoint, regular_file};
 
 type Fingerprint = (u64, String);
 pub(super) type Summary = Vec<(&'static str, u64)>;
@@ -76,6 +76,7 @@ impl Sources {
         conn: &mut Connection,
         layout: &StorageLayout,
         inspect_assets: Option<(&mut Assets, Option<&Path>)>,
+        prepared: Option<&Assets>,
     ) -> Result<Summary> {
         let dry_run = inspect_assets.is_some();
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")?;
@@ -140,23 +141,6 @@ impl Sources {
                 import_sequences(&tx, schema)?;
             }
         }
-        if !dry_run && self.scheduler.is_some() {
-            let mut statement = tx.prepare("SELECT id FROM jobs ORDER BY id")?;
-            let ids = statement
-                .query_map([], |row| row.get::<_, i64>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for id in ids {
-                let config = layout.job_config_path(id);
-                let log = layout.job_log_path(id);
-                if tx.execute(
-                    "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE id = ?3",
-                    params![path_text(&config)?, path_text(&log)?, id],
-                )? != 1
-                {
-                    return Err(format!("could not update migrated paths for job {id}").into());
-                }
-            }
-        }
         if !dry_run {
             super::super::check_database(&tx)?;
         }
@@ -165,9 +149,44 @@ impl Sources {
         for (_, schema) in sources {
             conn.execute_batch(&format!("DETACH DATABASE {schema}"))?;
         }
-        qsuite_factor_store::migrate_factor_namespace(conn)?;
+        let research_dir = self
+            .research
+            .path
+            .parent()
+            .ok_or("research database has no parent")?;
+        let legacy_models = research_dir.join("artifacts/models");
+        let blobs = layout.home_dir.join(super::STAGE).join("blobs");
+        qsuite_factor_store::migrate_factor_namespace_with_paths(
+            conn,
+            Some(&legacy_models),
+            Some(&blobs),
+        )?;
         sqlite::migrate(conn, "backtest", BACKTEST_MIGRATIONS)?;
-        sqlite::migrate(conn, "jobs", JOBS_MIGRATIONS)?;
+        sqlite::migrate_with(
+            conn,
+            "jobs",
+            JOBS_MIGRATIONS,
+            |tx, migration| -> Result<()> {
+                if migration.version == 15 {
+                    if let Some(assets) = prepared {
+                        for (id, config) in &assets.configs {
+                            if tx.execute(
+                                "UPDATE jobs SET config_toml=?1 WHERE id=?2",
+                                params![config, id],
+                            )? != 1
+                            {
+                                return Err(format!(
+                                    "could not migrate configuration for job {id}"
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    tx.execute_batch("ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;")?;
+                }
+                Ok(())
+            },
+        )?;
         qsuite_storage::tasks::migrate_task_schema(conn)?;
         Ok(summary)
     }
@@ -245,7 +264,7 @@ fn attach(conn: &Connection, schema: &str, path: &Path, immutable: bool) -> Resu
 pub(in crate::storage_cli) fn check_source_database(
     path: &Path,
     cfg: &sqlite::SqliteConfig,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
     let source = Source::read(path)?;
     if !source.has_wal() {
         let result = check_immutable_database(path, cfg);
@@ -473,9 +492,7 @@ fn job_assets(
         let id: i64 = row.get(0)?;
         let config: String = row.get(1)?;
         let log: String = row.get(2)?;
-        let target_config = layout.job_config_path(id);
-        let target_log = layout.job_log_path(id);
-        assets.add_dir(layout.job_dir(id).strip_prefix(&layout.home_dir)?);
+        let target_log = layout.task_log_path(id);
         let managed_config = Path::new("configs").join(format!("job_{id}.toml"));
         let managed_log = Path::new("logs").join(format!("job_{id}.log"));
         let recorded_log = Path::new(&log);
@@ -500,18 +517,24 @@ fn job_assets(
             );
         };
         let log_source = checked_absolute(&state.join(managed_log))?;
-        for (source, target, required) in [
-            (config_source, &target_config, !config.is_empty()),
-            (log_source, &target_log, false),
-        ] {
-            disjoint(&layout.home_dir, &source)?;
-            if regular_file(&source)?.is_some() {
-                assets.add_file(source, target.strip_prefix(&layout.home_dir)?.to_path_buf())?;
-            } else if required {
-                return Err(
-                    format!("missing configuration for job {id}: {}", source.display()).into(),
-                );
-            }
+        disjoint(&layout.home_dir, &config_source)?;
+        disjoint(&layout.home_dir, &log_source)?;
+        if regular_file(&config_source)?.is_some() {
+            assets
+                .configs
+                .insert(id, fs::read_to_string(&config_source)?);
+        } else if !config.is_empty() {
+            return Err(format!(
+                "missing configuration for job {id}: {}",
+                config_source.display()
+            )
+            .into());
+        }
+        if regular_file(&log_source)?.is_some() {
+            assets.add_file(
+                log_source,
+                target_log.strip_prefix(&layout.home_dir)?.to_path_buf(),
+            )?;
         }
     }
     Ok(())

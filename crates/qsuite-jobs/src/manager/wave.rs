@@ -137,7 +137,7 @@ impl JobManager {
             }
         };
         let run = || -> std::result::Result<String, LlmError> {
-            let raw = std::fs::read_to_string(&job.config_toml_path)?;
+            let raw = job.config_toml.clone();
             let mut config = MineConfig::deserialize_toml(&raw)?;
             config.llm.protocol.clone_from(&wave.protocol);
             config.llm.model.clone_from(&wave.api_model);

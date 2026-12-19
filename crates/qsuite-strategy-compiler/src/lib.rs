@@ -7,6 +7,7 @@ use qsuite_strategy_sdk::{ABI_VERSION, ffi::LAYOUT_HASH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     env::consts::{DLL_EXTENSION, DLL_PREFIX, DLL_SUFFIX},
     fs::{self, OpenOptions},
     io,
@@ -46,7 +47,6 @@ pub enum CompileOutcome {
     Succeeded {
         source_sha256: String,
         plugin_sha256: String,
-        artifact_rel_path: String,
         abi_version: u32,
         meta_name: String,
         meta_version: String,
@@ -61,6 +61,116 @@ pub enum CompileOutcome {
         duration_ms: u64,
     },
 }
+#[derive(Debug, Clone)]
+pub struct CachedPlugin {
+    pub plugin_sha256: String,
+    pub bytes: Vec<u8>,
+    pub recompiled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct StrategyCacheGcReport {
+    pub deleted_plugins: usize,
+    pub deleted_dirs: usize,
+    pub freed_bytes: u64,
+}
+
+pub fn current_abi_cache_key() -> String {
+    format!(
+        "abi-v{ABI_VERSION}-{LAYOUT_HASH:016x}-{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+fn sdk_cache_key() -> String {
+    format!("sdk-v{ABI_VERSION}-{LAYOUT_HASH:016x}")
+}
+
+fn cached_plugin(path: &Path) -> Option<CachedPlugin> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(CachedPlugin {
+        plugin_sha256: hash(&bytes),
+        bytes,
+        recompiled: false,
+    })
+}
+
+fn cache_entries(root: &Path) -> io::Result<Option<fs::ReadDir>> {
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(root).map(Some),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected cache directory {}", root.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn entry_size(entry: &fs::DirEntry) -> io::Result<u64> {
+    let meta = entry.metadata()?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut total = 0;
+    for child in fs::read_dir(entry.path())? {
+        total += entry_size(&child?)?;
+    }
+    Ok(total)
+}
+
+impl StrategyCacheGcReport {
+    fn discard(&mut self, entry: &fs::DirEntry, dry_run: bool) -> io::Result<()> {
+        self.freed_bytes += entry_size(entry)?;
+        self.deleted_dirs += 1;
+        if !dry_run {
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_plugins(
+        &mut self,
+        dir: &Path,
+        active: &BTreeSet<String>,
+        dry_run: bool,
+    ) -> io::Result<()> {
+        for file in fs::read_dir(dir)? {
+            let file = file?;
+            if !file.file_type()?.is_file() {
+                continue;
+            }
+            let path = file.path();
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none() || active.contains(stem) {
+                continue;
+            }
+            let meta = file.metadata()?;
+            if file.file_name().as_encoded_bytes().starts_with(b".tmp.")
+                && meta.modified()?.elapsed().unwrap_or_default() < Duration::from_secs(3600)
+            {
+                continue;
+            }
+            self.deleted_plugins += 1;
+            self.freed_bytes += meta.len();
+            if !dry_run {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StrategyCompiler {
     pub layout: StorageLayout,
@@ -151,7 +261,97 @@ impl StrategyCompiler {
             inspect_timeout: Duration::from_secs(10),
         }
     }
+    pub fn cached_plugin_path(&self, source_sha256: &str) -> PathBuf {
+        self.layout
+            .strategies_cache_dir()
+            .join(current_abi_cache_key())
+            .join(format!("{source_sha256}.{DLL_EXTENSION}"))
+    }
+
+    pub fn gc_cache(
+        &self,
+        active_source_hashes: &BTreeSet<String>,
+        dry_run: bool,
+    ) -> io::Result<StrategyCacheGcReport> {
+        let mut report = StrategyCacheGcReport::default();
+        let abi = current_abi_cache_key();
+        if let Some(entries) = cache_entries(&self.layout.strategies_cache_dir())? {
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name() != abi.as_str() {
+                    report.discard(&entry, dry_run)?;
+                } else if entry.file_type()?.is_dir() {
+                    report.prune_plugins(&entry.path(), active_source_hashes, dry_run)?;
+                }
+            }
+        }
+        let sdk = sdk_cache_key();
+        if let Some(entries) = cache_entries(&self.layout.strategy_build_cache_dir())? {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                if name.as_encoded_bytes().starts_with(b"sdk-v")
+                    && name != sdk.as_str()
+                    && entry.file_type()?.is_dir()
+                {
+                    report.discard(&entry, dry_run)?;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn ensure_compiled(
+        &self,
+        expected_source_sha256: &str,
+        source: &str,
+    ) -> io::Result<Result<CachedPlugin, CompileOutcome>> {
+        if qsuite_storage::blobs::validate_sha256(expected_source_sha256).is_err()
+            || hash(source.as_bytes()) != expected_source_sha256
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid or mismatched strategy source SHA-256",
+            ));
+        }
+        let path = self.cached_plugin_path(expected_source_sha256);
+        if let Some(plugin) = cached_plugin(&path) {
+            return Ok(Ok(plugin));
+        }
+        self.compile_locked(|root| {
+            if let Some(plugin) = cached_plugin(&path) {
+                return Ok(Ok(plugin));
+            }
+            match self.build(root, source)? {
+                CompileOutcome::Succeeded { plugin_sha256, .. } => Ok(Ok(CachedPlugin {
+                    plugin_sha256,
+                    bytes: fs::read(&path)?,
+                    recompiled: true,
+                })),
+                failed @ CompileOutcome::Failed { .. } => Ok(Err(failed)),
+            }
+        })
+    }
+
     pub fn compile(&self, source: &str) -> io::Result<CompileOutcome> {
+        self.compile_locked(|root| self.build(root, source))
+    }
+
+    fn compile_locked<T>(&self, run: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        let root = self.layout.strategy_build_cache_dir();
+        fs::create_dir_all(root.join("work"))?;
+        let root = root.canonicalize()?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join("compile.lock"))?;
+        lock.lock()?;
+        run(&root)
+    }
+
+    fn build(&self, root: &Path, source: &str) -> io::Result<CompileOutcome> {
         let start = Instant::now();
         let duration = || start.elapsed().as_millis() as u64;
         let mut diagnostics = Vec::new();
@@ -169,17 +369,7 @@ impl StrategyCompiler {
                 "expected nonempty strategy source up to 256 KiB".into(),
             );
         }
-        let root = self.layout.cache_dir.join("strategy-build");
-        fs::create_dir_all(root.join("work"))?;
-        let root = root.canonicalize()?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(root.join("compile.lock"))?;
-        lock.lock()?;
-        let sdk = root.join(format!("sdk-v{ABI_VERSION}-{LAYOUT_HASH:016x}"));
+        let sdk = root.join(sdk_cache_key());
         fs::create_dir_all(sdk.join("src"))?;
         for (file, text) in SDK {
             let path = sdk.join(file);
@@ -261,7 +451,6 @@ unsafe_code = "deny"
         )?;
         let plugin = dir.join(format!("plugin.{DLL_EXTENSION}"));
         fs::write(&plugin, &bytes)?;
-        drop(lock);
         let mut inspect = Command::new(&self.qbacktest_bin);
         inspect.args(["inspect", "--format", "json"]).arg(&plugin);
         let output = match command_output(inspect, self.inspect_timeout) {
@@ -294,19 +483,13 @@ unsafe_code = "deny"
             compiler_output.push_str("plugin ABI or SHA-256 mismatch");
             return failed(diagnostics, compiler_output);
         }
-        let artifacts = self.layout.strategies_dir();
-        fs::create_dir_all(&artifacts)?;
-        let path = artifacts.join(format!("{plugin_sha256}{DLL_SUFFIX}"));
+        let source_sha256 = hash(source.as_bytes());
+        let path = self.cached_plugin_path(&source_sha256);
+        fs::create_dir_all(path.parent().expect("cache path includes ABI directory"))?;
         atomic_write_bytes(&path, &bytes).map_err(io::Error::other)?;
-        let artifact_rel_path = path
-            .strip_prefix(&self.layout.home_dir)
-            .map_err(io::Error::other)?
-            .to_string_lossy()
-            .into_owned();
         Ok(CompileOutcome::Succeeded {
-            source_sha256: hash(source.as_bytes()),
+            source_sha256,
             plugin_sha256,
-            artifact_rel_path,
             abi_version: info.abi_version,
             meta_name: info.metadata.name,
             meta_version: info.metadata.version,

@@ -182,7 +182,7 @@ pub(crate) struct WorkerCluster {
     stale_child: AtomicBool,
     lightgbm: Option<PathBuf>,
     root: PathBuf,
-    home: PathBuf,
+    local_config_path: PathBuf,
     bin: PathBuf,
     grace: u64,
     child: tokio::sync::Mutex<JoinSet<std::io::Result<std::process::ExitStatus>>>,
@@ -234,7 +234,7 @@ impl WorkerCluster {
             stale_child: AtomicBool::new(false),
             root: cfg.layout.market_dir(),
             lightgbm: cfg.lightgbm_library_path.clone(),
-            home: cfg.layout.home_dir.clone(),
+            local_config_path: cfg.layout.local_worker_config_path(),
             bin: cfg.qworker_bin.clone(),
             grace: cfg.shutdown_grace_secs,
             token,
@@ -519,6 +519,7 @@ impl WorkerCluster {
         {
             child.shutdown().await;
         }
+        let _ = std::fs::remove_file(&self.local_config_path);
         self.serving.store(false, Ordering::Release);
         self.closing.send_replace(true);
         self.nodes.lock().unwrap().clear();
@@ -532,7 +533,7 @@ impl WorkerCluster {
             .lock()
             .unwrap()
             .ok_or_else(|| ProtoError::Config("local worker listener unavailable".into()))?;
-        let path = self.home.join(".local-qworker.toml");
+        let path = &self.local_config_path;
         #[derive(Serialize)]
         struct LocalConfig<'a> {
             node: LocalNode<'a>,
@@ -573,7 +574,9 @@ impl WorkerCluster {
                 .map(|library_path| LocalLightgbm { library_path }),
         })
         .map_err(|_| ProtoError::Config("invalid local worker configuration".into()))?;
-        qsuite_storage::fs::atomic_write_str(&path, &settings).map_err(std::io::Error::other)?;
+        qsuite_storage::fs::ensure_dir(path.parent().unwrap(), 0o700)
+            .map_err(std::io::Error::other)?;
+        qsuite_storage::fs::atomic_write_str(path, &settings).map_err(std::io::Error::other)?;
         let mut cmd = Command::new(&self.bin);
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         configure_allocator(&mut cmd, |key| std::env::var_os(key).is_some());

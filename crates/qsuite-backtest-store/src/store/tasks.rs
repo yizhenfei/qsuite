@@ -7,7 +7,8 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 
-const SELECT: &str = "SELECT t.*, s.name AS strategy_name, b.build_seq, b.artifact_rel_path
+const SELECT: &str =
+    "SELECT t.*, s.name AS strategy_name, b.build_seq, b.source_sha256 AS build_source_sha256
              FROM backtest_tasks t
              JOIN strategies s ON s.id=t.strategy_id
              JOIN strategy_builds b ON b.id=t.strategy_build_id";
@@ -22,7 +23,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<BacktestTaskRecord> {
         strategy_name: r.get("strategy_name")?,
         strategy_build_id: r.get("strategy_build_id")?,
         build_seq: r.get("build_seq")?,
-        artifact_rel_path: r.get("artifact_rel_path")?,
+        build_source_sha256: r.get("build_source_sha256")?,
         status: text_column(r, "status", |v| {
             BacktestTaskStatus::deserialize(serde::de::value::StrDeserializer::<
                 serde::de::value::Error,

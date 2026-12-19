@@ -207,7 +207,7 @@ function Diagnostics({ detail, diagnostics, jump }: {
   if (!b || strategy.last_compile_status !== 'succeeded') return null;
   return <div className="surface factor-card">
     <div className="toolbar-actions">最新构建 v{b.build_seq}<span>{b.meta_name} ({b.meta_version})</span>
-      <span className="mono muted">{b.compile_duration_ms}ms · SHA-256 {b.plugin_sha256.slice(0, 12)}</span></div>
+      <span className="mono muted">{b.compile_duration_ms}ms · SHA-256 {b.source_sha256.slice(0, 12)}</span></div>
     {!!warnings.length && <details><summary>编译警告 ({warnings.length})</summary>{list(warnings)}</details>}
   </div>;
 }

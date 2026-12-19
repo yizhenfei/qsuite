@@ -1,14 +1,12 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
+    fmt,
     path::Path,
 };
 
 use qsuite_backtest::BacktestConfig;
 use qsuite_backtest_store::{BacktestFactorBinding, valid_strategy_slot};
-use qsuite_combine::{
-    FoldModelSnapshot, StoredModelArtifact, compute_factor_signals, predict_combo_signals,
-};
+use qsuite_combine::{compute_factor_signals, decode_fold_models_blob, predict_combo_signals};
 use qsuite_core::{SecurityId, TradeDate};
 use qsuite_eval::UniverseSpec;
 use qsuite_factor::FactorSpec;
@@ -17,7 +15,6 @@ use qsuite_factor_store::{FactorDetail, FactorKind, FactorStore, TargetRef};
 use qsuite_storage::{StorageLayout, sqlite::SqliteConfig};
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{FactorView, Symbol};
-use sha2::{Digest, Sha256};
 
 type DailyFactors = BTreeMap<TradeDate, Vec<FactorView>>;
 
@@ -86,7 +83,7 @@ pub fn resolve_in_study(
     let mut bindings = Vec::new();
     let mut resolved = BTreeSet::new();
     let store = FactorStore::open_cli_lazy(layout.db_path(), sqlite);
-    let models_dir = layout.models_artifacts_dir();
+    let blobs_dir = layout.blobs_dir();
     let mut engine = qsuite_data_engine::DataEngine::new(market.clone());
     let mut factors = BTreeMap::new();
     for (slot, target) in parsed {
@@ -107,7 +104,7 @@ pub fn resolve_in_study(
         }
         let daily = resolve_source(
             &detail,
-            &models_dir,
+            &blobs_dir,
             &mut engine,
             config,
             library_path,
@@ -130,7 +127,7 @@ pub fn resolve_in_study(
 
 fn resolve_source(
     detail: &FactorDetail,
-    models_dir: &Path,
+    blobs_dir: &Path,
     market: &mut qsuite_data_engine::DataEngine,
     config: &BacktestConfig,
     library_path: Option<&Path>,
@@ -144,11 +141,8 @@ fn resolve_source(
                 .lgbm_spec
                 .as_ref()
                 .ok_or("missing LightGBM specification")?;
-            let models = spec
-                .model_artifacts
-                .iter()
-                .map(|artifact| load_model(models_dir, artifact))
-                .collect::<Result<Vec<_>, _>>()?;
+            let bundle = qsuite_storage::blobs::read_blob(blobs_dir, &spec.model_blob_sha256)?;
+            let models = decode_fold_models_blob(&bundle)?;
             let specs = spec
                 .input_factors
                 .iter()
@@ -185,31 +179,6 @@ fn resolve_source(
     rows.into_iter()
         .map(|(date, rows)| factor_views(rows).map(|daily| (date, daily)))
         .collect()
-}
-
-fn load_model(
-    models_dir: &Path,
-    artifact: &StoredModelArtifact,
-) -> Result<FoldModelSnapshot, Box<dyn std::error::Error>> {
-    let path = models_dir.join(&artifact.model_path);
-    let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let actual = format!("{:x}", Sha256::digest(&bytes));
-    if actual != artifact.sha256 {
-        return Err(format!(
-            "SHA-256 mismatch for {} (expected {}, got {actual})",
-            path.display(),
-            artifact.sha256
-        )
-        .into());
-    }
-    Ok(FoldModelSnapshot {
-        fold_index: artifact.fold_index,
-        pred_start: artifact.pred_start,
-        pred_end: artifact.pred_end,
-        best_iteration: artifact.best_iteration,
-        model_str: String::from_utf8(bytes)
-            .map_err(|error| format!("{}: {error}", path.display()))?,
-    })
 }
 
 fn factor_views(

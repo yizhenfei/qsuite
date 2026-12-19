@@ -16,6 +16,7 @@ mod factor_sets;
 mod fingerprint;
 pub use fingerprint::RawFingerprintRow;
 mod lgbm;
+pub use lgbm::active_model_blob_hashes_in;
 pub(crate) mod mining;
 
 #[derive(Debug, Clone)]
@@ -134,6 +135,12 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "study_factor_sets",
         sql: include_str!("schema_v13.sql"),
     },
+    Migration {
+        namespace: NAMESPACE,
+        version: 14,
+        name: "lgbm_model_blobs",
+        sql: "ALTER TABLE factor_lgbm_specs ADD COLUMN model_blob_sha256 TEXT NOT NULL DEFAULT '';",
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -150,7 +157,34 @@ pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 pub fn migrate_factor_namespace(conn: &mut Connection) -> Result<()> {
-    sqlite::migrate(conn, NAMESPACE, FACTOR_MIGRATIONS)?;
+    let home = conn
+        .path()
+        .map(Path::new)
+        .filter(|file| file.extension().is_some_and(|ext| ext == "db"))
+        .and_then(Path::parent)
+        .filter(|dir| dir.ends_with("db"))
+        .and_then(Path::parent);
+    let legacy = home.map(|p| p.join("artifacts/models"));
+    let blobs = home.map(|p| p.join("blobs"));
+    migrate_factor_namespace_with_paths(conn, legacy.as_deref(), blobs.as_deref())
+}
+
+pub fn migrate_factor_namespace_with_paths(
+    conn: &mut Connection,
+    legacy_models_dir: Option<&Path>,
+    blobs_dir: Option<&Path>,
+) -> Result<()> {
+    sqlite::migrate_with(
+        conn,
+        NAMESPACE,
+        FACTOR_MIGRATIONS,
+        |tx, migration| -> Result<()> {
+            if migration.version == 14 {
+                lgbm::migrate_model_blobs(tx, legacy_models_dir, blobs_dir)?;
+            }
+            Ok(())
+        },
+    )?;
     if !needs_backfill(conn)? {
         return Ok(());
     }
