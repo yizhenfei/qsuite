@@ -129,13 +129,13 @@ impl JobManager {
         input: CreateStudyCombineRunInput,
         wait: bool,
     ) -> Result<StudyCombineRunRecord> {
-        let run = self
+        let (run, standalone) = self
             .blocking(move |m| {
                 let run = m
                     .factor_store()
                     .create_study_combine_run(Some(&target), &input)?;
-                m.wake_tasks();
-                Ok(run)
+                let standalone = m.wake_tasks();
+                Ok((run, standalone))
             })
             .await?;
         if !wait {
@@ -143,7 +143,7 @@ impl JobManager {
         }
         let id = run.id;
         let mut shutdown = self.inner.seed_shutdown.subscribe();
-        loop {
+        let run = loop {
             let changed = self.inner.combine_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
@@ -151,13 +151,22 @@ impl JobManager {
                 .blocking(move |m| Ok(m.factor_store().get_study_combine_run(id)?.run))
                 .await?;
             if !matches!(run.status, Status::Queued | Status::Running) {
-                return Ok(run);
+                break run;
             }
             tokio::select! {
                 _ = shutdown_requested(&mut shutdown) => return Ok(run),
                 _ = changed => {}
             }
+        };
+        if !shutting_down(&shutdown)
+            && let Some(handle) = standalone
+        {
+            tokio::select! {
+                _ = shutdown_requested(&mut shutdown) => {}
+                _ = handle => {}
+            }
         }
+        Ok(run)
     }
 
     pub async fn list_study_combine_runs(

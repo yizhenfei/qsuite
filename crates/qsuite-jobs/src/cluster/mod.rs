@@ -640,6 +640,7 @@ impl WorkerCluster {
     }
     pub(crate) async fn shutdown(&self) {
         let limit = self.limit.swap(0, Ordering::AcqRel);
+        self.serving.store(false, Ordering::Release);
         self.drain_local();
         self.changed();
         let mut child = self.child.lock().await;
@@ -650,11 +651,11 @@ impl WorkerCluster {
             child.shutdown().await;
         }
         let _ = std::fs::remove_file(&self.local_config_path);
-        self.serving.store(false, Ordering::Release);
         self.closing.send_replace(true);
         self.nodes.lock().unwrap().clear();
-        self.limit.store(limit, Ordering::Release);
+        *self.local_addr.lock().unwrap() = None;
         *self.remote_addr.lock().unwrap() = None;
+        self.limit.store(limit, Ordering::Release);
         self.changed()
     }
     fn spawn(&self) -> Result<Child, ProtoError> {
@@ -718,7 +719,8 @@ impl WorkerCluster {
             .spawn()?)
     }
     pub(crate) fn start_forecast_local(self: &Arc<Self>) {
-        if self.local_limit() == 0
+        if !self.serving.load(Ordering::Acquire)
+            || self.local_limit() == 0
             || self.local_failed.load(Ordering::Acquire)
             || self.demand_snapshot().forecast_core_secs <= 0.
             || self
@@ -773,6 +775,9 @@ impl WorkerCluster {
         let finishing_round = drain.load(Ordering::Acquire);
         let mut updates = self.updates.subscribe();
         let mut child = self.child.lock().await;
+        if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
+            return Err(ProtoError::Cancelled);
+        }
         if self.local_limit() == 0
             || self
                 .nodes
@@ -790,10 +795,16 @@ impl WorkerCluster {
             .values()
             .any(|n| !n.remote() && !n.pending.is_empty())
         {
-            if self.local_limit() == 0 || *self.closing.borrow() {
+            if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
+                return Err(ProtoError::Cancelled);
+            }
+            if self.local_limit() == 0 {
                 return Ok(());
             }
             let _ = updates.changed().await;
+        }
+        if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
+            return Err(ProtoError::Cancelled);
         }
         let _ = child.try_join_next();
         let started = child.is_empty();

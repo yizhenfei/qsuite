@@ -337,7 +337,9 @@ impl TaskManager {
         match task.status {
             Pausing => self.signal(id, ControlSignal::Pause),
             Cancelling => self.signal(id, ControlSignal::Cancel),
-            Queued => self.wake_tasks(),
+            Queued => {
+                self.wake_tasks();
+            }
             _ => {}
         }
         self.inner.wake.notify_one();
@@ -381,7 +383,7 @@ impl TaskManager {
             )?)
         })
     }
-    pub(super) fn wake_tasks(&self) {
+    pub(super) fn wake_tasks(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.inner.wake.notify_one();
         self.inner.autoscaler.wake.notify_one();
         if !self.inner.daemon.load(std::sync::atomic::Ordering::Acquire)
@@ -389,9 +391,11 @@ impl TaskManager {
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let m = self.clone();
-            handle.spawn(async move {
+            return Some(handle.spawn(async move {
                 let _guard = m.inner.scheduler.lock().await;
-                if *m.inner.seed_shutdown.borrow() {
+                if m.inner.daemon.load(std::sync::atomic::Ordering::Acquire)
+                    || *m.inner.seed_shutdown.borrow()
+                {
                     return;
                 }
                 let listeners = m.inner.cluster.serve().await;
@@ -405,8 +409,9 @@ impl TaskManager {
                     }
                     Err(e) => tracing::error!(%e,"worker listener failed"),
                 }
-            });
+            }));
         }
+        None
     }
     pub(super) async fn dispatch(
         &self,

@@ -1045,3 +1045,35 @@ fn gru_idle_device_order_and_explicit_routing() {
         );
     }
 }
+
+#[tokio::test]
+async fn register_local_does_not_spawn_or_write_config_after_shutdown() {
+    let (_d, c) = cluster();
+    let mut listeners = c.serve().await.unwrap();
+    let guard = c.child.lock().await;
+    let shutdown = tokio::spawn({
+        let c = c.clone();
+        async move {
+            c.shutdown().await;
+        }
+    });
+    while c.is_serving() {
+        tokio::task::yield_now().await;
+    }
+    let waiter = tokio::spawn({
+        let c = c.clone();
+        async move { c.register_local(&AtomicBool::new(false)).await }
+    });
+    tokio::task::yield_now().await;
+    drop(guard);
+    shutdown.await.unwrap();
+    listeners.shutdown().await;
+    assert!(matches!(waiter.await.unwrap(), Err(ProtoError::Cancelled)));
+    assert!(!c.local_config_path.exists());
+    assert!(c.local_addr.lock().unwrap().is_none());
+    assert!(matches!(
+        c.register_local(&AtomicBool::new(false)).await,
+        Err(ProtoError::Cancelled)
+    ));
+    assert!(!c.local_config_path.exists());
+}
