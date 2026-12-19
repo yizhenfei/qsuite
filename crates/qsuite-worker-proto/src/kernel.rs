@@ -113,15 +113,17 @@ impl ComputeKernel {
         let panels = self.panel_cache.clone();
         let stash = self.stash.clone();
         let reps = self.curation.clone();
-        Arc::new(IncrementalMemoryGuard::new(hello, move || {
-            fields.evict_idle_fields();
-            let mut state = stash.lock();
-            state.entries.clear();
-            state.used = 0;
-            drop(state);
-            panels.evict_idle();
-            reps.evict_idle();
-        }))
+        Arc::new(
+            IncrementalMemoryGuard::new(hello, move || {
+                fields.evict_idle_fields();
+                let mut state = stash.lock();
+                state.entries.clear();
+                state.used = 0;
+                drop(state);
+                panels.evict_idle();
+            })
+            .with_last_resort(move || reps.evict_idle()),
+        )
     }
     pub fn report(&self, guard: &IncrementalMemoryGuard) -> WorkerTelemetry {
         let mut t = self.telemetry();
@@ -133,16 +135,25 @@ impl ComputeKernel {
         };
         self.pool.set_worker_limit(t.effective_threads);
         t.busy_threads = self.pool.busy_threads();
+        self.rebalance_caches(&t);
+        t
+    }
+    fn rebalance_caches(&self, t: &WorkerTelemetry) {
         let divisor = if t.memory_pressure { 2 } else { 1 };
         self.engine
             .set_field_cache_target(self.engine.field_cache_max_bytes() / divisor);
+        let budget = self.panel_cache.max_bytes() / divisor;
+        let screen_limit = if t.memory_pressure {
+            (budget / 4).min((t.memory_safe_limit_mb as usize).saturating_mul(1024 * 1024) / 32)
+        } else {
+            budget
+        };
+        let screen_bytes = self.curation.trim_idle(screen_limit);
         self.panel_cache
-            .set_resident_target(self.panel_cache.max_bytes() / divisor);
+            .set_resident_target(budget.saturating_sub(screen_bytes));
         if t.memory_pressure {
             self.panel_cache.evict_idle();
-            self.curation.evict_idle();
         }
-        t
     }
     pub fn with_lgbm_library_path(mut self, path: Option<PathBuf>) -> Self {
         self.lgbm_library_path = path;

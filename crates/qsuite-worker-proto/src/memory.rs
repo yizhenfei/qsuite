@@ -284,6 +284,7 @@ pub struct IncrementalMemoryGuard {
     headroom: u64,
     sample: Box<dyn Fn() -> (u64, u64) + Send + Sync>,
     evict: Box<dyn Fn() + Send + Sync>,
+    last_resort: Option<Box<dyn Fn() + Send + Sync>>,
 }
 struct Reservation {
     guard: Arc<IncrementalMemoryGuard>,
@@ -330,7 +331,12 @@ impl IncrementalMemoryGuard {
                 )
             }),
             evict: Box::new(evict),
+            last_resort: None,
         }
+    }
+    pub(crate) fn with_last_resort(mut self, evict: impl Fn() + Send + Sync + 'static) -> Self {
+        self.last_resort = Some(Box::new(evict));
+        self
     }
     fn lock_state(&self) -> MutexGuard<'_, AdmissionState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -387,6 +393,7 @@ impl ChunkAdmission {
         let g = &self.guard;
         let mut state = g.lock_state();
         let mut evicted = false;
+        let mut last_resort = g.last_resort.as_ref();
         let mut waited = false;
         loop {
             if self.stop.load(Ordering::Acquire) || (waited && self.drain.load(Ordering::Acquire)) {
@@ -419,6 +426,10 @@ impl ChunkAdmission {
                     continue;
                 }
                 if state.executing == 1 {
+                    if let Some(evict) = last_resort.take() {
+                        evict();
+                        continue;
+                    }
                     return Err(ProtoError::InsufficientMemory(format!(
                         "rss={} MiB, missing peak={} MiB, safe={} MiB",
                         rss / MIB,
@@ -501,6 +512,7 @@ mod admission_tests {
             evict: Box::new(move || {
                 evictions.fetch_add(1, Ordering::Relaxed);
             }),
+            last_resort: None,
         })
     }
     fn chunk(g: &Arc<IncrementalMemoryGuard>) -> Arc<ChunkAdmission> {
@@ -563,9 +575,44 @@ mod admission_tests {
         assert_eq!(evictions.load(Ordering::Relaxed), 1);
     }
     #[test]
+    fn memory_admission_rechecks_before_and_after_last_resort() {
+        for (reclaimed, expected, allowed) in [(4, 1, true), (2, 2, true), (0, 2, false)] {
+            let mut g = guard(Arc::default());
+            let calls = Arc::new(AtomicUsize::new(0));
+            let reads = calls.clone();
+            let normal = calls.clone();
+            let final_evict = calls.clone();
+            let config = Arc::get_mut(&mut g).unwrap();
+            config.sample = Box::new(move || {
+                let freed = reads.load(Ordering::Relaxed) as u64 * reclaimed;
+                ((26 - freed) * GB, 16 * GB)
+            });
+            config.evict = Box::new(move || {
+                assert_eq!(normal.fetch_add(1, Ordering::Relaxed), 0);
+            });
+            config.last_resort = Some(Box::new(move || {
+                assert_eq!(final_evict.fetch_add(1, Ordering::Relaxed), 1);
+            }));
+            let request = chunk(&g);
+            let held = request.reserve_private(5 * GB);
+            if allowed {
+                assert!(held.is_ok());
+                assert_eq!(g.lock_state().reserved, 5 * GB);
+            } else {
+                assert!(matches!(held, Err(ProtoError::InsufficientMemory(_))));
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), expected);
+            drop(held);
+            assert_eq!(g.lock_state().reserved, 0);
+        }
+    }
+    #[test]
     fn concurrent_reservations_release_cancel_and_drain() {
         for action in 0..3 {
-            let g = guard(Arc::default());
+            let mut g = guard(Arc::default());
+            Arc::get_mut(&mut g).unwrap().last_resort = Some(Box::new(|| {
+                panic!("concurrent reservations must wait for release")
+            }));
             let c = chunk(&g);
             let held = c.reserve_private(4 * GB).unwrap();
             let other = chunk(&g);

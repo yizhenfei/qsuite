@@ -355,6 +355,7 @@ struct RepBucket {
     revision: u64,
     reps: HashMap<i64, Arc<PreparedFingerprint>>,
     bytes: usize,
+    last_used: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -362,10 +363,32 @@ pub struct CurationRepCache(Mutex<HashMap<String, RepBucket>>);
 
 impl CurationRepCache {
     pub(super) fn evict_idle(&self) {
-        self.0
-            .lock()
-            .unwrap()
-            .retain(|_, b| b.reps.values().any(|r| Arc::strong_count(r) > 1));
+        self.trim_idle(0);
+    }
+    pub(super) fn trim_idle(&self, target: usize) -> usize {
+        let mut cache = self.0.lock().unwrap();
+        let mut used = cache.values().map(|b| b.bytes).sum::<usize>();
+        if target > 0 && used <= target {
+            return used;
+        }
+        let mut idle: Vec<_> = cache
+            .iter()
+            .filter(|(_, b)| b.reps.values().all(|r| Arc::strong_count(r) == 1))
+            .map(|(key, b)| (b.last_used, key.clone()))
+            .collect();
+        idle.sort_unstable();
+        let mut retired = Vec::new();
+        for (_, key) in idle {
+            if target > 0 && used <= target {
+                break;
+            }
+            if let Some(bucket) = cache.remove(&key) {
+                used -= bucket.bytes;
+                retired.push(bucket);
+            }
+        }
+        drop(cache);
+        used
     }
     pub(super) fn usage(&self) -> (usize, usize) {
         self.0
@@ -457,6 +480,7 @@ impl KernelSession<'_> {
                     }
                 }
                 bucket.revision = new_revision;
+                bucket.last_used = Some(Instant::now());
                 match scope {
                     ScreenScope::Frame => prepared,
                     ScreenScope::Bucket => bucket
@@ -668,6 +692,66 @@ fn full_screen_tail_after_eviction_never_publishes_an_incomplete_revision() {
         panic!()
     };
     assert_eq!(matches[0][0].id, 6);
+}
+
+#[test]
+fn screen_cache_trims_cold_buckets_and_keeps_live_references() {
+    let kernel = screen_kernel();
+    let run = |key: &str, mut batch: CurateScreenBatch| {
+        batch.bucket_key = Some(key.into());
+        kernel
+            .execute(ComputeRequest::CurateScreen(batch), &AtomicBool::new(false))
+            .unwrap()
+    };
+    for key in ["a", "b", "c"] {
+        run(key, screen_batch(0, 1, &[3], &[], &[]));
+    }
+    let (bytes, count) = kernel.curation.usage();
+    assert_eq!(count, 3);
+    let one = bytes / 3;
+    let held = {
+        let mut cache = kernel.curation.0.lock().unwrap();
+        cache.get_mut("b").unwrap().last_used =
+            Some(Instant::now() - std::time::Duration::from_secs(1));
+        cache["c"].reps[&3].clone()
+    };
+    run("a", screen_batch(1, 2, &[], &[], &[1]));
+    assert_eq!(kernel.curation.trim_idle(bytes), bytes);
+    assert_eq!(kernel.curation.trim_idle(2 * one), 2 * one);
+    assert!(!kernel.curation.0.lock().unwrap().contains_key("b"));
+    assert!(matches!(
+        run("a", screen_batch(2, 3, &[], &[], &[1])),
+        ComputeResponse::CurationScreened(CurateScreenOutput::Screened { comparisons: 1, .. })
+    ));
+    assert_eq!(kernel.curation.trim_idle(0), one);
+    assert!(kernel.curation.0.lock().unwrap().contains_key("c"));
+    drop(held);
+    kernel.curation.evict_idle();
+    assert_eq!(kernel.curation.usage(), (0, 0));
+}
+
+#[test]
+fn pressure_preserves_small_screen_deltas_and_drops_oversized_buckets() {
+    let kernel = screen_kernel();
+    let run = |batch| {
+        kernel
+            .execute(ComputeRequest::CurateScreen(batch), &AtomicBool::new(false))
+            .unwrap()
+    };
+    run(screen_batch(0, 1, &[3], &[], &[]));
+    let mut telemetry = kernel.telemetry();
+    telemetry.memory_pressure = true;
+    telemetry.memory_safe_limit_mb = 1024;
+    kernel.rebalance_caches(&telemetry);
+    assert!(matches!(
+        run(screen_batch(1, 2, &[], &[], &[1])),
+        ComputeResponse::CurationScreened(CurateScreenOutput::Screened { comparisons: 1, .. })
+    ));
+    let ids: Vec<_> = (10..30).collect();
+    run(screen_batch(2, 3, &ids, &[], &[]));
+    assert!(kernel.curation.usage().0 > kernel.panel_cache.max_bytes() / 8);
+    kernel.rebalance_caches(&telemetry);
+    assert_eq!(kernel.curation.usage(), (0, 0));
 }
 
 #[test]
