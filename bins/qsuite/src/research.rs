@@ -275,7 +275,14 @@ impl Curate {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
             Self::Stats => c.get("curation/stats"),
-            Self::Run { wait } => c.post("curation/run", json!({"wait":wait})),
+            Self::Run { wait } => {
+                let run = c.post("curation/run", json!({"wait": false}))?;
+                if wait {
+                    c.poll(&format!("curation/runs/{}", id(&run, "id")?), run)
+                } else {
+                    Ok(run)
+                }
+            }
             Self::Show { factor } => c.get(&format!("factors/{}/curation", encode(&factor))),
             Self::Override {
                 factor,

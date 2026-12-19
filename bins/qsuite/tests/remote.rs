@@ -378,7 +378,7 @@ fn remaining_routes() {
         ("factor show a/b", "GET /factors/a%2Fb"),
         ("factor status a accepted", "PUT /factors/a"),
         ("curate stats", "GET /curation/stats"),
-        ("curate run --wait", "POST /curation/run"),
+        ("curate run", "POST /curation/run"),
         ("curate show 2", "GET /factors/2/curation"),
         (
             "curate override 2 --state clear",
@@ -430,6 +430,16 @@ fn remaining_routes() {
             ("GET /studies/s/seed-runs/1", json!({"status":"succeeded"})),
         ],
     );
+    let (curated, bodies) = m.run(
+        "curate run --wait --timeout 1 --wait-timeout-secs 5 --poll-ms 20",
+        vec![
+            ("POST /curation/run", json!({"id":7,"status":"running"})),
+            ("GET /curation/runs/7", json!({"id":7,"status":"running"})),
+            ("GET /curation/runs/7", json!({"id":7,"status":"completed"})),
+        ],
+    );
+    assert_eq!(bodies[0], json!({"wait": false}));
+    assert_eq!(curated["status"], "completed");
     m.run(
         "combine run --study s --factor-set 3 --wait",
         vec![

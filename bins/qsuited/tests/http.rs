@@ -1348,6 +1348,17 @@ async fn curation_and_seed_http() {
     let busy = store
         .start_curation_run(qsuite_factor_store::CurationRunMode::Incremental)
         .unwrap();
+    let active_run = get(&router, &format!("/api/curation/runs/{}", busy.id)).await;
+    assert_eq!(active_run["id"], busy.id);
+    assert_eq!(active_run["status"], "running");
+    api(
+        &router,
+        Method::GET,
+        "/api/curation/runs/999999",
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
     for (method, path, body) in [
         (Method::POST, runs, json!({})),
         (Method::PUT, overrides, json!({"override":null})),
@@ -1356,6 +1367,8 @@ async fn curation_and_seed_http() {
         assert_eq!(error["error"]["code"], "conflict");
     }
     store.fail_curation_run(busy.id, "test").unwrap();
+    let failed_run = get(&router, &format!("/api/curation/runs/{}", busy.id)).await;
+    assert_eq!(failed_run["status"], "failed");
     let seed = format!("/api/studies/{study}/seed");
     let history = format!("{seed}-runs");
     let queued = api(

@@ -150,6 +150,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         )
         .route("/curation/stats", get(curation_stats))
         .route("/curation/run", post(run_curation))
+        .route("/curation/runs/{id}", get(get_curation_run))
         .route("/factors/{target}/curation", get(get_factor_curation))
         .route(
             "/factors/{target}/curation-override",
@@ -946,6 +947,28 @@ async fn run_curation(
         StatusCode::ACCEPTED
     };
     Ok((status, Json(run)))
+}
+
+async fn get_curation_run(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<CurationRunRecord>, ApiError> {
+    let run = blocking(move || {
+        factor_store(&manager).get_curation_run(id).map_err(|err| {
+            if matches!(&err, FactorStoreError::InvalidInput(msg) if msg == "unknown curation run")
+            {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("curation run #{id} not found"),
+                )
+            } else {
+                err.into()
+            }
+        })
+    })
+    .await?;
+    Ok(Json(run))
 }
 
 async fn get_factor_curation(
