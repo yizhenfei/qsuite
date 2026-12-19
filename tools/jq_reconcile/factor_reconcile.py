@@ -4,6 +4,7 @@ import re
 import subprocess
 import tempfile
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -13,7 +14,7 @@ from factor_core import (
     Factor, MarketPanel, METRICS, VARIANTS, panel_window, ranks, required_bars,
     settings, simulate, snapshot_dates, sort_key,
 )
-from parquet_io import ParquetSnapshot
+from parquet_io import InMemorySnapshot, ParquetSnapshot
 
 
 ROOT = Path(__file__).resolve().parent
@@ -27,6 +28,12 @@ def dump(path, value):
 
 def load(path):
     return json.loads(path.read_text(encoding='utf-8'))
+
+
+def scaled_float(value, scale):
+    if isinstance(value, Decimal):
+        return float(int(value.scaleb(scale))) / (10 ** scale)
+    return float(value)
 
 
 def validate_id(run_id):
@@ -44,6 +51,7 @@ class LocalMarket:
         self.memberships = [r for r in snapshot.index_constituent() if r['index_id'] == '000300.SH']
         self.industries = snapshot.security_industry()
         self.actions = sorted(snapshot.corporate_action(), key=lambda r: r['ex_date'])
+        self.shares = None
         self.index = [r for r in snapshot.index_daily_bar() if r['index_id'] == '000300.SH']
 
     def load(self, config, factor):
@@ -74,36 +82,60 @@ class LocalMarket:
                 if code in positions:
                     member[interval(record['in_date'], record['out_date']), positions[code]] = True
         mode = config['neutralize']
-        group = None
-        if mode in ('sector', 'industry'):
+        groups = {}
+        for level in factor.group_levels | ({mode} & {'sector', 'industry'}):
             group = np.full(shape, -1, dtype=np.int16)
             labels = {}
             for record in self.industries:
                 code = record['security_id']
                 if code in positions:
                     col = group[interval(record['in_date'], record['out_date']), positions[code]]
-                    col[col == -1] = labels.setdefault(record[mode], len(labels))
+                    label = record.get('subindustry', record.get('industry')) if level == 'subindustry' else record[level]
+                    if label is not None:
+                        col[col == -1] = labels.setdefault(label, len(labels))
+            groups[level] = group
         bar_factor = np.ones(shape)
         for record in self.actions:
             code = record['security_id']
             if code in positions:
-                bar_factor[interval(record['ex_date']), positions[code]] = (
-                    float(int(record['cum_adj_factor'].scaleb(10))) / 1e10)
+                bar_factor[interval(record['ex_date']), positions[code]] = scaled_float(record['cum_adj_factor'], 10)
         fields = required_bars(factor.fields, [config['exec_price']])
         bars = self.daily_bars(dates, codes, fields, 'is_st' in factor.fields)
         bars['factor'] = bar_factor
-        for name, column in (('bench_close', 'close'), ('bench_amount', 'amount')):
+        capital = {'cap': 'total_shares', 'circ_cap': 'circulating_shares'}
+        requested = factor.fields & capital.keys()
+        if requested:
+            if self.shares is None:
+                self.shares = {}
+                for record in self.snapshot.share_capital():
+                    self.shares.setdefault(record['security_id'], []).append(record)
+                for history in self.shares.values():
+                    history.sort(key=lambda r: r['change_date'])
+            for name in requested:
+                bars[name] = np.full(shape, np.nan)
+            for code, col in positions.items():
+                history = self.shares.get(code)
+                if not history or self.securities[code]['security_type'] != 'Stock':
+                    continue
+                changes = [record['change_date'] for record in history]
+                current = np.searchsorted(changes, dates, side='right')
+                for name in requested:
+                    shares = np.array([np.nan] + [r[capital[name]] for r in history])
+                    shares[shares <= 0] = np.nan
+                    bars[name][:, col] = shares[current]
+            for name in requested:
+                bars[name] *= bars['close']
+        for name, column in (('bench_open', 'open'), ('bench_close', 'close'), ('bench_amount', 'amount')):
             if name in factor.fields:
-                values = dict((r['trade_date'], float(int(r[column].scaleb(4))) / 1e4) for r in self.index)
+                values = dict((r['trade_date'], scaled_float(r[column], 4)) for r in self.index)
                 bars[name] = np.asarray([values.get(day, np.nan) for day in dates])
         panel = MarketPanel(dates, codes, [self.securities[k]['list_date'] for k in codes],
                             [self.securities[k]['delist_date'] for k in codes],
                             bars, factor.fields, config['exec_price'])
-        return panel, panel.universe(config, member), group, obs, first
+        panel.groups = groups
+        return panel, panel.universe(config, member), groups.get(mode), obs, first
 
     def daily_bars(self, dates, codes, fields, need_st):
-        import pyarrow as pa
-
         snapshot = self.snapshot
         days = dates.astype('datetime64[D]')
         shape = len(dates), len(codes)
@@ -112,6 +144,20 @@ class LocalMarket:
                     normal=np.zeros(shape, dtype=bool))
         if need_st:
             bars['is_st'] = np.zeros(shape, dtype=bool)
+        if isinstance(snapshot, InMemorySnapshot):
+            positions = {code: i for i, code in enumerate(codes)}
+            for record in snapshot.daily_bars(set(codes), dates[0], dates[-1]):
+                idx = np.searchsorted(dates, record['trade_date']), positions[record['security_id']]
+                for name in fields:
+                    bars[name][idx] = record[name]
+                bars['status'][idx] = 1 if record['trade_status'] == 'Trading' else 2
+                bars['has_limit'][idx] = record['has_price_limit']
+                bars['normal'][idx] = record['risk_status'] == 'Normal'
+                if need_st:
+                    bars['is_st'][idx] = record['risk_status'] == 'ST'
+            return bars
+
+        import pyarrow as pa
         start, end = map(date.fromisoformat, dates[[0, -1]])
         pc = snapshot.pc
         date_field = pc.field('trade_date')
@@ -131,7 +177,7 @@ class LocalMarket:
                 elif col.type.bit_width == 64:
                     values = col.view(pa.int64()).to_numpy() / 10000.0
                 else:
-                    values = np.fromiter((float(int(v.scaleb(4))) / 1e4 for v in col.to_pylist()), dtype=float)
+                    values = np.fromiter((scaled_float(v, 4) for v in col.to_pylist()), dtype=float)
                 bars[name][t, i] = values
             bars['status'][t, i] = np.where(pc.equal(data['trade_status'], 'Trading').to_numpy(), 1, 2)
             bars['has_limit'][t, i] = data['has_price_limit'].to_numpy()
@@ -217,7 +263,7 @@ def plan(args):
             qfactor_eval(args, config, report_path, config_path)
             panel, mask, group, obs, first = market.load(config, factor)
             config['snapshot_dates'] = snapshot_dates(panel.dates, obs, config)
-            signals = factor.evaluate(panel.fields, mask)
+            signals = factor.evaluate(panel.fields, mask, panel.adj_factor, panel.groups)
             panel.fields.clear()
             report = simulate(panel, signals, mask, panel.normal, group, obs, first, config)
             dump(folder / (run_id + '_alpha.json'), report['snapshots'])

@@ -1,3 +1,4 @@
+import ast
 import hashlib
 import json
 import os
@@ -8,10 +9,10 @@ import tempfile
 import tomllib
 import unittest
 from argparse import Namespace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from zipfile import ZipFile
 
 import numpy as np
@@ -20,7 +21,22 @@ from factor_core import (
     Factor, MarketPanel, METRICS, MISSING, VARIANTS, cross, evaluate_op, portfolio,
     rolling, settings, simulate,
 )
-from factor_reconcile import plan
+from factor_reconcile import LocalMarket, plan
+from parquet_io import InMemorySnapshot
+
+
+REPO = Path(__file__).resolve().parents[2]
+FACTORS = sorted((REPO / 'factors').rglob('*.toml'))
+
+
+def find_qfactor():
+    target = Path(os.environ.get('CARGO_TARGET_DIR', REPO / 'target'))
+    candidates = [os.environ.get('QFACTOR_BIN'), target / 'debug/qfactor', target / 'release/qfactor',
+                  shutil.which('qfactor')]
+    for path in candidates:
+        if path and Path(path).is_file():
+            return Path(path)
+    raise unittest.SkipTest('qfactor binary not found')
 
 
 class FactorTest(unittest.TestCase):
@@ -31,28 +47,28 @@ class FactorTest(unittest.TestCase):
 window = 5 # trading days
 coefficient = 2.0
 [steps]
-changes = 'ts_ret(adj_close, 1)'
+changes = 'ts_ret(close, 1)'
 avg = "ts_mean(changes, window)"
 unused = "ts_delay(raw_close, 252)"
 output = """
         spec += '"""\n where(!is_st && (avg >= 0 || avg < 0), +avg * coefficient, 0)\n"""'
         factor = Factor(spec, ['window=3', 'coefficient=3.0'])
         self.assertEqual(factor.warmup_days, 4)
-        self.assertEqual(factor.fields, {'adj_close', 'is_st'})
+        self.assertEqual(factor.fields, {'close', 'is_st'})
         mask = np.ones((6, 2), dtype=bool)
         close = np.tile(np.array([1., 2., 4., 8., 16., 32.])[:, None], (1, 2))
         status = np.zeros(mask.shape, dtype=np.uint8)
         status[-1] = [1, MISSING]
         expected = [[np.nan, np.nan]] * 2 + [[3, 3]] * 3 + [[0, np.nan]]
-        np.testing.assert_allclose(factor.evaluate({'adj_close': close, 'is_st': status}, mask), expected)
+        np.testing.assert_allclose(factor.evaluate({'close': close, 'is_st': status}, mask), expected)
         self.assertEqual(Factor(spec).warmup_days, 6)
         for invalid in ('window=3.0', 'window=0', 'unknown=3'):
             with self.assertRaises(ValueError):
                 Factor(spec, [invalid])
         with self.assertRaises(ValueError):
-            Factor('[steps]\noutput = "adj_close + 1"')
+            Factor('[steps]\noutput = "close + 1"')
         with self.assertRaises(ValueError):
-            Factor('[steps]\noutput = "ts_rank(adj_close, 1 + 2)"')
+            Factor('[steps]\noutput = "ts_rank(close, 1 + 2)"')
 
         cases = [
             ('+', (2, 3), 5), ('-', (2, 3), -1), ('neg', (2,), -2),
@@ -96,6 +112,117 @@ output = """
         np.testing.assert_allclose(cross(x, universe, 'cs_zscore')[0, :5], expected)
         self.assertAlmostEqual(cross(x, universe, 'cs_scale')[0, 4], 1000 / 1009)
 
+    def test_repository_factors(self):
+        self.assertGreaterEqual(len(FACTORS), 297)
+        for path in FACTORS:
+            with self.subTest(factor=path.stem):
+                factor = Factor(path.read_text(encoding='utf-8'))
+                self.assertEqual(factor.nodes[factor.output][2], 2)
+
+    def test_remote_syntax(self):
+        for name in ('factor_core.py', 'jq_factor_eval.py'):
+            source = Path(__file__).with_name(name).read_text(encoding='utf-8')
+            ast.parse(source, filename=name, feature_version=(3, 6))
+
+    def test_types_and_windows(self):
+        for expr in ('adj_close', 'adj_volume', 'pos(close)', 'bench_open', 'is_st', 'close + 0',
+                     'ts_sma(close, 3, 4)', 'ts_sma(close, 3, 0)', 'ts_sma(close, 3.0, 1)',
+                     'ts_regbeta_if(close, raw_close, is_st, 2)', 'ts_regbeta_if(close, open, is_st, 1)',
+                     'ts_regbeta_if(close, open, 1 > 0, 2)', 'ts_product(volume, 3)', 'ts_wma(1, 2)',
+                     'fill_nan(1, list_days)', 'fill_nan(close, 1)', 'to_raw_number(1) + list_days',
+                     'cs_rank(bench_open)', 'cs_scale(is_st)', 'cs_rank(etf_share) + cs_rank(cap)'):
+            with self.subTest(expr=expr), self.assertRaises(ValueError):
+                Factor('[steps]\noutput = "' + expr + '"')
+        for expr, expected in [('ts_sma(close, 3, 3)', 0), ('ts_sma(close, 252, 1)', 252),
+                               ('ts_sma(ts_mean(volume, 4), 7, 2)', 22),
+                               ('ts_regbeta_if(close, bench_open, is_st, 5)', 5)]:
+            self.assertEqual(Factor('[steps]\noutput = "' + expr + '"').warmup_days, expected)
+        self.assertEqual(settings(dict(start_date='2024-01-01', end_date='2024-01-03',
+                                       universe='all-etf'))['neutralize'], 'market')
+
+    def test_conversion_and_groups(self):
+        mask = np.array([[True, True, True, True, False]])
+        fields = dict(close=[[12., 8., 9., 10., 1.]], volume=[[3., 4., 5., 6., 7.]],
+                      bench_open=[20.], bench_close=[np.nan], open=[[np.nan] * 5])
+        adj = np.array([[3., 1., 1., 2., 1.]])
+        levels = {k: [[1, 1, 2, -1, 1]] for k in ('sector', 'industry', 'subindustry')}
+
+        def run(expr):
+            return Factor('[steps]\noutput = "' + expr + '"').evaluate(fields, mask, adj, levels)
+
+        for expr in ('close', 'to_raw_number(close)'):
+            np.testing.assert_allclose(run(expr), [[4, 8, 9, 5, 1]])
+        for expr in ('volume', 'to_raw_number(volume)'):
+            np.testing.assert_allclose(run(expr), [[9, 4, 5, 12, 7]])
+        np.testing.assert_allclose(run('cs_rank(close)'), [[0, 2/3, 1, 1/3, np.nan]])
+        np.testing.assert_allclose(run('cs_scale(volume)'), np.array([[9, 4, 5, 12, np.nan]]) / 30)
+        np.testing.assert_allclose(run('fill_nan(open, close)'), [[4, 8, 9, 5, np.nan]])
+        np.testing.assert_allclose(run('to_raw_number(fill_nan(bench_close, bench_open)) + to_raw_number(close)'),
+                                   [[24, 28, 29, 25, 21]])
+        for level in levels:
+            np.testing.assert_allclose(run('cs_ind_neutralize_' + level + '(close)'),
+                                       [[-2, 2, 0, np.nan, np.nan]])
+        result = run('where(and(gt(close, 0), or(lt(close, 0), not(le(close, 0)))), '
+                     'safe_div(mul(add(close, close), 2), sub(close, neg(close))), where(ge(close, 0), 1, 0))')
+        np.testing.assert_allclose(result, np.full(mask.shape, 2.))
+
+    def test_rolling_gaps_ties_and_regression(self):
+        values = np.array([2., np.nan, -3., 2., -3.])[:, None]
+        mask = np.ones_like(values, dtype=bool)
+        for op, expected in [('ts_argmax', 1), ('ts_argmin', 3), ('ts_product', 36), ('ts_sumac_max', 2),
+                             ('ts_sumac_min', -2), ('ts_wma', (2*.9**4 - 3*.9**2 + 2*.9 - 3) /
+                                                    (.9**4 + .9**2 + .9 + 1))]:
+            factor = Factor('[steps]\noutput = "' + op + '(list_days, 5)"')
+            result = factor.evaluate({'list_days': values}, mask)
+            self.assertTrue(np.isnan(result[:-1]).all())
+            self.assertAlmostEqual(result[-1, 0], expected)
+        sma = Factor('[steps]\noutput = "ts_sma(close, 2, 1)"')
+        np.testing.assert_allclose(sma.evaluate({'close': values}, mask).ravel(), [2, np.nan, -.5, .75, -1.125])
+        beta = Factor('[steps]\noutput = "ts_regbeta_if(close, bench_open, is_st, 4)"')
+        fields = dict(close=[[7], [999], [13], [100], [np.nan]], bench_open=[2, 3, 4, np.nan, 9],
+                      is_st=[[1], [MISSING], [1], [0], [1]])
+        np.testing.assert_allclose(beta.evaluate(fields, mask).ravel(), [np.nan]*3 + [3, np.nan])
+        for op, expected in [('ts_std', np.sqrt(2)), ('ts_corr', 1)]:
+            data = np.array([[1.], [3.]])
+            self.assertAlmostEqual(rolling(data, 2, op, data if op == 'ts_corr' else None)[1, 0], expected)
+
+    def test_joinquant_capitalization(self):
+        with patch.dict(sys.modules, {'pandas': MagicMock()}):
+            from jq_factor_eval import GROUP_LEVELS, capitalization
+        self.assertEqual(GROUP_LEVELS['subindustry'], 'sw_l3')
+        api, jqdata = MagicMock(), MagicMock()
+        frame = api.get_fundamentals.return_value.set_index.return_value
+        frame.reindex.return_value = {'market_cap': [1.5, 2.5], 'circulating_market_cap': [0., 1.25]}
+        stock = np.array([True, False, True])
+        result = capitalization(jqdata, api, {'cap', 'circ_cap'}, ['2024-01-03'], ['a', 'b', 'c'], stock)
+        jqdata.valuation.code.in_.assert_called_once_with(['a', 'c'])
+        self.assertEqual(api.get_fundamentals.call_args.kwargs['date'], '2024-01-03')
+        np.testing.assert_allclose(result['cap'], [[1.5e8, np.nan, 2.5e8]])
+        np.testing.assert_allclose(result['circ_cap'], [[np.nan, np.nan, 1.25e8]])
+        with self.assertRaisesRegex(ValueError, 'valuation'):
+            capitalization(None, None, {'cap'}, ['2024-01-03'], ['a', 'b', 'c'], stock)
+
+    def test_capital_history(self):
+        code = '600001.SH'
+        dates = ['2024-01-0' + str(i) for i in range(1, 6)]
+        snapshot = InMemorySnapshot(
+            dates[-1], trading_calendar=[dict(trade_date=d) for d in dates],
+            security_info=[dict(security_id=code, security_type='Stock', list_date='2020-01-01', delist_date=None)],
+            security_industry=[dict(security_id=code, industry='I', in_date=dates[0], out_date=None)],
+            share_capital=[dict(security_id=code, change_date=dates[i], total_shares=n, circulating_shares=m)
+                           for i, n, m in [(1, 100, 0), (3, 200, 80)]],
+            daily_bar=[dict(security_id=code, trade_date=d, risk_status='Normal', open=5, close=6,
+                            limit_up=7, limit_down=4, has_price_limit=True, volume=100,
+                            trade_status='Suspended' if d == dates[2] else 'Trading') for d in dates])
+        config = settings(dict(universe='all-stock', start_date=dates[1], end_date=dates[-1], neutralize='none'))
+        factor = Factor('[steps]\noutput = "cs_ind_neutralize_subindustry(circ_cap / cap)"')
+        panel, mask, group, _, _ = LocalMarket(snapshot).load(config, factor)
+        self.assertIsNone(group)
+        np.testing.assert_allclose(panel.fields['cap'].ravel(), [np.nan, 600, np.nan, 1200, 1200])
+        np.testing.assert_allclose(panel.fields['circ_cap'].ravel(), [np.nan]*3 + [480, 480])
+        np.testing.assert_allclose(factor.evaluate(panel.fields, mask, panel.adj_factor, panel.groups).ravel(),
+                                   [np.nan]*3 + [0, 0])
+
     def test_market_panel_simulation(self):
         dates = np.array(['2024-01-0{}'.format(i) for i in range(1, 9)])
         codes = ['60000{}.SH'.format(i) for i in range(6)]
@@ -119,7 +246,7 @@ output = """
 
         def evaluate(mode, **overrides):
             cfg = dict(config, exec_price=mode, **overrides)
-            panel = MarketPanel(dates, codes, listing, delisting, bars, {'adj_vwap'}, mode)
+            panel = MarketPanel(dates, codes, listing, delisting, bars, {'vwap'}, mode)
             report = simulate(panel, signal, panel.trading, panel.normal, groups, 0, 0, cfg)
             return panel, report
 
@@ -193,21 +320,7 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(list(market.iterdir()), [])
 
     def test_plan_runs_real_qfactor_without_default_study(self):
-        repo_root = Path(__file__).resolve().parents[2]
-        candidates = [os.environ.get('QFACTOR_BIN')]
-        target_dir = os.environ.get('CARGO_TARGET_DIR')
-        if target_dir:
-            candidates.append(str(Path(target_dir) / 'debug' / 'qfactor'))
-            candidates.append(str(Path(target_dir) / 'release' / 'qfactor'))
-        candidates.extend([
-            str(repo_root / 'target' / 'debug' / 'qfactor'),
-            str(repo_root / 'target' / 'release' / 'qfactor'),
-            shutil.which('qfactor'),
-        ])
-        qfactor_bin = next((Path(p) for p in candidates if p and Path(p).is_file()), None)
-        if qfactor_bin is None:
-            self.skipTest('qfactor binary not found')
-
+        qfactor_bin = find_qfactor()
         import pyarrow as pa
         import pyarrow.parquet as pq
 
@@ -215,8 +328,8 @@ class PlanTest(unittest.TestCase):
             root = Path(tmp)
             market = root / 'market'
             (market / 'data' / 'daily_bar').mkdir(parents=True)
-            days = [date(1990, 12, 19)] + [date(2024, 1, d) for d in (2, 3, 4, 5, 8, 9)]
-            codes = [f'6000{i:02d}.SH' for i in range(12)]
+            days = [date(1990, 12, 19)] + [date(2024, 1, 2) + timedelta(days=i) for i in range(330)]
+            codes = [f'6000{i:02d}.SH' for i in range(24)]
             dec4 = pa.decimal64(18, 4)
             dec8 = pa.decimal64(18, 8)
             dec10 = pa.decimal64(18, 10)
@@ -267,24 +380,34 @@ class PlanTest(unittest.TestCase):
                     'in_date': pa.array([date(2020, 1, 2)] * len(codes), type=pa.date32()),
                     'out_date': pa.array([None] * len(codes), type=pa.date32()),
                     'sector': pa.array(['银行' if i % 2 == 0 else '电子' for i in range(len(codes))], type=pa.string()),
-                    'industry': pa.array(['股份制银行' if i % 2 == 0 else '半导体' for i in range(len(codes))], type=pa.string()),
+                    'industry': pa.array([f'I{i % 4}' for i in range(len(codes))]),
+                    'subindustry': pa.array([f'S{i % 8}' for i in range(len(codes))]),
                 },
                 nullable=('out_date',),
             )
+            trade_days = days[1:]
             ca_entry = write_table(
                 'data/corporate_action.parquet',
                 {
-                    'security_id': pa.array([], type=pa.string()),
-                    'ex_date': pa.array([], type=pa.date32()),
-                    'action_kind': pa.array([], type=pa.string()),
-                    'cash_dividend_per_unit': pa.array([], type=dec8),
-                    'share_multiplier': pa.array([], type=dec8),
-                    'rights_ratio': pa.array([], type=dec8),
-                    'rights_price': pa.array([], type=dec4),
-                    'cum_adj_factor': pa.array([], type=dec10),
+                    'security_id': pa.array(codes[:2]),
+                    'ex_date': pa.array([trade_days[201], trade_days[-12]], type=pa.date32()),
+                    'action_kind': pa.array(['Ordinary'] * 2),
+                    'cash_dividend_per_unit': pa.array([0, 0], type=dec8),
+                    'share_multiplier': pa.array([Decimal('1.3'), Decimal('1.1')], type=dec8),
+                    'rights_ratio': pa.array([0, 0], type=dec8),
+                    'rights_price': pa.array([0, 0], type=dec4),
+                    'cum_adj_factor': pa.array([Decimal('1.3'), Decimal('1.1')], type=dec10),
                 },
             )
-            trade_days = days[1:]
+            shares = write_table(
+                'data/share_capital.parquet',
+                {
+                    'security_id': pa.array([c for c in codes for _ in range(2)]),
+                    'change_date': pa.array([trade_days[0], trade_days[-8]] * len(codes), type=pa.date32()),
+                    'total_shares': pa.array([10000000 + i * 55555 for i in range(2 * len(codes))]),
+                    'circulating_shares': pa.array([i * 233333 for i in range(2 * len(codes))]),
+                },
+            )
             idx_entry = write_table(
                 'data/index_daily_bar.parquet',
                 {
@@ -294,7 +417,7 @@ class PlanTest(unittest.TestCase):
                     'open': pa.array([Decimal('3000.0000')] * len(trade_days), type=dec4),
                     'high': pa.array([Decimal('3010.0000')] * len(trade_days), type=dec4),
                     'low': pa.array([Decimal('2990.0000')] * len(trade_days), type=dec4),
-                    'close': pa.array([Decimal('3005.0000')] * len(trade_days), type=dec4),
+                    'close': pa.array([2991 + i * 7 % 19 for i in range(len(trade_days))], type=dec4),
                     'volume': pa.array([100000] * len(trade_days), type=pa.int64()),
                     'amount': pa.array([Decimal('300000000.0000')] * len(trade_days), type=dec4),
                 },
@@ -311,10 +434,17 @@ class PlanTest(unittest.TestCase):
             )
             bar_rows = []
             for s_idx, code in enumerate(codes):
-                for d_idx, d in enumerate(trade_days):
-                    pre = Decimal(f'{10 + s_idx}.{10 + d_idx * (s_idx + 1) % 70:02d}00')
-                    px = Decimal(f'{10 + s_idx}.{12 + (d_idx + 1) * (s_idx + 2) % 70:02d}00')
-                    bar_rows.append((code, d, pre, px))
+                pre = Decimal(10) + Decimal(s_idx % 3) / 10
+                for t, d in enumerate(trade_days):
+                    paused = (s_idx, t) in ((2, 315), (5, 320), (3, 325))
+                    px = Decimal(10) + Decimal((s_idx % 3) * 10 + (t * (s_idx + 7) + t * t) % 61) / 100
+                    close = px + Decimal((t * 31 + s_idx * 17) % 27 - 13) / 100
+                    volume = 10000 + (t * 157 + s_idx * 347 + t * t * (s_idx + 2)) % 7901
+                    if paused:
+                        px, close, volume = pre, pre, 0
+                    risk = 'ST' if s_idx == 8 and 317 <= t <= 323 else 'Normal'
+                    bar_rows.append((code, d, pre, px, close, volume, risk))
+                    pre = close
             part_meta = write_table(
                 'data/daily_bar/2024.parquet',
                 {
@@ -322,13 +452,13 @@ class PlanTest(unittest.TestCase):
                     'trade_date': pa.array([r[1] for r in bar_rows], type=pa.date32()),
                     'pre_close': pa.array([r[2] for r in bar_rows], type=dec4),
                     'open': pa.array([r[3] for r in bar_rows], type=dec4),
-                    'high': pa.array([r[3] + Decimal('0.2000') for r in bar_rows], type=dec4),
-                    'low': pa.array([r[3] - Decimal('0.2000') for r in bar_rows], type=dec4),
-                    'close': pa.array([r[3] for r in bar_rows], type=dec4),
-                    'volume': pa.array([10000] * len(bar_rows), type=pa.int64()),
-                    'amount': pa.array([r[3] * 10000 for r in bar_rows], type=dec4),
-                    'trade_status': pa.array(['Trading'] * len(bar_rows), type=pa.string()),
-                    'risk_status': pa.array(['Normal'] * len(bar_rows), type=pa.string()),
+                    'high': pa.array([r[3] + Decimal('0.1800') if r[5] else r[3] for r in bar_rows], type=dec4),
+                    'low': pa.array([r[3] - Decimal('0.2000') if r[5] else r[3] for r in bar_rows], type=dec4),
+                    'close': pa.array([r[4] for r in bar_rows], type=dec4),
+                    'volume': pa.array([r[5] for r in bar_rows], type=pa.int64()),
+                    'amount': pa.array([(r[3] + r[4]) * r[5] / 2 for r in bar_rows], type=dec4),
+                    'trade_status': pa.array(['Trading' if r[5] else 'Suspended' for r in bar_rows], type=pa.string()),
+                    'risk_status': pa.array([r[6] for r in bar_rows], type=pa.string()),
                     'has_price_limit': pa.array([True] * len(bar_rows), type=pa.bool_()),
                     'limit_up': pa.array([r[2] + Decimal('1.0000') for r in bar_rows], type=dec4),
                     'limit_down': pa.array([r[2] - Decimal('1.0000') for r in bar_rows], type=dec4),
@@ -336,7 +466,7 @@ class PlanTest(unittest.TestCase):
             )
             manifest = {
                 'schema_version': 1,
-                'generated_at': '2024-01-10T00:00:00Z',
+                'generated_at': '2024-12-01T00:00:00Z',
                 'calendar_start_date': '1990-12-19',
                 'latest_trade_date': trade_days[-1].isoformat(),
                 'tables': {
@@ -344,6 +474,7 @@ class PlanTest(unittest.TestCase):
                     'security_info': sec_entry,
                     'security_industry': ind_entry,
                     'corporate_action': ca_entry,
+                    'share_capital': shares,
                     'index_daily_bar': idx_entry,
                     'index_constituent': cons_entry,
                     'daily_bar': {
@@ -354,7 +485,11 @@ class PlanTest(unittest.TestCase):
             }
             (market / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
             factor = root / 'common.toml'
-            factor.write_text("[steps]\noutput = 'raw_close / pre_close'\n", encoding='utf-8')
+            factor.write_text(
+                "[steps]\nratio = 'fill_nan(circ_cap / cap, 0) + raw_close / pre_close'\n"
+                "output = 'where(not(is_st), clip(cs_zscore(close), -2, 2) + ratio, 0)'\n"
+            )
+            inputs = [factor] + FACTORS
             out = root / 'out'
             cli = Path(__file__).with_name('factor_reconcile.py')
             subprocess.run(
@@ -362,17 +497,23 @@ class PlanTest(unittest.TestCase):
                     sys.executable, str(cli), 'plan',
                     '--data-root', str(market),
                     '--out', str(out),
-                    '--factor', str(factor),
+                    *(arg for path in inputs for arg in ('--factor', str(path))),
                     '--qfactor-bin', str(qfactor_bin),
-                    '--start', '2024-01-03',
-                    '--end', '2024-01-09',
+                    '--start', trade_days[-20].isoformat(),
+                    '--end', trade_days[-1].isoformat(),
                     '--universe', '000300.SH',
                 ],
                 check=True,
-                capture_output=True,
-                text=True,
+                stdout=subprocess.DEVNULL,
             )
             verification = json.loads((out / 'local_core_verification.json').read_text(encoding='utf-8'))
+            self.assertEqual(set(verification['runs']), {p.stem for p in inputs})
+            for name, run in verification['runs'].items():
+                with self.subTest(factor=name):
+                    self.assertEqual(run['warmup_days'], run['qfactor_warmup_days'])
+                    self.assertTrue(run['passed'], run['checks'])
+                    report = json.loads((out / 'qsuite' / (name + '_report.json')).read_text())
+                    self.assertGreater(report['portfolio']['avg_pool_count'], 0)
             self.assertTrue(verification['passed'])
             self.assertLess(verification['max_abs_diff'], 1e-9)
             self.assertTrue((out / 'factor_eval_plan.json').is_file())
