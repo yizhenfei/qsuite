@@ -14,7 +14,9 @@ pub mod curation;
 mod eval;
 mod factor_sets;
 mod fingerprint;
-pub use fingerprint::RawFingerprintRow;
+pub use fingerprint::{
+    RawFingerprintRow, active_blob_hashes_in, active_fingerprint_blob_hashes_in,
+};
 mod gru;
 mod lgbm;
 pub use lgbm::active_model_blob_hashes_in;
@@ -29,6 +31,7 @@ enum Backend {
 #[derive(Debug, Clone)]
 pub struct FactorStore {
     backend: Backend,
+    blobs_dir: Option<PathBuf>,
 }
 
 enum Reader<'a> {
@@ -157,11 +160,26 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         sql: "ALTER TABLE factor_lgbm_specs ADD COLUMN model_blob_sha256 TEXT NOT NULL DEFAULT '';",
     },
     Migration {
-        disable_foreign_keys: true,
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 15,
+        name: "factor_fingerprints_meta_idx",
+        sql: "CREATE INDEX IF NOT EXISTS idx_factor_fingerprints_factor_meta \
+              ON factor_fingerprints(factor_id, universe, fp_config_hash, sample_days, security_count, data_latest_date);",
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 16,
+        name: "factor_fingerprint_blobs",
+        sql: "ALTER TABLE factor_fingerprints ADD COLUMN blob_sha256 TEXT NOT NULL DEFAULT '';",
+    },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 17,
         name: "gru_factors",
-        sql: include_str!("schema_v15.sql"),
+        sql: include_str!("schema_v17.sql"),
     },
 ];
 
@@ -178,16 +196,37 @@ pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
     qsuite_storage::tasks::migrate_task_schema(conn)?;
     Ok(())
 }
+fn home_for_db(path: &Path) -> Option<&Path> {
+    if path.extension()? != "db" {
+        return None;
+    }
+    path.parent()
+        .filter(|dir| dir.ends_with("db"))
+        .and_then(Path::parent)
+}
+
+fn blobs_dir_for_db(db_path: &Path) -> PathBuf {
+    home_for_db(db_path).map_or_else(
+        || db_path.with_extension("blobs"),
+        |home| home.join("blobs"),
+    )
+}
+
 pub fn migrate_factor_namespace(conn: &mut Connection) -> Result<()> {
-    let home = conn
+    migrate_with_override(conn, None)
+}
+
+fn migrate_with_override(conn: &mut Connection, override_dir: Option<&Path>) -> Result<()> {
+    let path = conn
         .path()
         .map(Path::new)
-        .filter(|file| file.extension().is_some_and(|ext| ext == "db"))
-        .and_then(Path::parent)
-        .filter(|dir| dir.ends_with("db"))
-        .and_then(Path::parent);
-    let legacy = home.map(|p| p.join("artifacts/models"));
-    let blobs = home.map(|p| p.join("blobs"));
+        .filter(|p| !p.as_os_str().is_empty());
+    let legacy = path
+        .and_then(home_for_db)
+        .map(|p| p.join("artifacts/models"));
+    let blobs = override_dir
+        .map(Path::to_owned)
+        .or_else(|| path.map(blobs_dir_for_db));
     migrate_factor_namespace_with_paths(conn, legacy.as_deref(), blobs.as_deref())
 }
 
@@ -196,6 +235,7 @@ pub fn migrate_factor_namespace_with_paths(
     legacy_models_dir: Option<&Path>,
     blobs_dir: Option<&Path>,
 ) -> Result<()> {
+    let mut vacuum_after_v16 = false;
     sqlite::migrate_with(
         conn,
         NAMESPACE,
@@ -204,9 +244,15 @@ pub fn migrate_factor_namespace_with_paths(
             if migration.version == 14 {
                 lgbm::migrate_model_blobs(tx, legacy_models_dir, blobs_dir)?;
             }
+            if migration.version == 16 {
+                vacuum_after_v16 = fingerprint::migrate_fingerprint_blobs(tx, blobs_dir)? > 0;
+            }
             Ok(())
         },
     )?;
+    if vacuum_after_v16 {
+        conn.execute_batch("VACUUM;")?;
+    }
     if !needs_backfill(conn)? {
         return Ok(());
     }
@@ -483,6 +529,7 @@ impl FactorStore {
 
     pub fn open_cli_lazy(path: impl Into<PathBuf>, config: &SqliteConfig) -> Self {
         Self {
+            blobs_dir: None,
             backend: Backend::Lazy {
                 path: path.into(),
                 config: *config,
@@ -492,8 +539,20 @@ impl FactorStore {
 
     pub fn from_pool(pool: SqlitePool) -> Self {
         Self {
+            blobs_dir: None,
             backend: Backend::Shared(pool),
         }
+    }
+
+    pub fn with_blobs_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.blobs_dir = Some(dir.into());
+        self
+    }
+
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.blobs_dir
+            .clone()
+            .unwrap_or_else(|| blobs_dir_for_db(self.path()))
     }
 
     pub fn path(&self) -> &Path {
@@ -517,15 +576,16 @@ impl FactorStore {
         Ok(())
     }
 
-    fn open_rw(path: &Path, config: &SqliteConfig) -> Result<Connection> {
+    fn open_rw(&self, path: &Path, config: &SqliteConfig) -> Result<Connection> {
         let mut conn = sqlite::open_read_write(path, config)?;
-        migrate_factor_schema(&mut conn)?;
+        migrate_with_override(&mut conn, self.blobs_dir.as_deref())?;
+        qsuite_storage::tasks::migrate_task_schema(&mut conn)?;
         Ok(conn)
     }
 
     fn with_rw<T>(&self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         match &self.backend {
-            Backend::Lazy { path, config } => work(&mut Self::open_rw(path, config)?),
+            Backend::Lazy { path, config } => work(&mut self.open_rw(path, config)?),
             Backend::Shared(pool) => pool.with_writer(work),
         }
     }
@@ -533,7 +593,7 @@ impl FactorStore {
     pub fn write_tx<T>(&self, work: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         match &self.backend {
             Backend::Lazy { path, config } => {
-                let mut conn = Self::open_rw(path, config)?;
+                let mut conn = self.open_rw(path, config)?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let out = work(&tx)?;
                 tx.commit()?;
@@ -545,7 +605,7 @@ impl FactorStore {
 
     fn initialized_reader(&self) -> Result<Reader<'_>> {
         match &self.backend {
-            Backend::Lazy { path, config } => Ok(Reader::Local(Self::open_rw(path, config)?)),
+            Backend::Lazy { path, config } => Ok(Reader::Local(self.open_rw(path, config)?)),
             Backend::Shared(pool) => Ok(Reader::Shared(pool.read())),
         }
     }
@@ -553,13 +613,14 @@ impl FactorStore {
     fn open_ro_if_exists(&self) -> Result<Option<Reader<'_>>> {
         match &self.backend {
             Backend::Lazy { path, config } => {
-                Ok(Self::open_reader(path, config, true)?.map(Reader::Local))
+                Ok(self.open_reader(path, config, true)?.map(Reader::Local))
             }
             Backend::Shared(pool) => Ok(Some(Reader::Shared(pool.read()))),
         }
     }
 
     fn open_reader(
+        &self,
         path: &Path,
         config: &SqliteConfig,
         allow_migration: bool,
@@ -588,7 +649,7 @@ impl FactorStore {
             )),
             _ => {
                 drop(conn);
-                Self::open_rw(path, config)?;
+                self.open_rw(path, config)?;
                 Ok(Some(sqlite::open_read_only(path, config)?))
             }
         }

@@ -4,7 +4,7 @@
 
 1. **纯数据契约层（`qsuite-factor-types::gru`）**与核心训练/推理引擎（`qsuite-gru`）；
 2. **CAS Blobs 模型归档**（`model_blob_sha256`）与 **`qsuite-data-engine` 按需取数**；
-3. **统一因子库 Schema v15**（`SqlitePool` 单池与 `*_in(tx, ...)` 跨表原子事务、Study 课题集成）；
+3. **统一因子库 Schema v17**（`SqlitePool` 单池与 `*_in(tx, ...)` 跨表原子事务、Study 课题集成）；
 4. **控制面（`qsuited`）与纯无状态算力面（`qworker`）分工**（`qsuite-worker-proto` 扩展与 GPU/CPU 算力路由）；
 5. **CLI（`qfactor` / `qbacktest`）与 Web 控制台交互规范**。
 
@@ -32,7 +32,7 @@
 | `crates/qsuite-gru` | 纯 Rust `candle-core` + `candle-nn` 引擎（features：`metal` / `cuda`，默认纯 CPU）。通过 `qsuite-data-engine::DataEngine` 按需构造 `FieldSet` 加载行情与可选 `expr` 因子，执行 3D 滑窗 `[N, T, F]` 构建、Walk-Forward 滚动训练、同折多种子集成与按日选折推理。 |
 | `crates/qsuite-eval` | 在 `EvalContext` 上提供 `extract_neutralized_panel_from_signals` 与 `extract_fingerprint_from_signals`，与 `expr` / `lgbm` 100% 同口径参与全库两阶段相关性去重。 |
 | `crates/qsuite-storage` | `sqlite::Migration` 支持 `disable_foreign_keys` 安全表重建（事务外关闭外键、事务内重建并 `PRAGMA foreign_key_check`、事务外恢复外键）。 |
-| `crates/qsuite-factor-store` | 推进 Schema 至 **v15**：放宽 `factors.kind`（`'expr' \| 'lgbm' \| 'gru'`）与 `factors.source`（`'manual' \| 'llm' \| 'gru'`）；新增 1:1 扩展表 `factor_gru_specs`（`PK = FK`，存 `model_blob_sha256` 与可选 `factor_set_id`）及任务审计表 `gru_mining_runs` / `gru_mining_attempts`；所有写操作暴露 `*_in(tx, ...)` 原子原语，并将 `factor_gru_specs.model_blob_sha256` 纳入 `active_model_blob_hashes_in`。 |
+| `crates/qsuite-factor-store` | 推进 Schema 至 **v17**：放宽 `factors.kind`（`'expr' \| 'lgbm' \| 'gru'`）与 `factors.source`（`'manual' \| 'llm' \| 'gru'`）；新增 1:1 扩展表 `factor_gru_specs`（`PK = FK`，存 `model_blob_sha256` 与可选 `factor_set_id`）及任务审计表 `gru_mining_runs` / `gru_mining_attempts`；所有写操作暴露 `*_in(tx, ...)` 原子原语，并将 `factor_gru_specs.model_blob_sha256` 纳入 CAS Blob GC 与增量备份保护。 |
 | `crates/qsuite-worker-proto` | `WorkerCapabilities` 新增 `gru_backend: GruBackendCapability`（`Cpu` / `Metal` / `Cuda`）；`ComputeKind` 新增 `RunGruTrain`、`EvalGru`；`WireBacktestFactorSource` 新增 `Gru { .. }` 变体；`ComputeRequest` 补充对应请求/响应帧。 |
 | `bins/qworker` | 透传 `metal` / `cuda` features，启动时自动探测本机 GRU 后端能力并随 `WorkerHello` 上报；执行 `RunGruTrain`、`EvalGru` 及挂载 GRU 因子的 `RunBacktest`，模型 blob 经现有 CAS 通道传输。 |
 | `crates/qsuite-research` / `bins/qsuited` | 接入 GRU 训练与批量挖掘调度编排（复用 `ComputeScheduler` 派发至支持对应算力的 `qworker`），提供 Study 作用域的 REST API（创建/查询/取消 GRU 挖掘与训练任务、查询 Trial 明细与日志、查询 GRU 因子详情）。 |
@@ -57,9 +57,9 @@
 
 ---
 
-## 3. 数据库 Schema 演进（v15）与单池原子事务
+## 3. 数据库 Schema 演进（v17）与单池原子事务
 
-在 `crates/qsuite-factor-store` 中新增迁移 `version = 15`（`schema_v15.sql`，声明 `disable_foreign_keys: true`）：
+在 `crates/qsuite-factor-store` 中新增迁移 `version = 17`（`schema_v17.sql`，声明 `disable_foreign_keys: true`）：
 
 1. **无损重建 `factors` 表**：完整保留截至 v14 的全部列（含 `source_model`、`canonical_hash`、`kind`）与 `sqlite_sequence` 计数，放宽：
    - `kind IN ('expr', 'lgbm', 'gru')`
@@ -168,6 +168,6 @@
 
 为保证代码质量与每步可离线回归验证，待设计文档与 UI 原型获确认后，按 3 个原子阶段推进：
 
-1. **Stage 1（底层底座对齐最新 `main`）**：在 `feat/gru-factor-mining` 合并/重放至最新 `main`（`fe64e62`），落地 `qsuite-factor-types::gru`、CAS Blob 编解码、`qsuite-gru` 适配 `DataEngine`、`qsuite-storage` 外键安全表重建、`qsuite-factor-store` Schema v15（单池 + `*_in(tx, ...)` + `active_model_blob_hashes_in`）。
+1. **Stage 1（底层底座对齐最新 `main`）**：在 `feat/gru-factor-mining` 合并/重放至最新 `main`，落地 `qsuite-factor-types::gru`、CAS Blob 编解码、`qsuite-gru` 适配 `DataEngine`、`qsuite-storage` 外键安全表重建、`qsuite-factor-store` Schema v17（单池 + `*_in(tx, ...)` + CAS Blob GC 保护）。
 2. **Stage 2（算力面 + 控制面 + CLI / 回测）**：接入 `qsuite-worker-proto`、`bins/qworker`（含 `metal`/`cuda` 探测与执行器）、`qsuite-research` / `bins/qsuited` 调度与 REST API、以及 `bins/qfactor`（`gru train / mine / list / show / eval / dedup`）与 `bins/qbacktest`（`--factor` + Study 绑定）。
 3. **Stage 3（Web 控制台与全量验收）**：按确认后的 UI 原型完成 `web/` 前端组件与 API 对接，同步更新 `docs/guides/gru-mining.md`，运行全量 `cargo fmt`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `npm run build` 验收。

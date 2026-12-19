@@ -472,6 +472,7 @@ impl Run<'_> {
                 });
                 let (factor, _) = FactorStore::create_gru_factor_in(
                     tx,
+                    &self.store.blobs_dir(),
                     CreateGruFactorInput {
                         name: generated.as_deref().or(self.cfg.name.as_deref()),
                         description: self.cfg.description.as_deref(),

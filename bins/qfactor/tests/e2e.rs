@@ -2437,13 +2437,24 @@ fn gru_mine_dry_run_gates_and_resume() {
         failed["attempts"][0]["outcome"], "gate1_failed",
         "{failed:#}"
     );
-    let models = dir.join("blobs");
-    let directories: Vec<_> = fs::read_dir(&models)
+    let store = qsuite_factor_store::FactorStore::open_cli_default(dir.join("db/qsuite.db"));
+    let models = store.active_model_blob_hashes().unwrap();
+    assert_eq!(models.len(), 1);
+    let blobs = dir.join("blobs");
+    let saved_models = fs::read_dir(&blobs)
         .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(directories.len(), 1);
-    assert_eq!(fs::read_dir(&directories[0]).unwrap().count(), 1);
+        .flat_map(|entry| fs::read_dir(entry.unwrap().path()).unwrap())
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            qsuite_gru::decode_gru_models_blob(&fs::read(&path).unwrap())
+                .ok()
+                .map(|_| path)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        saved_models,
+        [qsuite_storage::blobs::blob_path(&blobs, models.first().unwrap()).unwrap()]
+    );
     assert_eq!(mined[0]["factor"]["status"], "accepted");
 }
 

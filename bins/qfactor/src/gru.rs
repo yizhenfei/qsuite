@@ -432,7 +432,8 @@ impl GruCli<'_> {
                 let new_model = !tx
                     .prepare("SELECT 1 FROM factors WHERE expr_hash=?1")?
                     .exists([&result.spec_hash])?;
-                let (factor, _) = FactorStore::create_gru_factor_in(tx, input)?;
+                let (factor, _) =
+                    FactorStore::create_gru_factor_in(tx, &self.store.blobs_dir(), input)?;
                 if let Some(attempt) = attempt {
                     FactorStore::record_gru_mining_attempt_in(
                         tx,

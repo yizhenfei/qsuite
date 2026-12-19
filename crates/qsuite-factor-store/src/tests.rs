@@ -468,13 +468,22 @@ fn incremental_fingerprint_reads_filter_before_decoding_and_span_chunks() {
     assert_eq!(lookup(&ids, (3, 2)).unwrap(), [a.id, b.id]);
     assert!(lookup(&[], (3, 2)).unwrap().is_empty());
     assert!(lookup(&ids, (2, 3)).unwrap().is_empty());
-    Connection::open(s.path())
+    let mut distinct = fp.clone();
+    distinct.data[0] = 42;
+    s.upsert_fingerprint(a.id, &distinct).unwrap();
+    let sha: String = Connection::open(s.path())
         .unwrap()
-        .execute(
-            "UPDATE factor_fingerprints SET fingerprint_blob=x'00' WHERE factor_id=?1",
+        .query_row(
+            "SELECT blob_sha256 FROM factor_fingerprints WHERE factor_id=?1",
             [a.id],
+            |row| row.get(0),
         )
         .unwrap();
+    std::fs::write(
+        qsuite_storage::blobs::blob_path(&s.blobs_dir(), &sha).unwrap(),
+        [0],
+    )
+    .unwrap();
     assert_eq!(lookup(&[b.id], (3, 2)).unwrap(), [b.id]);
     assert!(lookup(&[a.id], (3, 2)).is_err());
 }
@@ -2159,6 +2168,15 @@ fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
  INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
  SELECT id,fid,id,d,d,d,1,u,'000905.SH',30,'market','vwap',0,0,1,1,'{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}',d FROM data;").unwrap();
     migrate_legacy_model_fixture(&f, &mut db);
+    let fp_hashes = active_fingerprint_blob_hashes_in(&db).unwrap();
+    assert_eq!(fp_hashes.len(), 1);
+    assert_eq!(
+        qsuite_storage::blobs::read_blob(&f.dir.join("blobs"), fp_hashes.first().unwrap()).unwrap(),
+        [2]
+    );
+    let mut expected = active_model_blob_hashes_in(&db).unwrap();
+    expected.extend(fp_hashes);
+    assert_eq!(FactorStore::active_blob_hashes_in(&db).unwrap(), expected);
     let study = f.store.resolve_study(None).unwrap();
     assert_eq!(study.id, 1);
     assert_eq!(study.name, "legacy_baseline");
@@ -2190,10 +2208,6 @@ fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
         (
             "SELECT group_concat(id ORDER BY id) FROM factor_evals",
             "11,12,13,14,15",
-        ),
-        (
-            "SELECT hex(fingerprint_blob) FROM factor_fingerprints WHERE factor_id=7",
-            "02",
         ),
         (
             "SELECT CAST(oos_predicted_cells AS TEXT) FROM factor_lgbm_specs WHERE factor_id=9",
@@ -3342,8 +3356,16 @@ fn representative_metadata_skips_corrupt_blobs_and_checks_config() {
         [CURATION_VERSION],
     )
     .unwrap();
-    conn.execute("UPDATE factor_fingerprints SET fingerprint_blob=x'00'", [])
+    let sha = s
+        .active_fingerprint_blob_hashes()
+        .unwrap()
+        .pop_first()
         .unwrap();
+    std::fs::write(
+        qsuite_storage::blobs::blob_path(&s.blobs_dir(), &sha).unwrap(),
+        [0],
+    )
+    .unwrap();
     let mut reps = Vec::new();
     s.research_session(true)
         .unwrap()
@@ -3358,14 +3380,10 @@ fn representative_metadata_skips_corrupt_blobs_and_checks_config() {
             (b, FactorSource::Manual, false)
         ]
     );
-    assert!(
-        s.load_raw_fingerprint_rows("x", &[a, b])
-            .unwrap()
-            .pop()
-            .unwrap()
-            .decode()
-            .is_err()
-    );
+    assert!(matches!(
+        s.load_raw_fingerprint_rows("x", &[a, b]),
+        Err(FactorStoreError::Storage(message)) if message.contains("SHA-256 mismatch")
+    ));
 }
 
 #[test]
@@ -3539,8 +3557,12 @@ INSERT INTO factor_lgbm_specs(factor_id,train_universe,train_benchmark,train_min
 VALUES(9,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','[]','[]',123,5,'lgbm-blob');
 UPDATE sqlite_sequence SET seq=99 WHERE name='factors';").unwrap();
     assert_eq!(factor_version(&db), 14);
+    assert_eq!(
+        active_blob_hashes_in(&db).unwrap(),
+        ["lgbm-blob".to_string()].into()
+    );
     migrate_factor_schema(&mut db).unwrap();
-    assert_eq!(factor_version(&db), 15);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert_fk(&db);
     assert!(db.prepare("SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id JOIN studies s ON s.id=sf.study_id
 JOIN factor_evals e ON e.factor_id=f.id JOIN factor_fingerprints fp ON fp.factor_id=f.id
@@ -3598,6 +3620,7 @@ fn gru_mining_archives_atomically_in_shared_pool() {
         pool.write_tx(|tx| -> Result<_, FactorStoreError> {
             let (factor, _) = FactorStore::create_gru_factor_in(
                 tx,
+                &store.blobs_dir(),
                 CreateGruFactorInput {
                     name: Some("net"),
                     description: None,
@@ -3650,11 +3673,321 @@ fn gru_mining_archives_atomically_in_shared_pool() {
     assert_eq!(store.get_gru_mining_run(run.id).unwrap(), done);
     assert_eq!((done.total_accepted, done.trials_completed), (1, 1));
     assert!(done.finished_at.is_some());
-    assert!(
-        pool.read()
-            .prepare("SELECT 1 FROM factor_fingerprints WHERE fp_config_hash='gru-fp'")
-            .unwrap()
-            .exists([])
-            .unwrap()
+    let mut rows = store
+        .load_raw_fingerprint_rows("gru-fp", &[detail.factor.id])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_fingerprint_eq(
+        &rows.pop().unwrap().decode().unwrap().1,
+        &fingerprint("gru-fp"),
     );
+    let mut hashes = store.active_fingerprint_blob_hashes().unwrap();
+    assert_eq!(hashes.len(), 1);
+    hashes.insert(sha);
+    assert_eq!(store.active_blob_hashes().unwrap(), hashes);
+}
+
+#[test]
+fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel() {
+    use rusqlite::params;
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new();
+    let s = &f.store;
+    let study_id = s.resolve_study(None).unwrap().id;
+    let tpl = create_accepted(s, "tpl", "open").id;
+    let total = 40_219usize;
+    {
+        let mut db = Connection::open(s.path()).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE study_factors SET status='evaluated' WHERE factor_id=?1",
+            [tpl],
+        )
+        .unwrap();
+        {
+            let mut ins_f = tx
+                .prepare(
+                    "INSERT INTO factors(id,kind,name,expr_toml,expr_hash,source,created_at,updated_at)
+                     VALUES(?1,'expr',?2,'open',?3,'llm','2025-01-01','2025-01-01')",
+                )
+                .unwrap();
+            let mut ins_sf = tx
+                .prepare(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'evaluated','seeded','2025-01-01','2025-01-01')",
+                )
+                .unwrap();
+            let mut ins_ev = tx
+                .prepare(
+                    "INSERT INTO factor_evals(
+                        id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,
+                        trading_days,universe,benchmark,min_list_days,neutralize,exec_price,
+                        truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,
+                        rank_ic_mean,rank_ic_ir,excess_pnl,total_excess_return,ann_excess_return,
+                        ann_raw_return,ir,max_drawdown,max_dd_days,win_days_ratio,fitness,
+                        avg_long_count,avg_pool_count,two_sided_turnover,
+                        limit_up_blocked_count,limit_up_blocked_ratio,
+                        limit_down_blocked_count,suspended_blocked_count,
+                        detail_json,evaluated_at
+                     )
+                     SELECT ?1,?1,eval_config_hash,data_latest_date,start_date,end_date,
+                            trading_days,universe,benchmark,min_list_days,neutralize,exec_price,
+                            truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,
+                            rank_ic_mean,rank_ic_ir,excess_pnl,total_excess_return,ann_excess_return,
+                            ann_raw_return,?2,max_drawdown,max_dd_days,win_days_ratio,?3,
+                            avg_long_count,avg_pool_count,two_sided_turnover,
+                            limit_up_blocked_count,limit_up_blocked_ratio,
+                            limit_down_blocked_count,suspended_blocked_count,
+                            '{}',evaluated_at
+                     FROM factor_evals WHERE factor_id=?4 LIMIT 1",
+                )
+                .unwrap();
+            let mut ins_sse = tx
+                .prepare(
+                    "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id)
+                     VALUES(?1,?2,1,?2)",
+                )
+                .unwrap();
+            for i in 2..=total {
+                let id = i as i64;
+                let ir = (i % 200) as f64 * 0.01;
+                let fitness = i as f64 * 0.0001;
+                ins_f
+                    .execute(params![id, format!("f_{i}"), format!("h_{i}")])
+                    .unwrap();
+                ins_sf.execute(params![study_id, id]).unwrap();
+                ins_ev.execute(params![id, ir, fitness, tpl]).unwrap();
+                ins_sse.execute(params![study_id, id]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    let fp_a = fingerprint("cluster_cfg");
+    let mut fp_b = fingerprint("cluster_cfg");
+    fp_b.data = vec![127, -128, 0, 127, -128, 0];
+    let top_a = total as i64;
+    let top_b = (total - 1) as i64;
+    let top_c = (total - 2) as i64;
+    s.upsert_fingerprints(&[(top_a, &fp_a), (top_b, &fp_a), (top_c, &fp_b)])
+        .unwrap();
+
+    // 1. Unfiltered 40,219 pool preview truncates payload items to 500 while keeping exact counts.
+    let base = s
+        .preview_study_factor_set(None, &Default::default())
+        .unwrap();
+    assert_eq!(base.source_count, total);
+    assert_eq!(base.selected_count, total);
+    assert!(base.items_truncated);
+    assert_eq!(base.items.len(), 500);
+
+    // 2. Unfiltered 40,219 pool with max_abs_rank_corr=0.6 returns instant guard without hanging.
+    let unfiltered_corr = FactorSetFilterSpec {
+        max_abs_rank_corr: Some(0.6),
+        ..Default::default()
+    };
+    let guarded = s.preview_study_factor_set(None, &unfiltered_corr).unwrap();
+    assert_eq!(guarded.metric_passed_count, total);
+    assert_eq!(guarded.cluster_limit_exceeded, Some(4_000));
+    assert_eq!(guarded.selected_count, 0);
+    assert!(matches!(
+        s.create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "too_wide".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: unfiltered_corr,
+                factor_ids: None,
+            }
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+
+    // 3. Top-N cap (`max_candidates`) clusters top-ranked candidates fast and accurately.
+    let capped = FactorSetFilterSpec {
+        max_abs_rank_corr: Some(0.6),
+        max_candidates: Some(3),
+        ..Default::default()
+    };
+    let clustered = s.preview_study_factor_set(None, &capped).unwrap();
+    assert_eq!(clustered.cluster_limit_exceeded, None);
+    assert_eq!(clustered.corr_folded_count, 1);
+    assert_eq!(clustered.selected_count, 2);
+    assert_eq!(clustered.items[0].factor_id, top_a);
+    assert_eq!(clustered.items[0].folded_count, 1);
+    assert_eq!(clustered.items[1].factor_id, top_c);
+
+    let saved = s
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "top_ortho".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: capped,
+                factor_ids: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(saved.set.factor_count, 2);
+
+    // 4. Cancellation flag aborts immediately.
+    let cancelled = AtomicBool::new(true);
+    assert!(matches!(
+        s.preview_study_factor_set_cancellable(None, &Default::default(), Some(&cancelled)),
+        Err(FactorStoreError::Interrupted(_))
+    ));
+}
+
+#[test]
+fn study_with_saved_backtest_run_exits_draft_and_locks_contract() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let created = seed_test_study(s, "qa_untouched", true);
+    assert!(s.get_study_detail("qa_untouched").unwrap().is_draft);
+
+    // Simulate backtest namespace tables present in shared qsuite.db.
+    {
+        let db = Connection::open(f.dir.join("factors.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE backtest_runs (
+                id INTEGER PRIMARY KEY,
+                study_id INTEGER REFERENCES studies(id),
+                segment_seq INTEGER
+             );
+             CREATE TABLE backtest_tasks (
+                task_id INTEGER PRIMARY KEY,
+                study_id INTEGER REFERENCES studies(id),
+                segment_seq INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                finished_at TEXT,
+                updated_at TEXT,
+                error_message TEXT
+             );",
+        )
+        .unwrap();
+        // Unrelated study or empty table keeps qa_untouched in draft.
+        assert!(s.get_study_detail("qa_untouched").unwrap().is_draft);
+
+        // Saving a backtest run under the study immediately exits draft mode.
+        db.execute(
+            "INSERT INTO backtest_runs (id, study_id, segment_seq) VALUES (1, ?1, 1)",
+            [created.id],
+        )
+        .unwrap();
+    }
+
+    assert!(!s.get_study_detail("qa_untouched").unwrap().is_draft);
+    for bad in [
+        UpdateStudyInput {
+            universe: Some("000016.SH"),
+            ..Default::default()
+        },
+        UpdateStudyInput {
+            benchmark: Some("000016.SH"),
+            ..Default::default()
+        },
+        UpdateStudyInput {
+            exec_price: Some("vwap"),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            s.update_study("qa_untouched", bad),
+            Err(FactorStoreError::StudyBoundaryViolation(_))
+        ));
+    }
+
+    // Metadata updates (name & description) remain allowed after contract lock.
+    let updated = s
+        .update_study(
+            "qa_untouched",
+            UpdateStudyInput {
+                name: Some("qa_locked"),
+                description: Some("locked by backtest run"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.name, "qa_locked");
+    assert_eq!(updated.benchmark, "000300.SH");
+    assert_eq!(updated.exec_price, "open");
+}
+
+#[test]
+fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    let f = Fixture::empty();
+    let mut db = legacy_db(&f, 8);
+    db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,source,created_at,updated_at,canonical_hash)
+        VALUES(7,'expr','formula','h','accepted','manual','old','new','h')").unwrap();
+    qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..15]).unwrap();
+    db.execute_batch("ALTER TABLE factor_lgbm_specs DROP COLUMN model_artifacts_json")
+        .unwrap();
+    let mut fp = fingerprint("fp257");
+    fp.security_count = 4096;
+    fp.data = (0..8192u32)
+        .map(|i| i.wrapping_mul(2654435761).rotate_left(i % 32) as i8)
+        .collect();
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::none());
+    encoder
+        .write_all(&fp.data.iter().map(|&x| x as u8).collect::<Vec<_>>())
+        .unwrap();
+    let bytes = encoder.finish().unwrap();
+    db.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<257)
+        INSERT INTO factor_fingerprints SELECT i,7,'fp'||i,'2025-02-03','2025-01-02','2025-01-31',
+        'all-stock',?1,2,4096,0.625,?2,'created' FROM ids",
+        rusqlite::params![fp.neutralize.to_string(), bytes],
+    )
+    .unwrap();
+    assert!(active_fingerprint_blob_hashes_in(&db).unwrap().is_empty());
+    assert!(migrate_factor_namespace_with_paths(&mut db, None, None).is_err());
+    assert_eq!(factor_version(&db), 15);
+    assert!(
+        db.prepare("SELECT blob_sha256 FROM factor_fingerprints")
+            .is_err()
+    );
+    let size = || std::fs::metadata(f.store.path()).unwrap().len();
+    let before = size();
+    migrate_factor_namespace(&mut db).unwrap();
+    assert!(size() < before / 2);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
+    assert!(
+        db.prepare("SELECT fingerprint_blob FROM factor_fingerprints")
+            .is_err()
+    );
+    let hashes = f.store.active_blob_hashes().unwrap();
+    assert_eq!(hashes.len(), 1);
+    let sha = hashes.first().unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM factor_fingerprints WHERE blob_sha256=?1",
+            [sha],
+            |row| row.get::<_, usize>(0)
+        )
+        .unwrap(),
+        257
+    );
+    assert_eq!(
+        qsuite_storage::blobs::read_blob(&f.dir.join("factors.blobs"), sha).unwrap(),
+        bytes
+    );
+    let accepted = f.store.list_accepted_fingerprints("fp257").unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].0, 7);
+    assert_fingerprint_eq(&accepted[0].1, &fp);
+    let raw = f
+        .store
+        .load_raw_fingerprint_rows("fp257", &[7])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(raw.compressed_blob, bytes);
+    assert_fingerprint_eq(&raw.decode().unwrap().1, &fp);
 }

@@ -85,7 +85,10 @@ export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
   add('自相关 ≤', s.max_autocorr);
   add('正收益年 ≥', s.min_positive_year_ratio, true);
   add('秩相关 ≤', s.max_abs_rank_corr);
-  if (s.max_abs_rank_corr != null) tags.push(priorities[s.priority ?? 'fitness']);
+  if (s.max_abs_rank_corr != null) {
+    if (s.max_candidates != null) tags.push(`取前 ${s.max_candidates} 项候选`);
+    tags.push(priorities[s.priority ?? 'fitness']);
+  }
   if (s.include_ids?.length) tags.push(`指定纳入 ${s.include_ids.length} 项`);
   if (s.exclude_ids?.length) tags.push(`手动排除 ${s.exclude_ids.length} 项`);
   return tags;

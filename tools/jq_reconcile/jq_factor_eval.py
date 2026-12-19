@@ -11,7 +11,7 @@ import pandas as pd
 
 
 INDEX = '000300.XSHG'
-GROUP_LEVELS = {'sector': 'sw_l1', 'industry': 'sw_l2'}
+GROUP_LEVELS = {'sector': 'sw_l1', 'industry': 'sw_l2', 'subindustry': 'sw_l3'}
 PRICE_FIELDS = {'amount': 'money', 'limit_up': 'high_limit', 'limit_down': 'low_limit'}
 
 
@@ -126,6 +126,29 @@ def pricing(api, dates, codes, stock, columns, need_st):
     return bars, st
 
 
+def capitalization(jqdata, api, fields, dates, codes, stock):
+    columns = {'cap': 'market_cap', 'circ_cap': 'circulating_market_cap'}
+    requested = sorted(fields.intersection(columns))
+    if not requested:
+        return {}
+    result = {name: np.full((len(dates), len(codes)), np.nan) for name in requested}
+    try:
+        valuation = jqdata.valuation
+        fundamentals = getattr(api, 'get_fundamentals', None) or jqdata.get_fundamentals
+        for batch in batches(list(np.flatnonzero(stock)), 1000):
+            symbols = [codes[j] for j in batch]
+            query = jqdata.query(valuation.code, *[getattr(valuation, columns[k]) for k in requested])
+            query = query.filter(valuation.code.in_(symbols))
+            for t, day in enumerate(dates):
+                frame = fundamentals(query, date=str(day)).set_index('code').reindex(symbols)
+                for name in requested:
+                    values = np.asarray(frame[columns[name]], dtype=float) * 1e8
+                    result[name][t, batch] = np.where(values > 0, values, np.nan)
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError('JoinQuant valuation data unavailable for ' + ', '.join(requested)) from error
+    return result
+
+
 def run_plan(plan, output, jqdata, api):
     namespace = {}
     exec(compile(plan['core_source'], 'factor_core.py', 'exec'), namespace)
@@ -180,6 +203,8 @@ def run_plan(plan, output, jqdata, api):
             index_member[row, [pos[code] for code in membership[day] if code in pos]] = True
     del membership
     modes = {config['neutralize'] for config, _ in runs}
+    for _, factor in runs:
+        modes.update(factor.group_levels)
     industries = {}
     for mode in sorted(modes.intersection(GROUP_LEVELS)):
         groups = industry_groups(api, mode, stock_codes, dates)
@@ -193,15 +218,16 @@ def run_plan(plan, output, jqdata, api):
     fields = set().union(*(factor.fields for _, factor in runs))
     columns = core.required_bars(fields, {config['exec_price'] for config, _ in runs})
     bars, st = pricing(api, dates, codes, stock, columns, 'is_st' in fields)
+    bars.update(capitalization(jqdata, api, fields, dates, codes, stock))
     names = delisting_names(jqdata.finance, jqdata.query, stock_codes, dates) if stock_codes else None
     normal_st = ~st
     bars['normal'] = normal_st.copy() if names is not None else normal_st
     if names is not None:
         bars['normal'][:, stock] &= ~names
     del st, names
-    bench_fields = sorted(fields.intersection({'bench_close', 'bench_amount'}))
+    bench_fields = sorted(fields.intersection({'bench_open', 'bench_close', 'bench_amount'}))
     if bench_fields:
-        source_fields = ['close' if name == 'bench_close' else 'money' for name in bench_fields]
+        source_fields = ['money' if name == 'bench_amount' else name[6:] for name in bench_fields]
         frame = api.get_price(INDEX, fq=None, fields=source_fields,
                               start_date=str(dates[0]), end_date=str(dates[-1]))
         for name, column in zip(bench_fields, source_fields):
@@ -231,7 +257,9 @@ def run_plan(plan, output, jqdata, api):
                                      listing[cols], delisting[cols], run_bars, factor.fields, config['exec_price'])
             del run_bars
             mask = panel.universe(config, True if member is None else member[:, cols])
-            signal = factor.evaluate(panel.fields, mask)
+            levels = {k: industries[k][rows, cols] for k in factor.group_levels}
+            signal = factor.evaluate(panel.fields, mask, panel.adj_factor, levels)
+            del levels
             panel.fields.clear()
             mode = config['neutralize']
             groups = industries[mode][rows, cols] if mode in industries else None

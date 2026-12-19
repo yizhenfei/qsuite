@@ -17,11 +17,12 @@ impl FactorStore {
         &self,
         input: CreateGruFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)> {
-        self.write_tx(|tx| Self::create_gru_factor_in(tx, input))
+        self.write_tx(|tx| Self::create_gru_factor_in(tx, &self.blobs_dir(), input))
     }
 
     pub fn create_gru_factor_in(
         tx: &Transaction<'_>,
+        blobs_dir: &Path,
         input: CreateGruFactorInput<'_>,
     ) -> Result<(FactorRecord, i64)> {
         validate_sha256(input.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
@@ -127,7 +128,7 @@ impl FactorStore {
             )?;
         }
         if let Some(fp) = input.fingerprint {
-            Self::write_fingerprints(tx, &[(id, fp)])?;
+            Self::write_fingerprints(tx, blobs_dir, &[(id, fp)])?;
         }
         Ok((record(tx, sid, id)?, eval_id))
     }

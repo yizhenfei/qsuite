@@ -15,10 +15,13 @@ QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨�
 1. **四层正交存储形态（消除混杂目录与职责重叠）**：
    - **不可变列式行情快照（`market/`）**：日线行情、复权、指数、行业等继续使用 **Parquet + `manifest.json`**（内容寻址、零浮点定点、离线可复现）；
    - **跨平台事务型结构化真源（`db/qsuite.db`）**：所有可变业务状态、课题与因子谱系、挖掘任务 `config_toml` 配置快照、策略构建冻结源码 `source_code`、回测账本及后台维护游标统一收口至唯一 SQLite 数据库，**库内严禁持久化任何宿主机磁盘路径列**；
-   - **跨平台不可变模型权重 CAS（`blobs/<2-hex>/<64-hex>`）**：LightGBM 多折 `zstd` 压缩模型包及未来 GRU / 深度时序模型权重统一按内容 SHA-256 寻址落盘，数据库仅记录 `sha256` 指纹；
+   - **跨平台不可变大对象 CAS（`blobs/<2-hex>/<64-hex>`）**：LightGBM 多折 `zstd` 压缩模型包、未来 GRU / 深度时序模型权重，以及 `factor_fingerprints` 截面秩指纹压缩载荷统一按内容 SHA-256 寻址落盘，数据库仅记录轻量元数据与 `sha256` 指针；
    - **纯运行期可丢弃层（`logs/` 与 `cache/`）**：流式任务运行日志归入 `logs/tasks/<task_id>/`；平台与 SDK ABI 相关的策略动态库（`.so`/`.dylib`）、Cargo 编译缓存与本机 `qworker` 临时配置统一归入 `cache/`，支持随时整目录清空零数据丢失。
 2. **关键边界取舍的设计依据（Design Rationale）**：
-   - **为何模型权重走 `blobs/` CAS 而非塞入 SQLite BLOB**：单折 LightGBM 文本模型压缩后仅数十 KB，但量化时序神经网络（如 2~3 层 GRU，`hidden=128~256`）在“8~20 滚动折 × 3~5 随机种子集成”下，单个组合因子的稠密浮点权重可达 **10 MB ~ 120+ MB**（且 `fp32` 尾数熵高，`zstd` 压缩率不足 15%），多轮实验累计达数 GB 至数十 GB。若塞入 `qsuite.db`，每晚 `VACUUM INTO` 热备将全量重写数 GB 静态权重，11 份日/周保留备份会造成 **11 倍磁盘膨胀**，同时阻塞 `qworker` 远程节点按 `sha256` 做本地 CAS 缓存复用。独立为不可变 `blobs/` 后，热备可通过硬链接/增量去重同步至 `backups/blobs/`（同文件内容跨所有历史备份仅占 1 份物理块），兼顾备份自包含性与零空间放大。
+   - **为何模型权重与因子指纹走 `blobs/` CAS 而非塞入 SQLite BLOB**：
+     - 单折 LightGBM 文本模型压缩后仅数十 KB，但量化时序神经网络（如 2~3 层 GRU，`hidden=128~256`）在“8~20 滚动折 × 3~5 随机种子集成”下，单个组合因子的稠密浮点权重可达 **10 MB ~ 120+ MB**（且 `fp32` 尾数熵高，`zstd` 压缩率不足 15%），多轮实验累计达数 GB 至数十 GB；
+     - 同样地，全库数万条表达式因子的 `factor_fingerprints` 64 截面 `i8` 压缩指纹（单条约 80~200 KB）累计亦可达数 GB。若继续以内联 `BLOB` 留在 `qsuite.db` 中，不仅污染 SQLite 页缓存，更会导致每晚 `VACUUM INTO` 热备全量重写数 GB 静态载荷，11 份日/周保留备份造成 **11 倍磁盘与 I/O 放大**；
+     - 统一剥离至不可变 `blobs/` CAS 后，`qsuite.db` 仅保留轻量结构化元数据与 `blob_sha256` 指针，体积骤降至数十 MB 级；热备通过硬链接/增量去重同步至 `backups/blobs/`（同文件内容跨所有历史备份仅占 1 份物理块，且增量同步对同 inode/同长度已存在对象走快速路径跳过重复哈希），既实现恢复备份即刻温热免重算，又彻底消除多副本空间放大，并为 `qworker` 远程节点按 `sha256` 做本地 CAS 复用预留一致契约。
    - **为何挖掘 `config_toml` 与维护状态必须进 SQLite 且禁止库内写绝对路径**：`qsuited` 已在进程内直接调度 `MineOrchestrator`，不足 1 KB 的无密钥 `config_toml` 若散落在磁盘并由库内保存绝对路径，既导致仅恢复 `qsuite.db` 后丢失任务配置，又会在 `init-dev-home.sh` 热备生产库拉起开发沙盒时因库内残留生产绝对路径引发跨目录串写风险。一切任务日志路径一律在运行期由 `(StorageLayout, task_id)` 确定性派生。
    - **为何策略动态库（`.so`/`.dylib`）归入 `cache/strategies/` 而非 `blobs/`**：不同于跨平台通用的模型权重，`.so`（Linux ELF）与 `.dylib`（macOS Mach-O）强绑定宿主 OS、CPU 架构及当前二进制的 `(ABI_VERSION, LAYOUT_HASH)`，且 Rust `cargo build` 非逐字节可复现构建。而 `strategy_builds.source_code` 已完整保存在 `qsuite.db` 中，生产容器与开发机均内置离线工具链与嵌入式 `qsuite-strategy-sdk`（增量构建仅需 0.5~1 秒）。将 `strategy_builds` 版本锚点解耦为纯跨平台 `source_sha256`，并将动态库置于 `cache/strategies/abi-v<ABI>-<HASH>-<OS>-<ARCH>/<source_sha256>.<ext>` 按需透明补编，可保证 **Linux 生产备份恢复至 macOS 沙盒、QSuite 升级 SDK ABI 或清空 `cache/` 时零人工干预、不污染 `build_seq`**。
 3. **生产级单库 SQLite，极简运维**：
@@ -74,9 +77,9 @@ QSuite 常驻服务（`qsuited`）的持久化存储围绕 **冷热分离、跨�
 ├── auth_session.key                        # 自动生成的会话签名密钥（仅启用 [auth] 且未配 session_secret 时存在）
 ├── db/
 │   └── qsuite.db                           # 唯一 SQLite 数据库（全部业务表、jobs.config_toml、strategy_builds.source_code、维护游标）
-├── blobs/                                  # 跨平台不可变内容寻址对象库（模型权重 CAS）
+├── blobs/                                  # 跨平台不可变内容寻址对象库（模型权重与因子指纹 CAS）
 │   └── <sha256前2位>/
-│       └── <64位小写sha256>                # LightGBM 多折 zstd 模型包、未来 GRU / 深度模型权重（零后缀、写后不可变）
+│       └── <64位小写sha256>                # LightGBM/深度学习模型包与 factor_fingerprints 压缩指纹（零后缀、写后不可变）
 ├── market/                                 # 不可变 Parquet 行情快照根目录
 │   ├── manifest.json                       # 原子切换的当前生效快照清单
 │   ├── manifest.history/                   # 最近 N 份历史 manifest 留档，用于回滚与 GC 引用追踪
@@ -289,10 +292,10 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 | 维护项 | 触发频率 | 执行动作 | 异常处置 |
 | --- | --- | --- | --- |
 | **WAL Checkpoint 与优化** | 每日低峰期（默认 UTC 19:00） | 对 `db/qsuite.db` 执行 `PRAGMA wal_checkpoint(TRUNCATE)` 与 `PRAGMA optimize`。 | 连续 3 天无法截断 WAL 时生成 `storage_alert` 维护事件。 |
-| **在线一致性热备、CAS 增量镜像与轮转** | 每日低峰期（紧接 checkpoint 之后） | 执行 `VACUUM INTO` 生成当日/当周一致性数据库备份；将快照引用的模型 CAS 对象增量同步至 `<backup_dir>/blobs/`（同盘优先硬链接、跨盘原子复制）；按 `backup_keep_daily` / `backup_keep_weekly` 轮转删除超期 `.db` 后，自动回收 `<backup_dir>/blobs/` 中不再被任何保留备份引用的对象。*（注：`qsuited storage backup --dest <FILE>` 外部单文件导出不改写生产 `storage_last_backup_at` 也不触碰 `backup_dir`。）* | 备份失败时不删除任何既有备份与镜像 Blob，立即生成 `backup_failed` 维护事件。 |
+| **在线一致性热备、CAS 增量镜像与轮转** | 每日低峰期（紧接 checkpoint 之后） | 执行 `VACUUM INTO` 生成当日/当周一致性数据库备份；汇总快照引用的全部存活 CAS 对象（`factor_lgbm_specs.model_blob_sha256 ∪ factor_fingerprints.blob_sha256`）增量同步至 `<backup_dir>/blobs/`（同盘优先硬链接、跨盘原子复制，对同 inode/同长度已同步对象跳过重复哈希，新增或长度异常对象先校验源 SHA-256 后落盘）；按 `backup_keep_daily` / `backup_keep_weekly` 轮转删除超期 `.db` 后，自动回收 `<backup_dir>/blobs/` 中不再被任何保留备份引用的对象。*（注：`qsuited storage backup --dest <FILE>` 外部单文件导出不改写生产 `storage_last_backup_at` 也不触碰 `backup_dir`。）* | 备份失败时不删除任何既有备份与镜像 Blob，立即生成 `backup_failed` 维护事件。 |
 | **数据库完整性巡检** | 每周一次（默认周日低峰期） | 执行 `PRAGMA quick_check` 校验 B-Tree 与索引完整性。 | 返回非 `"ok"` 时立即生成 `db_integrity_error` 维护事件并记录完整诊断。 |
 | **统一任务日志与守护进程日志压缩清理** | 每日低峰期 | 扫描 `tasks` 表全部终态任务对应的 `<log_dir>/tasks/<task_id>/` 及 `<log_dir>/qsuited.log.YYYY-MM-DD`：超过 `job_log_compress_after_days` 自动压缩为 `.gz`；超过 `job_log_retain_days` 自动删除日志分片，并在 `<task_id>/` 目录腾空后一并删除空目录。 | 单项失败记入日志并继续处理其余文件，不中断主维护循环。 |
-| **孤立模型 CAS Blobs 与策略构建缓存 GC** | 每日低峰期 | 1. 汇总 `factor_lgbm_specs.model_blob_sha256` 存活集，清理 `<home_dir>/blobs/` 中未引用且 `mtime` 超过安全宽限期（1 小时）的孤立 Blob 与空分片目录；<br>2. 汇总 `strategy_builds.source_sha256` 存活集，清理 `<cache_dir>/strategies/` 下过时的 `abi-v*` 目录、已删除策略的孤立动态库及 `<cache_dir>/strategy-build/` 下过时的 `sdk-v*` 目录。 | 任一查询或目录异常中止对应子项 GC 并上报 `storage_alert`。 |
+| **孤立 CAS Blobs 与策略构建缓存 GC** | 每日低峰期 | 1. 汇总 `factor_lgbm_specs.model_blob_sha256` 与 `factor_fingerprints.blob_sha256` 并集作为存活引用集，清理 `<home_dir>/blobs/` 中未引用且 `mtime` 超过安全宽限期（1 小时）的孤立 Blob 与空分片目录；<br>2. 汇总 `strategy_builds.source_sha256` 存活集，清理 `<cache_dir>/strategies/` 下过时的 `abi-v*` 目录、已删除策略的孤立动态库及 `<cache_dir>/strategy-build/` 下过时的 `sdk-v*` 目录。 | 任一查询或目录异常中止对应子项 GC 并上报 `storage_alert`。 |
 | **孤立 Parquet 快照 GC** | 每日低峰期 | 收集当前 `manifest.json` + 最近 `market_snapshots_keep` 份 `manifest.history/*.json` 引用的全部 Parquet 文件；自动删除未在引用集合中且 `mtime` 早于 24 小时的孤立 `.parquet` 文件，并裁剪超期历史 manifest。 | 校验 `manifest.json` 异常时中止本次 GC 并生成 `storage_alert` 维护事件，宁可不删也不误删。 |
 | **磁盘水位巡检** | 每小时一次 | 检查 `home_dir` 与 `backup_dir` 所在挂载点的可用空间与占比，刷新至 `GET /api/status`。 | 低于阈值时生成去重的 `disk_low_space` 维护事件；恢复正常后自动关闭旧事件。 |
 
@@ -338,6 +341,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
    - 若存在 `db/.storage-maintenance.json` 或 `db/.last-backup-at.json`：读取其维护状态与最近备份时间戳。
 2. **单库原子 Schema 演进（`BEGIN IMMEDIATE ... COMMIT`）**：
    - `factor` v14（`lgbm_model_blobs`）：`factor_lgbm_specs` 新增并回填 `model_blob_sha256`，移除 `model_artifacts_json`；
+   - `factor` v16（`factor_fingerprint_blobs`）：以每批 256 条有界内存流式读取 `factor_fingerprints.fingerprint_blob` 写入 `<home_dir>/blobs/<2-hex>/<64-hex>` 并回填 `blob_sha256`，校验无遗漏后移除 `fingerprint_blob` 列；若本次实际剥离了存量 BLOB，事务提交后自动执行一次 `VACUUM` 立即收缩 `qsuite.db` 物理文件体积；
    - `backtest` v4（`strategy_source_builds`）：`strategy_builds` 移除平台耦合列 `artifact_rel_path`、`plugin_sha256` 与 `abi_version`（以 `source_sha256` 作为唯一跨平台版本锚点），并清理 `task_checkpoints` 中指向旧动态库相对路径的 `snapshot_ref`；
    - `jobs` v15（`inline_job_config_and_maintenance_state`）：`jobs` 新增并回填 `config_toml`，移除 `config_toml_path` 与 `log_path`；将预读的维护状态写入 `settings` 表。
 3. **提交后旧目录收尾清理**：

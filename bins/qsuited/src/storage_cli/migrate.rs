@@ -13,7 +13,6 @@ use rusqlite::{Connection, OpenFlags};
 use super::{Result, nearest_existing_dir, path_text};
 
 mod database;
-pub(super) use database::check_source_database;
 
 const STAGE: &str = ".storage-migration";
 const STAGE_MARKER: &str = "in-progress";
@@ -174,10 +173,11 @@ fn apply(
     )?;
     conn.pragma_update(None, "journal_mode", "MEMORY")?;
     let summary = sources.import(&mut conn, layout, None, Some(assets))?;
-    let model_hashes = qsuite_factor_store::active_model_blob_hashes_in(&conn)?;
+    let blob_hashes = qsuite_factor_store::active_blob_hashes_in(&conn)?;
     conn.close().map_err(|(_, error)| error)?;
     assets.copy_to(stage)?;
-    for sha in model_hashes {
+    for sha in blob_hashes {
+        qsuite_storage::blobs::verify_blob(&staged.blobs_dir(), &sha)?;
         let path = qsuite_storage::blobs::blob_path(&staged.blobs_dir(), &sha)?;
         let relative = path.strip_prefix(stage)?.to_owned();
         assets.add_file(path, relative)?;
