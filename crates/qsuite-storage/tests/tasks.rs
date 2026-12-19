@@ -295,3 +295,46 @@ fn shared_claim_and_event_cursor() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn factor_set_task_extension_and_kind() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON")?;
+    migrate_task_schema(&mut db)?;
+    assert!(
+        !db.prepare("SELECT 1 FROM sqlite_schema WHERE name='study_factor_set_tasks'")?
+            .exists([])?
+    );
+    db.execute_batch(
+        "CREATE TABLE studies(id INTEGER PRIMARY KEY);
+    CREATE TABLE study_factor_sets(id INTEGER PRIMARY KEY);
+    INSERT INTO studies VALUES(1); INSERT INTO study_factor_sets VALUES(2);",
+    )?;
+    migrate_task_schema(&mut db)?;
+    migrate_task_schema(&mut db)?;
+    let tx = db.transaction()?;
+    let task = TaskStore::create_task_in(
+        &tx,
+        TaskKind::FactorSet,
+        "set",
+        Some(1),
+        TaskPriority::Normal,
+        None,
+        "0",
+    )?;
+    tx.execute("INSERT INTO study_factor_set_tasks VALUES(?,1,2,1)", [task])?;
+    assert_eq!(
+        tx.query_row(
+            "SELECT kind FROM tasks WHERE task_id=? AND kind='factor_set'",
+            [task],
+            |r| r.get::<_, TaskKind>(0)
+        )?,
+        TaskKind::FactorSet
+    );
+    tx.execute("DELETE FROM study_factor_sets", [])?;
+    assert!(
+        !tx.prepare("SELECT 1 FROM study_factor_set_tasks")?
+            .exists([])?
+    );
+    Ok(())
+}

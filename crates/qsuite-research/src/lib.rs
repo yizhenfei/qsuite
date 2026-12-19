@@ -30,7 +30,22 @@ mod combine;
 pub mod gru;
 pub use combine::evaluate_archived_lgbm_factor;
 
+mod factor_sets;
 pub trait FactorResearchExt {
+    fn execute_study_factor_set_build_with_backend(
+        &self,
+        task_id: i64,
+        backend: &mut dyn KernelBackend,
+        stop: Option<&AtomicBool>,
+        on_progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
+    ) -> Result<Option<StudyFactorSetDetail>>;
+    fn execute_study_factor_set_build(
+        &self,
+        task_id: i64,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<StudyFactorSetDetail>>;
     fn archive_lgbm_factor_in_study(
         &self,
         study_id: i64,
@@ -111,6 +126,32 @@ pub trait FactorResearchExt {
     ) -> Result<StudySeedExecutionOutcome>;
 }
 impl FactorResearchExt for FactorStore {
+    fn execute_study_factor_set_build_with_backend(
+        &self,
+        task_id: i64,
+        backend: &mut dyn KernelBackend,
+        stop: Option<&AtomicBool>,
+        on_progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
+    ) -> Result<Option<StudyFactorSetDetail>> {
+        factor_sets::execute(self, task_id, backend, stop, on_progress)
+    }
+    fn execute_study_factor_set_build(
+        &self,
+        task_id: i64,
+        data: &mut DataEngine,
+        pool: Option<&ComputePool>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<StudyFactorSetDetail>> {
+        let owned = temp_pool(pool, None);
+        KernelSession::with_local_cache(data, pool.or(owned.as_ref()).unwrap(), |backend| {
+            self.execute_study_factor_set_build_with_backend(
+                task_id,
+                backend,
+                stop,
+                &mut |_, _, _| Ok(()),
+            )
+        })
+    }
     fn archive_lgbm_factor_in_study(
         &self,
         study_id: i64,
@@ -825,6 +866,40 @@ pub fn execute_study_seed_run_with_backend(
         result => result,
     }
 }
+fn prepare_seed_eval(
+    study: &StudyRecord,
+    seq: i32,
+    backend: &mut dyn KernelBackend,
+    stop: Option<&AtomicBool>,
+) -> Result<PrepareSeedEvalOutput> {
+    let seg = study
+        .segment(seq)
+        .ok_or_else(|| invalid("missing mining segment"))?;
+    let request = PrepareSeedEvalRequest {
+        segment_start: parse_stored(seg.start_date.clone())?,
+        segment_end: seg.end_date.clone().map(parse_stored).transpose()?,
+        universe: parse_stored(study.universe.clone())?,
+        benchmark: parse_stored(study.benchmark.clone())?,
+        min_list_days: study
+            .min_list_days
+            .try_into()
+            .map_err(|_| invalid("invalid min_list_days"))?,
+        neutralize: if study.neutralize == "none" {
+            NeutralizeMode::None
+        } else {
+            parse_stored(study.neutralize.clone())?
+        },
+        exec_price: parse_stored(study.exec_price.clone())?,
+    };
+    let ComputeResponse::SeedEvalPrepared(prepared) =
+        compute(backend, ComputeRequest::PrepareSeedEval(request), stop)?
+    else {
+        return Err(proto_error(ProtoError::Invalid(
+            "expected SeedEvalPrepared",
+        )));
+    };
+    Ok(prepared)
+}
 fn execute_seed_inner(
     store: &FactorStore,
     run_id: i64,
@@ -876,32 +951,7 @@ fn execute_seed_inner(
     if !execution.phase(&db, Phase::Selecting)? {
         return Ok(Interrupted);
     }
-    let seg = study
-        .segment(seq)
-        .ok_or_else(|| invalid("missing mining segment"))?;
-    let request = PrepareSeedEvalRequest {
-        segment_start: parse_stored(seg.start_date.clone())?,
-        segment_end: seg.end_date.clone().map(parse_stored).transpose()?,
-        universe: parse_stored(study.universe.clone())?,
-        benchmark: parse_stored(study.benchmark.clone())?,
-        min_list_days: study
-            .min_list_days
-            .try_into()
-            .map_err(|_| invalid("invalid min_list_days"))?,
-        neutralize: if study.neutralize == "none" {
-            NeutralizeMode::None
-        } else {
-            parse_stored(study.neutralize.clone())?
-        },
-        exec_price: parse_stored(study.exec_price.clone())?,
-    };
-    let ComputeResponse::SeedEvalPrepared(prepared) =
-        compute(backend, ComputeRequest::PrepareSeedEval(request), stop)?
-    else {
-        return Err(proto_error(ProtoError::Invalid(
-            "expected SeedEvalPrepared",
-        )));
-    };
+    let prepared = prepare_seed_eval(&study, seq, backend, stop)?;
     let seeds = db.seed_candidates(
         &study,
         prepared.resolved_end,

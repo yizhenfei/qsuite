@@ -3092,15 +3092,15 @@ fn factor_set_metrics_clustering_and_operations() {
             p.missing_fingerprint_count,
             p.selected_count
         ),
-        (4, 3, 1, 1, 2)
+        (4, 3, 0, 0, 3)
     );
     assert_eq!(p.items[0].factor_id, a);
-    assert_eq!(p.items[0].folded_count, 1);
-    assert!(!p.items[1].has_fingerprint);
+    assert_eq!(p.items[0].folded_count, 0);
+    assert!(p.items[1].has_fingerprint);
     assert_eq!(p.items[1].positive_year_ratio, Some(0.5));
     let make = |v| s.create_study_factor_set(None, &serde_json::from_value(v).unwrap());
     let first = make(json!({"name":" 组合 #1 ","spec":spec,"factor_ids":[a,c]})).unwrap();
-    assert_eq!(first.items[0].folded_count, 1);
+    assert_eq!(first.items[0].folded_count, 0);
     assert!(matches!(
         make(json!({"name":"组合 #1"})),
         Err(FactorStoreError::Conflict(_))
@@ -3137,7 +3137,7 @@ fn factor_set_metrics_clustering_and_operations() {
     let p = s.preview_study_factor_set(None, &adjusted).unwrap();
     assert_eq!(
         p.items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
-        [c, d]
+        [b, c, d]
     );
     let other = seed_test_study(s, "another", false);
     assert!(matches!(
@@ -3691,7 +3691,7 @@ fn gru_mining_archives_atomically_in_shared_pool() {
 }
 
 #[test]
-fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel() {
+fn large_pool_scalar_preview_and_cancel() {
     use rusqlite::params;
     use std::sync::atomic::AtomicBool;
     let f = Fixture::new();
@@ -3786,60 +3786,39 @@ fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel
     assert!(base.items_truncated);
     assert_eq!(base.items.len(), 500);
 
-    // 2. Unfiltered 40,219 pool with max_abs_rank_corr=0.6 returns instant guard without hanging.
-    let unfiltered_corr = FactorSetFilterSpec {
+    let spec = FactorSetFilterSpec {
         max_abs_rank_corr: Some(0.6),
         ..Default::default()
     };
-    let guarded = s.preview_study_factor_set(None, &unfiltered_corr).unwrap();
-    assert_eq!(guarded.metric_passed_count, total);
-    assert_eq!(guarded.cluster_limit_exceeded, Some(4_000));
-    assert_eq!(guarded.selected_count, 0);
-    assert!(matches!(
-        s.create_study_factor_set(
-            None,
-            &CreateStudyFactorSetInput {
-                name: "too_wide".into(),
-                description: None,
-                source_kind: FactorSetSourceKind::Derived,
-                source_model_id: None,
-                spec: unfiltered_corr,
-                factor_ids: None,
-            }
+    let start = std::time::Instant::now();
+    let preview = s.preview_study_factor_set(None, &spec).unwrap();
+    eprintln!("40219 scalar preview {:?}", start.elapsed());
+    assert_eq!(preview, base);
+    assert_eq!(
+        (
+            preview.metric_passed_count,
+            preview.corr_folded_count,
+            preview.missing_fingerprint_count
         ),
-        Err(FactorStoreError::InvalidInput(_))
-    ));
-
-    // 3. Top-N cap (`max_candidates`) clusters top-ranked candidates fast and accurately.
-    let capped = FactorSetFilterSpec {
-        max_abs_rank_corr: Some(0.6),
-        max_candidates: Some(3),
-        ..Default::default()
-    };
-    let clustered = s.preview_study_factor_set(None, &capped).unwrap();
-    assert_eq!(clustered.cluster_limit_exceeded, None);
-    assert_eq!(clustered.corr_folded_count, 1);
-    assert_eq!(clustered.selected_count, 2);
-    assert_eq!(clustered.items[0].factor_id, top_a);
-    assert_eq!(clustered.items[0].folded_count, 1);
-    assert_eq!(clustered.items[1].factor_id, top_c);
-
+        (total, 0, 0)
+    );
+    assert_eq!(preview.items[0].factor_id, top_a);
+    assert!(preview.items[0].has_fingerprint);
     let saved = s
         .create_study_factor_set(
             None,
             &CreateStudyFactorSetInput {
-                name: "top_ortho".into(),
+                name: "large".into(),
                 description: None,
                 source_kind: FactorSetSourceKind::Derived,
                 source_model_id: None,
-                spec: capped,
+                spec,
                 factor_ids: None,
             },
         )
         .unwrap();
-    assert_eq!(saved.set.factor_count, 2);
-
-    // 4. Cancellation flag aborts immediately.
+    assert_eq!(saved.set.progress_total, Some(total));
+    assert_eq!(saved.set.status, FactorSetStatus::Queued);
     let cancelled = AtomicBool::new(true);
     assert!(matches!(
         s.preview_study_factor_set_cancellable(None, &Default::default(), Some(&cancelled)),
@@ -3998,7 +3977,125 @@ fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
 }
 
 #[test]
-fn factor_set_correlation_clustering_isolates_future_and_other_study_fingerprints() {
+fn factor_set_pool_respects_curation_without_rewriting_saved_members() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    seed_test_study(s, "pool", true);
+    let db = Connection::open(s.path()).unwrap();
+    let mut ids = Vec::new();
+    for (name, expr) in [
+        ("clone", "open"),
+        ("expired", "high"),
+        ("skip", "low"),
+        ("future", "close"),
+        ("accepted", "high + low"),
+        ("etf", "close + high"),
+        ("forced", "open + low"),
+    ] {
+        let id = create_accepted(s, name, expr).id;
+        s.set_curation_override(name, Some(CurationOverride::ForceKeep))
+            .unwrap();
+        ids.push(id);
+    }
+    let saved = s
+        .create_study_factor_set(
+            None,
+            &serde_json::from_value(serde_json::json!({"name":"before"})).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(saved.set.status, FactorSetStatus::Ready);
+    assert_eq!(saved.set.build_task_id, None);
+    db.execute(
+        "UPDATE study_factors SET status='evaluated' WHERE factor_id<>?",
+        [ids[4]],
+    )
+    .unwrap();
+    for (id, (verdict, manual, scope, end)) in ids.iter().zip([
+        ("dup_near_identical", None, "universal", None),
+        ("empirical_deadwood", None, "stock_only", Some("2025-12-31")),
+        ("keep", Some("force_skip"), "stock_only", None),
+        ("empirical_deadwood", None, "stock_only", Some("2026-01-01")),
+        ("dup_algebraic", Some("force_skip"), "etf_only", None),
+        ("keep", None, "etf_only", None),
+        ("dup_algebraic", Some("force_keep"), "stock_only", None),
+    ]) {
+        let canonical = match verdict {
+            "keep" => Some(*id),
+            "empirical_deadwood" => None,
+            _ => Some(ids[5]),
+        };
+        db.execute("UPDATE factor_curations SET verdict=?,manual_override=?,asset_scope=?,evidence_end_date=?,canonical_factor_id=? WHERE factor_id=?",rusqlite::params![verdict,manual,scope,end,canonical,id]).unwrap();
+    }
+    assert_eq!(s.get_study_detail("pool").unwrap().evaluated_expr_count, 3);
+    let preview = s
+        .preview_study_factor_set(None, &Default::default())
+        .unwrap();
+    assert_eq!(
+        preview
+            .items
+            .iter()
+            .map(|i| i.factor_id)
+            .collect::<Vec<_>>(),
+        [ids[3], ids[4], ids[6]]
+    );
+    assert_eq!(
+        s.get_study_factor_set(None, saved.set.id)
+            .unwrap()
+            .factor_ids,
+        ids
+    );
+}
+
+#[test]
+fn queued_factor_set_blocks_consumers_and_late_commits() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = create_accepted(s, "a", "open").id;
+    create_accepted(s, "b", "close");
+    let make = |v| s.create_study_factor_set(None, &serde_json::from_value(v).unwrap());
+    let queued = make(json!({"name":"queued","spec":{"max_abs_rank_corr":0.7}}))
+        .unwrap()
+        .set;
+    let id = queued.id;
+    let task = queued.build_task_id.unwrap();
+    assert_eq!(queued.status, FactorSetStatus::Queued);
+    assert_eq!(queued.factor_count, 0);
+    assert_eq!(queued.progress_total, Some(2));
+    assert!(matches!(
+        s.accept_study_factor_set(None, id),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        s.delete_study_factor_set(None, id),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        make(json!({"name":"child","spec":{"parent_set_id":id}})),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        make(json!({"name":"child","spec":{"secondary_set_id":id}})),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        s.create_study_combine_run(
+            None,
+            &CreateStudyCombineRunInput {
+                factor_set_id: Some(id),
+                ..Default::default()
+            }
+        ),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(
+        !s.complete_factor_set_build(task, queued.study_id, 1, id, &[(a, 0)])
+            .unwrap()
+    );
+}
+
+#[test]
+fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprints() {
     let f = Fixture::empty();
     let s = &f.store;
     let study_a = s
@@ -4130,7 +4227,7 @@ fn factor_set_correlation_clustering_isolates_future_and_other_study_fingerprint
         ..Default::default()
     };
 
-    // 1. Before any fingerprints exist: both missing=2, folded=0, selected=2.
+    // 1. Before any fingerprints exist: scalar preview selects both items with has_fingerprint=false.
     let pa0 = s
         .preview_study_factor_set(Some("study_a"), &filter)
         .unwrap();
@@ -4140,10 +4237,11 @@ fn factor_set_correlation_clustering_isolates_future_and_other_study_fingerprint
             pa0.corr_folded_count,
             pa0.selected_count
         ),
-        (2, 0, 2)
+        (0, 0, 2)
     );
+    assert!(pa0.items.iter().all(|item| !item.has_fingerprint));
 
-    // 2. Build fingerprints only for Study B (2024-07-01..2024-12-31, highly correlated) + a mismatched neutralize in Study A's dates.
+    // 2. Build fingerprints only for Study B (2024-07-01..2024-12-31) + a mismatched neutralize in Study A's dates.
     let fp_b = FactorFingerprint {
         fp_config_hash: "fp_b_h2".into(),
         data_latest_date: "2024-12-31".parse().unwrap(),
@@ -4169,62 +4267,33 @@ fn factor_set_correlation_clustering_isolates_future_and_other_study_fingerprint
     ])
     .unwrap();
 
-    // Study A MUST NOT use Study B's future holdout fingerprints or mismatched neutralize fingerprints.
+    // Study A MUST NOT mark items as having fingerprints from Study B's future holdout or mismatched neutralize.
     let pa1 = s
         .preview_study_factor_set(Some("study_a"), &filter)
         .unwrap();
-    assert_eq!(
-        (
-            pa1.missing_fingerprint_count,
-            pa1.corr_folded_count,
-            pa1.selected_count
-        ),
-        (2, 0, 2)
-    );
     assert!(pa1.items.iter().all(|item| !item.has_fingerprint));
     let pb1 = s
         .preview_study_factor_set(Some("study_b"), &filter)
         .unwrap();
-    assert_eq!(
-        (
-            pb1.missing_fingerprint_count,
-            pb1.corr_folded_count,
-            pb1.selected_count
-        ),
-        (0, 1, 1)
-    );
+    assert!(pb1.items.iter().all(|item| item.has_fingerprint));
 
-    // 3. Build fingerprints for Study A (2024-01-02..2024-06-28, orthogonal): A selects 2, B still selects 1.
+    // 3. Build fingerprints for Study A (2024-01-02..2024-06-28, matching neutralize): both A and B now show has_fingerprint=true.
     let mut fp_a1 = fp_b.clone();
     fp_a1.fp_config_hash = "fp_a_h1".into();
     fp_a1.start_date = "2024-01-02".parse().unwrap();
     fp_a1.end_date = "2024-06-28".parse().unwrap();
     fp_a1.data = vec![-100, 0, 100, -100, 0, 100];
     let mut fp_a2 = fp_a1.clone();
-    fp_a2.data = vec![100, 0, -100, -100, 0, 100]; // dot = 0 => corr = 0.0
+    fp_a2.data = vec![100, 0, -100, -100, 0, 100];
     s.upsert_fingerprints(&[(ids[0], &fp_a1), (ids[1], &fp_a2)])
         .unwrap();
 
     let pa2 = s
         .preview_study_factor_set(Some("study_a"), &filter)
         .unwrap();
-    assert_eq!(
-        (
-            pa2.missing_fingerprint_count,
-            pa2.corr_folded_count,
-            pa2.selected_count
-        ),
-        (0, 0, 2)
-    );
+    assert!(pa2.items.iter().all(|item| item.has_fingerprint));
     let pb2 = s
         .preview_study_factor_set(Some("study_b"), &filter)
         .unwrap();
-    assert_eq!(
-        (
-            pb2.missing_fingerprint_count,
-            pb2.corr_folded_count,
-            pb2.selected_count
-        ),
-        (0, 1, 1)
-    );
+    assert!(pb2.items.iter().all(|item| item.has_fingerprint));
 }

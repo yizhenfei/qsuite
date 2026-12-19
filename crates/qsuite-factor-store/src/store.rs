@@ -12,7 +12,7 @@ mod study;
 use study::{load_study, require_phase};
 pub mod curation;
 mod eval;
-mod factor_sets;
+pub(crate) mod factor_sets;
 mod fingerprint;
 pub use fingerprint::{
     RawFingerprintRow, active_blob_hashes_in, active_fingerprint_blob_hashes_in,
@@ -583,13 +583,6 @@ impl FactorStore {
         Ok(conn)
     }
 
-    fn with_rw<T>(&self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        match &self.backend {
-            Backend::Lazy { path, config } => work(&mut self.open_rw(path, config)?),
-            Backend::Shared(pool) => pool.with_writer(work),
-        }
-    }
-
     pub fn write_tx<T>(&self, work: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         match &self.backend {
             Backend::Lazy { path, config } => {
@@ -643,7 +636,8 @@ impl FactorStore {
             )),
             0 => Ok(None),
             version if version == i64::from(CURRENT_DB_VERSION)
-                && (!allow_migration || (!needs_backfill(&conn)? && conn.prepare("SELECT 1 FROM pragma_table_info('study_seed_runs') WHERE name='task_id'")?.exists([])?)) => Ok(Some(conn)),
+                && (!allow_migration || (!needs_backfill(&conn)? && conn.prepare("SELECT 1 FROM pragma_table_info('study_seed_runs') WHERE name='task_id'
+                       AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='study_factor_set_tasks')")?.exists([])?)) => Ok(Some(conn)),
             _ if !allow_migration => Err(FactorStoreError::InvalidInput(
                 "dry run requires the current factor schema".into(),
             )),

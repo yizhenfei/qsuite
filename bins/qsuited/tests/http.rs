@@ -3206,6 +3206,198 @@ async fn autoscaler_settings_validate_persist_and_release() {
 }
 
 #[tokio::test]
+async fn factor_set_build_lifecycle_http() {
+    let (_dir, manager, router) = fixture(None);
+    let study = create_study(&router, "async").await;
+    let (factor, _) = factor_library(&manager);
+    let url = format!("/api/studies/{study}/factor-sets");
+    let body = json!({"name":"orthogonal","spec":{"max_abs_rank_corr":0.7}});
+    curation_market(&manager, 20);
+    let queued = api(
+        &router,
+        Method::POST,
+        &url,
+        Some(body),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(queued["status"], "queued");
+    let detail = format!("{url}/{}", queued["id"]);
+    let id = queued["build_task_id"].as_i64().unwrap();
+    let ready = timeout(Duration::from_secs(25), async {
+        loop {
+            let set = get(&router, &detail).await;
+            match set["status"].as_str().unwrap() {
+                "ready" => break set,
+                "queued" | "running" => sleep(Duration::from_millis(20)).await,
+                _ => panic!("{set}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ready["factor_ids"], json!([factor]));
+    assert_eq!(ready["progress_done"], 1);
+    assert_eq!(ready["progress_total"], 1);
+    assert_eq!(ready["build_stage"], "正交去重");
+    let page = get(&router, "/api/tasks?kind=factor_set").await;
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["items"][0]["allowed_actions"], json!([]));
+    assert_eq!(page["items"][0]["detail_route"], detail);
+    assert!(manager.retry(id, "completed").is_err());
+    api(
+        &router,
+        Method::POST,
+        &format!("{detail}/retry"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn factor_set_cancel_retry_delete_and_advance_http() {
+    let (dir, _, _) = fixture(None);
+    let layout = config::resolve(Some(dir.path().join("qsuited.toml"))).unwrap();
+    let manager = JobManager::new(JobsConfig {
+        max_concurrent_jobs: 0,
+        ..JobsConfig::new(layout)
+    })
+    .unwrap();
+    let router = build_router(manager.clone(), dir.path().join("web"));
+    let study = create_study(&router, "controls").await;
+    factor_library(&manager);
+    let url = format!("/api/studies/{study}/factor-sets");
+    let body = json!({"name":"orthogonal","spec":{"max_abs_rank_corr":0.7}});
+    let waiting = manager
+        .factor_store()
+        .create_study_factor_set(
+            Some(&study.to_string()),
+            &serde_json::from_value(body.clone()).unwrap(),
+        )
+        .unwrap()
+        .set;
+    api(
+        &router,
+        Method::DELETE,
+        &format!("{url}/{}", waiting.id),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        manager.task_view(waiting.build_task_id.unwrap()).unwrap()["status"],
+        "cancelled"
+    );
+    let queued = api(
+        &router,
+        Method::POST,
+        &url,
+        Some(body.clone()),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let detail = format!("{url}/{}", queued["id"]);
+    let wait_running = |path: String| {
+        let router = router.clone();
+        async move {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let row = get(&router, &path).await;
+                    if row["status"] == "running" {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    wait_running(detail.clone()).await;
+    let stopped = api(
+        &router,
+        Method::POST,
+        &format!("{detail}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(stopped["status"], "cancelled");
+    let retry = api(
+        &router,
+        Method::POST,
+        &format!("{detail}/retry"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(retry["id"], queued["id"]);
+    assert_ne!(retry["build_task_id"], queued["build_task_id"]);
+    let old = queued["build_task_id"].as_i64().unwrap();
+    assert!(manager.retry(old, "duplicate").is_err());
+    wait_running(detail.clone()).await;
+    api(&router, Method::DELETE, &detail, None, StatusCode::OK).await;
+    assert_eq!(
+        manager
+            .task_view(retry["build_task_id"].as_i64().unwrap())
+            .unwrap()["status"],
+        "cancelled"
+    );
+    assert!(manager.retry(old, "deleted").is_err());
+    let next = api(
+        &router,
+        Method::POST,
+        &url,
+        Some(body),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let detail = format!("{url}/{}", next["id"]);
+    wait_running(detail.clone()).await;
+    let study_url = format!("/api/studies/{study}");
+    let info = get(&router, &study_url).await;
+    assert!(
+        info["advance_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "active_factor_set_builds")
+    );
+    api(
+        &router,
+        Method::POST,
+        &format!("{study_url}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let row = get(&router, &detail).await;
+            if row["status"] == "cancelled" {
+                assert_eq!(
+                    row["error_message"],
+                    "课题阶段推进或状态变更，自动取消在途建集"
+                );
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    api(
+        &router,
+        Method::POST,
+        &format!("{detail}/retry"),
+        None,
+        StatusCode::CONFLICT,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     let (_dir, m, r) = study_fixture();
     let study = create_study(&r, "gru_study").await;

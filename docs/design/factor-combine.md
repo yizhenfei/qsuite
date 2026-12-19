@@ -163,8 +163,11 @@
        oos_predicted_cells     INTEGER NOT NULL
    );
    ```
-4. **课题级因子集表 `study_factor_sets` / `study_factor_set_items`（Migration `v13`）与后台合成任务表 `study_combine_runs`（Migration `v12`）**：
-   - **`study_factor_sets`（课题内可复现特征集合与派生谱系）**：将课题单因子原料池（`study_factors.status IN ('evaluated', 'accepted')`，包含「因子同步」批量水化入池的 `evaluated` 全局代表因子及挖掘/人工采纳的 `accepted` 因子）与模型入模特征集解耦，记录集合名称、说明、来源类型（`derived` 指标与截面秩相关正交抽样派生 / `model_prune` 模型特征重要性剪枝回存 / `manual` 手工挑选 / 历史存量兼容 `seed_import`）、父集合 `parent_set_id`、关联组合模型 `source_model_id`、确定性筛选与正交规则快照 `spec_json`（含 `accepted_only` 基底范围开关）以及确定性成员列表 `study_factor_set_items`（含正交代表折叠计数 `folded_count`）；支持按需将选定因子集成员一键批量晋升为课题 `accepted` 状态。
+4. **课题级因子集表 `study_factor_sets` / `study_factor_set_items`（Migration `v13`）、正交建集任务扩展表 `study_factor_set_tasks` 与后台合成任务表 `study_combine_runs`（Migration `v12`）**：
+   - **`study_factor_sets` 与「控制面标量预览 / 算力面正交建集」分流设计依据（Design Rationale）**：
+     - 一维标量指标过滤（`IR`、`Fitness`、`|RankIC|`、换手、自相关、正收益年份占比及集合并/交/差）复杂度为 $O(N)$ 纯标量 SQL 扫描，在控制面 `qsuited` 同步执行（`< 20 ms`，零大对象读取）即可实时反馈指标达标漏斗；
+     - 截面秩相关正交去重（`max_abs_rank_corr`）复杂度为 $O(N \cdot K \cdot T \cdot M)$ 的二维横截面矩阵运算。若塞入控制面同步 HTTP 预览，会导致控制面承受数万个 CAS 指纹解压与高维内积峰值压力并被迫设置人工数量上限。因此，凡未设置 `max_abs_rank_corr` 的因子集在单事务内同步即刻落库就绪；凡设置 `max_abs_rank_corr` 的因子集自动生成 `TaskKind::FactorSet` 任务（写入共享主键扩展表 `study_factor_set_tasks(task_id PK/FK, study_id, set_id, segment_seq)`，运行状态与进度完全由 `tasks` 主表投影），交由 `qworker` 集群自动补齐缺漏采样指纹并以「分布式多核采样筛选 + 临界窄带全样本日截面精确秩相关（`ExactDedup`）」无上限完成构建，就绪前自动拦截下游合成与子集派生引用；
+     - 课题原料池同时执行源头净水：除显式 `accepted` 因子外，`evaluated` 因子严格要求满足 `factor_curations` 代表存活条件（排除 `dup_*` 克隆与病态/死水废片）。
    - **`study_combine_runs`**：承载 Web 控制台提交的异步单模型训练任务（`1 个合成任务 = 训练 1 个组合模型`），记录 `study_id`、`segment_seq`、`status`（`queued` / `running` / `completed` / `cancelled` / `failed`）、输入因子集 `factor_set_id`、目标模型 `name` / `description`、派生来源 `base_factor_id`、输入因子 ID 快照 `input_factor_ids_json`、`combine_config_json`、折训练进度（`done_folds` / `total_folds`）、训练日志 `log_text`、产出组合模型 `result_factor_id` 及错误信息（`factor_lgbm_specs` 同步持久化 `factor_set_id`）；
    - 控制面 `qsuited` 绝不在本进程内加载全市场行情或训练模型，而是按 FIFO 单并发串行经 `WorkerCluster` 下发无状态 `RunCombine` 请求至 `qworker` 算力节点（同时计入 `demand_cores` 自动唤醒 `CloudAutoscaler` 弹性扩容）；`qworker` 分波次多核并行计算入模特征，采用紧凑有效样本网格并在超阈值（`512 MiB`）时自动按列落盘至匿名临时文件、每折建完 `Dataset` 即释放训练/验证缓冲，再以节点全核训练各折 LightGBM 并实时流式回传阶段与折进度，最终将各折模型文本压缩回传 `qsuited` 统一落盘归档。
 

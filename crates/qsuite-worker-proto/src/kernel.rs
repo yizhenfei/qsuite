@@ -973,7 +973,9 @@ impl DedupWork<'_> {
                 {
                     slot.insert(other);
                 }
-                if let Some(other) = priority_hits.get(&id) {
+                if !gate.allow_replace && !missing.is_empty() {
+                    missing.push(id);
+                } else if let Some(other) = priority_hits.get(&id) {
                     self.perf.dedup.panel_cache_hits += 1;
                     let corr = self.perf.correlation(id, panel, other)?;
                     if corr >= gate.max_abs_rank_corr {

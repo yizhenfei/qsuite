@@ -51,6 +51,21 @@ pub fn migrate_task_schema(db: &mut Connection) -> Result<()> {
                     end_date TEXT NOT NULL
                 );")?;
         }
+        if tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='study_factor_sets'")?
+            .exists([])?
+        {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS study_factor_set_tasks (
+                task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+                study_id INTEGER NOT NULL REFERENCES studies(id) ON DELETE CASCADE,
+                set_id INTEGER NOT NULL REFERENCES study_factor_sets(id) ON DELETE CASCADE,
+                segment_seq INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_study_factor_set_tasks_set
+                ON study_factor_set_tasks(set_id, task_id DESC);",
+            )?;
+        }
         if changed {
             validate(&tx)?;
         }

@@ -140,7 +140,16 @@ impl Checkpoints<'_, '_, '_> {
                             .libraries
                             .entry(hash.clone())
                             .or_default()
-                            .screen(self.store, backend, &hash, remaining, &result.blobs, stop)
+                            .screen(
+                                self.store,
+                                backend,
+                                &hash,
+                                remaining,
+                                &result.blobs,
+                                0.88,
+                                FP,
+                                stop,
+                            )
                             .map_err(proto_error)?;
                         remaining = &remaining[rows.len()..];
                         matches = rows.into_iter();
@@ -268,7 +277,7 @@ impl Checkpoints<'_, '_, '_> {
         if !self.opts.dry_run && check_drain(self.opts).is_ok() {
             for (hash, lib) in &mut self.reps.libraries {
                 if lib.needs_flush() {
-                    lib.screen(self.store, backend, hash, &[], &[], stop)
+                    lib.screen(self.store, backend, hash, &[], &[], 0.88, FP, stop)
                         .map_err(proto_error)?;
                 }
             }
