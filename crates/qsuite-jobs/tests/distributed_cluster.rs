@@ -1628,6 +1628,69 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
 }
 
 #[tokio::test]
+async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
+    use chrono::TimeZone as _;
+    use std::collections::BTreeMap;
+
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+
+    let mut node_a = cluster.remote("node-a", 2).await;
+    wait(|| m.cluster_status().workers.len() == 1).await;
+    let id_a = m.cluster_status().workers[0].worker_id;
+    assert_eq!(id_a, 1);
+
+    let t0 = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 19, 11, 26, 30)
+        .unwrap();
+    m.sample_worker_metrics_at(t0).unwrap();
+    let q_1m = BTreeMap::from([("granularity".to_string(), "1m".to_string())]);
+    let series_a = m.metric_series(&id_a.to_string(), &q_1m).unwrap();
+    assert_eq!(series_a["items"].as_array().unwrap().len(), 1);
+
+    node_a.kill().await.unwrap();
+    wait(|| m.cluster_status().workers.is_empty()).await;
+    cluster.finish().await;
+
+    let restarted = Cluster::start(&server, 0).await;
+    let rm = &restarted.manager;
+    let mut node_b = restarted.remote("node-b", 1).await;
+    wait(|| rm.cluster_status().workers.len() == 1).await;
+    let id_b = rm.cluster_status().workers[0].worker_id;
+    assert_ne!(id_b, id_a);
+    assert_eq!(id_b, 2);
+
+    let before_b_sample = rm.metric_series(&id_b.to_string(), &q_1m).unwrap();
+    assert_eq!(before_b_sample["items"].as_array().unwrap().len(), 0);
+
+    let t1 = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 19, 12, 1, 30)
+        .unwrap();
+    rm.sample_worker_metrics_at(t1).unwrap();
+    let q_1h = BTreeMap::from([("granularity".to_string(), "1h".to_string())]);
+    let series_b_1m = rm.metric_series(&id_b.to_string(), &q_1m).unwrap();
+    assert_eq!(series_b_1m["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        series_b_1m["items"][0]["bucket_utc"],
+        "2026-12-19T12:01:00Z"
+    );
+    let series_b_1h = rm.metric_series(&id_b.to_string(), &q_1h).unwrap();
+    assert_eq!(series_b_1h["items"].as_array().unwrap().len(), 0);
+    let series_a_1h = rm.metric_series(&id_a.to_string(), &q_1h).unwrap();
+    assert_eq!(series_a_1h["items"].as_array().unwrap().len(), 1);
+
+    node_b.kill().await.unwrap();
+    wait(|| rm.cluster_status().workers.is_empty()).await;
+
+    let mut node_a_rejoined = restarted.remote("node-a", 2).await;
+    wait(|| rm.cluster_status().workers.len() == 1).await;
+    assert_eq!(rm.cluster_status().workers[0].worker_id, id_a);
+    node_a_rejoined.kill().await.unwrap();
+    restarted.finish().await;
+}
+
+#[tokio::test]
 async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;

@@ -256,8 +256,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     };
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (control, mut controls) = mpsc::unbounded_channel();
-    let id = cluster.next_id();
-    let mut node = Node {
+    let node = Node {
         state_version: 1,
         control: control.clone(),
         manual: false,
@@ -270,16 +269,12 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         pending: Default::default(),
         tx,
     };
-    {
-        let mut nodes = cluster.nodes.lock().unwrap();
-        if kind == WorkerKind::Local
-            && (cluster.local_limit() == 0 || cluster.stale_child.load(Ordering::Acquire))
-        {
-            node.drain(cluster.grace)
-        }
-        nodes.insert(id, node);
-    }
+    let (id, persisted) = cluster.register_node(node);
     let _registration = Registration(cluster.clone(), id);
+    if let Some((version, raw)) = persisted {
+        let target = cluster.clone();
+        let _ = tokio::task::spawn_blocking(move || target.persist_registry(version, &raw)).await;
+    }
     cluster.changed();
     let (mut read, mut write) = ws.split();
     let mut ticks = tokio::time::interval(Duration::from_secs(

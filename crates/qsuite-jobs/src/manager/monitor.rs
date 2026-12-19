@@ -54,6 +54,10 @@ impl TaskManager {
             tokio::select! {_=shutdown_requested(&mut stop)=>break,_=tokio::time::sleep(Duration::from_millis(delay as u64))=>{}}
         }
     }
+    #[doc(hidden)]
+    pub fn sample_worker_metrics_at(&self, at: DateTime<Utc>) -> Result<()> {
+        self.sample(at, &mut State::default())
+    }
     fn sample(&self, at: DateTime<Utc>, state: &mut State) -> Result<()> {
         let workers = self.cluster_status().workers;
         let now = at.to_rfc3339();

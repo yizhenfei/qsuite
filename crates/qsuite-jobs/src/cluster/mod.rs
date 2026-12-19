@@ -17,7 +17,8 @@ pub use scheduler::{SchedulerDemandSnapshot, SupplyForecast};
 
 use qsuite_storage::config::{WorkerConfig, WorkerServerConfig};
 use qsuite_worker_proto::{ws::WsMessage, *};
-use serde::Serialize;
+use rusqlite::{OptionalExtension as _, params};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
@@ -162,6 +163,90 @@ impl Drop for WaveWorkers<'_> {
     }
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct WorkerRegistry {
+    #[serde(default)]
+    version: u64,
+    #[serde(default)]
+    next_id: u64,
+    #[serde(default)]
+    by_identity: BTreeMap<String, u64>,
+}
+
+const WORKER_REGISTRY_KEY: &str = "cluster_worker_registry";
+
+impl WorkerRegistry {
+    fn has_table(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
+        conn.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?
+            .exists([name])
+    }
+
+    fn load(pool: &SqlitePool) -> crate::Result<Self> {
+        let conn = pool.read();
+        let mut reg = if Self::has_table(&conn, "settings")? {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key=?1",
+                    [WORKER_REGISTRY_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(text) => serde_json::from_str(&text).unwrap_or_default(),
+                None => Self::default(),
+            }
+        } else {
+            Self::default()
+        };
+        let max_metric_id: i64 = if Self::has_table(&conn, "worker_metrics")? {
+            conn.query_row(
+                "SELECT coalesce(max(CASE WHEN worker_id GLOB '[0-9]*' AND worker_id != '' THEN CAST(worker_id AS INTEGER) ELSE 0 END), 0) FROM worker_metrics",
+                [],
+                |row| row.get(0),
+            )?
+        } else {
+            0
+        };
+        let max_seen = reg
+            .by_identity
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(u64::try_from(max_metric_id).unwrap_or(0));
+        reg.next_id = reg.next_id.max(max_seen + 1).max(1);
+        Ok(reg)
+    }
+
+    fn persist(pool: &SqlitePool, version: u64, raw: &str) -> crate::Result<()> {
+        pool.write_tx(|tx| {
+            if !Self::has_table(tx, "settings")? {
+                return Ok(());
+            }
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key=?1",
+                    [WORKER_REGISTRY_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let current_version = current
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Self>(s).ok())
+                .map_or(0, |r| r.version);
+            if current_version < version {
+                tx.execute(
+                    "INSERT INTO settings(key,value_json,updated_at)
+                     VALUES(?1,?2,?3)
+                     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                    params![WORKER_REGISTRY_KEY, raw, Utc::now().to_rfc3339()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+}
+
 pub(crate) struct WorkerCluster {
     scheduler: Mutex<ComputeScheduler>,
     pub(crate) scale_wake: Notify,
@@ -173,6 +258,7 @@ pub(crate) struct WorkerCluster {
     pub(crate) observations: Mutex<Observations>,
     last_job_workers: Mutex<HashMap<i64, JobWorkers>>,
     nodes: Mutex<BTreeMap<u64, Node>>,
+    registry: Mutex<WorkerRegistry>,
     seq: AtomicU64,
     limit: AtomicUsize,
     wake: Arc<Notify>,
@@ -213,8 +299,10 @@ impl WorkerCluster {
             write!(&mut s, "{b:02x}").unwrap();
             s
         });
+        let scheduler = ComputeScheduler::load(&pool)?;
+        let registry = WorkerRegistry::load(&pool)?;
         Ok(Arc::new(Self {
-            scheduler: Mutex::new(ComputeScheduler::load(&pool)?),
+            scheduler: Mutex::new(scheduler),
             pool,
             cost_writer: Mutex::default(),
             observations: Mutex::default(),
@@ -228,6 +316,7 @@ impl WorkerCluster {
             starting: AtomicBool::new(false),
             nodes: Mutex::default(),
             last_job_workers: Mutex::default(),
+            registry: Mutex::new(registry),
             seq: AtomicU64::new(1),
             limit: AtomicUsize::new(if cfg.worker.local_enabled { limit } else { 0 }),
             wake,
@@ -253,6 +342,38 @@ impl WorkerCluster {
     }
     fn next_id(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+    fn register_node(&self, mut node: Node) -> (u64, Option<(u64, String)>) {
+        let kind = node.hello.kind;
+        let identity = format!("{kind:?}:{}", node.hello.worker_id.trim());
+        let mut nodes = self.nodes.lock().unwrap();
+        if kind == WorkerKind::Local
+            && (self.local_limit() == 0 || self.stale_child.load(Ordering::Acquire))
+        {
+            node.drain(self.grace);
+        }
+        let mut reg = self.registry.lock().unwrap();
+        let (id, persisted) = match reg.by_identity.get(&identity).copied() {
+            Some(existing) if !nodes.contains_key(&existing) => (existing, None),
+            existing => {
+                let id = reg.next_id.max(1);
+                reg.next_id = id + 1;
+                reg.version += 1;
+                if existing.is_none_or(|prev| nodes.get(&prev).is_some_and(|n| !n.active())) {
+                    reg.by_identity.insert(identity, id);
+                }
+                let raw = serde_json::to_string(&*reg).expect("serialize worker registry");
+                (id, Some((reg.version, raw)))
+            }
+        };
+        drop(reg);
+        nodes.insert(id, node);
+        (id, persisted)
+    }
+    fn persist_registry(&self, version: u64, raw: &str) {
+        if let Err(error) = WorkerRegistry::persist(&self.pool, version, raw) {
+            tracing::warn!(%error, "failed to persist worker identity registry");
+        }
     }
     pub(crate) fn changed(&self) {
         self.scale_wake.notify_one();
