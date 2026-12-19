@@ -1082,3 +1082,170 @@ fn seed_split_batches_merge_fingerprints() {
         assert_eq!(report.corr_rejected, 0);
     });
 }
+
+#[test]
+fn factor_set_backfills_and_resolves_greedy_waves() {
+    use qsuite_worker_proto::*;
+    use std::sync::atomic::AtomicBool;
+    struct Observed<'a> {
+        inner: &'a mut dyn KernelBackend,
+        sizes: Vec<usize>,
+        screens: Vec<usize>,
+        exact: Vec<(usize, usize)>,
+    }
+    impl KernelBackend for Observed<'_> {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match &req {
+                ComputeRequest::ComputeFingerprints(b) => {
+                    self.sizes.push(b.items.len());
+                    if b.items.len() > 64 {
+                        return Err(ProtoError::TooLarge);
+                    }
+                }
+                ComputeRequest::CurateScreen(b) => self.screens.push(b.candidates.len()),
+                ComputeRequest::ExactDedup(b) => {
+                    assert!(!b.dedup_gate.allow_replace);
+                    assert_eq!(b.dedup_gate.max_abs_rank_corr, 0.99_f64.next_up());
+                    self.exact
+                        .push((b.intra_round_pairs.len(), b.historical_factors.len()));
+                }
+                _ => {}
+            }
+            self.inner.execute_request(req, stop)
+        }
+    }
+    let f = Fixture::empty();
+    let mut data = curation_market(&f);
+    let segments = [StudySegmentInput {
+        name: "train".into(),
+        start_date: "2024-01-03".into(),
+        end_date: Some("2024-01-25".into()),
+    }];
+    let phases = [binding(PhaseKind::FactorMining, 1)];
+    let mut input = study_input("build", &segments, &phases);
+    input.min_list_days = 0;
+    input.neutralize = "none";
+    let study = f.store.create_study(input).unwrap();
+    let mut db = Connection::open(f.store.path()).unwrap();
+    let tx = db.transaction().unwrap();
+    for id in 1..=258 {
+        let expr = if id == 2 {
+            "low".into()
+        } else {
+            format!("close * {id}")
+        };
+        tx.execute("INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES(?1,'expr',?2,?3,'manual','d','d')",
+            rusqlite::params![id,format!("[steps]\noutput='{expr}'"),format!("h{id}")]).unwrap();
+        tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES(?,?,'evaluated','manual','d','d')",[study.id,id]).unwrap();
+    }
+    tx.commit().unwrap();
+    let create = |name: &str, limit: f64| {
+        let detail=f.store.create_study_factor_set(None,&serde_json::from_value(serde_json::json!({"name":name,"spec":{"max_abs_rank_corr":limit,"include_ids":[3]}})).unwrap()).unwrap();
+        let task = detail.set.build_task_id.unwrap();
+        db.execute("UPDATE tasks SET status='running' WHERE task_id=?", [task])
+            .unwrap();
+        task
+    };
+    let task = create("exact", 0.99);
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |inner| {
+        let mut backend = Observed {
+            inner,
+            sizes: vec![],
+            screens: vec![],
+            exact: vec![],
+        };
+        let mut progress = Vec::new();
+        let result = f
+            .store
+            .execute_study_factor_set_build_with_backend(
+                task,
+                &mut backend,
+                None,
+                &mut |stage, done, total| {
+                    progress.push((stage.to_string(), done, total));
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(backend.sizes, [128, 64, 64, 128, 64, 64, 2]);
+        assert_eq!(backend.screens, [256, 2]);
+        assert_eq!(backend.exact, [(255 * 254 / 2, 0), (1, 1)]);
+        assert_eq!(result.factor_ids, [1, 2, 3]);
+        assert_eq!(
+            result
+                .items
+                .iter()
+                .map(|i| i.folded_count)
+                .collect::<Vec<_>>(),
+            [256, 0, 0]
+        );
+        assert_eq!(progress.last(), Some(&("正交去重".into(), 258, 258)));
+        assert!(progress.contains(&("补齐截面指纹".into(), 258, 258)));
+    });
+    let task = create("shortcut", 0.8);
+    let result = f
+        .store
+        .execute_study_factor_set_build(task, &mut data, Some(&ComputePool::new(2)), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.factor_ids, [1, 2, 3]);
+    assert_eq!(result.items[0].folded_count, 256);
+}
+
+#[test]
+fn factor_set_exact_history_respects_priority_before_cache_hits() {
+    use qsuite_worker_proto::*;
+    let f = Fixture::empty();
+    let mut data = curation_market(&f);
+    let segments = test_segments();
+    let phases = [
+        binding(PhaseKind::FactorMining, 1),
+        binding(PhaseKind::FactorCombine, 2),
+    ];
+    let mut input = study_input("priority", &segments, &phases);
+    input.min_list_days = 0;
+    input.neutralize = "none";
+    let study = f.store.create_study(input).unwrap();
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |backend| {
+        let prepared = crate::prepare_seed_eval(&study, 1, backend, None).unwrap();
+        let expr = "[steps]\noutput='close'".to_string();
+        let checked = curation::compile(&expr).unwrap();
+        let mut exact = |ids: Vec<i64>| {
+            let batch = ExactDedupBatch {
+                eval: prepared.eval.clone(),
+                fp: FingerprintConfig::default(),
+                panel_scope: prepared.panel_scope.clone(),
+                warmup_days: checked.warmup_days,
+                dedup_gate: DedupGateConfig {
+                    max_abs_rank_corr: 0.9,
+                    allow_replace: false,
+                    ..Default::default()
+                },
+                historical_factors: ids
+                    .iter()
+                    .map(|&id| (id, format!("[steps]\noutput='close * {id}'")))
+                    .collect(),
+                candidates: vec![DedupCandidateSpec {
+                    candidate_pos: 0,
+                    expr_toml: expr.clone(),
+                    expr_hash: checked.expr_hash.clone(),
+                    historical_suspect_ids: ids,
+                }],
+                intra_round_pairs: vec![],
+            };
+            let ComputeResponse::DedupCompleted(out) =
+                crate::compute(backend, ComputeRequest::ExactDedup(batch), None).unwrap()
+            else {
+                panic!()
+            };
+            out.historical_conflicts_by_pos[&0][0].0
+        };
+        assert_eq!(exact(vec![2]), 2);
+        assert_eq!(exact(vec![3, 2]), 3);
+    });
+}

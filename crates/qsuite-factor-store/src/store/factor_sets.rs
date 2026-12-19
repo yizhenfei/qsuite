@@ -1,18 +1,15 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use super::*;
 use FactorStoreError::{Conflict, Interrupted, InvalidInput, NotFound, StudyBoundaryViolation};
-use flate2::read::ZlibDecoder;
+use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    io::Read,
     sync::atomic::{AtomicBool, Ordering},
 };
 
-pub const MAX_CLUSTER_CANDIDATES: usize = 4_000;
 const PREVIEW_ITEMS_LIMIT: usize = 500;
 const SQL_BATCH_SIZE: usize = 500;
-const CLUSTER_MICRO_BATCH: usize = 256;
 
 #[derive(Clone)]
 struct PoolEntry {
@@ -61,19 +58,66 @@ fn resolve(db: &Connection, target: Option<&str>) -> Result<StudyRecord> {
 
 fn editable(db: &Connection, target: Option<&str>) -> Result<StudyRecord> {
     let s = resolve(db, target)?;
-    if s.status != StudyStatus::Active
-        || ![PhaseKind::FactorMining, PhaseKind::FactorCombine]
-            .into_iter()
-            .any(|k| {
-                s.phase_segment_seq(k)
-                    .is_some_and(|seq| seq >= s.current_segment_seq)
-            })
-    {
+    if !is_editable_study(&s) {
         return Err(StudyBoundaryViolation(
             "factor sets are read-only in this study phase".into(),
         ));
     }
     Ok(s)
+}
+
+pub fn is_editable_study(s: &StudyRecord) -> bool {
+    s.status == StudyStatus::Active
+        && [PhaseKind::FactorMining, PhaseKind::FactorCombine]
+            .into_iter()
+            .any(|k| {
+                s.phase_segment_seq(k)
+                    .is_some_and(|seq| seq >= s.current_segment_seq)
+            })
+}
+
+pub(super) const ELIGIBLE: &str = "f.kind='expr' AND (sf.status='accepted' OR
+    (sf.status='evaluated' AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
+     AND COALESCE(c.manual_override,'') != 'force_skip'
+     AND (c.factor_id IS NULL OR c.manual_override='force_keep' OR c.verdict='keep'
+       OR (?2 IS NOT NULL AND c.verdict='empirical_deadwood' AND c.evidence_end_date > ?2))))";
+
+pub(super) fn scope(s: &StudyRecord) -> &'static str {
+    if s.universe == "all-etf" {
+        "etf_only"
+    } else {
+        "stock_only"
+    }
+}
+
+fn readiness(status: Option<TaskStatus>) -> FactorSetStatus {
+    use TaskStatus::*;
+    match status {
+        None | Some(Completed) => FactorSetStatus::Ready,
+        Some(Queued) => FactorSetStatus::Queued,
+        Some(Running | Pausing | Paused | Cancelling) => FactorSetStatus::Running,
+        Some(Cancelled) => FactorSetStatus::Cancelled,
+        Some(Failed) => FactorSetStatus::Failed,
+    }
+}
+
+fn set_status(db: &Connection, id: i64) -> Result<FactorSetStatus> {
+    Ok(readiness(
+        db.query_row(
+            "SELECT t.status FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+        WHERE fst.set_id=? ORDER BY fst.task_id DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?,
+    ))
+}
+
+fn require_ready(db: &Connection, id: i64) -> Result<()> {
+    if set_status(db, id)? != FactorSetStatus::Ready {
+        return Err(Conflict(format!("factor set #{id} is not ready")));
+    }
+    Ok(())
 }
 
 fn exists(db: &Connection, sid: i64, id: i64) -> Result<bool> {
@@ -85,12 +129,13 @@ fn exists(db: &Connection, sid: i64, id: i64) -> Result<bool> {
 }
 
 pub(super) fn validate_link(db: &Connection, sid: i64, id: Option<i64>) -> Result<()> {
-    if let Some(id) = id
-        && !exists(db, sid, id)?
-    {
-        return Err(InvalidInput(format!(
-            "invalid factor set #{id} for this study"
-        )));
+    if let Some(id) = id {
+        if !exists(db, sid, id)? {
+            return Err(InvalidInput(format!(
+                "invalid factor set #{id} for this study"
+            )));
+        }
+        require_ready(db, id)?;
     }
     Ok(())
 }
@@ -117,6 +162,7 @@ fn validate(db: &Connection, sid: i64, s: &FactorSetFilterSpec) -> Result<()> {
         if !exists(db, sid, id)? {
             return Err(NotFound(format!("set #{id}")));
         }
+        require_ready(db, id)?;
     }
     if [
         s.min_ir,
@@ -133,7 +179,6 @@ fn validate(db: &Connection, sid: i64, s: &FactorSetFilterSpec) -> Result<()> {
     .flatten()
     .any(|x| !x.is_finite())
         || s.max_abs_rank_corr.is_some_and(|x| x <= 0. || x > 1.)
-        || s.max_candidates.is_some_and(|n| n == 0)
         || [s.min_two_sided_turnover, s.max_two_sided_turnover]
             .into_iter()
             .flatten()
@@ -164,36 +209,26 @@ fn load_best_evals(
         .filter_map(|k| s.phase_segment_seq(k))
         .collect();
     let end_bound = s.current_segment().and_then(|v| v.end_date.as_deref());
-    let sql = if eligible_pool {
-        "SELECT a.factor_id, a.segment_seq, v.id, v.ir, v.fitness, v.rank_ic_mean, v.rank_ic_ir,
-                v.ann_excess_return, v.two_sided_turnover
-         FROM study_segment_evals a
-         JOIN study_factors sf ON sf.study_id = a.study_id AND sf.factor_id = a.factor_id
-         JOIN factor_evals v ON v.id = a.eval_id
-         WHERE a.study_id = ?1
-           AND sf.status IN ('evaluated', 'accepted')
-           AND a.segment_seq <= ?2
-           AND (?3 IS NULL OR v.end_date <= ?3)"
+    let filter = if eligible_pool {
+        format!(
+            "AND a.factor_id IN (SELECT sf.factor_id FROM study_factors sf
+            JOIN factors f ON f.id=sf.factor_id LEFT JOIN factor_curations c ON c.factor_id=f.id
+            WHERE sf.study_id=?1 AND {ELIGIBLE})"
+        )
     } else {
-        "SELECT a.factor_id, a.segment_seq, v.id, v.ir, v.fitness, v.rank_ic_mean, v.rank_ic_ir,
-                v.ann_excess_return, v.two_sided_turnover
-         FROM study_segment_evals a
-         JOIN factor_evals v ON v.id = a.eval_id
-         WHERE a.study_id = ?1
-           AND a.segment_seq <= ?2
-           AND (?3 IS NULL OR v.end_date <= ?3)
-           AND a.factor_id IN (
-               SELECT i.factor_id
-               FROM study_factor_set_items i
-               JOIN study_factor_sets fs ON fs.id = i.set_id
-               WHERE fs.study_id = ?1 AND (?4 IS NULL OR i.set_id = ?4)
-           )"
+        "AND a.factor_id IN (SELECT i.factor_id FROM study_factor_set_items i
+            JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?3 IS NULL OR i.set_id=?3))".into()
     };
-    let mut stmt = db.prepare(sql)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT a.factor_id, a.segment_seq, v.id, v.ir, v.fitness, v.rank_ic_mean, v.rank_ic_ir,
+                v.ann_excess_return, v.two_sided_turnover
+         FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id
+         WHERE a.study_id=?1 AND a.segment_seq<=?4 AND (?2 IS NULL OR v.end_date<=?2) {filter}"
+    ))?;
     let mut rows = if eligible_pool {
-        stmt.query(params![s.id, s.current_segment_seq, end_bound])?
+        stmt.query(params![s.id, end_bound, scope(s), s.current_segment_seq])?
     } else {
-        stmt.query(params![s.id, s.current_segment_seq, end_bound, set_id])?
+        stmt.query(params![s.id, end_bound, set_id, s.current_segment_seq])?
     };
     let mut best: HashMap<i64, ((bool, i32), EvalScalar)> = HashMap::new();
     let mut n = 0usize;
@@ -236,24 +271,26 @@ fn pool(
     stop: Option<&AtomicBool>,
 ) -> Result<Pool> {
     let evals = load_best_evals(db, s, eligible_pool, set_id, stop)?;
-    let mut stmt = db.prepare(
-        "SELECT f.id, f.name, f.description, sf.status = 'accepted', c.rank_autocorr_1d
-         FROM study_factors sf
-         JOIN factors f ON f.id = sf.factor_id
-         LEFT JOIN factor_curations c ON c.factor_id = f.id
-         WHERE sf.study_id = ?1
-           AND f.kind = 'expr'
-           AND (
-               (?2 AND sf.status IN ('evaluated', 'accepted'))
-               OR (NOT ?2 AND f.id IN (
-                   SELECT i.factor_id
-                   FROM study_factor_set_items i
-                   JOIN study_factor_sets fs ON fs.id = i.set_id
-                   WHERE fs.study_id = ?1 AND (?3 IS NULL OR i.set_id = ?3)
-               ))
-           )",
-    )?;
-    let mut rows = stmt.query(params![s.id, eligible_pool, set_id])?;
+    let filter = if eligible_pool {
+        ELIGIBLE
+    } else {
+        "f.id IN (SELECT i.factor_id FROM study_factor_set_items i
+            JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))"
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d
+        FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+        LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {filter}"
+    ))?;
+    let mut rows = if eligible_pool {
+        stmt.query(params![
+            s.id,
+            s.current_segment().and_then(|v| v.end_date.as_deref()),
+            scope(s)
+        ])?
+    } else {
+        stmt.query(params![s.id, set_id])?
+    };
     let mut out = BTreeMap::new();
     let mut n = 0usize;
     while let Some(r) = rows.next()? {
@@ -448,293 +485,12 @@ fn summarize_cycle_mix(items: &[FactorSetItemSummary]) -> Option<String> {
     (fast + mid + slow > 0).then(|| format!("快 {fast} / 中 {mid} / 慢 {slow}"))
 }
 
-fn dot(a: &[i8], b: &[i8]) -> i64 {
-    a.chunks(4096)
-        .zip(b.chunks(4096))
-        .map(|(a, b)| {
-            i64::from(
-                a.iter()
-                    .zip(b)
-                    .map(|(&x, &y)| i32::from(x) * i32::from(y))
-                    .sum::<i32>(),
-            )
-        })
-        .sum()
-}
-
-struct Signal {
-    data: Vec<i8>,
-    norms: Vec<i64>,
-    valid_mask: u64,
-}
-
-impl Signal {
-    fn decode_compressed(blob: &[u8], days: usize, width: usize) -> Result<Self> {
-        let expected = days
-            .checked_mul(width)
-            .ok_or_else(|| FactorStoreError::Storage("fingerprint dimensions overflow".into()))?;
-        let mut bytes = Vec::with_capacity(expected.min(1024 * 1024));
-        ZlibDecoder::new(blob)
-            .take((expected as u64).saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        if bytes.len() != expected {
-            return Err(FactorStoreError::Storage(format!(
-                "stored fingerprint has {} bytes, expected {expected}",
-                bytes.len()
-            )));
-        }
-        // Zero-allocation in-place conversion via std::vec::IntoIter InPlaceIterable specialization.
-        let data: Vec<i8> = bytes.into_iter().map(|b| b as i8).collect();
-        let mut norms = Vec::with_capacity(days);
-        let mut valid_mask = 0u64;
-        for (idx, chunk) in data.chunks_exact(width).enumerate() {
-            let n = dot(chunk, chunk);
-            if n > 0 && idx < 64 {
-                valid_mask |= 1u64 << idx;
-            }
-            norms.push(n);
-        }
-        Ok(Self {
-            data,
-            norms,
-            valid_mask,
-        })
-    }
-
-    fn exceeds(&self, b: &Self, width: usize, limit: f64) -> bool {
-        let total = if self.norms.len() <= 64 {
-            (self.valid_mask & b.valid_mask).count_ones() as usize
-        } else {
-            self.norms
-                .iter()
-                .zip(&b.norms)
-                .filter(|&(&x, &y)| x > 0 && y > 0)
-                .count()
-        };
-        if total == 0 {
-            return false;
-        }
-        let total_f = total as f64;
-        let check_bounds = total >= 12;
-        let mut sum = 0.0;
-        let mut seen = 0usize;
-        for ((x, y), (&xx, &yy)) in self
-            .data
-            .chunks_exact(width)
-            .zip(b.data.chunks_exact(width))
-            .zip(self.norms.iter().zip(&b.norms))
-        {
-            if xx > 0 && yy > 0 {
-                sum += dot(x, y) as f64 / (xx as f64 * yy as f64).sqrt();
-                seen += 1;
-                if check_bounds && seen < total && matches!(seen, 6 | 12 | 20 | 32 | 48) {
-                    let rem = (total - seen) as f64;
-                    let abs_sum = sum.abs();
-                    if (abs_sum + rem) / total_f <= limit - 1e-9 {
-                        return false;
-                    }
-                    if (abs_sum - rem) / total_f > limit + 1e-9 {
-                        return true;
-                    }
-                }
-            }
-        }
-        (sum / total_f).abs().min(1.0) > limit
-    }
-}
-
-fn dominant_fingerprint_group(
+fn scalar_items(
     db: &Connection,
-    universe: &str,
-    ids: &[i64],
-    stop: Option<&AtomicBool>,
-) -> Result<Option<(String, usize, usize)>> {
-    let mut groups: HashMap<(String, usize, usize), (usize, String)> = HashMap::new();
-    for chunk in ids.chunks(SQL_BATCH_SIZE) {
-        check_stop(stop)?;
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let mut stmt = db.prepare_cached(&format!(
-            "SELECT fp_config_hash, sample_days, security_count, data_latest_date
-             FROM factor_fingerprints
-             WHERE universe = ?1
-               AND sample_days > 0
-               AND security_count > 0
-               AND factor_id IN ({placeholders})"
-        ))?;
-        stmt.raw_bind_parameter(1, universe)?;
-        for (idx, fid) in chunk.iter().enumerate() {
-            stmt.raw_bind_parameter(idx + 2, fid)?;
-        }
-        let mut rows = stmt.raw_query();
-        while let Some(r) = rows.next()? {
-            let key = (
-                r.get::<_, String>(0)?,
-                r.get::<_, usize>(1)?,
-                r.get::<_, usize>(2)?,
-            );
-            let date: String = r.get(3)?;
-            let entry = groups.entry(key).or_insert((0, String::new()));
-            entry.0 += 1;
-            if date > entry.1 {
-                entry.1 = date;
-            }
-        }
-    }
-    Ok(groups
-        .into_iter()
-        .max_by(|(ka, (ca, da)), (kb, (cb, db_date))| {
-            ca.cmp(cb)
-                .then_with(|| da.cmp(db_date))
-                .then_with(|| kb.0.cmp(&ka.0))
-                .then_with(|| kb.1.cmp(&ka.1))
-                .then_with(|| kb.2.cmp(&ka.2))
-        })
-        .map(|(k, _)| k))
-}
-
-fn decode_batch_parallel(
-    blobs_dir: &Path,
-    blobs: Vec<(i64, String)>,
-    days: usize,
-    width: usize,
-    stop: Option<&AtomicBool>,
-) -> Result<HashMap<i64, Signal>> {
-    let decode = |sha: &str| {
-        let bytes = qsuite_storage::blobs::read_blob(blobs_dir, sha)?;
-        Signal::decode_compressed(&bytes, days, width)
-    };
-    if blobs.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 6))
-        .unwrap_or(4)
-        .min(blobs.len());
-    if workers <= 1 || blobs.len() < 8 {
-        let mut out = HashMap::with_capacity(blobs.len());
-        for (fid, blob) in blobs {
-            check_stop(stop)?;
-            out.insert(fid, decode(&blob)?);
-        }
-        return Ok(out);
-    }
-    let chunk_size = blobs.len().div_ceil(workers);
-    let slices: Vec<&[(i64, String)]> = blobs.chunks(chunk_size).collect();
-    let results: Vec<Result<Vec<(i64, Signal)>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = slices
-            .into_iter()
-            .map(|slice| {
-                scope.spawn(move || {
-                    let mut decoded = Vec::with_capacity(slice.len());
-                    for (fid, blob) in slice {
-                        check_stop(stop)?;
-                        decoded.push((*fid, decode(blob)?));
-                    }
-                    Ok(decoded)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().unwrap_or_else(|_| {
-                    Err(FactorStoreError::Storage("decode worker panicked".into()))
-                })
-            })
-            .collect()
-    });
-    let mut out = HashMap::with_capacity(blobs.len());
-    for batch in results {
-        for (fid, sig) in batch? {
-            out.insert(fid, sig);
-        }
-    }
-    Ok(out)
-}
-
-fn cluster(
-    blobs_dir: &Path,
-    db: &Connection,
-    universe: &str,
-    items: &mut Vec<FactorSetItemSummary>,
-    limit: f64,
-    stop: Option<&AtomicBool>,
-) -> Result<usize> {
-    if items.is_empty() {
-        return Ok(0);
-    }
-    let ids: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
-    let Some((hash, days, width)) = dominant_fingerprint_group(db, universe, &ids, stop)? else {
-        for item in items.iter_mut() {
-            item.has_fingerprint = false;
-        }
-        return Ok(items.len());
-    };
-    let candidates = std::mem::take(items);
-    let mut reps: Vec<(usize, Signal)> = Vec::new();
-    let mut missing = 0usize;
-
-    for micro in candidates.chunks(CLUSTER_MICRO_BATCH) {
-        check_stop(stop)?;
-        let placeholders = vec!["?"; micro.len()].join(",");
-        let mut stmt = db.prepare_cached(&format!(
-            "SELECT factor_id, blob_sha256
-             FROM factor_fingerprints
-             WHERE fp_config_hash = ?1
-               AND universe = ?2
-               AND sample_days = ?3
-               AND security_count = ?4
-               AND factor_id IN ({placeholders})"
-        ))?;
-        stmt.raw_bind_parameter(1, &hash)?;
-        stmt.raw_bind_parameter(2, universe)?;
-        stmt.raw_bind_parameter(3, days)?;
-        stmt.raw_bind_parameter(4, width)?;
-        for (idx, item) in micro.iter().enumerate() {
-            stmt.raw_bind_parameter(idx + 5, item.factor_id)?;
-        }
-        let mut raw_blobs = Vec::with_capacity(micro.len());
-        let mut rows = stmt.raw_query();
-        while let Some(r) = rows.next()? {
-            raw_blobs.push((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
-        }
-        let mut signals = decode_batch_parallel(blobs_dir, raw_blobs, days, width, stop)?;
-        for mut item in micro.iter().cloned() {
-            check_stop(stop)?;
-            let Some(signal) = signals.remove(&item.factor_id) else {
-                missing += 1;
-                item.has_fingerprint = false;
-                items.push(item);
-                continue;
-            };
-            item.has_fingerprint = true;
-            let mut matched_rep = None;
-            for (idx, rep) in &reps {
-                if signal.exceeds(rep, width, limit) {
-                    matched_rep = Some(*idx);
-                    break;
-                }
-            }
-            if let Some(idx) = matched_rep {
-                items[idx].folded_count += 1;
-            } else {
-                reps.push((items.len(), signal));
-                items.push(item);
-            }
-        }
-    }
-    Ok(missing)
-}
-
-fn evaluate_set(
-    blobs_dir: &Path,
-    db: &Connection,
-    study: &StudyRecord,
     s: &FactorSetFilterSpec,
     all: &Pool,
-    for_preview: bool,
     stop: Option<&AtomicBool>,
-) -> Result<FactorSetPreview> {
+) -> Result<(usize, Vec<FactorSetItemSummary>)> {
     let members = |id: Option<i64>| -> Result<BTreeSet<i64>> {
         let Some(id) = id else {
             if s.accepted_only {
@@ -750,74 +506,57 @@ fn evaluate_set(
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     };
-    let mut ids = members(s.parent_set_id)?;
-    if s.secondary_set_id.is_some() {
-        let b = members(s.secondary_set_id)?;
-        use FactorSetCombineOp::*;
-        match s.combine_op.unwrap_or(Union) {
-            Union => ids.extend(b),
-            Intersect => ids.retain(|id| b.contains(id)),
-            Subtract => ids.retain(|id| !b.contains(id)),
-        }
-    }
     check_stop(stop)?;
-    let mut items: Vec<_> = ids
-        .iter()
-        .filter_map(|id| all.get(id).map(|e| e.item.clone()))
-        .collect();
+    let mut items: Vec<_> = if s.parent_set_id.is_none() && s.secondary_set_id.is_none() {
+        all.values()
+            .filter(|e| !s.accepted_only || e.accepted)
+            .map(|e| e.item.clone())
+            .collect()
+    } else {
+        let mut ids = members(s.parent_set_id)?;
+        if s.secondary_set_id.is_some() {
+            let b = members(s.secondary_set_id)?;
+            use FactorSetCombineOp::*;
+            match s.combine_op.unwrap_or(Union) {
+                Union => ids.extend(b),
+                Intersect => ids.retain(|id| b.contains(id)),
+                Subtract => ids.retain(|id| !b.contains(id)),
+            }
+        }
+        ids.iter()
+            .filter_map(|id| all.get(id).map(|e| e.item.clone()))
+            .collect()
+    };
     let source_count = items.len();
     items.retain(|i| passes_scalar(i, s));
     if let Some(min_pyr) = s.min_positive_year_ratio {
         populate_positive_year_ratios(db, &mut items, all, stop)?;
         items.retain(|i| i.positive_year_ratio.is_some_and(|v| v >= min_pyr));
     }
+    Ok((source_count, items))
+}
+
+fn evaluate_set(
+    db: &Connection,
+    study: &StudyRecord,
+    s: &FactorSetFilterSpec,
+    all: &Pool,
+    stop: Option<&AtomicBool>,
+) -> Result<FactorSetPreview> {
+    let (source_count, mut items) = scalar_items(db, s, all, stop)?;
     let metric_passed_count = items.len();
-    sort(&mut items, s.priority);
-
-    let mut corr_folded_count = 0usize;
-    let mut missing_fingerprint_count = 0usize;
-    if let Some(limit) = s.max_abs_rank_corr {
-        if let Some(cap) = s.max_candidates {
-            items.truncate(cap);
-        }
-        let candidate_len = items.len();
-        if candidate_len > MAX_CLUSTER_CANDIDATES {
-            if for_preview {
-                return Ok(FactorSetPreview {
-                    source_count,
-                    metric_passed_count,
-                    corr_folded_count: 0,
-                    missing_fingerprint_count: 0,
-                    selected_count: 0,
-                    cluster_limit_exceeded: Some(MAX_CLUSTER_CANDIDATES),
-                    items_truncated: false,
-                    cycle_mix: None,
-                    mean_ir: None,
-                    mean_fitness: None,
-                    mean_turnover: None,
-                    mean_autocorr: None,
-                    items: Vec::new(),
-                });
-            }
-            return Err(InvalidInput(format!(
-                "当前指标达标候选共 {candidate_len} 项，超过实时正交聚类上限 {MAX_CLUSTER_CANDIDATES} 项，请先补充指标下限或设置正交前候选上限"
-            )));
-        }
-        missing_fingerprint_count =
-            cluster(blobs_dir, db, &study.universe, &mut items, limit, stop)?;
-        corr_folded_count = candidate_len - items.len();
+    if !s.exclude_ids.is_empty() {
+        let excluded: HashSet<_> = s.exclude_ids.iter().copied().collect();
+        items.retain(|i| !excluded.contains(&i.factor_id));
     }
-
-    let excluded: BTreeSet<_> = s.exclude_ids.iter().copied().collect();
-    items.retain(|i| !excluded.contains(&i.factor_id));
-    let mut seen: BTreeSet<_> = items.iter().map(|i| i.factor_id).collect();
-    let mut added_manual = false;
-    for id in &s.include_ids {
-        if seen.insert(*id)
-            && let Some(e) = all.get(id)
-        {
-            items.push(e.item.clone());
-            added_manual = true;
+    if !s.include_ids.is_empty() {
+        let mut seen: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
+        for id in &s.include_ids {
+            if seen.insert(*id)
+                && let Some(e) = all.get(id)
+            {
+                items.push(e.item.clone());
+            }
         }
     }
     sort(&mut items, s.priority);
@@ -829,26 +568,16 @@ fn evaluate_set(
     let mean_autocorr = mean(&items, |i| i.rank_autocorr_1d);
     let cycle_mix = summarize_cycle_mix(&items);
 
-    let mut items_truncated = false;
-    if for_preview && items.len() > PREVIEW_ITEMS_LIMIT {
-        items.truncate(PREVIEW_ITEMS_LIMIT);
-        items_truncated = true;
-    }
-
-    if for_preview {
-        populate_positive_year_ratios(db, &mut items, all, stop)?;
-        if s.max_abs_rank_corr.is_none() || added_manual {
-            populate_has_fingerprint(db, &study.universe, &mut items, stop)?;
-        }
-    }
-
+    let items_truncated = items.len() > PREVIEW_ITEMS_LIMIT;
+    items.truncate(PREVIEW_ITEMS_LIMIT);
+    populate_positive_year_ratios(db, &mut items, all, stop)?;
+    populate_has_fingerprint(db, &study.universe, &mut items, stop)?;
     Ok(FactorSetPreview {
         source_count,
         metric_passed_count,
-        missing_fingerprint_count,
-        corr_folded_count,
+        missing_fingerprint_count: 0,
+        corr_folded_count: 0,
         selected_count,
-        cluster_limit_exceeded: None,
         items_truncated,
         cycle_mix,
         mean_ir,
@@ -874,7 +603,10 @@ fn records(
     study: &StudyRecord,
     id: Option<i64>,
 ) -> Result<Vec<StudyFactorSetDetail>> {
-    let mut stmt = db.prepare("SELECT s.*,p.name AS parent_name,b.name AS secondary_name,m.name AS model_name FROM study_factor_sets s
+    let mut stmt = db.prepare("SELECT s.*,p.name AS parent_name,b.name AS secondary_name,m.name AS model_name,
+ t.task_id,t.status,t.stage,t.progress_done,t.progress_total,t.error_message FROM study_factor_sets s
+ LEFT JOIN study_factor_set_tasks fst ON fst.task_id=(SELECT task_id FROM study_factor_set_tasks WHERE set_id=s.id ORDER BY task_id DESC LIMIT 1)
+ LEFT JOIN tasks t ON t.task_id=fst.task_id
  LEFT JOIN study_factor_sets p ON p.id=s.parent_set_id LEFT JOIN study_factor_sets b ON b.id=s.secondary_set_id
  LEFT JOIN factors m ON m.id=s.source_model_id WHERE s.study_id=?1 AND (?2 IS NULL OR s.id=?2) ORDER BY s.id DESC")?;
     let mut rows = stmt.query(params![study.id, id])?;
@@ -903,7 +635,19 @@ fn records(
             populate_has_fingerprint(db, &study.universe, &mut items, None)?;
             sort(&mut items, spec.priority);
         }
+        let status = readiness(r.get("status")?);
         let set = StudyFactorSetRecord {
+            status,
+            build_task_id: r.get("task_id")?,
+            build_stage: r.get("stage")?,
+            progress_done: r
+                .get::<_, Option<i64>>("progress_done")?
+                .unwrap_or_default()
+                .max(0) as usize,
+            progress_total: r
+                .get::<_, Option<i64>>("progress_total")?
+                .map(|n| n.max(0) as usize),
+            error_message: r.get("error_message")?,
             id,
             study_id: study.id,
             name: r.get("name")?,
@@ -917,7 +661,11 @@ fn records(
             source_model_id: r.get("source_model_id")?,
             source_model_name: r.get("model_name")?,
             spec,
-            factor_count: items.len(),
+            factor_count: if status == FactorSetStatus::Ready {
+                items.len()
+            } else {
+                r.get("factor_count")?
+            },
             mean_ir: mean(&items, |i| i.ir),
             mean_fitness: mean(&items, |i| i.fitness),
             mean_turnover: mean(&items, |i| i.two_sided_turnover),
@@ -963,7 +711,7 @@ impl FactorStore {
         let study = resolve(&tx, target)?;
         validate(&tx, study.id, spec)?;
         let all = pool(&tx, &study, true, None, stop)?;
-        evaluate_set(&self.blobs_dir(), &tx, &study, spec, &all, true, stop)
+        evaluate_set(&tx, &study, spec, &all, stop)
     }
 
     pub fn accept_study_factor_set(&self, target: Option<&str>, set_id: i64) -> Result<usize> {
@@ -979,6 +727,7 @@ impl FactorStore {
             if !exists(db, study.id, set_id)? {
                 return Err(NotFound(format!("set #{set_id}")));
             }
+            require_ready(db, set_id)?;
             Ok(db.execute(
                 "UPDATE study_factors SET status='accepted', updated_at=?1 WHERE
                 study_id=?2 AND status='evaluated' AND factor_id IN (SELECT
@@ -1031,33 +780,39 @@ impl FactorStore {
                 }
             }
             let all = pool(db, &study, true, None, None)?;
-            let mut counts = BTreeMap::new();
-            if input.factor_ids.is_none() || input.source_kind == FactorSetSourceKind::Derived {
-                counts.extend(
-                    evaluate_set(&self.blobs_dir(),db, &study, spec, &all, false, None)?
-                        .items
-                        .into_iter()
-                        .map(|i| (i.factor_id, i.folded_count)),
+            let build = input.factor_ids.is_none()
+                && input.source_kind == FactorSetSourceKind::Derived
+                && spec.max_abs_rank_corr.is_some();
+            let (ids, metric_passed_count) = if let Some(ids) = &input.factor_ids {
+                for id in ids {
+                    if !all.contains_key(id) {
+                        return Err(InvalidInput(format!(
+                            "factor #{id} is not an evaluated or accepted expression in this study"
+                        )));
+                    }
+                }
+                (ids.iter().copied().collect(), 0)
+            } else {
+                let (_, items) = scalar_items(db, spec, &all, None)?;
+                let count = items.len();
+                let mut ids: BTreeSet<_> = items.into_iter().map(|i| i.factor_id).collect();
+                for id in &spec.exclude_ids {
+                    ids.remove(id);
+                }
+                ids.extend(
+                    spec.include_ids
+                        .iter()
+                        .filter(|id| all.contains_key(id))
+                        .copied(),
                 );
-            }
-            if let Some(ids) = &input.factor_ids {
-                counts = ids
-                    .iter()
-                    .map(|&id| {
-                        if !all.contains_key(&id) {
-                            return Err(InvalidInput(format!(
-                                "factor #{id} is not an evaluated or accepted expression in this study"
-                            )));
-                        }
-                        Ok((id, counts.get(&id).copied().unwrap_or_default()))
-                    })
-                    .collect::<Result<_>>()?;
-            }
-            if counts.is_empty() {
+                (ids, count)
+            };
+            if ids.is_empty() {
                 return Err(InvalidInput(
                     "factor set must contain at least one factor".into(),
                 ));
             }
+            let stamp = now();
             db.execute(
                 "INSERT INTO study_factor_sets(study_id, name, description,
                 source_kind, parent_set_id, secondary_set_id, source_model_id,
@@ -1072,12 +827,34 @@ impl FactorStore {
                     spec.secondary_set_id,
                     input.source_model_id,
                     serde_json::to_string(spec)?,
-                    counts.len(),
-                    now()
+                    if build { 0 } else { ids.len() },
+                    stamp
                 ],
             )?;
             let id = db.last_insert_rowid();
-            save_items(db, id, counts.into_iter())?;
+            if build {
+                let task = TaskStore::create_task_in(
+                    db,
+                    TaskKind::FactorSet,
+                    &format!("正交建集 · {name}"),
+                    Some(sid),
+                    TaskPriority::Normal,
+                    None,
+                    &stamp,
+                )?;
+                db.execute(
+                    "UPDATE tasks SET stage='排队等待执行', progress_done=0,
+                     progress_total=?, progress_unit='因子' WHERE task_id=?",
+                    params![metric_passed_count, task],
+                )?;
+                db.execute(
+                    "INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
+                     VALUES(?,?,?,?)",
+                    params![task, sid, id, study.current_segment_seq],
+                )?;
+            } else {
+                save_items(db, id, ids.into_iter().map(|id| (id, 0)))?;
+            }
             detail(db, &study, id)
         })
     }
@@ -1110,6 +887,16 @@ impl FactorStore {
     pub fn delete_study_factor_set(&self, target: Option<&str>, id: i64) -> Result<bool> {
         self.write_tx(|db| {
             let study = editable(db, target)?;
+            if exists(db, study.id, id)?
+                && matches!(
+                    set_status(db, id)?,
+                    FactorSetStatus::Queued | FactorSetStatus::Running
+                )
+            {
+                return Err(Conflict(format!(
+                    "factor set #{id} build task is active; cancel it first"
+                )));
+            }
             if db.execute(
                 "DELETE FROM study_factor_sets WHERE id=? AND study_id=?",
                 [id, study.id],
@@ -1117,6 +904,148 @@ impl FactorStore {
             {
                 return Err(NotFound(format!("set #{id}")));
             }
+            Ok(true)
+        })
+    }
+}
+
+pub struct FactorSetBuildCandidate {
+    pub factor_id: i64,
+    pub expr_toml: String,
+}
+
+pub struct FactorSetBuildPlan {
+    pub task_id: i64,
+    pub study: StudyRecord,
+    pub set_id: i64,
+    pub segment_seq: i32,
+    pub spec: FactorSetFilterSpec,
+    pub candidates: Vec<FactorSetBuildCandidate>,
+    pub valid_include_ids: Vec<i64>,
+    pub final_rank: HashMap<i64, usize>,
+}
+
+fn build_study(db: &Connection, id: i64, segment: i32) -> Result<StudyRecord> {
+    let study = load_study(db, Some(id))?;
+    if !is_editable_study(&study) || study.current_segment_seq != segment {
+        return Err(StudyBoundaryViolation(
+            "factor set build outside editable study segment".into(),
+        ));
+    }
+    Ok(study)
+}
+
+impl FactorStore {
+    pub fn prepare_factor_set_build(&self, task_id: i64) -> Result<FactorSetBuildPlan> {
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
+        let (sid,set_id,segment_seq,json)=tx.query_row(
+            "SELECT fst.study_id,fst.set_id,fst.segment_seq,s.spec_json FROM study_factor_set_tasks fst
+             JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id WHERE fst.task_id=?",
+            [task_id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?))).optional()?
+            .ok_or_else(||NotFound(format!("factor set task #{task_id}")))?;
+        let study = build_study(&tx, sid, segment_seq)?;
+        let spec: FactorSetFilterSpec = serde_json::from_str(&json)?;
+        validate(&tx, sid, &spec)?;
+        let all = pool(&tx, &study, true, None, None)?;
+        let (_, mut items) = scalar_items(&tx, &spec, &all, None)?;
+        let candidate_ids: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
+        let included: HashSet<_> = spec.include_ids.iter().copied().collect();
+        items.extend(
+            included
+                .difference(&candidate_ids)
+                .filter_map(|id| all.get(id).map(|e| e.item.clone())),
+        );
+        sort(&mut items, spec.priority);
+        let mut valid_include_ids = Vec::new();
+        let mut final_rank = HashMap::with_capacity(items.len());
+        let mut candidates = Vec::with_capacity(candidate_ids.len());
+        let mut stmt = tx.prepare("SELECT expr_toml FROM factors WHERE id=?")?;
+        for (rank, item) in items.into_iter().enumerate() {
+            let factor_id = item.factor_id;
+            final_rank.insert(factor_id, rank);
+            if included.contains(&factor_id) {
+                valid_include_ids.push(factor_id);
+            }
+            if candidate_ids.contains(&factor_id) {
+                candidates.push(FactorSetBuildCandidate {
+                    factor_id,
+                    expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
+                });
+            }
+        }
+        Ok(FactorSetBuildPlan {
+            task_id,
+            study,
+            set_id,
+            segment_seq,
+            spec,
+            candidates,
+            valid_include_ids,
+            final_rank,
+        })
+    }
+
+    pub fn missing_fingerprint_factor_ids(
+        &self,
+        fp_config_hash: &str,
+        factor_ids: &[i64],
+    ) -> Result<HashSet<i64>> {
+        let db = self.initialized_reader()?;
+        let mut missing: HashSet<_> = factor_ids.iter().copied().collect();
+        for chunk in factor_ids.chunks(SQL_BATCH_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut stmt = db.prepare_cached(&format!(
+                "SELECT factor_id FROM factor_fingerprints
+                 WHERE fp_config_hash=?1 AND factor_id IN ({placeholders})"
+            ))?;
+            stmt.raw_bind_parameter(1, fp_config_hash)?;
+            for (idx, id) in chunk.iter().enumerate() {
+                stmt.raw_bind_parameter(idx + 2, id)?;
+            }
+            let mut rows = stmt.raw_query();
+            while let Some(row) = rows.next()? {
+                missing.remove(&row.get::<_, i64>(0)?);
+            }
+        }
+        Ok(missing)
+    }
+
+    pub fn complete_factor_set_build(
+        &self,
+        task_id: i64,
+        study_id: i64,
+        segment_seq: i32,
+        set_id: i64,
+        items: &[(i64, usize)],
+    ) -> Result<bool> {
+        self.write_tx(|db| {
+            let current = db
+                .prepare(
+                    "SELECT 1 FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                 WHERE fst.task_id=?1 AND t.status='running' AND fst.study_id=?2
+                 AND fst.segment_seq=?3 AND fst.set_id=?4
+                 AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?4)",
+                )?
+                .exists(params![task_id, study_id, segment_seq, set_id])?;
+            if !current {
+                return Ok(false);
+            }
+            build_study(db, study_id, segment_seq)?;
+            if items.is_empty() {
+                return Err(InvalidInput(
+                    "factor set must contain at least one factor".into(),
+                ));
+            }
+            db.execute(
+                "DELETE FROM study_factor_set_items WHERE set_id=?",
+                [set_id],
+            )?;
+            save_items(db, set_id, items.iter().copied())?;
+            db.execute(
+                "UPDATE study_factor_sets SET factor_count=?, updated_at=? WHERE id=?",
+                params![items.len(), now(), set_id],
+            )?;
             Ok(true)
         })
     }

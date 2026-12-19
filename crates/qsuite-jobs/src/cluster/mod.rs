@@ -68,6 +68,7 @@ pub(crate) enum WorkloadId {
     BacktestTask(i64),
     CurationRun(i64),
     SeedRun(i64),
+    FactorSetBuild(i64),
     CombineRun(i64),
     SegmentLgbmEval(i64, i32),
 }

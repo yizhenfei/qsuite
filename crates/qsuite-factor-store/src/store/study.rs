@@ -245,6 +245,7 @@ fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
     }
     let factor_draft: bool = db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM study_factors WHERE study_id=?1)
+      AND NOT EXISTS(SELECT 1 FROM study_factor_sets WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM mining_runs WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM study_seed_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND evaluated_count>0)))
       AND NOT EXISTS(SELECT 1 FROM study_combine_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND done_folds>0)))",
@@ -273,16 +274,25 @@ fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
     Ok(true)
 }
 fn item(db: &Connection, id: i64) -> Result<StudyListItem> {
-    let (accepted_expr_count, total_factor_count,evaluated_expr_count) = db.query_row(
-        "SELECT count(*) FILTER(WHERE sf.status='accepted'
-             AND f.kind='expr'),count(*),count(*) FILTER(WHERE sf.status IN ('evaluated','accepted') AND f.kind='expr')
-             FROM study_factors sf
-             JOIN factors f ON f.id=sf.factor_id
+    let study = load_study(db, Some(id))?;
+    let (accepted_expr_count, total_factor_count, evaluated_expr_count) = db.query_row(
+        &format!(
+            "SELECT count(*) FILTER(WHERE sf.status='accepted'
+             AND f.kind='expr'),count(*),count(*) FILTER(WHERE {})
+             FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+             LEFT JOIN factor_curations c ON c.factor_id=f.id
              WHERE sf.study_id=?1",
-        [id],
-        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),    )?;
+            factor_sets::ELIGIBLE
+        ),
+        params![
+            id,
+            study.current_segment().and_then(|v| v.end_date.as_deref()),
+            factor_sets::scope(&study)
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
     Ok(StudyListItem {
-        study: load_study(db, Some(id))?,
+        study,
         accepted_expr_count,
         evaluated_expr_count,
         total_factor_count,
@@ -437,6 +447,20 @@ impl FactorStore {
         }
         if study.status == StudyStatus::Active && study.segment(next).is_some() {
             let n: usize = tx.query_row(
+                "SELECT count(*) FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                WHERE fst.study_id=? AND t.status IN ('queued','running','pausing','paused')",
+                [study.id],
+                |r| r.get(0),
+            )?;
+            if n > 0 {
+                advance_warnings.push(AdvanceWarning {
+                    code: "active_factor_set_builds".into(),
+                    message: format!(
+                        "当前课题仍有 {n} 个运行或排队中的因子集构建任务，确认推进后将自动取消。"
+                    ),
+                });
+            }
+            let n: usize = tx.query_row(
                 "SELECT count(*) FROM study_combine_runs
                  WHERE study_id=? AND status IN ('queued','running')",
                 [study.id],
@@ -486,6 +510,35 @@ impl FactorStore {
         }
         if !saved.is_phase_active(PhaseKind::FactorCombine) {
             lgbm::cancel_runs(tx, id, None)?;
+        }
+        if has_table(tx, "study_factor_set_tasks")? {
+            use qsuite_storage::tasks::{TaskStatus, TaskStore};
+            let mut stmt = tx.prepare(
+                "SELECT t.task_id,t.status,t.state_version
+                 FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                 WHERE fst.study_id=? AND t.status IN ('queued','running','pausing','paused')
+                   AND (? OR fst.segment_seq<>?)",
+            )?;
+            let tasks = stmt
+                .query_map(
+                    params![
+                        id,
+                        !factor_sets::is_editable_study(&saved),
+                        saved.current_segment_seq
+                    ],
+                    |r| Ok((r.get(0)?, r.get::<_, TaskStatus>(1)?, r.get(2)?)),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let stamp = now();
+            for (tid, status, version) in tasks {
+                let next = if matches!(status, TaskStatus::Queued | TaskStatus::Paused) {
+                    TaskStatus::Cancelled
+                } else {
+                    TaskStatus::Cancelling
+                };
+                TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
+                tx.execute("UPDATE tasks SET error_message='课题阶段推进或状态变更，自动取消在途建集' WHERE task_id=?",[tid])?;
+            }
         }
         if has_table(tx, "backtest_tasks")? {
             let stamp = now();

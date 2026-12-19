@@ -17,12 +17,12 @@ use qsuite_factor_store::{
     AdvanceWarning, CreateStudyCombineRunInput, CreateStudyFactorSetInput, CreateStudyInput,
     CurationOverride, CurationRunMode, CurationRunRecord, CurationStats, FactorCurationDetail,
     FactorCurationRecord, FactorFullDetail, FactorKind, FactorPage, FactorSetFilterSpec,
-    FactorSetPreview, FactorSortField, FactorSortOrder, FactorSource, FactorStatus, FactorStore,
-    FactorStoreError, ListFactorsQuery, ListStudiesQuery, MiningMessageRecord,
-    SingleFactorBenchmark, StudyCombineRunDetail, StudyCombineRunRecord, StudyDetail,
-    StudyFactorSetDetail, StudyFactorSetRecord, StudyPage, StudyPhaseBinding, StudyRecord,
-    StudySeedOptions, StudySeedRunRecord, StudySegmentInput, StudyStatus, StudyTemplateRecord,
-    UpdateFactorInput, UpdateStudyFactorSetInput, UpdateStudyInput,
+    FactorSetPreview, FactorSetStatus, FactorSortField, FactorSortOrder, FactorSource,
+    FactorStatus, FactorStore, FactorStoreError, ListFactorsQuery, ListStudiesQuery,
+    MiningMessageRecord, SingleFactorBenchmark, StudyCombineRunDetail, StudyCombineRunRecord,
+    StudyDetail, StudyFactorSetDetail, StudyFactorSetRecord, StudyPage, StudyPhaseBinding,
+    StudyRecord, StudySeedOptions, StudySeedRunRecord, StudySegmentInput, StudyStatus,
+    StudyTemplateRecord, UpdateFactorInput, UpdateStudyFactorSetInput, UpdateStudyInput,
 };
 use qsuite_jobs::{
     AutoscalerSnapshot, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind,
@@ -79,6 +79,14 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route(
             "/studies/{target}/factor-sets/preview",
             post(preview_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/{set_id}/cancel",
+            post(cancel_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/{set_id}/retry",
+            post(retry_factor_set),
         )
         .route(
             "/studies/{target}/factor-sets/{set_id}/accept",
@@ -1888,12 +1896,25 @@ async fn create_factor_set(
     ApiPath(target): ApiPath<String>,
     ApiJson(input): ApiJson<CreateStudyFactorSetInput>,
 ) -> Result<(StatusCode, Json<StudyFactorSetDetail>), ApiError> {
-    let result = blocking(move || {
-        let store = factor_store(&manager);
-        store.create_study_factor_set(Some(&target), &input)
-    })
-    .await?;
-    Ok((StatusCode::CREATED, Json(result)))
+    let result = manager.create_study_factor_set(target, input).await?;
+    let status = if result.set.status == FactorSetStatus::Ready {
+        StatusCode::CREATED
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(result)))
+}
+async fn cancel_factor_set(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudyFactorSetDetail>, ApiError> {
+    Ok(Json(manager.cancel_study_factor_set(target, id).await?))
+}
+async fn retry_factor_set(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudyFactorSetDetail>, ApiError> {
+    Ok(Json(manager.retry_study_factor_set(target, id).await?))
 }
 async fn accept_study_factor_set(
     State(manager): State<JobManager>,
@@ -1930,10 +1951,6 @@ async fn delete_factor_set(
     State(manager): State<JobManager>,
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<Value>, ApiError> {
-    let result = blocking(move || {
-        let store = factor_store(&manager);
-        store.delete_study_factor_set(Some(&target), id)
-    })
-    .await?;
+    let result = manager.delete_study_factor_set(target, id).await?;
     Ok(Json(json!({"id":id,"deleted":result})))
 }

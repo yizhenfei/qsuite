@@ -60,13 +60,19 @@ struct Screen<'a> {
     candidates: &'a [WireCurationRep],
     blobs: &'a [u8],
     candidate_bytes: usize,
+    threshold: f64,
+    fp: FingerprintConfig,
     stop: &'a AtomicBool,
 }
 
 impl RepLibrary {
     pub(super) fn add(&mut self, id: i64, fp: FactorFingerprint) {
-        self.active_ids.insert(id);
         self.unpersisted.insert(id, fp);
+        self.add_persisted(id);
+    }
+
+    pub(super) fn add_persisted(&mut self, id: i64) {
+        self.active_ids.insert(id);
         if !self.shards.is_empty() {
             let idx = shard_index(id, self.shards.len());
             let shard = &mut self.shards[idx];
@@ -112,6 +118,7 @@ impl RepLibrary {
                 .any(|s| !s.added.is_empty() || !s.removed.is_empty())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn screen(
         &mut self,
         store: &FactorStore,
@@ -119,6 +126,8 @@ impl RepLibrary {
         hash: &str,
         candidates: &[WireCurationRep],
         blobs: &[u8],
+        threshold: f64,
+        fp_cfg: FingerprintConfig,
         stop: Option<&AtomicBool>,
     ) -> ScreenResult<Matches> {
         let idle = AtomicBool::new(false);
@@ -146,6 +155,8 @@ impl RepLibrary {
             candidates: &candidates[..count],
             blobs,
             candidate_bytes,
+            threshold,
+            fp: fp_cfg,
             stop,
         };
         for retry in 0..=3 {
@@ -493,8 +504,8 @@ impl<'a> Sender<'a> {
             bucket_key: self.job.key.clone(),
             include_intra_candidates: self.job.idx == 0,
             fp_config_hash: self.screen.hash.into(),
-            threshold: 0.88,
-            fp: FP,
+            threshold: self.screen.threshold,
+            fp: self.screen.fp.clone(),
             base_revision: self.base,
             new_revision,
             added_reps: std::mem::take(&mut self.added),

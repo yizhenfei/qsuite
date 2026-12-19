@@ -57,6 +57,7 @@ const words: Record<string, string> = {
   memory: '等待内存',
   memory_pressure: '内存不足',
   worker: '等待节点',
+  waiting_for_workers: '等待算力节点接入',
   capacity: '等待算力',
   provider: '等待模型服务',
   data_fetch: '等待取数',

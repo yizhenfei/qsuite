@@ -47,6 +47,7 @@ mod tasks;
 pub use TaskManager as JobManager;
 pub use tasks::{ControlSignal, TaskCapabilities, TaskContext, TaskExecutor, TaskOutcome};
 mod curation;
+mod factor_sets;
 mod seed_runs;
 mod wave;
 
@@ -1081,12 +1082,8 @@ impl JobManager {
         if !cancelled.is_empty() {
             self.inner.cancellation.send_replace(());
         }
-        if updated.status != StudyStatus::Active {
-            self.stop_cancelled_combine_tasks(updated.id)
-                .map_err(jobs_err_to_factor_store_err)?;
-            self.stop_cancelled_seed_tasks(updated.id)
-                .map_err(jobs_err_to_factor_store_err)?;
-        }
+        self.signal_cancelled(updated.id)
+            .map_err(jobs_err_to_factor_store_err)?;
         Ok(updated)
     }
 

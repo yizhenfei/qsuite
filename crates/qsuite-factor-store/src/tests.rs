@@ -3084,15 +3084,15 @@ fn factor_set_metrics_clustering_and_operations() {
             p.missing_fingerprint_count,
             p.selected_count
         ),
-        (4, 3, 1, 1, 2)
+        (4, 3, 0, 0, 3)
     );
     assert_eq!(p.items[0].factor_id, a);
-    assert_eq!(p.items[0].folded_count, 1);
-    assert!(!p.items[1].has_fingerprint);
+    assert_eq!(p.items[0].folded_count, 0);
+    assert!(p.items[1].has_fingerprint);
     assert_eq!(p.items[1].positive_year_ratio, Some(0.5));
     let make = |v| s.create_study_factor_set(None, &serde_json::from_value(v).unwrap());
     let first = make(json!({"name":" 组合 #1 ","spec":spec,"factor_ids":[a,c]})).unwrap();
-    assert_eq!(first.items[0].folded_count, 1);
+    assert_eq!(first.items[0].folded_count, 0);
     assert!(matches!(
         make(json!({"name":"组合 #1"})),
         Err(FactorStoreError::Conflict(_))
@@ -3129,7 +3129,7 @@ fn factor_set_metrics_clustering_and_operations() {
     let p = s.preview_study_factor_set(None, &adjusted).unwrap();
     assert_eq!(
         p.items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
-        [c, d]
+        [b, c, d]
     );
     let other = seed_test_study(s, "another", false);
     assert!(matches!(
@@ -3538,7 +3538,7 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
 }
 
 #[test]
-fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel() {
+fn large_pool_scalar_preview_and_cancel() {
     use rusqlite::params;
     use std::sync::atomic::AtomicBool;
     let f = Fixture::new();
@@ -3631,60 +3631,39 @@ fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel
     assert!(base.items_truncated);
     assert_eq!(base.items.len(), 500);
 
-    // 2. Unfiltered 40,219 pool with max_abs_rank_corr=0.6 returns instant guard without hanging.
-    let unfiltered_corr = FactorSetFilterSpec {
+    let spec = FactorSetFilterSpec {
         max_abs_rank_corr: Some(0.6),
         ..Default::default()
     };
-    let guarded = s.preview_study_factor_set(None, &unfiltered_corr).unwrap();
-    assert_eq!(guarded.metric_passed_count, total);
-    assert_eq!(guarded.cluster_limit_exceeded, Some(4_000));
-    assert_eq!(guarded.selected_count, 0);
-    assert!(matches!(
-        s.create_study_factor_set(
-            None,
-            &CreateStudyFactorSetInput {
-                name: "too_wide".into(),
-                description: None,
-                source_kind: FactorSetSourceKind::Derived,
-                source_model_id: None,
-                spec: unfiltered_corr,
-                factor_ids: None,
-            }
+    let start = std::time::Instant::now();
+    let preview = s.preview_study_factor_set(None, &spec).unwrap();
+    eprintln!("40219 scalar preview {:?}", start.elapsed());
+    assert_eq!(preview, base);
+    assert_eq!(
+        (
+            preview.metric_passed_count,
+            preview.corr_folded_count,
+            preview.missing_fingerprint_count
         ),
-        Err(FactorStoreError::InvalidInput(_))
-    ));
-
-    // 3. Top-N cap (`max_candidates`) clusters top-ranked candidates fast and accurately.
-    let capped = FactorSetFilterSpec {
-        max_abs_rank_corr: Some(0.6),
-        max_candidates: Some(3),
-        ..Default::default()
-    };
-    let clustered = s.preview_study_factor_set(None, &capped).unwrap();
-    assert_eq!(clustered.cluster_limit_exceeded, None);
-    assert_eq!(clustered.corr_folded_count, 1);
-    assert_eq!(clustered.selected_count, 2);
-    assert_eq!(clustered.items[0].factor_id, top_a);
-    assert_eq!(clustered.items[0].folded_count, 1);
-    assert_eq!(clustered.items[1].factor_id, top_c);
-
+        (total, 0, 0)
+    );
+    assert_eq!(preview.items[0].factor_id, top_a);
+    assert!(preview.items[0].has_fingerprint);
     let saved = s
         .create_study_factor_set(
             None,
             &CreateStudyFactorSetInput {
-                name: "top_ortho".into(),
+                name: "large".into(),
                 description: None,
                 source_kind: FactorSetSourceKind::Derived,
                 source_model_id: None,
-                spec: capped,
+                spec,
                 factor_ids: None,
             },
         )
         .unwrap();
-    assert_eq!(saved.set.factor_count, 2);
-
-    // 4. Cancellation flag aborts immediately.
+    assert_eq!(saved.set.progress_total, Some(total));
+    assert_eq!(saved.set.status, FactorSetStatus::Queued);
     let cancelled = AtomicBool::new(true);
     assert!(matches!(
         s.preview_study_factor_set_cancellable(None, &Default::default(), Some(&cancelled)),
@@ -3840,4 +3819,122 @@ fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
         .unwrap();
     assert_eq!(raw.compressed_blob, bytes);
     assert_fingerprint_eq(&raw.decode().unwrap().1, &fp);
+}
+
+#[test]
+fn factor_set_pool_respects_curation_without_rewriting_saved_members() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    seed_test_study(s, "pool", true);
+    let db = Connection::open(s.path()).unwrap();
+    let mut ids = Vec::new();
+    for (name, expr) in [
+        ("clone", "open"),
+        ("expired", "high"),
+        ("skip", "low"),
+        ("future", "close"),
+        ("accepted", "high + low"),
+        ("etf", "close + high"),
+        ("forced", "open + low"),
+    ] {
+        let id = create_accepted(s, name, expr).id;
+        s.set_curation_override(name, Some(CurationOverride::ForceKeep))
+            .unwrap();
+        ids.push(id);
+    }
+    let saved = s
+        .create_study_factor_set(
+            None,
+            &serde_json::from_value(serde_json::json!({"name":"before"})).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(saved.set.status, FactorSetStatus::Ready);
+    assert_eq!(saved.set.build_task_id, None);
+    db.execute(
+        "UPDATE study_factors SET status='evaluated' WHERE factor_id<>?",
+        [ids[4]],
+    )
+    .unwrap();
+    for (id, (verdict, manual, scope, end)) in ids.iter().zip([
+        ("dup_near_identical", None, "universal", None),
+        ("empirical_deadwood", None, "stock_only", Some("2025-12-31")),
+        ("keep", Some("force_skip"), "stock_only", None),
+        ("empirical_deadwood", None, "stock_only", Some("2026-01-01")),
+        ("dup_algebraic", Some("force_skip"), "etf_only", None),
+        ("keep", None, "etf_only", None),
+        ("dup_algebraic", Some("force_keep"), "stock_only", None),
+    ]) {
+        let canonical = match verdict {
+            "keep" => Some(*id),
+            "empirical_deadwood" => None,
+            _ => Some(ids[5]),
+        };
+        db.execute("UPDATE factor_curations SET verdict=?,manual_override=?,asset_scope=?,evidence_end_date=?,canonical_factor_id=? WHERE factor_id=?",rusqlite::params![verdict,manual,scope,end,canonical,id]).unwrap();
+    }
+    assert_eq!(s.get_study_detail("pool").unwrap().evaluated_expr_count, 3);
+    let preview = s
+        .preview_study_factor_set(None, &Default::default())
+        .unwrap();
+    assert_eq!(
+        preview
+            .items
+            .iter()
+            .map(|i| i.factor_id)
+            .collect::<Vec<_>>(),
+        [ids[3], ids[4], ids[6]]
+    );
+    assert_eq!(
+        s.get_study_factor_set(None, saved.set.id)
+            .unwrap()
+            .factor_ids,
+        ids
+    );
+}
+
+#[test]
+fn queued_factor_set_blocks_consumers_and_late_commits() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = create_accepted(s, "a", "open").id;
+    create_accepted(s, "b", "close");
+    let make = |v| s.create_study_factor_set(None, &serde_json::from_value(v).unwrap());
+    let queued = make(json!({"name":"queued","spec":{"max_abs_rank_corr":0.7}}))
+        .unwrap()
+        .set;
+    let id = queued.id;
+    let task = queued.build_task_id.unwrap();
+    assert_eq!(queued.status, FactorSetStatus::Queued);
+    assert_eq!(queued.factor_count, 0);
+    assert_eq!(queued.progress_total, Some(2));
+    assert!(matches!(
+        s.accept_study_factor_set(None, id),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        s.delete_study_factor_set(None, id),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        make(json!({"name":"child","spec":{"parent_set_id":id}})),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        make(json!({"name":"child","spec":{"secondary_set_id":id}})),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        s.create_study_combine_run(
+            None,
+            &CreateStudyCombineRunInput {
+                factor_set_id: Some(id),
+                ..Default::default()
+            }
+        ),
+        Err(FactorStoreError::Conflict(_))
+    ));
+    assert!(
+        !s.complete_factor_set_build(task, queued.study_id, 1, id, &[(a, 0)])
+            .unwrap()
+    );
 }

@@ -64,6 +64,7 @@ impl WorkloadId {
             | Self::BackgroundTask(id)
             | Self::BacktestTask(id)
             | Self::SeedRun(id)
+            | Self::FactorSetBuild(id)
             | Self::CombineRun(id) => Some(id),
             Self::CurationRun(_) | Self::SegmentLgbmEval(..) => None,
         }
