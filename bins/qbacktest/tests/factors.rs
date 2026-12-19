@@ -84,12 +84,7 @@ fn market_fixture(layout: &StorageLayout) -> (DataStore, Vec<TradeDate>) {
     (store, dates)
 }
 
-#[test]
-fn archived_and_expression_factors_drive_point_in_time_trades() {
-    let home = tempfile::tempdir().unwrap();
-    let layout = StorageLayout::new(home.path().into(), PathSource::Cli);
-    layout.ensure_dirs().unwrap();
-    let (market, dates) = market_fixture(&layout);
+fn baseline(layout: &StorageLayout) -> FactorStore {
     let factors = FactorStore::open_cli_default(layout.db_path());
     use qsuite_factor_store::{CreateStudyInput, PhaseKind, StudyPhaseBinding, StudySegmentInput};
     factors
@@ -118,6 +113,16 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
             set_default: true,
         })
         .unwrap();
+    factors
+}
+
+#[test]
+fn archived_and_expression_factors_drive_point_in_time_trades() {
+    let home = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(home.path().into(), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let (market, dates) = market_fixture(&layout);
+    let factors = baseline(&layout);
     let records = [
         ("price", "[steps]\noutput = 'close'"),
         ("mom_20d", "[steps]\noutput = 'ts_ret(close, 20)'"),
@@ -267,7 +272,10 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
         }
     }
 
-    let plugin = build_factor_plugin(&home.path().join("plugin"));
+    let plugin = build_factor_plugin(
+        &home.path().join("plugin"),
+        include_str!("fixtures/factor_trader.rs"),
+    );
     let export = home.path().join("report");
     let (code, error) = factor_cli(
         &layout,
@@ -389,6 +397,181 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     );
 }
 
+#[test]
+fn archived_gru_drives_trades_from_prior_observations() {
+    use qsuite_factor_store::{CreateGruFactorInput, FactorStatus};
+    use qsuite_gru::{
+        BuiltinFeatureSet, DevicePreference, GruHyperParams, GruLoss, GruTrainConfig,
+        encode_gru_models_blob, run_gru_train,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(home.path().into(), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let (market, dates) = market_fixture(&layout);
+    let mut eval = EvalConfig::new(dates[72]);
+    eval.end = Some(dates[95]);
+    eval.universe = "000300.SH".parse().unwrap();
+    eval.neutralize = Some(NeutralizeMode::Market);
+    eval.min_list_days = 2;
+    let config = GruTrainConfig {
+        train_window: 12,
+        valid_window: 4,
+        label_horizon: 2,
+        retrain_every: 7,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        seq_len: 2,
+        gru: GruHyperParams {
+            hidden_size: 3,
+            epochs: 1,
+            dropout: 0.0,
+            loss: GruLoss::Mse,
+            device: DevicePreference::Cpu,
+            ..GruHyperParams::default()
+        },
+        ..GruTrainConfig::default()
+    };
+    let mut engine = qsuite_data_engine::DataEngine::new(market.clone());
+    let trained = run_gru_train(&mut engine, &[], &eval, &config).unwrap();
+    let context = engine.resident_view().unwrap();
+    assert!(trained.folds.len() > 1);
+    let bundle = encode_gru_models_blob(&trained.fold_models).unwrap();
+    let sha = qsuite_storage::blobs::put_blob(&layout.blobs_dir(), &bundle).unwrap();
+    let factors = baseline(&layout);
+    let (factor, _) = factors
+        .create_gru_factor(CreateGruFactorInput {
+            name: Some("gru_v1"),
+            description: None,
+            status: FactorStatus::Evaluated,
+            source: FactorSource::Manual,
+            study_id: Some(factors.resolve_study(Some("baseline")).unwrap().id),
+            segment_seq: Some(1),
+            factor_set_id: None,
+            model_blob_sha256: &sha,
+            gru_config: &config,
+            extra_factors: &[],
+            folds: &trained.folds,
+            oos_predicted_cells: trained.oos_predicted_cells,
+            report: &trained.eval,
+            fingerprint: None,
+        })
+        .unwrap();
+    let plugin = build_factor_plugin(
+        &home.path().join("plugin"),
+        r#"
+use qsuite_strategy_sdk::{
+    OrderRequest, OrderType, Side, Strategy, StrategyContext, StrategyMeta, StrategyResult,
+    export_strategy,
+};
+
+#[derive(Default)]
+struct GruTrader;
+
+impl Strategy for GruTrader {
+    fn metadata(&self) -> StrategyMeta {
+        StrategyMeta {
+            name: "gru-trader".into(),
+            version: "1".into(),
+            description: String::new(),
+        }
+    }
+
+    fn on_before_trading(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+        if let Some(top) = ctx.factors("signal").iter().max_by(|a, b| a.value.total_cmp(&b.value)) {
+            ctx.submit_order(&OrderRequest::new(top.symbol, Side::Buy, 100, OrderType::Market))?;
+        }
+        Ok(())
+    }
+}
+
+export_strategy!(GruTrader);
+"#,
+    );
+    let end = dates[93];
+    let export = home.path().join("gru-report");
+    let (code, error) = factor_cli(
+        &layout,
+        &plugin,
+        dates[65],
+        end,
+        &["signal=gru_v1"],
+        &[
+            "--study",
+            "baseline",
+            "--save",
+            "--export-dir",
+            export.to_str().unwrap(),
+            "--cash",
+            "10000000",
+        ],
+    );
+    assert_eq!(code, 0, "{error}");
+    let trades = fs::read_to_string(export.join("trades.csv")).unwrap();
+    let first = trained.fold_models[0].pred_start;
+    assert_eq!(first, dates[71]);
+    let securities = &context.panel().securities;
+    let mut expected = Vec::new();
+    for &date in &dates[72..=93] {
+        let trading_row = dates.binary_search(&date).unwrap();
+        let obs_row = context
+            .obs_dates()
+            .binary_search(&dates[trading_row - 1])
+            .unwrap();
+        let scores =
+            &trained.oos_signals[obs_row * securities.len()..(obs_row + 1) * securities.len()];
+        let mut rows: Vec<_> = securities
+            .iter()
+            .zip(scores)
+            .filter(|(_, value)| value.is_finite())
+            .map(|(security, &value)| FactorView {
+                symbol: Symbol::from_str(&security.security_id.to_string()),
+                value,
+            })
+            .collect();
+        rows.sort_by_key(|row| row.symbol);
+        expected.push((date.to_string(), top_factor(&rows).to_string()));
+    }
+    let actual: Vec<_> = trades
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let fields: Vec<_> = line.split(',').collect();
+            assert_eq!(&fields[3..5], &["Buy", "100"]);
+            (fields[1].to_string(), fields[2].to_string())
+        })
+        .collect();
+    assert_eq!(actual, expected);
+
+    let study = factors.resolve_study(Some("baseline")).unwrap();
+    let (bound, bindings) = qbacktest::resolve_in_study(
+        Some(&study),
+        &[format!("signal={}", factor.id)],
+        &layout,
+        &SqliteConfig::default(),
+        &market,
+        &BacktestConfig::new(dates[65], dates[98]),
+        None,
+    )
+    .unwrap();
+    let saved = qsuite_backtest_store::BacktestStore::open_cli(layout.db_path())
+        .unwrap()
+        .list_runs(None)
+        .unwrap()
+        .remove(0);
+    assert_eq!(saved.study_id, Some(study.id));
+    assert_eq!(saved.segment_seq, Some(study.current_segment_seq));
+    assert_eq!(saved.factor_bindings, bindings);
+    assert_eq!(bindings[0].slot, "signal");
+    assert_eq!(bindings[0].factor_kind, "gru");
+    assert_eq!(bindings[0].factor_id, factor.id);
+    assert_eq!(bound["signal"].first_key_value().unwrap().0, &first);
+    assert!(!bound["signal"][&dates[97]].is_empty());
+    fs::write(layout.blob_path(&sha).unwrap(), b"corrupt").unwrap();
+    let (code, error) = factor_cli(&layout, &plugin, dates[65], end, &["gru_v1"], &[]);
+    assert_eq!(code, 2, "{error}");
+    assert!(error.contains("SHA-256 mismatch"), "{error}");
+}
+
 fn top_factor(factors: &[FactorView]) -> Symbol {
     factors
         .iter()
@@ -397,16 +580,14 @@ fn top_factor(factors: &[FactorView]) -> Symbol {
         .symbol
 }
 
-fn build_factor_plugin(root: &Path) -> PathBuf {
+fn build_factor_plugin(root: &Path, source: &str) -> PathBuf {
     use qsuite_strategy_compiler::{CompileOutcome, StrategyCompiler};
     let compiler = StrategyCompiler::new(
         StorageLayout::new(root.into(), PathSource::Cli),
         env!("CARGO"),
         env!("CARGO_BIN_EXE_qbacktest"),
     );
-    let outcome = compiler
-        .compile(include_str!("fixtures/factor_trader.rs"))
-        .unwrap();
+    let outcome = compiler.compile(source).unwrap();
     let CompileOutcome::Succeeded { source_sha256, .. } = outcome else {
         panic!("{outcome:?}")
     };

@@ -23,7 +23,7 @@ pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};
 pub use manager::{
     CombineRunListFilter, JobManager, LogChunk, ProviderKeyStatus, ServiceStatus, SiteSettings,
-    SiteSettingsValues, UpdateSiteSettingsInput,
+    SiteSettingsValues, StartGruRun, UpdateSiteSettingsInput,
 };
 pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,

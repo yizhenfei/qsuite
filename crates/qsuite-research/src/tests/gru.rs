@@ -1,0 +1,373 @@
+use super::*;
+use crate::gru::{RunConfig, execute};
+use qsuite_factor_types::gru::*;
+use qsuite_storage::blobs::read_blob;
+use qsuite_worker_proto::*;
+use std::sync::atomic::AtomicBool;
+
+fn config() -> RunConfig {
+    let mut eval = EvalConfig::new("2024-01-17".parse().unwrap());
+    eval.universe = UniverseSpec::AllStock;
+    eval.neutralize = Some(NeutralizeMode::Market);
+    let train = GruTrainConfig {
+        train_window: 5,
+        valid_window: 2,
+        label_horizon: 1,
+        retrain_every: 5,
+        seq_len: 2,
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        gru: GruHyperParams {
+            hidden_size: 4,
+            epochs: 1,
+            seeds: vec![42],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    RunConfig {
+        eval,
+        train: Some(train),
+        mine: None,
+        factor_set_id: None,
+        device: DevicePreference::Cpu,
+        extra_factors: vec![],
+        name: Some("gru_test".into()),
+        description: None,
+    }
+}
+
+fn queue(f: &Fixture, cfg: &RunConfig) -> i64 {
+    f.store
+        .create_gru_mining_run(CreateGruMiningRunInput {
+            study_id: Some(f.store.resolve_study(None).unwrap().id),
+            segment_seq: Some(1),
+            trials_total: cfg
+                .mine
+                .as_ref()
+                .map_or(1, |m| m.expand_candidates().unwrap().len()),
+            config_hash: "test",
+            config_toml: &toml::to_string(cfg).unwrap(),
+        })
+        .unwrap()
+        .id
+}
+
+struct Framed<'a> {
+    inner: &'a mut dyn KernelBackend,
+    trained: usize,
+    pass: bool,
+    exact: usize,
+}
+impl KernelBackend for Framed<'_> {
+    fn execute_request(
+        &mut self,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<ComputeResponse, ProtoError> {
+        let frame = MasterToWorker::Request {
+            req_id: 1,
+            manifest_id: None,
+            payload: req,
+        }
+        .encode()?;
+        let MasterToWorker::Request { payload, .. } = MasterToWorker::decode(&frame)? else {
+            unreachable!()
+        };
+        let mut result = self.inner.execute_request(payload, stop)?;
+        if let ComputeResponse::RunGruTrain(out) = &mut result {
+            self.trained += 1;
+            if self.pass {
+                let r = &mut out.report;
+                r.portfolio.avg_pool_count = 40.;
+                r.portfolio.ir = Some(2.);
+                r.portfolio.fitness = Some(2.);
+                r.portfolio.margin_bps = Some(10.);
+                r.portfolio.two_sided_turnover = Some(0.5);
+                r.rank_ic.periods = 300;
+                r.rank_ic.mean = Some(0.2);
+                r.rank_ic.annualized_ir = Some(3.);
+                r.rank_ic.t_stat = Some(3.);
+                r.quantiles.as_mut().unwrap().monotonicity_corr = Some(0.9);
+                r.yearly_breakdown[0].metrics.excess_pnl = 10.;
+            }
+        }
+        if let ComputeResponse::EvalGru(out) = &result
+            && let EvalGruResponse::Exact(rows) = out.as_ref()
+        {
+            self.exact += rows.len();
+        }
+        let frame = WorkerToMaster::Response {
+            req_id: 1,
+            result: Ok(result),
+            telemetry: Default::default(),
+            stats: Default::default(),
+        }
+        .encode()?;
+        let WorkerToMaster::Response {
+            result: Ok(out), ..
+        } = WorkerToMaster::decode(&frame)?
+        else {
+            unreachable!()
+        };
+        Ok(out)
+    }
+}
+
+#[test]
+fn gru_train_archive_replay_and_cancel() {
+    let f = Fixture::new();
+    let blobs = f.dir.join("blobs");
+    let cfg = config();
+    let run_id = queue(&f, &cfg);
+    let stop = AtomicBool::new(false);
+    let mut data = curation_market(&f);
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |kernel| {
+        let mut backend = Framed {
+            inner: kernel,
+            trained: 0,
+            pass: false,
+            exact: 0,
+        };
+        let run = execute(&f.store, run_id, &mut backend, &blobs, &stop).unwrap();
+        assert_eq!(run.status, GruMiningRunStatus::Completed);
+        assert_eq!((run.total_accepted, run.trials_completed), (1, 1));
+        let detail = f.store.get_factor_detail("gru_test").unwrap();
+        assert_eq!(detail.factor.status, FactorStatus::Evaluated);
+        let spec = detail.gru_spec.unwrap();
+        let bytes = read_blob(&blobs, &spec.model_blob_sha256).unwrap();
+        let source = WireBacktestFactorSource::Gru {
+            spec_hash: detail.factor.expr_hash.clone(),
+            train_universe: cfg.eval.universe.clone(),
+            train_benchmark: cfg.eval.resolved_benchmark(),
+            train_min_list_days: cfg.eval.min_list_days,
+            gru_config: spec.gru_config,
+            extra_factors: vec![],
+            model_blob: BlobRef {
+                offset: 0,
+                len: bytes.len() as u32,
+            },
+        };
+        let req = ComputeRequest::EvalGru(EvalGruRequest {
+            eval: cfg.eval.clone(),
+            fp: Default::default(),
+            task: GruEvalTask::Evaluate(Box::new(source)),
+            blobs: bytes,
+        });
+        let ComputeResponse::EvalGru(out) = backend.execute_request(req, &stop).unwrap() else {
+            panic!()
+        };
+        let EvalGruResponse::Evaluated(report) = *out else {
+            panic!()
+        };
+        assert_eq!(report.expr_hash, detail.factor.expr_hash);
+        let duplicate = queue(&f, &cfg);
+        execute(&f.store, duplicate, &mut backend, &blobs, &stop).unwrap();
+        assert_eq!(
+            f.store.list_gru_mining_attempts(duplicate).unwrap()[0].outcome,
+            GruMiningOutcome::HashDup
+        );
+        stop.store(true, Ordering::Release);
+        let cancelled = execute(&f.store, queue(&f, &cfg), &mut backend, &blobs, &stop).unwrap();
+        assert_eq!(cancelled.status, GruMiningRunStatus::Cancelled);
+        assert_eq!(backend.trained, 1);
+    });
+}
+
+fn mine_config() -> RunConfig {
+    let mine = GruMineConfig::deserialize_toml(
+        r#"
+[eval]
+start_date="2020-01-01"
+end_date="2020-01-02"
+universe="000300.SH"
+min_list_days=60
+exec_price="open"
+truncation=0.05
+decay=1
+booksize=10000000.0
+ic_horizon=5
+[walk_forward]
+window_mode="rolling"
+train_window=5
+valid_window=2
+retrain_every=5
+label_mode="cs_rank"
+preprocess="cs_zscore"
+[search]
+strategy="grid"
+max_trials=3
+max_accepted=3
+search_seed=1
+device="cpu"
+feature_sets=["ohlcv_basic"]
+seq_lens=[2]
+hidden_sizes=[4]
+num_layers=[1]
+dropouts=[0.0]
+losses=["ic_loss"]
+label_horizons=[1]
+learning_rates=[0.001]
+epochs=1
+early_stopping_patience=1
+days_per_batch=2
+seeds_groups=[[42],[42],[43]]
+[gate1]
+max_single_year_pnl_share=1.0
+[gate2]
+max_abs_rank_corr=0.0
+"#,
+    )
+    .unwrap();
+    RunConfig {
+        mine: Some(mine),
+        train: None,
+        ..config()
+    }
+}
+
+#[test]
+fn gru_mining_rejects_before_cas_and_deduplicates_in_order() {
+    let f = Fixture::new();
+    let blobs = f.dir.join("blobs");
+    let cfg = mine_config();
+    let stop = AtomicBool::new(false);
+    let mut data = curation_market(&f);
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |kernel| {
+        let mut backend = Framed {
+            inner: kernel,
+            trained: 0,
+            pass: false,
+            exact: 0,
+        };
+        let run = execute(&f.store, queue(&f, &cfg), &mut backend, &blobs, &stop).unwrap();
+        assert_eq!(run.total_accepted, 0);
+        assert_eq!(backend.trained, 2);
+        assert!(!blobs.exists());
+        assert_eq!(
+            f.store.list_gru_mining_attempts(run.id).unwrap()[0].outcome,
+            GruMiningOutcome::Gate1Failed
+        );
+        backend.pass = true;
+        let id = queue(&f, &cfg);
+        f.store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: id,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let run = execute(&f.store, id, &mut backend, &blobs, &stop).unwrap();
+        assert_eq!((run.total_accepted, run.trials_completed), (1, 3));
+        let attempts = f.store.list_gru_mining_attempts(id).unwrap();
+        assert_eq!(
+            attempts.iter().map(|a| a.outcome).collect::<Vec<_>>(),
+            [
+                GruMiningOutcome::Accepted,
+                GruMiningOutcome::HashDup,
+                GruMiningOutcome::Gate2Dup
+            ]
+        );
+        assert_eq!(backend.exact, 1);
+        assert_eq!(f.store.active_model_blob_hashes().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
+    let f = Fixture::empty();
+    let phases = [
+        binding(PhaseKind::FactorMining, 1),
+        binding(PhaseKind::FactorCombine, 1),
+    ];
+    let segments = [StudySegmentInput {
+        name: "train".into(),
+        start_date: "2024-01-17".into(),
+        end_date: None,
+    }];
+    let mut contract = study_input("mixed", &segments, &phases);
+    contract.neutralize = "market";
+    f.store.create_study(contract).unwrap();
+    let mut market = curation_market(&f);
+    let blobs = f.dir.join("blobs");
+    let mut ids = vec![];
+    for (name, expr) in [("a", "open / close"), ("b", "low / close")] {
+        let factor = f
+            .store
+            .create_factor(CreateFactorInput {
+                name: Some(name),
+                source: FactorSource::Manual,
+                ..expr_input(&format!("[steps]\noutput = '{expr}'"))
+            })
+            .unwrap();
+        ids.push(factor.id);
+    }
+    let accept = || {
+        f.store
+            .write_tx(|tx| {
+                tx.execute("UPDATE study_factors SET status='accepted'", [])?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    accept();
+    let mut input = CreateStudyCombineRunInput {
+        input_factor_ids: Some(ids),
+        combine_config: qsuite_combine::CombineConfig {
+            train_window: 4,
+            valid_window: 0,
+            label_horizon: 1,
+            retrain_every: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    input.combine_config.lgbm.num_boost_round = 2;
+    let combine = f.store.create_study_combine_run(None, &input).unwrap();
+    let mut cfg = mine_config();
+    cfg.mine.as_mut().unwrap().search.max_trials = 1;
+    let stop = AtomicBool::new(false);
+    KernelSession::with_local_cache(&mut market, &ComputePool::new(2), |kernel| {
+        let run = f
+            .store
+            .execute_study_combine_run_with_backend(combine.id, kernel, &blobs, None)
+            .unwrap();
+        assert_eq!(run.status, StudyCombineRunStatus::Completed);
+        accept();
+        let mut backend = Framed {
+            inner: kernel,
+            trained: 0,
+            pass: true,
+            exact: 0,
+        };
+        let run = execute(&f.store, queue(&f, &cfg), &mut backend, &blobs, &stop).unwrap();
+        assert_eq!(backend.exact, 3);
+        assert_eq!(run.total_accepted, 0);
+        assert_eq!(
+            f.store.list_gru_mining_attempts(run.id).unwrap()[0].outcome,
+            GruMiningOutcome::Gate2Dup
+        );
+        assert_eq!(f.store.active_model_blob_hashes().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn gru_blob_failure_rolls_back_the_trial() {
+    let f = Fixture::new();
+    let blobs = f.dir.join("blobs");
+    std::fs::write(&blobs, b"not a directory").unwrap();
+    let run_id = queue(&f, &config());
+    let mut data = curation_market(&f);
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(1), |kernel| {
+        assert!(execute(&f.store, run_id, kernel, &blobs, &AtomicBool::new(false)).is_err());
+    });
+    let run = f.store.get_gru_mining_run(run_id).unwrap();
+    assert_eq!(run.status, GruMiningRunStatus::Failed);
+    assert_eq!((run.trials_completed, run.total_accepted), (0, 0));
+    assert!(f.store.list_gru_mining_attempts(run_id).unwrap().is_empty());
+    assert!(
+        f.store
+            .list_factors(&ListFactorsQuery::default())
+            .unwrap()
+            .is_empty()
+    );
+}

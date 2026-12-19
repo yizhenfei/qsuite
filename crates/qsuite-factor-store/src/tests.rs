@@ -1,12 +1,17 @@
 use super::*;
 
-#[test]
-fn v9_to_v10_migration_preserves_study_factors_and_segment_evals_and_supports_seeded_origin() {
+fn populated_v8() -> (Fixture, Connection) {
     let f = Fixture::empty();
-    let mut db = legacy_db(&f, 8);
+    let db = legacy_db(&f, 8);
     db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,status_note,source,created_at,updated_at,canonical_hash) VALUES(7,'expr','formula','h','accepted','keep','llm','old','new','h');
  INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
  VALUES(11,7,'hash','d','s','e',1,'all-stock','000905.SH',30,'market','vwap',0,0,1,1,'{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}','d');").unwrap();
+    (f, db)
+}
+
+#[test]
+fn v9_to_v10_migration_preserves_study_factors_and_segment_evals_and_supports_seeded_origin() {
+    let (_f, mut db) = populated_v8();
     qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..9]).unwrap();
     let verify = |db: &Connection| {
         assert!(db.prepare("SELECT 1 FROM study_factors WHERE study_id=1 AND factor_id=7 AND status='accepted' AND status_note='keep' AND origin='mined' AND added_at='old' AND updated_at='new'").unwrap().exists([]).unwrap());
@@ -3538,6 +3543,151 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
 }
 
 #[test]
+fn populated_v14_preserves_studies_models_and_factor_sequence() {
+    let (_fixture, mut db) = populated_v8();
+    qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..14]).unwrap();
+    db.execute_batch("ALTER TABLE factor_lgbm_specs DROP COLUMN model_artifacts_json;
+UPDATE factors SET source_model='model' WHERE id=7;
+INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES(9,'lgbm','','combo','manual','old','new');
+INSERT INTO factor_parents VALUES(9,7);
+INSERT INTO factor_fingerprints VALUES(4,7,'fp','d','s','e','u','sector',1,1,1,X'02','created');
+INSERT INTO study_factor_sets(id,study_id,name,source_kind,created_at,updated_at) VALUES(5,1,'inputs','manual','old','new');
+INSERT INTO study_factor_set_items(set_id,factor_id) VALUES(5,7);
+INSERT INTO factor_lgbm_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,folds_json,feature_importance_json,oos_predicted_cells,factor_set_id,model_blob_sha256)
+VALUES(9,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','[]','[]',123,5,'lgbm-blob');
+UPDATE sqlite_sequence SET seq=99 WHERE name='factors';").unwrap();
+    assert_eq!(factor_version(&db), 14);
+    assert_eq!(
+        active_blob_hashes_in(&db).unwrap(),
+        ["lgbm-blob".to_string()].into()
+    );
+    migrate_factor_schema(&mut db).unwrap();
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
+    assert_fk(&db);
+    assert!(db.prepare("SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id JOIN studies s ON s.id=sf.study_id
+JOIN factor_evals e ON e.factor_id=f.id JOIN factor_fingerprints fp ON fp.factor_id=f.id
+JOIN study_factor_set_items i ON i.factor_id=f.id JOIN study_factor_sets fs ON fs.id=i.set_id
+JOIN factor_parents p ON p.parent_id=f.id JOIN factor_lgbm_specs l ON l.factor_id=p.child_id AND l.factor_set_id=fs.id
+JOIN factors m ON m.id=l.factor_id
+WHERE f.kind='expr' AND f.source_model='model' AND f.canonical_hash='h' AND sf.status='accepted' AND sf.status_note='keep' AND e.id=11 AND fp.id=4 AND m.kind='lgbm' AND l.model_blob_sha256='lgbm-blob'").unwrap().exists([]).unwrap());
+    db.execute_batch("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru','','gru-hash','gru','old','new');").unwrap();
+    assert_eq!(db.last_insert_rowid(), 100);
+    db.execute_batch("INSERT INTO factor_gru_specs VALUES(100,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','gru-blob','[]',123,5)").unwrap();
+    assert_eq!(
+        active_model_blob_hashes_in(&db).unwrap(),
+        ["gru-blob".to_string(), "lgbm-blob".to_string()].into()
+    );
+    assert_fk(&db);
+}
+
+#[test]
+fn gru_mining_archives_atomically_in_shared_pool() {
+    use qsuite_storage::sqlite::SqlitePool;
+    let f = Fixture::new();
+    let pool = SqlitePool::open_with_init(
+        f.store.path(),
+        &Default::default(),
+        2,
+        migrate_factor_schema,
+    )
+    .unwrap();
+    let store = FactorStore::from_pool(pool.clone());
+    let study = store.resolve_study(None).unwrap();
+    let parent = create_accepted(&store, "parent", "open");
+    let mut eval = report(&parent, "stocks");
+    eval.expr_hash = "gru-hash".into();
+    let run = store
+        .create_gru_mining_run(CreateGruMiningRunInput {
+            study_id: Some(study.id),
+            segment_seq: None,
+            trials_total: 1,
+            config_hash: "config",
+            config_toml: "",
+        })
+        .unwrap();
+    let update = |status| {
+        store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: run.id,
+                status,
+                error_message: None,
+            })
+            .unwrap()
+    };
+    update(GruMiningRunStatus::Running);
+    let sha = "a".repeat(64);
+    let save = |trial_index| {
+        pool.write_tx(|tx| -> Result<_, FactorStoreError> {
+            let (factor, _) = FactorStore::create_gru_factor_in(
+                tx,
+                &store.blobs_dir(),
+                CreateGruFactorInput {
+                    name: Some("net"),
+                    description: None,
+                    status: FactorStatus::Accepted,
+                    source: FactorSource::Gru,
+                    study_id: run.study_id,
+                    segment_seq: run.segment_seq,
+                    model_blob_sha256: &sha,
+                    factor_set_id: None,
+                    gru_config: &Default::default(),
+                    extra_factors: &[GruExtraFactorSnapshot {
+                        id: Some(parent.id),
+                        name: "parent".into(),
+                        expr_hash: parent.expr_hash.clone(),
+                        expr_toml: parent.expr_toml.clone(),
+                        warmup_days: 0,
+                    }],
+                    folds: &[],
+                    oos_predicted_cells: 3,
+                    report: &eval,
+                    fingerprint: Some(&fingerprint("gru-fp")),
+                },
+            )?;
+            FactorStore::record_gru_mining_attempt_in(
+                tx,
+                CreateGruMiningAttemptInput {
+                    run_id: run.id,
+                    trial_index,
+                    factor_id: Some(factor.id),
+                    spec_hash: &eval.expr_hash,
+                    candidate_json: "{}",
+                    outcome: GruMiningOutcome::Accepted,
+                    diagnostic_json: "{}",
+                    elapsed_ms: 42,
+                },
+            )
+        })
+    };
+    assert!(save(1).is_err());
+    assert!(store.get_factor_detail("net").is_err());
+    let attempt = save(0).unwrap();
+    let detail = store.get_factor_detail("net").unwrap();
+    assert_eq!(detail.factor.kind, FactorKind::Gru);
+    assert_eq!(detail.factor.status, FactorStatus::Accepted);
+    assert_eq!(detail.parents.len(), 1);
+    assert_eq!(detail.evals.len(), 1);
+    assert_eq!(detail.gru_spec.unwrap().model_blob_sha256, sha);
+    assert_eq!(store.list_gru_mining_attempts(run.id).unwrap(), [attempt]);
+    let done = update(GruMiningRunStatus::Completed);
+    assert_eq!(store.get_gru_mining_run(run.id).unwrap(), done);
+    assert_eq!((done.total_accepted, done.trials_completed), (1, 1));
+    assert!(done.finished_at.is_some());
+    let mut rows = store
+        .load_raw_fingerprint_rows("gru-fp", &[detail.factor.id])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_fingerprint_eq(
+        &rows.pop().unwrap().decode().unwrap().1,
+        &fingerprint("gru-fp"),
+    );
+    let mut hashes = store.active_fingerprint_blob_hashes().unwrap();
+    assert_eq!(hashes.len(), 1);
+    hashes.insert(sha);
+    assert_eq!(store.active_blob_hashes().unwrap(), hashes);
+}
+
+#[test]
 fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel() {
     use rusqlite::params;
     use std::sync::atomic::AtomicBool;
@@ -3807,7 +3957,7 @@ fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
     let before = size();
     migrate_factor_namespace(&mut db).unwrap();
     assert!(size() < before / 2);
-    assert_eq!(factor_version(&db), 16);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert!(
         db.prepare("SELECT fingerprint_blob FROM factor_fingerprints")
             .is_err()

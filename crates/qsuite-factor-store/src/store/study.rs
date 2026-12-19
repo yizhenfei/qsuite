@@ -484,6 +484,13 @@ impl FactorStore {
         if !saved.can_sync_factors() {
             curation::cancel_study_seeds(tx, id)?;
         }
+        if !saved.is_phase_active(PhaseKind::FactorMining) {
+            tx.execute(
+                "UPDATE gru_mining_runs SET status='cancelled',updated_at=?1,finished_at=?1
+                WHERE study_id=?2 AND status IN ('queued','running')",
+                params![now(), id],
+            )?;
+        }
         if !saved.is_phase_active(PhaseKind::FactorCombine) {
             lgbm::cancel_runs(tx, id, None)?;
         }

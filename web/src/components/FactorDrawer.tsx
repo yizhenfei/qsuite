@@ -4,10 +4,11 @@ import { api } from '../api/client';
 import type {
   CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
   FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorRecord, FactorSource,
-  FactorStatus, LgbmFactorSpec, QuantileSummary, RelatedFactorSummary, UpdateFactor,
+  FactorStatus, GruFactorSpec, LgbmFactorSpec, QuantileSummary, RelatedFactorSummary, UpdateFactor,
 } from '../api/types';
 import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './ui';
 import CombineDiffCard from './CombineDiffCard';
+import { features, losses } from './gru';
 import { preprocessing, targets, windows } from './combine';
 import { useStudyLabels, universeLabel, neutralizeLabel, execPriceLabel } from './studyLabels';
 import type { Notify } from './ui';
@@ -19,7 +20,7 @@ export const factorStatuses = {
   rejected: { label: '已拒绝', tone: 'red' },
 } satisfies Record<FactorStatus, { label: string; tone: string }>;
 
-export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘' };
+export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘', gru: 'GRU 挖掘' };
 
 const curationScopes: Record<CurationAssetScope, string> = {
   universal: '通用量价',
@@ -50,8 +51,8 @@ const countLabel = new Intl.NumberFormat('zh-CN');
 const dateRange = (start: string | null, end: string | null) => start && end ? `${start} – ${end}` : '—';
 
 export function FactorKindPill({ kind }: { kind: FactorKind }) {
-  return <span className={`factor-kind mono ${kind === 'lgbm' ? 'blue' : 'muted'}`}>
-    {kind === 'lgbm' ? 'LGBM' : 'EXPR'}
+  return <span className={`factor-kind mono ${kind === 'gru' ? 'cyan' : kind === 'lgbm' ? 'blue' : 'muted'}`}>
+    {kind.toUpperCase()}
   </span>;
 }
 
@@ -200,11 +201,11 @@ function Overview({ detail, navigate, busy, setOverride }: {
         ['来源', factor.source_model
           ? <>{factorSources[factor.source]}　<span className="mono">{factor.source_model}</span></>
           : factorSources[factor.source]],
-        ['表达式哈希', <span className="mono">{factor.expr_hash || '—'}</span>],
+        [factor.kind === 'gru' ? '配置哈希' : '表达式哈希', <span className="mono">{factor.expr_hash || '—'}</span>],
         ['历史评估数', <span className="mono">{evals.length}</span>],
         ['血缘统计', `${parents.length} 个父因子 / ${children.length} 个子因子`],
       ]} />
-      <section className="surface log-panel">
+      {factor.kind !== 'gru' && <section className="surface log-panel">
         <div className="panel-heading bordered">
           <h3 className="strong">表达式源码</h3>
           <div className="row-buttons">
@@ -217,7 +218,7 @@ function Overview({ detail, navigate, busy, setOverride }: {
           </div>
         </div>
         <pre className="mono">{factor.expr_toml || '—'}</pre>
-      </section>
+      </section>}
       <RelatedFactors title="父因子" items={parents} navigate={navigate} busy={busy} />
       <RelatedFactors title="衍生子因子" items={children} navigate={navigate} busy={busy} />
     </>
@@ -305,6 +306,49 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
       </section>
     </>
   );
+}
+
+function GruModel({ spec }: { spec: GruFactorSpec }) {
+  const c = spec.gru_config;
+  const g = c.gru;
+  const labels = useStudyLabels();
+  return <>
+    <FactGrid items={[
+      ['训练股票池 / 基准', labels.universe(spec.train_universe) + ' / ' + labels.benchmark(spec.train_benchmark)],
+      ['训练区间', dateRange(spec.train_start_date, spec.train_end_date)],
+      ['特征通道', <>{features[c.feature_set]}{spec.factor_set_id && <span>因子集 #{spec.factor_set_id}</span>}
+        {spec.extra_factors.length > 0 && <details><summary>附加公式 {spec.extra_factors.length} 个</summary>
+          {spec.extra_factors.map(f => <div key={f.expr_hash}>{f.name}</div>)}</details>}</>],
+      ['网络结构', <>
+        <span>回看 {c.seq_len} 天，隐藏层宽度 {g.hidden_size}，共 {g.num_layers} 层</span>
+        <span>丢弃率 {g.dropout}，层归一化{g.layer_norm ? '开启' : '关闭'}</span>
+      </>],
+      ['训练参数', <>
+        <span>{losses[g.loss]}，学习率 {g.learning_rate}</span>
+        <span>最多 {g.epochs} 轮，早停耐心 {g.early_stopping_patience} 轮</span>
+        <span>随机种子 {g.seeds.join(', ')}</span>
+      </>],
+      [windows[c.window_mode], <>
+        <span>训练 {c.train_window} 天，验证 {c.valid_window} 天</span>
+        <span>每 {c.retrain_every} 天重训，隔离 {c.embargo_days ?? c.label_horizon + 1} 天</span>
+        <span>预测 {c.label_horizon} 天，{targets[c.label_mode]}，{preprocessing[c.preprocess]}</span>
+      </>],
+      ['模型归档', <><span className="mono" title={spec.model_blob_sha256}>SHA-256 {spec.model_blob_sha256.slice(0, 12)}</span>
+        <span>{spec.folds.length} 折，{spec.folds.reduce((sum, f) => sum + f.seeds.length, 0)} 个种子模型</span></>],
+      ['样本外预测单元格', countLabel.format(spec.oos_predicted_cells)],
+    ]} />
+    <section className="surface factor-card">
+      <h3>分折早停明细</h3>
+      <div className="table-scroll"><table className="data-table">
+        <thead><tr><th>折次</th><th>预测区间</th><th>种子</th><th>最佳轮次 / 训练轮数</th><th>最佳验证损失</th></tr></thead>
+        <tbody>{spec.folds.flatMap(f => f.seeds.map(seed =>
+          <tr className="mono" key={f.fold_index + '-' + seed.seed}>
+            <td>{f.fold_index + 1}</td><td>{dateRange(f.pred_start, f.pred_end)}</td><td>{seed.seed}</td>
+            <td>{seed.best_epoch} / {seed.epochs_run}</td><td>{metric(seed.best_valid_loss)}</td>
+          </tr>))}</tbody>
+      </table></div>
+    </section>
+  </>;
 }
 
 function Combination({ spec, navigate, busy }: { spec: LgbmFactorSpec; navigate: (id: number) => void; busy: boolean }) {
@@ -449,7 +493,7 @@ function MetadataForm({ canEditStatus, factor, busy, error, save, cancel }: {
 
 export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClose, onNavigate, onUpdated,
   initialTab, onDeriveCombine, onOpenImportance }: {
-  initialTab?: 'overview' | 'evals' | 'lgbm';
+  initialTab?: 'overview' | 'evals' | 'lgbm' | 'gru';
   onDeriveCombine?: (detail: FactorFullDetail) => void;
   onOpenImportance?: (factorId: number) => void;
   studyId: number;
@@ -471,7 +515,8 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
   const factor = data?.factor;
   const spec = factor?.kind === 'lgbm' ? data?.lgbm_spec : null;
 
-  const tab = requestedTab === 'lgbm' && !spec ? 'overview' : requestedTab ?? (spec ? 'lgbm' : 'overview');
+  const tab = requestedTab === 'overview' || requestedTab === 'evals' ? requestedTab
+    : data?.gru_spec ? 'gru' : spec ? 'lgbm' : 'overview';
 
   function toggleEditor(open: boolean) {
     setEditing(open);
@@ -569,13 +614,15 @@ export default function FactorDrawer({ studyId, canEditStatus, id, notify, onClo
           {feedback && <div className="job-state green" role="status"><span className="dot" aria-hidden="true" />{feedback}</div>}
           <div className="drawer-toolbar factor-tabs">
             <div className="drawer-tabs" role="group" aria-label="因子详情">
-              <button type="button" aria-pressed={tab === 'overview'} onClick={() => setTab('overview')}>概览与源码</button>
+              <button type="button" aria-pressed={tab === 'overview'} onClick={() => setTab('overview')}>{data.gru_spec ? '概览' : '概览与源码'}</button>
               <button type="button" aria-pressed={tab === 'evals'} onClick={() => setTab('evals')}>评估明细 ({data.evals.length})</button>
+              {data.gru_spec && <button type="button" aria-pressed={tab === 'gru'} onClick={() => setTab('gru')}>GRU 模型</button>}
               {spec && <button type="button" aria-pressed={tab === 'lgbm'} onClick={() => setTab('lgbm')}>因子合成</button>}
             </div>
           </div>
           {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy} setOverride={(v) => void saveOverride(v)} />}
           {tab === 'evals' && <Evaluations items={data.evals} />}
+          {tab === 'gru' && data.gru_spec && <GruModel spec={data.gru_spec} />}
           {tab === 'lgbm' && spec && <Combination spec={spec} navigate={navigate} busy={busy} />}
         </>}
       </div>

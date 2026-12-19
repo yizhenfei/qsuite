@@ -389,14 +389,15 @@ impl JobManager {
                 || Ok(true),
             )?;
         }
-        let blobs = cached.bytes;
+        let mut blobs = cached.bytes;
         let benchmark = Some(parse(&study.benchmark)?);
+        let plugin_len = blobs.len();
+        let mounted_factors = self.mounted_factors(task, &mut blobs)?;
         Ok(RunBacktestRequest {
             plugin_sha256: cached.plugin_sha256,
             plugin_blob: BlobRef {
                 offset: 0,
-                len: blobs
-                    .len()
+                len: plugin_len
                     .try_into()
                     .map_err(|_| JobsError::Invalid("plugin too large".into()))?,
             },
@@ -423,11 +424,15 @@ impl JobManager {
             stamp_duty: setting(&request.stamp_duty, "historical").into(),
             dividend_tax: setting(&request.dividend_tax, "statutory").into(),
             params: request.params.clone(),
-            mounted_factors: self.mounted_factors(task)?,
+            mounted_factors,
         })
     }
 
-    fn mounted_factors(&self, task: &BacktestTaskRecord) -> Result<Vec<WireBacktestFactor>> {
+    fn mounted_factors(
+        &self,
+        task: &BacktestTaskRecord,
+        blobs: &mut Vec<u8>,
+    ) -> Result<Vec<WireBacktestFactor>> {
         let store = self.factor_store();
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for b in &task.request.factor_bindings {
@@ -442,6 +447,38 @@ impl JobManager {
                     FactorKind::Expr => WireBacktestFactorSource::Expr {
                         expr_toml: detail.factor.expr_toml,
                     },
+                    FactorKind::Gru => {
+                        let spec = detail.gru_spec.ok_or_else(|| {
+                            JobsError::Invalid("missing GRU specification".into())
+                        })?;
+                        let bytes = qsuite_storage::blobs::read_blob(
+                            &self.layout().blobs_dir(),
+                            &spec.model_blob_sha256,
+                        )?;
+                        let too_large = |_| JobsError::Invalid("GRU attachment too large".into());
+                        let model_blob = BlobRef {
+                            offset: blobs.len().try_into().map_err(too_large)?,
+                            len: bytes.len().try_into().map_err(too_large)?,
+                        };
+                        blobs.extend_from_slice(&bytes);
+                        WireBacktestFactorSource::Gru {
+                            spec_hash: detail.factor.expr_hash,
+                            train_universe: parse(&spec.train_universe)?,
+                            train_benchmark: parse(&spec.train_benchmark)?,
+                            train_min_list_days: spec.train_min_list_days,
+                            gru_config: spec.gru_config,
+                            extra_factors: spec
+                                .extra_factors
+                                .into_iter()
+                                .map(|f| qsuite_worker_proto::WireCombineInputFactor {
+                                    id: f.id,
+                                    name: f.name,
+                                    expr_toml: f.expr_toml,
+                                })
+                                .collect(),
+                            model_blob,
+                        }
+                    }
                     FactorKind::Lgbm => {
                         let spec = detail.lgbm_spec.ok_or_else(|| {
                             JobsError::Invalid("missing LightGBM specification".into())

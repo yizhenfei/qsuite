@@ -500,7 +500,7 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 
 .factor-filters {
   display: grid;
-  grid-template-columns: minmax(200px, 2fr) repeat(2, minmax(110px, 1fr));
+  grid-template-columns: minmax(200px, 2fr) repeat(3, minmax(110px, 1fr));
   gap: 8px;
   padding: 8px;
 }
@@ -526,6 +526,15 @@ input[type='checkbox'] { width: 13px; height: 13px; flex: none; accent-color: va
 .factor-name .text-button, .factor-name .factor-kind { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .factor-table tbody .factor-row-selected, .factor-table tbody .factor-row-selected:hover { background: rgb(76 148 255 / 8%); }
 .factor-kind { display: inline-block; border-radius: 20px; padding: 1px 7px; background: rgb(255 255 255 / 6%); font-size: 11px; font-weight: 600; }
+.factor-kind.cyan {
+  color: color-mix(in srgb, var(--blue) 48%, var(--green));
+  background: color-mix(in srgb, currentColor 13%, transparent);
+}
+.gru-contract, .gru-choices { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.gru-contract { padding: 10px 12px; font-size: 12px; }
+.gru-choices { margin-top: 6px; }
+.gru-choices label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.dialog-body .gru-choices input[type] { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: var(--blue); }
 .factor-kind.blue { background: rgb(76 148 255 / 14%); }
 
 .drawer:has(.factor-drawer) .dialog-header { padding-block: 10px; align-items: flex-start; }

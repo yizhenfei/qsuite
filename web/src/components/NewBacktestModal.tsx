@@ -2,6 +2,7 @@ import { useCallback, useState } from 'react';
 import { api } from '../api/client';
 import type { BacktestFactorBinding, FactorKind, StrategyBuildSummary, StudyRecord } from '../api/types';
 import { dateLabel, Dialog, Empty, ErrorText, errorMessage, Pagination, useQuery } from './ui';
+import { FactorKindPill } from './FactorDrawer';
 import { usePageSearch } from './usePageSearch';
 
 type Props = { study: StudyRecord; onClose: () => void; onSubmitted: () => void; openLibrary: () => void };
@@ -16,7 +17,7 @@ function Picker({ studyId, choose, openLibrary }: {
     if (studyId) {
       const result = await api.factors({ study_id: studyId, status: accepted ? 'accepted' : undefined, kind, q, limit: 20, offset }, signal);
       return { total: result.total, items: result.items.map(({ factor }) => ({
-        id: factor.id, name: factor.name, kind: factor.kind, label: factor.kind === 'lgbm' ? '组合模型' : '公式因子',
+        id: factor.id, name: factor.name, kind: factor.kind, label: <FactorKindPill kind={factor.kind} />,
         description: factor.description,
       })) };
     }
@@ -33,9 +34,9 @@ function Picker({ studyId, choose, openLibrary }: {
       <div className="filter-list">{['仅已采纳', '全部状态'].map((label, i) =>
         <button type="button" key={label} className={accepted === !i ? 'filter selected' : 'filter'}
           onClick={() => { setAccepted(!i); setPage(0); }}>{label}</button>)}</div>
-      <div className="filter-list">{([undefined, 'expr', 'lgbm'] as const).map((k, i) =>
+      <div className="filter-list">{([undefined, 'expr', 'gru', 'lgbm'] as const).map((k, i) =>
         <button type="button" key={i} className={kind === k ? 'filter selected' : 'filter'}
-          onClick={() => { setKind(k); setPage(0); }}>{['全部类型', '公式因子', '组合模型'][i]}</button>)}</div>
+          onClick={() => { setKind(k); setPage(0); }}>{['全部类型', '公式 EXPR', '神经 GRU', '组合模型'][i]}</button>)}</div>
     </div>}
     <ErrorText message={error} retry={retry} />
     <div className="work-options">{data?.items.map(item =>

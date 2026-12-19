@@ -1,5 +1,6 @@
 mod backtests;
 mod control;
+mod gru;
 mod strategies;
 mod universes;
 
@@ -89,6 +90,15 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
             get(get_factor_set)
                 .put(update_factor_set)
                 .delete(delete_factor_set),
+        )
+        .route(
+            "/studies/{target}/gru-runs",
+            get(gru::list).post(gru::start),
+        )
+        .route("/studies/{target}/gru-runs/{run_id}", get(gru::detail))
+        .route(
+            "/studies/{target}/gru-runs/{run_id}/cancel",
+            post(gru::cancel),
         )
         .route(
             "/studies/{target}/combine-runs",
@@ -1214,6 +1224,7 @@ fn file_size(path: &FsPath, missing: Option<u64>) -> Option<u64> {
 
 #[derive(Serialize)]
 pub struct WorkerView {
+    pub gru_backend: qsuite_factor_types::gru::GruBackendCapability,
     pub session_id: String,
     pub state_version: u64,
     pub worker_id: u64,
@@ -1257,6 +1268,7 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
         active_jobs.sort_unstable();
         Self {
             worker_id: node.worker_id,
+            gru_backend: hello.capabilities.gru_backend,
             session_id: hello.session_id.clone(),
             state_version: node.state_version,
             name: hello.name,

@@ -22,6 +22,7 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
     Ok(size(out)?
         + match out {
             SeedsEvaluated(v) => v.blobs.len(),
+            RunGruTrain(v) => v.blobs.len(),
             CurationInspected(v) => v.blobs.len(),
             FingerprintsComputed(v) | FingerprintsRefreshed(v) => v.blobs.len(),
             CandidatesEvaluated(v) => v.blobs.len(),
@@ -107,7 +108,12 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
-            RunCombine(_) | EvalLgbm(_) | RefreshFingerprints(_) | ExactDedup(_) => Vec::new(),
+            RunGruTrain(_)
+            | EvalGru(_)
+            | RunCombine(_)
+            | EvalLgbm(_)
+            | RefreshFingerprints(_)
+            | ExactDedup(_) => Vec::new(),
             FinalizeRound(_) => {
                 return Err(ProtoError::Invalid("control message in compute queue"));
             }
@@ -115,6 +121,7 @@ impl Input {
         let bytes = size(&payload)?
             + match &payload {
                 RunBacktest(b) => b.blobs.len(),
+                EvalGru(b) => b.blobs.len(),
                 CurateScreen(b) => b.blobs.len(),
                 _ => 0,
             };
@@ -260,6 +267,20 @@ impl Input {
             (CurateScreen(_), CurationScreened(CurateScreenOutput::NeedsFullSync)) => {
                 self.ref_version != Some(0)
             }
+            (ComputeRequest::RunGruTrain(b), ComputeResponse::RunGruTrain(o)) => {
+                let model = o.model_blob.bytes(&o.blobs)?;
+                if let Some(fp) = &o.fingerprint {
+                    fp.data.bytes(&o.blobs)?;
+                }
+                !model.is_empty() && b.fingerprint.is_some() == o.fingerprint.is_some()
+            }
+            (ComputeRequest::EvalGru(b), ComputeResponse::EvalGru(o)) => matches!(
+                (&b.task, o.as_ref()),
+                (GruEvalTask::Prepare, EvalGruResponse::Prepared { .. })
+                    | (GruEvalTask::Evaluate(_), EvalGruResponse::Evaluated(_))
+                    | (GruEvalTask::Screen { .. }, EvalGruResponse::Screened(_))
+                    | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
+            ),
             (RunCombine(_), CombineCompleted(o)) => {
                 o.fold_models
                     .windows(2)

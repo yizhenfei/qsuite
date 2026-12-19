@@ -37,7 +37,9 @@ use tokio::{
 const FETCH_TIMEOUT_SECS: u64 = 30;
 
 mod combine_runs;
+mod gru;
 pub use combine_runs::CombineRunListFilter;
+pub use gru::StartGruRun;
 mod background;
 mod backtests;
 mod control;
@@ -75,6 +77,7 @@ struct Inner {
     compile_lock: tokio::sync::Mutex<()>,
     pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
     combine_changed: Notify,
+    gru_changed: Notify,
     seed_shutdown: watch::Sender<bool>,
     direct_runner: Arc<tokio::sync::Mutex<()>>,
     direct_drain: Arc<std::sync::atomic::AtomicBool>,
@@ -454,6 +457,7 @@ impl JobManager {
                 compile_lock: Default::default(),
                 pending_segment_evals: Default::default(),
                 combine_changed: Notify::new(),
+                gru_changed: Notify::new(),
                 seed_shutdown: watch::channel(false).0,
                 direct_runner: Default::default(),
                 direct_drain: Default::default(),
@@ -1234,6 +1238,9 @@ impl JobManager {
         let observer = self.clone();
         let stop = self.inner.seed_shutdown.subscribe();
         services.spawn(async move { observer.monitor(stop).await });
+        let manager = self.clone();
+        let stop = self.inner.seed_shutdown.subscribe();
+        services.spawn(async move { manager.gru_loop(stop).await });
         if self.inner.cfg.autoscaler.aliyun.is_some() {
             let manager = self.clone();
             let stop = self.inner.seed_shutdown.subscribe();
