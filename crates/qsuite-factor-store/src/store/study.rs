@@ -233,18 +233,44 @@ fn write_segments(
     Ok(())
 }
 
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?
+        .exists([name])?)
+}
+
 fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
     if s.current_segment_seq != 1 || s.status != StudyStatus::Active {
         return Ok(false);
     }
-    Ok(db.query_row(
+    let factor_draft: bool = db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM study_factors WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM mining_runs WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM study_seed_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND evaluated_count>0)))
       AND NOT EXISTS(SELECT 1 FROM study_combine_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND done_folds>0)))",
         [s.id],
         |r| r.get(0),
-    )?)
+    )?;
+    if !factor_draft {
+        return Ok(false);
+    }
+    if has_table(db, "backtest_runs")?
+        && db
+            .prepare_cached("SELECT 1 FROM backtest_runs WHERE study_id=?1 LIMIT 1")?
+            .exists([s.id])?
+    {
+        return Ok(false);
+    }
+    if has_table(db, "backtest_tasks")?
+        && db
+            .prepare_cached(
+                "SELECT 1 FROM backtest_tasks WHERE study_id=?1 AND status IN ('queued','running') LIMIT 1",
+            )?
+            .exists([s.id])?
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 fn item(db: &Connection, id: i64) -> Result<StudyListItem> {
     let (accepted_expr_count, total_factor_count,evaluated_expr_count) = db.query_row(
@@ -461,12 +487,7 @@ impl FactorStore {
         if !saved.is_phase_active(PhaseKind::FactorCombine) {
             lgbm::cancel_runs(tx, id, None)?;
         }
-        if tx
-            .prepare_cached(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='backtest_tasks'",
-            )?
-            .exists([])?
-        {
+        if has_table(tx, "backtest_tasks")? {
             let stamp = now();
             let reason = "课题阶段推进或状态变更，自动取消在途回测";
             if saved.status != StudyStatus::Active {

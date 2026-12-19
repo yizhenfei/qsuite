@@ -3673,3 +3673,78 @@ fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel
         Err(FactorStoreError::Interrupted(_))
     ));
 }
+
+#[test]
+fn study_with_saved_backtest_run_exits_draft_and_locks_contract() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let created = seed_test_study(s, "qa_untouched", true);
+    assert!(s.get_study_detail("qa_untouched").unwrap().is_draft);
+
+    // Simulate backtest namespace tables present in shared qsuite.db.
+    {
+        let db = Connection::open(f.dir.join("factors.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE backtest_runs (
+                id INTEGER PRIMARY KEY,
+                study_id INTEGER REFERENCES studies(id),
+                segment_seq INTEGER
+             );
+             CREATE TABLE backtest_tasks (
+                task_id INTEGER PRIMARY KEY,
+                study_id INTEGER REFERENCES studies(id),
+                segment_seq INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                finished_at TEXT,
+                updated_at TEXT,
+                error_message TEXT
+             );",
+        )
+        .unwrap();
+        // Unrelated study or empty table keeps qa_untouched in draft.
+        assert!(s.get_study_detail("qa_untouched").unwrap().is_draft);
+
+        // Saving a backtest run under the study immediately exits draft mode.
+        db.execute(
+            "INSERT INTO backtest_runs (id, study_id, segment_seq) VALUES (1, ?1, 1)",
+            [created.id],
+        )
+        .unwrap();
+    }
+
+    assert!(!s.get_study_detail("qa_untouched").unwrap().is_draft);
+    for bad in [
+        UpdateStudyInput {
+            universe: Some("000016.SH"),
+            ..Default::default()
+        },
+        UpdateStudyInput {
+            benchmark: Some("000016.SH"),
+            ..Default::default()
+        },
+        UpdateStudyInput {
+            exec_price: Some("vwap"),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            s.update_study("qa_untouched", bad),
+            Err(FactorStoreError::StudyBoundaryViolation(_))
+        ));
+    }
+
+    // Metadata updates (name & description) remain allowed after contract lock.
+    let updated = s
+        .update_study(
+            "qa_untouched",
+            UpdateStudyInput {
+                name: Some("qa_locked"),
+                description: Some("locked by backtest run"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.name, "qa_locked");
+    assert_eq!(updated.benchmark, "000300.SH");
+    assert_eq!(updated.exec_price, "open");
+}
