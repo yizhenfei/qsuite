@@ -1330,6 +1330,10 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
         let telemetry = node.telemetry;
         let mut active_jobs: Vec<_> = node.active_jobs.into_iter().collect();
         active_jobs.sort_unstable();
+        let effective_threads = match telemetry.effective_threads {
+            0 => hello.compute_threads,
+            n => n.min(hello.compute_threads),
+        };
         Self {
             worker_id: node.worker_id,
             gru_backend: hello.capabilities.gru_backend,
@@ -1358,18 +1362,12 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
             cas_disk_used_mb: telemetry.cas_disk_used_mb,
             cas_disk_limit_mb: hello.cas_disk_limit_mb,
             warm_scopes_count: telemetry.warm_scopes.len(),
-            effective_threads: telemetry.effective_threads,
+            effective_threads,
             busy_threads: telemetry.busy_threads,
-            utilization: control::ratio(
-                telemetry.busy_threads as f64,
-                telemetry.effective_threads as u64,
-            ),
+            utilization: control::ratio(telemetry.busy_threads as f64, effective_threads as u64),
             remaining_core_secs: telemetry.remaining_core_secs,
             inflight_chunks: telemetry.inflight_chunks,
-            reserve_secs: control::ratio(
-                telemetry.remaining_core_secs,
-                telemetry.effective_threads as u64,
-            ),
+            reserve_secs: control::ratio(telemetry.remaining_core_secs, effective_threads as u64),
             memory_used_mb: telemetry.memory_used_mb,
             memory_limit_mb: telemetry.memory_safe_limit_mb,
             memory_reserved_mb: telemetry.memory_reserved_mb,
@@ -1392,15 +1390,35 @@ async fn list_workers(
     });
     let nodes: Vec<_> = workers.into_iter().map(WorkerView::from).collect();
     if q.get("summary").is_some_and(|s| s == "true") {
-        let threads = nodes
+        let connected_threads = nodes
             .iter()
             .map(|n| n.effective_threads as u64)
             .sum::<u64>();
+        let effective_threads = nodes
+            .iter()
+            .filter(|n| n.state == "active")
+            .map(|n| n.effective_threads as u64)
+            .sum::<u64>();
         let busy = nodes.iter().map(|n| n.busy_threads).sum::<usize>();
-        let remaining = manager.scheduler_demand().scalable_core_secs();
-        return Json(
-            json!({"node_count":nodes.len(),"nodes":nodes,"effective_threads":threads,"utilization":control::ratio(busy as f64,threads),"remaining_core_secs":remaining,"eta_secs":control::ratio(remaining,threads)}),
-        );
+        let demand = manager.scheduler_demand();
+        let remaining = demand.scalable_core_secs();
+        let eta_secs = if effective_threads > 0 {
+            control::ratio(remaining, effective_threads)
+        } else if demand.unassigned > 0.0 || demand.forecast_core_secs > 0.0 {
+            None
+        } else {
+            control::ratio(remaining, busy as u64)
+        };
+        return Json(json!({
+            "node_count": nodes.len(),
+            "nodes": nodes,
+            "connected_threads": connected_threads,
+            "effective_threads": effective_threads,
+            "available_threads": demand.available_threads,
+            "utilization": control::ratio(busy as f64, connected_threads),
+            "remaining_core_secs": remaining,
+            "eta_secs": eta_secs,
+        }));
     }
     Json(json!(nodes))
 }

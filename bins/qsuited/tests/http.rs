@@ -3477,3 +3477,174 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     assert_eq!(detail["gru_spec"]["oos_predicted_cells"], 123);
     assert!(detail["gru_spec"]["gru_config"].is_object());
 }
+
+#[tokio::test]
+async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_reason() {
+    let server = mining::Server::new(0).await;
+    let layout = config::resolve(Some(server.path.clone())).unwrap();
+    let store = FactorStore::open_cli_default(layout.db_path());
+    mining::seed_study(&store, "default");
+    mining::seed_study(&store, "target_study");
+    store
+        .create_factor(CreateFactorInput {
+            name: Some("seed_close"),
+            description: None,
+            expr_toml: "[steps]\noutput = 'close'",
+            parents: &[],
+            source: qsuite_factor_store::FactorSource::Manual,
+            source_model: None,
+        })
+        .unwrap();
+
+    let mut cfg = JobsConfig::new(layout);
+    cfg.max_concurrent_jobs = 0;
+    cfg.qworker_bin = server.dir.path().join("missing-local-worker");
+    cfg.worker_server = Some(config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        ..Default::default()
+    });
+    let manager = JobManager::new(cfg).unwrap();
+    let router = build_router(manager.clone(), server.dir.path().join("web"));
+    let (shutdown, rx) = watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(rx).await }
+    });
+    let addr = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(addr) = manager.cluster_status().worker_server_addr {
+                break addr;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let worker_cfg = server.dir.path().join("sole_remote.toml");
+    qsuite_storage::fs::atomic_write_str(
+        &worker_cfg,
+        &format!(
+            "[node]\nmaster='{addr}'\nname='sole'\nauth_token='secret'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=1\n",
+            server.dir.path().join("cache").display()
+        ),
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(worker::binary())
+        .arg("--config")
+        .arg(worker_cfg)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let initial = timeout(Duration::from_secs(8), async {
+        loop {
+            let s = get(&router, "/api/workers?summary=true").await;
+            if s["node_count"] == 1 {
+                break s;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(initial["connected_threads"], 1);
+    assert_eq!(initial["effective_threads"], 1);
+    let wid = initial["nodes"][0]["worker_id"].as_u64().unwrap();
+    let sid = initial["nodes"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ver = initial["nodes"][0]["state_version"].as_u64().unwrap();
+
+    let drained = api(
+        &router,
+        Method::POST,
+        &format!("/api/workers/{wid}/drain"),
+        Some(json!({
+            "session_id": sid,
+            "expected_state_version": ver,
+            "op_id": "drain-sole-1",
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(drained["state"], "Draining");
+
+    let seed = api(
+        &router,
+        Method::POST,
+        "/api/studies/target_study/seed",
+        Some(json!({"auto_curate": true})),
+        StatusCode::OK,
+    )
+    .await;
+    let task_id = seed["id"].as_i64().unwrap();
+
+    let (task_waiting, summary_draining) = timeout(Duration::from_secs(8), async {
+        loop {
+            let t = get(&router, &format!("/api/tasks/{task_id}")).await;
+            let s = get(&router, "/api/workers?summary=true").await;
+            if t["status"] == "running"
+                && t["wait_reason"] == "worker"
+                && s["remaining_core_secs"].as_f64().unwrap_or(0.0) > 0.0
+            {
+                break (t, s);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(task_waiting["wait_started_at"].is_string());
+    assert_eq!(summary_draining["node_count"], 1);
+    assert_eq!(summary_draining["connected_threads"], 1);
+    assert_eq!(summary_draining["effective_threads"], 0);
+    assert_eq!(summary_draining["available_threads"], 0);
+    assert_eq!(summary_draining["eta_secs"], Value::Null);
+
+    let events_while_waiting = get(&router, &format!("/api/tasks/{task_id}/events")).await;
+    assert!(
+        events_while_waiting["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event_kind"] == "wait" && e["wait_reason"] == "worker"),
+        "{events_while_waiting}"
+    );
+
+    let ver2 = summary_draining["nodes"][0]["state_version"]
+        .as_u64()
+        .unwrap();
+    let resumed = api(
+        &router,
+        Method::POST,
+        &format!("/api/workers/{wid}/resume"),
+        Some(json!({
+            "session_id": sid,
+            "expected_state_version": ver2,
+            "op_id": "resume-sole-1",
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(resumed["state"], "Active");
+
+    let finished = timeout(Duration::from_secs(10), async {
+        loop {
+            let t = get(&router, &format!("/api/tasks/{task_id}")).await;
+            if t["status"] == "completed" {
+                break t;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(finished["wait_reason"], Value::Null);
+    assert_eq!(finished["wait_started_at"], Value::Null);
+
+    child.kill().await.unwrap();
+    shutdown.send_replace(true);
+    scheduler.await.unwrap().unwrap();
+}

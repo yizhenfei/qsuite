@@ -34,6 +34,7 @@ interface Node extends Omit<WorkerNode, 'state' | 'kind'> {
 interface Summary {
   node_count: number;
   nodes: Node[];
+  connected_threads?: number;
   effective_threads: number;
   utilization: number | null;
   remaining_core_secs: number;
@@ -174,7 +175,7 @@ export function Cluster({ id, open }: { id?: string; open: (id?: string) => void
           <Stats
             values={{
               节点数: s.node_count,
-              有效线程: s.effective_threads,
+              '可接单 / 已连接线程': s.effective_threads + ' / ' + (s.connected_threads ?? s.effective_threads),
               利用率: percent(s.utilization),
               剩余核秒: number(s.remaining_core_secs),
               预计消化时间: duration(s.eta_secs),
