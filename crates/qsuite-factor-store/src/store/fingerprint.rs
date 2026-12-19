@@ -215,35 +215,116 @@ impl FactorStore {
 }
 
 pub(super) fn read_fingerprint(row: &rusqlite::Row<'_>) -> Result<FactorFingerprint> {
-    let sample_days: usize = row.get("sample_days")?;
-    let security_count: usize = row.get("security_count")?;
-    let expected = sample_days.checked_mul(security_count).ok_or_else(|| {
-        FactorStoreError::Storage("stored fingerprint dimensions overflow".into())
-    })?;
-    let blob = row
-        .get_ref("fingerprint_blob")?
-        .as_blob()
-        .map_err(|err| FactorStoreError::Storage(err.to_string()))?;
-    let mut bytes = Vec::with_capacity(expected.min(1024 * 1024));
-    ZlibDecoder::new(blob)
-        .take((expected as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() != expected {
-        return Err(FactorStoreError::Storage(format!(
-            "stored fingerprint has {} bytes, expected {expected}",
-            bytes.len()
-        )));
+    Ok(RawFingerprintRow::read(row)?.decode()?.1)
+}
+
+#[derive(Debug)]
+pub struct RawFingerprintRow {
+    pub factor_id: i64,
+    pub fp_config_hash: String,
+    pub data_latest_date: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub universe: String,
+    pub neutralize: String,
+    pub sample_days: usize,
+    pub security_count: usize,
+    pub coverage_ratio: f64,
+    pub compressed_blob: Vec<u8>,
+}
+
+impl RawFingerprintRow {
+    fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
+        Ok(Self {
+            factor_id: row.get("factor_id")?,
+            fp_config_hash: row.get("fp_config_hash")?,
+            data_latest_date: row.get("data_latest_date")?,
+            start_date: row.get("start_date")?,
+            end_date: row.get("end_date")?,
+            universe: row.get("universe")?,
+            neutralize: row.get("neutralize")?,
+            sample_days: row.get("sample_days")?,
+            security_count: row.get("security_count")?,
+            coverage_ratio: row.get("coverage_ratio")?,
+            compressed_blob: row.get("fingerprint_blob")?,
+        })
     }
-    Ok(FactorFingerprint {
-        fp_config_hash: row.get("fp_config_hash")?,
-        data_latest_date: parse_stored(row.get("data_latest_date")?)?,
-        start_date: parse_stored(row.get("start_date")?)?,
-        end_date: parse_stored(row.get("end_date")?)?,
-        universe: row.get("universe")?,
-        neutralize: parse_stored(row.get("neutralize")?)?,
-        sample_days,
-        security_count,
-        coverage_ratio: row.get("coverage_ratio")?,
-        data: bytes.into_iter().map(|b| b as i8).collect(),
-    })
+    pub fn decode(self) -> Result<(i64, FactorFingerprint)> {
+        let Self {
+            factor_id,
+            fp_config_hash,
+            data_latest_date,
+            start_date,
+            end_date,
+            universe,
+            neutralize,
+            sample_days,
+            security_count,
+            coverage_ratio,
+            compressed_blob,
+        } = self;
+        let expected = sample_days.checked_mul(security_count).ok_or_else(|| {
+            FactorStoreError::Storage("stored fingerprint dimensions overflow".into())
+        })?;
+        let mut bytes = Vec::with_capacity(expected.min(1024 * 1024));
+        ZlibDecoder::new(compressed_blob.as_slice())
+            .take((expected as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() != expected {
+            return Err(FactorStoreError::Storage(format!(
+                "stored fingerprint has {} bytes, expected {expected}",
+                bytes.len()
+            )));
+        }
+        Ok((
+            factor_id,
+            FactorFingerprint {
+                fp_config_hash,
+                data_latest_date: parse_stored(data_latest_date)?,
+                start_date: parse_stored(start_date)?,
+                end_date: parse_stored(end_date)?,
+                universe,
+                neutralize: parse_stored(neutralize)?,
+                sample_days,
+                security_count,
+                coverage_ratio,
+                data: bytes.into_iter().map(|b| b as i8).collect(),
+            },
+        ))
+    }
+}
+
+impl FactorStore {
+    pub fn load_raw_fingerprint_rows(
+        &self,
+        fp_config_hash: &str,
+        factor_ids: &[i64],
+    ) -> Result<Vec<RawFingerprintRow>> {
+        if factor_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let tx = conn.transaction()?;
+        let mut output = Vec::new();
+        for ids in factor_ids.chunks(500) {
+            let params = vec!["?"; ids.len()].join(",");
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT factor_id, fp_config_hash, data_latest_date, start_date, end_date,
+                        universe, neutralize, sample_days, security_count, coverage_ratio, fingerprint_blob
+                 FROM factor_fingerprints WHERE fp_config_hash=?1 AND factor_id IN ({params})
+                 ORDER BY factor_id ASC"
+            ))?;
+            stmt.raw_bind_parameter(1, fp_config_hash)?;
+            for (index, id) in ids.iter().enumerate() {
+                stmt.raw_bind_parameter(index + 2, id)?;
+            }
+            let mut rows = stmt.raw_query();
+            while let Some(row) = rows.next()? {
+                output.push(RawFingerprintRow::read(row)?);
+            }
+        }
+        Ok(output)
+    }
 }

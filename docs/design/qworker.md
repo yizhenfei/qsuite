@@ -116,11 +116,12 @@ flowchart LR
 除因子挖掘外，所有涉及多年全市场行情面板（`DataView`）的后台批处理任务同样遵循「**控制面管 SQLite 检查点事务、计算面跑无状态行情求值**」的统一范式，经 `KernelBackend` 接入 `WorkerCluster`：
 
 1. **后台因子库治理（`BackgroundTaskKind::FactorCuration`）**：
-   - `qsuited` 扫描待治理表达式、执行静态公式编译与代数/秩等价哈希折叠、查询 `factor_evals` 历史评估短路命中，并维护 `Representatives` 确定性优先级聚类与每批 SQLite 检查点（`background_tasks` / `factor_curation_runs`）；
-   - 锚定窗初始化（`PrepareCuration`，含缺失行业数据时的 `NeutralizeMode::None` 自动降级）与每批健康度及采样指纹探查（`CurateInspect`）按固定 `warmup_days` 跨在线 `qworker` 加权拆批扇出，回传结果与单机治理 `100%` 一致。
-2. **课题种子筛选（`StudySeedRun`）**：
-   - `qsuited` 驱动 `study_seed_runs` 状态机与分块检查点（`study_seed_run_items`）：样本内求值阶段先通过 `PrepareSeedEval` 解析评估配置哈希，在主节点本地直接复用 `factor_evals` 命中记录，仅将缓存未命中或需翻转重评（`flip_only`）的候选打包为 `EvalSeeds` 扇出至 `qworker`；
-   - 正交去重阶段复用 `ComputeFingerprints`、`RefreshFingerprints`、`ExactDedup` 与 `FinalizeRound` 完成粗筛与精确截面秩相关复核，最终在 `qsuited` 单事务内写入课题种子。
+   - **控制面零指纹常驻与批量证据预取（Design Rationale：消除控制面内存峰值与单核解压阻塞）**：`qsuited` 启动治理时仅经 `UNIQUE(factor_id, fp_config_hash)` 覆盖索引扫描 `keep` 代表轻量元数据（几万代表仅占数十 MiB，零 `fingerprint_blob` I/O 与零 Zlib 解压），每批历史评估证据通过单条 `IN (...)` 批量查询预取，确保控制面进程常驻内存恒定平滑；
+   - **双缓冲 `CurateInspect` 流水线与动态批次缩放**：批大小随集群在线活跃线程数 `parallel_threads()` 自适应缩放（`256..=1024`）；在主线程对当前批执行相关性筛选与 SQLite 原子检查点提交的同时，通过 `KernelBackend::fork()` 在后台预取下一批无状态 `CurateInspect`（跨在线节点加权拆批扇出），并在回放聚类前复核前一批新晋升的高优先级静态同构代表，在保持每条记录 `100%` 逐字段确定性等价的前提下消除批间切换断档；
+   - **跨机一致性分片筛选与内存有界流式回退（`CurateScreen`）**：代表指纹库按 `factor_id mod total_shards` 经定向节点路由（`execute_on_worker`）均匀分片至所有活跃 `qworker` 并行筛选（通过 `bucket_key` 隔离桶命名空间，仅 `shard 0` 开启 `include_intra_candidates` 计算同批候选互筛，控制面归并排序后与单机逐位一致）；修订号由各分片有序活跃代表 ID 集的 `SHA-256` 摘要确定性派生，使连续增量治理在缓存未淘汰时实现 `0` 字节历史指纹重传；冷同步时由主线程顺序分块读取压缩态 Blob 并经有界双缓冲通道交由各分片线程并行 Zlib 解压与推送；当单节点分片预估体积超出节点 `memory_limit_mb` 的 `45%` 安全预算（或捕获 `InsufficientMemory`）时，自动倍增逻辑子分片轮转流式筛选，从根源上突破单机物理内存上限；节点扩缩容或 Spot 断连时自动重探测拓扑并自愈重分片。
+2. **课题全局因子增量同步（`StudySeedRun`）与统一积压预测 / 核时记账**：
+   - `qsuited` 驱动 `study_seed_runs` 状态机与固定 `128` 条粒度的原子检查点：先经 `PrepareSeedEval` 解析评估与指纹配置哈希，本地复用已命中的 `factor_evals` / `factor_fingerprints`，仅将缺失项打包为 `EvalSeeds` 跨集群扇出单遍求值落库；
+   - `FactorCuration` 与 `StudySeedRun` 在运行期实时向调度器申报剩余未派发工作量的 `SupplyForecast`（退出时 RAII 自动归零），使 `CloudAutoscaler` 准确感知全量积压按需横向扩容；所有经 `WorkerCluster` 执行的子批次（含同步帧与失败重试尝试）均通过 `BatchAccounting` 守卫在单次 `write_tx` 内原子累加回写 `task_stats.total_core_secs`。
 3. **课题因子合成与推进后组合评测（`StudyCombineRun` / `EvalLgbm`）**：
    - `qsuited` 从 SQLite 读取课题样本段契约与入模公式因子的 `expr_toml` 快照，按 FIFO 单并发串行经 `WorkerCluster` 向 `qworker` 下发无状态 `RunCombine` 请求（主节点全程零 `DataEngine` 行情加载）；
    - `qworker` 利用本地 CAS 行情缓存分波次多核并行求值入模特征与截面预处理（与单线程逐位一致）；特征矩阵仅压缩存储可投资有效样本，超过内存阈值（`512 MiB`）时自动按列顺序落盘至匿名临时文件，每折训练按窗口切片读取并在建完 LightGBM `Dataset` 后立即释放 `train_x`/`valid_x` 缓冲，确保数百因子规模下内存峰值可控；训练期间通过 `WorkerToMaster::Progress` 帧流式回传总折数与逐折进度，完成后将 `CombineReport` 与各折模型文本一次性回传 `qsuited` 落盘写库；

@@ -795,6 +795,65 @@ async fn background_zero_slots_drain_while_waiting() {
 }
 
 #[tokio::test]
+async fn two_workers_run_curation_with_forecast_and_core_accounting() {
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let manager = &cluster.manager;
+    let store = FactorStore::open_cli_default(manager.layout().db_path());
+    add_expressions(&store, 64);
+    let (_a, _b) = tokio::join!(cluster.remote("curate-a", 2), cluster.remote("curate-b", 2));
+    let id = manager
+        .submit_background_task(curation_input())
+        .await
+        .unwrap()
+        .id;
+    let mut active = std::collections::HashSet::new();
+    let mut forecast = false;
+    let completed = timeout(Duration::from_secs(30), async {
+        loop {
+            let demand = manager.scheduler_demand();
+            forecast |= demand.forecast_core_secs > 0.0
+                && demand.forecast_parallelism > 0
+                && demand
+                    .work
+                    .iter()
+                    .any(|w| w.task_id == Some(id) && w.kind == ComputeKind::CurateInspect);
+            for worker in manager.cluster_status().workers {
+                if worker.active_batches > 0 {
+                    active.insert(worker.hello.name);
+                }
+            }
+            let task = manager.get_background_task(id).await.unwrap();
+            assert_ne!(task.status, BgStatus::Failed, "{task:?}");
+            if task.status == BgStatus::Completed {
+                break task;
+            }
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed.progress_done, 64);
+    assert_eq!(
+        active,
+        ["curate-a".to_string(), "curate-b".to_string()].into()
+    );
+    assert!(forecast);
+    assert_eq!(manager.scheduler_demand().forecast_parallelism, 0);
+    let seconds: f64 = manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT total_core_secs FROM task_stats WHERE task_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(seconds > 0.0);
+    cluster.finish().await;
+}
+
+#[tokio::test]
 async fn distributed_background_curation_wait_pause_drain_and_resume() {
     const TOTAL: usize = 64;
     let server = Server::new(0).await;
@@ -979,8 +1038,15 @@ async fn seed_batches_are_independent_of_thread_capacity() {
     struct ResizingBackend {
         kernel: ComputeKernel,
         sizes: Vec<usize>,
+        forecast: Vec<usize>,
     }
     impl KernelBackend for ResizingBackend {
+        fn report_supply(&mut self, kind: ComputeKind, units: usize, parallel: usize) {
+            assert_eq!(kind, ComputeKind::EvalSeeds);
+            assert_eq!(units, parallel);
+            self.forecast.push(units);
+        }
+
         fn parallel_threads(&self) -> usize {
             match self.sizes.len() {
                 0 => self.kernel.parallel_threads(),
@@ -1017,11 +1083,13 @@ async fn seed_batches_are_independent_of_thread_capacity() {
     let mut backend = ResizingBackend {
         kernel: seed_kernel(&server),
         sizes: Vec::new(),
+        forecast: Vec::new(),
     };
     store
         .execute_study_seed_run_with_backend(run.id, &mut backend, None)
         .unwrap();
     assert_eq!(backend.sizes, [128, 128, 69]);
+    assert_eq!(backend.forecast, [325, 197, 69, 0]);
 }
 
 #[tokio::test]

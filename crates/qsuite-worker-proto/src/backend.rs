@@ -1,9 +1,37 @@
 use crate::*;
 use std::sync::atomic::AtomicBool;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenShardNode {
+    pub worker_id: u64,
+    pub memory_limit_mb: u64,
+}
+
 pub trait KernelBackend {
     fn parallel_threads(&self) -> usize {
         1
+    }
+
+    fn report_supply(&mut self, _kind: ComputeKind, _units: usize, _max_parallelism: usize) {}
+
+    fn fork(&self) -> Option<Box<dyn KernelBackend + Send>> {
+        None
+    }
+
+    fn screen_nodes(&mut self, _stop: &AtomicBool) -> Result<Vec<ScreenShardNode>, ProtoError> {
+        Ok(vec![ScreenShardNode {
+            worker_id: 0,
+            memory_limit_mb: u64::MAX,
+        }])
+    }
+
+    fn execute_on_worker(
+        &mut self,
+        _worker_id: u64,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<ComputeResponse, ProtoError> {
+        self.execute_request(req, stop)
     }
 
     fn execute_request_with_progress(

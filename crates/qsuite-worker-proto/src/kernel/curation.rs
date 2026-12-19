@@ -366,6 +366,8 @@ impl KernelSession<'_> {
     ) -> Result<CurateScreenOutput> {
         use CurateScreenOutput::*;
         let CurateScreenBatch {
+            bucket_key,
+            include_intra_candidates,
             fp_config_hash,
             threshold,
             fp,
@@ -376,13 +378,14 @@ impl KernelSession<'_> {
             candidates,
             blobs,
         } = r;
+        let cache_key = bucket_key.unwrap_or_else(|| fp_config_hash.clone());
         if base_revision != 0
             && self
                 .curation
                 .0
                 .lock()
                 .unwrap()
-                .get(&fp_config_hash)
+                .get(&cache_key)
                 .map(|b| b.revision)
                 != Some(base_revision)
         {
@@ -390,7 +393,7 @@ impl KernelSession<'_> {
         }
         let added = added_reps.len();
         let jobs = added_reps.into_iter().chain(candidates).collect();
-        let hash = fp_config_hash.clone();
+        let hash = fp_config_hash;
         let (prepared, _) =
             self.pool
                 .evaluate_cancellable(jobs, stop, move |rep, stop| -> Result<_> {
@@ -408,7 +411,7 @@ impl KernelSession<'_> {
         let candidates = prepared.split_off(added);
         let existing = {
             let mut cache = self.curation.0.lock().unwrap();
-            let bucket = cache.entry(fp_config_hash).or_default();
+            let bucket = cache.entry(cache_key).or_default();
             if base_revision == 0 {
                 *bucket = RepBucket::default();
             } else if bucket.revision != base_revision {
@@ -442,21 +445,31 @@ impl KernelSession<'_> {
             .map(|(id, rep)| (positions.get(&id).copied().unwrap_or(usize::MAX), (id, rep)))
             .collect::<Vec<_>>();
         let n = candidates.len() as u64;
+        let intra_pairs = if include_intra_candidates {
+            n * n.saturating_sub(1) / 2
+        } else {
+            0
+        };
         let comparisons = existing
             .iter()
             .map(|(position, _)| (*position).min(candidates.len()) as u64)
             .sum::<u64>()
-            + n * n.saturating_sub(1) / 2;
+            + intra_pairs;
         let (rows, _) = self.pool.evaluate_cancellable(
             (0..candidates.len()).collect(),
             stop,
             move |idx, stop| -> Result<_> {
                 check_stop(stop)?;
                 let (_, cand) = &candidates[idx];
+                let intra = if include_intra_candidates {
+                    &candidates[..idx]
+                } else {
+                    &[]
+                };
                 let reps = existing
                     .iter()
                     .filter_map(|(position, rep)| (*position > idx).then_some(rep))
-                    .chain(&candidates[..idx])
+                    .chain(intra)
                     .map(|(i, p)| (*i, p.as_ref()));
                 let mut hits = screen_prepared(cand.raw(), reps, threshold, &fp)?;
                 hits.sort_by(|a, b| {
@@ -481,33 +494,165 @@ impl KernelSession<'_> {
     }
 }
 
-#[test]
-fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
-    let kernel = ComputeKernel::new(
+#[cfg(test)]
+fn screen_kernel() -> ComputeKernel {
+    ComputeKernel::new(
         Arc::new(SharedDataEngine::new(qsuite_store::DataStore::new(
             "unused",
         ))),
         Arc::new(ComputePool::new(4)),
         Arc::new(DedupPanelCache::new(1024)),
-    );
+    )
+}
+
+#[cfg(test)]
+fn screen_batch(
+    base_revision: u64,
+    new_revision: u64,
+    added: &[i64],
+    removed: &[i64],
+    candidates: &[i64],
+) -> CurateScreenBatch {
+    let mut blobs = Vec::new();
+    let mut wire = |&factor_id: &i64| WireCurationRep {
+        factor_id,
+        fingerprint: WireFingerprint::attach(test_fingerprint(factor_id), &mut blobs).unwrap(),
+    };
+    CurateScreenBatch {
+        bucket_key: None,
+        include_intra_candidates: true,
+        fp_config_hash: "test".into(),
+        threshold: 0.88,
+        fp: CURATION_FP,
+        base_revision,
+        new_revision,
+        added_reps: added.iter().map(&mut wire).collect(),
+        removed_rep_ids: removed.to_vec(),
+        candidates: candidates.iter().map(&mut wire).collect(),
+        blobs,
+    }
+}
+
+#[cfg(test)]
+fn test_fingerprint(id: i64) -> FactorFingerprint {
+    let d = date("2024-01-01");
+    FactorFingerprint {
+        fp_config_hash: "test".into(),
+        data_latest_date: d,
+        start_date: d,
+        end_date: d,
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::None,
+        sample_days: 1,
+        security_count: 4,
+        coverage_ratio: 1.0,
+        data: if id == 9 {
+            vec![1, 3, -3, -1]
+        } else {
+            vec![1, 4, -4, -1]
+        },
+    }
+}
+
+#[test]
+fn screen_buckets_isolate_revisions_and_representatives() {
+    use CurateScreenOutput::*;
+    let kernel = screen_kernel();
+    let run = |key: &str, mut batch: CurateScreenBatch| {
+        batch.bucket_key = Some(key.into());
+        let ComputeResponse::CurationScreened(out) = kernel
+            .execute(ComputeRequest::CurateScreen(batch), &AtomicBool::new(false))
+            .unwrap()
+        else {
+            panic!()
+        };
+        out
+    };
+    run("a", screen_batch(0, 1, &[3], &[], &[]));
+    assert!(matches!(
+        run("b", screen_batch(1, 2, &[], &[], &[])),
+        NeedsFullSync
+    ));
+    run("b", screen_batch(0, 1, &[4], &[], &[]));
+    for (key, rep) in [("a", 3), ("b", 4)] {
+        let Screened {
+            matches,
+            comparisons: 1,
+        } = run(key, screen_batch(1, 2, &[], &[], &[1]))
+        else {
+            panic!()
+        };
+        assert_eq!(matches[0].iter().map(|m| m.id).collect::<Vec<_>>(), [rep]);
+    }
+}
+
+#[test]
+fn memory_pressure_evicts_idle_screen_buckets() {
+    let kernel = screen_kernel();
+    let stop = AtomicBool::new(false);
+    kernel
+        .execute(
+            ComputeRequest::CurateScreen(screen_batch(0, 1, &[3], &[], &[])),
+            &stop,
+        )
+        .unwrap();
+    assert_eq!(kernel.curation.usage().1, 1);
+    let guard = kernel.memory_guard(&WorkerHello {
+        worker_id: "test".into(),
+        session_id: "test".into(),
+        name: "test".into(),
+        kind: WorkerKind::Local,
+        memory_limit_mb: 1,
+        capabilities: WorkerCapabilities::new(false),
+        build_id: QSUITE_BUILD_ID.into(),
+        protocol_version: PROTOCOL_VERSION,
+        pid: 1,
+        cpu_cores: 4,
+        compute_threads: 4,
+        total_memory_mb: 1024,
+        field_cache_limit_mb: 0,
+        dedup_cache_limit_mb: 0,
+        cas_disk_limit_mb: 0,
+    });
+    assert!(kernel.report(&guard).memory_pressure);
+    assert_eq!(kernel.curation.usage(), (0, 0));
+    assert!(matches!(
+        kernel.execute(
+            ComputeRequest::CurateScreen(screen_batch(1, 2, &[], &[], &[1])),
+            &stop
+        ),
+        Ok(ComputeResponse::CurationScreened(
+            CurateScreenOutput::NeedsFullSync
+        ))
+    ));
+}
+
+#[test]
+fn screen_intra_candidate_flag_controls_estimate_comparisons_and_matches() {
+    let kernel = screen_kernel();
+    for (include, expected, hits) in [(false, 2, vec![3]), (true, 3, vec![1, 3])] {
+        let mut batch = screen_batch(0, 1, &[3], &[], &[1, 2]);
+        batch.include_intra_candidates = include;
+        let req = ComputeRequest::CurateScreen(batch);
+        assert_eq!(req.estimated_units(), expected);
+        let ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
+            comparisons,
+            matches,
+        }) = kernel.execute(req, &AtomicBool::new(false)).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(comparisons, expected as u64);
+        assert_eq!(matches[1].iter().map(|m| m.id).collect::<Vec<_>>(), hits);
+    }
+}
+
+#[test]
+fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
+    let kernel = screen_kernel();
     let stop = AtomicBool::new(false);
     let run = |base_revision, new_revision, added: &[i64], removed: &[i64], candidates: &[i64]| {
-        let mut blobs = Vec::new();
-        let mut wire = |&factor_id: &i64| WireCurationRep {
-            factor_id,
-            fingerprint: WireFingerprint::attach(test_fingerprint(factor_id), &mut blobs).unwrap(),
-        };
-        let req = CurateScreenBatch {
-            fp_config_hash: "test".into(),
-            threshold: 0.88,
-            fp: CURATION_FP,
-            base_revision,
-            new_revision,
-            added_reps: added.iter().map(&mut wire).collect(),
-            removed_rep_ids: removed.to_vec(),
-            candidates: candidates.iter().map(&mut wire).collect(),
-            blobs,
-        };
+        let req = screen_batch(base_revision, new_revision, added, removed, candidates);
         let msg = MasterToWorker::Request {
             req_id: 1,
             manifest_id: None,
@@ -523,25 +668,6 @@ fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
         };
         out
     };
-    fn test_fingerprint(id: i64) -> FactorFingerprint {
-        let d = date("2024-01-01");
-        FactorFingerprint {
-            fp_config_hash: "test".into(),
-            data_latest_date: d,
-            start_date: d,
-            end_date: d,
-            universe: "all-stock".into(),
-            neutralize: NeutralizeMode::None,
-            sample_days: 1,
-            security_count: 4,
-            coverage_ratio: 1.0,
-            data: if id == 9 {
-                vec![1, 3, -3, -1]
-            } else {
-                vec![1, 4, -4, -1]
-            },
-        }
-    }
     use CurateScreenOutput::*;
     assert!(matches!(run(2, 3, &[], &[], &[1]), NeedsFullSync));
     let Screened { matches, .. } = run(0, 4, &[9, 7, 3], &[], &[7, 2, 1]) else {

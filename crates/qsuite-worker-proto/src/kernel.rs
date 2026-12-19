@@ -139,6 +139,7 @@ impl ComputeKernel {
             .set_resident_target(self.panel_cache.max_bytes() / divisor);
         if t.memory_pressure {
             self.panel_cache.evict_idle();
+            self.curation.evict_idle();
         }
         t
     }
@@ -275,9 +276,13 @@ impl ComputeKernel {
                 request,
                 ComputeRequest::RunCombine(_) | ComputeRequest::EvalLgbm(_)
             );
+        let is_curate_inspect = matches!(request, ComputeRequest::CurateInspect(_));
         let result = session.execute_with_progress(request, stop, on_progress);
-        if release {
-            data.release_idle_data(self.memory.snapshot().pressure > 0);
+        if release || is_curate_inspect {
+            let pressure = self.memory.snapshot().pressure > 0;
+            if release || pressure {
+                data.release_idle_data(pressure);
+            }
         }
         result
     }

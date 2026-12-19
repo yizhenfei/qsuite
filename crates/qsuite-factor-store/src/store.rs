@@ -14,6 +14,7 @@ pub mod curation;
 mod eval;
 mod factor_sets;
 mod fingerprint;
+pub use fingerprint::RawFingerprintRow;
 mod lgbm;
 pub(crate) mod mining;
 
