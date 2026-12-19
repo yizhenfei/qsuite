@@ -1215,3 +1215,102 @@ fn check_succeeds_on_active_wal_database_without_temp_snapshot() {
     );
     assert!(!root.path().join("missing-temp-dir").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn init_dev_home_clones_blobs_and_rejects_missing_referenced_artifacts() {
+    let legacy = Legacy::new();
+    success(legacy.migrate(&legacy.target, false));
+    let dummy_lgbm = legacy.root.path().join("lib_lightgbm.dylib");
+    fs::write(&dummy_lgbm, b"stub").unwrap();
+    let source_cfg = legacy.root.path().join("prod_source.toml");
+    fs::write(
+        &source_cfg,
+        format!(
+            "[paths]\nhome_dir = {}\n\n[lightgbm]\nlibrary_path = {}\n",
+            json!(legacy.target),
+            json!(dummy_lgbm),
+        ),
+    )
+    .unwrap();
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("scripts/init-dev-home.sh");
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_qsuited")).parent().unwrap();
+
+    for (name, extra) in [("ws_ro", &[][..]), ("ws_rw", &["--writable-market"][..])] {
+        let ws = legacy.root.path().join(name);
+        fs::create_dir_all(&ws).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&ws)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out = Command::new(&script)
+            .arg("--source-config")
+            .arg(&source_cfg)
+            .args(extra)
+            .current_dir(&ws)
+            .env("QSUITE_BIN_DIR", bin_dir)
+            .env_remove("QSUITE_CONFIG")
+            .output()
+            .unwrap();
+        success(out);
+
+        let dev_cfg = ws.join("qsuited.toml");
+        let cfg_text = fs::read_to_string(&dev_cfg).unwrap();
+        assert!(
+            cfg_text.contains("[lightgbm]") && cfg_text.contains("lib_lightgbm.dylib"),
+            "{cfg_text}"
+        );
+        let check_out = success(
+            cli(&ws)
+                .args(["storage", "check", "--config"])
+                .arg(&dev_cfg)
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            check_out.contains("Model blobs: ok (1 verified)"),
+            "{check_out}"
+        );
+        assert!(
+            check_out.contains("Fingerprint blobs: ok (1 verified)"),
+            "{check_out}"
+        );
+        assert!(
+            check_out.contains("Database integrity and foreign keys: ok"),
+            "{check_out}"
+        );
+    }
+
+    fs::remove_dir_all(legacy.target.join("blobs")).unwrap();
+    let broken_ws = legacy.root.path().join("ws_broken");
+    fs::create_dir_all(&broken_ws).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&broken_ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let broken_out = Command::new(&script)
+        .arg("--source-config")
+        .arg(&source_cfg)
+        .current_dir(&broken_ws)
+        .env("QSUITE_BIN_DIR", bin_dir)
+        .env_remove("QSUITE_CONFIG")
+        .output()
+        .unwrap();
+    fails(broken_out, "sandbox is missing");
+    assert!(!broken_ws.join("qsuited.toml").exists());
+    assert!(!broken_ws.join(".dev-home").exists());
+}

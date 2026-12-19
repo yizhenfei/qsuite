@@ -5,6 +5,7 @@ for python in python3 python3.15 python3.14 python3.13 python3.12 python3.11; do
     if "$python" -c 'import tomllib' >/dev/null 2>&1; then
         exec "$python" - "$@" <<'PY'
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -60,7 +62,7 @@ def production_layout(args):
         )
         if source is None:
             if args.empty_market and args.empty_db:
-                return None, None, None, ()
+                return None, None, None, (), None
             raise ValueError(f"no production config in {config_dir}; use --source-config")
     source = source.absolute()
     if not source.is_file():
@@ -79,13 +81,20 @@ def production_layout(args):
 
     home = resolve_path("home_dir")
     market = resolve_path("market_dir", home / "market")
+    lightgbm_lib = None
+    lightgbm = config.get("lightgbm")
+    if isinstance(lightgbm, dict) and lightgbm.get("library_path") is not None:
+        raw_lib = lightgbm["library_path"]
+        if not isinstance(raw_lib, str) or not raw_lib or "\0" in raw_lib:
+            raise ValueError(f"{source} requires a valid [lightgbm].library_path")
+        lightgbm_lib = (source.parent / raw_lib).resolve()
     protected = (
         source.resolve(), home, market,
         resolve_path("log_dir", home / "logs"),
         resolve_path("cache_dir", home / "cache"),
         resolve_path("backup_dir", home / "backups"),
     )
-    return source, home, market, protected
+    return source, home, market, protected, lightgbm_lib
 
 
 def at_or_below(path, parent):
@@ -146,24 +155,73 @@ def copy_market(source, target, with_raw):
 
 
 def copy_blobs(prod_home, target_blobs):
-    source = (prod_home / "blobs").resolve(strict=True)
+    copy_directory_tree(prod_home / "blobs", target_blobs, target_blobs.parent, "blob")
+
+
+def copy_directory_tree(source_dir, target_dir, sandbox_root, label):
+    source = source_dir.resolve(strict=True)
     optimized = ["--reflink=auto"] if sys.platform == "linux" else ["-c"]
-    if subprocess.run(["cp", "-a", *optimized, source, target_blobs], stderr=subprocess.PIPE).returncode:
-        remove_copy(target_blobs)
-        subprocess.run(["cp", "-a", source, target_blobs], check=True)
-    enable_directory_access(target_blobs)
-    for directory, children, files in os.walk(target_blobs):
+    if subprocess.run(["cp", "-a", *optimized, source, target_dir], stderr=subprocess.PIPE).returncode:
+        remove_copy(target_dir)
+        subprocess.run(["cp", "-a", source, target_dir], check=True)
+    enable_directory_access(target_dir)
+    for directory, children, files in os.walk(target_dir):
         for name in children + files:
             entry = Path(directory) / name
-            if entry.is_symlink() and not entry.resolve().is_relative_to(target_blobs.parent):
-                raise ValueError(f"blob symlink would point outside the sandbox: {entry}")
+            if entry.is_symlink() and not entry.resolve().is_relative_to(sandbox_root):
+                raise ValueError(f"{label} symlink would point outside the sandbox: {entry}")
+
+
+def verify_referenced_artifacts(db_path, target):
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    blobs_root = target / "blobs"
+    missing = []
+    with sqlite3.connect(uri, uri=True) as conn:
+        def has_column(table, column):
+            rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+            return any(row[1] == column for row in rows)
+
+        for table, column, kind in (
+            ("factor_lgbm_specs", "model_blob_sha256", "model"),
+            ("factor_gru_specs", "model_blob_sha256", "model"),
+            ("factor_fingerprints", "blob_sha256", "fingerprint"),
+        ):
+            if not has_column(table, column):
+                continue
+            for (sha,) in conn.execute(
+                f"SELECT DISTINCT {column} FROM {table} WHERE {column} != ''"
+            ):
+                if not isinstance(sha, str) or len(sha) != 64:
+                    missing.append(f"{kind}:{sha}")
+                    continue
+                blob = blobs_root / sha[:2] / sha
+                if not blob.is_file() or hashlib.sha256(blob.read_bytes()).hexdigest() != sha:
+                    missing.append(f"{kind}:{sha}")
+
+        if has_column("factor_lgbm_specs", "model_artifacts_json"):
+            for (raw,) in conn.execute(
+                "SELECT model_artifacts_json FROM factor_lgbm_specs WHERE model_artifacts_json != ''"
+            ):
+                for item in json.loads(raw):
+                    rel = item.get("rel_path") if isinstance(item, dict) else None
+                    if not isinstance(rel, str) or not (target / rel).is_file():
+                        missing.append(f"artifact:{rel}")
+
+    if missing:
+        preview = ", ".join(missing[:3])
+        raise ValueError(
+            f"sandbox is missing {len(missing)} database-referenced artifact(s) ({preview})"
+        )
 
 
 def backup_database(source, dest):
-    qsuited = shutil.which("qsuited")
+    qsuited = None
+    if os.environ.get("QSUITE_BIN_DIR"):
+        qsuited = shutil.which(str((Path(os.environ["QSUITE_BIN_DIR"]) / "qsuited").absolute()))
     if qsuited is None:
-        bin_dir = Path(os.environ.get("QSUITE_BIN_DIR") or Path.home() / ".local/bin")
-        qsuited = shutil.which(str((bin_dir / "qsuited").absolute()))
+        qsuited = shutil.which("qsuited")
+    if qsuited is None:
+        qsuited = shutil.which(str((Path.home() / ".local/bin/qsuited").absolute()))
     if qsuited is None:
         raise ValueError("qsuited is required for database backup; install it or use --empty-db")
     subprocess.run([qsuited, "storage", "backup", "--config", source, "--dest", dest],
@@ -184,7 +242,7 @@ def initialize(args):
     if os.path.lexists(output_config):
         raise ValueError(f"config already exists: {output_config}")
 
-    source, prod_home, prod_market, protected = production_layout(args)
+    source, prod_home, prod_market, protected, lightgbm_lib = production_layout(args)
     target = (args.dir or root / ".dev-home").resolve()
     for path in protected:
         if at_or_below(target, path) or at_or_below(path, target):
@@ -202,6 +260,8 @@ def initialize(args):
         f"market_dir = {toml_string(market)}\n"
         f"market_read_only = {str(read_only).lower()}\n"
     )
+    if lightgbm_lib is not None:
+        content += f"\n[lightgbm]\nlibrary_path = {toml_string(lightgbm_lib)}\n"
 
     os.umask(0o077)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -216,6 +276,7 @@ def initialize(args):
     reserved = False
     db_created = False
     blobs_created = False
+    artifacts_created = False
     market_created = False
     published = False
     try:
@@ -236,6 +297,10 @@ def initialize(args):
             if prod_home is not None and (prod_home / "blobs").is_dir():
                 blobs_created = True
                 copy_blobs(prod_home, target / "blobs")
+            if prod_home is not None and (prod_home / "artifacts").is_dir():
+                artifacts_created = True
+                copy_directory_tree(prod_home / "artifacts", target / "artifacts", target, "artifact")
+            verify_referenced_artifacts(db / "qsuite.db", target)
 
         with tempfile.TemporaryDirectory(prefix=".qsuite-config.", dir=root) as stage:
             config = Path(stage) / "qsuited.toml"
@@ -245,6 +310,8 @@ def initialize(args):
             published = True
     finally:
         if not published:
+            if artifacts_created:
+                remove_copy(target / "artifacts")
             if blobs_created:
                 remove_copy(target / "blobs")
             if market_created:
