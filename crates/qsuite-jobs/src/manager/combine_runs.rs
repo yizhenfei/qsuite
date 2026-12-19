@@ -44,19 +44,83 @@ impl JobManager {
             return Ok(())
         }
         let after_run = self.factor_store().latest_study_combine_run_id()?;
-        self.inner
-            .pending_segment_evals
-            .lock()
-            .unwrap()
-            .push_back(SegmentEval {
+        let mut queue = self.inner.pending_segment_evals.lock().unwrap();
+        if !queue
+            .iter()
+            .any(|item| item.study_id == study_id && item.segment_seq == segment_seq)
+        {
+            queue.push_back(SegmentEval {
                 study_id,
                 segment_seq,
                 after_run,
                 ready_at: Instant::now(),
                 failures: 0,
             });
+        }
+        drop(queue);
         self.wake_tasks();
         Ok(())
+    }
+
+    pub(super) fn purge_study_segment_evals(&self, study_id: i64) {
+        self.inner
+            .pending_segment_evals
+            .lock()
+            .unwrap()
+            .retain(|item| item.study_id != study_id);
+    }
+
+    pub(super) fn recover_pending_lgbm_evals(&self) -> Result<bool> {
+        let pending: Vec<(i64, i32, i64)> = self
+            .db_pool()
+            .read()
+            .prepare(
+                "SELECT DISTINCT s.id, seg.seq,
+                        coalesce((SELECT max(r.task_id) FROM study_combine_runs r WHERE r.study_id = s.id), 0)
+                 FROM studies s
+                 JOIN study_segments seg ON seg.study_id = s.id AND seg.seq <= s.current_segment_seq
+                 JOIN study_factors sf ON sf.study_id = s.id AND sf.status = 'accepted'
+                 JOIN factors f ON f.id = sf.factor_id AND f.kind = 'lgbm'
+                 WHERE s.status = 'active'
+                   AND seg.seq > coalesce(
+                       (SELECT min(sse0.segment_seq) FROM study_segment_evals sse0
+                        WHERE sse0.study_id = s.id AND sse0.factor_id = f.id),
+                       (SELECT min(sp.segment_seq) FROM study_phases sp
+                        WHERE sp.study_id = s.id AND sp.phase_kind = 'factor_combine'),
+                       1
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM study_segment_evals sse
+                       WHERE sse.study_id = s.id
+                         AND sse.factor_id = f.id
+                         AND sse.segment_seq = seg.seq
+                   )
+                 ORDER BY s.id, seg.seq",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        let mut queue = self.inner.pending_segment_evals.lock().unwrap();
+        let mut added = false;
+        for (study_id, segment_seq, after_run) in pending {
+            if !queue
+                .iter()
+                .any(|item| item.study_id == study_id && item.segment_seq == segment_seq)
+            {
+                queue.push_back(SegmentEval {
+                    study_id,
+                    segment_seq,
+                    after_run,
+                    ready_at: now,
+                    failures: 0,
+                });
+                added = true;
+            }
+        }
+        Ok(added)
     }
 
     pub async fn start_study_combine(

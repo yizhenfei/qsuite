@@ -1486,6 +1486,148 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
 }
 
 #[tokio::test]
+async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() {
+    use qsuite_factor_store::*;
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = m.factor_store();
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "combo_restart",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            set_default: false,
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-11".into(),
+                    end_date: Some("2024-01-17".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2024-01-18".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+        })
+        .unwrap();
+    for expr in ["close", "ts_ret(close, 2)"] {
+        store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    name: None,
+                    description: None,
+                    expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+    }
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+
+    let mut worker = cluster.remote("training", 2).await;
+    wait(|| m.cluster_status().workers.len() == 1).await;
+
+    let mut model_ids = Vec::new();
+    for (name, rounds) in [("lgbm_a", 4), ("lgbm_b", 5)] {
+        let mut input = CreateStudyCombineRunInput {
+            target_name: Some(name.into()),
+            ..Default::default()
+        };
+        input.combine_config.train_window = 4;
+        input.combine_config.valid_window = 0;
+        input.combine_config.label_horizon = 1;
+        input.combine_config.retrain_every = 2;
+        input.combine_config.lgbm.num_boost_round = rounds;
+        input.combine_config.lgbm.min_data_in_leaf = 2;
+        let run = m
+            .start_study_combine(study.name.clone(), input, true)
+            .await
+            .unwrap();
+        assert_eq!(run.status, StudyCombineRunStatus::Completed);
+        let fid = run.result_factor_id.unwrap().to_string();
+        store
+            .update_factor_status_in_study(
+                study.id,
+                UpdateStatusInput {
+                    target: &fid,
+                    new_status: FactorStatus::Accepted,
+                    status_note: None,
+                    name: None,
+                    description: None,
+                },
+            )
+            .unwrap();
+        model_ids.push(fid);
+    }
+
+    worker.kill().await.unwrap();
+    wait(|| m.cluster_status().workers.is_empty()).await;
+    assert_eq!(m.advance_study(&study.name).unwrap().current_segment_seq, 2);
+    wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
+    for fid in &model_ids {
+        assert_eq!(
+            store
+                .get_factor_detail_in_study(Some(study.id), fid)
+                .unwrap()
+                .segment_evals
+                .len(),
+            1
+        );
+    }
+
+    cluster.finish().await;
+
+    let restarted = Cluster::start(&server, 0).await;
+    let rm = &restarted.manager;
+    let rstore = rm.factor_store();
+    wait(|| rm.scheduler_demand().scalable_core_secs() > 0.).await;
+
+    let mut holdout_worker = restarted.remote("holdout_recovered", 2).await;
+    wait(|| {
+        model_ids.iter().all(|fid| {
+            rstore
+                .get_factor_detail_in_study(Some(study.id), fid)
+                .unwrap()
+                .segment_evals
+                .len()
+                == 2
+        }) && rm.scheduler_demand().scalable_core_secs() <= 0.
+    })
+    .await;
+    holdout_worker.kill().await.unwrap();
+    restarted.finish().await;
+}
+
+#[tokio::test]
 async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
