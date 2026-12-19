@@ -62,6 +62,17 @@ pub fn execute(
     blobs_dir: &Path,
     stop: &AtomicBool,
 ) -> Result<GruMiningRunRecord> {
+    execute_with_shutdown(store, run_id, backend, blobs_dir, stop, None)
+}
+
+pub fn execute_with_shutdown(
+    store: &FactorStore,
+    run_id: i64,
+    backend: &mut dyn KernelBackend,
+    blobs_dir: &Path,
+    stop: &AtomicBool,
+    shutdown: Option<&AtomicBool>,
+) -> Result<GruMiningRunRecord> {
     let mut run = store.get_gru_mining_run(run_id)?;
     if !matches!(run.status, Status::Queued | Status::Running) {
         return Ok(run);
@@ -95,6 +106,9 @@ pub fn execute(
         return Err(error);
     }
     if !matches!(current.status, Status::Queued | Status::Running) {
+        return Ok(current);
+    }
+    if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Ok(current);
     }
     if stop.load(Ordering::Acquire) || matches!(error, FactorStoreError::Interrupted(_)) {
@@ -350,7 +364,7 @@ impl Run<'_> {
                 },
             )?;
             let done: bool = tx.query_row(
-                "SELECT trials_completed=trials_total FROM gru_mining_runs WHERE id=?",
+                "SELECT trials_completed=trials_total FROM gru_mining_runs WHERE task_id=?",
                 [self.run_id],
                 |r| r.get(0),
             )?;
@@ -518,7 +532,7 @@ impl Run<'_> {
                     .map_or(1, |mine| mine.search.max_accepted);
                 let done: bool = tx.query_row(
                     "SELECT trials_completed=trials_total OR total_accepted>=?
-                     FROM gru_mining_runs WHERE id=?",
+                     FROM gru_mining_runs WHERE task_id=?",
                     (target, self.run_id),
                     |r| r.get(0),
                 )?;

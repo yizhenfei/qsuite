@@ -15,13 +15,14 @@ import {
   useRead,
 } from './ConsoleUI';
 
-const kinds = { mining: '挖掘', curation: '治理', seed: '同步', factor_set: '建集', combine: '组合', backtest: '回测' };
+const kinds = { mining: '挖掘', gru: '神经挖掘', curation: '治理', seed: '同步', factor_set: '建集', combine: '组合', backtest: '回测' };
 const priorities: Record<number, string> = { 4: '高', 2: '普通', 1: '低' };
 const pages = {
   mining: 'mining-jobs',
   curation: '',
   seed: 'mining-seeds',
   factor_set: 'combine-sets',
+  gru: 'mining-jobs',
   combine: 'combine-jobs',
   backtest: 'backtest-runs',
 };

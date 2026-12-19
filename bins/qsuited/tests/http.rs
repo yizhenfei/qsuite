@@ -3443,9 +3443,110 @@ async fn factor_set_cancel_retry_delete_and_advance_http() {
     .await;
 }
 
+async fn gru_queue_fixture() -> (TempDir, JobManager, Router) {
+    let (dir, manager, router) = study_fixture();
+    let (_shutdown, stopped) = watch::channel(true);
+    manager.run_scheduler(stopped).await.unwrap();
+    (dir, manager, router)
+}
+
+#[tokio::test]
+async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
+    let (_dir, manager, r) = gru_queue_fixture().await;
+    let study = create_study(&r, "gru_tasks").await;
+    let runs = format!("/api/studies/{study}/gru-runs");
+    let run = api(
+        &r,
+        Method::POST,
+        &runs,
+        Some(json!({"mode":"train","device":"cpu","name":"test_gru"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let id = run["id"].as_i64().unwrap();
+    let task = format!("/api/tasks/{id}");
+    for path in ["/api/tasks", "/api/tasks?kind=gru"] {
+        let page = get(&r, path).await;
+        assert_eq!(page["status_counts"]["queued"], 1);
+        let item = &page["items"][0];
+        assert_eq!(item["kind"], "gru");
+        assert_eq!(item["task_id"], id);
+        assert_eq!(item["title"], "test_gru");
+        assert_eq!(item["detail_route"], format!("{runs}/{id}"));
+        assert_eq!(item["progress"]["total"], 1);
+        assert_eq!(item["progress"]["unit"], "试验");
+    }
+    let version = get(&r, &task).await["state_version"].clone();
+    api(
+        &r,
+        Method::POST,
+        &format!("{task}/cancel"),
+        Some(json!({"expected_state_version":version})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&r, &format!("{runs}/{id}")).await["status"],
+        "cancelled"
+    );
+    let cancelled = get(&r, &task).await;
+    assert_eq!(cancelled["status"], "cancelled");
+    let retry = api(
+        &r,
+        Method::POST,
+        &format!("{task}/retry"),
+        Some(json!({"expected_state_version":cancelled["state_version"],"op_id":"retry-gru"})),
+        StatusCode::OK,
+    )
+    .await;
+    let new_id = retry["task_id"].as_i64().unwrap();
+    assert_ne!(new_id, id);
+    let page = get(&r, "/api/tasks?kind=gru").await;
+    assert_eq!(page["status_counts"]["queued"], 1);
+    assert_eq!(page["status_counts"]["cancelled"], 1);
+    let new_task = &page["items"][0];
+    assert_eq!(new_task["task_id"], new_id);
+    assert_eq!(new_task["status"], "queued");
+    assert_eq!(new_task["progress"]["total"], 1);
+    assert_eq!(new_task["progress"]["unit"], "试验");
+    let list = get(&r, &runs).await;
+    assert_eq!(list[0]["id"], new_id);
+    assert_eq!(list[0]["status"], "queued");
+    assert_eq!(list[0]["config_toml"], run["config_toml"]);
+    assert_eq!(list[0]["trials_completed"], 0);
+    manager
+        .factor_store()
+        .update_gru_mining_run(qsuite_factor_store::UpdateGruMiningRunInput {
+            run_id: new_id,
+            status: qsuite_factor_store::GruMiningRunStatus::Running,
+            error_message: None,
+        })
+        .unwrap();
+    assert_eq!(
+        get(&r, &format!("/api/tasks/{new_id}")).await["status"],
+        "running"
+    );
+    api(
+        &r,
+        Method::POST,
+        &format!("{runs}/{new_id}/cancel"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        get(&r, &format!("/api/tasks/{new_id}")).await["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        get(&r, &format!("{runs}/{new_id}")).await["status"],
+        "cancelled"
+    );
+}
+
 #[tokio::test]
 async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
-    let (_dir, m, r) = study_fixture();
+    let (_dir, m, r) = gru_queue_fixture().await;
     let study = create_study(&r, "gru_study").await;
     let other = create_study(&r, "gru_other").await;
     let url = format!("/api/studies/{study}/gru-runs");
@@ -3486,6 +3587,54 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
  "search":{"strategy":"grid","max_trials":3,"max_accepted":1,"search_seed":1,"device":"cpu","feature_sets":["ohlcv_basic"],"seq_lens":[10,20],"hidden_sizes":[16],"num_layers":[1],"dropouts":[0.1],"losses":["ic_loss"],"label_horizons":[5],"learning_rates":[0.001],"epochs":2,"early_stopping_patience":1,"days_per_batch":4,"seeds_groups":[[42]]}
  }})),StatusCode::CREATED).await;
     assert_eq!(mine["trials_total"], 2);
+    let run_id = mine["id"].as_i64().unwrap();
+    let store = m.factor_store();
+    assert!(!store.get_study_detail("gru_study").unwrap().is_draft);
+    store
+        .update_gru_mining_run(qsuite_factor_store::UpdateGruMiningRunInput {
+            run_id,
+            status: qsuite_factor_store::GruMiningRunStatus::Running,
+            error_message: None,
+        })
+        .unwrap();
+    store
+        .record_gru_mining_attempt(qsuite_factor_store::CreateGruMiningAttemptInput {
+            run_id,
+            trial_index: 0,
+            factor_id: None,
+            spec_hash: "duplicate",
+            candidate_json: "{}",
+            outcome: qsuite_factor_store::GruMiningOutcome::HashDup,
+            diagnostic_json: "{}",
+            elapsed_ms: 1,
+        })
+        .unwrap();
+    m.recover_running_jobs().unwrap();
+    let recovered = get(&r, &format!("/api/tasks/{run_id}")).await;
+    assert_eq!(recovered["status"], "queued");
+    assert_eq!(recovered["title"], "GRU 因子挖掘 (2 次试验)");
+    assert_eq!(
+        recovered["progress"],
+        json!({"done":1,"total":2,"unit":"试验"})
+    );
+    let saved = get(&r, &format!("{url}/{run_id}")).await;
+    assert_eq!(saved["status"], "queued");
+    assert_eq!(saved["attempts"].as_array().unwrap().len(), 1);
+    let cursor: String = m
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT cursor_json FROM task_checkpoints WHERE task_id=?",
+            [run_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&cursor).unwrap(),
+        json!({
+            "segment":1,"config_hash":mine["config_hash"],"trials_total":2
+        })
+    );
     let cfg: toml::Value = toml::from_str(mine["config_toml"].as_str().unwrap()).unwrap();
     assert_eq!(cfg["eval"]["start"].as_str(), Some("2020-01-02"));
     assert_eq!(cfg["eval"]["end"].as_str(), Some("2025-01-02"));

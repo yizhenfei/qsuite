@@ -247,6 +247,7 @@ fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
         "SELECT NOT EXISTS(SELECT 1 FROM study_factors WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM study_factor_sets WHERE study_id=?1)
       AND NOT EXISTS(SELECT 1 FROM mining_runs WHERE study_id=?1)
+      AND NOT EXISTS(SELECT 1 FROM gru_mining_runs WHERE study_id=?1 AND (status IN ('queued','running') OR trials_completed>0))
       AND NOT EXISTS(SELECT 1 FROM study_seed_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND evaluated_count>0)))
       AND NOT EXISTS(SELECT 1 FROM study_combine_runs WHERE study_id=?1 AND (status IN ('queued','running') OR (status='failed' AND done_folds>0)))",
         [s.id],

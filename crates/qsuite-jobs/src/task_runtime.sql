@@ -70,6 +70,13 @@ BEGIN
     VALUES(NEW.task_id,1,1,json_object('segment',NEW.segment_seq,'phase',NEW.phase,'evaluated',NEW.evaluated_count,'total',NEW.candidates_total),NEW.updated_at)
     ON CONFLICT(task_id) DO UPDATE SET commit_seq=commit_seq+1,cursor_json=excluded.cursor_json,updated_at=excluded.updated_at;
 END;
+CREATE TRIGGER IF NOT EXISTS checkpoint_gru_mining_runs AFTER UPDATE OF trials_completed,trials_total ON gru_mining_runs
+WHEN NEW.trials_completed IS NOT OLD.trials_completed OR NEW.trials_total IS NOT OLD.trials_total
+BEGIN
+    INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,cursor_json,updated_at)
+    VALUES(NEW.task_id,1,1,json_object('segment',NEW.segment_seq,'config_hash',NEW.config_hash,'trials_total',NEW.trials_total),NEW.updated_at)
+    ON CONFLICT(task_id) DO UPDATE SET commit_seq=commit_seq+1,cursor_json=excluded.cursor_json,updated_at=excluded.updated_at;
+END;
 CREATE TRIGGER IF NOT EXISTS checkpoint_study_combine_runs AFTER UPDATE OF done_folds,total_folds ON study_combine_runs
 WHEN NEW.status IN ('running','paused','queued','completed') AND (NEW.done_folds IS NOT OLD.done_folds OR NEW.total_folds IS NOT OLD.total_folds)
 BEGIN

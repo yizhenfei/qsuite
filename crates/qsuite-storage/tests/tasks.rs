@@ -41,6 +41,94 @@ fn task_core_secs_accumulate_until_finalized() -> Result<()> {
 }
 
 #[test]
+fn migrate_gru_runs_preserves_attempts_and_syncs_tasks() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    migrate_task_schema(&mut db)?;
+    let tx = db.transaction()?;
+    TaskStore::create_task_in(
+        &tx,
+        TaskKind::Seed,
+        "existing",
+        Some(8),
+        TaskPriority::Normal,
+        None,
+        "0",
+    )?;
+    tx.commit()?;
+    db.execute_batch("PRAGMA foreign_keys=ON;
+        CREATE TABLE gru_mining_runs(id INTEGER PRIMARY KEY AUTOINCREMENT,study_id INTEGER,
+            config_toml TEXT,status TEXT,trials_total INTEGER,trials_completed INTEGER,
+            started_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+        CREATE INDEX idx_gru ON gru_mining_runs(study_id,id DESC);
+        INSERT INTO gru_mining_runs VALUES(1,8,'a','stopped',3,2,'1','2'),(2,8,'b','running',4,1,'3','4');
+        CREATE TABLE gru_mining_attempts(id INTEGER PRIMARY KEY,run_id INTEGER NOT NULL
+            REFERENCES gru_mining_runs(id) ON DELETE CASCADE,trial_index INTEGER,diagnostic_json TEXT,
+            UNIQUE(run_id,trial_index));
+        INSERT INTO gru_mining_attempts VALUES(9,1,0,'[1]'),(10,1,1,'[2]'),(11,2,0,'[3]');")?;
+    migrate_task_schema(&mut db)?;
+    migrate_task_schema(&mut db)?;
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    let rows = db
+        .prepare(
+            "SELECT a.id,run_id,trial_index,diagnostic_json,config_toml
+        FROM gru_mining_attempts a JOIN gru_mining_runs r ON r.task_id=a.run_id ORDER BY a.id",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        vec![
+            (9, 2, 0, "[1]".into(), "a".into()),
+            (10, 2, 1, "[2]".into(), "a".into()),
+            (11, 3, 0, "[3]".into(), "b".into())
+        ]
+    );
+    let task = |id| {
+        db.query_row(
+            "SELECT * FROM tasks WHERE task_id=?",
+            [id],
+            TaskRecord::from_row,
+        )
+    };
+    assert_eq!(task(1)?.kind, TaskKind::Seed);
+    let stopped = task(2)?;
+    assert_eq!(stopped.kind, TaskKind::Gru);
+    assert_eq!(stopped.progress_unit.as_deref(), Some("试验"));
+    assert_eq!(stopped.status, TaskStatus::Cancelled);
+    assert_eq!(stopped.created_at, "1");
+    assert_eq!(
+        (stopped.progress_done, stopped.progress_total),
+        (2, Some(3))
+    );
+    assert_eq!(task(3)?.status, TaskStatus::Running);
+    db.execute(
+        "UPDATE gru_mining_runs SET trials_completed=2,status='stopped' WHERE task_id=3",
+        [],
+    )?;
+    assert_eq!(task(3)?.status, TaskStatus::Cancelled);
+    assert_eq!(task(3)?.progress_done, 2);
+    db.execute(
+        "UPDATE gru_mining_runs SET status='running' WHERE task_id=2",
+        [],
+    )?;
+    assert_eq!(task(2)?.status, TaskStatus::Running);
+    db.execute("UPDATE tasks SET status='cancelled' WHERE task_id=2", [])?;
+    assert!(
+        db.prepare("SELECT 1 FROM gru_mining_runs WHERE task_id=2 AND status='cancelled'")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
 fn migrate_overlapping_keys_and_preserve_children() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA foreign_keys=ON;")?;

@@ -128,6 +128,25 @@ fn gru_train_archive_replay_and_cancel() {
             pass: false,
             exact: 0,
         };
+        f.store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let interrupted = AtomicBool::new(true);
+        let saved = crate::gru::execute_with_shutdown(
+            &f.store,
+            run_id,
+            &mut backend,
+            &blobs,
+            &interrupted,
+            Some(&interrupted),
+        )
+        .unwrap();
+        assert_eq!(saved.status, GruMiningRunStatus::Running);
+        assert_eq!(saved.trials_completed, 0);
         let run = execute(&f.store, run_id, &mut backend, &blobs, &stop).unwrap();
         assert_eq!(run.status, GruMiningRunStatus::Completed);
         assert_eq!((run.total_accepted, run.trials_completed), (1, 1));

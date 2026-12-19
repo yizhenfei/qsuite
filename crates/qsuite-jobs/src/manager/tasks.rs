@@ -143,12 +143,15 @@ impl TaskExecutor for Business {
             let (stage, unit) = match self.0 {
                 TaskKind::Mining => ("生成候选", "轮"),
                 TaskKind::FactorSet => ("准备指纹", "因子"),
+                TaskKind::Gru => ("训练与评测", "试验"),
                 TaskKind::Seed => ("扫描候选", "因子"),
                 TaskKind::Curation => ("准备范围", "因子"),
                 TaskKind::Combine => ("样本准备", "折"),
                 TaskKind::Backtest => ("准备数据", "交易日"),
             };
-            if checkpoint.is_none() || self.0 == TaskKind::Backtest {
+            if self.0 == TaskKind::Gru {
+                ctx.display("stage=?1,progress_unit=?2", params![stage, unit, now(), id])?;
+            } else if checkpoint.is_none() || self.0 == TaskKind::Backtest {
                 ctx.update_stage(stage, unit)?;
             }
             if self.0 == TaskKind::FactorSet && checkpoint.is_none() {
@@ -194,6 +197,8 @@ impl TaskExecutor for Business {
                     )?;
                 }
                 manager.run_backtest(id, &mut shutdown).await?;
+            } else if self.0 == TaskKind::Gru {
+                manager.run_gru(id, &ctx, &mut shutdown).await?;
             } else if self.0 == TaskKind::Curation {
                 manager
                     .run_background(id, checkpoint, &mut shutdown)
@@ -550,6 +555,7 @@ impl TaskContext {
                 let cursor=serde_json::from_str::<serde_json::Value>(&c.cursor_json)?;
                 let matches_input=match state.kind {
                     TaskKind::FactorSet=>db.query_row(FACTOR_SET_INPUTS,[id],|r|r.get(0))?,
+                    TaskKind::Gru=>db.query_row("SELECT json_object('segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Mining=>db.query_row("SELECT json_object('run',current_run_id,'rounds',total_rounds,'waves',waves_completed) FROM jobs WHERE task_id=?",[id],|r|r.get::<_,String>(0))?,
                     TaskKind::Combine=>db.query_row("SELECT json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json) FROM study_combine_runs WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Seed=>db.query_row("SELECT json_object('segment',segment_seq,'phase',phase,'evaluated',evaluated_count,'total',candidates_total) FROM study_seed_runs WHERE task_id=?",[id],|r|r.get(0))?,
@@ -659,16 +665,30 @@ impl TaskManager {
 if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
             if !matches!(old.status,Cancelled|Completed|Failed){return Err(conflict(id))}
             if old.kind==TaskKind::FactorSet && (!matches!(old.status,Cancelled|Failed)||old.study_id.is_none()){return Err(conflict(id))}
+            if old.kind==TaskKind::Gru && old.study_id.is_none(){return Err(conflict(id))}
             let stamp=now();
             let new=TaskStore::create_task_in(tx,old.kind,&old.title,old.study_id,old.priority,Some(id),&stamp)?;
             if let Some(study)=old.study_id{
                 let study=FactorStore::resolve_study_in(tx,Some(&study.to_string()))?;
                 if study.status!=StudyStatus::Active{return Err(conflict(id))}
                 if old.kind==TaskKind::FactorSet && !qsuite_factor_store::is_editable_study(&study){return Err(conflict(id))}
-                let table=match old.kind{TaskKind::FactorSet=>Some("study_factor_set_tasks"),TaskKind::Seed=>Some("study_seed_runs"),TaskKind::Combine=>Some("study_combine_runs"),TaskKind::Backtest=>Some("backtest_tasks"),_=>None};
+                if old.kind==TaskKind::Gru && !study.is_phase_active(PhaseKind::FactorMining){return Err(conflict(id))}
+                let table = match old.kind {
+                    TaskKind::Gru => Some("gru_mining_runs"),
+                    TaskKind::FactorSet => Some("study_factor_set_tasks"),
+                    TaskKind::Seed => Some("study_seed_runs"),
+                    TaskKind::Combine => Some("study_combine_runs"),
+                    TaskKind::Backtest => Some("backtest_tasks"),
+                    _ => None,
+                };
                 if let Some(table)=table && !tx.prepare(&format!("SELECT 1 FROM {table} WHERE task_id=? AND segment_seq=?"))?.exists(params![id,study.current_segment_seq])?{return Err(conflict(id))}
             }
             let sql=match old.kind{
+                TaskKind::Gru=>{
+                    tx.execute("UPDATE tasks SET progress_unit='试验' WHERE task_id=?",[new])?;
+                    Some("INSERT INTO gru_mining_runs(task_id,study_id,segment_seq,config_hash,config_toml,status,trials_total,started_at,updated_at)
+                          SELECT ?1,study_id,segment_seq,config_hash,config_toml,'queued',trials_total,?2,?2 FROM gru_mining_runs WHERE task_id=?3")
+                }
                 TaskKind::FactorSet=>{
                     if tx.execute("INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
                         SELECT ?1,fst.study_id,fst.set_id,fst.segment_seq FROM study_factor_set_tasks fst
