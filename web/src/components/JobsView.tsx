@@ -248,12 +248,28 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   const [columns, setColumns] = useState(savedColumns);
   const [selected, setSelected] = useState<Job>();
   useEffect(() => {
-    const id = Number(new URLSearchParams(location.search).get('task'));
-    if (!id) return;
+    const params = new URLSearchParams(location.search);
+    const gruParam = Number(params.get('gru'));
+    const taskParam = Number(params.get('task'));
+    if (!gruParam && !taskParam) return;
     const controller = new AbortController();
-    api.job(id, controller.signal).then(job => {
-      if (!controller.signal.aborted) setSelected(job);
-    }).catch(() => { if (!controller.signal.aborted) notify('无法加载挖掘任务'); });
+    const openGru = (id: number, errorText: string) => {
+      api.studyGruRunDetail(study.id, id, controller.signal).then(detail => {
+        if (controller.signal.aborted) return;
+        setKind('all');
+        onTabChange(runTab(detail));
+        setGruId(detail.id);
+      }).catch(() => { if (!controller.signal.aborted) notify(errorText); });
+    };
+    if (gruParam) {
+      openGru(gruParam, '无法加载神经挖掘任务');
+    } else {
+      api.job(taskParam, controller.signal).then(job => {
+        if (!controller.signal.aborted) setSelected(job);
+      }).catch(() => {
+        if (!controller.signal.aborted) openGru(taskParam, '无法加载挖掘任务');
+      });
+    }
     return () => controller.abort();
   }, [study.id]);
   const [creating, setCreating] = useState(false);

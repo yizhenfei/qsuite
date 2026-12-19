@@ -93,12 +93,13 @@ function Detail({ t, open, command }: { t: Task; open: Open; command: ReturnType
   }
   const business =
     t.kind === 'curation' ? '/curation' : t.study_id ? '/studies/' + t.study_id + '/' + pages[t.kind] : '/studies';
+  const href = business + (t.kind === 'gru' ? '?gru=' : '?task=') + t.task_id;
   return (
     <>
       <Stats values={stats(t)} />
       <div className="toolbar-actions">
         <span>提交于 {dateLabel(t.created_at)}</span>
-        <a className="text-button" href={business + '?task=' + t.task_id}>
+        <a className="text-button" href={href}>
           查看{kinds[t.kind]}详情
         </a>
       </div>
