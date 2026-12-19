@@ -134,17 +134,20 @@ fn date(raw: &str) -> Result<TradeDate> {
 }
 
 fn validate_contract(input: &CreateStudyInput<'_>) -> Result<()> {
-    if input.universe.trim().is_empty() || input.universe.trim().parse::<UniverseSpec>().is_err() {
+    let Ok(universe) = input.universe.trim().parse::<UniverseSpec>() else {
         return Err(InvalidInput("invalid universe".into()));
-    }
+    };
     if input.benchmark.parse::<SecurityId>().is_err() {
         return Err(InvalidInput("invalid benchmark".into()));
     }
     if input.min_list_days < 0 {
         return Err(InvalidInput("negative min_list_days".into()));
     }
-    if input.neutralize != "none" && input.neutralize.parse::<NeutralizeMode>().is_err() {
+    let Ok(mode) = input.neutralize.parse::<NeutralizeMode>() else {
         return Err(InvalidInput("invalid neutralize".into()));
+    };
+    if matches!(universe, UniverseSpec::AllEtf) && mode.grouped() {
+        return Err(InvalidInput("invalid neutralize for all-etf".into()));
     }
     if !matches!(input.exec_price, "open" | "vwap")
         || input.exec_price.parse::<ExecPriceMode>().is_err()

@@ -2288,6 +2288,16 @@ fn study_invariants_and_lifecycle() {
             Err(FactorStoreError::InvalidInput(_))
         ));
     }
+    for mode in ["sector", "industry", "subindustry"] {
+        assert!(matches!(
+            s.create_study(CreateStudyInput {
+                universe: "all-etf",
+                neutralize: mode,
+                ..base
+            }),
+            Err(FactorStoreError::InvalidInput(_))
+        ));
+    }
     let a = s.create_study(base).unwrap();
     assert!(a.is_default);
     assert_eq!(a.segments[0].unlocked_at.as_ref(), Some(&a.created_at));

@@ -5,7 +5,7 @@ import { useQuery } from './ui';
 const names: Record<string, string> = {
   'all-stock': '全市场 A 股', 'all-etf': '场内 ETF', '000300.SH': '沪深300',
   '000905.SH': '中证500', '000852.SH': '中证1000', '000016.SH': '上证50',
-  sector: '一级行业', industry: '细分行业', subindustry: '子行业', market: '全市场',
+  sector: '一级行业', industry: '细分行业', market: '全市场',
   none: '不中性化', open: '次日开盘价', vwap: '日内均价',
 };
 

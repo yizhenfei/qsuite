@@ -5,6 +5,7 @@ import type { StudySegmentInput, StudyTemplate } from '../api/types';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { UniverseSelect } from './UniverseSelect';
 import { phases } from './study';
+import { execPriceLabel, neutralizeLabel } from './studyLabels';
 
 const holdout = ['2025-01-02', null];
 const validation = ['2023-01-03', '2024-12-31'];
@@ -98,7 +99,7 @@ export default function NewStudyModal({ onClose, onCreated }: {
           <label>股票池<UniverseSelect options={universes.data} value={universe} onChange={value => {
             setUniverse(value);
             if (value.endsWith('.SH') || value.endsWith('.SZ')) setBenchmark(value);
-            if (value === 'all-etf') setNeutralize('none');
+            if (value === 'all-etf' && (neutralize === 'sector' || neutralize === 'industry')) setNeutralize('none');
           }} /></label>
           <label>基准指数<select value={benchmark} disabled={!benchmarks.data && !benchmarks.error}
             onChange={(e) => setBenchmark(e.target.value)}>
@@ -108,9 +109,15 @@ export default function NewStudyModal({ onClose, onCreated }: {
             ))}
           </select></label>
           <label>行业中性化<select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
-            {['sector', 'industry', 'subindustry', 'market', 'none'].map((v) => <option key={v}>{v}</option>)}
+            {(['sector', 'industry', 'market', 'none'] as const).map((v) => (
+              <option key={v} value={v} disabled={universe === 'all-etf' && (v === 'sector' || v === 'industry')}>
+                {neutralizeLabel(v)}
+              </option>
+            ))}
           </select></label>
-          <label>成交价口径<select name="price"><option>open</option><option>vwap</option></select></label>
+          <label>成交价口径<select name="price">
+            {(['open', 'vwap'] as const).map((v) => <option key={v} value={v}>{execPriceLabel(v)}</option>)}
+          </select></label>
           <label>最少上市天数<input name="days" required type="number" min={0} defaultValue={60} /></label>
         </div>
         <ErrorText message={universes.error} retry={universes.retry} />
