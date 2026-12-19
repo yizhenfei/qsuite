@@ -264,7 +264,7 @@ fn attach(conn: &Connection, schema: &str, path: &Path, immutable: bool) -> Resu
 pub(in crate::storage_cli) fn check_source_database(
     path: &Path,
     cfg: &sqlite::SqliteConfig,
-) -> Result<BTreeSet<String>> {
+) -> Result<super::super::BlobHashes> {
     let source = Source::read(path)?;
     if !source.has_wal() {
         let result = check_immutable_database(path, cfg);

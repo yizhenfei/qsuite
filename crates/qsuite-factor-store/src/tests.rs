@@ -463,13 +463,22 @@ fn incremental_fingerprint_reads_filter_before_decoding_and_span_chunks() {
     assert_eq!(lookup(&ids, (3, 2)).unwrap(), [a.id, b.id]);
     assert!(lookup(&[], (3, 2)).unwrap().is_empty());
     assert!(lookup(&ids, (2, 3)).unwrap().is_empty());
-    Connection::open(s.path())
+    let mut distinct = fp.clone();
+    distinct.data[0] = 42;
+    s.upsert_fingerprint(a.id, &distinct).unwrap();
+    let sha: String = Connection::open(s.path())
         .unwrap()
-        .execute(
-            "UPDATE factor_fingerprints SET fingerprint_blob=x'00' WHERE factor_id=?1",
+        .query_row(
+            "SELECT blob_sha256 FROM factor_fingerprints WHERE factor_id=?1",
             [a.id],
+            |row| row.get(0),
         )
         .unwrap();
+    std::fs::write(
+        qsuite_storage::blobs::blob_path(&s.blobs_dir(), &sha).unwrap(),
+        [0],
+    )
+    .unwrap();
     assert_eq!(lookup(&[b.id], (3, 2)).unwrap(), [b.id]);
     assert!(lookup(&[a.id], (3, 2)).is_err());
 }
@@ -2154,6 +2163,15 @@ fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
  INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
  SELECT id,fid,id,d,d,d,1,u,'000905.SH',30,'market','vwap',0,0,1,1,'{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}',d FROM data;").unwrap();
     migrate_legacy_model_fixture(&f, &mut db);
+    let fp_hashes = active_fingerprint_blob_hashes_in(&db).unwrap();
+    assert_eq!(fp_hashes.len(), 1);
+    assert_eq!(
+        qsuite_storage::blobs::read_blob(&f.dir.join("blobs"), fp_hashes.first().unwrap()).unwrap(),
+        [2]
+    );
+    let mut expected = active_model_blob_hashes_in(&db).unwrap();
+    expected.extend(fp_hashes);
+    assert_eq!(FactorStore::active_blob_hashes_in(&db).unwrap(), expected);
     let study = f.store.resolve_study(None).unwrap();
     assert_eq!(study.id, 1);
     assert_eq!(study.name, "legacy_baseline");
@@ -2185,10 +2203,6 @@ fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
         (
             "SELECT group_concat(id ORDER BY id) FROM factor_evals",
             "11,12,13,14,15",
-        ),
-        (
-            "SELECT hex(fingerprint_blob) FROM factor_fingerprints WHERE factor_id=7",
-            "02",
         ),
         (
             "SELECT CAST(oos_predicted_cells AS TEXT) FROM factor_lgbm_specs WHERE factor_id=9",
@@ -3337,8 +3351,16 @@ fn representative_metadata_skips_corrupt_blobs_and_checks_config() {
         [CURATION_VERSION],
     )
     .unwrap();
-    conn.execute("UPDATE factor_fingerprints SET fingerprint_blob=x'00'", [])
+    let sha = s
+        .active_fingerprint_blob_hashes()
+        .unwrap()
+        .pop_first()
         .unwrap();
+    std::fs::write(
+        qsuite_storage::blobs::blob_path(&s.blobs_dir(), &sha).unwrap(),
+        [0],
+    )
+    .unwrap();
     let mut reps = Vec::new();
     s.research_session(true)
         .unwrap()
@@ -3353,14 +3375,10 @@ fn representative_metadata_skips_corrupt_blobs_and_checks_config() {
             (b, FactorSource::Manual, false)
         ]
     );
-    assert!(
-        s.load_raw_fingerprint_rows("x", &[a, b])
-            .unwrap()
-            .pop()
-            .unwrap()
-            .decode()
-            .is_err()
-    );
+    assert!(matches!(
+        s.load_raw_fingerprint_rows("x", &[a, b]),
+        Err(FactorStoreError::Storage(message)) if message.contains("SHA-256 mismatch")
+    ));
 }
 
 #[test]
@@ -3483,7 +3501,7 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
 
     std::fs::write(&path, text).unwrap();
     migrate_factor_namespace(&mut db).unwrap();
-    assert_eq!(factor_version(&db), 15);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert!(
         db.prepare("SELECT model_artifacts_json FROM factor_lgbm_specs")
             .is_err()
@@ -3672,4 +3690,79 @@ fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel
         s.preview_study_factor_set_cancellable(None, &Default::default(), Some(&cancelled)),
         Err(FactorStoreError::Interrupted(_))
     ));
+}
+
+#[test]
+fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    let f = Fixture::empty();
+    let mut db = legacy_db(&f, 8);
+    db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,source,created_at,updated_at,canonical_hash)
+        VALUES(7,'expr','formula','h','accepted','manual','old','new','h')").unwrap();
+    qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..15]).unwrap();
+    db.execute_batch("ALTER TABLE factor_lgbm_specs DROP COLUMN model_artifacts_json")
+        .unwrap();
+    let mut fp = fingerprint("fp257");
+    fp.security_count = 4096;
+    fp.data = (0..8192u32)
+        .map(|i| i.wrapping_mul(2654435761).rotate_left(i % 32) as i8)
+        .collect();
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::none());
+    encoder
+        .write_all(&fp.data.iter().map(|&x| x as u8).collect::<Vec<_>>())
+        .unwrap();
+    let bytes = encoder.finish().unwrap();
+    db.execute(
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<257)
+        INSERT INTO factor_fingerprints SELECT i,7,'fp'||i,'2025-02-03','2025-01-02','2025-01-31',
+        'all-stock',?1,2,4096,0.625,?2,'created' FROM ids",
+        rusqlite::params![fp.neutralize.to_string(), bytes],
+    )
+    .unwrap();
+    assert!(active_fingerprint_blob_hashes_in(&db).unwrap().is_empty());
+    assert!(migrate_factor_namespace_with_paths(&mut db, None, None).is_err());
+    assert_eq!(factor_version(&db), 15);
+    assert!(
+        db.prepare("SELECT blob_sha256 FROM factor_fingerprints")
+            .is_err()
+    );
+    let size = || std::fs::metadata(f.store.path()).unwrap().len();
+    let before = size();
+    migrate_factor_namespace(&mut db).unwrap();
+    assert!(size() < before / 2);
+    assert_eq!(factor_version(&db), 16);
+    assert!(
+        db.prepare("SELECT fingerprint_blob FROM factor_fingerprints")
+            .is_err()
+    );
+    let hashes = f.store.active_blob_hashes().unwrap();
+    assert_eq!(hashes.len(), 1);
+    let sha = hashes.first().unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM factor_fingerprints WHERE blob_sha256=?1",
+            [sha],
+            |row| row.get::<_, usize>(0)
+        )
+        .unwrap(),
+        257
+    );
+    assert_eq!(
+        qsuite_storage::blobs::read_blob(&f.dir.join("factors.blobs"), sha).unwrap(),
+        bytes
+    );
+    let accepted = f.store.list_accepted_fingerprints("fp257").unwrap();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].0, 7);
+    assert_fingerprint_eq(&accepted[0].1, &fp);
+    let raw = f
+        .store
+        .load_raw_fingerprint_rows("fp257", &[7])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(raw.compressed_blob, bytes);
+    assert_fingerprint_eq(&raw.decode().unwrap().1, &fp);
 }

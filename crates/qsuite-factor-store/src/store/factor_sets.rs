@@ -593,11 +593,16 @@ fn dominant_fingerprint_group(
 }
 
 fn decode_batch_parallel(
-    blobs: Vec<(i64, Vec<u8>)>,
+    blobs_dir: &Path,
+    blobs: Vec<(i64, String)>,
     days: usize,
     width: usize,
     stop: Option<&AtomicBool>,
 ) -> Result<HashMap<i64, Signal>> {
+    let decode = |sha: &str| {
+        let bytes = qsuite_storage::blobs::read_blob(blobs_dir, sha)?;
+        Signal::decode_compressed(&bytes, days, width)
+    };
     if blobs.is_empty() {
         return Ok(HashMap::new());
     }
@@ -609,12 +614,12 @@ fn decode_batch_parallel(
         let mut out = HashMap::with_capacity(blobs.len());
         for (fid, blob) in blobs {
             check_stop(stop)?;
-            out.insert(fid, Signal::decode_compressed(&blob, days, width)?);
+            out.insert(fid, decode(&blob)?);
         }
         return Ok(out);
     }
     let chunk_size = blobs.len().div_ceil(workers);
-    let slices: Vec<&[(i64, Vec<u8>)]> = blobs.chunks(chunk_size).collect();
+    let slices: Vec<&[(i64, String)]> = blobs.chunks(chunk_size).collect();
     let results: Vec<Result<Vec<(i64, Signal)>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = slices
             .into_iter()
@@ -623,7 +628,7 @@ fn decode_batch_parallel(
                     let mut decoded = Vec::with_capacity(slice.len());
                     for (fid, blob) in slice {
                         check_stop(stop)?;
-                        decoded.push((*fid, Signal::decode_compressed(blob, days, width)?));
+                        decoded.push((*fid, decode(blob)?));
                     }
                     Ok(decoded)
                 })
@@ -648,6 +653,7 @@ fn decode_batch_parallel(
 }
 
 fn cluster(
+    blobs_dir: &Path,
     db: &Connection,
     universe: &str,
     items: &mut Vec<FactorSetItemSummary>,
@@ -672,7 +678,7 @@ fn cluster(
         check_stop(stop)?;
         let placeholders = vec!["?"; micro.len()].join(",");
         let mut stmt = db.prepare_cached(&format!(
-            "SELECT factor_id, fingerprint_blob
+            "SELECT factor_id, blob_sha256
              FROM factor_fingerprints
              WHERE fp_config_hash = ?1
                AND universe = ?2
@@ -690,9 +696,9 @@ fn cluster(
         let mut raw_blobs = Vec::with_capacity(micro.len());
         let mut rows = stmt.raw_query();
         while let Some(r) = rows.next()? {
-            raw_blobs.push((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?));
+            raw_blobs.push((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
         }
-        let mut signals = decode_batch_parallel(raw_blobs, days, width, stop)?;
+        let mut signals = decode_batch_parallel(blobs_dir, raw_blobs, days, width, stop)?;
         for mut item in micro.iter().cloned() {
             check_stop(stop)?;
             let Some(signal) = signals.remove(&item.factor_id) else {
@@ -721,6 +727,7 @@ fn cluster(
 }
 
 fn evaluate_set(
+    blobs_dir: &Path,
     db: &Connection,
     study: &StudyRecord,
     s: &FactorSetFilterSpec,
@@ -796,7 +803,8 @@ fn evaluate_set(
                 "当前指标达标候选共 {candidate_len} 项，超过实时正交聚类上限 {MAX_CLUSTER_CANDIDATES} 项，请先补充指标下限或设置正交前候选上限"
             )));
         }
-        missing_fingerprint_count = cluster(db, &study.universe, &mut items, limit, stop)?;
+        missing_fingerprint_count =
+            cluster(blobs_dir, db, &study.universe, &mut items, limit, stop)?;
         corr_folded_count = candidate_len - items.len();
     }
 
@@ -955,7 +963,7 @@ impl FactorStore {
         let study = resolve(&tx, target)?;
         validate(&tx, study.id, spec)?;
         let all = pool(&tx, &study, true, None, stop)?;
-        evaluate_set(&tx, &study, spec, &all, true, stop)
+        evaluate_set(&self.blobs_dir(), &tx, &study, spec, &all, true, stop)
     }
 
     pub fn accept_study_factor_set(&self, target: Option<&str>, set_id: i64) -> Result<usize> {
@@ -1026,7 +1034,7 @@ impl FactorStore {
             let mut counts = BTreeMap::new();
             if input.factor_ids.is_none() || input.source_kind == FactorSetSourceKind::Derived {
                 counts.extend(
-                    evaluate_set(db, &study, spec, &all, false, None)?
+                    evaluate_set(&self.blobs_dir(),db, &study, spec, &all, false, None)?
                         .items
                         .into_iter()
                         .map(|i| (i.factor_id, i.folded_count)),

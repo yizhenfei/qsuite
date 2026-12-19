@@ -387,8 +387,10 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
         value::<String>(&db, "SELECT benchmark FROM factor_evals"),
         "000300.SH"
     );
+    let layout = StorageLayout::new(legacy.target.clone(), PathSource::Cli);
+    let sha = value::<String>(&db, "SELECT blob_sha256 FROM factor_fingerprints");
     assert_eq!(
-        value::<Vec<u8>>(&db, "SELECT fingerprint_blob FROM factor_fingerprints"),
+        qsuite_storage::blobs::read_blob(&layout.blobs_dir(), &sha).unwrap(),
         [1, 2, 255]
     );
     assert_eq!(
@@ -846,6 +848,7 @@ fn check_backup_and_gc_run_offline() {
     );
     assert!(output.contains("Database integrity and foreign keys: ok"));
     assert!(output.contains("Model blobs: ok (1 verified)"));
+    assert!(output.contains("Fingerprint blobs: ok (1 verified)"));
     assert!(output.contains("Market snapshot: ok"));
     let db_path = legacy.target.join("db/qsuite.db");
     let db_bytes = fs::metadata(&db_path).unwrap().len();

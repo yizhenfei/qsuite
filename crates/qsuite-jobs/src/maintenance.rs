@@ -241,7 +241,7 @@ impl StorageMaintenanceWorker {
     }
 
     fn collect_model_blobs(&self) -> Result<()> {
-        let keep = self.manager.factor_store().active_model_blob_hashes()?;
+        let keep = self.manager.factor_store().active_blob_hashes()?;
         qsuite_storage::blobs::gc_unreferenced_blobs(
             &self.manager.layout().blobs_dir(),
             &keep,
@@ -443,7 +443,7 @@ fn backup_impl(
     }
     if replace {
         let staged = sqlite::open_read_only(&source, &config)?;
-        let active = qsuite_factor_store::active_model_blob_hashes_in(&staged)?;
+        let active = qsuite_factor_store::active_blob_hashes_in(&staged)?;
         qsuite_storage::blobs::sync_blobs_incremental(
             &layout.blobs_dir(),
             &layout.backup_blobs_dir(),
@@ -524,7 +524,7 @@ fn prune_backup_blobs(layout: &StorageLayout, config: &SqliteConfig) -> Result<(
             if entry.file_type()?.is_file() && name.starts_with("qsuite-") && name.ends_with(".db")
             {
                 let conn = sqlite::open_read_only(&entry.path(), config)?;
-                keep.extend(qsuite_factor_store::active_model_blob_hashes_in(&conn)?);
+                keep.extend(qsuite_factor_store::active_blob_hashes_in(&conn)?);
             }
         }
     }

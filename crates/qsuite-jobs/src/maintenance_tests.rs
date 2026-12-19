@@ -684,3 +684,56 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
         Some(at(13, 19))
     );
 }
+
+#[test]
+fn fingerprint_gc_and_backup_pruning_follow_independent_references() {
+    use qsuite_storage::blobs::{blob_path, put_blob, read_blob};
+    let (_root, worker) = fixture(StorageSettings {
+        backup_keep_daily: 1,
+        backup_keep_weekly: 1,
+        ..Default::default()
+    });
+    let layout = worker.manager.layout();
+    let root = layout.blobs_dir();
+    let backup = layout.backup_blobs_dir();
+    let sha = put_blob(&root, b"fingerprint").unwrap();
+    let path = blob_path(&root, &sha).unwrap();
+    File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let pool = worker.manager.db_pool();
+    pool.write_tx(|tx| {
+        tx.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at)
+            VALUES(7,'expr','formula','h','manual','d','d')")?;
+        tx.execute("INSERT INTO factor_fingerprints(factor_id,fp_config_hash,data_latest_date,start_date,end_date,
+            universe,neutralize,sample_days,security_count,coverage_ratio,created_at,blob_sha256)
+            VALUES(7,'fp','d','s','e','u','sector',1,1,1,'created',?1)", [&sha])?;
+        Ok::<_, JobsError>(())
+    }).unwrap();
+    worker.collect_model_blobs().unwrap();
+    assert_eq!(read_blob(&root, &sha).unwrap(), b"fingerprint");
+    let save = |day| {
+        backup_now_with_store(
+            worker.manager.store(),
+            layout,
+            &worker.settings,
+            at(day, 19),
+            None,
+        )
+        .unwrap()
+    };
+    save(6);
+    assert_eq!(read_blob(&backup, &sha).unwrap(), b"fingerprint");
+    pool.write_tx(|tx| {
+        tx.execute("DELETE FROM factor_fingerprints", [])?;
+        Ok::<_, JobsError>(())
+    })
+    .unwrap();
+    worker.collect_model_blobs().unwrap();
+    assert!(!path.exists());
+    save(7);
+    assert_eq!(read_blob(&backup, &sha).unwrap(), b"fingerprint");
+    save(13);
+    assert!(!blob_path(&backup, &sha).unwrap().exists());
+}
