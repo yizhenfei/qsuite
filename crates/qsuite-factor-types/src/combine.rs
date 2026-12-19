@@ -331,16 +331,44 @@ pub struct FoldModelSnapshot {
     pub model_str: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredModelArtifact {
-    pub fold_index: usize,
-    #[serde(with = "display_serde")]
-    pub pred_start: TradeDate,
-    #[serde(with = "display_serde")]
-    pub pred_end: TradeDate,
-    pub best_iteration: usize,
-    pub model_path: String,
-    pub sha256: String,
+#[derive(Serialize, Deserialize)]
+struct ModelBundle<T> {
+    version: u32,
+    folds: T,
+}
+
+const MODEL_BUNDLE_VERSION: u32 = 1;
+
+fn bundle_error(error: impl fmt::Display) -> CombineTypeError {
+    CombineTypeError::InvalidConfig(format!("invalid fold model bundle: {error}"))
+}
+
+pub fn encode_fold_models_blob(folds: &[FoldModelSnapshot]) -> Result<Vec<u8>, CombineTypeError> {
+    if folds.is_empty() {
+        return Err(bundle_error("empty folds"));
+    }
+    let json = serde_json::to_vec(&ModelBundle {
+        version: MODEL_BUNDLE_VERSION,
+        folds,
+    })
+    .map_err(bundle_error)?;
+    zstd::stream::encode_all(json.as_slice(), 3).map_err(bundle_error)
+}
+
+pub fn decode_fold_models_blob(bytes: &[u8]) -> Result<Vec<FoldModelSnapshot>, CombineTypeError> {
+    let json = zstd::stream::decode_all(bytes).map_err(bundle_error)?;
+    let bundle: ModelBundle<Vec<FoldModelSnapshot>> =
+        serde_json::from_slice(&json).map_err(bundle_error)?;
+    if bundle.version != MODEL_BUNDLE_VERSION {
+        return Err(bundle_error(format!(
+            "unsupported version {}",
+            bundle.version
+        )));
+    }
+    if bundle.folds.is_empty() {
+        return Err(bundle_error("empty folds"));
+    }
+    Ok(bundle.folds)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -402,6 +430,33 @@ mod display_serde {
             Option::<String>::deserialize(deserializer)?
                 .map(|date| date.parse().map_err(D::Error::custom))
                 .transpose()
+        }
+    }
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_model_bundle_roundtrip() {
+        let folds = [FoldModelSnapshot {
+            fold_index: 0,
+            pred_start: "2025-01-02".parse().unwrap(),
+            pred_end: "2025-01-03".parse().unwrap(),
+            best_iteration: 7,
+            model_str: "tree\nmodel=测试\n".into(),
+        }];
+        let bytes = encode_fold_models_blob(&folds).unwrap();
+        assert_eq!(bytes, encode_fold_models_blob(&folds).unwrap());
+        assert_eq!(decode_fold_models_blob(&bytes).unwrap(), folds);
+        assert!(decode_fold_models_blob(b"bad").is_err());
+        for json in [
+            serde_json::json!({"version": 2, "folds": folds}),
+            serde_json::json!({"version": 1, "folds": []}),
+        ] {
+            let bytes = zstd::stream::encode_all(json.to_string().as_bytes(), 3).unwrap();
+            assert!(decode_fold_models_blob(&bytes).is_err());
         }
     }
 }

@@ -6,6 +6,7 @@ web_dir = "/usr/local/share/qsuite/web/dist"
 home_dir = "/var/lib/qsuite"
 # market_dir = "/var/lib/qsuite/market"
 market_read_only = false
+# 显式配置 log_dir 时同时启用 <log_dir>/qsuited.log.YYYY-MM-DD 按日文件日志（未配置时服务自身日志仅走 stderr，任务运行日志默认落于 <home_dir>/logs/tasks/）
 # log_dir = "/var/log/qsuite"
 # cache_dir = "/var/cache/qsuite"
 # backup_dir = "/mnt/backup/qsuite"

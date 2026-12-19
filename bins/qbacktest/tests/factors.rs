@@ -9,7 +9,7 @@ use std::{
 use qbacktest::{resolve_factors, run_with_io};
 use qsuite_backtest::BacktestConfig;
 use qsuite_combine::{
-    CombineConfig, CombineInputFactor, StoredModelArtifact, predict_combo_signals, run_combine,
+    CombineConfig, CombineInputFactor, encode_fold_models_blob, predict_combo_signals, run_combine,
 };
 use qsuite_core::{
     Board, CALENDAR_START_DATE, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus,
@@ -164,24 +164,8 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     )
     .unwrap();
     assert!(report.fold_models.len() > 1);
-    let models_dir = layout.models_artifacts_dir();
-    let artifacts: Vec<_> = report
-        .fold_models
-        .iter()
-        .map(|model| {
-            let model_path = format!("fold_{}.txt", model.fold_index);
-            let bytes = model.model_str.as_bytes();
-            fs::write(models_dir.join(&model_path), bytes).unwrap();
-            StoredModelArtifact {
-                fold_index: model.fold_index,
-                pred_start: model.pred_start,
-                pred_end: model.pred_end,
-                best_iteration: model.best_iteration,
-                model_path,
-                sha256: format!("{:x}", Sha256::digest(bytes)),
-            }
-        })
-        .collect();
+    let bundle = encode_fold_models_blob(&report.fold_models).unwrap();
+    let sha = qsuite_storage::blobs::put_blob(&layout.blobs_dir(), &bundle).unwrap();
     let snapshots: Vec<_> = report
         .factors
         .iter()
@@ -204,7 +188,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
             train_min_list_days: eval.min_list_days,
             input_factors: &snapshots,
             report: &report,
-            model_artifacts: &artifacts,
+            model_blob_sha256: &sha,
         })
         .unwrap();
 
@@ -218,8 +202,8 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     let entries = ["lgbm_v1".into(), "mom_20d".into()];
     let sqlite = SqliteConfig::default();
     config.factors = resolve_factors(&entries, &layout, &sqlite, &market, &config, None).unwrap();
-    assert!(dates[start] < artifacts[0].pred_start);
-    assert!(dates[end - 1] > artifacts.last().unwrap().pred_end);
+    assert!(dates[start] < report.fold_models[0].pred_start);
+    assert!(dates[end - 1] > report.fold_models.last().unwrap().pred_end);
     let expected_lgbm = &config.factors["lgbm_v1"];
     let numeric = resolve_factors(
         &[lgbm.id.to_string(), parent_ids[1].to_string()],
@@ -344,7 +328,7 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
             strategy.id,
             &RecordBuildSuccessInput {
                 source_code: source.into(),
-                plugin_sha256: inspection["sha256"].as_str().unwrap().into(),
+                source_sha256: format!("{:x}", Sha256::digest(source.as_bytes())),
                 ..Default::default()
             },
         )
@@ -381,8 +365,8 @@ fn archived_and_expression_factors_drive_point_in_time_trades() {
     let trades = store.get_run(&saved.id.to_string()).unwrap().trades;
     assert!(!trades.is_empty());
     assert!(trades.iter().all(|t| t.security_id == RECENTLY_LISTED));
-    let model = &artifacts.last().unwrap().model_path;
-    fs::write(models_dir.join(model), b"tampered model").unwrap();
+    let model = &sha;
+    fs::write(layout.blob_path(model).unwrap(), b"tampered model").unwrap();
     let error = resolve_factors(&entries, &layout, &sqlite, &market, &config, None)
         .unwrap_err()
         .to_string();
@@ -423,13 +407,10 @@ fn build_factor_plugin(root: &Path) -> PathBuf {
     let outcome = compiler
         .compile(include_str!("fixtures/factor_trader.rs"))
         .unwrap();
-    let CompileOutcome::Succeeded {
-        artifact_rel_path, ..
-    } = outcome
-    else {
+    let CompileOutcome::Succeeded { source_sha256, .. } = outcome else {
         panic!("{outcome:?}")
     };
-    root.join(artifact_rel_path)
+    compiler.cached_plugin_path(&source_sha256)
 }
 
 fn factor_cli(

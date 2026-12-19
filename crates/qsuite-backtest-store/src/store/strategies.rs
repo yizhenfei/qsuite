@@ -6,7 +6,7 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub fn valid_strategy_slot(slot: &str) -> bool {
     slot.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -80,9 +80,6 @@ fn build_summary(r: &Row<'_>) -> rusqlite::Result<StrategyBuildSummary> {
         strategy_id: r.get("strategy_id")?,
         build_seq: r.get("build_seq")?,
         source_sha256: r.get("source_sha256")?,
-        plugin_sha256: r.get("plugin_sha256")?,
-        artifact_rel_path: r.get("artifact_rel_path")?,
-        abi_version: r.get("abi_version")?,
         meta_name: r.get("meta_name")?,
         meta_version: r.get("meta_version")?,
         meta_description: r.get("meta_description")?,
@@ -104,9 +101,6 @@ fn build(db: &Connection, owner: i64, id: i64) -> Result<StrategyBuildRecord> {
                 strategy_id: s.strategy_id,
                 build_seq: s.build_seq,
                 source_sha256: s.source_sha256,
-                plugin_sha256: s.plugin_sha256,
-                artifact_rel_path: s.artifact_rel_path,
-                abi_version: s.abi_version,
                 meta_name: s.meta_name,
                 meta_version: s.meta_version,
                 meta_description: s.meta_description,
@@ -203,6 +197,14 @@ fn detail(db: &Connection, id: i64) -> Result<StrategyDetail> {
 }
 
 impl BacktestStore {
+    pub fn active_strategy_source_hashes(&self) -> Result<BTreeSet<String>> {
+        let conn = self.pool.read();
+        let mut stmt = conn.prepare("SELECT DISTINCT source_sha256 FROM strategy_builds")?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn create_strategy(&self, input: &CreateStrategyInput) -> Result<StrategyDetail> {
         let name = input.name.trim();
         validate(
@@ -364,12 +366,12 @@ impl BacktestStore {
         self.pool.write_tx(|tx| {
             let time = now();
             let sql = "INSERT INTO strategy_builds (
-                    strategy_id, build_seq, source_code, source_sha256, plugin_sha256, artifact_rel_path, abi_version, meta_name, meta_version, meta_description,
+                    strategy_id, build_seq, source_code, source_sha256, meta_name, meta_version, meta_description,
                     factor_slots_json, param_specs_json, compiler_output, compile_duration_ms, created_at
                  )
                  SELECT ?1, COALESCE((SELECT MAX(build_seq)
                  FROM strategy_builds
-                 WHERE strategy_id=?1),0)+1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+                 WHERE strategy_id=?1),0)+1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
                  FROM strategies
                  WHERE id=?1";
             let changed = tx.execute(
@@ -378,9 +380,6 @@ impl BacktestStore {
                     id,
                     b.source_code,
                     b.source_sha256,
-                    b.plugin_sha256,
-                    b.artifact_rel_path,
-                    b.abi_version,
                     b.meta_name,
                     b.meta_version,
                     b.meta_description,

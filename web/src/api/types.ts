@@ -385,8 +385,7 @@ export interface StorageStatus {
   home_source: PathSource;
   market_dir: string;
   db_path: string;
-  artifacts_dir: string;
-  jobs_dir: string;
+  blobs_dir: string;
   log_dir: string;
   log_source: PathSource;
   cache_dir: string;
@@ -472,7 +471,6 @@ export interface Job extends CostPolicy {
   title: string;
   currency: string;
   stop_reason: string | null;
-  config_toml_path: string;
   error_message: string | null;
   total_rounds: number;
   total_generated: number;
@@ -490,7 +488,6 @@ export interface Job extends CostPolicy {
   consecutive_failures: number;
   current_run_id: number | null;
   current_pid: number | null;
-  log_path: string;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -1133,9 +1130,6 @@ export interface StrategyBuildSummary {
   strategy_id: number;
   build_seq: number;
   source_sha256: string;
-  plugin_sha256: string;
-  artifact_rel_path: string;
-  abi_version: number;
   meta_name: string;
   meta_version: string;
   meta_description: string;
@@ -1251,7 +1245,7 @@ export interface BacktestTaskRecord {
   strategy_name: string;
   strategy_build_id: number;
   build_seq: number;
-  artifact_rel_path: string;
+  build_source_sha256: string;
   status: BacktestTaskStatus;
   request: BacktestTaskRequest;
   run_id: number | null;

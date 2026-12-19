@@ -1,7 +1,7 @@
 use crate::{LogChunk, Result, Store};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use flate2::{Compression, GzBuilder, read::MultiGzDecoder};
-use qsuite_storage::{StorageSettings, fs::atomic_write_file};
+use qsuite_storage::{StorageLayout, StorageSettings, fs::atomic_write_file};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -69,6 +69,8 @@ impl RollingLog {
         mut bytes: &[u8],
         condition: impl FnOnce() -> Result<bool>,
     ) -> Result<()> {
+        let parent = log_directory(&self.path)?;
+        qsuite_storage::fs::ensure_dir(parent, 0o750).map_err(io::Error::other)?;
         let Some(dir) = lock_log_dir(&self.path, true)? else {
             return Err(
                 io::Error::new(io::ErrorKind::NotFound, "job log directory is missing").into(),
@@ -237,14 +239,23 @@ fn compress(path: &Path, dry_run: bool) -> Result<bool> {
 
 pub fn maintain_job_logs(
     store: &Store,
+    layout: &StorageLayout,
     settings: &StorageSettings,
     now: DateTime<Utc>,
     dry_run: bool,
 ) -> Result<JobLogReport> {
     let mut report = JobLogReport::default();
-    for job in store.terminal_job_logs()? {
+    for job in store.terminal_task_logs()? {
         let job_id = job.id;
-        let path = job.path;
+        let path = layout.task_log_path(job_id);
+        let _lock = match lock_log_dir(&path, !dry_run) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => continue,
+            Err(error) => {
+                report.record_failure(job_id, &path, "lock log directory", error);
+                continue;
+            }
+        };
         let finished_at = match job.finished_at.as_deref().map(str::parse::<DateTime<Utc>>) {
             Some(Ok(finished_at)) => finished_at,
             Some(Err(error)) => {
@@ -258,14 +269,6 @@ pub fn maintain_job_logs(
                     "parse finished_at",
                     "missing terminal timestamp",
                 );
-                continue;
-            }
-        };
-        let _lock = match lock_log_dir(&path, !dry_run) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => continue,
-            Err(error) => {
-                report.record_failure(job_id, &path, "lock log directory", error);
                 continue;
             }
         };
@@ -324,6 +327,40 @@ pub fn maintain_job_logs(
                         report.record_failure(job_id, &path, "compress log segment", error)
                     }
                 }
+            }
+        }
+        if expired_job && !dry_run {
+            drop(_lock);
+            let _ = fs::remove_dir(layout.task_log_dir(job_id));
+        }
+    }
+    if layout.log_dir.is_dir() {
+        for entry in fs::read_dir(&layout.log_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("qsuited.log.")) else {
+                continue;
+            };
+            let raw = suffix.strip_suffix(".gz").unwrap_or(suffix);
+            let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") else {
+                continue;
+            };
+            if date >= now.date_naive() || date.to_string() != raw {
+                continue;
+            }
+            let end = date.and_hms_opt(23, 59, 59).unwrap().and_utc();
+            if terminal_age_exceeds(now, end, settings.job_log_retain_days) {
+                if delete(&entry.path(), dry_run)? {
+                    report.deleted_logs += 1;
+                }
+            } else if raw == suffix
+                && terminal_age_exceeds(now, end, settings.job_log_compress_after_days)
+                && compress(&entry.path(), dry_run)?
+            {
+                report.compressed_logs += 1;
             }
         }
     }

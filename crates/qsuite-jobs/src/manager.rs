@@ -391,8 +391,8 @@ impl JobManager {
         let efforts = store
             .jobs_missing_effort()?
             .into_iter()
-            .filter_map(|(id, path)| {
-                let config = read_mining_config(&path).ok()?;
+            .filter_map(|(id, raw_toml)| {
+                let config = parse_mining_config(&raw_toml).ok()?;
                 let effort = reasoning_effort(config.get("llm")?.as_table()?)?;
                 Some((id, effort.to_owned()))
             })
@@ -967,9 +967,7 @@ impl JobManager {
             }
         }
         let effort = config["llm"].as_table().and_then(reasoning_effort);
-        let job = self
-            .store()
-            .submit(self.layout(), &req, &snapshot, effort)?;
+        let job = self.store().submit(&req, &snapshot, effort)?;
         self.inner.wake.notify_one();
         self.inner.autoscaler.wake.notify_one();
         Ok(job)
@@ -1137,7 +1135,10 @@ impl JobManager {
     }
 
     pub fn public_mining_config(&self, job: &Job) -> Option<String> {
-        let mut config = read_mining_config(&job.config_toml_path).ok()?;
+        if job.config_toml.trim().is_empty() {
+            return None;
+        }
+        let mut config = parse_mining_config(&job.config_toml).ok()?;
         let llm = config.get_mut("llm")?.as_table_mut()?;
         if llm.contains_key("api_key") {
             llm.insert("api_key".into(), toml::Value::String("***".into()));
@@ -1147,7 +1148,8 @@ impl JobManager {
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
         let paths = self.recover_tasks()?;
-        for (id, path) in &paths {
+        for id in &paths {
+            let path = self.layout().task_log_path(*id);
             let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
             if let Err(error) = log.write_if(
                 b"[qsuited] Daemon restart: requeued job for recovery\n",
@@ -1174,8 +1176,8 @@ impl JobManager {
 
     pub async fn read_logs(&self, job_id: i64, offset: u64, limit: u64) -> Result<LogChunk> {
         self.blocking(move |manager| {
-            let job = manager.store().execution_state(job_id)?;
-            job_logs::read_logs(&job.log_path, offset, limit)
+            manager.store().execution_state(job_id)?;
+            job_logs::read_logs(&manager.layout().task_log_path(job_id), offset, limit)
         })
         .await
     }
@@ -1235,7 +1237,10 @@ impl JobManager {
     ) -> Result<()> {
         let mut cancellation = self.inner.cancellation.subscribe();
         let id = claimed.id;
-        let log = RollingLog::new(claimed.log_path, self.inner.cfg.storage.job_log_max_bytes);
+        let log = RollingLog::new(
+            self.layout().task_log_path(id),
+            self.inner.cfg.storage.job_log_max_bytes,
+        );
         loop {
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() {
@@ -1340,7 +1345,7 @@ impl JobManager {
         if job.study_id.is_some() {
             self.mining_study(job.study_id)?;
         }
-        let config = read_mining_config(&job.config_toml_path)?;
+        let config = parse_mining_config(&job.config_toml)?;
         let llm = config["llm"].as_table().expect("validated llm table");
         let model = self.store().get_model(job.model_id)?;
         validate_effort(llm, &model)?;

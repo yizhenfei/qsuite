@@ -184,8 +184,7 @@ fn mining_defaults_survive_restart_and_apply_to_file_submissions() {
             ..mining_request(3600, None)
         })
         .unwrap();
-    let cfg =
-        MineConfig::deserialize_toml(&fs::read_to_string(job.config_toml_path).unwrap()).unwrap();
+    let cfg = MineConfig::deserialize_toml(&job.config_toml).unwrap();
     assert_eq!(cfg.llm.batch_size, 11);
     assert_eq!(cfg.eval.start_date, "2022-01-01");
     assert_eq!(cfg.eval.end_date, None);
@@ -216,11 +215,8 @@ fn model_defaults_are_snapshotted_and_task_overrides_win() {
     }).unwrap();
     model.default_batch_size = Some(12);
     store.update_model(1, &model).unwrap();
-    let snapshot = |job: &Job| {
-        toml::from_str::<toml::Table>(&fs::read_to_string(&job.config_toml_path).unwrap()).unwrap()
-            ["llm"]
-            .clone()
-    };
+    let snapshot =
+        |job: &Job| toml::from_str::<toml::Table>(&job.config_toml).unwrap()["llm"].clone();
     let defaults = snapshot(&job);
     assert_eq!(defaults["reasoning_effort"].as_str(), Some("high"));
     assert_eq!(defaults["temperature"].as_float(), Some(0.0));
@@ -313,9 +309,21 @@ fn startup_backfills_missing_reasoning_effort_from_snapshots() {
     let job = submit(&manager, 3600, None);
     assert_eq!(job.reasoning_effort, None);
     let missing = submit(&manager, 3600, None);
+    manager
+        .db_pool()
+        .write_tx(move |tx| {
+            tx.execute(
+                "UPDATE jobs SET config_toml=?1 WHERE task_id=?2",
+                params!["[llm]\nreasoning_effort = 'medium'", job.id],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET config_toml='' WHERE task_id=?1",
+                [missing.id],
+            )?;
+            Ok::<_, JobsError>(())
+        })
+        .unwrap();
     drop(manager);
-    fs::write(&job.config_toml_path, "[llm]\nreasoning_effort = 'medium'").unwrap();
-    fs::remove_file(&missing.config_toml_path).unwrap();
     let reopened = JobManager::new(config).unwrap();
     let store = reopened.store();
     assert_eq!(
@@ -339,12 +347,17 @@ fn file_submissions_keep_an_independent_config_snapshot() {
             ..mining_request(3600, None)
         })
         .unwrap();
-    let job_dir = dir.path().join("home/jobs").join(job.id.to_string());
-    assert_eq!(job.config_toml_path, job_dir.join("config.toml"));
-    assert_eq!(job.log_path, job_dir.join("run.log"));
+    assert!(!manager.layout().home_dir.join("jobs").exists());
+    assert!(!manager.layout().task_log_dir(job.id).exists());
+    assert!(
+        serde_json::to_value(&job)
+            .unwrap()
+            .get("config_toml")
+            .is_none()
+    );
     fs::remove_file(source).unwrap();
 
-    let snapshot = fs::read_to_string(&job.config_toml_path).unwrap();
+    let snapshot = &job.config_toml;
     assert!(!snapshot.contains("model ="));
     assert!(snapshot.contains("extra_prompt = \"优先探索成交量结构因子\""));
     let public = manager.public_mining_config(&job).unwrap();
@@ -426,24 +439,27 @@ fn fitness_backfill_uses_only_accepted_mining_segment_scores_for_recorded_rounds
 fn submission_reuses_job_id_with_an_orphan_snapshot() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
-    let job_dir = manager.layout().job_dir(1);
-    let snapshot_path = manager.layout().job_config_path(1);
+    let job_dir = manager.layout().home_dir.join("jobs/1");
+    let snapshot_path = job_dir.join("config.toml");
     let unrelated = job_dir.join("keep.txt");
-    fs::create_dir(&job_dir).unwrap();
+    fs::create_dir_all(&job_dir).unwrap();
     fs::write(&snapshot_path, "orphaned snapshot").unwrap();
     fs::write(&unrelated, "keep").unwrap();
 
     let job = submit(&manager, 3600, None);
     assert_eq!(job.id, 1);
-    assert_eq!(job.config_toml_path, snapshot_path);
-    let snapshot = fs::read_to_string(snapshot_path).unwrap();
+    assert_eq!(
+        fs::read_to_string(snapshot_path).unwrap(),
+        "orphaned snapshot"
+    );
+    let snapshot = &job.config_toml;
     assert!(!snapshot.contains("model ="));
     assert!(!snapshot.contains("orphaned snapshot"));
     assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
 }
 
 #[test]
-fn failed_submission_commit_removes_its_job_directory() {
+fn failed_submission_commit_leaves_no_task_or_config() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let db = Connection::open(manager.layout().db_path()).unwrap();
@@ -460,23 +476,23 @@ fn failed_submission_commit_removes_its_job_directory() {
         Err(JobsError::Database(_))
     ));
     assert!(manager.store().list_jobs(None, 10, 0).unwrap().is_empty());
-    let job_dir = manager.layout().job_dir(1);
+    let job_dir = manager.layout().home_dir.join("jobs/1");
     assert!(!job_dir.exists());
 
-    fs::create_dir(&job_dir).unwrap();
+    fs::create_dir_all(&job_dir).unwrap();
     let unrelated = job_dir.join("keep.txt");
     fs::write(&unrelated, "keep").unwrap();
     assert!(matches!(
         manager.submit_mining_job(mining_request(3600, None)),
         Err(JobsError::Database(_))
     ));
-    assert!(!manager.layout().job_config_path(1).exists());
+    assert!(!job_dir.join("config.toml").exists());
     assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
 
     db.execute_batch("DROP TRIGGER reject_job;").unwrap();
     let job = submit(&manager, 3600, None);
     assert_eq!(job.id, 1);
-    assert!(job.config_toml_path.is_file());
+    assert!(!job.config_toml.is_empty());
 }
 
 #[test]
@@ -568,6 +584,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("backtest", 1, "init_backtests"),
                 ("backtest", 2, "backtest_study_binding"),
                 ("backtest", 3, "strategy_workbench"),
+                (
+                    "backtest",
+                    4,
+                    qsuite_backtest_store::BACKTEST_MIGRATIONS[3].name
+                ),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),
@@ -581,6 +602,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("factor", 11, "study_seed_runs"),
                 ("factor", 12, "study_combine_runs"),
                 ("factor", 13, "study_factor_sets"),
+                (
+                    "factor",
+                    14,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[13].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -595,6 +621,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 12, "background_tasks"),
                 ("jobs", 13, "job_fitness"),
                 ("jobs", 14, "provider_permits"),
+                ("jobs", 15, "inline_job_config_and_maintenance_state"),
             ]
         );
         let reopened = Store::open(&config.layout, &config.storage, true).unwrap();
@@ -685,7 +712,10 @@ async fn active_job_rolls_stdout_and_stderr_into_one_offset_stream() {
     assert!(live.content.contains("stderr-unique-marker"));
     assert!(live.content.contains("stdout-unique-marker\n"));
     assert!(live.content.contains("多字节输出\n"));
-    let first_segment = job.log_path.with_file_name("run.log.1.gz");
+    let first_segment = manager
+        .layout()
+        .task_log_path(job.id)
+        .with_file_name("run.log.1.gz");
     let mut gzip = MultiGzDecoder::new(File::open(first_segment).unwrap());
     let mut bytes = Vec::new();
     gzip.read_to_end(&mut bytes).unwrap();
@@ -711,12 +741,12 @@ async fn active_job_rolls_stdout_and_stderr_into_one_offset_stream() {
     assert!(tail.content.contains("graceful cancel"));
     assert!(tail.content.contains("stdout-final\n"));
     assert!(tail.eof);
-    for entry in fs::read_dir(job.log_path.parent().unwrap()).unwrap() {
+    for entry in fs::read_dir(manager.layout().task_log_path(job.id).parent().unwrap()).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|extension| extension == "gz") {
             let mut gzip = MultiGzDecoder::new(File::open(path).unwrap());
             assert_eq!(std::io::copy(&mut gzip, &mut std::io::sink()).unwrap(), 31);
-        } else if path == job.log_path {
+        } else if path == manager.layout().task_log_path(job.id) {
             assert!(path.metadata().unwrap().len() < 31);
         }
     }
@@ -752,13 +782,28 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
     )
     .unwrap();
     for job in [&old, &ready, &recent, &queued, &running] {
-        fs::write(&job.log_path, "喵!").unwrap();
+        fs::create_dir_all(manager.layout().task_log_dir(job.id)).unwrap();
+        fs::write(manager.layout().task_log_path(job.id), "喵!").unwrap();
     }
-    symlink(&broken.config_toml_path, &broken.log_path).unwrap();
-    let unrelated = old.log_path.with_file_name("run.log.notes");
+    fs::create_dir_all(manager.layout().task_log_dir(broken.id)).unwrap();
+    symlink(
+        manager.layout().db_path(),
+        manager.layout().task_log_path(broken.id),
+    )
+    .unwrap();
+    let unrelated = manager
+        .layout()
+        .task_log_path(old.id)
+        .with_file_name("run.log.notes");
     fs::write(&unrelated, "keep").unwrap();
-    let expired_roll = ready.log_path.with_file_name("run.log.1.gz");
-    let roll = ready.log_path.with_file_name("run.log.2.gz");
+    let expired_roll = manager
+        .layout()
+        .task_log_path(ready.id)
+        .with_file_name("run.log.1.gz");
+    let roll = manager
+        .layout()
+        .task_log_path(ready.id)
+        .with_file_name("run.log.2.gz");
     let write_archive = |path: &Path, text: &str, age| {
         let mut gzip = GzEncoder::new(File::create(path).unwrap(), Compression::fast());
         gzip.write_all(text.as_bytes()).unwrap();
@@ -775,7 +820,10 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
         (2, 6, 7)
     );
     write_archive(&expired_roll, "obsolete", 10);
-    let staged = ready.log_path.with_file_name("run.log.2");
+    let staged = manager
+        .layout()
+        .task_log_path(ready.id)
+        .with_file_name("run.log.2");
     fs::write(&staged, "abc").unwrap();
     let modified = SystemTime::from(now) - Duration::from_secs(5 * 86400);
     File::open(&staged)
@@ -787,25 +835,29 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
         job_log_compress_after_days: 3,
         ..config.storage.clone()
     };
-    let dry = maintain_job_logs(manager.store(), &settings, now, true).unwrap();
+    let dry = maintain_job_logs(manager.store(), manager.layout(), &settings, now, true).unwrap();
     assert_eq!((dry.compressed_logs, dry.deleted_logs), (2, 2));
     assert_eq!(dry.failures.len(), 1);
     assert_eq!(dry.failures[0].job_id, broken.id);
-    assert_eq!(dry.failures[0].path, broken.log_path);
+    assert_eq!(
+        dry.failures[0].path,
+        manager.layout().task_log_path(broken.id)
+    );
     assert!(dry.failures[0].error.contains("regular file"));
-    assert!(old.log_path.is_file());
+    assert!(manager.layout().task_log_path(old.id).is_file());
     assert!(expired_roll.is_file());
-    let snapshot = fs::read(&ready.config_toml_path).unwrap();
+    let snapshot = manager.store().get_job(ready.id).unwrap().config_toml;
 
     let second = Store::open(&config.layout, &settings, false).unwrap();
     let barrier = Barrier::new(2);
     let reports = std::thread::scope(|scope| {
         let manual = scope.spawn(|| {
             barrier.wait();
-            maintain_job_logs(&second, &settings, now, false).unwrap()
+            maintain_job_logs(&second, manager.layout(), &settings, now, false).unwrap()
         });
         barrier.wait();
-        let scheduled = maintain_job_logs(manager.store(), &settings, now, false).unwrap();
+        let scheduled =
+            maintain_job_logs(manager.store(), manager.layout(), &settings, now, false).unwrap();
         [scheduled, manual.join().unwrap()]
     });
     assert_eq!(
@@ -823,20 +875,39 @@ async fn terminal_log_maintenance_retains_before_compression_and_serializes_call
         2
     );
     assert!(reports.iter().all(|report| report.failures.len() == 1));
-    for path in [&old.log_path, &ready.log_path, &expired_roll, &staged] {
+    for path in [
+        &manager.layout().task_log_path(old.id),
+        &manager.layout().task_log_path(ready.id),
+        &expired_roll,
+        &staged,
+    ] {
         assert!(!path.exists());
     }
-    for path in [&roll, &recent.log_path, &queued.log_path, &running.log_path] {
+    for path in [
+        &roll,
+        &manager.layout().task_log_path(recent.id),
+        &manager.layout().task_log_path(queued.id),
+        &manager.layout().task_log_path(running.id),
+    ] {
         assert!(path.is_file());
     }
-    assert!(ready.log_path.with_file_name("run.log.gz").is_file());
+    assert!(
+        manager
+            .layout()
+            .task_log_path(ready.id)
+            .with_file_name("run.log.gz")
+            .is_file()
+    );
     assert_eq!(roll.metadata().unwrap().modified().unwrap(), modified);
-    assert_eq!(fs::read(&ready.config_toml_path).unwrap(), snapshot);
+    assert_eq!(
+        manager.store().get_job(ready.id).unwrap().config_toml,
+        snapshot
+    );
     assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
     assert_eq!(manager.store().get_job(ready.id).unwrap().total_rounds, 7);
     assert_eq!(
-        fs::read_link(&broken.log_path).unwrap(),
-        broken.config_toml_path
+        fs::read_link(manager.layout().task_log_path(broken.id)).unwrap(),
+        manager.layout().db_path()
     );
     let archived = manager.read_logs(ready.id, 2, 2).await.unwrap();
     assert_eq!(archived.content, before.content);
@@ -1093,7 +1164,7 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
         assert!(w.dir.join("home/db/qsuite.db").is_file());
         w.log(&format!("key: {}", w.ctx.api_key));
         w.log("other-secret-4567");
-        w.log(&fs::read_to_string(&w.ctx.job.config_toml_path).unwrap());
+        w.log(&w.ctx.job.config_toml.clone());
         if w.ctx.job.waves_completed == 0 {
             w.start(41);
             w.round(1, 1, 100000);
@@ -1933,8 +2004,7 @@ fn study_jobs_snapshot_filter_and_cancel() {
         ..mining_request(3600, None)
     };
     let job = manager.submit_mining_job(request()).unwrap();
-    let config: toml::Table =
-        toml::from_str(&fs::read_to_string(&job.config_toml_path).unwrap()).unwrap();
+    let config: toml::Table = toml::from_str(&job.config_toml).unwrap();
     let eval = &config["eval"];
     assert_eq!(eval["start_date"].as_str(), Some("2024-01-05"));
     assert_eq!(eval["benchmark"].as_str(), Some("000300.SH"));
@@ -2412,4 +2482,74 @@ async fn seed_zero_capacity_shutdown_preserves_running_attempt() {
     let run = store.get_study_seed_run(id).unwrap();
     assert_eq!(run.status, StudySeedRunStatus::Running);
     assert_eq!(run.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn retry_uses_inline_config_and_writes_the_first_log_in_a_new_directory() {
+    let (_dir, config) = fixture(|w| {
+        w.log("retry started");
+        w.start(123);
+        w.wait(|| false);
+        0
+    });
+    let manager = JobManager::new(config).unwrap();
+    let original = submit(&manager, 3600, None);
+    manager.cancel_job(original.id).unwrap();
+    let retry = manager.retry(original.id, "retry").unwrap().task_id;
+    assert_ne!(retry, original.id);
+    assert!(!manager.layout().task_log_dir(retry).exists());
+    let (stop, worker) = scheduler(&manager);
+    let running = wait_for(&manager, retry, |job| job.current_run_id == Some(123)).await;
+    assert_eq!(running.config_toml, original.config_toml);
+    let logs = manager.read_logs(retry, 0, 4096).await.unwrap();
+    assert!(logs.content.contains("retry started"), "{}", logs.content);
+    manager.cancel_job(retry).unwrap();
+    terminal(&manager, retry).await;
+    stop_scheduler(stop, worker).await;
+}
+
+#[test]
+fn daily_logs_and_expired_task_directories_are_collected() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    let layout = manager.layout();
+    let job = manager.cancel_job(submit(&manager, 3600, None).id).unwrap();
+    let now = job
+        .finished_at
+        .unwrap()
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        + chrono::TimeDelta::days(14);
+    fs::create_dir_all(layout.task_log_dir(job.id)).unwrap();
+    fs::write(layout.task_log_path(job.id), "expired").unwrap();
+    let daily = |days| {
+        layout.log_dir.join(format!(
+            "qsuited.log.{}",
+            (now - chrono::TimeDelta::days(days)).date_naive()
+        ))
+    };
+    for days in [0, 5, 14] {
+        fs::write(daily(days), "log").unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(daily(0), daily(15)).unwrap();
+    let settings = StorageSettings {
+        job_log_retain_days: 10,
+        job_log_compress_after_days: 3,
+        ..Default::default()
+    };
+    for dry in [true, false] {
+        let report = maintain_job_logs(manager.store(), layout, &settings, now, dry).unwrap();
+        assert_eq!((report.deleted_logs, report.compressed_logs), (2, 1));
+        assert_eq!(layout.task_log_dir(job.id).exists(), dry);
+        assert_eq!(daily(14).exists(), dry);
+        assert_eq!(daily(5).exists(), dry);
+        assert_eq!(
+            Path::new(&format!("{}.gz", daily(5).display())).exists(),
+            !dry
+        );
+        assert!(daily(0).is_file());
+        #[cfg(unix)]
+        assert!(daily(15).is_symlink());
+    }
 }

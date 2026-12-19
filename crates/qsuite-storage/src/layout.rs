@@ -76,19 +76,17 @@ impl StorageLayout {
         Ok(())
     }
 
-    fn writable_dirs(&self) -> [(PathBuf, u32); 11] {
+    fn writable_dirs(&self) -> [(PathBuf, u32); 9] {
         [
             (self.backup_dir.clone(), 0o700),
-            (self.db_dir(), 0o750),
-            (self.strategies_dir(), 0o750),
-            (self.factors_artifacts_dir(), 0o750),
-            (self.backtests_artifacts_dir(), 0o750),
-            (self.models_artifacts_dir(), 0o750),
-            (self.jobs_dir(), 0o750),
-            (self.log_dir.clone(), 0o750),
-            (self.cache_dir.clone(), 0o750),
             (self.backup_daily_dir(), 0o700),
             (self.backup_weekly_dir(), 0o700),
+            (self.backup_blobs_dir(), 0o700),
+            (self.db_dir(), 0o750),
+            (self.blobs_dir(), 0o750),
+            (self.log_dir.clone(), 0o750),
+            (self.tasks_logs_dir(), 0o750),
+            (self.cache_dir.clone(), 0o750),
         ]
     }
 
@@ -146,40 +144,44 @@ impl StorageLayout {
         self.market_dir.join("manifest.history")
     }
 
-    pub fn artifacts_dir(&self) -> PathBuf {
-        self.home_dir.join("artifacts")
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.home_dir.join("blobs")
     }
 
-    pub fn strategies_dir(&self) -> PathBuf {
-        self.artifacts_dir().join("strategies")
+    pub fn blob_path(&self, sha256: &str) -> Result<PathBuf> {
+        crate::blobs::blob_path(&self.blobs_dir(), sha256)
     }
 
-    pub fn factors_artifacts_dir(&self) -> PathBuf {
-        self.artifacts_dir().join("factors")
+    pub fn backup_blobs_dir(&self) -> PathBuf {
+        self.backup_dir.join("blobs")
     }
 
-    pub fn backtests_artifacts_dir(&self) -> PathBuf {
-        self.artifacts_dir().join("backtests")
+    pub fn tasks_logs_dir(&self) -> PathBuf {
+        self.log_dir.join("tasks")
     }
 
-    pub fn models_artifacts_dir(&self) -> PathBuf {
-        self.artifacts_dir().join("models")
+    pub fn task_log_dir(&self, task_id: i64) -> PathBuf {
+        self.tasks_logs_dir().join(task_id.to_string())
     }
 
-    pub fn jobs_dir(&self) -> PathBuf {
-        self.home_dir.join("jobs")
+    pub fn task_log_path(&self, task_id: i64) -> PathBuf {
+        self.task_log_dir(task_id).join("run.log")
     }
 
-    pub fn job_dir(&self, job_id: i64) -> PathBuf {
-        self.jobs_dir().join(job_id.to_string())
+    pub fn daemon_file_log_enabled(&self) -> bool {
+        self.log_source != PathSource::Derived
     }
 
-    pub fn job_config_path(&self, job_id: i64) -> PathBuf {
-        self.job_dir(job_id).join("config.toml")
+    pub fn local_worker_config_path(&self) -> PathBuf {
+        self.cache_dir.join("local-qworker.toml")
     }
 
-    pub fn job_log_path(&self, job_id: i64) -> PathBuf {
-        self.job_dir(job_id).join("run.log")
+    pub fn strategy_build_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("strategy-build")
+    }
+
+    pub fn strategies_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("strategies")
     }
 
     pub fn backup_daily_dir(&self) -> PathBuf {
@@ -242,11 +244,7 @@ mod tests {
             "db",
             "market/manifest.history",
             "market/patches",
-            "artifacts/strategies",
-            "artifacts/factors",
-            "artifacts/backtests",
-            "artifacts/models",
-            "jobs",
+            "blobs",
             "cache",
         ] {
             assert!(home.join(relative).is_dir(), "{relative}");
@@ -255,11 +253,26 @@ mod tests {
         assert!(dir.path().join("external/backups/weekly").is_dir());
         assert!(dir.path().join("external/logs").is_dir());
         assert_eq!(layout.db_path(), home.join("db/qsuite.db"));
-        assert_eq!(layout.job_config_path(42), home.join("jobs/42/config.toml"));
-        assert_eq!(layout.job_log_path(42), home.join("jobs/42/run.log"));
+        assert!(!home.join("artifacts").exists());
+        assert!(!home.join("jobs").exists());
+        assert!(dir.path().join("external/backups/blobs").is_dir());
+        assert!(dir.path().join("external/logs/tasks").is_dir());
+        assert_eq!(
+            layout.task_log_path(42),
+            dir.path().join("external/logs/tasks/42/run.log")
+        );
+        assert!(!layout.daemon_file_log_enabled());
+        layout.log_source = PathSource::Config;
+        assert!(layout.daemon_file_log_enabled());
+        assert_eq!(
+            layout.local_worker_config_path(),
+            home.join("cache/local-qworker.toml")
+        );
+        assert!(!layout.strategies_cache_dir().exists());
+        assert!(!layout.strategy_build_cache_dir().exists());
         assert!(!layout.lock_file().exists());
         assert!(!layout.db_path().exists());
-        assert!(!layout.job_dir(42).exists());
+        assert!(!layout.task_log_dir(42).exists());
 
         #[cfg(unix)]
         {
@@ -269,6 +282,7 @@ mod tests {
                 &layout.backup_dir,
                 &layout.backup_daily_dir(),
                 &layout.backup_weekly_dir(),
+                &layout.backup_blobs_dir(),
             ] {
                 assert_eq!(
                     std::fs::metadata(dir).unwrap().permissions().mode() & 0o077,

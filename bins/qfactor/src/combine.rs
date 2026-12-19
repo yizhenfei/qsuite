@@ -277,7 +277,7 @@ pub(super) fn execute(
             .collect();
         let (saved, _) = store.archive_lgbm_factor_in_study(
             study_id.unwrap(),
-            &layout.models_artifacts_dir(),
+            &layout.blobs_dir(),
             CreateLgbmFactorInput {
                 factor_set_id,
                 base_factor_id: None,
@@ -286,7 +286,7 @@ pub(super) fn execute(
                 parent_ids: &parent_ids,
                 train_min_list_days: scope.config.min_list_days,
                 input_factors: &input_factors,
-                model_artifacts: &[],
+                model_blob_sha256: "",
                 report: &result,
             },
         )?;
@@ -325,7 +325,8 @@ pub(super) fn show(out: &mut dyn Write, spec: &LgbmFactorSpec) -> io::Result<()>
         spec.oos_predicted_cells
     )?;
     report::json(out, &spec.combine_config)?;
-    writeln!(out, "Saved models: {}", spec.model_artifacts.len())?;
+    writeln!(out, "Saved models: {}", spec.folds.len())?;
+    writeln!(out, "Model blob: {}", spec.model_blob_sha256)?;
     writeln!(out, "\nWalk-forward folds ({})", spec.folds.len())?;
     let folds = spec
         .folds
@@ -409,7 +410,7 @@ pub(super) fn evaluate(
 ) -> Result<FactorEvalReport, Failure> {
     evaluate_archived_lgbm_factor(
         spec,
-        &layout.models_artifacts_dir(),
+        &layout.blobs_dir(),
         library_path,
         context,
         config,

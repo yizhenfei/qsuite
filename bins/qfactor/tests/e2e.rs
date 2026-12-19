@@ -295,8 +295,7 @@ fn capabilities_json_without_data_store() {
             "market_source": "derived",
             "market_read_only": false,
             "db_path": home.join("db/qsuite.db"),
-            "artifacts_dir": home.join("artifacts"),
-            "jobs_dir": home.join("jobs"),
+            "blobs_dir": home.join("blobs"),
             "log_dir": home.join("logs"),
             "log_source": "derived",
             "cache_dir": home.join("cache"),
@@ -1018,7 +1017,6 @@ fn combine_runs_and_archives_named_factor_pool() {
     assert_eq!(spec.feature_importance.len(), 2);
     assert!(exported.fold_models.is_empty());
 
-    use sha2::{Digest, Sha256};
     let store = qsuite_factor_store::FactorStore::open_cli_default(dir.join("db/qsuite.db"));
     assert_eq!(
         spec.input_factors
@@ -1030,23 +1028,16 @@ fn combine_runs_and_archives_named_factor_pool() {
             store.get_factor("momentum").unwrap().expr_toml,
         ]
     );
-    assert_eq!(spec.model_artifacts.len(), exported.folds.len());
-    for (artifact, fold) in spec.model_artifacts.iter().zip(&exported.folds) {
+    let blobs = dir.join("blobs");
+    let bundle = qsuite_storage::blobs::read_blob(&blobs, &spec.model_blob_sha256).unwrap();
+    let models = qsuite_combine::decode_fold_models_blob(&bundle).unwrap();
+    assert_eq!(models.len(), exported.folds.len());
+    for (artifact, fold) in models.iter().zip(&exported.folds) {
         assert_eq!(artifact.fold_index, fold.fold_index);
         assert_eq!(artifact.pred_start, fold.pred_start);
         assert_eq!(artifact.pred_end, fold.pred_end);
         assert_eq!(artifact.best_iteration, fold.best_iteration);
-        assert_eq!(
-            artifact.model_path,
-            format!(
-                "{}/fold_{}.txt",
-                &exported.combo_hash[..16],
-                fold.fold_index
-            )
-        );
-        let bytes = fs::read(dir.join("artifacts/models").join(&artifact.model_path)).unwrap();
-        assert!(!bytes.is_empty());
-        assert_eq!(artifact.sha256, format!("{:x}", Sha256::digest(&bytes)));
+        assert!(!artifact.model_str.is_empty());
     }
     let show = call(&["show", "lgbm_v1"], 0);
     assert!(show.contains(&format!("Saved models: {}", exported.folds.len())));
@@ -1102,9 +1093,8 @@ fn combine_runs_and_archives_named_factor_pool() {
         1,
     );
 
-    let artifact = &spec.model_artifacts[0];
     fs::write(
-        dir.join("artifacts/models").join(&artifact.model_path),
+        qsuite_storage::blobs::blob_path(&blobs, &spec.model_blob_sha256).unwrap(),
         "tampered",
     )
     .unwrap();

@@ -29,7 +29,7 @@ use qsuite_jobs::{
     BackgroundTaskPage, CombineRunListFilter, CostPolicy, JobManager, JobSortField, JobSortOrder,
     JobStatus, JobStatusFilter, JobsError, MiningDefaults, PricingSourceInput, ServiceStatus,
     SiteSettings, SubmitBackgroundTaskInput, SubmitMiningJobRequest, UpdateAutoscalerSettingsInput,
-    UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
+    UpdateSiteSettingsInput,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::fs::disk_usage;
@@ -1162,7 +1162,7 @@ fn storage_status(manager: &JobManager) -> qsuite_jobs::Result<Value> {
     let db_path = layout.db_path();
     let mut wal_path = db_path.as_os_str().to_owned();
     wal_path.push("-wal");
-    let timestamps = maintenance_timestamps(layout);
+    let timestamps = manager.store().maintenance_timestamps()?;
 
     Ok(json!({
         "config_path": layout.config_path.as_ref().map(|path| path.to_string_lossy()),
@@ -1173,8 +1173,7 @@ fn storage_status(manager: &JobManager) -> qsuite_jobs::Result<Value> {
         "market_source": layout.market_source,
         "market_read_only": layout.market_read_only,
         "db_path": db_path.to_string_lossy(),
-        "artifacts_dir": layout.artifacts_dir().to_string_lossy(),
-        "jobs_dir": layout.jobs_dir().to_string_lossy(),
+        "blobs_dir": layout.blobs_dir().to_string_lossy(),
         "log_dir": layout.log_dir.to_string_lossy(),
         "log_source": layout.log_source,
         "cache_dir": layout.cache_dir.to_string_lossy(),

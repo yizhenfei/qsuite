@@ -6,6 +6,14 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    #[error("invalid blob SHA-256: {0:?}")]
+    InvalidBlobHash(String),
+    #[error("SHA-256 mismatch for blob {} (expected {expected}, found {found})", path.display())]
+    BlobHashMismatch {
+        path: PathBuf,
+        expected: String,
+        found: String,
+    },
     #[error("invalid input: {0}")]
     InvalidInput(&'static str),
     #[error("task migration failed: {0}")]

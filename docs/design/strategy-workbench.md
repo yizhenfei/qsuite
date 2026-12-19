@@ -18,9 +18,9 @@
 2. **单文件 `lib.rs` + 内置 SDK 离线亚秒级编译**：
    - 在线策略工程聚焦纯策略逻辑（单文件 `src/lib.rs`，仅依赖 Rust `std` 与零外部依赖的 `qsuite-strategy-sdk`）；
    - 服务端将当前版本的 `qsuite-strategy-sdk` 源码内嵌于二进制中，运行期幂等释放至 `<cache_dir>/strategy-build/` 并复用持久化 `CARGO_TARGET_DIR` 执行 `cargo build --release --offline`：无需访问外网 `crates.io`、不依赖生产服务器保留仓库源码树，首次构建约 1 秒、增量修改构建低于 0.5 秒。
-3. **编译即冻结不可变构建版本（`StrategyBuild`），回测 100% 精确溯源**：
-   - 每次编译并通过 ABI 校验后，自动生成单调递增的不可变构建版本（`v1, v2, ...`），固化当时的源码快照、`plugin_sha256`、动态库产物、从插件提取的 `StrategyMeta` 以及槽位/参数契约快照；
-   - 研究课题内的每一次回测均精确绑定具体的 `strategy_build_id`，即便后续在策略库继续编辑草稿或编译新版本，历史回测记录依然可 100% 还原当时的源码与二进制指纹。
+3. **编译即冻结跨平台不可变构建版本（`StrategyBuild`），平台动态库透明按需缓存**：
+   - 每次编译并通过 ABI 校验后，自动生成单调递增的不可变逻辑构建版本（`v1, v2, ...`），在 `strategy_builds` 表固化当时的源码快照（`source_code` + `source_sha256`）、从插件提取的 `StrategyMeta` 以及槽位/参数契约快照，**不把平台或工具链耦合的动态库二进制路径或宿主二进制哈希写入构建版本契约**；
+   - 编译产出的平台动态库按 `(ABI_VERSION, LAYOUT_HASH, OS, ARCH)` 隔离缓存在 `<cache_dir>/strategies/abi-v<ABI>-<HASH>-<OS>-<ARCH>/<source_sha256>.<ext>`（不入备份）；当跨平台恢复数据库（如 Linux 生产库恢复至 macOS 开发沙盒）、升级 QSuite SDK ABI 或清空 `cache/` 后执行回测时，`qsuited` 自动持编译锁基于 `strategy_builds.source_code` 离线透明补编至缓存（约 0.5~1s），不污染 `build_seq`、零人工干预；单次回测实际执行的动态库指纹继续记入 `backtest_runs.plugin_sha256` 供运行审计。
 4. **控制面与算力面彻底分离（重计算 100% 卸载至 `qworker`）**：
    - 生成的用户策略临时工程默认开启 `[lints.rust] unsafe_code = "deny"`（SDK `export_strategy!` 导出入口内部单独豁免 `#[allow(unsafe_code)]`），编译后通过受超时保护的 `qbacktest inspect` 独立子进程提取 `StrategyMeta`，保证无远程节点在线时的代码编辑迭代依然保持亚秒级响应；
    - **所有历史回测行情加载、挂载因子/LightGBM 信号求值与 `BacktestEngine` 撮合模拟一律卸载至无状态 `qworker` 执行**（`qsuited` 控制面不链接 `qsuite-backtest` 或 `qsuite-plugin-loader`，绝不在主节点加载全市场 Parquet）：动态库二进制通过 `QSW1` 二进制附件段下发至 `qworker`，复用 `qworker` 的 `SharedDataEngine`（远程节点透明走 `CasMarketStore` 按需拉取）与 `ComputePool` 多核并行求值信号，支持交易日粒度的毫秒级协作取消、断连自动重派及 `CloudAutoscaler` 弹性扩缩容唤醒。
@@ -36,7 +36,7 @@ flowchart LR
     subgraph GlobalLib["全局策略库 (跨课题共用)"]
         Draft["策略草稿源码 (strategies)"]
         Compiler["内置 SDK 离线编译器 (cargo --offline)"]
-        Build["不可变构建版本 v1..vN (strategy_builds + artifacts/strategies/<sha256>)"]
+        Build["不可变源码构建版本 v1..vN (strategy_builds + cache/strategies/ 按需缓存)"]
         Draft -->|"编译构建 + ABI 校验"| Compiler --> Build
     end
 
@@ -82,11 +82,11 @@ flowchart LR
 
 ### 3.1 目录布局与缓存复用
 
-在 `StorageLayout` 的 `<cache_dir>` 与 `<home_dir>` 下采用如下确定性路径：
+在 `StorageLayout` 的 `<cache_dir>` 与 `<log_dir>` 下采用如下确定性路径：
 
 ```text
 <cache_dir>/strategy-build/
-├── sdk-v2-<layout_hash>/           # 从二进制内嵌源码幂等释放的 qsuite-strategy-sdk 只读包
+├── sdk-v<ABI>-<layout_hash>/       # 从二进制内嵌源码幂等释放的 qsuite-strategy-sdk 只读包
 │   ├── Cargo.toml
 │   └── src/{lib.rs, types.rs, context.rs, ffi.rs}
 ├── target/                         # 跨策略共享的 Cargo release 编译缓存（含 cargo 原生文件锁）
@@ -95,12 +95,13 @@ flowchart LR
         ├── Cargo.toml
         └── src/lib.rs
 
-<home_dir>/artifacts/strategies/
-└── <plugin_sha256>.<dylib|so>      # 内容寻址、原子落盘的策略动态库持久化产物
+<cache_dir>/strategies/
+└── abi-v<ABI>-<layout_hash>-<os>-<arch>/
+    └── <source_sha256>.<dylib|so>  # 按平台与 SDK ABI 隔离的动态库缓存（Cache Miss 时按库内 source_code 自动透明补编）
 
-<home_dir>/artifacts/backtests/tasks/
+<log_dir>/tasks/
 └── <task_id>/
-    └── run.log                     # 异步策略回测任务的运行与策略输出日志
+    └── run.log[.*.gz]              # 统一流式回测任务运行日志（RollingLog 滚动、终态压缩与超期清理）
 ```
 
 ### 3.2 编译与 ABI 校验流水线
@@ -116,16 +117,17 @@ flowchart LR
 5. **子进程 ABI 与元数据提取**：
    - 若 `cargo` 退出码为 `0`，调用独立子进程 `qbacktest --config <cfg> inspect --format json <cdylib_path>`（施加 `10s` 超时保护）校验 `ABI_VERSION`、`LAYOUT_HASH` 并读取 `StrategyMeta`；
    - 若用户忘记调用 `qsuite_strategy_sdk::export_strategy!(...)`，`inspect` 会明确返回缺失入口符号 `qbt_plugin_entry` 的中文友好诊断。
-6. **内容寻址原子归档**：
-   - 计算动态库 `plugin_sha256`，通过 `qsuite_storage::fs::atomic_write_bytes` 写入 `<home_dir>/artifacts/strategies/<plugin_sha256>.<ext>`，随后写入 `strategy_builds` 表并更新 `strategies.latest_build_id`。
+6. **平台 ABI 缓存落盘与跨平台版本冻结**：
+   - 计算 `source_sha256`，通过 `qsuite_storage::fs::atomic_write_bytes` 将动态库写入 `<cache_dir>/strategies/abi-v<ABI>-<LAYOUT_HASH>-<OS>-<ARCH>/<source_sha256>.<ext>`，随后将跨平台无关的构建快照写入 `strategy_builds` 表并更新 `strategies.latest_build_id`。
+   - 回测派发阶段调用 `StrategyCompiler::ensure_compiled(&build.source_sha256, &build.source_code)`：命中当前平台 ABI 缓存时直接零编译读取；未命中时持 `compile.lock` 双检锁自动透明离线编译并写入缓存，同时通过后台 GC 自动清理过期的 `abi-v*` / `sdk-v*` 目录及已删除策略的孤立缓存文件。
 
 ---
 
 ## 4. 数据库 Schema 演进与 CLI 扩展
 
-### 4.1 `backtest` 命名空间 Migration `v3: strategy_workbench`
+### 4.1 `backtest` 命名空间 Migration `v3` 与 `v4: strategy_source_builds`
 
-在 `crates/qsuite-backtest-store` 中新增第 3 版迁移，零损保留所有存量 `backtest_runs` 记录：
+在 `v3` 建立策略工作台表结构基础上，通过 `v4`（`strategy_source_builds`）移除 `strategy_builds` 上与单机平台强耦合的 `artifact_rel_path`、`plugin_sha256`、`abi_version` 三列，收敛后的逻辑结构如下：
 
 ```sql
 CREATE TABLE strategies (
@@ -151,9 +153,6 @@ CREATE TABLE strategy_builds (
     build_seq           INTEGER NOT NULL CHECK (build_seq >= 1),
     source_code         TEXT NOT NULL,
     source_sha256       TEXT NOT NULL,
-    plugin_sha256       TEXT NOT NULL,
-    artifact_rel_path   TEXT NOT NULL,
-    abi_version         INTEGER NOT NULL,
     meta_name           TEXT NOT NULL,
     meta_version        TEXT NOT NULL,
     meta_description    TEXT NOT NULL,

@@ -312,7 +312,7 @@ fn concurrent_readers_and_stores_share_one_database() {
     let backtests = BacktestStore::open_cli(&path).unwrap();
     let stored_jobs = jobs.store().list_jobs(None, 1000, 0).unwrap();
     assert_eq!(stored_jobs.len(), JOB_WRITERS * WRITES);
-    assert!(stored_jobs.iter().all(|job| job.config_toml_path.is_file()));
+    assert!(stored_jobs.iter().all(|job| !job.config_toml.is_empty()));
     assert_eq!(backtests.list_runs(None).unwrap().len(), WRITES);
     let run = backtests.get_run("trial 0").unwrap();
     assert_eq!(run.equity_curve.len(), result().equity_curve.len());
@@ -434,15 +434,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 4 WHERE namespace = 'backtest' AND version = 3",
+        "UPDATE schema_migrations SET version = 5 WHERE namespace = 'backtest' AND version = 4",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 4,
-            supported: 3
+            found: 5,
+            supported: 4
         })
     ));
 }

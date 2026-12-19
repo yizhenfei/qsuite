@@ -7,7 +7,6 @@ use qsuite_pricing::{
 };
 use qsuite_storage::{
     StorageError, StorageLayout, StorageSettings,
-    fs::atomic_write_str,
     sqlite::{self, Migration, SqliteConfig, SqlitePool},
 };
 use rusqlite::{
@@ -104,6 +103,12 @@ pub const JOBS_MIGRATIONS: &[Migration] = &[
     },
  Migration {namespace:NAMESPACE,version:14,name:"provider_permits",sql:"ALTER TABLE llm_providers ADD COLUMN max_concurrent_requests INTEGER NOT NULL DEFAULT 4 CHECK(max_concurrent_requests BETWEEN 1 AND 4294967295);
 UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"},
+    Migration {
+        namespace: NAMESPACE,
+        version: 15,
+        name: "inline_job_config_and_maintenance_state",
+        sql: "ALTER TABLE jobs ADD COLUMN config_toml TEXT NOT NULL DEFAULT '';",
+    },
 ];
 const READ_CONNECTIONS: usize = 4;
 
@@ -113,9 +118,8 @@ pub struct Store {
     pool: SqlitePool,
 }
 
-pub(crate) struct TerminalJobLog {
+pub(crate) struct TerminalTaskLog {
     pub id: i64,
-    pub path: PathBuf,
     pub finished_at: Option<String>,
 }
 
@@ -190,7 +194,8 @@ pub struct Job {
     pub status: JobStatus,
     pub title: String,
     pub stop_reason: Option<String>,
-    pub config_toml_path: PathBuf,
+    #[serde(skip_serializing)]
+    pub config_toml: String,
     #[serde(flatten)]
     pub cost_policy: CostPolicy,
     pub currency: String,
@@ -211,7 +216,6 @@ pub struct Job {
     pub consecutive_failures: u64,
     pub current_run_id: Option<i64>,
     pub current_pid: Option<u32>,
-    pub log_path: PathBuf,
     pub error_message: Option<String>,
     pub created_at: String,
     pub started_at: Option<String>,
@@ -450,7 +454,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         status,
         title: row.get("title")?,
         stop_reason: row.get("stop_reason")?,
-        config_toml_path: PathBuf::from(row.get::<_, String>("config_toml_path")?),
+        config_toml: row.get("config_toml")?,
         model_id: row.get::<_, Option<i64>>("model_id")?.unwrap_or_default(),
         pricing_model: row.get("pricing_model")?,
         reasoning_effort: row.get("reasoning_effort")?,
@@ -489,7 +493,6 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         consecutive_failures: row.get("consecutive_failures")?,
         current_run_id: row.get("current_run_id")?,
         current_pid: row.get("current_pid")?,
-        log_path: PathBuf::from(row.get::<_, String>("log_path")?),
         error_message: row.get("error_message")?,
         created_at: row.get("created_at")?,
         started_at: row.get("started_at")?,
@@ -689,9 +692,139 @@ fn window_snapshot(db: &Connection, job: &Job) -> Result<WindowSnapshot> {
     Ok(snapshot)
 }
 
-fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
-    qsuite_factor_store::migrate_factor_namespace(db)
-        .map_err(|error| JobsError::Invalid(error.to_string()))?;
+fn copy_task_logs(layout: &StorageLayout, id: i64, source: &Path) -> Result<()> {
+    let source = match source.canonicalize() {
+        Ok(path) if path.starts_with(layout.home_dir.canonicalize()?) => path,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let dest = layout.task_log_dir(id);
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_file() || !name.to_string_lossy().starts_with("run.log") {
+            continue;
+        }
+        let target = dest.join(name);
+        if target.try_exists()? {
+            continue;
+        }
+        qsuite_storage::fs::ensure_dir(&dest, 0o750)?;
+        if fs::hard_link(entry.path(), &target).is_err() {
+            qsuite_storage::fs::atomic_write_file(&target, |out| {
+                let mut input = fs::File::open(entry.path())?;
+                std::io::copy(&mut input, out)?;
+                out.set_modified(input.metadata()?.modified()?)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_job_files(tx: &Transaction<'_>, layout: Option<&StorageLayout>) -> Result<()> {
+    let pk = if tx
+        .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='task_id'")?
+        .exists([])?
+    {
+        "task_id"
+    } else {
+        "id"
+    };
+    let jobs = tx
+        .prepare(&format!(
+            "SELECT {pk}, config_toml_path, log_path, current_run_id FROM jobs ORDER BY {pk}"
+        ))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, config, log, run) in jobs {
+        let legacy = layout.map(|l| l.home_dir.join("jobs").join(id.to_string()));
+        let mut snapshot = legacy
+            .iter()
+            .map(|dir| dir.join("config.toml"))
+            .chain(std::iter::once(PathBuf::from(&config)).filter(|p| !p.as_os_str().is_empty()))
+            .filter(|p| p.is_file())
+            .find_map(|p| fs::read_to_string(p).ok());
+        if snapshot.is_none()
+            && let Some(run) = run
+        {
+            snapshot = tx
+                .query_row(
+                    "SELECT config_toml FROM mining_runs WHERE id=?1",
+                    [run],
+                    |r| r.get(0),
+                )
+                .optional()?;
+        }
+        if snapshot.is_none() && !config.is_empty() {
+            return Err(JobsError::Invalid(format!(
+                "cannot read configuration for job {id}: {config}"
+            )));
+        }
+        tx.execute(
+            &format!("UPDATE jobs SET config_toml=?1 WHERE {pk}=?2"),
+            params![snapshot.unwrap_or_default(), id],
+        )?;
+        if let (Some(l), Some(dir)) = (layout, legacy) {
+            copy_task_logs(l, id, &dir)?;
+            if let Some(parent) = Path::new(&log).parent()
+                && parent != dir
+            {
+                copy_task_logs(l, id, parent)?;
+            }
+        }
+    }
+    if let Some(l) = layout {
+        let tasks = l.home_dir.join("artifacts/backtests/tasks");
+        if tasks.try_exists()? {
+            for entry in fs::read_dir(tasks)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir()
+                    && let Ok(id) = entry.file_name().to_string_lossy().parse()
+                {
+                    copy_task_logs(l, id, &entry.path())?;
+                }
+            }
+        }
+        for (file, key) in [
+            (".storage-maintenance.json", "storage_maintenance_state"),
+            (".last-backup-at.json", "storage_last_backup_at"),
+        ] {
+            let path = l.db_dir().join(file);
+            if path.try_exists()? {
+                let bytes = fs::read(path)?;
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    tx.execute("INSERT INTO settings(key,value_json,updated_at) VALUES (?1,?2,?3) ON CONFLICT(key) DO NOTHING",params![key,value.to_string(),now()])?;
+                }
+            }
+        }
+    }
+    tx.execute_batch(
+        "ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;",
+    )?;
+    Ok(())
+}
+
+fn initialize(
+    db: &mut Connection,
+    layout: Option<&StorageLayout>,
+    seed_defaults: bool,
+) -> Result<()> {
+    qsuite_factor_store::migrate_factor_namespace_with_paths(
+        db,
+        layout
+            .map(|l| l.home_dir.join("artifacts/models"))
+            .as_deref(),
+        layout.map(StorageLayout::blobs_dir).as_deref(),
+    )
+    .map_err(|error| JobsError::Invalid(error.to_string()))?;
     sqlite::migrate(db, "backtest", qsuite_backtest_store::BACKTEST_MIGRATIONS)?;
     sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 1 && seed_defaults {
@@ -703,11 +836,19 @@ fn initialize(db: &mut Connection, seed_defaults: bool) -> Result<()> {
         if migration.version == 9 && seed_defaults {
             seed_codex_defaults(tx)?;
         }
+        if migration.version == 15 {
+            migrate_job_files(tx, layout)?;
+        }
         Ok::<_, JobsError>(())
     })?;
     qsuite_storage::tasks::migrate_task_schema(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("task_runtime.sql"))?;
+    tx.execute("UPDATE task_checkpoints SET cursor_json=json_set(cursor_json,'$.source_sha256',
+        (SELECT s.source_sha256 FROM backtest_tasks b JOIN strategy_builds s ON s.id=b.strategy_build_id WHERE b.task_id=task_checkpoints.task_id))
+        WHERE snapshot_ref IS NOT NULL AND task_id IN (SELECT task_id FROM tasks WHERE kind='backtest')
+        AND json_valid(cursor_json) AND json_type(cursor_json,'$.source_sha256') IS NULL", [])?;
+    tx.execute("UPDATE task_checkpoints SET snapshot_ref = NULL WHERE snapshot_ref IS NOT NULL AND task_id IN (SELECT task_id FROM tasks WHERE kind = 'backtest')", [])?;
     tx.commit()?;
     db.execute(
         "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)
@@ -907,12 +1048,17 @@ impl Store {
             Err(error) => return Err(error.into()),
         }
         let pool = SqlitePool::open_with_init(&path, config, READ_CONNECTIONS, |db| {
-            initialize(db, seed_defaults)
+            initialize(db, Some(layout), seed_defaults)
         })
         .map_err(|error| match error {
             JobsError::Storage(error) => connection_error(error),
             other => other,
         })?;
+        let _ = fs::remove_dir_all(layout.home_dir.join("jobs"));
+        let _ = fs::remove_dir_all(layout.home_dir.join("artifacts"));
+        let _ = fs::remove_file(layout.db_dir().join(".storage-maintenance.json"));
+        let _ = fs::remove_file(layout.db_dir().join(".last-backup-at.json"));
+        let _ = fs::remove_file(layout.home_dir.join(".local-qworker.toml"));
         let store = Self {
             pool,
             permits: Default::default(),
@@ -935,12 +1081,12 @@ impl Store {
         &self.pool
     }
 
-    pub(crate) fn jobs_missing_effort(&self) -> Result<Vec<(i64, PathBuf)>> {
+    pub(crate) fn jobs_missing_effort(&self) -> Result<Vec<(i64, String)>> {
         many(
             &self.pool.read(),
-            "SELECT task_id, config_toml_path FROM jobs WHERE reasoning_effort IS NULL AND config_toml_path != ''",
+            "SELECT task_id, config_toml FROM jobs WHERE reasoning_effort IS NULL AND config_toml != ''",
             [],
-            |row| Ok((row.get(0)?, PathBuf::from(row.get::<_, String>(1)?))),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
     }
 
@@ -961,12 +1107,10 @@ impl Store {
 
     pub(crate) fn submit(
         &self,
-        layout: &StorageLayout,
         req: &SubmitMiningJobRequest,
         snapshot: &str,
         reasoning_effort: Option<&str>,
     ) -> Result<Job> {
-        let layout = layout.clone();
         let title = req.title.clone();
         let policy = req.cost_policy.clone();
         let study_id = req.study_id;
@@ -985,8 +1129,8 @@ impl Store {
             )?;
             tx.execute(
                 "INSERT INTO jobs(task_id,title, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, max_total_output_tokens, created_at, updated_at, model_id, reasoning_effort, study_id)
-                 VALUES (?12,?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11)",
+                                  max_total_cost, max_total_output_tokens, created_at, updated_at, model_id, reasoning_effort, study_id, config_toml)
+                 VALUES (?12,?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?13)",
                 params![
                     title.as_deref().unwrap_or(&model.display_name),
                     model.display_name,
@@ -997,60 +1141,11 @@ impl Store {
                     policy.max_total_output_tokens,
                     now(),
                     model_id,
-                    reasoning_effort, study_id, task_id,
+                    reasoning_effort, study_id, task_id, snapshot,
                 ],
             )?;
-            let id = tx.last_insert_rowid();
-            let config_path = std::path::absolute(layout.job_config_path(id))?;
-            let log_path = std::path::absolute(layout.job_log_path(id))?;
-            tx.execute(
-                "UPDATE jobs SET config_toml_path = ?1, log_path = ?2 WHERE task_id = ?3",
-                params![path_text(&config_path)?, path_text(&log_path)?, id],
-            )?;
-            let job = find_job(&tx, id)?;
-            let job_dir = layout.job_dir(id);
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
-            match builder.create(&job_dir) {
-                Ok(()) => {}
-                Err(error)
-                    if error.kind() == ErrorKind::AlreadyExists
-                        && fs::symlink_metadata(&job_dir)?.is_dir() => {}
-                Err(error) => return Err(error.into()),
-            }
-            let result = atomic_write_str(&config_path, &snapshot)
-                .map_err(JobsError::from)
-                .and_then(|()| tx.execute_batch("COMMIT").map_err(JobsError::from));
-            if let Err(error) = result {
-                let can_cleanup = !tx.is_autocommit()
-                    || (tx.execute_batch("BEGIN IMMEDIATE").is_ok()
-                        && matches!(find_job(&tx, id), Err(JobsError::NotFound(_))));
-                if can_cleanup {
-                    let snapshot_cleanup = fs::remove_file(&config_path);
-                    let directory_cleanup = fs::remove_dir(&job_dir);
-                    for (path, result) in [
-                        (&config_path, snapshot_cleanup),
-                        (&job_dir, directory_cleanup),
-                    ] {
-                        if let Err(cleanup_error) = result
-                            && !matches!(
-                                cleanup_error.kind(),
-                                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-                            )
-                        {
-                            eprintln!(
-                                "qsuited could not clean up {}: {cleanup_error}",
-                                path.display()
-                            );
-                        }
-                    }
-                }
-                return Err(error);
-            }
+            let job = find_job(&tx, task_id)?;
+            tx.commit()?;
             Ok(job)
         })
     }
@@ -1417,17 +1512,16 @@ impl Store {
         find_job(&self.pool.read(), id)
     }
 
-    pub(crate) fn terminal_job_logs(&self) -> Result<Vec<TerminalJobLog>> {
+    pub(crate) fn terminal_task_logs(&self) -> Result<Vec<TerminalTaskLog>> {
         many(
             &self.pool.read(),
-            "SELECT task_id, log_path, finished_at FROM jobs
+            "SELECT task_id, finished_at FROM tasks
              WHERE status IN ('completed', 'failed', 'cancelled') ORDER BY task_id",
             [],
             |row| {
-                Ok(TerminalJobLog {
+                Ok(TerminalTaskLog {
                     id: row.get(0)?,
-                    path: PathBuf::from(row.get::<_, String>(1)?),
-                    finished_at: row.get(2)?,
+                    finished_at: row.get(1)?,
                 })
             },
         )
@@ -1712,6 +1806,40 @@ impl Store {
         })
     }
 
+    pub fn maintenance_timestamps(&self) -> Result<crate::maintenance::MaintenanceTimestamps> {
+        Ok(crate::maintenance::MaintenanceTimestamps {
+            last_backup_at: self.get_settings("storage_last_backup_at")?,
+            last_quick_check_at: self.get_maintenance_state()?.last_quick_check_at,
+        })
+    }
+
+    pub(crate) fn get_maintenance_state(&self) -> Result<crate::maintenance::MaintenanceState> {
+        self.get_settings("storage_maintenance_state")
+    }
+
+    pub(crate) fn set_maintenance_state(
+        &self,
+        state: &crate::maintenance::MaintenanceState,
+    ) -> Result<()> {
+        self.set_settings("storage_maintenance_state", state)
+    }
+
+    pub fn set_last_backup_at(&self, at: DateTime<Utc>) -> Result<()> {
+        self.pool.write_tx(move |tx| {
+            let last: Option<DateTime<Utc>> = tx
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key='storage_last_backup_at'",
+                    [],
+                    |row| json_field(row, "value_json"),
+                )
+                .optional()?;
+            if last.is_none_or(|last| at > last) {
+                Self::set_settings_in(tx, "storage_last_backup_at", &serde_json::to_string(&at)?)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn get_site_settings(&self) -> Result<SiteSettingsOverride> {
         self.get_settings("site_settings")
     }
@@ -1987,11 +2115,6 @@ impl Store {
             Ok(event)
         })
     }
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| JobsError::Invalid("path must be UTF-8".into()))
 }
 
 fn require_row(changed: usize, resource: &'static str) -> Result<()> {

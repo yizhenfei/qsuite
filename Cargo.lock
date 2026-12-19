@@ -1650,6 +1650,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "toml",
+ "zstd",
 ]
 
 [[package]]
@@ -1897,6 +1898,7 @@ dependencies = [
  "chrono",
  "clap",
  "hmac",
+ "libc",
  "qsuite-backtest-store",
  "qsuite-core",
  "qsuite-factor-store",

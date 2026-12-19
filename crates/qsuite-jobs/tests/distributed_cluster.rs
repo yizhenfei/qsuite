@@ -281,7 +281,7 @@ async fn remote_fanout_cas_and_capacity() {
         (30, 25, 10)
     );
     let home = &m.layout().home_dir;
-    assert!(home.join(".local-qworker.toml").exists());
+    assert!(m.layout().local_worker_config_path().exists());
     for name in ["a", "b"] {
         let cache = home.join(name);
         let manifest = qsuite_store::DataStore::new(&cache)
@@ -370,14 +370,7 @@ async fn running_control_plane_wakes_on_remote_hello() {
         .unwrap();
     assert_eq!(sum, fitness);
     assert_eq!(job.status, JobStatus::Completed);
-    assert!(
-        !cluster
-            .manager
-            .layout()
-            .home_dir
-            .join(".local-qworker.toml")
-            .exists()
-    );
+    assert!(!cluster.manager.layout().local_worker_config_path().exists());
     cluster.finish().await;
 }
 async fn mock_worker(cluster: &Cluster) -> WebSocket<TcpStream> {
@@ -563,11 +556,7 @@ async fn spot_disconnect_replays_eval_without_repeating_llm() {
             .await
             .is_err()
     );
-    let path = cluster
-        .manager
-        .layout()
-        .home_dir
-        .join(".local-qworker.toml");
+    let path = cluster.manager.layout().local_worker_config_path();
     assert!(qsuite_storage::fs::check_config_permissions(&path).is_none());
     assert!(
         !std::fs::read_to_string(path)
@@ -762,7 +751,7 @@ fn waiting(task: &BackgroundTask) -> bool {
 }
 fn check_cache(manager: &JobManager, names: [&str; 2]) {
     let home = &manager.layout().home_dir;
-    assert!(!home.join(".local-qworker.toml").exists());
+    assert!(!manager.layout().local_worker_config_path().exists());
     for name in names {
         let cache = home.join(name);
         let manifest = qsuite_store::DataStore::new(&cache)
@@ -1449,15 +1438,14 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             .unwrap()
     };
     let spec = factor().lgbm_spec.unwrap();
-    assert_eq!(spec.model_artifacts.len(), run.total_folds);
-    for artifact in spec.model_artifacts {
-        assert!(
-            m.layout()
-                .models_artifacts_dir()
-                .join(artifact.model_path)
-                .is_file()
-        );
-    }
+    let blob =
+        qsuite_storage::blobs::read_blob(&m.layout().blobs_dir(), &spec.model_blob_sha256).unwrap();
+    assert_eq!(
+        qsuite_factor_types::combine::decode_fold_models_blob(&blob)
+            .unwrap()
+            .len(),
+        run.total_folds
+    );
     store
         .update_factor_status_in_study(
             study.id,

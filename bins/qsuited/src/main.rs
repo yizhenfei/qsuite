@@ -15,12 +15,42 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::watch;
 use tracing_subscriber::fmt::writer::{MakeWriterExt as _, OptionalWriter};
 
-static DAEMON_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+static DAEMON_LOG: OnceLock<DaemonFileLogger> = OnceLock::new();
+
+struct DaemonFileLogger {
+    dir: PathBuf,
+    current: Mutex<Option<(NaiveDate, Arc<File>)>>,
+}
+
+impl DaemonFileLogger {
+    fn writer(&self) -> io::Result<ArcFileWriter> {
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let today = Utc::now().date_naive();
+        if let Some((date, file)) = &*current
+            && *date == today
+        {
+            return Ok(ArcFileWriter(Arc::clone(file)));
+        }
+        let file = Arc::new(open_daemon_log(&self.dir, today)?);
+        *current = Some((today, Arc::clone(&file)));
+        Ok(ArcFileWriter(file))
+    }
+}
+
+struct ArcFileWriter(Arc<File>);
+impl io::Write for ArcFileWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
 
 fn main() -> ExitCode {
     init_tracing();
@@ -74,7 +104,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             )?;
             let storage = config.jobs.storage.clone();
             let manager = JobManager::new(config.jobs)?;
-            enable_daemon_log(&manager.layout().log_dir);
+            if manager.layout().daemon_file_log_enabled(){enable_daemon_log(&manager.layout().log_dir);}
             let maintenance = StorageMaintenanceWorker::new(manager.clone(), storage);
             Ok::<_, qsuite_jobs::JobsError>((
                 manager,
@@ -174,21 +204,22 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
 fn init_tracing() {
     tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_writer(io::stderr.and(|| {
-            OptionalWriter::from(
-                DAEMON_LOG_DIR
-                    .get()
-                    .and_then(|dir| open_daemon_log(dir, Utc::now().date_naive()).ok()),
-            )
-        }))
+        .with_writer(
+            io::stderr.and(|| {
+                OptionalWriter::from(DAEMON_LOG.get().and_then(|logger| logger.writer().ok()))
+            }),
+        )
         .init();
 }
 
 fn enable_daemon_log(dir: &Path) {
-    if let Err(error) = open_daemon_log(dir, Utc::now().date_naive()) {
+    let logger = DAEMON_LOG.get_or_init(|| DaemonFileLogger {
+        dir: dir.to_owned(),
+        current: Mutex::new(None),
+    });
+    if let Err(error) = logger.writer() {
         tracing::warn!(path = %dir.display(), %error, "could not open daemon log file");
     }
-    let _ = DAEMON_LOG_DIR.set(dir.to_path_buf());
 }
 
 fn open_daemon_log(dir: &Path, date: NaiveDate) -> io::Result<File> {
@@ -209,7 +240,7 @@ fn open_daemon_log(dir: &Path, date: NaiveDate) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o640);
+        options.mode(0o640).custom_flags(libc::O_NOFOLLOW);
     }
     options.open(path)
 }

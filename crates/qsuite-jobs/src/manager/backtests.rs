@@ -3,22 +3,20 @@ use super::{
     shutdown_requested,
 };
 use crate::cluster::WorkloadId;
+use crate::job_logs::RollingLog;
 use qsuite_backtest_store::{
     BacktestStore, BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus,
     StrategyBuildRecord, valid_strategy_slot,
 };
 use qsuite_factor_store::{FactorKind, FactorStore, StudyStatus};
-use qsuite_factor_types::combine::FoldModelSnapshot;
+use qsuite_strategy_compiler::CompileOutcome;
 use qsuite_worker_proto::{
     BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput, RunBacktestRequest,
     WireBacktestFactor, WireBacktestFactorSource,
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -115,11 +113,14 @@ impl JobManager {
         BacktestStore::from_pool(self.db_pool().clone())
     }
     pub fn backtest_task_log_path(&self, task_id: i64) -> PathBuf {
-        self.layout()
-            .backtests_artifacts_dir()
-            .join("tasks")
-            .join(task_id.to_string())
-            .join("run.log")
+        self.layout().task_log_path(task_id)
+    }
+
+    fn backtest_log(&self, id: i64) -> RollingLog {
+        RollingLog::new(
+            self.backtest_task_log_path(id),
+            self.inner.cfg.storage.job_log_max_bytes,
+        )
     }
 
     pub async fn submit_backtest_task(
@@ -142,16 +143,6 @@ impl JobManager {
                     JobsError::Conflict("该策略尚未编译成功，请先在策略库完成编译".into())
                 })?,
             };
-            if !manager
-                .layout()
-                .home_dir
-                .join(&build.artifact_rel_path)
-                .is_file()
-            {
-                return Err(JobsError::Conflict(
-                    "策略构建动态库文件缺失，请重新编译策略".into(),
-                ));
-            }
             resolve_bindings(&factors, study.id, &build, &mut request)?;
             let task = manager.db_pool().write_tx(|tx| {
                 let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
@@ -207,26 +198,17 @@ impl JobManager {
     pub(super) fn signal_backtest_cancellation(&self, ids: &[i64]) {
         for &id in ids {
             self.signal(id, super::ControlSignal::Cancel);
-            let path = self.backtest_task_log_path(id);
-            if path.exists() {
-                append_log(&path, "[qsuited] 回测任务已取消");
-            } else {
-                self.log_queued_cancellation(id);
-            }
+            append_log(&self.backtest_log(id), "[qsuited] 回测任务已取消");
         }
     }
 
     fn log_queued_cancellation(&self, id: i64) {
         let path = self.backtest_task_log_path(id);
-        if let Err(error) = fs::create_dir_all(path.parent().unwrap())
-            .and_then(|()| {
-                fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&path)
+        if let Err(error) = self
+            .backtest_log(id)
+            .write_if("[qsuited] 回测任务已取消\n".as_bytes(), || {
+                Ok(!path.try_exists()?)
             })
-            .and_then(|mut f| writeln!(f, "[qsuited] 回测任务已取消"))
-            && error.kind() != std::io::ErrorKind::AlreadyExists
         {
             tracing::warn!(%error,task_id=id,"could not write cancellation log");
         }
@@ -248,15 +230,6 @@ impl JobManager {
         self.blocking(move |manager| {
             manager.visible_task(&manager.backtest_store(), &study_target, task_id)?;
             let path = manager.backtest_task_log_path(task_id);
-            if !path.try_exists()? {
-                return Ok(LogChunk {
-                    content: String::new(),
-                    offset: 0,
-                    next_offset: 0,
-                    file_size: 0,
-                    eof: true,
-                });
-            }
             job_logs::read_logs(&path, offset, limit)
         })
         .await
@@ -282,7 +255,7 @@ impl JobManager {
             _ = super::control_requested(&mut control) => {
                 cancel.send_replace(true);
                 let _ = work.await;
-                append_log(&self.backtest_task_log_path(id),"[qsuited] 回测任务已取消");
+                append_log(&self.backtest_log(id),"[qsuited] 回测任务已取消");
                 return Ok(());
             }
             result = &mut work => result
@@ -297,9 +270,7 @@ impl JobManager {
         task: BacktestTaskRecord,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<(String, Box<RunBacktestOutput>)>> {
-        let log = self.backtest_task_log_path(task.id);
-        fs::create_dir_all(log.parent().unwrap())?;
-        fs::File::create(&log)?;
+        let log = self.backtest_log(task.id);
         let req = self.backtest_request(&task)?;
         let hash = req.plugin_sha256.clone();
         let changes = self.inner.bt_changes.clone();
@@ -332,13 +303,10 @@ impl JobManager {
         result: Result<Option<(String, Box<RunBacktestOutput>)>>,
     ) -> Result<()> {
         let store = self.backtest_store();
-        let path = self.backtest_task_log_path(id);
+        let path = self.backtest_log(id);
         let result = result.and_then(|out| {
             if let Some((hash, out)) = out {
-                OpenOptions::new()
-                    .append(true)
-                    .open(&path)?
-                    .write_all(out.logs.as_bytes())?;
+                path.write_if(out.logs.as_bytes(), || Ok(true))?;
                 store.save_and_complete_backtest_task(id, &hash, out.run)?;
             } else {
                 store.cancel_backtest_task(id)?;
@@ -371,10 +339,32 @@ impl JobManager {
         let build = self
             .backtest_store()
             .get_strategy_build(&task.strategy_id.to_string(), task.strategy_build_id)?;
-        let blobs = fs::read(self.layout().home_dir.join(&task.artifact_rel_path))?;
+        let cached = match self
+            .strategy_compiler()
+            .ensure_compiled(&build.source_sha256, &build.source_code)?
+        {
+            Ok(cached) => cached,
+            Err(CompileOutcome::Failed {
+                compiler_output, ..
+            }) => {
+                return Err(JobsError::Invalid(format!(
+                    "策略构建版本 v{} 在当前平台/SDK 下自动编译失败：\n{}",
+                    build.build_seq, compiler_output
+                )));
+            }
+            Err(CompileOutcome::Succeeded { .. }) => unreachable!(),
+        };
+        if cached.recompiled {
+            self.backtest_log(task.id).write_if(
+                "[qsuited] 本地未命中当前平台/ABI 策略动态库缓存，已按构建快照源码透明编译\n"
+                    .as_bytes(),
+                || Ok(true),
+            )?;
+        }
+        let blobs = cached.bytes;
         let benchmark = Some(parse(&study.benchmark)?);
         Ok(RunBacktestRequest {
-            plugin_sha256: build.plugin_sha256,
+            plugin_sha256: cached.plugin_sha256,
             plugin_blob: BlobRef {
                 offset: 0,
                 len: blobs
@@ -411,7 +401,6 @@ impl JobManager {
 
     fn mounted_factors(&self, task: &BacktestTaskRecord) -> Result<Vec<WireBacktestFactor>> {
         let store = self.factor_store();
-        let models = self.layout().models_artifacts_dir();
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for b in &task.request.factor_bindings {
             grouped.entry(b.factor_id).or_default().push(b.slot.clone());
@@ -429,28 +418,13 @@ impl JobManager {
                         let spec = detail.lgbm_spec.ok_or_else(|| {
                             JobsError::Invalid("missing LightGBM specification".into())
                         })?;
-                        let fold_models = spec
-                            .model_artifacts
-                            .iter()
-                            .map(|a| {
-                                let path = models.join(&a.model_path);
-                                let bytes = fs::read(&path)?;
-                                if format!("{:x}", Sha256::digest(&bytes)) != a.sha256 {
-                                    return Err(JobsError::Invalid(format!(
-                                        "SHA-256 mismatch for {}",
-                                        path.display()
-                                    )));
-                                }
-                                Ok(FoldModelSnapshot {
-                                    fold_index: a.fold_index,
-                                    pred_start: a.pred_start,
-                                    pred_end: a.pred_end,
-                                    best_iteration: a.best_iteration,
-                                    model_str: String::from_utf8(bytes)
-                                        .map_err(|e| JobsError::Invalid(e.to_string()))?,
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?;
+                        let blob = qsuite_storage::blobs::read_blob(
+                            &self.layout().blobs_dir(),
+                            &spec.model_blob_sha256,
+                        )?;
+                        let fold_models =
+                            qsuite_factor_types::combine::decode_fold_models_blob(&blob)
+                                .map_err(|e| JobsError::Invalid(e.to_string()))?;
                         WireBacktestFactorSource::Lgbm {
                             preprocess: spec.combine_config.preprocess,
                             train_universe: parse(&spec.train_universe)?,
@@ -483,13 +457,8 @@ fn setting<'a>(value: &'a Option<String>, default: &'a str) -> &'a str {
         .unwrap_or(default)
 }
 
-fn append_log(path: &Path, message: &str) {
-    if let Err(error) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| writeln!(file, "{message}"))
-    {
-        tracing::warn!(%error, path = %path.display(), "could not append backtest log");
+fn append_log(log: &RollingLog, message: &str) {
+    if let Err(error) = log.write_if(format!("{message}\n").as_bytes(), || Ok(true)) {
+        tracing::warn!(%error,"could not append backtest log");
     }
 }

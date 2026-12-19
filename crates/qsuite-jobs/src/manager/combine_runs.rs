@@ -199,7 +199,7 @@ impl JobManager {
                             study_id,
                             segment_seq,
                             backend,
-                            &m.layout().models_artifacts_dir(),
+                            &m.layout().blobs_dir(),
                             Some(&flag),
                         ))
                 },
@@ -272,7 +272,7 @@ impl JobManager {
                     Ok(m.factor_store().execute_study_combine_run_with_backend(
                         id,
                         backend,
-                        &m.layout().models_artifacts_dir(),
+                        &m.layout().blobs_dir(),
                         Some(&stop),
                     ))
                 },

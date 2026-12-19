@@ -1278,13 +1278,7 @@ async fn curation_and_seed_http() {
     }
     let list = get(&router, &history).await;
     assert_eq!(list.as_array().unwrap().len(), 5);
-    assert!(
-        manager
-            .layout()
-            .home_dir
-            .join(".local-qworker.toml")
-            .exists()
-    );
+    assert!(!manager.layout().local_worker_config_path().exists());
     assert_eq!(list[0]["status"], "completed");
     assert_eq!(list[2]["status"], "cancelled");
     api(
@@ -1946,8 +1940,9 @@ async fn status_reports_storage_even_when_a_disk_probe_fails() {
     assert_eq!(storage["market_source"], "config");
     assert_eq!(storage["market_read_only"], true);
     assert!(!layout.market_dir.exists());
-    assert_eq!(storage["jobs_dir"], json!(layout.jobs_dir()));
-    assert_eq!(storage["artifacts_dir"], json!(layout.artifacts_dir()));
+    assert_eq!(storage["blobs_dir"], json!(layout.blobs_dir()));
+    assert!(storage.get("jobs_dir").is_none());
+    assert!(storage.get("artifacts_dir").is_none());
     assert_eq!(storage["log_dir"], json!(layout.log_dir));
     assert_eq!(storage["log_source"], "derived");
     assert_eq!(storage["cache_dir"], json!(layout.cache_dir));
@@ -1987,6 +1982,15 @@ async fn status_reports_manual_backups_and_pending_storage_alerts() {
         Some(&destination),
     )
     .unwrap();
+    assert!(
+        manager
+            .store()
+            .maintenance_timestamps()
+            .unwrap()
+            .last_backup_at
+            .is_none()
+    );
+    backup_now(manager.layout(), &StorageSettings::default(), now, None).unwrap();
     manager
         .store()
         .upsert_storage_alert(
@@ -2024,7 +2028,8 @@ async fn archived_gzip_logs_preserve_http_byte_offsets() {
         .unwrap()
         .parse::<DateTime<Utc>>()
         .unwrap();
-    let log_path = manager.layout().job_log_path(job_id);
+    let log_path = manager.layout().task_log_path(job_id);
+    fs::create_dir_all(log_path.parent().unwrap()).unwrap();
     let content = "first\n终态日志\nlast\n";
     fs::write(&log_path, content).unwrap();
     let url = format!("/api/jobs/{job_id}/logs");
@@ -2032,6 +2037,7 @@ async fn archived_gzip_logs_preserve_http_byte_offsets() {
 
     let report = maintain_job_logs(
         manager.store(),
+        manager.layout(),
         &StorageSettings::default(),
         finished_at + TimeDelta::days(4),
         false,

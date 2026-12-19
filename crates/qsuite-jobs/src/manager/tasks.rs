@@ -5,7 +5,6 @@ use qsuite_storage::{
     tasks::{TaskCheckpoint, TaskKind, TaskPriority, TaskRecord, TaskStatus, TaskStore},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
-use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ControlSignal {
@@ -151,7 +150,7 @@ impl TaskExecutor for Business {
             }
             if self.0 == TaskKind::Backtest {
                 let task = manager.backtest_store().get_backtest_task(id)?;
-                let inputs = serde_json::json!({"build":task.strategy_build_id,"segment":task.segment_seq,"request":task.request});
+                let inputs = backtest_inputs(&task);
                 if let Some(cp) = checkpoint {
                     if serde_json::from_str::<serde_json::Value>(&cp.cursor_json)? != inputs {
                         return Err(JobsError::Invalid("backtest inputs changed".into()));
@@ -162,7 +161,7 @@ impl TaskExecutor for Business {
                             task_id: id,
                             commit_seq: 1,
                             schema_version: 1,
-                            snapshot_ref: Some(task.artifact_rel_path),
+                            snapshot_ref: None,
                             artifact_refs: None,
                             cursor_json: inputs.to_string(),
                             updated_at: now(),
@@ -323,9 +322,9 @@ impl TaskManager {
         Ok(task)
     }
 
-    pub(super) fn recover_tasks(&self) -> Result<Vec<(i64, PathBuf)>> {
+    pub(super) fn recover_tasks(&self) -> Result<Vec<i64>> {
         self.db_pool().write_tx(|tx|{
-            let paths=tx.prepare("SELECT j.task_id,j.log_path FROM jobs j JOIN tasks t USING(task_id) WHERE t.status='running'")?.query_map([],|r|Ok((r.get(0)?,PathBuf::from(r.get::<_,String>(1)?))))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let paths=tx.prepare("SELECT j.task_id FROM jobs j JOIN tasks t USING(task_id) WHERE t.status='running'")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let stamp=now();
             tx.execute("UPDATE factor_curation_runs SET status='failed',error_message='interrupted by restart',finished_at=? WHERE status='running'",[&stamp])?;
             tx.execute("UPDATE jobs SET current_pid=NULL WHERE current_pid IS NOT NULL",[])?;
@@ -523,7 +522,14 @@ impl TaskContext {
                     TaskKind::Combine=>db.query_row("SELECT json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json) FROM study_combine_runs WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Seed=>db.query_row("SELECT json_object('segment',segment_seq,'phase',phase,'evaluated',evaluated_count,'total',candidates_total) FROM study_seed_runs WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Curation=>db.query_row("SELECT checkpoint_json FROM background_tasks WHERE task_id=?",[id],|r|r.get(0))?,
-                    TaskKind::Backtest=>c.cursor_json.clone(),
+                    TaskKind::Backtest=>{
+                        drop(db);
+                        let task=m.backtest_store().get_backtest_task(id)?;
+                        if cursor!=backtest_inputs(&task){
+                            return Err(JobsError::Invalid("backtest inputs changed".into()));
+                        }
+                        return Ok(cp);
+                    }
                 };
                 if cursor!=serde_json::from_str::<serde_json::Value>(&matches_input)?{
                     return Err(JobsError::Invalid("checkpoint does not match committed task inputs".into()))
@@ -630,9 +636,8 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
             }
             let sql=match old.kind{
                 TaskKind::Mining=>{
-                    let path=self.layout().job_log_path(new);
-                    tx.execute("INSERT INTO jobs(task_id,title,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,created_at,updated_at,model_id,reasoning_effort,study_id,config_toml_path,log_path)
-                    SELECT ?1,title,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,?2,?2,model_id,reasoning_effort,study_id,config_toml_path,?4 FROM jobs WHERE task_id=?3",params![new,stamp,id,path.to_string_lossy()])?;
+                    tx.execute("INSERT INTO jobs(task_id,title,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,created_at,updated_at,model_id,reasoning_effort,study_id,config_toml)
+                    SELECT ?1,title,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,?2,?2,model_id,reasoning_effort,study_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
                     None
                 }
                 TaskKind::Curation=>{
@@ -659,4 +664,8 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
         self.inner.autoscaler.wake.notify_one();
         Ok(record)
     }
+}
+
+fn backtest_inputs(task: &qsuite_backtest_store::BacktestTaskRecord) -> serde_json::Value {
+    serde_json::json!({"build":task.strategy_build_id,"source_sha256":task.build_source_sha256,"segment":task.segment_seq,"request":task.request})
 }

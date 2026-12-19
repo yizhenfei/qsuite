@@ -164,6 +164,9 @@ fn seed_market(root: &Path) {
 }
 
 fn seed_research(path: &Path) {
+    let models = path.parent().unwrap().join("artifacts/models/legacy");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("fold_0.txt"), "tree").unwrap();
     let db = Connection::open(path).unwrap();
     for migration in FACTOR_MIGRATIONS[..5]
         .iter()
@@ -206,7 +209,8 @@ fn seed_research(path: &Path) {
          INSERT INTO factors (id,name,expr_toml,expr_hash,kind,status,source,created_at,updated_at)
            VALUES (12,'legacy_combo','','combo_hash','lgbm','evaluated','manual','created','updated');
          INSERT INTO factor_lgbm_specs VALUES (
-           12,'000300.SH','000300.SH',60,'2025-01-02','2025-01-02','{}','[]','[]','[]','[]',20
+           12,'000300.SH','000300.SH',60,'2025-01-02','2025-01-02','{}','[]',
+           '[{\"fold_index\":0,\"pred_start\":\"2025-01-02\",\"pred_end\":\"2025-01-02\",\"best_iteration\":3,\"model_path\":\"legacy/fold_0.txt\",\"sha256\":\"dc9c5edb8b2d479e697b4b0b8ab874f32b325138598ce9e7b759eb8292110622\"}]','[]','[]',20
          );
          UPDATE sqlite_sequence SET seq=99 WHERE name='factors';",
     )
@@ -426,29 +430,19 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
             .any(|chunk| chunk == b"secret-")
     );
     for (id, config) in [(7, GENERATED_CONFIG), (8, EXTERNAL_CONFIG)] {
-        let (config_path, log_path): (String, String) = db
-            .query_row(
-                "SELECT config_toml_path, log_path FROM jobs WHERE task_id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let raw: String = db
+            .query_row("SELECT config_toml FROM jobs WHERE task_id=?1", [id], |r| {
+                r.get(0)
+            })
             .unwrap();
-        let home = legacy.target.canonicalize().unwrap();
-        assert_eq!(
-            Path::new(&config_path),
-            home.join(format!("jobs/{id}/config.toml"))
-        );
-        assert_eq!(
-            Path::new(&log_path),
-            home.join(format!("jobs/{id}/run.log"))
-        );
-        assert_eq!(fs::read_to_string(config_path).unwrap(), config);
+        assert_eq!(raw, config);
+        assert!(!legacy.target.join("jobs").exists());
     }
     assert_eq!(
-        fs::read_to_string(legacy.target.join("jobs/7/run.log")).unwrap(),
+        fs::read_to_string(legacy.target.join("logs/tasks/7/run.log")).unwrap(),
         JOB_LOG
     );
-    assert!(!legacy.target.join("jobs/8/run.log").exists());
+    assert!(!legacy.target.join("logs/tasks/8/run.log").exists());
     let market = legacy.target.join("market");
     assert_eq!(
         DataStore::new(&market)
@@ -605,11 +599,14 @@ fn resolves_absolute_managed_paths_from_the_moved_scheduler_state() {
         .unwrap();
     success(legacy.migrate(&legacy.target, false));
     assert_eq!(
-        fs::read_to_string(legacy.target.join("jobs/7/config.toml")).unwrap(),
+        value::<String>(
+            &Connection::open(legacy.target.join("db/qsuite.db")).unwrap(),
+            "SELECT config_toml FROM jobs WHERE task_id=7"
+        ),
         GENERATED_CONFIG
     );
     assert_eq!(
-        fs::read_to_string(legacy.target.join("jobs/7/run.log")).unwrap(),
+        fs::read_to_string(legacy.target.join("logs/tasks/7/run.log")).unwrap(),
         JOB_LOG
     );
 }
@@ -622,6 +619,11 @@ fn accepts_overlapping_source_locations_with_distinct_databases() {
     legacy.state = nested_state;
 
     let nested_research = legacy.state.join("research.db");
+    fs::rename(
+        legacy.research.parent().unwrap().join("artifacts"),
+        nested_research.parent().unwrap().join("artifacts"),
+    )
+    .unwrap();
     fs::rename(&legacy.research, &nested_research).unwrap();
     legacy.research = nested_research;
 
@@ -729,7 +731,7 @@ fn refuses_overlaps_locks_and_invalid_inputs_then_allows_retry() {
     fails(legacy.migrate(&legacy.target, false), "foreign_key_check");
     assert!(!layout.db_path().exists());
     assert!(!layout.db_dir().join(".tmp.qsuite.db").exists());
-    assert!(!layout.jobs_dir().exists());
+    assert!(!layout.tasks_logs_dir().exists());
     db.execute("UPDATE mining_round_metrics SET job_id=7", [])
         .unwrap();
 
@@ -747,10 +749,10 @@ fn refuses_overlaps_locks_and_invalid_inputs_then_allows_retry() {
 fn retries_after_interruption_between_file_and_database_publication() {
     let legacy = Legacy::new();
     let stage = legacy.target.join(".storage-migration");
-    let relative = "jobs/7/run.log";
+    let relative = "logs/tasks/7/run.log";
     let tmp = "db/.tmp.qsuite.db";
-    fs::create_dir_all(stage.join("jobs/7")).unwrap();
-    fs::create_dir_all(legacy.target.join("jobs/7")).unwrap();
+    fs::create_dir_all(stage.join("logs/tasks/7")).unwrap();
+    fs::create_dir_all(legacy.target.join("logs/tasks/7")).unwrap();
     fs::write(stage.join("in-progress"), "qsuited storage migration v1\n").unwrap();
     fs::write(stage.join(relative), "partial former migration").unwrap();
     fs::hard_link(stage.join(relative), legacy.target.join(relative)).unwrap();
@@ -843,6 +845,7 @@ fn check_backup_and_gc_run_offline() {
             .unwrap(),
     );
     assert!(output.contains("Database integrity and foreign keys: ok"));
+    assert!(output.contains("Model blobs: ok (1 verified)"));
     assert!(output.contains("Market snapshot: ok"));
     let db_path = legacy.target.join("db/qsuite.db");
     let db_bytes = fs::metadata(&db_path).unwrap().len();
@@ -936,8 +939,8 @@ fn check_backup_and_gc_run_offline() {
         .trading_calendar
         .unwrap()
         .path;
-    let job_log = legacy.target.join("jobs/7/run.log");
-    let gzip = legacy.target.join("jobs/7/run.log.gz");
+    let job_log = legacy.target.join("logs/tasks/7/run.log");
+    let gzip = legacy.target.join("logs/tasks/7/run.log.gz");
     let gc = |dry_run| {
         let mut command = cli(legacy.root.path());
         command.args(["storage", "gc", "--config"]).arg(&config);
@@ -981,7 +984,10 @@ fn check_backup_and_gc_run_offline() {
     assert!(!job_log.exists());
     assert!(gzip.exists());
     assert_eq!(
-        fs::read_to_string(legacy.target.join("jobs/7/config.toml")).unwrap(),
+        value::<String>(
+            &Connection::open(legacy.target.join("db/qsuite.db")).unwrap(),
+            "SELECT config_toml FROM jobs WHERE task_id=7"
+        ),
         GENERATED_CONFIG
     );
 }
@@ -1030,8 +1036,11 @@ fn gc_skips_read_only_market_and_still_maintains_job_logs() {
         let mut after = BTreeMap::new();
         collect_files(&legacy.market, &mut after);
         assert_eq!(after, before);
-        assert_eq!(legacy.target.join("jobs/7/run.log").exists(), dry_run);
-        assert_eq!(legacy.target.join("jobs/7/run.log.gz").exists(), !dry_run);
+        assert_eq!(legacy.target.join("logs/tasks/7/run.log").exists(), dry_run);
+        assert_eq!(
+            legacy.target.join("logs/tasks/7/run.log.gz").exists(),
+            !dry_run
+        );
     }
 }
 

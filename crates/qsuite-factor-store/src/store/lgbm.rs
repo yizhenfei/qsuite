@@ -1,10 +1,136 @@
 use super::*;
-use qsuite_factor_types::combine::CombineConfig;
+use qsuite_factor_types::combine::{CombineConfig, FoldModelSnapshot, encode_fold_models_blob};
+use qsuite_storage::blobs::{put_blob, validate_sha256};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod runs;
 pub(super) use runs::cancel_runs;
 
+#[derive(serde::Deserialize)]
+struct LegacyStoredModelArtifact {
+    fold_index: usize,
+    pred_start: String,
+    pred_end: String,
+    best_iteration: usize,
+    model_path: String,
+    sha256: String,
+}
+
+impl LegacyStoredModelArtifact {
+    fn load(self, root: &Path) -> Result<FoldModelSnapshot> {
+        let relative = Path::new(&self.model_path);
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(FactorStoreError::Storage(format!(
+                "invalid legacy model path: {}",
+                self.model_path
+            )));
+        }
+        let path = root.join(relative);
+        let failure = |message: &str| {
+            FactorStoreError::Storage(format!("legacy model {}: {message}", path.display()))
+        };
+        let resolved = path.canonicalize().map_err(|e| failure(&e.to_string()))?;
+        if !resolved.starts_with(root) {
+            return Err(failure("path escapes legacy models directory"));
+        }
+        let bytes = std::fs::read(resolved).map_err(|e| failure(&e.to_string()))?;
+        if format!("{:x}", Sha256::digest(&bytes)) != self.sha256 {
+            return Err(failure("SHA-256 mismatch"));
+        }
+        Ok(FoldModelSnapshot {
+            fold_index: self.fold_index,
+            pred_start: self
+                .pred_start
+                .parse()
+                .map_err(|_| failure("invalid pred_start"))?,
+            pred_end: self
+                .pred_end
+                .parse()
+                .map_err(|_| failure("invalid pred_end"))?,
+            best_iteration: self.best_iteration,
+            model_str: String::from_utf8(bytes).map_err(|_| failure("invalid UTF-8"))?,
+        })
+    }
+}
+
+pub(super) fn migrate_model_blobs(
+    tx: &Transaction<'_>,
+    legacy: Option<&Path>,
+    blobs: Option<&Path>,
+) -> Result<()> {
+    let has_legacy_models = tx.prepare(
+        "SELECT 1 FROM pragma_table_info('factor_lgbm_specs') WHERE name='model_artifacts_json'",
+    )?.exists([])?;
+    if !has_legacy_models {
+        return Ok(());
+    }
+    let rows = tx
+        .prepare(
+            "SELECT factor_id, model_artifacts_json FROM factor_lgbm_specs ORDER BY factor_id",
+        )?
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !rows.is_empty() {
+        let (Some(legacy), Some(blobs)) = (legacy, blobs) else {
+            return Err(FactorStoreError::Storage(
+                "factor v14 migration requires legacy_models_dir and blobs_dir".into(),
+            ));
+        };
+        let root = legacy.canonicalize().map_err(|e| {
+            FactorStoreError::Storage(format!("legacy models directory {}: {e}", legacy.display()))
+        })?;
+        for (factor_id, raw) in rows {
+            let artifacts: Vec<LegacyStoredModelArtifact> = serde_json::from_str(&raw)?;
+            let folds = artifacts
+                .into_iter()
+                .map(|a| a.load(&root))
+                .collect::<Result<Vec<_>>>()?;
+            let bundle = encode_fold_models_blob(&folds)
+                .map_err(|e| FactorStoreError::Storage(format!("factor #{factor_id}: {e}")))?;
+            let sha = put_blob(blobs, &bundle)?;
+            tx.execute(
+                "UPDATE factor_lgbm_specs SET model_blob_sha256 = ?1 WHERE factor_id = ?2",
+                params![sha, factor_id],
+            )?;
+        }
+    }
+    tx.execute_batch("ALTER TABLE factor_lgbm_specs DROP COLUMN model_artifacts_json;")?;
+    Ok(())
+}
+
+pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
+    if !conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='factor_lgbm_specs'")?
+        .exists([])?
+    {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT model_blob_sha256 FROM factor_lgbm_specs WHERE model_blob_sha256 != ''",
+    )?;
+    Ok(stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 impl FactorStore {
+    pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
+        active_model_blob_hashes_in(conn)
+    }
+
+    pub fn active_model_blob_hashes(&self) -> Result<BTreeSet<String>> {
+        match self.open_ro_if_exists()? {
+            Some(conn) => active_model_blob_hashes_in(&conn),
+            None => Ok(BTreeSet::new()),
+        }
+    }
+
     pub fn create_lgbm_factor(
         &self,
         input: CreateLgbmFactorInput<'_>,
@@ -25,6 +151,8 @@ fn register(
     study_id: i64,
     input: CreateLgbmFactorInput<'_>,
 ) -> Result<(FactorRecord, i64)> {
+    validate_sha256(input.model_blob_sha256)
+        .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
     let study = load_study(tx, Some(study_id))?;
     require_phase(&study, PhaseKind::FactorCombine)?;
     factor_sets::validate_link(tx, study_id, input.factor_set_id)?;
@@ -93,7 +221,7 @@ fn register(
         tx.execute(
             "INSERT INTO factor_lgbm_specs (
                 factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date,
-                train_end_date, combine_config_json, input_factors_json, model_artifacts_json,
+                train_end_date, combine_config_json, input_factors_json, model_blob_sha256,
                 folds_json, feature_importance_json, oos_predicted_cells,base_factor_id,factor_set_id
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
@@ -105,7 +233,7 @@ fn register(
                 config.end_date.to_string(),
                 serde_json::to_string(&report.combine_config)?,
                 serde_json::to_string(input.input_factors)?,
-                serde_json::to_string(input.model_artifacts)?,
+                input.model_blob_sha256,
                 serde_json::to_string(&report.folds)?,
                 serde_json::to_string(&report.feature_importance)?,
                 report.oos_predicted_cells,
@@ -153,7 +281,7 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
         train_end_date: row.get("train_end_date")?,
         combine_config,
         input_factors,
-        model_artifacts: serde_json::from_str(&row.get::<_, String>("model_artifacts_json")?)?,
+        model_blob_sha256: row.get("model_blob_sha256")?,
         folds: serde_json::from_str(&row.get::<_, String>("folds_json")?)?,
         feature_importance: serde_json::from_str(
             &row.get::<_, String>("feature_importance_json")?,
