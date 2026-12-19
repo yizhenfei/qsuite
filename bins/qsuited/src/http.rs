@@ -71,6 +71,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/studies/{target}/advance", post(advance_study))
         .route("/studies/{target}/seed", post(seed_study))
         .route("/studies/{target}/seed-runs", get(list_seed_runs))
+        .route("/studies/{target}/seed-runs/{run_id}", get(get_seed_run))
         .route(
             "/studies/{target}/factor-sets",
             get(list_factor_sets).post(create_factor_set),
@@ -909,6 +910,13 @@ async fn list_seed_runs(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<Vec<StudySeedRunRecord>>, ApiError> {
     Ok(Json(manager.list_study_seed_runs(target).await?))
+}
+
+async fn get_seed_run(
+    State(manager): State<JobManager>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudySeedRunRecord>, ApiError> {
+    Ok(Json(manager.get_study_seed_run(target, run_id).await?))
 }
 
 async fn cancel_seed_run(
@@ -1845,17 +1853,35 @@ async fn list_factor_sets(
     .await?;
     Ok(Json(result))
 }
+struct CancelOnDrop {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 async fn preview_factor_set(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     ApiJson(input): ApiJson<FactorSetFilterSpec>,
 ) -> Result<Json<FactorSetPreview>, ApiError> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut guard = CancelOnDrop {
+        flag: stop.clone(),
+        armed: true,
+    };
     let result = blocking(move || {
         let store = factor_store(&manager);
-        store.preview_study_factor_set(Some(&target), &input)
+        store.preview_study_factor_set_cancellable(Some(&target), &input, Some(&stop))
     })
-    .await?;
-    Ok(Json(result))
+    .await;
+    guard.armed = false;
+    Ok(Json(result?))
 }
 async fn create_factor_set(
     State(manager): State<JobManager>,

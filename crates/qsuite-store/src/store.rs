@@ -987,6 +987,42 @@ impl DataStore {
         Ok(index_metadata(&securities, &bars, &members))
     }
 
+    pub fn verify_index_info(&self) -> Result<Vec<IndexInfo>, StoreError> {
+        let manifest = self.verify_manifest_files()?;
+        let t = &manifest.tables;
+        let securities = self.read_security_from_manifest(&manifest)?;
+        let bars = t
+            .index_daily_bar
+            .as_ref()
+            .map(|e| read_index_daily_bar_parquet(&self.root.join(&e.path)))
+            .transpose()?
+            .unwrap_or_default();
+        let members = t
+            .index_constituent
+            .as_ref()
+            .map(|e| read_index_constituent_parquet(&self.root.join(&e.path)))
+            .transpose()?
+            .unwrap_or_default();
+        let expected = index_metadata(&securities, &bars, &members);
+        if let Some(entry) = &t.index_info {
+            let rows = read_index_info_parquet(&self.root.join(&entry.path))?;
+            if rows.len() as u64 != entry.row_count {
+                return Err(StoreError::InvariantViolation(format!(
+                    "{INDEX_INFO_TABLE_STEM} row_count {} != {}",
+                    rows.len(),
+                    entry.row_count
+                )));
+            }
+            if rows != expected {
+                return Err(StoreError::InvariantViolation(format!(
+                    "{INDEX_INFO_TABLE_STEM} metadata differs from snapshot"
+                )));
+            }
+            return Ok(rows);
+        }
+        Ok(expected)
+    }
+
     pub fn publish_index_tables(
         &self,
         bars: &[IndexDailyBar],

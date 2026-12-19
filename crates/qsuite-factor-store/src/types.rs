@@ -869,6 +869,8 @@ pub struct FactorSetFilterSpec {
     pub max_autocorr: Option<f64>,
     pub min_positive_year_ratio: Option<f64>,
     pub max_abs_rank_corr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_candidates: Option<usize>,
     #[serde(default)]
     pub priority: FactorSetPriority,
     #[serde(default)]
@@ -899,6 +901,12 @@ pub struct FactorSetPreview {
     pub corr_folded_count: usize,
     pub missing_fingerprint_count: usize,
     pub selected_count: usize,
+    #[serde(default)]
+    pub cluster_limit_exceeded: Option<usize>,
+    #[serde(default)]
+    pub items_truncated: bool,
+    #[serde(default)]
+    pub cycle_mix: Option<String>,
     pub mean_ir: Option<f64>,
     pub mean_fitness: Option<f64>,
     pub mean_turnover: Option<f64>,

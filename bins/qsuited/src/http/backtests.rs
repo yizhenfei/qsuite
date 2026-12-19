@@ -14,6 +14,10 @@ pub(super) fn routes() -> Router<JobManager> {
     Router::new()
         .route("/studies/{target}/backtest-tasks", get(tasks).post(submit))
         .route(
+            "/studies/{target}/backtest-tasks/{task_id}",
+            get(task_detail),
+        )
+        .route(
             "/studies/{target}/backtest-tasks/{task_id}/cancel",
             post(cancel),
         )
@@ -113,6 +117,16 @@ async fn submit(
         )
         .await?;
     Ok((StatusCode::CREATED, Json(task)))
+}
+
+async fn task_detail(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<BacktestTaskRecord>, ApiError> {
+    in_study(manager, target, move |store, study| {
+        Ok(store.get_backtest_task_in_study(study.id, study.current_segment_seq, id)?)
+    })
+    .await
 }
 
 async fn cancel(

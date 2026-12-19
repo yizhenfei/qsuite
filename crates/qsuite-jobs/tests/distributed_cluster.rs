@@ -1407,6 +1407,26 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     .await;
     let StudyCombineRunDetail { run, log_text, .. } = detail();
     assert_eq!(run.status, StudyCombineRunStatus::Completed, "{log_text}");
+    let combine_task_view = m.task_view(run.id).unwrap();
+    assert_eq!(combine_task_view["status"], "completed");
+    assert_eq!(combine_task_view["stage"], "归档");
+    assert_eq!(combine_task_view["progress"]["done"], run.total_folds);
+    assert_eq!(combine_task_view["progress"]["total"], run.total_folds);
+    assert_eq!(combine_task_view["progress"]["unit"], "折");
+    let combine_events = m.event_page(Some(run.id), &Default::default()).unwrap();
+    let combine_stages: Vec<_> = combine_events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_kind"] == "stage")
+        .filter_map(|e| e["stage"].as_str())
+        .collect();
+    for expected in ["样本准备", "训练", "评估", "归档"] {
+        assert!(
+            combine_stages.contains(&expected),
+            "missing combine stage {expected} in {combine_stages:?}"
+        );
+    }
     assert!(run.done_folds > 1);
     assert_eq!(run.total_folds, run.done_folds);
     assert!(log_text.contains("正在使用 4 线程"));
@@ -1579,6 +1599,48 @@ async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
     assert_eq!(
         store.get_study_seed_run(run.id).unwrap().evaluated_count,
         325
+    );
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn auto_flip_sign_negative_rank_ic_completes_over_worker_cluster() {
+    let server = Server::new(0).await;
+    let cluster = Cluster::start(&server, 1).await;
+    let id = cluster
+        .manager
+        .submit_mining_job(SubmitMiningJobRequest {
+            study_id: None,
+            title: None,
+            model_id: 1,
+            config_toml: Some(
+                CONFIG
+                    .replace("[eval]", "[eval]\nend_date = ''")
+                    .replace("auto_flip_sign = false", "auto_flip_sign = true")
+                    .replace("max_rounds = 2", "max_rounds = 1")
+                    .replace("reasoning_effort = \"medium\"", ""),
+            ),
+            config_path: None,
+            extra_prompt: None,
+            cost_policy: CostPolicy {
+                max_cost_per_factor: None,
+                window_secs: 3600,
+                max_total_cost: Some(Decimal::ONE),
+                max_total_output_tokens: None,
+            },
+        })
+        .unwrap()
+        .id;
+    respond(server.request().await.0, &["-to_raw_number(volume)"]).await;
+    let job = cluster.terminal(id).await;
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(
+        (
+            job.total_rounds,
+            job.total_accepted,
+            job.consecutive_failures
+        ),
+        (1, 1, 0)
     );
     cluster.finish().await;
 }

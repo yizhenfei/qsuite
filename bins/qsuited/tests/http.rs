@@ -96,6 +96,235 @@ Ok(tx.last_insert_rowid())
     );
     assert!(get(&r, "/api/autoscaler/events").await["items"].is_array());
     assert!(get(&r, "/api/autoscaler").await["decision"].is_object());
+
+    let created_study = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "route_check",
+            "universe": "000300.SH",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "market",
+            "exec_price": "open",
+            "segments": [{"name": "S1", "start_date": "2024-01-02", "end_date": "2024-12-31"}],
+            "phases": [
+                {"phase_kind": "factor_mining", "segment_seq": 1},
+                {"phase_kind": "strategy_backtest", "segment_seq": 1}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let study_id = created_study["id"].as_i64().unwrap();
+    let (seed_task_id, queued_bt_task_id, done_bt_task_id, archived_run_id) = m
+        .db_pool()
+        .write_tx(|tx| -> Result<(i64, i64, i64, i64), qsuite_jobs::JobsError> {
+            tx.execute(
+                "INSERT INTO strategies(name,description,source_code,created_at,updated_at) VALUES('s','','code','2026-01-01','2026-01-01')",
+                [],
+            )?;
+            let strat_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO strategy_builds(strategy_id,build_seq,source_code,source_sha256,meta_name,meta_version,meta_description,compile_duration_ms,created_at)
+                 VALUES(?1,1,'code','src_sha','s','1.0','',1,'2026-01-01')",
+                [strat_id],
+            )?;
+            let build_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at) VALUES('seed','seed run',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [study_id],
+            )?;
+            let seed_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO study_seed_runs(task_id,study_id,segment_seq,status,options_json,created_at,updated_at) VALUES(?1,?2,1,'completed','{}','2026-01-01','2026-01-01')",
+                params![seed_id, study_id],
+            )?;
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at) VALUES('backtest','bt queued',?1,2,'queued','2026-01-01','2026-01-01','2026-01-01')",
+                [study_id],
+            )?;
+            let bt_queued = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO backtest_tasks(task_id,study_id,segment_seq,strategy_id,strategy_build_id,status,request_json,created_at,updated_at) VALUES(?1,?2,1,?3,?4,'queued','{}','2026-01-01','2026-01-01')",
+                params![bt_queued, study_id, strat_id, build_id],
+            )?;
+            let metrics_json = r#"{"trading_days":1,"start_date":"2024-01-02","end_date":"2024-01-05","initial_cash":"1000000","final_equity":"1000000","total_return":0.0,"annualized_return":null,"benchmark_total_return":null,"benchmark_annualized_return":null,"excess_return":null,"annualized_excess_return":null,"annualized_volatility":null,"sharpe_ratio":null,"sortino_ratio":null,"max_drawdown":0.0,"max_drawdown_peak_date":null,"max_drawdown_trough_date":null,"max_drawdown_recovery_date":null,"max_drawdown_days":0,"calmar_ratio":null,"information_ratio":null,"daily_win_rate":0.0,"total_fills":0,"closed_trades":0,"trade_win_rate":null,"profit_loss_ratio":null,"avg_daily_turnover":0.0,"annualized_turnover":0.0,"total_commission":"0","total_stamp_duty":"0","total_dividend_tax":"0","total_transfer_fee":"0","total_slippage_cost":"0","reject_stats":{"not_listed_or_delisted":0,"suspended":0,"invalid_lot_size":0,"insufficient_sellable_qty":0,"insufficient_cash":0,"limit_up_blocked":0,"limit_down_blocked":0,"price_out_of_limit":0,"zero_volume":0,"invalid_phase":0,"total_rejected":0,"partial_fill_count":0},"yearly":[]}"#;
+            for pad in 0..3 {
+                tx.execute(
+                    "INSERT INTO backtest_runs(strategy_name,strategy_version,strategy_description,plugin_sha256,start_date,end_date,data_latest_date,initial_cash,final_equity,config_json,params_json,metrics_json,created_at,study_id,segment_seq,strategy_id,strategy_build_id,factor_bindings_json)
+                     VALUES(?1,'1.0','','plug_sha','2024-01-02','2024-01-05','2024-01-05','1000000','1000000','{}','{}',?5,'2026-01-01',?2,1,?3,?4,'[]')",
+                    params![format!("pad_{pad}"), study_id, strat_id, build_id, metrics_json],
+                )?;
+            }
+            let run_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at) VALUES('backtest','bt done',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [study_id],
+            )?;
+            let bt_done = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO backtest_tasks(task_id,study_id,segment_seq,strategy_id,strategy_build_id,status,request_json,run_id,created_at,updated_at) VALUES(?1,?2,1,?3,?4,'completed','{}',?5,'2026-01-01','2026-01-01')",
+                params![bt_done, study_id, strat_id, build_id, run_id],
+            )?;
+            Ok((seed_id, bt_queued, bt_done, run_id))
+        })
+        .unwrap();
+    assert_ne!(done_bt_task_id, archived_run_id);
+
+    let seed_view = get(&r, &format!("/api/tasks/{seed_task_id}")).await;
+    let seed_route = seed_view["detail_route"].as_str().unwrap();
+    assert_eq!(
+        seed_route,
+        format!("/api/studies/{study_id}/seed-runs/{seed_task_id}")
+    );
+    assert_eq!(get(&r, seed_route).await["id"], seed_task_id);
+
+    let queued_bt_view = get(&r, &format!("/api/tasks/{queued_bt_task_id}")).await;
+    let queued_bt_route = queued_bt_view["detail_route"].as_str().unwrap();
+    assert_eq!(
+        queued_bt_route,
+        format!("/api/studies/{study_id}/backtest-tasks/{queued_bt_task_id}")
+    );
+    assert_eq!(get(&r, queued_bt_route).await["id"], queued_bt_task_id);
+
+    let done_bt_view = get(&r, &format!("/api/tasks/{done_bt_task_id}")).await;
+    let done_bt_route = done_bt_view["detail_route"].as_str().unwrap();
+    assert_eq!(
+        done_bt_route,
+        format!("/api/studies/{study_id}/backtests/{archived_run_id}")
+    );
+    assert_eq!(
+        get(&r, done_bt_route).await["summary"]["id"],
+        archived_run_id
+    );
+
+    let (named_bt_task_id, named_combo_task_id) = m
+        .db_pool()
+        .write_tx(|tx| -> Result<(i64, i64), qsuite_jobs::JobsError> {
+            tx.execute(
+                "INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES(?1,'factor_combine',1);",
+                [study_id],
+            )?;
+            tx.execute(
+                "UPDATE backtest_runs SET name='named_bt' WHERE id=?1",
+                [archived_run_id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET title='named_bt' WHERE task_id=?1",
+                [done_bt_task_id],
+            )?;
+            tx.execute(
+                "UPDATE backtest_tasks SET name='named_bt' WHERE task_id=?1",
+                [done_bt_task_id],
+            )?;
+            tx.execute(
+                "INSERT INTO factors(name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
+                 VALUES('web_combo','','','combo_hash_1','lgbm','manual','2026-01-01','2026-01-01')",
+                [],
+            )?;
+            let combo_factor_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at)
+                 VALUES('combine','web_combo',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [study_id],
+            )?;
+            let combo_task_id = tx.last_insert_rowid();
+            let cfg_json = r#"{"window_mode":"rolling","train_window":242,"valid_window":60,"retrain_every":20,"embargo_days":null,"label_horizon":5,"label_mode":"cs_rank","preprocess":"cs_rank","lgbm":{"objective":"regression","num_boost_round":150,"early_stopping_rounds":20,"learning_rate":0.05,"num_leaves":15,"max_depth":4,"min_data_in_leaf":100,"feature_fraction":0.7,"bagging_fraction":0.8,"bagging_freq":1,"lambda_l1":1.0,"lambda_l2":5.0,"seed":42,"num_threads":4}}"#;
+            tx.execute(
+                "INSERT INTO study_combine_runs(task_id,study_id,segment_seq,status,target_name,input_factor_ids_json,combine_config_json,result_factor_id,created_at,updated_at)
+                 VALUES(?1,?2,1,'completed','web_combo','[1,2]',?4,?3,'2026-01-01','2026-01-01')",
+                params![combo_task_id, study_id, combo_factor_id, cfg_json],
+            )?;
+            Ok((done_bt_task_id, combo_task_id))
+        })
+        .unwrap();
+
+    let bt_ver = get(&r, &format!("/api/tasks/{named_bt_task_id}")).await["state_version"]
+        .as_i64()
+        .unwrap();
+    let retried_bt = api(
+        &r,
+        Method::POST,
+        &format!("/api/tasks/{named_bt_task_id}/retry"),
+        Some(json!({"expected_state_version": bt_ver, "op_id": "retry-bt-1"})),
+        StatusCode::OK,
+    )
+    .await;
+    let retried_bt_id = retried_bt["task_id"].as_i64().unwrap();
+    assert_ne!(retried_bt_id, named_bt_task_id);
+    assert_eq!(retried_bt["title"], "named_bt_retry_2");
+    assert_eq!(
+        api(
+            &r,
+            Method::POST,
+            &format!("/api/tasks/{named_bt_task_id}/retry"),
+            Some(json!({"expected_state_version": bt_ver, "op_id": "retry-bt-1"})),
+            StatusCode::OK,
+        )
+        .await["task_id"],
+        retried_bt_id
+    );
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{study_id}/backtest-tasks/{retried_bt_id}")
+        )
+        .await["name"],
+        "named_bt_retry_2"
+    );
+
+    let combo_ver = get(&r, &format!("/api/tasks/{named_combo_task_id}")).await["state_version"]
+        .as_i64()
+        .unwrap();
+    let retried_combo = api(
+        &r,
+        Method::POST,
+        &format!("/api/tasks/{named_combo_task_id}/retry"),
+        Some(json!({"expected_state_version": combo_ver, "op_id": "retry-combo-1"})),
+        StatusCode::OK,
+    )
+    .await;
+    let retried_combo_id = retried_combo["task_id"].as_i64().unwrap();
+    assert_eq!(retried_combo["title"], "web_combo_retry_2");
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{study_id}/combine-runs/{retried_combo_id}")
+        )
+        .await["target_name"],
+        "web_combo_retry_2"
+    );
+
+    let (cny_job_id, usd_job_id) = m
+        .db_pool()
+        .write_tx(|tx| -> Result<(i64, i64), qsuite_jobs::JobsError> {
+            let insert_job = |title: &str, currency: &str| -> rusqlite::Result<i64> {
+                tx.execute(
+                    "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at)
+                     VALUES('mining',?1,?2,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                    params![title, study_id],
+                )?;
+                let tid = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO jobs(task_id,title,status,stop_reason,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,total_cost,total_rounds,created_at,updated_at,study_id,config_toml)
+                     VALUES(?1,?2,'completed','total_cost_exceeded','deepseek-chat',?3,'',3600,'0.25','0.296',2,'2026-01-01','2026-01-01',?4,'[llm]')",
+                    params![tid, title, currency, study_id],
+                )?;
+                Ok(tid)
+            };
+            Ok((insert_job("cny_job", "CNY")?, insert_job("usd_job", "USD")?))
+        })
+        .unwrap();
+    let cny_task = get(&r, &format!("/api/tasks/{cny_job_id}")).await;
+    assert_eq!(cny_task["llm_cost"], "0.296");
+    assert_eq!(cny_task["llm_currency"], "CNY");
+    assert_eq!(cny_task["llm_cost_usd"], "0.04431138");
+    let usd_task = get(&r, &format!("/api/tasks/{usd_job_id}")).await;
+    assert_eq!(usd_task["llm_cost"], "0.296");
+    assert_eq!(usd_task["llm_currency"], "USD");
+    assert_eq!(usd_task["llm_cost_usd"], "0.296");
 }
 fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
@@ -1556,11 +1785,53 @@ async fn site_settings_allow_control_plane_only() {
         &router,
         Method::PUT,
         uri,
+        Some(json!({"local_enabled":true,"max_concurrent_jobs":5})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 5);
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"local_enabled":true,"max_concurrent_jobs":0})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 5);
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"local_enabled":false,"max_concurrent_jobs":0})),
+        StatusCode::OK,
+    )
+    .await;
+    let disabled = get(&router, uri).await;
+    assert_eq!(disabled["local_enabled"], false);
+    assert_eq!(disabled["max_concurrent_jobs"], 0);
+    assert_eq!(disabled["configured_max_concurrent_jobs"], 5);
+    api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"local_enabled":true})),
+        StatusCode::OK,
+    )
+    .await;
+    let restored = get(&router, uri).await;
+    assert_eq!(restored["local_enabled"], true);
+    assert_eq!(restored["max_concurrent_jobs"], 5);
+    api(
+        &router,
+        Method::PUT,
+        uri,
         Some(json!({"max_concurrent_jobs":0})),
         StatusCode::OK,
     )
     .await;
     assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+    assert_eq!(get(&router, uri).await["configured_max_concurrent_jobs"], 5);
     let status = get(&router, "/api/status").await;
     assert_eq!(status["local_max_concurrent_jobs"], 0);
     assert_eq!(status["cluster_max_concurrent_jobs"], 0);

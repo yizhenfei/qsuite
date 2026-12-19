@@ -3483,7 +3483,7 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
 
     std::fs::write(&path, text).unwrap();
     migrate_factor_namespace(&mut db).unwrap();
-    assert_eq!(factor_version(&db), 14);
+    assert_eq!(factor_version(&db), 15);
     assert!(
         db.prepare("SELECT model_artifacts_json FROM factor_lgbm_specs")
             .is_err()
@@ -3517,4 +3517,234 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
             .unwrap(),
         std::collections::BTreeSet::from([sha])
     );
+}
+
+#[test]
+fn large_pool_preview_guards_unfiltered_clustering_and_supports_top_n_and_cancel() {
+    use rusqlite::params;
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new();
+    let s = &f.store;
+    let study_id = s.resolve_study(None).unwrap().id;
+    let tpl = create_accepted(s, "tpl", "open").id;
+    let total = 40_219usize;
+    {
+        let mut db = Connection::open(s.path()).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "UPDATE study_factors SET status='evaluated' WHERE factor_id=?1",
+            [tpl],
+        )
+        .unwrap();
+        {
+            let mut ins_f = tx
+                .prepare(
+                    "INSERT INTO factors(id,kind,name,expr_toml,expr_hash,source,created_at,updated_at)
+                     VALUES(?1,'expr',?2,'open',?3,'llm','2025-01-01','2025-01-01')",
+                )
+                .unwrap();
+            let mut ins_sf = tx
+                .prepare(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'evaluated','seeded','2025-01-01','2025-01-01')",
+                )
+                .unwrap();
+            let mut ins_ev = tx
+                .prepare(
+                    "INSERT INTO factor_evals(
+                        id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,
+                        trading_days,universe,benchmark,min_list_days,neutralize,exec_price,
+                        truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,
+                        rank_ic_mean,rank_ic_ir,excess_pnl,total_excess_return,ann_excess_return,
+                        ann_raw_return,ir,max_drawdown,max_dd_days,win_days_ratio,fitness,
+                        avg_long_count,avg_pool_count,two_sided_turnover,
+                        limit_up_blocked_count,limit_up_blocked_ratio,
+                        limit_down_blocked_count,suspended_blocked_count,
+                        detail_json,evaluated_at
+                     )
+                     SELECT ?1,?1,eval_config_hash,data_latest_date,start_date,end_date,
+                            trading_days,universe,benchmark,min_list_days,neutralize,exec_price,
+                            truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,
+                            rank_ic_mean,rank_ic_ir,excess_pnl,total_excess_return,ann_excess_return,
+                            ann_raw_return,?2,max_drawdown,max_dd_days,win_days_ratio,?3,
+                            avg_long_count,avg_pool_count,two_sided_turnover,
+                            limit_up_blocked_count,limit_up_blocked_ratio,
+                            limit_down_blocked_count,suspended_blocked_count,
+                            '{}',evaluated_at
+                     FROM factor_evals WHERE factor_id=?4 LIMIT 1",
+                )
+                .unwrap();
+            let mut ins_sse = tx
+                .prepare(
+                    "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id)
+                     VALUES(?1,?2,1,?2)",
+                )
+                .unwrap();
+            for i in 2..=total {
+                let id = i as i64;
+                let ir = (i % 200) as f64 * 0.01;
+                let fitness = i as f64 * 0.0001;
+                ins_f
+                    .execute(params![id, format!("f_{i}"), format!("h_{i}")])
+                    .unwrap();
+                ins_sf.execute(params![study_id, id]).unwrap();
+                ins_ev.execute(params![id, ir, fitness, tpl]).unwrap();
+                ins_sse.execute(params![study_id, id]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    let fp_a = fingerprint("cluster_cfg");
+    let mut fp_b = fingerprint("cluster_cfg");
+    fp_b.data = vec![127, -128, 0, 127, -128, 0];
+    let top_a = total as i64;
+    let top_b = (total - 1) as i64;
+    let top_c = (total - 2) as i64;
+    s.upsert_fingerprints(&[(top_a, &fp_a), (top_b, &fp_a), (top_c, &fp_b)])
+        .unwrap();
+
+    // 1. Unfiltered 40,219 pool preview truncates payload items to 500 while keeping exact counts.
+    let base = s
+        .preview_study_factor_set(None, &Default::default())
+        .unwrap();
+    assert_eq!(base.source_count, total);
+    assert_eq!(base.selected_count, total);
+    assert!(base.items_truncated);
+    assert_eq!(base.items.len(), 500);
+
+    // 2. Unfiltered 40,219 pool with max_abs_rank_corr=0.6 returns instant guard without hanging.
+    let unfiltered_corr = FactorSetFilterSpec {
+        max_abs_rank_corr: Some(0.6),
+        ..Default::default()
+    };
+    let guarded = s.preview_study_factor_set(None, &unfiltered_corr).unwrap();
+    assert_eq!(guarded.metric_passed_count, total);
+    assert_eq!(guarded.cluster_limit_exceeded, Some(4_000));
+    assert_eq!(guarded.selected_count, 0);
+    assert!(matches!(
+        s.create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "too_wide".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: unfiltered_corr,
+                factor_ids: None,
+            }
+        ),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+
+    // 3. Top-N cap (`max_candidates`) clusters top-ranked candidates fast and accurately.
+    let capped = FactorSetFilterSpec {
+        max_abs_rank_corr: Some(0.6),
+        max_candidates: Some(3),
+        ..Default::default()
+    };
+    let clustered = s.preview_study_factor_set(None, &capped).unwrap();
+    assert_eq!(clustered.cluster_limit_exceeded, None);
+    assert_eq!(clustered.corr_folded_count, 1);
+    assert_eq!(clustered.selected_count, 2);
+    assert_eq!(clustered.items[0].factor_id, top_a);
+    assert_eq!(clustered.items[0].folded_count, 1);
+    assert_eq!(clustered.items[1].factor_id, top_c);
+
+    let saved = s
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "top_ortho".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: capped,
+                factor_ids: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(saved.set.factor_count, 2);
+
+    // 4. Cancellation flag aborts immediately.
+    let cancelled = AtomicBool::new(true);
+    assert!(matches!(
+        s.preview_study_factor_set_cancellable(None, &Default::default(), Some(&cancelled)),
+        Err(FactorStoreError::Interrupted(_))
+    ));
+}
+
+#[test]
+fn study_with_saved_backtest_run_exits_draft_and_locks_contract() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let created = seed_test_study(s, "qa_untouched", true);
+    assert!(s.get_study_detail("qa_untouched").unwrap().is_draft);
+
+    // Simulate backtest namespace tables present in shared qsuite.db.
+    {
+        let db = Connection::open(f.dir.join("factors.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE backtest_runs (
+                id INTEGER PRIMARY KEY,
+                study_id INTEGER REFERENCES studies(id),
+                segment_seq INTEGER
+             );
+             CREATE TABLE backtest_tasks (
+                task_id INTEGER PRIMARY KEY,
+                study_id INTEGER REFERENCES studies(id),
+                segment_seq INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                finished_at TEXT,
+                updated_at TEXT,
+                error_message TEXT
+             );",
+        )
+        .unwrap();
+        // Unrelated study or empty table keeps qa_untouched in draft.
+        assert!(s.get_study_detail("qa_untouched").unwrap().is_draft);
+
+        // Saving a backtest run under the study immediately exits draft mode.
+        db.execute(
+            "INSERT INTO backtest_runs (id, study_id, segment_seq) VALUES (1, ?1, 1)",
+            [created.id],
+        )
+        .unwrap();
+    }
+
+    assert!(!s.get_study_detail("qa_untouched").unwrap().is_draft);
+    for bad in [
+        UpdateStudyInput {
+            universe: Some("000016.SH"),
+            ..Default::default()
+        },
+        UpdateStudyInput {
+            benchmark: Some("000016.SH"),
+            ..Default::default()
+        },
+        UpdateStudyInput {
+            exec_price: Some("vwap"),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            s.update_study("qa_untouched", bad),
+            Err(FactorStoreError::StudyBoundaryViolation(_))
+        ));
+    }
+
+    // Metadata updates (name & description) remain allowed after contract lock.
+    let updated = s
+        .update_study(
+            "qa_untouched",
+            UpdateStudyInput {
+                name: Some("qa_locked"),
+                description: Some("locked by backtest run"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.name, "qa_locked");
+    assert_eq!(updated.benchmark, "000300.SH");
+    assert_eq!(updated.exec_price, "open");
 }

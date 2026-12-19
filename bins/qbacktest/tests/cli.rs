@@ -372,6 +372,18 @@ fn all_subcommands_round_trip_with_a_dynamic_strategy() {
     for file in ["summary.json", "equity.csv", "trades.csv"] {
         assert!(stored_export.join(file).is_file(), "{file}");
     }
+    let prior_orders = fs::read_to_string(export.join("orders.csv")).unwrap();
+    let prior_summary = fs::read_to_string(export.join("summary.json")).unwrap();
+    manage(&["export", &second_id, "--out", export.to_str().unwrap()])
+        .error(2, "already contains orders.csv");
+    assert_eq!(
+        fs::read_to_string(export.join("orders.csv")).unwrap(),
+        prior_orders
+    );
+    assert_eq!(
+        fs::read_to_string(export.join("summary.json")).unwrap(),
+        prior_summary
+    );
     manage(&["delete", "first"]).success();
     manage(&["show", &first_id]).error(2, "not found");
     manage(&["compare", "first", &second_id]).error(2, "not found");

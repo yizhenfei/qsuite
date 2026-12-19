@@ -13,24 +13,39 @@ ANN = 242.0
 METRICS = ('ic', 'rank_ic', 'portfolio', 'yearly_breakdown', 'quantiles', 'constraints')
 VARIANTS = ('jq_native', 'jq_sw2021_backfill', 'jq_is_st_only')
 FALSE, TRUE, MISSING = 0, 1, 2
-FIELDS = {
-    'adj_open': 'adj_price', 'adj_high': 'adj_price', 'adj_low': 'adj_price',
-    'adj_close': 'adj_price', 'adj_vwap': 'adj_price', 'adj_volume': 'volume',
-    'amount': 'amount', 'raw_close': 'raw_price', 'pre_close': 'raw_price',
-    'limit_up': 'raw_price', 'limit_down': 'raw_price', 'has_price_limit': 'bool',
-    'is_st': 'bool', 'list_days': 'number', 'bench_close': 'adj_price', 'bench_amount': 'amount',
-}
+FIELDS = {name: unit for unit, names in (
+    ('adj_price', 'open high low close vwap bench_open bench_close'),
+    ('amount', 'amount bench_amount cap circ_cap free_cap margin_balance margin_buy margin_repay '
+        'short_balance mf_buy_elg_amount mf_sell_elg_amount mf_buy_lg_amount mf_sell_lg_amount '
+        'mf_net_amount mf_main_net_amount fin_total_assets fin_total_liab fin_equity '
+        'fin_cur_assets fin_cur_liab fin_money_cap fin_revenue_ttm fin_net_profit_ttm '
+        'fin_profit_dedt_ttm fin_ocf_ttm fin_rd_exp_ttm fin_capex_ttm fin_revenue_sq '
+        'fin_net_profit_sq fin_ocf_sq evt_forecast_net_profit evt_express_revenue '
+        'evt_express_net_profit evt_repurchase_amount_90d'),
+    ('raw_price', 'raw_close pre_close limit_up limit_down'),
+    ('bool', 'has_price_limit is_st evt_forecast_is_loss'),
+    ('number', 'list_days turnover_rate turnover_rate_f pe pe_ttm pb ps ps_ttm dv_ratio dv_ttm '
+        'fin_revenue_yoy fin_net_profit_yoy fin_roe fin_roe_dt fin_roa fin_gross_margin '
+        'evt_forecast_pchg evt_express_roe evt_float_ratio_30d evt_float_ratio_90d '
+        'evt_holder_net_ratio_60d evt_pledge_ratio evt_holder_num evt_holder_num_chg'),
+    ('volume', 'volume short_volume short_sell_volume short_repay_volume mf_net_vol mf_main_net_vol '
+        'etf_share'),
+) for name in names.split()}
 IDENT = r'[A-Za-z_][A-Za-z_0-9]*'
 NUMBER = r'[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
 TOKEN = re.compile(r'\s*(%s|%s|>=|<=|&&|\|\||[()+*/!,<>-])' % (NUMBER, IDENT), re.ASCII)
 PRECEDENCE = {op: level for level, ops in enumerate(
     ('||', '&&', '> >= < <=', '+ -', '* /'), 1) for op in ops.split()}
 COMPARISONS = {'>': np.greater, '>=': np.greater_equal, '<': np.less, '<=': np.less_equal}
-ROLLING = set('ts_delay ts_delta ts_ret ts_mean ts_std ts_max ts_min ts_decay_linear ts_rank ts_corr'.split())
-CROSS = {'cs_rank', 'cs_zscore', 'cs_scale'}
-FUNCTIONS = {name: 1 for name in CROSS | {'abs', 'sign', 'log1p', 'sqrt'}}
-FUNCTIONS.update({name: 2 for name in ROLLING | {'max', 'min', 'power'}})
-FUNCTIONS.update(ts_corr=3, clip=3, where=3)
+ROLLING = set(('ts_delay ts_delta ts_ret ts_mean ts_std ts_max ts_min ts_decay_linear ts_rank ts_corr '
+               'ts_argmax ts_argmin ts_product ts_wma ts_sumac_max ts_sumac_min').split())
+INDUSTRY = {'cs_ind_neutralize_' + level: level for level in ('sector', 'industry', 'subindustry')}
+CROSS = {'cs_rank', 'cs_zscore', 'cs_scale'} | set(INDUSTRY)
+ALIASES = {'add': '+', 'sub': '-', 'mul': '*', 'safe_div': '/', 'gt': '>', 'ge': '>=',
+           'lt': '<', 'le': '<=', 'and': '&&', 'or': '||', 'not': '!'}
+FUNCTIONS = {name: 2 for name in ROLLING | set(ALIASES) | {'max', 'min', 'power', 'fill_nan'}}
+FUNCTIONS.update({name: 1 for name in CROSS | {'abs', 'sign', 'log1p', 'sqrt', 'neg', 'not', 'to_raw_number'}})
+FUNCTIONS.update(ts_corr=3, ts_sma=3, ts_regbeta_if=4, clip=3, where=3)
 
 
 def numeric_literal(raw, toml=False):
@@ -39,11 +54,11 @@ def numeric_literal(raw, toml=False):
         result = int(value, 0)
     elif re.fullmatch(r'[+-]?[0-9]+', value):
         result = int(value)
-    elif re.fullmatch(r'[+-]?(?:' + NUMBER + r'|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', value):
+    elif re.fullmatch(r'[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?', value):
         result = float(value)
     else:
         raise ValueError('Invalid numeric literal ' + raw)
-    if not math.isfinite(result) or (isinstance(result, int) and not -2**63 <= result < 2**63):
+    if (isinstance(result, int) and not -2**63 <= result < 2**63) or not math.isfinite(result):
         raise ValueError('Numeric literal out of range ' + raw)
     return result
 
@@ -134,7 +149,7 @@ class ExpressionParser:
             node = self.parse()
             self.take(')')
         elif token in ('+', '-', '!'):
-            adjacent = self.tokens[self.pos][1] == offset + 1
+            adjacent = self.tokens[self.pos][1] == offset + 1 and self.peek() != '('
             child = self.parse(6)
             if child[0] == 'constant' and token == '+':
                 node = child
@@ -155,7 +170,9 @@ class ExpressionParser:
             self.take(')')
             if len(args) != FUNCTIONS[token]:
                 raise ValueError('Wrong argument count for ' + token)
-            node = (token,) + tuple(args)
+            node = (ALIASES.get(token, token),) + tuple(args)
+        elif token in ('NaN', 'nan', 'Inf', 'inf'):
+            raise ValueError('Forbidden non-finite literal ' + token)
         elif re.fullmatch(IDENT, token):
             node = ('name', token)
         else:
@@ -203,17 +220,32 @@ def compile_nodes(steps, params):
                     return units[a]
             return None
 
+        def integer(node, lower=1, upper=252):
+            value = node[1] if node[0] == 'constant' else params.get(node[1]) if node[0] == 'name' else None
+            if type(value) is not int or not lower <= value <= upper:
+                raise ValueError('{} requires an integer literal or parameter in {}..{}'.format(op, lower, upper))
+            return value
+
         unit = None
-        if op in ROLLING:
-            window = expr[-1]
-            days = window[1] if window[0] == 'constant' else params.get(window[1]) if window[0] == 'name' else None
-            if type(days) is not int or not 1 <= days <= 252:
-                raise ValueError('Window requires an integer literal or parameter in 1..252')
-            if numeric and all(n[2] > 0 for n in inputs[:-1]):
-                warmup += days
-                unit = 'number' if op in ('ts_ret', 'ts_rank', 'ts_corr') else first
-        elif op in CROSS and shape == 2 and first in ('number', 'amount', 'raw_price'):
+        if op == 'ts_sma' and inputs[0][2] and first != 'bool':
+            n = integer(expr[2])
+            m = integer(expr[3], upper=n)
+            warmup += 0 if m == n else min((5 * n + m - 1) // m, 252)
+            unit = first
+        elif op == 'ts_regbeta_if':
+            if first != 'bool' and first == units[1] and units[2] == 'bool' and all(n[2] for n in inputs[:3]):
+                warmup += integer(expr[4], lower=2)
+                unit = 'number'
+        elif op in ROLLING:
+            if numeric and all(n[2] for n in inputs[:-1]) and (op != 'ts_product' or first == 'number'):
+                warmup += integer(expr[-1])
+                unit = 'number' if op in ('ts_ret', 'ts_rank', 'ts_corr', 'ts_argmax', 'ts_argmin') else first
+        elif op in CROSS and shape == 2 and numeric:
             unit = 'number'
+        elif op == 'to_raw_number' and shape and numeric:
+            unit = 'number'
+        elif op == 'fill_nan' and inputs[0][2]:
+            unit = aligned(0, 1)
         elif op in ('pos', 'neg', 'abs', '+', '-', 'min', 'max', 'clip') and numeric and len(set(units)) == 1:
             unit = first
             if op == 'clip' and inputs[1][0] == inputs[2][0] == 'constant' and inputs[1][1] > inputs[2][1]:
@@ -244,8 +276,8 @@ def compile_nodes(steps, params):
         except ValueError as error:
             raise ValueError('{}: {}'.format(name, error)) from error
     output = names['output']
-    if nodes[output][2:4] != (2, 'number'):
-        raise ValueError('Expected final (Panel, Number) output')
+    if nodes[output][2] != 2 or nodes[output][3] == 'bool':
+        raise ValueError('Expected final numeric Panel output')
     return nodes, output
 
 
@@ -280,31 +312,55 @@ class Factor:
             if self.uses[i] and op not in ('field', 'constant'):
                 self.uses.update(args)
         self.fields = {n[1] for i, n in enumerate(nodes) if self.uses[i] and n[0] == 'field'}
+        self.group_levels = {INDUSTRY[n[0]] for i, n in enumerate(nodes) if self.uses[i] and n[0] in INDUSTRY}
+        if 'etf_share' in self.fields and (self.group_levels or any(
+                name in ('is_st', 'cap', 'circ_cap', 'free_cap', 'turnover_rate_f', 'pe', 'pe_ttm',
+                         'pb', 'ps', 'ps_ttm', 'dv_ratio', 'dv_ttm')
+                or name.startswith(('margin_', 'short_', 'mf_', 'fin_', 'evt_')) for name in self.fields)):
+            raise ValueError('Cannot mix stock-only and ETF-only inputs')
 
-    def evaluate(self, fields, mask):
+    def evaluate(self, fields, mask, factor=None, groups=None):
+        mask = np.asarray(mask, dtype=bool)
+        groups = groups or {}
+        if self.group_levels - set(groups):
+            raise ValueError('Missing industry groups: ' + ', '.join(sorted(self.group_levels - set(groups))))
+
+        def rescale(value, index):
+            shape, unit = self.nodes[index][2:4]
+            if factor is not None and shape == 2:
+                if unit == 'adj_price':
+                    return value / factor
+                if unit == 'volume':
+                    return value * factor
+            return value
+
         values = {}
         uses = self.uses.copy()
         with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
-            for i, (op, arg, _, _, _) in enumerate(self.nodes):
+            for i, (op, arg, shape, unit, _) in enumerate(self.nodes):
                 if not uses[i]:
                     continue
                 if op == 'field':
-                    value = np.asarray(fields[arg])
+                    value = np.asarray(fields[arg], dtype=np.uint8 if unit == 'bool' else float)
                     if arg.startswith('bench_'):
                         value = value.reshape(-1, 1)
                 elif op == 'constant':
                     value = float(arg)
                 else:
-                    value = evaluate_op(op, [values[j] for j in arg], mask)
+                    args = [values[j] for j in arg]
+                    if op in CROSS or op == 'to_raw_number':
+                        args[0] = rescale(args[0], arg[0])
+                    value = evaluate_op(op, args, mask if shape == 2 else None, groups.get(INDUSTRY.get(op)))
                     for j in arg:
                         uses[j] -= 1
                         if not uses[j]:
                             del values[j]
                 values[i] = value
-        return values[self.output]
+            return rescale(values[self.output], self.output)
 
 
-def evaluate_op(op, args, mask):
+def evaluate_op(op, args, mask, group=None):
+    op = ALIASES.get(op, op)
     x = args[0]
     y = args[1] if len(args) > 1 else None
     operations = {'+': np.add, '-': np.subtract, '*': np.multiply, 'pos': np.positive,
@@ -332,8 +388,25 @@ def evaluate_op(op, args, mask):
         return np.where((x == MISSING) | (y == MISSING), MISSING, result).astype(np.uint8)
     if op == 'where':
         return np.where(x == MISSING, np.nan, np.where(x == TRUE, y, args[2]))
+    if op == 'to_raw_number':
+        return x
+    if op == 'fill_nan':
+        missing = np.isnan(x)
+        return np.where(missing if mask is None else missing & mask, y, x)
     if op in CROSS:
-        return cross(x, mask, op)
+        return cross(x, mask, op, group)
+    if op == 'ts_sma':
+        state = np.full(x.shape[1:], np.nan)
+        out = np.empty(x.shape)
+        alpha = args[2] / y
+        for i, row in enumerate(x):
+            finite = np.isfinite(row)
+            update = np.where((alpha == 1) | ~np.isfinite(state), row, state + alpha * (row - state))
+            state = np.where(finite, update, state)
+            out[i] = np.where(finite, state, np.nan)
+        return out
+    if op == 'ts_regbeta_if':
+        return regression(x, y, args[2], int(args[3]))
     return rolling(x, int(args[-1]), op, y if op == 'ts_corr' else None)
 
 
@@ -343,6 +416,159 @@ def ordered_sum(values, initial=0.0):
     if initial != 0.0:
         values = np.concatenate(([initial], values))
     return float(np.add.accumulate(values)[-1])
+
+
+def regression(response, predictor, condition, days):
+    y, x, cond = np.broadcast_arrays(response, predictor, condition)
+    out = np.full(y.shape, np.nan)
+    present = (cond == TRUE) & np.isfinite(x) & np.isfinite(y)
+    for t in range(days - 1, len(y)):
+        window = slice(t + 1 - days, t + 1)
+        valid = present[window]
+        count = valid.sum(axis=0)
+        first = valid.argmax(axis=0)
+
+        def centered(values):
+            data = values[window]
+            delta = np.where(valid, data - data[first, np.arange(data.shape[1])], 0.)
+            return np.where(valid, delta - np.add.accumulate(delta, axis=0)[-1] / np.maximum(count, 1), 0.)
+
+        dx, dy = centered(x), centered(y)
+        xx = np.add.accumulate(dx * dx, axis=0)[-1]
+        xy = np.add.accumulate(dx * dy, axis=0)[-1]
+        beta = xy / xx
+        keep = np.isfinite(y[t]) & (count >= 2) & (xx > 1e-24) & np.isfinite(beta)
+        out[t] = np.where(keep, beta, np.nan)
+    return out
+
+
+def geometric_weight(lag):
+    weight, base = 1., .9
+    while lag:
+        if lag & 1:
+            weight *= base
+        base *= base
+        lag //= 2
+    return weight
+
+
+def block_rolling(x, days, op, y, out):
+    required = max((3 * days + 4) // 5, 2 if op in ('ts_std', 'ts_corr') else 1)
+    best = np.maximum if op == 'ts_sumac_max' else np.minimum
+
+    def extend(state, a, b, pos, back):
+        count = state[0]
+        valid = np.isfinite(a)
+        if b is not None:
+            valid &= np.isfinite(b)
+        n = count + valid
+        value = np.where(valid, a, 0.)
+        if op == 'ts_mean':
+            _, base, total = state
+            base = np.where(valid & (count == 0), a, base)
+            return n, base, total + np.where(valid, a - base, 0.)
+        if op == 'ts_std':
+            _, mean, m2 = state
+            delta = np.where(valid, a - mean, 0.)
+            mean = mean + delta / np.maximum(n, 1)
+            return n, mean, m2 + delta * np.where(valid, a - mean, 0.)
+        if op == 'ts_corr':
+            _, mx, my, xx, yy, xy = state
+            inv = 1. / np.maximum(n, 1)
+            dx, dy = np.where(valid, a - mx, 0.), np.where(valid, b - my, 0.)
+            mx, my = mx + dx * inv, my + dy * inv
+            u, v = np.where(valid, a - mx, 0.), np.where(valid, b - my, 0.)
+            return n, mx, my, xx + dx * u, yy + dy * v, xy + dx * v
+        if op == 'ts_decay_linear':
+            _, total, weighted, weights = state
+            total = total + value
+            if back:
+                return n, total, weighted + total, weights + n
+            return n, total, weighted + pos * value, weights + pos * valid
+        if op == 'ts_wma':
+            _, num, den = state
+            if back:
+                weight = geometric_weight(pos - 1)
+                return n, num + weight * value, den + weight * valid
+            return n, num * .9 + value, den * .9 + valid
+        if op == 'ts_product':
+            return n, state[1] * np.where(valid, a, 1.)
+        _, total, extreme = state
+        total = total + value
+        updated = best(a, a + extreme) if back else best(extreme, total)
+        return n, total, np.where(valid, np.where(count == 0, a, updated), extreme)
+
+    def combine(left, right, width):
+        lcount, rcount = left[0], right[0]
+        n = lcount + rcount
+        if op == 'ts_mean':
+            a = left[1] + left[2] / np.maximum(lcount, 1)
+            b = right[1] + right[2] / np.maximum(rcount, 1)
+            return np.where(lcount == 0, b, a + (b - a) * (rcount / np.maximum(n, 1)))
+        if op in ('ts_std', 'ts_corr'):
+            scale = lcount * rcount / np.maximum(n, 1)
+            dx = right[1] - left[1]
+            df = np.maximum(n - 1, 1)
+            if op == 'ts_std':
+                m2 = left[2] + right[2] + dx * dx * scale
+                return np.sqrt(np.fmax(np.where(lcount == 0, right[2], m2), 0.) / df)
+            dy = right[2] - left[2]
+            xx = np.where(lcount == 0, right[3], left[3] + right[3] + dx * dx * scale)
+            yy = np.where(lcount == 0, right[4], left[4] + right[4] + dy * dy * scale)
+            xy = np.where(lcount == 0, right[5], left[5] + right[5] + dx * dy * scale)
+            valid = (xx / df > 1e-24) & (yy / df > 1e-24)
+            corr = np.full(xx.shape, np.nan)
+            corr[valid] = np.clip(xy[valid] / np.sqrt(xx[valid]) / np.sqrt(yy[valid]), -1., 1.)
+            return corr
+        if op == 'ts_decay_linear':
+            return (left[2] + right[2] + width * right[1]) / (left[3] + right[3] + width * rcount)
+        if op == 'ts_wma':
+            shift = geometric_weight(days - width)
+            return (right[1] + shift * left[1]) / (right[2] + shift * left[2])
+        if op == 'ts_product':
+            return left[1] * right[1]
+        return np.where(lcount == 0, right[2], best(left[2], left[1] + right[2]))
+
+    blocks = (len(x) + days - 1) // days
+    strip = max(1, 500000 // (blocks * days))
+    for col in range(0, x.shape[1], strip):
+        cols = slice(col, col + strip)
+        shape = (blocks, days, x[:, cols].shape[1])
+
+        def padded(data):
+            buf = np.full(shape, np.nan)
+            buf.reshape(-1, shape[2])[:len(data)] = data[:, cols]
+            return buf
+
+        a = padded(x)
+        b = padded(y) if y is not None else None
+        zero = np.zeros((blocks, shape[2]))
+        size = {'ts_corr': 6, 'ts_decay_linear': 4, 'ts_product': 2}.get(op, 3)
+        empty = (zero, np.ones_like(zero)) if op == 'ts_product' else (zero,) * size
+        suffix = [empty] * days
+        state = empty
+        for i in range(days - 1, 0, -1):
+            state = extend(state, a[:, i], None if b is None else b[:, i], days - i, True)
+            suffix[i - 1] = state
+        right = empty
+        for i in range(days):
+            right = extend(right, a[:, i], None if b is None else b[:, i], i + 1, False)
+            skip = int(i < days - 1)
+            left = tuple(v[:blocks - skip] for v in suffix[i])
+            current = tuple(v[skip:] for v in right)
+            result = combine(left, current, days - i - 1)
+            valid = (left[0] + current[0] >= required) & np.isfinite(a[skip:, i])
+            if b is not None:
+                valid &= np.isfinite(b[skip:, i])
+            dest = out[i + skip * days::days, cols]
+            if op == 'ts_product':
+                for row, j in zip(*np.nonzero(valid & ~np.isfinite(result))):
+                    t = (row + skip) * days + i
+                    window = x[t + 1 - days:t + 1, col + j]
+                    retry = np.multiply.accumulate(window[np.isfinite(window)])[-1]
+                    result[row, j] = retry if np.isfinite(retry) else np.nan
+            dest[:] = np.where(valid, result, np.nan)[:len(dest)]
+    return out
 
 
 def rolling(x, days, op, y=None):
@@ -358,73 +584,36 @@ def rolling(x, days, op, y=None):
             else:
                 out[days:] = np.where(np.isnan(today), np.nan, past if op == 'ts_delay' else today - past)
         return out
-    min_count = max((3 * days + 4) // 5, 3 if op in ('ts_std', 'ts_corr') else 1)
+    if len(x) < days:
+        return out
+    if op not in ('ts_rank', 'ts_max', 'ts_min', 'ts_argmax', 'ts_argmin'):
+        with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+            return block_rolling(x, days, op, y, out)
     for start in range(days - 1, len(x), 64):
         stop = min(start + 64, len(x))
         today = x[start:stop]
-        shape = today.shape
-        count = np.zeros(shape, dtype=np.int16)
-        total, weights = np.zeros(shape), np.zeros(shape)
-        equal, less = np.zeros_like(count), np.zeros_like(count)
-        base_x, base_y = np.zeros(shape), np.zeros(shape)
-        sum_y = np.zeros(shape)
-        stable = op in ('ts_mean', 'ts_std', 'ts_corr')
-        if op in ('ts_min', 'ts_max'):
-            total.fill(np.inf if op == 'ts_min' else -np.inf)
-        windows = []
+        count = np.zeros(today.shape, dtype=np.int16)
+        less, equal = np.zeros_like(count), np.zeros_like(count)
+        maximum = op in ('ts_argmax', 'ts_max')
+        best = np.full(today.shape, -np.inf if maximum else np.inf)
+        position = np.zeros_like(count)
         for offset in range(days):
             left = start - days + 1 + offset
             a = x[left:left + len(today)]
-            b = y[left:left + len(today)] if y is not None else None
             valid = np.isfinite(a)
-            if b is not None:
-                valid &= np.isfinite(b)
-            first = valid & (count == 0)
             count += valid
-            if stable:
-                base_x[first] = a[first]
-                total += np.where(valid, a - base_x, 0.0)
-                if b is not None:
-                    base_y[first] = b[first]
-                    sum_y += np.where(valid, b - base_y, 0.0)
-                if op != 'ts_mean':
-                    windows.append((a, b, valid))
-            elif op == 'ts_rank':
+            if op == 'ts_rank':
                 less += valid & (a < today)
                 equal += valid & (a == today)
-            elif op == 'ts_decay_linear':
-                total += np.where(valid, a * (offset + 1), 0.0)
-                weights += valid * (offset + 1)
-            elif op == 'ts_min':
-                np.minimum(total, np.where(valid, a, np.inf), out=total)
-            elif op == 'ts_max':
-                np.maximum(total, np.where(valid, a, -np.inf), out=total)
-        valid = (count >= min_count) & valid
-        if op == 'ts_rank':
-            total = np.where(count == 1, 0.5, (less + 0.5 * (equal - 1)) / np.maximum(count - 1, 1))
-        elif op == 'ts_decay_linear':
-            total /= np.maximum(weights, 1)
-        elif stable:
-            mx = total / np.maximum(count, 1)
-            if op == 'ts_mean':
-                total = base_x + mx
             else:
-                my = sum_y / np.maximum(count, 1)
-                xx, yy, xy = np.zeros(shape), np.zeros(shape), np.zeros(shape)
-                for a, b, present in windows:
-                    u = np.where(present, a - base_x - mx, 0.0)
-                    xx += u * u
-                    if b is not None:
-                        v = np.where(present, b - base_y - my, 0.0)
-                        yy += v * v
-                        xy += u * v
-                df = np.maximum(count - 1, 1)
-                if y is None:
-                    total = np.sqrt(xx / df)
-                else:
-                    valid &= (xx / df > 1e-24) & (yy / df > 1e-24)
-                    total[valid] = np.clip(xy[valid] / np.sqrt(xx[valid]) / np.sqrt(yy[valid]), -1, 1)
-        out[start:stop][valid] = total[valid]
+                better = valid & ((a > best) if maximum else (a < best))
+                best[better] = a[better]
+                position[better] = offset + 1
+        if op == 'ts_rank':
+            best = np.where(count == 1, 0.5, (less + 0.5 * (equal - 1)) / np.maximum(count - 1, 1))
+        elif op in ('ts_argmax', 'ts_argmin'):
+            best = position
+        out[start:stop] = np.where(valid & (count >= (3 * days + 4) // 5), best, np.nan)
     return out
 
 
@@ -446,10 +635,18 @@ def mad_clip(x):
     return np.clip(x, mid - radius, mid + radius)
 
 
-def cross(x, mask, op):
+def cross(x, mask, op, group=None):
     out = np.full(x.shape, np.nan)
-    for row, values, universe in zip(out, x, mask):
+    for t, (row, values, universe) in enumerate(zip(out, x, mask)):
         valid = universe & np.isfinite(values)
+        if op in INDUSTRY:
+            labels = np.asarray(group[t])
+            valid &= (labels >= 0) & (labels != 65535)
+            ids = labels[valid].astype(int)
+            counts = np.bincount(ids)
+            sums = np.bincount(ids, weights=values[valid])
+            row[valid] = np.where(counts[ids] < 2, 0., values[valid] - sums[ids] / counts[ids])
+            continue
         sample = values[valid]
         if len(sample) < 2:
             if op == 'cs_zscore':
@@ -522,14 +719,8 @@ def snapshot_dates(dates, obs, config):
 
 def required_bars(fields, price_modes):
     columns = {'open', 'close', 'volume', 'limit_up', 'limit_down'}
-    for name in fields:
-        if name in ('adj_high', 'adj_low'):
-            columns.add(name[4:])
-        elif name == 'pre_close':
-            columns.add(name)
-        elif name == 'amount':
-            columns.add(name)
-    if 'adj_vwap' in fields or 'vwap' in price_modes:
+    columns.update(set(fields) & {'high', 'low', 'pre_close', 'amount'})
+    if 'vwap' in fields or 'vwap' in price_modes:
         columns.update(('low', 'high', 'amount'))
     return columns
 
@@ -547,11 +738,11 @@ class MarketPanel:
             executes = self.trading & (bars['volume'] > 0)
         self.suspended = ~self.delisted & ~executes
         self.normal = present & bars['normal']
-        factor = bars['factor']
+        self.adj_factor = factor = bars['factor']
         close = bars['close'] * factor
         last = np.full(len(codes), np.nan)
         self.prices = np.empty(executes.shape)
-        if exec_price == 'vwap' or 'adj_vwap' in fields:
+        if exec_price == 'vwap' or 'vwap' in fields:
             with np.errstate(divide='ignore', invalid='ignore'):
                 vwap = np.minimum(np.maximum(bars['amount'] / bars['volume'], bars['low']), bars['high']) * factor
         if exec_price == 'vwap':
@@ -567,13 +758,11 @@ class MarketPanel:
             self.down = executes & limited & (sell <= bars['limit_down'] + 1e-9)
         self.age = age
         self.fields = {}
-        raw = {'adj_open': 'open', 'adj_high': 'high', 'adj_low': 'low', 'adj_close': 'close',
-               'raw_close': 'close', 'pre_close': 'pre_close', 'amount': 'amount'}
         for name in fields:
-            if name in raw:
-                values = bars[raw[name]]
-                if name.startswith('adj_'):
-                    values = close if name == 'adj_close' else values * factor
+            if name in ('open', 'high', 'low', 'close', 'raw_close', 'pre_close', 'amount', 'cap', 'circ_cap'):
+                values = bars['close' if name == 'raw_close' else name]
+                if FIELDS[name] == 'adj_price':
+                    values = close if name == 'close' else values * factor
                 values = np.where(self.trading, values, np.nan)
             elif name.startswith('bench_'):
                 values = bars[name]
@@ -584,10 +773,12 @@ class MarketPanel:
                 values = np.where(present, bars[key], MISSING).astype(np.uint8)
             elif name in ('limit_up', 'limit_down'):
                 values = np.where(limited, bars[name], np.nan)
-            elif name == 'adj_vwap':
+            elif name == 'vwap':
                 values = np.where(executes, vwap, np.nan)
-            else:
+            elif name == 'volume':
                 values = np.where(self.trading, bars['volume'] / factor, np.nan)
+            else:
+                raise ValueError('No market data source for field ' + name)
             self.fields[name] = values
 
     def universe(self, config, membership):

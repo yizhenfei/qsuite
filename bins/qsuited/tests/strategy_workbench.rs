@@ -533,7 +533,28 @@ async fn strategy_workbench() {
     );
     assert_eq!(get(&router, &runs).await["total"], 2);
     let run = get(&router, &format!("{runs}/{a}")).await;
-    assert!(!run["equity_curve"].as_array().unwrap().is_empty());
+    let run_days = run["equity_curve"].as_array().unwrap().len() as i64;
+    assert!(run_days > 0);
+    let first_task_view = get(&router, &format!("/api/tasks/{first}")).await;
+    assert_eq!(first_task_view["status"], "completed");
+    assert_eq!(first_task_view["stage"], "保存报告");
+    assert_eq!(first_task_view["progress"]["done"], run_days);
+    assert_eq!(first_task_view["progress"]["total"], run_days);
+    assert_eq!(first_task_view["progress"]["unit"], "交易日");
+    let first_events = get(&router, &format!("/api/tasks/{first}/events")).await;
+    let stages: Vec<_> = first_events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_kind"] == "stage")
+        .filter_map(|e| e["stage"].as_str())
+        .collect();
+    for expected in ["准备数据", "执行", "保存报告"] {
+        assert!(
+            stages.contains(&expected),
+            "missing stage {expected} in {stages:?}"
+        );
+    }
     assert_eq!(run["frozen_source_code"], source);
     let trades = get(&router, &format!("{runs}/{a}/trades?limit=1")).await;
     assert_eq!(trades["total"], run["trade_count"]);
@@ -691,6 +712,83 @@ async fn strategy_workbench() {
         StatusCode::CONFLICT,
     )
     .await;
+    let cli_adv_study = self::study(&router, "cli_adv", &dates).await;
+    let cli_void_study = self::study(&router, "cli_void", &dates).await;
+    let cli_store = FactorStore::open_cli_default(manager.layout().db_path());
+    for sid in [cli_adv_study, cli_void_study] {
+        cli_store
+            .create_factor_in_study(
+                sid,
+                CreateFactorInput {
+                    name: None,
+                    expr_toml: "[steps]\noutput = 'close'",
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+    }
+    let adv_tasks_url = format!("/api/studies/{cli_adv_study}/backtest-tasks");
+    let void_tasks_url = format!("/api/studies/{cli_void_study}/backtest-tasks");
+    let adv_bt = submit(&router, &adv_tasks_url, body("adv_inflight")).await;
+    let void_bt = submit(&router, &void_tasks_url, body("void_inflight")).await;
+    wait_task(&manager, adv_bt, true).await;
+    wait_task(&manager, void_bt, true).await;
+
+    cli_store.advance_study("cli_adv").unwrap();
+    cli_store
+        .update_study(
+            "cli_void",
+            qsuite_factor_store::UpdateStudyInput {
+                status: Some(qsuite_factor_store::StudyStatus::Voided),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{adv_bt}")).await["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{void_bt}")).await["status"],
+        "cancelled"
+    );
+
+    let control_study = self::study(&router, "cli_control", &dates).await;
+    cli_store
+        .create_factor_in_study(
+            control_study,
+            CreateFactorInput {
+                name: None,
+                expr_toml: "[steps]\noutput = 'close'",
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        )
+        .unwrap();
+    let control_tasks_url = format!("/api/studies/{control_study}/backtest-tasks");
+    let control_bt = submit(&router, &control_tasks_url, body("control_ok")).await;
+    let mut late_worker = remote(&manager, &worker_bin);
+    wait_task(&manager, control_bt, false).await;
+    late_worker.kill().await.unwrap();
+    let _ = late_worker.wait().await;
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{control_bt}")).await["status"],
+        "completed"
+    );
+    assert_eq!(
+        get(&router, &format!("/api/studies/{cli_adv_study}/backtests")).await["total"],
+        0
+    );
+    assert_eq!(
+        get(&router, &format!("/api/studies/{cli_void_study}/backtests")).await["total"],
+        0
+    );
+
     stop.send_replace(true);
     timeout(Duration::from_secs(5), scheduler)
         .await

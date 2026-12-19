@@ -45,6 +45,18 @@ impl JobManager {
         .await
     }
 
+    pub async fn get_study_seed_run(
+        &self,
+        target: String,
+        run_id: i64,
+    ) -> Result<StudySeedRunRecord> {
+        self.blocking(move |m| {
+            let store = m.seed_store_for_target(&target, run_id)?;
+            Ok(store.get_study_seed_run(run_id)?)
+        })
+        .await
+    }
+
     fn seed_store_for_target(&self, target: &str, id: i64) -> Result<FactorStore> {
         let store = self.factor_store();
         let study = store.resolve_study(Some(target))?;

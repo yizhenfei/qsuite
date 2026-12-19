@@ -582,7 +582,7 @@ fn index_build(
 fn index_verify(store: &DataStore, out: &mut impl Write) -> RunResult {
     log_progress(out, format_args!("[verify] index"))?;
     let bars = store.verify_index_daily_bar()?;
-    store.read_index_info()?;
+    store.verify_index_info()?;
     let manifest = store.read_manifest()?;
     let latest = manifest.latest_trade_date()?;
     let constituents = if manifest.tables.index_constituent.is_some()

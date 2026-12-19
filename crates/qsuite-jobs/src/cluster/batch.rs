@@ -234,10 +234,17 @@ impl Input {
                         .iter()
                         .filter_map(|i| i.evaluation.as_ref().ok()?.as_ref()?.fingerprint.as_ref()),
                 )?;
-                b.items[range]
-                    .iter()
-                    .map(|i| (i.key_id, &i.expr_toml))
-                    .eq(o.items.iter().map(|i| (i.key_id, &i.expr_toml)))
+                let items = &b.items[range];
+                items.len() == o.items.len()
+                    && items.iter().zip(&o.items).all(|(i, r)| {
+                        i.key_id == r.key_id
+                            && ((r.expr_toml == i.expr_toml
+                                && r.unflipped_toml == i.unflipped_toml)
+                                || (b.quality_gate.auto_flip_sign
+                                    && r.unflipped_toml.as_deref() == Some(i.expr_toml.as_str())
+                                    && qsuite_worker_proto::gate::negate_factor_toml(&i.expr_toml)
+                                        .is_ok_and(|flipped| flipped == r.expr_toml)))
+                    })
             }
             (ComputeFingerprints(b), FingerprintsComputed(o))
             | (RefreshFingerprints(b), FingerprintsRefreshed(o)) => {

@@ -55,6 +55,16 @@ pub fn parse_sohu_etf_bounds(bytes: &[u8]) -> Result<Option<Bounds>> {
         _ => Ok(None),
     }
 }
+pub fn read_cached_delisted_etf_bounds(cache: &RawCache, id: SecurityId) -> Result<Option<Bounds>> {
+    let Some((_, rows)) = etf_archive(cache, id, None)? else {
+        return Ok(None);
+    };
+    let dates = || rows.iter().filter(|b| b.volume > 0).map(|b| b.trade_date);
+    match (dates().min(), dates().max()) {
+        (Some(first), Some(last)) => Ok(Some((first, last.next_day()?))),
+        _ => Ok(None),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SecurityFetchProgress<'a> {
@@ -140,11 +150,8 @@ fn with_lists<T>(
     }
     let mut bounds = BTreeMap::new();
     for r in etf_catalog.iter().filter(|_| load_history) {
-        if let Some((_, rows)) = etf_archive(cache, r.security_id, None)? {
-            let dates = || rows.iter().filter(|b| b.volume > 0).map(|b| b.trade_date);
-            if let (Some(first), Some(last)) = (dates().min(), dates().max()) {
-                bounds.insert(r.security_id, (first, last.next_day()?));
-            }
+        if let Some(range) = read_cached_delisted_etf_bounds(cache, r.security_id)? {
+            bounds.insert(r.security_id, range);
         }
     }
     run(SecurityReconcileInputs {
