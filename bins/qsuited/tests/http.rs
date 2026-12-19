@@ -1846,6 +1846,36 @@ async fn site_settings_allow_control_plane_only() {
     )
     .await;
     assert_eq!(get(&router, uri).await["max_concurrent_jobs"], 0);
+
+    let saved_mem = api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"memory_limit_mb":1024,"field_cache_mb":128,"dedup_panel_cache_mb":128})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(saved_mem["memory_limit_mb"], 1024);
+    assert_eq!(saved_mem["defaults"]["memory_limit_mb"], Value::Null);
+    let kept_mem = api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"max_active_tasks":16})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(kept_mem["memory_limit_mb"], 1024);
+    let cleared_mem = api(
+        &router,
+        Method::PUT,
+        uri,
+        Some(json!({"state_version":kept_mem["state_version"],"memory_limit_mb":null})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cleared_mem["memory_limit_mb"], Value::Null);
+    assert_eq!(get(&router, uri).await["memory_limit_mb"], Value::Null);
 }
 
 #[tokio::test]

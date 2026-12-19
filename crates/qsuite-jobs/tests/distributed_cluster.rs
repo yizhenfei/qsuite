@@ -595,7 +595,7 @@ async fn hot_update_replaces_local_session_with_new_thread_count() {
     assert_eq!(previous.hello.compute_threads, 2);
     manager
         .update_site_settings(UpdateSiteSettingsInput {
-            compute_threads: Some(1),
+            compute_threads: Some(Some(1)),
             ..Default::default()
         })
         .unwrap();

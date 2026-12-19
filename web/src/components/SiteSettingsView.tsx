@@ -80,8 +80,15 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
     }
     setBusy(true);
     try {
+      const optionalNum = (k: 'compute_threads' | 'memory_limit_mb' | 'field_cache_mb' | 'dedup_panel_cache_mb') =>
+        values[k]?.trim() ? Number(values[k]) : null;
       const updated = await api.updateSiteSettings({
-        ...Object.fromEntries(resources.filter(([k]) => values[k]).map(([k]) => [k, Number(values[k])])),
+        max_active_tasks: Number(values.max_active_tasks),
+        idle_timeout_secs: Number(values.idle_timeout_secs),
+        compute_threads: optionalNum('compute_threads'),
+        memory_limit_mb: optionalNum('memory_limit_mb'),
+        field_cache_mb: optionalNum('field_cache_mb'),
+        dedup_panel_cache_mb: optionalNum('dedup_panel_cache_mb'),
         state_version: query.data?.state_version,
         local_enabled: local,
         max_concurrent_jobs: limit,
@@ -103,7 +110,6 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
   function fillDefaults() {
     if (!query.data) return;
     fill(query.data.defaults);
-    setValues(current => Object.fromEntries(resources.map(([key]) => [key, current[key] || String(query.data?.[key] ?? '')])));
     setMaxConcurrent(String(query.data.defaults.max_concurrent_jobs));
     setLastPositiveLimit(String(query.data.defaults.configured_max_concurrent_jobs || 1));
     setUsdToCny(query.data.defaults.usd_to_cny);
@@ -155,7 +161,7 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
           <div className="field-grid two">
             {resources.map(([key,title]) => <label key={key}>{title}
               <input type="number" min={key === 'memory_limit_mb' ? 512 : ['compute_threads','max_active_tasks'].includes(key) ? 1 : 0} max={key === 'max_active_tasks' ? 4294967295 : Number.MAX_SAFE_INTEGER}
-                required={query.data?.[key] != null} disabled={busy} placeholder="自动" value={values[key] ?? ''}
+                required={query.data?.defaults[key] != null} disabled={busy} placeholder="自动" value={values[key] ?? ''}
                 onChange={e => setValues({...values, [key]: e.target.value})} />
             </label>)}
             <label>本机挖掘并发上限

@@ -128,15 +128,29 @@ pub struct SiteSettings {
     pub defaults: SiteSettingsValues,
 }
 
+fn deserialize_nullable<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateSiteSettingsInput {
     #[serde(alias = "expected_state_version")]
     pub state_version: Option<i64>,
-    pub compute_threads: Option<usize>,
-    pub memory_limit_mb: Option<u64>,
-    pub field_cache_mb: Option<u64>,
-    pub dedup_panel_cache_mb: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub compute_threads: Option<Option<usize>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub memory_limit_mb: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub field_cache_mb: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    pub dedup_panel_cache_mb: Option<Option<u64>>,
     pub idle_timeout_secs: Option<u64>,
     pub max_active_tasks: Option<u32>,
     pub local_enabled: Option<bool>,
@@ -797,10 +811,18 @@ impl JobManager {
                 saved.local_enabled = input.local_enabled.or(saved.local_enabled);
             }
         }
-        saved.compute_threads = input.compute_threads.or(saved.compute_threads);
-        saved.memory_limit_mb = input.memory_limit_mb.or(saved.memory_limit_mb);
-        saved.field_cache_mb = input.field_cache_mb.or(saved.field_cache_mb);
-        saved.dedup_panel_cache_mb = input.dedup_panel_cache_mb.or(saved.dedup_panel_cache_mb);
+        if let Some(v) = input.compute_threads {
+            saved.compute_threads = v;
+        }
+        if let Some(v) = input.memory_limit_mb {
+            saved.memory_limit_mb = v;
+        }
+        if let Some(v) = input.field_cache_mb {
+            saved.field_cache_mb = v;
+        }
+        if let Some(v) = input.dedup_panel_cache_mb {
+            saved.dedup_panel_cache_mb = v;
+        }
         saved.idle_timeout_secs = input.idle_timeout_secs.or(saved.idle_timeout_secs);
         saved.usd_to_cny = input.usd_to_cny.or(saved.usd_to_cny);
         let next = SiteSettingsValues::resolve(&self.inner.cfg, &saved);
