@@ -51,12 +51,31 @@ fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<V
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id FROM tasks t LEFT JOIN task_stats s USING(task_id)";
-fn decorate(t: &mut Value) {
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost _job_total_cost,j.currency _job_currency,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id)";
+fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
     let bt_run_id = t
         .as_object_mut()
         .and_then(|o| o.remove("_bt_run_id"))
         .and_then(|v| v.as_i64());
+    let job_cost = t
+        .as_object_mut()
+        .and_then(|o| o.remove("_job_total_cost"))
+        .and_then(|v| v.as_str().map(String::from));
+    let job_currency = t
+        .as_object_mut()
+        .and_then(|o| o.remove("_job_currency"))
+        .and_then(|v| v.as_str().map(String::from));
+    if let (Some(cost_raw), Some(currency)) = (job_cost, job_currency) {
+        if let Ok(amount) = rust_decimal::Decimal::from_str_exact(cost_raw.trim()) {
+            let usd = crate::store::cost_to_usd(amount, &currency, usd_to_cny);
+            t["llm_cost_usd"] = json!(usd.to_string());
+        }
+        t["llm_cost"] = json!(cost_raw);
+        t["llm_currency"] = json!(currency);
+    } else {
+        t["llm_cost"] = t["llm_cost_usd"].clone();
+        t["llm_currency"] = json!("USD");
+    }
     let actions: &[&str] = match (t["status"].as_str(), t["kind"].as_str()) {
         (Some("running" | "queued"), Some("curation")) => &["pause", "cancel"],
         (Some("paused"), Some("curation")) => &["resume", "cancel"],
@@ -94,7 +113,7 @@ impl TaskManager {
         )?
         .pop()
         .ok_or(JobsError::NotFound("task"))?;
-        decorate(&mut t);
+        decorate(&mut t, self.usd_to_cny());
         Ok(t)
     }
     pub fn task_command(&self, id: i64, action: &str, body: &Value) -> Result<Value> {
@@ -149,7 +168,7 @@ impl TaskManager {
         let page = number(q, "page", 1, 1, 100000000)?;
         let limit = number(q, "limit", number(q, "page_size", 50, 1, 200)?, 1, 200)?;
         let offset = number(q, "offset", (page - 1) * limit, 0, i64::MAX)?;
-        let filter = "WHERE (?1 IS NULL OR kind=?1) AND (?2=0 OR study_id=?2) AND (?3 IS NULL OR priority=?3) AND (?4 IS NULL OR instr(lower(title),lower(?4)) OR cast(t.task_id AS TEXT)=?4)";
+        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3 IS NULL OR t.priority=?3) AND (?4 IS NULL OR instr(lower(t.title),lower(?4)) OR cast(t.task_id AS TEXT)=?4)";
         let conn = self.db_pool().read();
         let db = conn.unchecked_transaction()?;
         let mut counts = json!({});
@@ -159,7 +178,7 @@ impl TaskManager {
         let mut total = 0;
         for r in rows(
             &db,
-            &format!("SELECT status,count(*) n FROM tasks t {filter} GROUP BY status"),
+            &format!("SELECT t.status status,count(*) n FROM tasks t {filter} GROUP BY t.status"),
             params![kind, study, p, search],
         )? {
             let s = r["status"].as_str().unwrap();
@@ -171,11 +190,12 @@ impl TaskManager {
         let mut items = rows(
             &db,
             &format!(
-                "{TASK} {filter} AND (?5 IS NULL OR status=?5) ORDER BY t.task_id DESC LIMIT ?6 OFFSET ?7"
+                "{TASK} {filter} AND (?5 IS NULL OR t.status=?5) ORDER BY t.task_id DESC LIMIT ?6 OFFSET ?7"
             ),
             params![kind, study, p, search, status, limit, offset],
         )?;
-        items.iter_mut().for_each(decorate);
+        let rate = self.usd_to_cny();
+        items.iter_mut().for_each(|t| decorate(t, rate));
         Ok(json!({"items":items,"total":total,"status_counts":counts,"page":page,"limit":limit}))
     }
     pub fn event_page(&self, id: Option<i64>, q: &Filters) -> Result<Value> {

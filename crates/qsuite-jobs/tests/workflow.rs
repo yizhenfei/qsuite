@@ -1188,6 +1188,20 @@ async fn successful_wave_handoff_and_total_cost_stop_with_redacted_logs() {
         (3, 6, 3)
     );
     assert_eq!(job.total_cost, Decimal::new(12, 1));
+    let view = manager.task_view(job.id).unwrap();
+    assert_eq!(view["llm_cost"], "1.2");
+    assert_eq!(view["llm_currency"], "CNY");
+    assert_eq!(view["llm_cost_usd"], "0.17964072");
+    let persisted_usd: String = manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT llm_cost_usd FROM task_stats WHERE task_id = ?1",
+            [job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted_usd, "0.17964072");
     let rounds = manager.store().metrics(job.id, None, None, 20, 0).unwrap();
     assert_eq!(
         rounds.iter().map(|round| round.wave_no).collect::<Vec<_>>(),
@@ -1312,6 +1326,20 @@ async fn transient_error_resumes_and_backoff_does_not_consume_active_time() {
     assert_eq!(job.consecutive_failures, 1);
     assert_eq!(job.total_rounds, 2);
     assert_eq!(job.total_cost, Decimal::new(12, 1));
+    let view = manager.task_view(job.id).unwrap();
+    assert_eq!(view["llm_cost"], "1.2");
+    assert_eq!(view["llm_currency"], "CNY");
+    assert_eq!(view["llm_cost_usd"], "0.17964072");
+    let persisted_usd: String = manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT llm_cost_usd FROM task_stats WHERE task_id = ?1",
+            [job.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted_usd, "0.17964072");
     let metrics = manager.store().metrics(job.id, None, None, 10, 0).unwrap();
     assert!(elapsed_ms.saturating_sub(u128::from(metrics[0].active_ms)) >= 1900);
     assert_eq!(metrics[0].id, metrics[1].id + 1);

@@ -43,6 +43,8 @@ interface Task {
   llm_input_tokens: number;
   llm_output_tokens: number;
   llm_cost_usd: string;
+  llm_cost?: string;
+  llm_currency?: string;
 }
 interface Page {
   items: Task[];
@@ -69,7 +71,7 @@ function stats(t: Task) {
     ),
     累计核秒: number(t.total_core_secs),
     '模型 Token': number(t.llm_input_tokens + t.llm_output_tokens),
-    模型费用: money(t.llm_cost_usd, 'USD', 4),
+    模型费用: money(t.llm_cost ?? t.llm_cost_usd, t.llm_currency ?? 'USD', 4),
   };
 }
 type Open = (id?: number) => void;

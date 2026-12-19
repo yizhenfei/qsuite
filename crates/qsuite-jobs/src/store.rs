@@ -844,6 +844,31 @@ fn initialize(
     qsuite_storage::tasks::migrate_task_schema(db)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("task_runtime.sql"))?;
+    let rate = effective_usd_to_cny(&tx);
+    let cny_jobs = tx
+        .prepare(
+            "SELECT j.task_id, j.total_cost, j.currency
+             FROM jobs j
+             JOIN task_stats s ON s.task_id = j.task_id
+             WHERE upper(j.currency) <> 'USD' AND j.total_cost <> '0' AND s.llm_cost_usd = '0'",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (task_id, total_cost, currency) in cny_jobs {
+        if let Ok(amount) = Decimal::from_str_exact(total_cost.trim()) {
+            let usd = cost_to_usd(amount, &currency, rate);
+            tx.execute(
+                "UPDATE task_stats SET llm_cost_usd = ?2 WHERE task_id = ?1",
+                params![task_id, usd.to_string()],
+            )?;
+        }
+    }
     tx.execute("UPDATE task_checkpoints SET cursor_json=json_set(cursor_json,'$.source_sha256',
         (SELECT s.source_sha256 FROM backtest_tasks b JOIN strategy_builds s ON s.id=b.strategy_build_id WHERE b.task_id=task_checkpoints.task_id))
         WHERE snapshot_ref IS NOT NULL AND task_id IN (SELECT task_id FROM tasks WHERE kind='backtest')
@@ -1001,6 +1026,38 @@ pub struct SiteSettingsOverride {
         with = "rust_decimal::serde::str_option"
     )]
     pub usd_to_cny: Option<Decimal>,
+}
+
+pub(crate) fn cost_to_usd(amount: Decimal, currency: &str, usd_to_cny: Decimal) -> Decimal {
+    if currency.eq_ignore_ascii_case("USD") || amount.is_zero() {
+        return amount;
+    }
+    if currency.eq_ignore_ascii_case("CNY") && usd_to_cny > Decimal::ZERO {
+        let rounded = (amount / usd_to_cny)
+            .round_dp_with_strategy(8, rust_decimal::RoundingStrategy::MidpointNearestEven)
+            .normalize();
+        return if rounded.is_zero() && amount > Decimal::ZERO {
+            Decimal::new(1, 8)
+        } else {
+            rounded
+        };
+    }
+    amount
+}
+
+fn effective_usd_to_cny(tx: &Transaction<'_>) -> Decimal {
+    tx.query_row(
+        "SELECT value_json FROM settings WHERE key = 'site_settings'",
+        [],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .and_then(|raw| serde_json::from_str::<SiteSettingsOverride>(&raw).ok())
+    .and_then(|s| s.usd_to_cny)
+    .filter(|&r| r > Decimal::ZERO)
+    .unwrap_or(crate::config::DEFAULT_USD_TO_CNY)
 }
 
 fn job_cost_cny(job: &Job, sort: JobSortField, usd_to_cny: Decimal) -> Option<Decimal> {
@@ -1453,6 +1510,11 @@ impl Store {
                     now(),
                     round.round_no
                 ],
+            )?;
+            let cost_usd = cost_to_usd(job.total_cost, &job.currency, effective_usd_to_cny(tx));
+            tx.execute(
+                "UPDATE task_stats SET llm_cost_usd = ?2, updated_at = ?3 WHERE task_id = ?1",
+                params![job.id, cost_usd.to_string(), &round.recorded_at],
             )?;
 
             Ok(job.stop_reason)

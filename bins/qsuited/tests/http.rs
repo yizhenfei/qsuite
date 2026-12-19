@@ -296,6 +296,35 @@ Ok(tx.last_insert_rowid())
         .await["target_name"],
         "web_combo_retry_2"
     );
+
+    let (cny_job_id, usd_job_id) = m
+        .db_pool()
+        .write_tx(|tx| -> Result<(i64, i64), qsuite_jobs::JobsError> {
+            let insert_job = |title: &str, currency: &str| -> rusqlite::Result<i64> {
+                tx.execute(
+                    "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at)
+                     VALUES('mining',?1,?2,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                    params![title, study_id],
+                )?;
+                let tid = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO jobs(task_id,title,status,stop_reason,pricing_model,currency,window_secs,max_total_cost,total_cost,total_rounds,created_at,updated_at,study_id,config_toml)
+                     VALUES(?1,?2,'completed','total_cost_exceeded','deepseek-chat',?3,3600,'0.25','0.296',2,'2026-01-01','2026-01-01',?4,'[llm]')",
+                    params![tid, title, currency, study_id],
+                )?;
+                Ok(tid)
+            };
+            Ok((insert_job("cny_job", "CNY")?, insert_job("usd_job", "USD")?))
+        })
+        .unwrap();
+    let cny_task = get(&r, &format!("/api/tasks/{cny_job_id}")).await;
+    assert_eq!(cny_task["llm_cost"], "0.296");
+    assert_eq!(cny_task["llm_currency"], "CNY");
+    assert_eq!(cny_task["llm_cost_usd"], "0.04431138");
+    let usd_task = get(&r, &format!("/api/tasks/{usd_job_id}")).await;
+    assert_eq!(usd_task["llm_cost"], "0.296");
+    assert_eq!(usd_task["llm_currency"], "USD");
+    assert_eq!(usd_task["llm_cost_usd"], "0.296");
 }
 fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
