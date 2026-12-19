@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, ops::Range, path::Path};
 use qsuite_core::{RiskStatus, SecurityId, TradeDate};
 use qsuite_data_engine::{DataEngine, DataRequest, DataView};
 use qsuite_eval::{EvalConfig, EvalConfigExt, EvalContext, NeutralizeMode, UniverseSpec};
-use qsuite_factor::{CheckedFactor, FieldSet};
+use qsuite_factor::{CheckedFactor, ExprKind, FieldSet, Op};
 use qsuite_factor::{FactorSpec, MarketPanel, UniverseMask, check_factor, evaluate_on_panel_from};
 use qsuite_lgbm::{Booster, ImportanceType, LgbmLibrary};
 use sha2::{Digest, Sha256};
@@ -283,6 +283,19 @@ impl FeatureGrid {
         let y = selected.into_iter().map(|s| labels[s]).collect();
         Ok((x, y))
     }
+}
+
+fn factor_uses_sma(checked: &CheckedFactor) -> bool {
+    let mut stack: Vec<_> = checked.spec.steps.iter().map(|step| &step.expr).collect();
+    while let Some(expr) = stack.pop() {
+        if let ExprKind::Call { op, args } = &expr.kind {
+            if *op == Op::TsSma {
+                return true;
+            }
+            stack.extend(args);
+        }
+    }
+    false
 }
 
 fn check_stop(stopped: &impl Fn() -> bool) -> Result<(), CombineError> {
@@ -570,6 +583,21 @@ fn run_inner(
         &stopped,
         max_in_memory_bytes,
     )?;
+    let mut oos_grid = (feature_start_idx < panel.eval_start_idx
+        && checked.iter().any(factor_uses_sma))
+    .then(|| {
+        FeatureGrid::evaluate(
+            panel,
+            ctx.mask(),
+            panel.eval_start_idx,
+            &checked,
+            combine_config.preprocess,
+            threads,
+            &stopped,
+            max_in_memory_bytes,
+        )
+    })
+    .transpose()?;
     let mut factors = Vec::with_capacity(inputs.len());
     let mut feature_importance = Vec::with_capacity(inputs.len());
     for (input, checked) in inputs.iter().zip(checked) {
@@ -643,16 +671,6 @@ fn run_inner(
             CombineError::Lgbm(qsuite_lgbm::LgbmError::Cancelled) => CombineError::Cancelled,
             other => other,
         })?;
-        let pred_samples = grid.samples(fold.pred.clone());
-        let predictions =
-            grid.predict_rows(pred_samples.clone(), &booster, summary.best_iteration)?;
-        check_stop()?;
-        for (&cell, prediction) in grid.sample_cells[pred_samples.clone()]
-            .iter()
-            .zip(predictions)
-        {
-            oos_signal[cell - oos_offset] = prediction;
-        }
         let gain = booster.feature_importance(summary.best_iteration, ImportanceType::Gain)?;
         let split = booster.feature_importance(summary.best_iteration, ImportanceType::Split)?;
         for ((row, gain), split) in feature_importance.iter_mut().zip(gain).zip(split) {
@@ -660,6 +678,36 @@ fn run_inner(
             row.gain += gain;
             row.split += split;
         }
+        let model_str = booster.save_model_to_string(summary.best_iteration)?;
+        drop(booster);
+        let (archived, _) = Booster::load_from_string(&library, &model_str)?;
+        let pred_samples_len = if let Some(oos_grid) = &mut oos_grid {
+            let pred_rows = (fold.pred.start - oos_start)..(fold.pred.end - oos_start);
+            let pred_samples = oos_grid.samples(pred_rows);
+            let predictions =
+                oos_grid.predict_rows(pred_samples.clone(), &archived, summary.best_iteration)?;
+            check_stop()?;
+            for (&cell, prediction) in oos_grid.sample_cells[pred_samples.clone()]
+                .iter()
+                .zip(predictions)
+            {
+                oos_signal[cell] = prediction;
+            }
+            pred_samples.len()
+        } else {
+            let pred_samples = grid.samples(fold.pred.clone());
+            let predictions =
+                grid.predict_rows(pred_samples.clone(), &archived, summary.best_iteration)?;
+            check_stop()?;
+            for (&cell, prediction) in grid.sample_cells[pred_samples.clone()]
+                .iter()
+                .zip(predictions)
+            {
+                oos_signal[cell - oos_offset] = prediction;
+            }
+            pred_samples.len()
+        };
+        drop(archived);
         let pred_start = dates[fold.pred.start];
         let pred_end = dates[fold.pred.end - 1];
         fold_models.push(FoldModelSnapshot {
@@ -667,9 +715,8 @@ fn run_inner(
             pred_start,
             pred_end,
             best_iteration: summary.best_iteration,
-            model_str: booster.save_model_to_string(summary.best_iteration)?,
+            model_str,
         });
-        drop(booster);
         let fold_summary = FoldSummary {
             fold_index,
             train_start: dates[fold.train.start],
@@ -680,7 +727,7 @@ fn run_inner(
             pred_end,
             train_samples,
             valid_samples,
-            pred_samples: pred_samples.len(),
+            pred_samples: pred_samples_len,
             iterations_run: summary.iterations_run,
             best_iteration: summary.best_iteration,
             best_valid_loss: summary.best_valid_loss,
@@ -707,6 +754,7 @@ fn run_inner(
         folds.push(fold_summary);
     }
     drop(grid);
+    drop(oos_grid);
     drop(labels);
     normalize_importance(&mut feature_importance, folds.len());
     let combo_hash = combo_hash(&factors, combine_config, eval_config, &ctx)?;
