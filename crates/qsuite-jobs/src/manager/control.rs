@@ -166,24 +166,24 @@ impl TaskManager {
         Ok(json!({"items":items,"total":total,"status_counts":counts,"page":page,"limit":limit}))
     }
     pub fn event_page(&self, id: Option<i64>, q: &Filters) -> Result<Value> {
-        let after = number(q, "after_event_id", 0, 0, i64::MAX)?;
+        let before = number(q, "before_event_id", i64::MAX, 1, i64::MAX)?;
         let limit = number(q, "limit", 100, 1, 500)?;
         let filter = q.get("filter");
         let items = if let Some(id) = id {
             self.task(id)?;
             rows(
                 &self.db_pool().read(),
-                "SELECT event_id,task_id,run_epoch,event_kind,actor,from_status,to_status,stage,wait_reason,created_at FROM task_events WHERE task_id=? AND event_id>? AND (?3 IS NULL OR to_status=?3 OR event_kind=?3) ORDER BY event_id LIMIT ?4",
-                params![id, after, filter, limit],
+                "SELECT event_id,task_id,run_epoch,event_kind,actor,from_status,to_status,stage,wait_reason,created_at FROM task_events WHERE task_id=?1 AND event_id<?2 AND (?3 IS NULL OR to_status=?3 OR event_kind=?3) ORDER BY event_id DESC LIMIT ?4",
+                params![id, before, filter, limit],
             )?
         } else {
             rows(
                 &self.db_pool().read(),
-                "SELECT * FROM autoscaler_events WHERE event_id>? AND (?2 IS NULL OR reason=?2 OR action=?2) ORDER BY event_id LIMIT ?3",
-                params![after, filter, limit],
+                "SELECT * FROM autoscaler_events WHERE event_id<?1 AND (?2 IS NULL OR reason=?2 OR action=?2) ORDER BY event_id DESC LIMIT ?3",
+                params![before, filter, limit],
             )?
         };
-        Ok(json!({"items":items,"next_after_event_id":items.last().map(|r|&r["event_id"])}))
+        Ok(json!({"items":items,"next_before_event_id":items.last().map(|r|&r["event_id"])}))
     }
     pub fn alert_page(&self, q: &Filters) -> Result<Value> {
         let status = choice(q, "status", &["active", "resolved"])?;

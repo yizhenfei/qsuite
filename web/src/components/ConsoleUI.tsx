@@ -225,15 +225,15 @@ interface Event {
 }
 export function Events({ id, refresh }: { id?: number; refresh: number }) {
   const [filter, setFilter] = useState('');
-  const [stack, setStack] = useState([0]);
+  const [stack, setStack] = useState<(number | undefined)[]>([undefined]);
   const page = stack.length - 1;
+  const cursor = stack[page];
   const endpoint = id ? '/tasks/' + id : '/autoscaler';
   const query = useRead<{ items: Event[] }>(
     endpoint +
       '/events?limit=' +
       (size + 1) +
-      '&after_event_id=' +
-      stack[page] +
+      (cursor !== undefined ? '&before_event_id=' + cursor : '') +
       (filter ? '&filter=' + filter : ''),
     refresh,
   );
@@ -248,7 +248,7 @@ export function Events({ id, refresh }: { id?: number; refresh: number }) {
           value={filter}
           onChange={(s) => {
             setFilter(s);
-            setStack([0]);
+            setStack([undefined]);
           }}
         />
       </div>

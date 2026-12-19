@@ -80,9 +80,9 @@ Ok(tx.last_insert_rowid())
         v = get(&r, &url).await["state_version"].as_i64().unwrap();
     }
     let first = get(&r, &format!("{url}/events?limit=1")).await;
-    let cursor = first["next_after_event_id"].as_i64().unwrap();
-    let next = get(&r, &format!("{url}/events?after_event_id={cursor}")).await;
-    assert!(next["items"][0]["event_id"].as_i64().unwrap() > cursor);
+    let cursor = first["next_before_event_id"].as_i64().unwrap();
+    let next = get(&r, &format!("{url}/events?before_event_id={cursor}")).await;
+    assert!(next["items"][0]["event_id"].as_i64().unwrap() < cursor);
     let series = get(&r, "/api/workers/42/metrics?granularity=1m").await;
     let row = &series["items"][0];
     assert_eq!(row["coverage_ratio"], 0.5);
