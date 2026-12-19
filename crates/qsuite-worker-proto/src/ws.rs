@@ -81,9 +81,14 @@ pub struct WebSocket<T> {
     io: T,
     role: WsRole,
     max_message_bytes: usize,
+    read_buf: Vec<u8>,
     fragment: Option<(u8, Vec<u8>)>,
     sent_close: bool,
     received_close: bool,
+}
+enum FramePoll {
+    Ready(WsMessage),
+    Need(usize),
 }
 async fn headers<T: AsyncRead + Unpin>(io: &mut T) -> Result<String, ProtoError> {
     let mut buf = Vec::new();
@@ -160,6 +165,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T> {
             io,
             role,
             max_message_bytes: MAX_MESSAGE_BYTES,
+            read_buf: Vec::new(),
             fragment: None,
             sent_close: false,
             received_close: false,
@@ -184,6 +190,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T> {
                 io: read,
                 role: self.role,
                 max_message_bytes: self.max_message_bytes,
+                read_buf: self.read_buf,
                 fragment: self.fragment,
                 sent_close: self.sent_close,
                 received_close: self.received_close,
@@ -192,6 +199,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WebSocket<T> {
                 io: write,
                 role: self.role,
                 max_message_bytes: self.max_message_bytes,
+                read_buf: Vec::new(),
                 fragment: None,
                 sent_close: self.sent_close,
                 received_close: self.received_close,
@@ -320,38 +328,47 @@ impl<T: AsyncWrite + Unpin> WebSocket<T> {
     }
 }
 impl<T: AsyncRead + Unpin> WebSocket<T> {
-    pub async fn recv(&mut self) -> Result<WsMessage, ProtoError> {
-        if self.received_close {
-            return Err(Invalid("closed"));
-        }
+    fn try_decode_frame(&mut self) -> Result<FramePoll, ProtoError> {
         loop {
-            let a = self.io.read_u8().await?;
-            let b = self.io.read_u8().await?;
+            let buf = self.read_buf.as_slice();
+            if buf.len() < 2 {
+                return Ok(FramePoll::Need(2 - buf.len()));
+            }
+            let (a, b) = (buf[0], buf[1]);
             let fin = a & 128 != 0;
             let op = a & 15;
             let control = op >= 8;
             let masked = b & 128 != 0;
             if a & 112 != 0
                 || masked != (self.role == WsRole::Server)
-                || !matches!(op,0..=2|8..=10)
+                || !matches!(op, 0..=2 | 8..=10)
                 || (control && (!fin || b & 127 > 125))
                 || (!control && (op == 0) != self.fragment.is_some())
             {
                 return Err(Invalid("websocket header"));
             }
+            let mut offset = 2usize;
             let n = match b & 127 {
                 126 => {
-                    let n = self.io.read_u16().await?;
+                    if buf.len() < offset + 2 {
+                        return Ok(FramePoll::Need(offset + 2 - buf.len()));
+                    }
+                    let n = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
                     if n < 126 {
                         return Err(Invalid("length"));
                     }
+                    offset += 2;
                     u64::from(n)
                 }
                 127 => {
-                    let n = self.io.read_u64().await?;
+                    if buf.len() < offset + 8 {
+                        return Ok(FramePoll::Need(offset + 8 - buf.len()));
+                    }
+                    let n = u64::from_be_bytes(buf[offset..offset + 8].try_into().unwrap());
                     if !(65536..=i64::MAX as u64).contains(&n) {
                         return Err(Invalid("length"));
                     }
+                    offset += 8;
                     n
                 }
                 n => u64::from(n),
@@ -364,12 +381,26 @@ impl<T: AsyncRead + Unpin> WebSocket<T> {
             if n > self.max_message_bytes.saturating_sub(prior) as u64 {
                 return Err(ProtoError::TooLarge);
             }
+            let payload_len = n as usize;
+            let mask_len = if masked { 4 } else { 0 };
+            let frame_len = offset
+                .checked_add(mask_len)
+                .and_then(|v| v.checked_add(payload_len))
+                .ok_or(ProtoError::TooLarge)?;
+            if buf.len() < frame_len {
+                return Ok(FramePoll::Need(frame_len - buf.len()));
+            }
             let mut key = [0; 4];
             if masked {
-                self.io.read_exact(&mut key).await?;
+                key.copy_from_slice(&buf[offset..offset + 4]);
+                offset += 4;
             }
-            let mut data = vec![0; n as usize];
-            self.io.read_exact(&mut data).await?;
+            let mut data = buf[offset..frame_len].to_vec();
+            if frame_len == self.read_buf.len() {
+                self.read_buf.clear();
+            } else {
+                self.read_buf.drain(..frame_len);
+            }
             if masked {
                 mask(&mut data, key);
             }
@@ -389,10 +420,10 @@ impl<T: AsyncRead + Unpin> WebSocket<T> {
                                 .to_owned(),
                         ))
                     };
-                    return Ok(WsMessage::Close(close));
+                    return Ok(FramePoll::Ready(WsMessage::Close(close)));
                 }
-                9 => return Ok(WsMessage::Ping(data)),
-                10 => return Ok(WsMessage::Pong(data)),
+                9 => return Ok(FramePoll::Ready(WsMessage::Ping(data))),
+                10 => return Ok(FramePoll::Ready(WsMessage::Pong(data))),
                 _ => {}
             }
             let (op, data) = if let Some((kind, mut prev)) = self.fragment.take() {
@@ -405,11 +436,37 @@ impl<T: AsyncRead + Unpin> WebSocket<T> {
                 self.fragment = Some((op, data));
                 continue;
             }
-            return Ok(if op == 1 {
+            return Ok(FramePoll::Ready(if op == 1 {
                 WsMessage::Text(String::from_utf8(data).map_err(|_| Invalid("text"))?)
             } else {
                 WsMessage::Binary(data)
-            });
+            }));
+        }
+    }
+
+    pub async fn recv(&mut self) -> Result<WsMessage, ProtoError> {
+        if self.received_close {
+            return Err(Invalid("closed"));
+        }
+        loop {
+            match self.try_decode_frame()? {
+                FramePoll::Ready(msg) => {
+                    if self.read_buf.is_empty() && self.read_buf.capacity() > 64 * 1024 {
+                        self.read_buf.shrink_to(0);
+                    }
+                    return Ok(msg);
+                }
+                FramePoll::Need(need) => {
+                    let spare = self.read_buf.capacity() - self.read_buf.len();
+                    if spare < need.max(4096) {
+                        self.read_buf.reserve(need.clamp(4096, 64 * 1024));
+                    }
+                    let read = self.io.read_buf(&mut self.read_buf).await?;
+                    if read == 0 {
+                        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+                    }
+                }
+            }
         }
     }
 }
@@ -480,5 +537,68 @@ mod tests {
                 Err(ProtoError::TooLarge | ProtoError::Invalid(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn recv_is_cancel_safe_across_partial_reads_and_select() {
+        let (mut writer, reader) = duplex(16);
+        let mut ws = WebSocket::new(reader, WsRole::Client);
+        let payload: Vec<u8> = (0..300).map(|i| (i % 251) as u8).collect();
+        let mut raw = vec![0x82, 126];
+        raw.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        raw.extend_from_slice(&payload);
+        let mut received = None;
+        for chunk in raw.chunks(3) {
+            writer.write_all(chunk).await.unwrap();
+            let got = tokio::select! {
+                biased;
+                res = ws.recv() => Some(res.unwrap()),
+                _ = tokio::task::yield_now() => None,
+            };
+            if let Some(msg) = got {
+                received = Some(msg);
+                break;
+            }
+        }
+        assert_eq!(received, Some(WsMessage::Binary(payload)));
+
+        let (sa, ca) = duplex(64);
+        let (sb, cb) = duplex(64);
+        let mut server_a = WebSocket::new(sa, WsRole::Server);
+        let mut server_b = WebSocket::new(sb, WsRole::Server);
+        let mut client_a = WebSocket::new(ca, WsRole::Client);
+        let mut client_b = WebSocket::new(cb, WsRole::Client);
+        let msgs_a: Vec<Vec<u8>> = (0..8).map(|i| vec![0xA0 + i; 4096]).collect();
+        let msgs_b: Vec<Vec<u8>> = (0..8).map(|i| vec![0xB0 + i; 4096]).collect();
+        let expected_a = msgs_a.clone();
+        let expected_b = msgs_b.clone();
+        let send_a = tokio::spawn(async move {
+            for body in msgs_a {
+                server_a.send(WsMessage::Binary(body)).await.unwrap();
+            }
+        });
+        let send_b = tokio::spawn(async move {
+            for body in msgs_b {
+                server_b.send(WsMessage::Binary(body)).await.unwrap();
+            }
+        });
+        let mut got_a = Vec::new();
+        let mut got_b = Vec::new();
+        while got_a.len() < expected_a.len() || got_b.len() < expected_b.len() {
+            tokio::select! {
+                res = client_a.recv(), if got_a.len() < expected_a.len() => {
+                    let WsMessage::Binary(b) = res.unwrap() else { panic!() };
+                    got_a.push(b);
+                }
+                res = client_b.recv(), if got_b.len() < expected_b.len() => {
+                    let WsMessage::Binary(b) = res.unwrap() else { panic!() };
+                    got_b.push(b);
+                }
+            }
+        }
+        send_a.await.unwrap();
+        send_b.await.unwrap();
+        assert_eq!(got_a, expected_a);
+        assert_eq!(got_b, expected_b);
     }
 }
