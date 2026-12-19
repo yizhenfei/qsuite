@@ -2,6 +2,14 @@ use crate::{BuiltinField, Dataset, Expr, ExprKind, FactorError, FactorSpec, Op, 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
+pub(crate) const fn sma_warmup(n: usize, m: usize) -> usize {
+    if m == n {
+        return 0;
+    }
+    let days = (5 * n).div_ceil(m);
+    if days > 252 { 252 } else { days }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Shape {
     Scalar,
@@ -422,11 +430,7 @@ impl Program {
                             "ts_sma weight m requires an integer literal or parameter in 1..=n",
                         )
                     })?;
-                warmup += if m == n {
-                    0
-                } else {
-                    (5 * n as usize).div_ceil(m as usize).min(252)
-                };
+                warmup += sma_warmup(n as usize, m as usize);
                 first
             }
             TsRegBetaIf => {

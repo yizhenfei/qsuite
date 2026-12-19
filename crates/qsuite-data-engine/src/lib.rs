@@ -439,6 +439,7 @@ impl JobDataSession {
             securities,
             dates,
             latest,
+            calendar_offset,
             eval_start_idx,
             membership,
             has_active_constituents,
@@ -451,6 +452,7 @@ impl JobDataSession {
                 &self.active_bases,
                 dates,
                 securities,
+                calendar_offset,
                 eval_start_idx,
                 latest,
             );

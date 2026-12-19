@@ -183,6 +183,10 @@ class ExpressionParser:
         return node
 
 
+def sma_warmup(n, m):
+    return 0 if m == n else min((5 * n + m - 1) // m, 252)
+
+
 def compile_nodes(steps, params):
     nodes = []
 
@@ -230,7 +234,7 @@ def compile_nodes(steps, params):
         if op == 'ts_sma' and inputs[0][2] and first != 'bool':
             n = integer(expr[2])
             m = integer(expr[3], upper=n)
-            warmup += 0 if m == n else min((5 * n + m - 1) // m, 252)
+            warmup += sma_warmup(n, m)
             unit = first
         elif op == 'ts_regbeta_if':
             if first != 'bool' and first == units[1] and units[2] == 'bool' and all(n[2] for n in inputs[:3]):
@@ -319,7 +323,7 @@ class Factor:
                 or name.startswith(('margin_', 'short_', 'mf_', 'fin_', 'evt_')) for name in self.fields)):
             raise ValueError('Cannot mix stock-only and ETF-only inputs')
 
-    def evaluate(self, fields, mask, factor=None, groups=None):
+    def evaluate(self, fields, mask, factor=None, groups=None, start=None, calendar_offset=0):
         mask = np.asarray(mask, dtype=bool)
         groups = groups or {}
         if self.group_levels - set(groups):
@@ -333,6 +337,21 @@ class Factor:
                 if unit == 'volume':
                     return value * factor
             return value
+
+        first = [len(mask)] * len(self.nodes)
+        first[self.output] = 0 if start is None else min(start, len(mask))
+        for i in range(self.output, -1, -1):
+            op, ids = self.nodes[i][:2]
+            if not self.uses[i] or op in ('field', 'constant'):
+                continue
+            history = 0
+            if op == 'ts_sma':
+                history = sma_warmup(self.nodes[ids[1]][1], self.nodes[ids[2]][1])
+            elif op in ROLLING or op == 'ts_regbeta_if':
+                history = self.nodes[ids[-1]][1]
+            begin = max(first[i] - history, 0)
+            for child in ids:
+                first[child] = min(first[child], begin)
 
         values = {}
         uses = self.uses.copy()
@@ -350,7 +369,8 @@ class Factor:
                     args = [values[j] for j in arg]
                     if op in CROSS or op == 'to_raw_number':
                         args[0] = rescale(args[0], arg[0])
-                    value = evaluate_op(op, args, mask if shape == 2 else None, groups.get(INDUSTRY.get(op)))
+                    value = evaluate_op(op, args, mask if shape == 2 else None,
+                                        groups.get(INDUSTRY.get(op)), first[i], calendar_offset)
                     for j in arg:
                         uses[j] -= 1
                         if not uses[j]:
@@ -359,7 +379,7 @@ class Factor:
             return rescale(values[self.output], self.output)
 
 
-def evaluate_op(op, args, mask, group=None):
+def evaluate_op(op, args, mask, group=None, first=0, calendar_offset=0):
     op = ALIASES.get(op, op)
     x = args[0]
     y = args[1] if len(args) > 1 else None
@@ -399,7 +419,9 @@ def evaluate_op(op, args, mask, group=None):
         state = np.full(x.shape[1:], np.nan)
         out = np.empty(x.shape)
         alpha = args[2] / y
-        for i, row in enumerate(x):
+        init_row = max(0, first - sma_warmup(int(y), int(args[2])))
+        out[:init_row] = np.nan
+        for i, row in enumerate(x[init_row:], init_row):
             finite = np.isfinite(row)
             update = np.where((alpha == 1) | ~np.isfinite(state), row, state + alpha * (row - state))
             state = np.where(finite, update, state)
@@ -407,7 +429,7 @@ def evaluate_op(op, args, mask, group=None):
         return out
     if op == 'ts_regbeta_if':
         return regression(x, y, args[2], int(args[3]))
-    return rolling(x, int(args[-1]), op, y if op == 'ts_corr' else None)
+    return rolling(x, int(args[-1]), op, y if op == 'ts_corr' else None, calendar_offset)
 
 
 def ordered_sum(values, initial=0.0):
@@ -452,7 +474,7 @@ def geometric_weight(lag):
     return weight
 
 
-def block_rolling(x, days, op, y, out):
+def block_rolling(x, days, op, y, out, calendar_offset=0):
     required = max((3 * days + 4) // 5, 2 if op in ('ts_std', 'ts_corr') else 1)
     best = np.maximum if op == 'ts_sumac_max' else np.minimum
 
@@ -529,7 +551,9 @@ def block_rolling(x, days, op, y, out):
             return left[1] * right[1]
         return np.where(lcount == 0, right[2], best(left[2], left[1] + right[2]))
 
-    blocks = (len(x) + days - 1) // days
+    offset = calendar_offset % days
+    total_len = offset + len(x)
+    blocks = (total_len + days - 1) // days
     strip = max(1, 500000 // (blocks * days))
     for col in range(0, x.shape[1], strip):
         cols = slice(col, col + strip)
@@ -537,7 +561,7 @@ def block_rolling(x, days, op, y, out):
 
         def padded(data):
             buf = np.full(shape, np.nan)
-            buf.reshape(-1, shape[2])[:len(data)] = data[:, cols]
+            buf.reshape(-1, shape[2])[offset:total_len] = data[:, cols]
             return buf
 
         a = padded(x)
@@ -560,10 +584,13 @@ def block_rolling(x, days, op, y, out):
             valid = (left[0] + current[0] >= required) & np.isfinite(a[skip:, i])
             if b is not None:
                 valid &= np.isfinite(b[skip:, i])
-            dest = out[i + skip * days::days, cols]
+            start = i + skip * days - offset
+            dest = out[start::days, cols]
+            if start < days - 1 and len(valid):
+                valid[0] = False
             if op == 'ts_product':
                 for row, j in zip(*np.nonzero(valid & ~np.isfinite(result))):
-                    t = (row + skip) * days + i
+                    t = row * days + start
                     window = x[t + 1 - days:t + 1, col + j]
                     retry = np.multiply.accumulate(window[np.isfinite(window)])[-1]
                     result[row, j] = retry if np.isfinite(retry) else np.nan
@@ -571,7 +598,7 @@ def block_rolling(x, days, op, y, out):
     return out
 
 
-def rolling(x, days, op, y=None):
+def rolling(x, days, op, y=None, calendar_offset=0):
     if op == 'ts_corr':
         x, y = np.broadcast_arrays(x, y)
     out = np.full(x.shape, np.nan)
@@ -588,7 +615,7 @@ def rolling(x, days, op, y=None):
         return out
     if op not in ('ts_rank', 'ts_max', 'ts_min', 'ts_argmax', 'ts_argmin'):
         with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
-            return block_rolling(x, days, op, y, out)
+            return block_rolling(x, days, op, y, out, calendar_offset)
     for start in range(days - 1, len(x), 64):
         stop = min(start + 64, len(x))
         today = x[start:stop]

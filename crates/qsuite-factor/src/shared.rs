@@ -31,6 +31,7 @@ struct Usage {
     jobs: usize,
     last: Option<usize>,
     cost: usize,
+    has_sma: bool,
     eligible: bool,
 }
 
@@ -63,10 +64,14 @@ impl Interner {
                     (Instruction::Call(*op, children), weight)
                 }
             };
+            let has_sma = matches!(&key, Instruction::Call(op, children)
+                if *op == Op::TsSma || children.iter().any(|&id| self.usage[id].has_sma));
             let id = *self.nodes.entry((node.ty, key)).or_insert_with(|| {
                 self.usage.push(Usage {
                     cost,
+                    has_sma,
                     eligible: cost > 0
+                        && !has_sma
                         && node.ty.shape == Shape::Panel
                         && node.ty.value_type != ValueType::Bool,
                     ..Default::default()

@@ -144,6 +144,7 @@ impl<'a> EvalContext<'a> {
         let stop = dates.partition_point(|&date| date <= end);
         use qsuite_factor::ColumnBuffer;
         let panel = MarketPanel {
+            calendar_offset: 0,
             loaded: qsuite_factor::LoadedColumns {
                 numeric: [(
                     qsuite_factor::BuiltinField::AdjClose,

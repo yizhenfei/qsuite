@@ -173,10 +173,14 @@ impl JobDataSession {
                 .collect();
             let parts = needed.iter().map(|(job, _, _)| job.key.2).collect();
             let source = Layout::new(snap, vec![axis], parts, &dates, None);
+            let calendar_offset = dates.first().map_or(0, |first| {
+                snap.calendar.dates().partition_point(|date| date < first)
+            });
             let mut panel = source.panel(
                 &self.active_bases,
                 dates,
                 snap.securities(axis).to_vec(),
+                calendar_offset,
                 0,
                 snap.manifest.latest_trade_date()?,
             );

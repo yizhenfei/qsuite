@@ -6,6 +6,7 @@ pub(crate) fn sma_panel<'a>(
     width: usize,
     n: usize,
     m: usize,
+    init_row: usize,
     out: &mut [f64],
 ) {
     if width == 0 || out.is_empty() {
@@ -14,7 +15,8 @@ pub(crate) fn sma_panel<'a>(
     let rows = out.len() / width;
     let alpha = m as f64 / n as f64;
     let mut state = vec![f64::NAN; width];
-    for t in 0..rows {
+    out[..init_row.min(rows) * width].fill(f64::NAN);
+    for t in init_row..rows {
         let base = t * width;
         let row = input(t);
         for i in 0..width {
@@ -103,13 +105,13 @@ pub(crate) fn rolling_panel(
     cond: Option<Rows<'_, BoolVal>>,
     out: &mut [f64],
 ) {
-    rolling_panel_from(op, d, (width, 0), x, y, cond, out)
+    rolling_panel_from(op, d, (width, 0, 0), x, y, cond, out)
 }
 
 pub(crate) fn rolling_panel_from(
     op: Op,
     d: usize,
-    (width, first): (usize, usize),
+    (width, first, calendar_offset): (usize, usize, usize),
     x: Rows<'_, f64>,
     y: Option<Rows<'_, f64>>,
     cond: Option<Rows<'_, BoolVal>>,
@@ -174,6 +176,7 @@ pub(crate) fn rolling_panel_from(
         return scan_panel(op, d, (width, first), x, y, cond, out);
     }
     let mut panel = RollingBlocks {
+        calendar_offset,
         x: &x,
         y: y.as_ref(),
         width,
@@ -476,6 +479,7 @@ struct Window {
 }
 
 struct RollingBlocks<'a, 'b> {
+    calendar_offset: usize,
     x: &'a Rows<'b, f64>,
     y: Option<&'a Rows<'b, f64>>,
     width: usize,
@@ -495,7 +499,7 @@ impl RollingBlocks<'_, '_> {
         let (x, y, width, d) = (self.x, self.y, self.width, self.d);
         let out = &mut self.out;
         let rows = out.len() / width;
-        let depth = if rows == d { 0 } else { d - 1 };
+        let depth = d - 1;
         let limit = SUFFIX_BYTES / size_of::<State<T>>() / depth.max(1);
         let strip = limit.clamp(1, BLOCK_COLS.min(width));
         let empty = State { n: 0, value: init };
@@ -504,8 +508,10 @@ impl RollingBlocks<'_, '_> {
         let mut accum = vec![empty; strip];
         let required = (3 * d).div_ceil(5).max(min) as u32;
         // Keep base aligned to d for exact split and FP order on t >= first.
-        let first_block = self.first / d * d;
-        out[..first_block.max(d - 1) * width].fill(f64::NAN);
+        let effective_first = self.first.max(d - 1);
+        let rem = (self.calendar_offset + effective_first) % d;
+        let first_block = effective_first - rem;
+        out[..effective_first * width].fill(f64::NAN);
         let add = |s: &mut State<T>, k, pos, back, x: f64, y: f64| {
             let valid = x.is_finite() && y.is_finite();
             update(
@@ -540,8 +546,8 @@ impl RollingBlocks<'_, '_> {
             for base in (first_block..rows).step_by(d) {
                 if base > 0 {
                     accum.fill(empty);
-                    for i in (1..d).rev() {
-                        let k = base - d + i;
+                    for i in (d.saturating_sub(base).max(1)..d).rev() {
+                        let k = base + i - d;
                         let read = inputs(k);
                         let saved = &mut suffix[(i - 1) * strip..(i - 1) * strip + w];
                         for (j, (a, slot)) in accum.iter_mut().zip(saved).enumerate() {
@@ -556,7 +562,7 @@ impl RollingBlocks<'_, '_> {
                     let t = base + i;
                     let pos = i + 1;
                     let read = inputs(t);
-                    if t + 1 < d {
+                    if t < effective_first {
                         for (j, a) in accum.iter_mut().enumerate() {
                             let (x, y) = read(j);
                             add(a, t, pos, false, x, y);
@@ -1101,6 +1107,7 @@ mod tests {
         );
         let groups = || ColumnBuffer::contiguous(vec![0; len], width);
         MarketPanel {
+            calendar_offset: 0,
             loaded,
             latest_trade_date: dates[rows - 1],
             dates,
@@ -1112,6 +1119,117 @@ mod tests {
             sector_group: groups(),
             industry_group: groups(),
             subindustry_group: groups(),
+        }
+    }
+
+    #[test]
+    fn rolling_calendar_alignment_preserves_window_bits() {
+        for d in [1, 2, 7, 13] {
+            let x: Vec<_> = (0..6 * d)
+                .map(|i| {
+                    if i % 17 == 3 {
+                        f64::NAN
+                    } else {
+                        ((i * i + 5) % 31) as f64 / 13.
+                    }
+                })
+                .collect();
+            let y: Vec<_> = (0..6 * d).map(|i| (i % 9) as f64 / 7.).collect();
+            for op in [
+                TsMean,
+                TsStd,
+                TsCorr,
+                TsDecayLinear,
+                TsWma,
+                TsMax,
+                TsMin,
+                TsArgMax,
+                TsArgMin,
+                TsProduct,
+                TsSumacMax,
+                TsSumacMin,
+            ] {
+                let run = |offset, first, len| {
+                    let mut out = vec![42.; len];
+                    rolling_panel_from(
+                        op,
+                        d,
+                        (1, first, offset),
+                        Rows::Shared(x[offset..offset + len].to_vec()),
+                        (op == TsCorr).then(|| Rows::Shared(y[offset..offset + len].to_vec())),
+                        None,
+                        &mut out,
+                    );
+                    out
+                };
+                let full = run(0, 0, x.len());
+                for offset in 0..2 * d {
+                    for first in 0..2 * d {
+                        for len in [d, 4 * d] {
+                            let out = run(offset, first, len);
+                            for (t, v) in out.iter().enumerate() {
+                                if t < first.max(d - 1) {
+                                    assert!(v.is_nan());
+                                } else {
+                                    assert_eq!(
+                                        v.to_bits(),
+                                        full[offset + t].to_bits(),
+                                        "{op:?} d={d} offset={offset} first={first} t={t}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sma_uses_only_planned_history_for_panel_and_series() {
+        use crate::{FactorSpec, UniverseMask, check_factor, evaluate_on_panel_from};
+        let (rows, width) = (113, 9);
+        let mut full = fixture(rows, width, true);
+        full.calendar_offset = 11;
+        let mask = UniverseMask::new(rows, width, vec![true; rows * width]).unwrap();
+        for extra in [1, 5, 13, 27, 51] {
+            let mut short = fixture(rows - extra, width, false);
+            short.calendar_offset = full.calendar_offset + extra;
+            short.dates = full.dates[extra..].to_vec();
+            for (&field, column) in &full.loaded.numeric {
+                let cols = column.cols();
+                short.loaded.numeric.insert(
+                    field,
+                    ColumnBuffer::contiguous(
+                        column.iter().skip(extra * cols).copied().collect(),
+                        cols,
+                    ),
+                );
+            }
+            let short_mask =
+                UniverseMask::new(rows - extra, width, vec![true; (rows - extra) * width]).unwrap();
+            for text in [
+                "output='ts_sma(cs_rank(list_days),17,3)'",
+                "output='ts_sma(ts_mean(cs_rank(list_days),5),8,2)'",
+                "output='list_days + to_raw_number(ts_sma(bench_close,7,2))'",
+                "a='ts_sma(cs_rank(list_days),11,3)'\noutput='a+ts_mean(a,7)+ts_delay(a,11)'",
+                "output='ts_sma(ts_sma(list_days,5,2),7,3)'",
+            ] {
+                let spec = FactorSpec::parse_toml(&format!("[steps]\n{text}")).unwrap();
+                let checked = check_factor(&spec).unwrap();
+                let first = checked.warmup_days;
+                let a = evaluate_on_panel_from(&checked, &full, &mask, extra + first).unwrap();
+                let b = evaluate_on_panel_from(&checked, &short, &short_mask, first).unwrap();
+                assert_eq!(a.dates, b.dates);
+                assert!(a.values.iter().any(|v| v.is_finite()));
+                assert!(
+                    a.values
+                        .iter()
+                        .zip(&b.values)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "{text} extra={extra}"
+                );
+            }
         }
     }
 
@@ -1140,7 +1258,6 @@ mod tests {
                 "cs_scale(cs_rank(list_days))",
                 "cs_ind_neutralize_sector(cs_rank(list_days))",
                 "ts_mean(cs_rank(list_days),7)",
-                "ts_sma(cs_rank(list_days),17,3)",
                 "ts_rank(cs_rank(list_days),13)",
                 "ts_max(cs_rank(list_days),11)",
                 "ts_delta(cs_rank(list_days),3)",
@@ -1152,7 +1269,6 @@ mod tests {
                 "ts_regbeta_if(cs_rank(list_days),to_raw_number(amount),is_st,20)",
                 "ts_regbeta_if(cs_rank(list_days),to_raw_number(amount),cs_rank(list_days) > 0.1,23)",
                 "ts_decay_linear(where(is_st,cs_rank(list_days),0.0),5)",
-                "ts_sma(ts_mean(cs_rank(list_days),5),8,2)",
                 "ts_wma(fill_nan(cs_rank(list_days),0.0),20)",
                 "cs_rank(ts_argmax(list_days,21)) + ts_sumac_min(cs_rank(list_days),8)",
             ] {
@@ -1170,7 +1286,7 @@ mod tests {
                     }
                 }
             }
-            let branch = "[params]\nw=20\n[steps]\na='cs_rank(list_days)'\noutput='a+ts_mean(a,w)+ts_sma(a,11,3)+ts_delay(a,w)'";
+            let branch = "[params]\nw=20\n[steps]\na='cs_rank(list_days)'\noutput='a+ts_mean(a,w)+ts_delay(a,w)'";
             let full = evaluate(branch, 0).unwrap().values;
             for from in [11, 12, 20, 31, 312, 334, 337] {
                 let got = evaluate(branch, from).unwrap().values;
@@ -1537,7 +1653,7 @@ mod tests {
             100.,
         ];
         let mut out = [0.; 10];
-        sma_panel(|t| &x[t * 2..], 2, 2, 1, &mut out);
+        sma_panel(|t| &x[t * 2..], 2, 2, 1, 0, &mut out);
         let expected = [
             f64::NAN,
             100.,
@@ -1563,11 +1679,11 @@ mod tests {
     fn sma_preserves_constants_and_full_weight_samples_exactly() {
         let constant = [0.1; 4];
         let mut out = [0.; 4];
-        sma_panel(|t| &constant[t..], 1, 3, 1, &mut out);
+        sma_panel(|t| &constant[t..], 1, 3, 1, 0, &mut out);
         assert_eq!(out, constant);
 
         let x = [1e20, 1., -1e20, 2.];
-        sma_panel(|t| &x[t..], 1, 5, 5, &mut out);
+        sma_panel(|t| &x[t..], 1, 5, 5, 0, &mut out);
         assert_eq!(out, x);
     }
 

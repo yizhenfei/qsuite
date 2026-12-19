@@ -166,6 +166,35 @@ output = """
                      'safe_div(mul(add(close, close), 2), sub(close, neg(close))), where(ge(close, 0), 1, 0))')
         np.testing.assert_allclose(result, np.full(mask.shape, 2.))
 
+    def test_extra_history_preserves_signal_bits(self):
+        rng = np.random.RandomState(21)
+        values = rng.uniform(.1, 1.2, (94, 4))
+        values[::13, 1] = np.nan
+        mask = np.ones(values.shape, dtype=bool)
+        for expr in ('ts_mean', 'ts_std', 'ts_decay_linear', 'ts_product', 'ts_wma',
+                     'ts_sumac_max', 'ts_sumac_min', 'ts_corr'):
+            args = 'list_days, bench_close' if expr == 'ts_corr' else 'list_days'
+            factor = Factor("[steps]\noutput = '{}({}, 7)'".format(expr, args))
+            for extra in range(14):
+                start = extra + 6
+                fields = {'list_days': values, 'bench_close': values[:, 2]}
+                full = factor.evaluate(fields, mask, start=start, calendar_offset=3)
+                short = factor.evaluate({k: v[extra:] for k, v in fields.items()}, mask[extra:],
+                                        start=6, calendar_offset=3 + extra)
+                self.assertTrue(np.isnan(short[:6]).all())
+                np.testing.assert_array_equal(full[start:].view('u8'), short[6:].view('u8'))
+
+        factor = Factor("[steps]\na = 'ts_sma(ts_mean(close, 5), 7, 2)'\n"
+                        "output = 'ts_delta(a, 3) + a + ts_sma(bench_close, 5, 1)'")
+        fields = {'close': values, 'bench_close': values[:, 2]}
+        for extra in (1, 9, 23):
+            start = extra + factor.warmup_days
+            full = factor.evaluate(fields, mask, start=start, calendar_offset=4)
+            short = factor.evaluate({k: v[extra:] for k, v in fields.items()}, mask[extra:],
+                                    start=factor.warmup_days, calendar_offset=4 + extra)
+            self.assertTrue(np.isfinite(full[start:]).any())
+            np.testing.assert_array_equal(full[start:].view('u8'), short[factor.warmup_days:].view('u8'))
+
     def test_rolling_gaps_ties_and_regression(self):
         values = np.array([2., np.nan, -3., 2., -3.])[:, None]
         mask = np.ones_like(values, dtype=bool)

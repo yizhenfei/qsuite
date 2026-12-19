@@ -207,6 +207,7 @@ fn market_panel_and_point_in_time_returns() {
         ..
     } = &fixture;
     let p = load(store, dates[1], dates[5], 20, None).unwrap();
+    assert_eq!(p.calendar_offset, 0);
     assert_eq!(p.eval_start_idx, 1);
     assert_eq!(p.securities.len(), 3);
     assert_eq!(std::mem::size_of_val(&p.sector_group[0]), 2);
@@ -367,6 +368,7 @@ fn filtered_market_panel_preserves_selected_columns() {
         columns.map(|i| unfiltered.securities[i].clone())
     );
     assert_eq!(filtered.dates, unfiltered.dates);
+    assert_eq!(filtered.calendar_offset, unfiltered.calendar_offset);
     assert_eq!(filtered.eval_start_idx, unfiltered.eval_start_idx);
     assert_eq!(filtered.latest_trade_date, unfiltered.latest_trade_date);
     assert_eq!((timing.rows, timing.cols), (dates.len(), columns.len()));

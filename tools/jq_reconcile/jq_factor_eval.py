@@ -258,7 +258,8 @@ def run_plan(plan, output, jqdata, api):
             del run_bars
             mask = panel.universe(config, True if member is None else member[:, cols])
             levels = {k: industries[k][rows, cols] for k in factor.group_levels}
-            signal = factor.evaluate(panel.fields, mask, panel.adj_factor, levels)
+            signal = factor.evaluate(panel.fields, mask, panel.adj_factor, levels,
+                                     start=obs, calendar_offset=union_start + rows.start)
             del levels
             panel.fields.clear()
             mode = config['neutralize']
