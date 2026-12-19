@@ -1,6 +1,12 @@
 use qsuite_core::*;
-use qsuite_eval::{EvalConfig, EvalContext, EvalError, ExecPriceMode, evaluate_factor_report};
-use qsuite_factor::{FactorSpec, check_factor, evaluate_on_panel_from};
+use qsuite_data_engine::DataEngine;
+use qsuite_eval::{
+    ComputePool, EvalBatch, EvalConfig, EvalConfigExt, EvalContext, EvalError, ExecPriceMode,
+    evaluate_batch, evaluate_factor_report,
+};
+use qsuite_factor::{
+    BuiltinField, CheckedFactor, FactorSpec, FieldSet, check_factor, evaluate_on_panel_from,
+};
 use qsuite_store::DataStore;
 use std::{
     fs,
@@ -16,7 +22,7 @@ impl Drop for Fixture {
     }
 }
 
-fn fixture() -> (Fixture, DataStore, [TradeDate; 9]) {
+fn empty_store() -> (Fixture, DataStore) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let fixture = Fixture(std::env::temp_dir().join(format!(
         "qsuite-eval-{}-{}",
@@ -25,6 +31,11 @@ fn fixture() -> (Fixture, DataStore, [TradeDate; 9]) {
     )));
     fs::create_dir(&fixture.0).unwrap();
     let store = DataStore::new(&fixture.0);
+    (fixture, store)
+}
+
+fn fixture() -> (Fixture, DataStore, [TradeDate; 9]) {
+    let (fixture, store) = empty_store();
     let dates =
         [19, 20, 21, 24, 25, 26, 27, 28, 31].map(|day| TradeDate::from_ymd(1990, 12, day).unwrap());
     let index_id = "000300.SH".parse().unwrap();
@@ -102,6 +113,216 @@ fn fixture() -> (Fixture, DataStore, [TradeDate; 9]) {
         .publish_market_tables(&[], &[(1990, bars)].into(), true)
         .unwrap();
     (fixture, store, dates)
+}
+
+fn long_market() -> (Fixture, DataStore, EvalConfig) {
+    let (fixture, store) = empty_store();
+    let start = TradeDate::from_ymd(1990, 12, 19)
+        .unwrap()
+        .days_since_epoch();
+    let dates: Vec<_> = (0..)
+        .filter(|i| (i + 2) % 7 < 5)
+        .take(400)
+        .map(|i| TradeDate::from_days_since_epoch(start + i).unwrap())
+        .collect();
+    let index = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "CSI 300", dates[0], None).unwrap()];
+    let mut members = Vec::new();
+    let mut industries = Vec::new();
+    let mut actions = Vec::new();
+    let mut bars = std::collections::BTreeMap::new();
+    for i in 0..16u32 {
+        let id = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        industries.push(SecurityIndustry {
+            security_id: id,
+            sector: (i % 2).to_string(),
+            industry: (i % 3).to_string(),
+            subindustry: (i % 4).to_string(),
+            in_date: dates[0],
+            out_date: None,
+        });
+        let multiplier = Decimal::new(110 + i64::from(i), 2);
+        actions.push(CorporateAction {
+            security_id: id,
+            ex_date: dates[180 + i as usize * 11],
+            action_kind: ActionKind::Ordinary,
+            cash_dividend_per_unit: Decimal::ZERO,
+            share_multiplier: multiplier,
+            rights_ratio: Decimal::ZERO,
+            rights_price: Decimal::ZERO,
+            cum_adj_factor: multiplier,
+        });
+        let mut previous = 100 + i;
+        for (t, &trade_date) in dates.iter().enumerate() {
+            let t = t as u32;
+            let suspended = t > 0 && (t + 7 * i).is_multiple_of(53);
+            let spread = if suspended { 0 } else { 2 };
+            let price = if suspended {
+                previous
+            } else {
+                100 + 3 * i + (t * (i + 7) + t * t) % 47
+            };
+            let volume = if suspended {
+                0
+            } else {
+                1000 + (t * (i + 3) + i * i) % 131
+            };
+            bars.entry(trade_date.year())
+                .or_insert_with(Vec::new)
+                .push(DailyBar {
+                    security_id: id,
+                    trade_date,
+                    open: (price + u32::from(!suspended && t.is_multiple_of(2))).into(),
+                    high: (price + spread).into(),
+                    low: (price - spread).into(),
+                    close: price.into(),
+                    pre_close: previous.into(),
+                    volume: volume.into(),
+                    amount: (price * volume).into(),
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                    trade_status: if suspended {
+                        TradeStatus::Suspended
+                    } else {
+                        TradeStatus::Trading
+                    },
+                    risk_status: RiskStatus::Normal,
+                });
+            previous = price;
+        }
+    }
+    let index_bars: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(t, &date)| {
+            let price = Decimal::from(3000 + (t as i64 * 7) % 53);
+            IndexDailyBar::new(index, date, price, price, price, price, price, 100, price).unwrap()
+        })
+        .collect();
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&securities).unwrap();
+    store.publish_security_industry(&industries).unwrap();
+    store.publish_index_tables(&index_bars, &members).unwrap();
+    store.publish_market_tables(&actions, &bars, true).unwrap();
+    let mut config = EvalConfig::new(dates[361]);
+    config.decay = 3;
+    (fixture, store, config)
+}
+
+fn market_factors(dir: &std::path::Path, factors: &mut Vec<(PathBuf, CheckedFactor)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            market_factors(&path, factors);
+        } else if path.extension().is_some_and(|ext| ext == "toml") {
+            let spec = FactorSpec::parse_toml(&fs::read_to_string(&path).unwrap())
+                .unwrap_or_else(|e| panic!("{path:?} {e:?}"));
+            let checked = check_factor(&spec).unwrap_or_else(|e| panic!("{path:?} {e:?}"));
+            let fields = FieldSet::from_checked(&checked);
+            if fields.tushare_fields().is_empty()
+                && !fields.iter().any(|f| {
+                    matches!(
+                        f,
+                        BuiltinField::Cap | BuiltinField::CircCap | BuiltinField::EtfShare
+                    )
+                })
+            {
+                factors.push((path, checked));
+            }
+        }
+    }
+}
+
+#[test]
+fn issue_21_batch_matches_individual_signals_and_reports() {
+    let (_fixture, store, config) = long_market();
+    let mut factors = Vec::new();
+    market_factors(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../factors"),
+        &mut factors,
+    );
+    factors.sort_by(|a, b| a.0.cmp(&b.0));
+    let find = |name: &str| {
+        factors
+            .iter()
+            .position(|(path, _)| path.file_stem().unwrap() == name)
+            .unwrap()
+    };
+    let short = find("alpha191_alpha067");
+    let long = find("alpha191_alpha146");
+    let rolling = find("wq101_alpha045");
+    assert_eq!(factors[short].1.warmup_days, 121);
+    assert_eq!(factors[long].1.warmup_days, 304);
+    let pool = ComputePool::new(4);
+    let compare = |ids: Vec<usize>| {
+        let checked = ids.iter().map(|&i| &factors[i].1);
+        let warmup = checked.clone().map(|f| f.warmup_days).max().unwrap();
+        let request = config
+            .data_request(warmup, FieldSet::from_batch(checked.clone()))
+            .unwrap();
+        let view = DataEngine::new(store.clone())
+            .prepare_shared(&request)
+            .unwrap();
+        let batch = EvalBatch::new(&pool, view, config.clone(), ids.len());
+        let base_bytes = batch.reserved_bytes();
+        let batch = batch.with_shared_expressions(checked);
+        if ids.len() == factors.len() {
+            assert!(warmup >= 304);
+            assert!(batch.reserved_bytes() > base_bytes);
+        }
+        let results = evaluate_batch(ids.clone(), 4, |i| {
+            let (path, f) = &factors[i];
+            batch
+                .evaluate_with_signal_and_timing(&f.spec)
+                .unwrap_or_else(|e| panic!("{path:?} {e:?}"))
+        });
+        let mut differences = Vec::new();
+        for (&i, (report, signal, _)) in ids.iter().zip(results) {
+            let (path, f) = &factors[i];
+            let mut engine = DataEngine::new(store.clone());
+            let individual = evaluate_factor_report(&mut engine, &f.spec, &config)
+                .unwrap_or_else(|e| panic!("{path:?} {e:?}"));
+            let ctx = EvalContext::prepare(
+                &mut engine,
+                &config,
+                f.warmup_days,
+                FieldSet::from_checked(f),
+            )
+            .unwrap();
+            let panel = ctx.panel();
+            let reference =
+                evaluate_on_panel_from(f, panel, ctx.mask(), panel.eval_start_idx).unwrap();
+            if [short, long, rolling].contains(&i) {
+                assert!(signal.iter().any(|v| v.is_finite()), "{path:?}");
+            }
+            let bits_match = signal
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(reference.values.iter().map(|v| v.to_bits()));
+            let reports_match =
+                serde_json::to_vec(&individual).unwrap() == serde_json::to_vec(&report).unwrap();
+            if !bits_match || !reports_match {
+                differences.push((path, bits_match, reports_match));
+            }
+        }
+        eprintln!(
+            "batch size={} warmup={warmup} differences={}",
+            ids.len(),
+            differences.len()
+        );
+        assert!(differences.is_empty(), "{differences:?}");
+    };
+    compare(vec![short, long]);
+    compare(vec![long, short]);
+    compare(vec![short, rolling, long]);
+    compare(vec![long, rolling, short]);
+    compare((0..factors.len()).collect());
 }
 
 #[test]

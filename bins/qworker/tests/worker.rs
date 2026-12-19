@@ -105,6 +105,16 @@ async fn hello_ping_and_graceful_idle_or_drain() {
                 h.capabilities.lightgbm_available,
                 WorkerCapabilities::probe(None).lightgbm_available
             );
+            assert!(
+                h.capabilities
+                    .compute_kinds
+                    .contains(&ComputeKind::RunGruTrain)
+            );
+            assert!(h.capabilities.compute_kinds.contains(&ComputeKind::EvalGru));
+            assert_eq!(
+                h.capabilities.gru_backend,
+                WorkerCapabilities::probe(None).gru_backend
+            );
             assert_eq!(h.kind, WorkerKind::Remote);
             ws.send(WsMessage::Ping(vec![5])).await.unwrap();
             assert_eq!(ws.recv().await.unwrap(), WsMessage::Pong(vec![5]));

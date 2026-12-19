@@ -429,7 +429,7 @@ mod tests {
         let p = Arc::make_mut(&mut view);
         p.panel.adj_factor = ColumnBuffer::contiguous(vec![2.0; 30], 5);
         let spec = FactorSpec::parse_toml(
-            "[params]\nw = 2\n[steps]\noutput = 'ts_mean(ts_sma(close, 2, 1), w)'",
+            "[params]\nw = 2\n[steps]\noutput = 'ts_mean(ts_sma(ts_mean(close, 2), 2, 1), w)'",
         )
         .unwrap();
         let a = check_factor(&spec).unwrap();
@@ -443,9 +443,15 @@ mod tests {
         let variants = [
             a,
             b,
+            checked("ts_sma(ts_mean(close, 2), 2, 1)"),
+            checked("cs_rank(ts_sma(ts_mean(close, 2), 2, 1))"),
+        ];
+        let unshareable = [
             checked("ts_sma(close, 2, 1)"),
             checked("cs_rank(ts_sma(close, 2, 1))"),
+            checked("ts_mean(cs_rank(ts_sma(close, 2, 1)), 3)"),
         ];
+        assert!(SharedExpressions::new(view.clone(), &unshareable, usize::MAX).is_none());
         let width = 30 * size_of::<f64>();
         assert!(SharedExpressions::new(view.clone(), &variants, width - 1).is_none());
         let plan = SharedExpressions::new(view.clone(), &variants, width).unwrap();

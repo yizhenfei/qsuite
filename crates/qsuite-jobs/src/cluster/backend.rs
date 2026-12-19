@@ -9,6 +9,27 @@ use sha2::{Digest, Sha256};
 use std::time::Instant;
 use tokio::sync::oneshot::error::RecvError;
 
+use std::ops::Range;
+
+struct ChunkLease {
+    cluster: Arc<WorkerCluster>,
+    batch_id: u64,
+    bytes: usize,
+}
+impl Drop for ChunkLease {
+    fn drop(&mut self) {
+        let mut scheduler = self.cluster.scheduler.lock().unwrap();
+        if let Some(b) = scheduler.batches.get_mut(&self.batch_id) {
+            b.bytes = b.bytes.saturating_sub(self.bytes);
+            b.buffered_result_bytes = b.buffered_result_bytes.saturating_sub(self.bytes);
+        }
+        self.cluster.updates.send_replace(());
+    }
+}
+
+type StreamChunk = Result<(Range<usize>, u64, ComputeResponse, ChunkLease), ProtoError>;
+type ReadyChunks = BTreeMap<usize, (usize, u64, usize, ComputeResponse)>;
+
 struct Ticket(Arc<WorkerCluster>, u64);
 impl Drop for Ticket {
     fn drop(&mut self) {
@@ -25,6 +46,14 @@ struct BatchAccounting {
 }
 
 impl BatchAccounting {
+    fn flush(&mut self) {
+        if !self.samples.is_empty() || self.core_secs > 0. {
+            let samples = std::mem::take(&mut self.samples);
+            let core_secs = std::mem::take(&mut self.core_secs);
+            self.cluster
+                .record(self.kind, &samples, self.task, core_secs);
+        }
+    }
     #[allow(
         clippy::float_arithmetic,
         reason = "worker CPU time is measured in core-seconds"
@@ -38,8 +67,7 @@ impl BatchAccounting {
 
 impl Drop for BatchAccounting {
     fn drop(&mut self) {
-        self.cluster
-            .record(self.kind, &self.samples, self.task, self.core_secs);
+        self.flush();
     }
 }
 
@@ -133,6 +161,7 @@ fn wire_error(e: ComputeErrorWire) -> ProtoError {
         ErrorKind::DeterministicInput => ProtoError::Config(e.message),
     }
 }
+#[derive(Clone)]
 struct Dispatch {
     cluster: Arc<WorkerCluster>,
     workload: WorkloadId,
@@ -225,6 +254,7 @@ impl Dispatch {
         &mut self,
         input: Arc<Input>,
         pinned_worker: Option<u64>,
+        streaming: bool,
     ) -> Result<Ticket, ProtoError> {
         if input.bytes > 4 * MAX_MESSAGE_BYTES {
             return Err(ProtoError::TooLarge);
@@ -253,6 +283,8 @@ impl Dispatch {
                             affinity: self.affinity,
                             pinned_worker,
                             bytes: input.bytes,
+                            streaming,
+                            buffered_result_bytes: 0,
                             input,
                         },
                         priority,
@@ -341,7 +373,7 @@ impl Dispatch {
         &self,
         done: AttemptResult,
         input: &Input,
-        output: &mut BTreeMap<usize, (usize, u64, ComputeResponse)>,
+        output: &mut ReadyChunks,
         accounting: &mut BatchAccounting,
     ) -> Result<(), ProtoError> {
         let (a, result) = done;
@@ -380,15 +412,23 @@ impl Dispatch {
         if !scheduler.settle(&a, stats, true) {
             return Ok(());
         }
-        if !scheduler.fits(self.workload, bytes, false) {
+        if !scheduler.batches[&a.batch_id].streaming && !scheduler.fits(self.workload, bytes, false)
+        {
             return Err(ProtoError::TooLarge);
         }
-        scheduler.batches.get_mut(&a.batch_id).unwrap().bytes += bytes;
+        let b = scheduler.batches.get_mut(&a.batch_id).unwrap();
+        b.bytes += bytes;
+        if b.streaming {
+            b.buffered_result_bytes += bytes;
+        }
         if stats.completed_units > 0 && stats.completed_units == response.completed_units() {
             accounting.samples.push(stats);
         }
         if output
-            .insert(a.chunk.range.start, (a.chunk.range.end, a.worker, response))
+            .insert(
+                a.chunk.range.start,
+                (a.chunk.range.end, a.worker, bytes, response),
+            )
             .is_some()
         {
             return Err(ProtoError::Invalid("duplicate chunk"));
@@ -517,12 +557,16 @@ impl Dispatch {
 
     async fn run(
         &mut self,
-        req: ComputeRequest,
+        input: Arc<Input>,
         pinned_worker: Option<u64>,
+        stream: Option<&mpsc::Sender<StreamChunk>>,
         progress: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<(Ticket, Vec<(u64, ComputeResponse)>), ProtoError> {
-        let input = Arc::new(Input::new(req, self.manifest.clone())?);
-        let ticket = self.admit(input.clone(), pinned_worker).await?;
+        let ticket = self
+            .admit(input.clone(), pinned_worker, stream.is_some())
+            .await?;
+        let mut delivered = 0;
+        let mut ordered = Vec::new();
         let cluster = &self.cluster;
         let mut updates = cluster.updates();
         let mut tasks = JoinSet::<AttemptResult>::new();
@@ -538,6 +582,25 @@ impl Dispatch {
                     &mut accounting,
                 )?;
             }
+            while let Some((end, worker, bytes, response)) = output.remove(&delivered) {
+                if end <= delivered || end > input.len() {
+                    return Err(ProtoError::Invalid("invalid chunk range"));
+                }
+                let start = std::mem::replace(&mut delivered, end);
+                if let Some(tx) = stream {
+                    let lease = ChunkLease {
+                        cluster: cluster.clone(),
+                        batch_id: ticket.1,
+                        bytes,
+                    };
+                    accounting.flush();
+                    tx.send(Ok((start..end, worker, response, lease)))
+                        .await
+                        .map_err(|_| ProtoError::Cancelled)?;
+                } else {
+                    ordered.push((worker, response));
+                }
+            }
             let (pending, min_memory) = {
                 let s = cluster.scheduler.lock().unwrap();
                 let b = &s.batches[&ticket.1];
@@ -548,16 +611,7 @@ impl Dispatch {
             };
             if !pending && tasks.is_empty() {
                 self.context()?;
-                let mut covered = 0;
-                let mut ordered = Vec::with_capacity(output.len());
-                for (start, (end, worker, response)) in output {
-                    if start != covered || end <= start {
-                        return Err(ProtoError::Invalid("overlapping or missing chunk"));
-                    }
-                    covered = end;
-                    ordered.push((worker, response));
-                }
-                if covered != input.len() {
+                if delivered != input.len() || !output.is_empty() {
                     return Err(ProtoError::Invalid("incomplete batch"));
                 }
                 return Ok((ticket, ordered));
@@ -767,59 +821,158 @@ impl ClusterComputeBackend {
         if let ComputeRequest::ExactDedup(batch) = &req {
             self.dispatch.scope.clone_from(&batch.panel_scope)
         }
-        let (_ticket, results) = self.dispatch.run(req, pinned_worker, progress_tx).await?;
+        let (_ticket, results) = self
+            .dispatch
+            .run(
+                Arc::new(Input::new(req, self.dispatch.manifest.clone())?),
+                pinned_worker,
+                None,
+                progress_tx,
+            )
+            .await?;
         let mut best = 0;
         let mut responses = Vec::new();
         for (id, out) in results {
-            self.touched.insert(id);
-            match &out {
-                ComputeResponse::CurationScreened(_) | ComputeResponse::DedupCompleted(_) => {
-                    self.dispatch.affinity = Some(id)
-                }
-                ComputeResponse::CombineCompleted(v) => {
-                    self.dispatch.scope.clone_from(&v.panel_scope)
-                }
-                ComputeResponse::LgbmEvaluated(v) => self.dispatch.scope.clone_from(&v.panel_scope),
-                ComputeResponse::CurationPrepared(v) => {
-                    self.dispatch.scope.clone_from(&v.stock_panel_scope)
-                }
-                ComputeResponse::CurationInspected(v) => {
-                    self.dispatch.scope.clone_from(&v.meta.panel_scope)
-                }
-                ComputeResponse::SeedEvalPrepared(v) => {
-                    self.dispatch.scope.clone_from(&v.panel_scope)
-                }
-                ComputeResponse::SeedsEvaluated(v) => {
-                    self.dispatch.scope.clone_from(&v.meta.panel_scope)
-                }
-                ComputeResponse::CandidatesEvaluated(v) => {
-                    let passed = v
-                        .items
-                        .iter()
-                        .filter(|x| matches!(&x.evaluation,Ok(Some(q)) if q.verdict.passed))
-                        .count();
-                    if passed > best {
-                        self.dispatch.affinity = Some(id);
-                        best = passed
-                    }
-                    self.dispatch.scope.clone_from(&v.meta.panel_scope);
-                }
-                ComputeResponse::FingerprintsComputed(v) => {
-                    self.dispatch.scope.clone_from(&v.meta.panel_scope)
-                }
-                ComputeResponse::FingerprintsRefreshed(v) => {
-                    self.dispatch.affinity = Some(id);
-                    self.dispatch.scope.clone_from(&v.meta.panel_scope)
-                }
-                _ => {}
-            }
-            if let Some(n) = self.dispatch.cluster.nodes.lock().unwrap().get(&id) {
-                self.telemetry = n.telemetry.clone()
-            }
+            self.observe_response(id, &out, &mut best);
             responses.push(out)
         }
         merge_compute_responses(responses)
     }
+    fn observe_response(&mut self, id: u64, out: &ComputeResponse, best: &mut usize) {
+        self.touched.insert(id);
+        match out {
+            ComputeResponse::CurationScreened(_) | ComputeResponse::DedupCompleted(_) => {
+                self.dispatch.affinity = Some(id)
+            }
+            ComputeResponse::CombineCompleted(v) => self.dispatch.scope.clone_from(&v.panel_scope),
+            ComputeResponse::LgbmEvaluated(v) => self.dispatch.scope.clone_from(&v.panel_scope),
+            ComputeResponse::CurationPrepared(v) => {
+                self.dispatch.scope.clone_from(&v.stock_panel_scope)
+            }
+            ComputeResponse::CurationInspected(v) => {
+                self.dispatch.scope.clone_from(&v.meta.panel_scope)
+            }
+            ComputeResponse::SeedEvalPrepared(v) => self.dispatch.scope.clone_from(&v.panel_scope),
+            ComputeResponse::SeedsEvaluated(v) => {
+                self.dispatch.scope.clone_from(&v.meta.panel_scope)
+            }
+            ComputeResponse::CandidatesEvaluated(v) => {
+                let passed = v
+                    .items
+                    .iter()
+                    .filter(|x| matches!(&x.evaluation,Ok(Some(q)) if q.verdict.passed))
+                    .count();
+                if passed > *best {
+                    self.dispatch.affinity = Some(id);
+                    *best = passed
+                }
+                self.dispatch.scope.clone_from(&v.meta.panel_scope);
+            }
+            ComputeResponse::FingerprintsComputed(v) => {
+                self.dispatch.scope.clone_from(&v.meta.panel_scope)
+            }
+            ComputeResponse::FingerprintsRefreshed(v) => {
+                self.dispatch.affinity = Some(id);
+                self.dispatch.scope.clone_from(&v.meta.panel_scope)
+            }
+            _ => {}
+        }
+        if let Some(n) = self.dispatch.cluster.nodes.lock().unwrap().get(&id) {
+            self.telemetry = n.telemetry.clone()
+        }
+    }
+    fn refresh_manifest(&mut self) -> Result<(), ProtoError> {
+        self.dispatch.manifest =
+            match std::fs::read(self.dispatch.cluster.root.join("manifest.json")) {
+                Ok(bytes) => Some(format!("{:x}", Sha256::digest(bytes))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+        Ok(())
+    }
+
+    fn stream_input(
+        &mut self,
+        input: Input,
+        stop: &AtomicBool,
+        on_chunk: &mut ChunkCallback<'_>,
+    ) -> Result<(), ProtoError> {
+        if self.finalized {
+            self.finalized = false;
+            self.touched.clear();
+        }
+        self.dispatch.epoch = Some(self.dispatch.context()?.0);
+        let mut dispatch = self.dispatch.clone();
+        let handle = self
+            .runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
+        let total = input.len();
+        let (tx, mut rx) = mpsc::channel::<StreamChunk>(4);
+        let abort = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let producer = {
+            let abort = abort.clone();
+            let notify = notify.clone();
+            let mut cancel = self.cancel.clone();
+            handle.spawn(async move {
+                let work = async {
+                    if let Err(error) = dispatch.run(Arc::new(input), None, Some(&tx), None).await {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                };
+                let aborted = async {
+                    let notified = notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !abort.load(Ordering::Acquire) {
+                        notified.await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _=aborted=>{},
+                    Ok(_)=cancel.wait_for(|v|*v)=>{},
+                    _=work=>{}
+                }
+            })
+        };
+        let mut cancel = self.cancel.clone();
+        let mut best = 0;
+        let mut delivered = 0;
+        let result = loop {
+            let next=handle.block_on(async{
+                tokio::select!{
+                    biased;
+                    Ok(_)=cancel.wait_for(|v|*v)=>Err(ProtoError::Cancelled),
+                    _=async{while !stop.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(ProtoError::Cancelled),
+                    chunk=rx.recv()=>chunk.transpose(),
+                }
+            });
+            match next {
+                Err(e) => break Err(e),
+                Ok(None) if *cancel.borrow() || stop.load(Ordering::Acquire) => {
+                    break Err(ProtoError::Cancelled);
+                }
+                Ok(None) if delivered == total => break Ok(()),
+                Ok(None) => break Err(ProtoError::Invalid("incomplete stream")),
+                Ok(Some((range, worker, out, lease))) => {
+                    self.observe_response(worker, &out, &mut best);
+                    delivered = range.end;
+                    if let Err(e) = on_chunk(self, range, out) {
+                        break Err(e);
+                    }
+                    drop(lease);
+                }
+            }
+        };
+        abort.store(true, Ordering::Release);
+        notify.notify_waiters();
+        drop(rx);
+        let joined = handle.block_on(producer);
+        result.and_then(|()| joined.map_err(|e| ProtoError::Io(std::io::Error::other(e))))
+    }
+
     fn execute_on(
         &mut self,
         req: ComputeRequest,
@@ -831,12 +984,7 @@ impl ClusterComputeBackend {
             return Err(ProtoError::Cancelled);
         }
         if !matches!(req, ComputeRequest::FinalizeRound(_)) {
-            self.dispatch.manifest =
-                match std::fs::read(self.dispatch.cluster.root.join("manifest.json")) {
-                    Ok(bytes) => Some(format!("{:x}", Sha256::digest(bytes))),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e.into()),
-                };
+            self.refresh_manifest()?;
         }
         let runtime = self.runtime.clone();
         let _enter = runtime.as_ref().map(|h| h.enter());
@@ -901,9 +1049,40 @@ fn run_until_cancelled<T>(
 }
 
 impl KernelBackend for ClusterComputeBackend {
-    fn parallel_threads(&self) -> usize {
-        self.dispatch.cluster.parallel_threads()
+    fn execute_request_stream(
+        &mut self,
+        req: ComputeRequest,
+        max_chunk_items: Option<usize>,
+        stop: &AtomicBool,
+        on_chunk: &mut ChunkCallback<'_>,
+    ) -> Result<(), ProtoError> {
+        if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+            return Err(ProtoError::Cancelled);
+        }
+        let len = request_stream_len(&req);
+        let Some(total @ 1..) = len else {
+            let out = self.execute_request(req, stop)?;
+            return on_chunk(self, 0..len.unwrap_or(1), out);
+        };
+        self.refresh_manifest()?;
+        let input =
+            Input::with_max_chunk_items(req, self.dispatch.manifest.clone(), max_chunk_items)?;
+        if input.bytes <= 4 * MAX_MESSAGE_BYTES && input.check_frame_budget().is_ok() {
+            return self.stream_input(input, stop, on_chunk);
+        }
+        if total == 1 {
+            return Err(ProtoError::TooLarge);
+        }
+        let mid = total / 2;
+        let left = input.slice(0..mid);
+        let right = input.slice(mid..total);
+        drop(input);
+        self.execute_request_stream(left, max_chunk_items, stop, on_chunk)?;
+        self.execute_request_stream(right, max_chunk_items, stop, &mut |backend, range, out| {
+            on_chunk(backend, range.start + mid..range.end + mid, out)
+        })
     }
+
     fn report_supply(&mut self, kind: ComputeKind, units: usize, max_parallelism: usize) {
         let Some(task_id) = self.dispatch.workload.task_id() else {
             return;
@@ -971,6 +1150,14 @@ impl KernelBackend for ClusterComputeBackend {
     }
 }
 impl ComputeBackend for ClusterComputeBackend {
+    fn compute_fingerprints_stream(
+        &mut self,
+        req: ComputeFingerprintsBatch,
+        stop: &AtomicBool,
+        on_chunk: &mut dyn FnMut(ComputeFingerprintsOutput) -> Result<(), qsuite_mining::LlmError>,
+    ) -> Result<(), qsuite_mining::LlmError> {
+        qsuite_mining::stream_kernel_fingerprints(self, req, stop, on_chunk)
+    }
     fn execute(
         &mut self,
         req: ComputeRequest,

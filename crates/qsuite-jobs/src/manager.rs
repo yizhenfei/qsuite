@@ -38,8 +38,10 @@ const FETCH_TIMEOUT_SECS: u64 = 30;
 
 mod combine_runs;
 mod factor_evals;
+mod gru;
 pub use combine_runs::CombineRunListFilter;
 pub use factor_evals::*;
+pub use gru::StartGruRun;
 mod background;
 mod backtests;
 mod control;
@@ -78,6 +80,7 @@ struct Inner {
     factor_evals: Mutex<BTreeMap<u64, FactorEvalJobRecord>>,
     pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
     combine_changed: Notify,
+    gru_changed: Notify,
     seed_shutdown: watch::Sender<bool>,
     direct_runner: Arc<tokio::sync::Mutex<()>>,
     direct_drain: Arc<std::sync::atomic::AtomicBool>,
@@ -458,6 +461,7 @@ impl JobManager {
                 factor_evals: Default::default(),
                 pending_segment_evals: Default::default(),
                 combine_changed: Notify::new(),
+                gru_changed: Notify::new(),
                 seed_shutdown: watch::channel(false).0,
                 direct_runner: Default::default(),
                 direct_drain: Default::default(),
@@ -487,7 +491,7 @@ impl JobManager {
     }
 
     pub fn factor_store(&self) -> FactorStore {
-        FactorStore::from_pool(self.db_pool().clone())
+        FactorStore::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
     }
 
     async fn blocking<T: Send + 'static>(
@@ -1086,6 +1090,7 @@ impl JobManager {
             self.inner.cancellation.send_replace(());
         }
         if updated.status != StudyStatus::Active {
+            self.purge_study_segment_evals(updated.id);
             self.stop_cancelled_combine_tasks(updated.id)
                 .map_err(jobs_err_to_factor_store_err)?;
             self.stop_cancelled_seed_tasks(updated.id)
@@ -1180,6 +1185,7 @@ impl JobManager {
 
     pub fn recover_running_jobs(&self) -> Result<usize> {
         let paths = self.recover_tasks()?;
+        let recovered_evals = self.recover_pending_lgbm_evals()?;
         for id in &paths {
             let path = self.layout().task_log_path(*id);
             let log = RollingLog::new(path.clone(), self.inner.cfg.storage.job_log_max_bytes);
@@ -1195,7 +1201,7 @@ impl JobManager {
                 tracing::warn!(job_id = id, path = %path.display(), %error, "could not log job recovery");
             }
         }
-        if !paths.is_empty() {
+        if !paths.is_empty() || recovered_evals {
             self.inner.wake.notify_one();
             self.inner.autoscaler.wake.notify_one();
         }
@@ -1238,6 +1244,9 @@ impl JobManager {
         let observer = self.clone();
         let stop = self.inner.seed_shutdown.subscribe();
         services.spawn(async move { observer.monitor(stop).await });
+        let manager = self.clone();
+        let stop = self.inner.seed_shutdown.subscribe();
+        services.spawn(async move { manager.gru_loop(stop).await });
         if self.inner.cfg.autoscaler.aliyun.is_some() {
             let manager = self.clone();
             let stop = self.inner.seed_shutdown.subscribe();

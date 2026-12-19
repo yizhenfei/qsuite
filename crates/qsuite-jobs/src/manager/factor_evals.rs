@@ -1,7 +1,9 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
+use qsuite_factor_store::FactorKind;
 use qsuite_worker_proto::{ComputeRequest, ComputeResponse, EvalSingleFactorRequest};
+use qsuite_worker_proto::{EvalGruRequest, EvalGruResponse, GruEvalTask};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +69,12 @@ impl JobManager {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let store = self.factor_store();
         let study = store.resolve_study(Some(target))?;
+        if study.status != StudyStatus::Active {
+            return Err(JobsError::Conflict(format!(
+                "study {} is {} and read-only",
+                study.name, study.status
+            )));
+        }
         let study_id = study.id;
         let segment_seq = input.segment_seq.unwrap_or(study.current_segment_seq);
         if segment_seq > study.current_segment_seq {
@@ -75,11 +83,12 @@ impl JobManager {
             )));
         }
         let factor = store.get_factor_in_study(Some(study_id), &input.factor)?;
-        let lgbm = factor.kind == qsuite_factor_store::FactorKind::Lgbm;
-        if lgbm && !input.params.is_empty() {
-            return Err(JobsError::Invalid(
-                "LightGBM factors do not support parameter overrides".into(),
-            ));
+
+        if factor.kind != FactorKind::Expr && !input.params.is_empty() {
+            return Err(JobsError::Invalid(format!(
+                "{} factors do not support parameter overrides",
+                factor.kind
+            )));
         }
         let opts = input.overrides;
         let defaults = qsuite_research::segment_template(&study, segment_seq)?;
@@ -141,27 +150,54 @@ impl JobManager {
                         .get_mut(&seq)
                         .unwrap()
                         .status = "running".into();
-                    let request = if lgbm {
-                        let detail = store
-                            .get_factor_detail_in_study(Some(study_id), &factor_id.to_string())?;
-                        let spec = detail.lgbm_spec.ok_or_else(|| {
-                            JobsError::Invalid("missing LightGBM specification".into())
-                        })?;
-                        qsuite_research::lgbm_eval_request(
-                            spec,
-                            factor.expr_hash,
-                            eval_config,
-                            &m.layout().blobs_dir(),
-                        )?
-                    } else {
-                        ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
-                            spec_toml: factor.expr_toml,
-                            params: input.params,
-                            eval_config,
-                            include_series: input.include_series,
-                        }))
+                    let request = match factor.kind {
+                        FactorKind::Gru => {
+                            let detail = store.get_factor_detail_in_study(
+                                Some(study_id),
+                                &factor_id.to_string(),
+                            )?;
+                            let spec = detail.gru_spec.ok_or_else(|| {
+                                JobsError::Invalid("missing GRU specification".into())
+                            })?;
+                            let mut blobs = Vec::new();
+                            let source = qsuite_research::gru::archived_source(
+                                spec,
+                                factor.expr_hash,
+                                &m.layout().blobs_dir(),
+                                &mut blobs,
+                            )?;
+                            ComputeRequest::EvalGru(EvalGruRequest {
+                                eval: eval_config,
+                                fp: Default::default(),
+                                task: GruEvalTask::Evaluate(Box::new(source)),
+                                blobs,
+                            })
+                        }
+                        FactorKind::Lgbm => {
+                            let detail = store.get_factor_detail_in_study(
+                                Some(study_id),
+                                &factor_id.to_string(),
+                            )?;
+                            let spec = detail.lgbm_spec.ok_or_else(|| {
+                                JobsError::Invalid("missing LightGBM specification".into())
+                            })?;
+                            qsuite_research::lgbm_eval_request(
+                                spec,
+                                factor.expr_hash,
+                                eval_config,
+                                &m.layout().blobs_dir(),
+                            )?
+                        }
+                        FactorKind::Expr => {
+                            ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
+                                spec_toml: factor.expr_toml,
+                                params: input.params,
+                                eval_config,
+                                include_series: input.include_series,
+                            }))
+                        }
                     };
-                    let report = m.with_backend(
+                    let mut report = m.with_backend(
                         WorkloadId::FactorEval(seq),
                         m.inner.seed_shutdown.subscribe(),
                         Arc::default(),
@@ -171,18 +207,22 @@ impl JobManager {
                             .map_err(|e| JobsError::External(e.to_string()))?
                         {
                             ComputeResponse::SingleFactorEvaluated(out) => Ok(out.report),
-                            ComputeResponse::LgbmEvaluated(mut out) => {
-                                if !input.include_series {
-                                    out.report.daily = Vec::new();
-                                    out.report.ic_series = Vec::new();
-                                }
-                                Ok(out.report)
-                            }
+                            ComputeResponse::LgbmEvaluated(out) => Ok(out.report),
+                            ComputeResponse::EvalGru(out) => match *out {
+                                EvalGruResponse::Evaluated(report) => Ok(*report),
+                                _ => Err(JobsError::External(
+                                    "unexpected GRU evaluation response".into(),
+                                )),
+                            },
                             _ => Err(JobsError::External(
                                 "unexpected factor evaluation response".into(),
                             )),
                         },
                     )?;
+                    if !input.include_series {
+                        report.daily.clear();
+                        report.ic_series.clear();
+                    }
                     store.save_factor_eval_in_study(
                         study_id,
                         Some(segment_seq),

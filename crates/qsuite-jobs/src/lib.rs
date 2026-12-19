@@ -23,8 +23,8 @@ pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs};
 pub use manager::{
     CombineRunListFilter, FactorEvalJobRecord, FactorEvalOverrides, JobManager, LogChunk,
-    ProviderKeyStatus, ServiceStatus, SiteSettings, SiteSettingsValues, SubmitFactorEval,
-    UpdateSiteSettingsInput,
+    ProviderKeyStatus, ServiceStatus, SiteSettings, SiteSettingsValues, StartGruRun,
+    SubmitFactorEval, UpdateSiteSettingsInput,
 };
 pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,

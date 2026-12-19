@@ -7,7 +7,7 @@ use qsuite_factor_types::eval::FactorFingerprint;
 pub(super) use seed_runs::cancel_study_seeds;
 use seed_runs::seed_run_by_id;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
@@ -415,7 +415,10 @@ fn require_running(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub struct ResearchSession(SessionBackend);
+pub struct ResearchSession {
+    backend: SessionBackend,
+    blobs_dir: PathBuf,
+}
 
 enum SessionBackend {
     Local(Connection),
@@ -424,14 +427,14 @@ enum SessionBackend {
 
 impl ResearchSession {
     fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        match &self.0 {
+        match &self.backend {
             SessionBackend::Local(conn) => work(conn),
             SessionBackend::Shared { pool, .. } => work(&pool.read()),
         }
     }
 
     fn write<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        match &self.0 {
+        match &self.backend {
             SessionBackend::Local(conn) => work(conn),
             SessionBackend::Shared {
                 read_only: true, ..
@@ -444,7 +447,7 @@ impl ResearchSession {
         &mut self,
         work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        match &mut self.0 {
+        match &mut self.backend {
             SessionBackend::Local(conn) => {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let out = work(&tx)?;
@@ -475,13 +478,16 @@ impl FactorStore {
                 read_only,
             },
             Backend::Lazy { path, config } => SessionBackend::Local(if read_only {
-                Self::open_reader(path, config, false)?
+                self.open_reader(path, config, false)?
                     .ok_or_else(|| invalid("missing factor database"))?
             } else {
-                Self::open_rw(path, config)?
+                self.open_rw(path, config)?
             }),
         };
-        Ok(ResearchSession(backend))
+        Ok(ResearchSession {
+            backend,
+            blobs_dir: self.blobs_dir(),
+        })
     }
     pub fn prepare_curation_run(
         &self,
@@ -577,7 +583,7 @@ impl ResearchSession {
                 let fp = fps
                     .query(params![c.factor_id, c.fp_config_hash])?
                     .next()?
-                    .map(fingerprint::read_fingerprint)
+                    .map(|row| fingerprint::read_fingerprint(row, &self.blobs_dir))
                     .transpose()?;
 
                 visit(c, parse_stored(row.get("source")?)?, fp);
@@ -661,6 +667,7 @@ impl ResearchSession {
         seed: Option<&SeedExecution<'_>>,
         start: Instant,
     ) -> Result<()> {
+        let blobs_dir = self.blobs_dir.clone();
         self.write_tx(|tx| {
             check_stop(opts.stop.as_deref())?;
             if let Some(seed) = seed
@@ -680,7 +687,7 @@ impl ResearchSession {
                 )?;
             }
             FactorStore::write_fingerprints(
-                tx,
+                tx, &blobs_dir,
                 &batch
                     .pending
                     .iter()
@@ -711,6 +718,7 @@ impl ResearchSession {
     }
 }
 pub struct SeedCandidate {
+    pub expr_hash: String,
     pub id: i64,
     pub raw: String,
     pub source: String,
@@ -766,6 +774,7 @@ pub struct SeedExecution<'a> {
 }
 
 pub struct SeedCheckpoint {
+    pub expr_hash: String,
     pub factor_id: i64,
     pub cached_eval_id: Option<i64>,
     pub report: Option<qsuite_factor_types::eval::FactorEvalReport>,
@@ -813,7 +822,7 @@ impl ResearchSession {
             }
             return self.read(|db| {
                 let mut stmt = db.prepare(
-                    "SELECT f.id, f.expr_toml, f.source FROM json_each(?) i LEFT JOIN
+                    "SELECT f.id, f.expr_toml, f.source, f.expr_hash FROM json_each(?) i LEFT JOIN
                 factors f ON f.id=i.value ORDER BY i.key",
                 )?;
                 let mut rows = stmt.query([ids])?;
@@ -822,6 +831,7 @@ impl ResearchSession {
                     check_stop(execution.stop)?;
                     let raw: String = row.get(1)?;
                     seeds.push(SeedCandidate {
+                        expr_hash: row.get(3)?,
                         id: row.get(0)?,
                         checked: compile(&raw).map_err(FactorStoreError::Factor)?,
                         raw,
@@ -834,7 +844,7 @@ impl ResearchSession {
         let seeds = self.read(|db| {
             let scope = sync_scope(study);
             let mut stmt = db.prepare(&format!(
-                "SELECT f.id, f.expr_toml, f.source {SYNC_FILTER} ORDER BY f.id"
+                "SELECT f.id, f.expr_toml, f.source, f.expr_hash {SYNC_FILTER} ORDER BY f.id"
             ))?;
             let mut rows = stmt.query(params![
                 study.id,
@@ -853,6 +863,7 @@ impl ResearchSession {
                     && ["universal", scope].contains(&checked.asset_scope.as_str())
                 {
                     seeds.push(SeedCandidate {
+                        expr_hash: r.get(3)?,
                         id: r.get(0)?,
                         raw,
                         source: r.get(2)?,
@@ -878,22 +889,39 @@ impl ResearchSession {
         Ok(seeds)
     }
 
-    pub fn seed_cache(
+    pub fn seed_cache_snapshot(
         &self,
-        id: i64,
+        ids: &[i64],
         eval_hash: &str,
         fp_hash: &str,
-    ) -> Result<(Option<i64>, bool)> {
+    ) -> Result<HashMap<i64, (Option<i64>, bool)>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
         self.read(|db| {
-            Ok(db
-                .prepare_cached(
-                    "SELECT (SELECT id FROM factor_evals WHERE factor_id=?1 AND
-                eval_config_hash=?2), EXISTS(SELECT 1 FROM factor_fingerprints
-                WHERE factor_id=?1 AND fp_config_hash=?3)",
-                )?
-                .query_row(params![id, eval_hash, fp_hash], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?)
+            let ids_json = serde_json::to_string(ids)?;
+            let mut cache: HashMap<i64, (Option<i64>, bool)> = HashMap::with_capacity(ids.len());
+            let tx = db.unchecked_transaction()?;
+            {
+                let mut evals = tx.prepare(
+                    "SELECT e.factor_id, e.id FROM json_each(?1) i JOIN factor_evals e
+                     ON e.factor_id = i.value AND e.eval_config_hash = ?2",
+                )?;
+                let mut rows = evals.query(params![ids_json, eval_hash])?;
+                while let Some(row) = rows.next()? {
+                    cache.entry(row.get(0)?).or_default().0 = Some(row.get(1)?);
+                }
+                let mut fps = tx.prepare(
+                    "SELECT p.factor_id FROM json_each(?1) i JOIN factor_fingerprints p
+                     ON p.factor_id = i.value AND p.fp_config_hash = ?2",
+                )?;
+                let mut rows = fps.query(params![ids_json, fp_hash])?;
+                while let Some(row) = rows.next()? {
+                    cache.entry(row.get(0)?).or_default().1 = true;
+                }
+            }
+            tx.commit()?;
+            Ok(cache)
         })
     }
 }
@@ -973,6 +1001,7 @@ impl SeedExecution<'_> {
         results: Vec<SeedCheckpoint>,
         report: &mut StudySeedReport,
     ) -> Result<bool> {
+        let blobs_dir = db.blobs_dir.clone();
         db.write_tx(|tx| {
             if self.should_stop(tx)? {
                 return Ok(false);
@@ -985,7 +1014,9 @@ impl SeedExecution<'_> {
                 quality_passed, flipped, eval_cache_hit, cached_eval_id,
                 eval_report_json, updated_at) VALUES(?, ?, 1, 1, 0, ?, ?, NULL, ?)",
             )?;
+            let mut pending_fps = Vec::new();
             for SeedCheckpoint {
+                expr_hash,
                 factor_id: id,
                 cached_eval_id,
                 report: new_report,
@@ -1023,16 +1054,17 @@ impl SeedExecution<'_> {
                     )?;
                     report.eval_cache_hits += 1;
                 } else {
-                    eval::archive_eval(
+                    eval::archive_seed_eval(
                         tx,
                         study,
                         seq,
-                        &record(tx, study.id, id)?,
+                        id,
+                        &expr_hash,
                         &new_report.ok_or_else(|| invalid("missing sync evaluation"))?,
                     )?;
                 }
                 if let Some(fp) = fingerprint {
-                    FactorStore::write_fingerprints(tx, &[(id, &fp)])?;
+                    pending_fps.push((id, fp));
                 }
                 insert.execute(params![
                     self.id,
@@ -1043,6 +1075,13 @@ impl SeedExecution<'_> {
                 ])?;
                 report.signal_passed += 1;
                 report.quality_passed += 1;
+            }
+            if !pending_fps.is_empty() {
+                let refs = pending_fps
+                    .iter()
+                    .map(|(id, fp)| (*id, fp))
+                    .collect::<Vec<_>>();
+                FactorStore::write_fingerprints(tx, &blobs_dir, &refs)?;
             }
             report.accepted_count = report.accepted_factor_ids.len();
             check_stop(self.stop)?;

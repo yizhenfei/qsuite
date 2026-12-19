@@ -26,6 +26,7 @@ class LocalSnapshot(Protocol):
     def index_daily_bar(self) -> list[dict]: ...
     def index_constituent(self) -> list[dict]: ...
     def corporate_action(self) -> list[dict]: ...
+    def share_capital(self) -> list[dict]: ...
     def daily_bars(self, security_ids: set[str], start_date: str, end_date: str) -> list[dict]: ...
 
 
@@ -50,6 +51,9 @@ class SnapshotTables:
 
     def corporate_action(self):
         return self._rows("corporate_action")
+
+    def share_capital(self):
+        return self._rows("share_capital")
 
 
 def records(rows):
@@ -88,6 +92,8 @@ class ParquetSnapshot(SnapshotTables):
         return self.manifest["latest_trade_date"]
 
     def _rows(self, name):
+        if name == "share_capital" and not self.manifest["tables"].get(name):
+            return []
         path = self.manifest["tables"][name]["path"]
         return records(self.pq.read_table(self.root / path).to_pylist())
 

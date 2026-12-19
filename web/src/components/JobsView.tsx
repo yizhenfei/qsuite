@@ -2,6 +2,9 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { api } from '../api/client';
 import type { Job, JobSortField, JobSortOrder, ServiceStatus, JobStatus, StudyRecord } from '../api/types';
+import GruRunDrawer from './GruRunDrawer';
+import NewGruRunModal from './NewGruRunModal';
+import { runStates, runTab } from './gru';
 import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
@@ -10,6 +13,7 @@ import {
 } from './ui';
 import type { Notify } from './ui';
 
+const kinds = { all: '全部', llm: 'LLM 公式', gru: 'GRU 神经' };
 const pageSize = 50;
 const filters = ['running', 'queued', 'ended'] as const;
 type Filter = typeof filters[number];
@@ -23,7 +27,7 @@ const columnSpecs = {
   status: { label: '状态', numeric: false, visible: true },
   average: { label: '单因子成本', title: '任务累计花费 ÷ 有效因子总数（美元按当前汇率折算人民币，点击排序）', numeric: true, visible: true, sort: 'unit_cost' as JobSortField },
   fitness: { label: 'Fitness成本', title: '任务累计花费 ÷ 有效因子 Fitness 总和（美元按当前汇率折算人民币，点击排序）', numeric: true, visible: true, sort: 'fitness_cost' as JobSortField },
-  rounds: { label: '轮次', numeric: true, visible: true },
+  rounds: { label: '轮次 / 进度', numeric: true, visible: true },
   marginal: { label: '边际成本', title: '滑动窗口内单个有效因子的边际成本 / 上限（美元折算人民币）', numeric: true, visible: true },
   generated: { label: '总生成', numeric: true, visible: true },
   accepted: { label: '有效因子', numeric: true, visible: true },
@@ -234,6 +238,9 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   refreshStatus: () => void;
 }) {
   const filter = tab;
+  const [kind, setKind] = useState<keyof typeof kinds>('all');
+  const [creatingGru, setCreatingGru] = useState(false);
+  const [gruId, setGruId] = useState<number>();
   const [sort, setSort] = useState<JobSortField>('id');
   const [order, setOrder] = useState<JobSortOrder>('desc');
   const [page, setPage] = useState(0);
@@ -256,11 +263,21 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   const usdToCny = status?.usd_to_cny ?? DEFAULT_USD_TO_CNY;
 
   useEffect(() => { setPage(0); }, [tab]);
+  const runs = useQuery(useCallback((signal: AbortSignal) => api.studyGruRuns(study.id, signal), [study.id]),
+    { refresh: revision, interval: 3000, enabled: kind !== 'llm' });
+  const gru = kind === 'llm' ? [] : runs.data ?? [];
+  const matching = gru.filter(run => runTab(run) === filter);
+  const offset = page * pageSize;
+  const gruPage = matching.slice(offset, offset + pageSize);
+  const llmOffset = Math.max(0, offset - matching.length);
   const readJobs = useCallback((signal: AbortSignal) =>
-    api.jobs(filter, pageSize + 1, page * pageSize, signal, sort, order, study.id), [filter, page, sort, order, study.id]);
-  const jobs = useQuery(readJobs, { refresh: revision, interval: 3000 });
-  const items = jobs.data?.slice(0, pageSize) ?? [];
-  const visible = columns.filter((column) => column.visible);
+    api.jobs(filter, pageSize + 1, llmOffset, signal, sort, order, study.id), [filter, llmOffset, sort, order, study.id]);
+  const jobs = useQuery(readJobs, { refresh: revision, interval: 3000, enabled: kind !== 'gru' });
+  const llm = kind === 'gru' ? [] : jobs.data ?? [];
+  const items = llm.slice(0, pageSize - gruPage.length);
+  const compact = kind === 'gru' || gruPage.length > 0;
+  const visible = compact ? defaults.filter(c => ['status', 'rounds', 'accepted'].includes(c.key))
+    : columns.filter((column) => column.visible);
   const counts = jobCounts;
 
   function changeColumns(next: Column[]) {
@@ -321,14 +338,19 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   }
 
   function count(item: Filter) {
-    if (!counts) return null;
-    if (item === 'ended') return counts.completed + counts.cancelled + counts.failed;
-    return counts[item];
+    const total = gru.filter(run => runTab(run) === item).length;
+    if (kind === 'gru') return total;
+    return total + (item === 'ended' ? counts.completed + counts.cancelled + counts.failed : counts[item]);
   }
 
   return (
     <section className="view" aria-label="挖掘任务">
       <div className="toolbar">
+        <div className="filter-list" role="group" aria-label="任务类型">
+          {(Object.keys(kinds) as (keyof typeof kinds)[]).map(key =>
+            <button key={key} className={kind === key ? 'filter selected' : 'filter'} aria-pressed={kind === key}
+              onClick={() => { setKind(key); setPage(0); }}>{kinds[key]}</button>)}
+        </div>
         <div className="filter-list" role="group" aria-label="任务状态">
           {filters.map((item) => (
             <button type="button" className={`filter ${filter === item ? 'selected' : ''}`}
@@ -342,13 +364,15 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
           {pending > 0 && <button type="button" className="text-button amber icon-label" onClick={openMaintenance}>
             <span className="dot" aria-hidden="true" /><span><span className="mono">{pending}</span> 条报价变动待确认</span>
           </button>}
-          <Columns columns={columns} onChange={changeColumns} />
-          {canCreate ? <button type="button" className="button primary" onClick={() => setCreating(true)}>新建任务</button>
+          {!compact && <Columns columns={columns} onChange={changeColumns} />}
+          {canCreate && <button className="button" onClick={() => setCreatingGru(true)}>新建 GRU 挖掘</button>}
+          {canCreate ? <button type="button" className="button primary" onClick={() => setCreating(true)}>新建 LLM 任务</button>
             : <span className="muted">该阶段已定版</span>}
         </div>
       </div>
       <ErrorText message={actionError} />
-      <ErrorText message={jobs.error && `任务列表 · ${jobs.error}`} retry={jobs.retry} />
+      {kind !== 'gru' && <ErrorText message={jobs.error} retry={jobs.retry} />}
+      {kind !== 'llm' && <ErrorText message={runs.error} retry={runs.retry} />}
       <div className="surface table-scroll">
         <table className="data-table jobs-table" aria-label="任务列表">
           <thead><tr>
@@ -376,14 +400,27 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
             <th scope="col" className="row-action numeric">操作</th>
           </tr></thead>
           <tbody>
-            {!items.length && <tr><td colSpan={visible.length + 2}><Empty>
-              {jobs.loading ? '正在加载任务…' : jobs.error ? '任务列表暂不可用' : '暂无任务'}
+            {gruPage.map(run => <tr key={'gru-' + run.id} className="clickable-row" onClick={() => setGruId(run.id)}>
+              <td className="job-name">
+                <button className="job-title"><span className="factor-kind cyan mono">GRU</span>神经网络任务 #{run.id}</button>
+                <time className="mono muted" dateTime={run.started_at}>{dateLabel(run.started_at)}</time>
+              </td>
+              {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric mono' : undefined}>
+                {key === 'status' ? runStates[run.status] : key === 'rounds' ? run.trials_completed + ' / ' + run.trials_total
+                  : <span className="green">{run.total_accepted}</span>}
+              </td>)}
+              <td className="row-action numeric"><button className="text-button muted">详情</button></td>
+            </tr>)}
+            {!gruPage.length && !items.length && <tr><td colSpan={visible.length + 2}><Empty>
+              {(kind !== 'gru' && jobs.loading) || (kind !== 'llm' && runs.loading) ? '正在加载任务…'
+                : (kind !== 'gru' && jobs.error) || (kind !== 'llm' && runs.error) ? '任务列表暂不可用' : '暂无任务'}
             </Empty></td></tr>}
             {items.map((job) => (
               <tr key={job.id} className="clickable-row" onClick={() => setSelected(job)}>
                 <td className="job-name">
                   <button type="button" className="job-title" aria-label={`查看任务 #${job.id} ${job.title}`}
                     onClick={(event) => { event.stopPropagation(); setSelected(job); }}>
+                    <span className="factor-kind blue mono">LLM</span>
                     <span className="mono muted">#{job.id}</span>
                     <span className="job-title-text">{job.title}</span>
                     <ReasoningBadge effort={job.reasoning_effort} />
@@ -423,10 +460,20 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
           </tbody>
         </table>
       </div>
-      <Pagination page={page} hasNext={(jobs.data?.length ?? 0) > pageSize} onChange={setPage} />
+      <Pagination page={page} hasNext={matching.length > offset + pageSize || llm.length > items.length} onChange={setPage} />
+      {gruId !== undefined && <GruRunDrawer id={gruId} studyId={study.id} canEdit={canCreate} notify={notify}
+        onClose={() => setGruId(undefined)} onChanged={refresh} />}
+      {canCreate && creatingGru && <NewGruRunModal study={study} onClose={() => setCreatingGru(false)} onCreated={run => {
+        setCreatingGru(false);
+        setKind('gru');
+        selectFilter(runTab(run));
+        setGruId(run.id);
+        refresh();
+      }} />}
       {selected && <JobDrawer key={selected.id} initialJob={selected} usdToCny={usdToCny} notify={notify} onChanged={refresh} onClose={() => setSelected(undefined)} />}
       {canCreate && creating && <NewJobModal study={study} usdToCny={usdToCny} onClose={() => setCreating(false)} onCreated={(job) => {
         setCreating(false);
+        setKind('llm');
         const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;
         selectFilter(slotsFull ? 'queued' : 'running');
         refresh();

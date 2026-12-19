@@ -389,14 +389,15 @@ impl JobManager {
                 || Ok(true),
             )?;
         }
-        let blobs = cached.bytes;
+        let mut blobs = cached.bytes;
         let benchmark = Some(parse(&study.benchmark)?);
+        let plugin_len = blobs.len();
+        let mounted_factors = self.mounted_factors(task, &mut blobs)?;
         Ok(RunBacktestRequest {
             plugin_sha256: cached.plugin_sha256,
             plugin_blob: BlobRef {
                 offset: 0,
-                len: blobs
-                    .len()
+                len: plugin_len
                     .try_into()
                     .map_err(|_| JobsError::Invalid("plugin too large".into()))?,
             },
@@ -423,11 +424,15 @@ impl JobManager {
             stamp_duty: setting(&request.stamp_duty, "historical").into(),
             dividend_tax: setting(&request.dividend_tax, "statutory").into(),
             params: request.params.clone(),
-            mounted_factors: self.mounted_factors(task)?,
+            mounted_factors,
         })
     }
 
-    fn mounted_factors(&self, task: &BacktestTaskRecord) -> Result<Vec<WireBacktestFactor>> {
+    fn mounted_factors(
+        &self,
+        task: &BacktestTaskRecord,
+        blobs: &mut Vec<u8>,
+    ) -> Result<Vec<WireBacktestFactor>> {
         let store = self.factor_store();
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for b in &task.request.factor_bindings {
@@ -442,6 +447,17 @@ impl JobManager {
                     FactorKind::Expr => WireBacktestFactorSource::Expr {
                         expr_toml: detail.factor.expr_toml,
                     },
+                    FactorKind::Gru => {
+                        let spec = detail.gru_spec.ok_or_else(|| {
+                            JobsError::Invalid("missing GRU specification".into())
+                        })?;
+                        qsuite_research::gru::archived_source(
+                            spec,
+                            detail.factor.expr_hash,
+                            &self.layout().blobs_dir(),
+                            blobs,
+                        )?
+                    }
                     FactorKind::Lgbm => {
                         let spec = detail.lgbm_spec.ok_or_else(|| {
                             JobsError::Invalid("missing LightGBM specification".into())

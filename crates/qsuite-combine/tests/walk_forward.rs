@@ -357,3 +357,192 @@ fn progress_matches_archives_and_cancels_at_fold_boundaries() {
         assert_eq!(count, at);
     }
 }
+
+#[test]
+fn archived_replay_with_inference_warmup_matches_training_eval_for_rolling_and_sma_factors() {
+    use qsuite_combine::{predict_on_view, signal_matrix};
+    use qsuite_core::{
+        Board, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus, SecurityIndustry,
+        SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
+    };
+    use qsuite_eval::{EvalConfig, NeutralizeMode, UniverseSpec};
+    use qsuite_factor::{FactorSpec, FieldSet, check_factor};
+    use qsuite_factor_types::combine::{CombineConfig, CombineInputFactor, TrainParams};
+    use qsuite_store::DataStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let first = TradeDate::from_ymd(1990, 12, 19)
+        .unwrap()
+        .days_since_epoch();
+    let dates: Vec<_> = (0..360)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+        .collect();
+    let index = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "CSI300", dates[0], None).unwrap()];
+    let index_bars: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(row, &date)| {
+            let p = Decimal::from(3500 + (row as i32 * 13 % 271) - 120);
+            IndexDailyBar::new(index, date, p, p, p, p, p, 10_000, p).unwrap()
+        })
+        .collect();
+    let mut bars = BTreeMap::<_, Vec<_>>::new();
+    let mut members = Vec::new();
+    let mut industries = Vec::new();
+    for col in 0..32_u32 {
+        let id = format!("600{col:03}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        industries.push(SecurityIndustry {
+            security_id: id,
+            sector: format!("SEC{}", col % 4),
+            industry: format!("IND{}", col % 8),
+            subindustry: format!("SUB{}", col % 8),
+            in_date: dates[0],
+            out_date: None,
+        });
+        let mut level = 2_000_i64 + i64::from(col) * 137;
+        for (row, &date) in dates.iter().enumerate() {
+            let drift = ((row as i64 * 37 + i64::from(col) * 53) % 19) - 9;
+            level = (level + drift * 3).max(500);
+            let open = Decimal::new(level, 2);
+            let close = Decimal::new(level + ((row as i64 + i64::from(col)) % 7 - 3) * 2, 2);
+            let high = open.max(close) + Decimal::new(5, 2);
+            let low = (open.min(close) - Decimal::new(4, 2)).max(Decimal::new(100, 2));
+            let volume = 10_000 + i64::from(col) * 500 + (row as i64 * 97 % 4_300);
+            let amount = ((open + close + high + low) * Decimal::from(volume) / Decimal::from(4))
+                .round_dp(2);
+            bars.entry(date.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: date,
+                open,
+                high,
+                low,
+                close,
+                pre_close: open,
+                volume,
+                amount,
+                has_price_limit: true,
+                limit_up: (open * Decimal::new(11, 1)).round_dp(2),
+                limit_down: (open * Decimal::new(9, 1)).round_dp(2),
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&securities).unwrap();
+    store.publish_security_industry(&industries).unwrap();
+    store.publish_index_tables(&index_bars, &members).unwrap();
+    store.publish_market_tables(&[], &bars, true).unwrap();
+
+    let ma_spec =
+        FactorSpec::parse_toml(include_str!("../../../factors/ma20_60_momentum.toml")).unwrap();
+    let wq_spec =
+        FactorSpec::parse_toml(include_str!("../../../factors/wq101/wq101_alpha005.toml")).unwrap();
+    let sma_spec = FactorSpec::parse_toml(include_str!(
+        "../../../factors/alpha191/alpha191_alpha067.toml"
+    ))
+    .unwrap();
+
+    let mut eval = EvalConfig::new(dates[190]);
+    eval.end = Some(dates[359]);
+    eval.universe = UniverseSpec::Index(index);
+    eval.benchmark = Some(index);
+    eval.neutralize = Some(NeutralizeMode::Sector);
+    eval.min_list_days = 0;
+
+    let combine = CombineConfig {
+        train_window: 40,
+        valid_window: 10,
+        retrain_every: 80,
+        lgbm: TrainParams {
+            num_boost_round: 9,
+            num_threads: 2,
+            seed: 11,
+            min_data_in_leaf: 3,
+            ..TrainParams::default()
+        },
+        ..CombineConfig::default()
+    };
+
+    for pair in [
+        [
+            CombineInputFactor {
+                id: Some(1),
+                name: "ma".into(),
+                spec: ma_spec,
+            },
+            CombineInputFactor {
+                id: Some(2),
+                name: "wq".into(),
+                spec: wq_spec.clone(),
+            },
+        ],
+        [
+            CombineInputFactor {
+                id: Some(3),
+                name: "sma".into(),
+                spec: sma_spec,
+            },
+            CombineInputFactor {
+                id: Some(2),
+                name: "wq".into(),
+                spec: wq_spec,
+            },
+        ],
+    ] {
+        let training = run_combine(
+            &mut qsuite_data_engine::DataEngine::new(store.clone()),
+            &pair,
+            &eval,
+            &combine,
+        )
+        .unwrap();
+
+        let checked: Vec<_> = pair
+            .iter()
+            .map(|input| check_factor(&input.spec).unwrap())
+            .collect();
+        let inference_warmup = checked.iter().map(|c| c.warmup_days).max().unwrap();
+        assert!(training.eval.config.warmup_days > inference_warmup);
+
+        let mut replay_engine = qsuite_data_engine::DataEngine::new(store.clone());
+        let (replay_ctx, _) = EvalContext::load_with_timing(
+            &mut replay_engine,
+            &eval,
+            inference_warmup,
+            FieldSet::from_batch(&checked),
+        )
+        .unwrap();
+        let signals = predict_on_view(
+            replay_ctx.0,
+            combine.preprocess,
+            &checked,
+            &training.fold_models,
+            None,
+        )
+        .unwrap();
+        let values = signal_matrix(&replay_ctx, signals);
+        let replay = replay_ctx
+            .evaluate_signal_matrix(&values, &training.combo_hash, inference_warmup, &eval)
+            .unwrap();
+
+        assert_eq!(replay.expr_hash, training.eval.expr_hash);
+        assert_eq!(replay.eval_config_hash, training.eval.eval_config_hash);
+        assert_eq!(replay.daily.len(), training.eval.daily.len());
+        for (a, b) in training.eval.daily.iter().zip(&replay.daily) {
+            assert_eq!(a.long_count, b.long_count, "date={}", a.date);
+        }
+        let mut expected_val = serde_json::to_value(&training.eval).unwrap();
+        let mut replay_val = serde_json::to_value(&replay).unwrap();
+        expected_val["config"]["warmup_days"] = serde_json::json!(inference_warmup);
+        assert_eq!(replay_val, expected_val);
+        let _ = &mut replay_val;
+    }
+}

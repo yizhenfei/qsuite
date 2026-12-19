@@ -1,5 +1,6 @@
 mod backtests;
 mod control;
+mod gru;
 mod research;
 mod strategies;
 mod universes;
@@ -91,6 +92,15 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
             get(get_factor_set)
                 .put(update_factor_set)
                 .delete(delete_factor_set),
+        )
+        .route(
+            "/studies/{target}/gru-runs",
+            get(gru::list).post(gru::start),
+        )
+        .route("/studies/{target}/gru-runs/{run_id}", get(gru::detail))
+        .route(
+            "/studies/{target}/gru-runs/{run_id}/cancel",
+            post(gru::cancel),
         )
         .route(
             "/studies/{target}/combine-runs",
@@ -1270,6 +1280,7 @@ fn file_size(path: &FsPath, missing: Option<u64>) -> Option<u64> {
 
 #[derive(Serialize)]
 pub struct WorkerView {
+    pub gru_backend: qsuite_factor_types::gru::GruBackendCapability,
     pub session_id: String,
     pub state_version: u64,
     pub worker_id: u64,
@@ -1313,6 +1324,7 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
         active_jobs.sort_unstable();
         Self {
             worker_id: node.worker_id,
+            gru_backend: hello.capabilities.gru_backend,
             session_id: hello.session_id.clone(),
             state_version: node.state_version,
             name: hello.name,
@@ -1909,17 +1921,35 @@ async fn list_factor_sets(
     .await?;
     Ok(Json(result))
 }
+struct CancelOnDrop {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 async fn preview_factor_set(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     ApiJson(input): ApiJson<FactorSetFilterSpec>,
 ) -> Result<Json<FactorSetPreview>, ApiError> {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut guard = CancelOnDrop {
+        flag: stop.clone(),
+        armed: true,
+    };
     let result = blocking(move || {
         let store = factor_store(&manager);
-        store.preview_study_factor_set(Some(&target), &input)
+        store.preview_study_factor_set_cancellable(Some(&target), &input, Some(&stop))
     })
-    .await?;
-    Ok(Json(result))
+    .await;
+    guard.armed = false;
+    Ok(Json(result?))
 }
 async fn create_factor_set(
     State(manager): State<JobManager>,

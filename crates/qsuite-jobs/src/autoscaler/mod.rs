@@ -771,6 +771,7 @@ struct Plan {
     min_memory_mb: u64,
 }
 
+const CONCENTRATE_HORIZON_SECS: u64 = 15;
 impl State {
     fn plan(
         &mut self,
@@ -957,9 +958,6 @@ impl State {
             let extra = !keep;
             if extra {
                 candidates.push(id.clone());
-                if let Some(w) = node.worker {
-                    surplus.insert(w.worker_id);
-                }
             }
             if self.policy.idle_expired(
                 id,
@@ -968,6 +966,17 @@ impl State {
                 settings.idle_shutdown_secs,
             ) {
                 self.draining_ids.insert(id.clone());
+            }
+        }
+        let horizon = settings.target_backlog_secs.min(CONCENTRATE_HORIZON_SECS);
+        let retained_dispatch = if horizon == settings.target_backlog_secs {
+            retained.clone()
+        } else {
+            solver::retained(&demand, &pool, &groups, horizon)
+        };
+        for (node, &keep) in available.iter().zip(&retained_dispatch) {
+            if !keep && let Some(w) = node.worker {
+                surplus.insert(w.worker_id);
             }
         }
         cluster.concentrate(surplus);
@@ -1318,4 +1327,54 @@ fn live_worker_overlay_tracks_batches_and_disconnects() {
     inst.overlay_worker(&[]);
     assert!(!inst.worker_connected);
     assert_eq!(inst.active_batches, 0);
+}
+
+#[cfg(test)]
+pub(crate) fn plan_four_workers(cfg: &JobsConfig, cluster: &WorkerCluster) -> AutoscalerSnapshot {
+    let release_all = false;
+    let snapshot = AutoscalerSnapshot {
+        state_version: Utc::now().timestamp_micros(),
+        release_pending: release_all,
+        configured: true,
+        settings: AutoscalerRuntimeSettings {
+            target_backlog_secs: 300,
+            max_instances: 4,
+            ..Default::default()
+        },
+        defaults: Default::default(),
+        provider: None,
+        desired_instances: 0,
+        demand_cores: 0,
+        decision: Default::default(),
+        release_summary: None,
+        instances: vec![],
+        last_action: None,
+        last_error: None,
+    };
+
+    let mut state = State {
+        snapshot,
+        release_all,
+        reconnect_until: None,
+        managed_workers: vec![],
+        draining_ids: Default::default(),
+        first_seen: Default::default(),
+        seen_connected: Default::default(),
+        unconnected_since: Default::default(),
+        policy: Default::default(),
+        pending: Default::default(),
+        backoff: Default::default(),
+    };
+    let instances = (2..=5)
+        .map(|id| CloudInstance {
+            instance_id: format!("i-{id}"),
+            private_ip: Some("127.0.0.1".into()),
+            host_name: id.to_string(),
+            instance_name: id.to_string(),
+            status: "Running".into(),
+            ..Default::default()
+        })
+        .collect();
+    state.plan(cfg, cluster, &[], instances);
+    state.snapshot
 }

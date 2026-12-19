@@ -137,6 +137,7 @@ pub fn load_filtered_with_timing(
     let base = math::load_base(store, &metadata, &dates, &securities, &mut timing)?;
     let n = securities.len();
     let mut panel = MarketPanel {
+        calendar_offset: load,
         dates,
         securities,
         eval_start_idx: start - load,

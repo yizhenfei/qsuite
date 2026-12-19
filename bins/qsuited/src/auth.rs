@@ -256,12 +256,19 @@ pub(crate) fn authorize(
             | [
                 "studies",
                 _,
-                "seed" | "factor-evals" | "factor-sets" | "combine-runs" | "backtest-tasks",
+                "seed" | "factor-evals" | "factor-sets" | "combine-runs" | "gru-runs"
+                | "backtest-tasks",
             ]
             | ["studies", _, "seed-runs", _, "cancel" | "retry"]
             | ["studies", _, "factor-sets", "preview"]
             | ["studies", _, "factor-sets", _, "accept"]
-            | ["studies", _, "combine-runs" | "backtest-tasks", _, "cancel"]
+            | [
+                "studies",
+                _,
+                "combine-runs" | "gru-runs" | "backtest-tasks",
+                _,
+                "cancel",
+            ]
             | ["strategies", _, "compile"],
         )
         | (
@@ -628,6 +635,8 @@ mod tests {
             (Method::POST, "/studies/t/factor-sets/preview"),
             (Method::PUT, "/studies/t/factor-sets/f"),
             (Method::POST, "/studies/t/factor-sets/f/accept"),
+            (Method::POST, "/studies/t/gru-runs"),
+            (Method::POST, "/studies/t/gru-runs/r/cancel"),
             (Method::POST, "/studies/t/combine-runs"),
             (Method::POST, "/studies/t/combine-runs/r/cancel"),
             (Method::POST, "/strategies"),
@@ -652,6 +661,13 @@ mod tests {
             authorize(Research, &Method::POST, "/api/studies/t/advance/"),
             Err("study advance requires admin role (perform in Web console)")
         );
+        for path in [
+            "/api/settings/site",
+            "/api/settings/mining",
+            "/api/autoscaler/settings",
+        ] {
+            assert!(authorize(Research, &Method::PUT, path).is_err());
+        }
         for path in [
             "/",
             "/api",

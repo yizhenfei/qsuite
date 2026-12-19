@@ -139,6 +139,9 @@ export function Cluster({ id, open }: { id?: string; open: (id?: string) => void
     return {
       角色: roles[kind(n)],
       状态: states[n.state.toLowerCase()] ?? '—',
+      'GRU 算力': n.gru_backend ? (
+        <span className="factor-kind cyan mono">{{ cpu: 'CPU', metal: 'Metal', cuda: 'CUDA' }[n.gru_backend]}</span>
+      ) : '—',
       有效线程: n.effective_threads,
       利用率: percent(n.utilization),
       在途任务: <TaskLinks ids={n.active_jobs} />,
@@ -204,6 +207,7 @@ export function Cluster({ id, open }: { id?: string; open: (id?: string) => void
           '节点',
           '角色',
           '状态',
+          'GRU 算力',
           '有效线程',
           '利用率',
           '在途任务',

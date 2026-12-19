@@ -40,6 +40,7 @@ struct FactorDetailParts<E> {
     children: Vec<RelatedFactorSummary>,
     evals: Vec<E>,
     segment_evals: Vec<FactorSegmentEval>,
+    gru_spec: Option<FactorGruSpec>,
     lgbm_spec: Option<LgbmFactorSpec>,
 }
 
@@ -61,6 +62,12 @@ impl FactorStore {
         self.require_database(target)?;
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study_id))?;
+            if study.status != StudyStatus::Active {
+                return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                    "study {} is {} and read-only",
+                    study.name, study.status
+                )));
+            }
             let start = report.config.start_date.to_string();
             let end = report.config.end_date.to_string();
             let seq = segment_seq.unwrap_or_else(|| {
@@ -93,6 +100,18 @@ impl FactorStore {
                                 &lgbm::load_spec(tx, study.id, id)?.train_end_date,
                             )?;
                             StudyFactorOrigin::Combined
+                        }
+                        FactorKind::Gru => {
+                            check_end(
+                                &study,
+                                study.current_segment_seq,
+                                &gru::load_spec(tx, id)?.train_end_date,
+                            )?;
+                            if source == "gru" {
+                                StudyFactorOrigin::Mined
+                            } else {
+                                StudyFactorOrigin::Manual
+                            }
                         }
                         FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
                         FactorKind::Expr => StudyFactorOrigin::Manual,
@@ -243,6 +262,7 @@ impl FactorStore {
             evals: parts.evals,
             segment_evals: parts.segment_evals,
             lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
         })
     }
 
@@ -269,6 +289,7 @@ impl FactorStore {
             evals: parts.evals,
             segment_evals: parts.segment_evals,
             lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
         })
     }
 
@@ -305,7 +326,11 @@ impl FactorStore {
         let lgbm_spec = (factor.kind == FactorKind::Lgbm)
             .then(|| lgbm::load_spec(&tx, study.id, id))
             .transpose()?;
+        let gru_spec = (factor.kind == FactorKind::Gru)
+            .then(|| gru::load_spec(&tx, id))
+            .transpose()?;
         Ok(FactorDetailParts {
+            gru_spec,
             curation: curation::lookup(&tx, id)?,
             factor,
             lgbm_spec,
@@ -421,7 +446,26 @@ pub(super) fn archive_eval(
     report: &FactorEvalReport,
 ) -> Result<i64> {
     let id = factor.id;
-    if factor.expr_hash != report.expr_hash {
+    let eval_id = archive_seed_eval(tx, study, seq, id, &factor.expr_hash, report)?;
+    if factor.status == FactorStatus::Draft && study.is_phase_active(production_phase(factor.kind))
+    {
+        tx.execute(
+            "UPDATE study_factors SET status='evaluated',updated_at=?
+             WHERE study_id=? AND factor_id=?",
+            params![now(), study.id, id],
+        )?;
+    }
+    Ok(eval_id)
+}
+pub(super) fn archive_seed_eval(
+    tx: &Connection,
+    study: &StudyRecord,
+    seq: i32,
+    id: i64,
+    expr_hash: &str,
+    report: &FactorEvalReport,
+) -> Result<i64> {
+    if expr_hash != report.expr_hash {
         return Err(FactorStoreError::Storage(format!(
             "evaluation expression hash differs from factor #{id}"
         )));
@@ -493,14 +537,6 @@ pub(super) fn archive_eval(
              SET eval_id=excluded.eval_id",
         params![study.id, id, seq, eval_id],
     )?;
-    if factor.status == FactorStatus::Draft && study.is_phase_active(production_phase(factor.kind))
-    {
-        tx.execute(
-            "UPDATE study_factors SET status='evaluated',updated_at=?
-             WHERE study_id=? AND factor_id=?",
-            params![timestamp, study.id, id],
-        )?;
-    }
     Ok(eval_id)
 }
 

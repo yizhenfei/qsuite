@@ -374,13 +374,16 @@ async fn running_control_plane_wakes_on_remote_hello() {
     cluster.finish().await;
 }
 async fn mock_worker(cluster: &Cluster) -> WebSocket<TcpStream> {
+    named_mock_worker(cluster, "spot").await
+}
+async fn named_mock_worker(cluster: &Cluster, name: &str) -> WebSocket<TcpStream> {
     let mut spot = cluster.connect(QSUITE_BUILD_ID, "secret").await.unwrap();
     let hello = WorkerHello {
-        worker_id: "spot".into(),
-        session_id: "test-session".into(),
+        worker_id: name.into(),
+        session_id: format!("test-session-{name}"),
         memory_limit_mb: 768,
         capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
-        name: "spot".into(),
+        name: name.into(),
         kind: WorkerKind::Remote,
         build_id: QSUITE_BUILD_ID.into(),
         protocol_version: PROTOCOL_VERSION,
@@ -1091,14 +1094,6 @@ async fn seed_batches_are_independent_of_thread_capacity() {
             self.forecast.push(units);
         }
 
-        fn parallel_threads(&self) -> usize {
-            match self.sizes.len() {
-                0 => self.kernel.parallel_threads(),
-                1 => 24,
-                _ => 160,
-            }
-        }
-
         fn execute_request(
             &mut self,
             req: ComputeRequest,
@@ -1132,8 +1127,8 @@ async fn seed_batches_are_independent_of_thread_capacity() {
     store
         .execute_study_seed_run_with_backend(run.id, &mut backend, None)
         .unwrap();
-    assert_eq!(backend.sizes, [128, 128, 69]);
-    assert_eq!(backend.forecast, [325, 197, 69, 0]);
+    assert_eq!(backend.sizes, [256, 69]);
+    assert!(backend.forecast.is_empty());
 }
 
 #[tokio::test]
@@ -1175,7 +1170,7 @@ async fn cached_sync_requests_only_missing_outputs() {
         batches: Vec::new(),
         finalized: false,
     };
-    assert_eq!(backend.inner.parallel_threads(), 4);
+
     let mut eval = EvalConfig::new("2024-01-05".parse().unwrap());
     eval.universe = UniverseSpec::AllStock;
     eval.neutralize = Some(NeutralizeMode::None);
@@ -1235,7 +1230,7 @@ async fn cached_sync_requests_only_missing_outputs() {
     assert_eq!(done.evaluated_count, 4);
     assert_eq!(backend.batches.len(), 1);
     let batch = &backend.batches[0];
-    assert_eq!(batch.shared_exprs.len(), 4);
+    assert_eq!(batch.items.len(), 4);
     assert_eq!(batch.warmup_days, 5);
     assert_eq!(
         batch
@@ -1487,6 +1482,266 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     wait(|| factor().segment_evals.len() == 2 && m.scheduler_demand().scalable_core_secs() <= 0.)
         .await;
     check_cache(m, ["training", "holdout"]);
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() {
+    use qsuite_factor_store::*;
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = m.factor_store();
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "combo_restart",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            set_default: false,
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-11".into(),
+                    end_date: Some("2024-01-17".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2024-01-18".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorMining,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+        })
+        .unwrap();
+    for expr in ["close", "ts_ret(close, 2)"] {
+        store
+            .create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    name: None,
+                    description: None,
+                    expr_toml: &format!("[steps]\noutput = '{expr}'"),
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+    }
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+            [study.id],
+        )
+        .unwrap();
+
+    let mut worker = cluster.remote("training", 2).await;
+    wait(|| m.cluster_status().workers.len() == 1).await;
+
+    let mut model_ids = Vec::new();
+    for (name, rounds) in [("lgbm_a", 4), ("lgbm_b", 5)] {
+        let mut input = CreateStudyCombineRunInput {
+            target_name: Some(name.into()),
+            ..Default::default()
+        };
+        input.combine_config.train_window = 4;
+        input.combine_config.valid_window = 0;
+        input.combine_config.label_horizon = 1;
+        input.combine_config.retrain_every = 2;
+        input.combine_config.lgbm.num_boost_round = rounds;
+        input.combine_config.lgbm.min_data_in_leaf = 2;
+        let run = m
+            .start_study_combine(study.name.clone(), input, true)
+            .await
+            .unwrap();
+        assert_eq!(run.status, StudyCombineRunStatus::Completed);
+        let fid = run.result_factor_id.unwrap().to_string();
+        store
+            .update_factor_status_in_study(
+                study.id,
+                UpdateStatusInput {
+                    target: &fid,
+                    new_status: FactorStatus::Accepted,
+                    status_note: None,
+                    name: None,
+                    description: None,
+                },
+            )
+            .unwrap();
+        model_ids.push(fid);
+    }
+
+    worker.kill().await.unwrap();
+    wait(|| m.cluster_status().workers.is_empty()).await;
+    assert_eq!(m.advance_study(&study.name).unwrap().current_segment_seq, 2);
+    wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
+    for fid in &model_ids {
+        assert_eq!(
+            store
+                .get_factor_detail_in_study(Some(study.id), fid)
+                .unwrap()
+                .segment_evals
+                .len(),
+            1
+        );
+    }
+
+    cluster.finish().await;
+
+    let restarted = Cluster::start(&server, 0).await;
+    let rm = &restarted.manager;
+    let rstore = rm.factor_store();
+    wait(|| rm.scheduler_demand().scalable_core_secs() > 0.).await;
+
+    let mut holdout_worker = restarted.remote("holdout_recovered", 2).await;
+    wait(|| {
+        model_ids.iter().all(|fid| {
+            rstore
+                .get_factor_detail_in_study(Some(study.id), fid)
+                .unwrap()
+                .segment_evals
+                .len()
+                == 2
+        }) && rm.scheduler_demand().scalable_core_secs() <= 0.
+    })
+    .await;
+    holdout_worker.kill().await.unwrap();
+    restarted.finish().await;
+}
+
+#[tokio::test]
+async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = FactorStore::open_cli_default(m.layout().db_path());
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    add_expressions(&store, 325);
+    seed_study(&store, "stream");
+    let mut workers = [
+        named_mock_worker(&cluster, "first").await,
+        named_mock_worker(&cluster, "second").await,
+    ];
+    wait(|| m.cluster_status().workers.len() == 2).await;
+    let run = m
+        .start_study_seed(
+            "stream".into(),
+            StudySeedOptions {
+                auto_curate: false,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let kernel = seed_kernel(&server);
+    let mut head = None;
+    let mut held = None;
+    let mut saw_refill = false;
+    let [first, second] = &mut workers;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let (idx, msg) = tokio::select! {
+                m=first.recv()=>(0,m.unwrap()),
+                m=second.recv()=>(1,m.unwrap()),
+            };
+            let socket = if idx == 0 { &mut *first } else { &mut *second };
+            match msg {
+                WsMessage::Ping(data) => socket.send(WsMessage::Pong(data)).await.unwrap(),
+                WsMessage::Binary(bytes) => {
+                    let MasterToWorker::Request {
+                        req_id, payload, ..
+                    } = MasterToWorker::decode(&bytes).unwrap()
+                    else {
+                        continue;
+                    };
+                    if let ComputeRequest::EvalSeeds(b) = &payload {
+                        if b.items[0].factor_id == 1 {
+                            head = Some(idx);
+                        } else if held.is_none() && head != Some(idx) {
+                            held = Some((idx, req_id, payload));
+                            continue;
+                        } else if head == Some(idx) {
+                            saw_refill = true;
+                        }
+                    }
+                    let result = kernel.execute(payload, &AtomicBool::new(false)).unwrap();
+                    socket
+                        .send(WsMessage::Binary(
+                            WorkerToMaster::Response {
+                                req_id,
+                                result: Ok(result),
+                                telemetry: Default::default(),
+                                stats: Default::default(),
+                            }
+                            .encode()
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    if saw_refill && held.is_some() {
+                        break;
+                    }
+                }
+                _ => panic!(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (idx, req_id, payload) = held.unwrap();
+    assert_ne!(Some(idx), head);
+    wait(|| {
+        let rows: usize = db
+            .query_row(
+                "SELECT count(*) FROM study_seed_run_items WHERE run_id=?",
+                [run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (1..325).contains(&rows)
+    })
+    .await;
+    let result = kernel.execute(payload, &AtomicBool::new(false)).unwrap();
+    workers[idx]
+        .send(WsMessage::Binary(
+            WorkerToMaster::Response {
+                req_id,
+                result: Ok(result),
+                telemetry: Default::default(),
+                stats: Default::default(),
+            }
+            .encode()
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    drop(workers);
+    let _finisher = cluster.remote("finisher", 2).await;
+    wait(|| store.get_study_seed_run(run.id).unwrap().status == StudySeedRunStatus::Completed)
+        .await;
+    assert_eq!(
+        store.get_study_seed_run(run.id).unwrap().evaluated_count,
+        325
+    );
     cluster.finish().await;
 }
 

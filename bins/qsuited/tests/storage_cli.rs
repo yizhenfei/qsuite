@@ -387,8 +387,10 @@ fn migrates_populated_legacy_layout_and_wal_without_touching_sources() {
         value::<String>(&db, "SELECT benchmark FROM factor_evals"),
         "000300.SH"
     );
+    let layout = StorageLayout::new(legacy.target.clone(), PathSource::Cli);
+    let sha = value::<String>(&db, "SELECT blob_sha256 FROM factor_fingerprints");
     assert_eq!(
-        value::<Vec<u8>>(&db, "SELECT fingerprint_blob FROM factor_fingerprints"),
+        qsuite_storage::blobs::read_blob(&layout.blobs_dir(), &sha).unwrap(),
         [1, 2, 255]
     );
     assert_eq!(
@@ -846,6 +848,7 @@ fn check_backup_and_gc_run_offline() {
     );
     assert!(output.contains("Database integrity and foreign keys: ok"));
     assert!(output.contains("Model blobs: ok (1 verified)"));
+    assert!(output.contains("Fingerprint blobs: ok (1 verified)"));
     assert!(output.contains("Market snapshot: ok"));
     let db_path = legacy.target.join("db/qsuite.db");
     let db_bytes = fs::metadata(&db_path).unwrap().len();
@@ -1142,16 +1145,172 @@ fn check_reads_wal_foreign_keys_without_writing_database_sidecars() {
     for home in [&live, &interrupted] {
         let mut before = BTreeMap::new();
         collect_files(home, &mut before);
+        before.remove(&home.join("db/qsuite.db-shm"));
+        let missing_tmp = root.path().join("missing-temp-dir");
         fails(
             cli(root.path())
+                .env("TMPDIR", &missing_tmp)
                 .args(["storage", "check", "--config"])
                 .arg(storage_config(root.path(), home))
                 .output()
                 .unwrap(),
             "foreign_key_check",
         );
+        assert!(!missing_tmp.exists());
         let mut after = BTreeMap::new();
         collect_files(home, &mut after);
+        after.remove(&home.join("db/qsuite.db-shm"));
         assert_eq!(before, after);
     }
+}
+
+#[test]
+fn check_succeeds_on_active_wal_database_without_temp_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join("db")).unwrap();
+    let db_path = home.join("db/qsuite.db");
+    let writer = Connection::open(&db_path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE events(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+             INSERT INTO events(payload) VALUES ('initial');",
+        )
+        .unwrap();
+    assert!(home.join("db/qsuite.db-wal").metadata().unwrap().len() > 0);
+    let config = storage_config(root.path(), &home);
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_writer = std::sync::Arc::clone(&stop);
+    let writer_thread = std::thread::spawn(move || {
+        let mut seq = 0_u64;
+        while !stop_writer.load(std::sync::atomic::Ordering::Relaxed) {
+            seq += 1;
+            writer
+                .execute(
+                    "INSERT INTO events(payload) VALUES (?1)",
+                    [format!("row-{seq}")],
+                )
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        writer
+    });
+
+    let output = cli(root.path())
+        .env("TMPDIR", root.path().join("missing-temp-dir"))
+        .args(["storage", "check", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _writer = writer_thread.join().unwrap();
+
+    let stdout = success(output);
+    assert!(
+        stdout.contains("Database integrity and foreign keys: ok"),
+        "{stdout}"
+    );
+    assert!(!root.path().join("missing-temp-dir").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn init_dev_home_clones_blobs_and_rejects_missing_referenced_artifacts() {
+    let legacy = Legacy::new();
+    success(legacy.migrate(&legacy.target, false));
+    let dummy_lgbm = legacy.root.path().join("lib_lightgbm.dylib");
+    fs::write(&dummy_lgbm, b"stub").unwrap();
+    let source_cfg = legacy.root.path().join("prod_source.toml");
+    fs::write(
+        &source_cfg,
+        format!(
+            "[paths]\nhome_dir = {}\n\n[lightgbm]\nlibrary_path = {}\n",
+            json!(legacy.target),
+            json!(dummy_lgbm),
+        ),
+    )
+    .unwrap();
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("scripts/init-dev-home.sh");
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_qsuited")).parent().unwrap();
+
+    for (name, extra) in [("ws_ro", &[][..]), ("ws_rw", &["--writable-market"][..])] {
+        let ws = legacy.root.path().join(name);
+        fs::create_dir_all(&ws).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&ws)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out = Command::new(&script)
+            .arg("--source-config")
+            .arg(&source_cfg)
+            .args(extra)
+            .current_dir(&ws)
+            .env("QSUITE_BIN_DIR", bin_dir)
+            .env_remove("QSUITE_CONFIG")
+            .output()
+            .unwrap();
+        success(out);
+
+        let dev_cfg = ws.join("qsuited.toml");
+        let cfg_text = fs::read_to_string(&dev_cfg).unwrap();
+        assert!(
+            cfg_text.contains("[lightgbm]") && cfg_text.contains("lib_lightgbm.dylib"),
+            "{cfg_text}"
+        );
+        let check_out = success(
+            cli(&ws)
+                .args(["storage", "check", "--config"])
+                .arg(&dev_cfg)
+                .output()
+                .unwrap(),
+        );
+        assert!(
+            check_out.contains("Model blobs: ok (1 verified)"),
+            "{check_out}"
+        );
+        assert!(
+            check_out.contains("Fingerprint blobs: ok (1 verified)"),
+            "{check_out}"
+        );
+        assert!(
+            check_out.contains("Database integrity and foreign keys: ok"),
+            "{check_out}"
+        );
+    }
+
+    fs::remove_dir_all(legacy.target.join("blobs")).unwrap();
+    let broken_ws = legacy.root.path().join("ws_broken");
+    fs::create_dir_all(&broken_ws).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&broken_ws)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let broken_out = Command::new(&script)
+        .arg("--source-config")
+        .arg(&source_cfg)
+        .current_dir(&broken_ws)
+        .env("QSUITE_BIN_DIR", bin_dir)
+        .env_remove("QSUITE_CONFIG")
+        .output()
+        .unwrap();
+    fails(broken_out, "sandbox is missing");
+    assert!(!broken_ws.join("qsuited.toml").exists());
+    assert!(!broken_ws.join(".dev-home").exists());
 }

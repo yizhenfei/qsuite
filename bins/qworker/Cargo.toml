@@ -5,6 +5,10 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+metal = ["qsuite-worker-proto/metal"]
+cuda = ["qsuite-worker-proto/cuda"]
+
 [dependencies]
 qsuite-plugin-loader.workspace = true
 clap.workspace = true

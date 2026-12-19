@@ -2,6 +2,7 @@
 mod backtest;
 mod combine;
 mod curation;
+mod gru;
 use crate::*;
 pub use curation::*;
 use qsuite_data_engine::{DataEngine, DataView, SharedDataEngine};
@@ -212,6 +213,7 @@ impl ComputeKernel {
         let bytes = match &request {
             ComputeRequest::CurateScreen(r) => r.blobs.len().saturating_mul(2),
             ComputeRequest::RunBacktest(r) => r.blobs.len(),
+            ComputeRequest::EvalGru(r) => r.blobs.len().saturating_mul(2),
             _ => 0,
         };
         let held = admission.reserve_private(bytes as u64);
@@ -277,6 +279,8 @@ impl ComputeKernel {
                 ComputeRequest::RunCombine(_)
                     | ComputeRequest::EvalLgbm(_)
                     | ComputeRequest::EvalSingleFactor(_)
+                    | ComputeRequest::RunGruTrain(_)
+                    | ComputeRequest::EvalGru(_)
             );
         let is_curate_inspect = matches!(request, ComputeRequest::CurateInspect(_));
         let result = session.execute_with_progress(request, stop, on_progress);
@@ -431,6 +435,10 @@ impl KernelSession<'_> {
             check_stop(stop)?
         }
         Ok(match request {
+            ComputeRequest::RunGruTrain(req) => {
+                RunGruTrain(Box::new(self.run_gru_train(req, stop)?))
+            }
+            ComputeRequest::EvalGru(req) => EvalGru(Box::new(self.eval_gru(req, stop)?)),
             ComputeRequest::RunCombine(req) => {
                 CombineCompleted(Box::new(self.run_combine(req, stop, on_progress)?))
             }

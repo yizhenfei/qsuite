@@ -176,19 +176,20 @@ impl Config {
 
 #[test]
 fn defaults_and_strict_sections() {
-    let example = Config::parse(include_str!("../../../qworker.toml.example")).unwrap();
+    let parse = |raw: &str| Config::parse_for_host(raw, 10240);
+    let example = parse(include_str!("../../../qworker.toml.example")).unwrap();
     assert_eq!(example.master, "172.16.0.10:7879");
     assert_eq!(example.hello.cas_disk_limit_mb, 20 * 1024);
 
     let node = "[node]\nmaster='http://localhost:7879'\nauth_token='secret'\n";
-    let remote = Config::parse(&format!("{node}[cas]\ncache_dir='cache'")).unwrap();
+    let remote = parse(&format!("{node}[cas]\ncache_dir='cache'")).unwrap();
     assert_eq!(remote.hello.compute_threads, detect_cpu_cores());
     assert_eq!(remote.idle, 0);
     assert_eq!(remote.master, "localhost:7879");
-    let local = Config::parse(&format!("{node}kind='local'\n[market]\ndir='data'")).unwrap();
+    let local = parse(&format!("{node}kind='local'\n[market]\ndir='data'")).unwrap();
     assert_eq!(local.idle, 300);
     assert_eq!(local.lightgbm_library_path, None);
-    let configured = Config::parse(&format!(
+    let configured = parse(&format!(
         "{node}[cas]\ncache_dir='cache'\n[lightgbm]\nlibrary_path='lib/lightgbm.so'"
     ))
     .unwrap();
@@ -202,7 +203,7 @@ fn defaults_and_strict_sections() {
         "[cas]\ncache_dir='c'\n[market]\ndir='m'",
         "[cas]\ncache_dir='c'\nunknown=1",
     ] {
-        assert!(Config::parse(&format!("{node}{bad}")).is_err());
+        assert!(parse(&format!("{node}{bad}")).is_err());
     }
 }
 
@@ -234,6 +235,16 @@ fn derived_config_and_capabilities() {
         (9216, 3686, 2304)
     );
     assert!(!a.capabilities.lightgbm_available);
+    assert!(
+        a.capabilities
+            .compute_kinds
+            .contains(&ComputeKind::RunGruTrain)
+    );
+    assert!(a.capabilities.compute_kinds.contains(&ComputeKind::EvalGru));
+    assert_eq!(
+        a.capabilities.gru_backend,
+        WorkerCapabilities::probe(None).gru_backend
+    );
     assert!(
         !a.capabilities
             .compute_kinds

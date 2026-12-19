@@ -9,6 +9,7 @@ rust-version.workspace = true
 qsuite-research.workspace = true
 qsuite-factor.workspace = true
 qsuite-strategy-sdk.workspace = true
+qsuite-factor-types.workspace = true
 libc = "0.2"
 qsuite-core.workspace = true
 argon2.workspace = true

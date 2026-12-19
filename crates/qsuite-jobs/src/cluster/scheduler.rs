@@ -18,6 +18,7 @@ const VERSION: i64 = 1;
 const PER_TASK: usize = 8;
 const GLOBAL: usize = 128;
 const TASK_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
+pub(super) const STREAM_BUFFER_WATERMARK: usize = TASK_BYTES / 2;
 const GLOBAL_BYTES: usize = 16 * MAX_MESSAGE_BYTES;
 const WINDOW: f64 = 10.;
 const REFILL: f64 = 5.;
@@ -65,7 +66,10 @@ impl WorkloadId {
             | Self::BacktestTask(id)
             | Self::SeedRun(id)
             | Self::CombineRun(id) => Some(id),
-            Self::CurationRun(_) | Self::SegmentLgbmEval(..) | Self::FactorEval(_) => None,
+            Self::GruRun(_)
+            | Self::CurationRun(_)
+            | Self::SegmentLgbmEval(..)
+            | Self::FactorEval(_) => None,
         }
     }
 }
@@ -80,6 +84,8 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
     use ComputeKind::*;
     match kind {
         RunBacktest => ("trading_day", 0.01),
+        RunGruTrain => ("trial", 60.),
+        EvalGru => ("segment", 5.),
         RunCombine => ("fold", 30.),
         EvalSingleFactor | EvalLgbm => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
@@ -105,6 +111,8 @@ pub(super) struct Chunk {
     pub avoid: Option<u64>,
 }
 pub(super) struct ComputeBatch {
+    pub streaming: bool,
+    pub buffered_result_bytes: usize,
     pub task_id: WorkloadId,
     pub run_epoch: i64,
     pub batch_id: u64,
@@ -312,7 +320,10 @@ impl ComputeScheduler {
                 continue;
             }
             let retry = b.retry(now);
-            if retry.is_none() && b.cursor == b.input.len() {
+            if retry.is_none()
+                && (b.cursor == b.input.len()
+                    || (b.streaming && b.buffered_result_bytes >= STREAM_BUFFER_WATERMARK))
+            {
                 continue;
             }
             let c = retry.map(|i| &b.retries[i]);
@@ -325,12 +336,30 @@ impl ComputeScheduler {
                 && nodes.iter().any(|(id, n)| {
                     !self.surplus.contains(id) && n.usable(local) && eligible(*id, n)
                 });
-            let candidates: Vec<_> = gaps
+            let mut candidates: Vec<_> = gaps
                 .iter()
                 .filter(|(id, _)| {
                     (!retained_capable || !self.surplus.contains(id)) && eligible(**id, &nodes[id])
                 })
                 .collect();
+            use qsuite_factor_types::gru::{DevicePreference, GruBackendCapability};
+            if let ComputeRequest::RunGruTrain(req) = &b.input.payload
+                && req.device_preference == DevicePreference::Auto
+            {
+                let rank = |id: &u64, queue: f64| {
+                    if queue > 0. || c.is_some_and(|retry| retry.avoid == Some(*id)) {
+                        return 0;
+                    }
+                    match nodes[id].hello.capabilities.gru_backend {
+                        GruBackendCapability::Cuda => 3,
+                        GruBackendCapability::Metal => 2,
+                        GruBackendCapability::Cpu => 1,
+                    }
+                };
+                if let Some(best) = candidates.iter().map(|(id, (_, q))| rank(id, *q)).max() {
+                    candidates.retain(|(id, (_, q))| rank(id, *q) == best);
+                }
+            }
             let idle = candidates
                 .iter()
                 .filter(|(_, (_, queue))| *queue == 0.)
