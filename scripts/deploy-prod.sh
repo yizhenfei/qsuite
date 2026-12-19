@@ -15,6 +15,7 @@ ALLOW_DIRTY=0
 BUILD_ONLY=0
 FULL_IMAGE=0
 NO_CACHE=0
+SKIP_LOCAL_CLI=0
 
 usage() {
   cat <<'EOF'
@@ -27,6 +28,7 @@ usage() {
   --allow-dirty           允许存在未提交变更时构建并推送（tag 会附加 -dirty）
   --build-only            仅在本地构建 linux/amd64 产物，不传输不重启
   --no-cache              禁用 Docker 层缓存全量重建
+  --skip-local-cli        部署完成后跳过自动更新本机 qsuite CLI
   -h, --help              显示此帮助信息
 
 示例:
@@ -71,6 +73,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-cache)
       NO_CACHE=1
+      shift
+      ;;
+    --skip-local-cli)
+      SKIP_LOCAL_CLI=1
       shift
       ;;
     -h|--help)
@@ -546,5 +552,14 @@ for tag in dict.fromkeys(sys.argv[1:]):
                 raise SystemExit(f"registry 校验失败: blob {digest} 磁盘大小异常 (expected={expected}, actual={actual}, read={len(body)})")
 PY
 REMOTE_RESTART
+
+if [[ "${SKIP_LOCAL_CLI}" -eq 0 ]]; then
+  if command -v cargo >/dev/null 2>&1; then
+    log "同步更新本机 qsuite CLI（可使用 --skip-local-cli 跳过）..."
+    cargo install --path "${REPO_ROOT}/bins/qsuite" --locked
+  else
+    log "未检测到本机 cargo，跳过自动更新本机 qsuite CLI"
+  fi
+fi
 
 log "部署完成！当前运行版本: ${BUILD_SHA}"
