@@ -123,12 +123,15 @@ pub struct CurationProgress {
     pub etf_anchor_range: Option<String>,
     pub detail_delta: BTreeMap<String, usize>,
 }
-#[derive(Debug, Clone)]
+pub type StageCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone)]
 pub struct CurateOptions {
     pub reset_before_run: Option<bool>,
     pub batch_size: Option<usize>,
     pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pub drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub on_stage: Option<StageCallback>,
     pub mode: CurationRunMode,
     pub stock_anchor_start: Option<TradeDate>,
     pub stock_anchor_end: Option<TradeDate>,
@@ -137,6 +140,25 @@ pub struct CurateOptions {
     pub dry_run: bool,
     pub compute_threads: Option<usize>,
     pub existing_run_id: Option<i64>,
+}
+impl fmt::Debug for CurateOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurateOptions")
+            .field("reset_before_run", &self.reset_before_run)
+            .field("batch_size", &self.batch_size)
+            .field("stop", &self.stop)
+            .field("drain", &self.drain)
+            .field("on_stage", &self.on_stage.is_some())
+            .field("mode", &self.mode)
+            .field("stock_anchor_start", &self.stock_anchor_start)
+            .field("stock_anchor_end", &self.stock_anchor_end)
+            .field("etf_anchor_start", &self.etf_anchor_start)
+            .field("etf_anchor_end", &self.etf_anchor_end)
+            .field("dry_run", &self.dry_run)
+            .field("compute_threads", &self.compute_threads)
+            .field("existing_run_id", &self.existing_run_id)
+            .finish()
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -225,6 +247,7 @@ impl Default for CurateOptions {
             batch_size: None,
             stop: None,
             drain: None,
+            on_stage: None,
         }
     }
 }

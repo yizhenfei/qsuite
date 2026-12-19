@@ -35,7 +35,7 @@ struct Dispatch {
     manifest: Option<String>,
     scope: String,
     affinity: Option<u64>,
-    on_waiting: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_waiting: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     drain: Arc<AtomicBool>,
     epoch: Option<i64>,
     #[cfg(test)]
@@ -348,13 +348,12 @@ impl Dispatch {
                 if !online && self.drain.load(Ordering::Acquire) {
                     return Err(ProtoError::Cancelled);
                 }
-                if !online
-                    && !waiting
-                    && let Some(callback) = &self.on_waiting
-                {
-                    callback();
+                if waiting != !online {
+                    waiting = !online;
+                    if let Some(callback) = &self.on_waiting {
+                        callback(waiting);
+                    }
                 }
-                waiting = !online;
                 if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
                     if let Err(e) = self.send(&input, &a) {
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
@@ -419,7 +418,7 @@ impl ClusterComputeBackend {
             telemetry: Default::default(),
         }
     }
-    pub(crate) fn with_on_waiting(mut self, callback: Box<dyn Fn() + Send + Sync>) -> Self {
+    pub(crate) fn with_on_waiting(mut self, callback: Box<dyn Fn(bool) + Send + Sync>) -> Self {
         self.dispatch.on_waiting = Some(callback.into());
         self
     }

@@ -304,8 +304,8 @@ impl JobManager {
         let hash = req.plugin_sha256.clone();
         let changes = self.inner.bt_changes.clone();
         let waiting = AtomicBool::new(false);
-        let on_waiting = Box::new(move || {
-            if !waiting.swap(true, Ordering::Relaxed) {
+        let on_waiting = Box::new(move |is_waiting: bool| {
+            if is_waiting && !waiting.swap(true, Ordering::Relaxed) {
                 append_log(&log, "[qsuited] 等待算力节点 (qworker) 接入...");
                 changes.send_replace(());
             }

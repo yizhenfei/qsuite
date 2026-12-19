@@ -245,8 +245,8 @@ impl JobManager {
         let work = self.blocking(move |m| {
             let logged_waiting = AtomicBool::new(false);
             let store = m.factor_store();
-            let on_waiting = Box::new(move || {
-                if !logged_waiting.swap(true, Ordering::AcqRel) {
+            let on_waiting = Box::new(move |is_waiting: bool| {
+                if is_waiting && !logged_waiting.swap(true, Ordering::AcqRel) {
                     match store.record_study_combine_run_progress(
                         id,
                         0,

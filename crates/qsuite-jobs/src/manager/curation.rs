@@ -13,7 +13,7 @@ impl JobManager {
         workload: WorkloadId,
         cancel: watch::Receiver<bool>,
         drain: Arc<AtomicBool>,
-        on_waiting: Option<Box<dyn Fn() + Send + Sync>>,
+        on_waiting: Option<Box<dyn Fn(bool) + Send + Sync>>,
         run: impl FnOnce(&mut dyn KernelBackend) -> Result<T>,
     ) -> Result<T> {
         let mut backend =

@@ -746,6 +746,12 @@ impl Checkpoints<'_, '_, '_> {
         Ok(out)
     }
 
+    fn notify_stage(&self, stage: &str) {
+        if let Some(cb) = &self.opts.on_stage {
+            cb(stage);
+        }
+    }
+
     fn process_axis(
         &mut self,
         backend: &mut dyn KernelBackend,
@@ -753,6 +759,14 @@ impl Checkpoints<'_, '_, '_> {
         targets: Vec<Target>,
         etf: bool,
     ) -> Result<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        self.notify_stage(if etf {
+            "评估 ETF 域因子"
+        } else {
+            "评估股票域因子"
+        });
         let mut queue = VecDeque::from(targets);
         while !queue.is_empty() {
             check_stop(self.opts.stop.as_deref())?;
@@ -956,14 +970,18 @@ fn curate_inner(
     }
     let simulate_reset = opts.dry_run && opts.mode == CurationRunMode::FullRebuild;
     let (valid, rejected) = targets(&db, simulate_reset, opts)?;
+    run.stock_anchor_range = stock.range();
+    run.stock_fp_hash = stock.hash.clone().unwrap();
+    let total = valid.len() + rejected.len();
     let mut reps = Representatives::default();
     if !simulate_reset {
+        if let Some(cb) = &opts.on_stage {
+            cb("加载历史代表因子");
+        }
         db.visit_representatives(opts, |c, source, fp| {
             reps.register(Candidate { c, source }, fp)
         })?;
     }
-    run.stock_anchor_range = stock.range();
-    run.stock_fp_hash = stock.hash.clone().unwrap();
     let mut checkpoints = Checkpoints {
         db: &mut db,
         run: &mut run,
@@ -971,7 +989,7 @@ fn curate_inner(
         seed,
         reps,
         start,
-        total: valid.len() + rejected.len(),
+        total,
         on_progress,
     };
     if !rejected.is_empty() {
