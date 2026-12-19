@@ -49,3 +49,10 @@
 - 提交或交付前通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo nextest run`（若涉及文档测试或未安装 `cargo-nextest` 则使用 `cargo test`）。
 - 在独立 `git worktree` 中隔离构建目录运行涉及 `qworker` 子进程的集成测试时，须确保 `CARGO_BUILD_BUILD_DIR` 与 `CARGO_TARGET_DIR` 指向同一目录并先执行 `cargo build --bin qworker`，避免测试进程找不到同级 `qworker` 二进制。
 - 单元测试与集成测试默认离线可重复运行，不依赖外部实时网络；真实外部数据源探针或联调验收通过显式命令或 `#[ignore]` 隔离。
+
+## GitHub Issue QA & RD 协作约定
+
+- 仓库内 QA 与 RD 多会话协作以 GitHub Issue 为异步状态总线，统一通过 `scripts/gh-issue-flow.sh` 维护互斥状态标签（`status:ready-for-rd` → `status:in-progress` → `status:ready-for-qa` → 独立验收通过关单，或打回 `status:reopened`；累计 2 次验收打回或遇到设计规范冲突统一转为 `status:needs-human`）。
+- **权责分离与自动关单禁令**：
+  - RD 会话遵循 `.agents/skills/qsuite-issue-rd/SKILL.md`，认领前必须先执行 `scripts/gh-issue-flow.sh claim <id>` 锁单；提交说明末尾统一标注 `(#<id>)` 或 `Refs #<id>`，**严禁**使用 `Fixes #<id>` / `Closes #<id>` / `Resolves #<id>` 等触发 GitHub 自动关单的关键字，且严禁 RD 自行关闭 Issue。
+  - QA 会话遵循 `.agents/skills/qsuite-issue-qa/SKILL.md`，在隔离沙盒中基于目标 Commit 的真实构建产物独立复跑原用例及同族邻近边界，禁止仅凭 RD 单测结果或文字说明放行，验收通过后由 QA 执行 `verify-pass` 关单。

@@ -1,0 +1,34 @@
+name: 能力与演进需求
+description: 提交数据字段、因子算子、评测分析、回测引擎或控制面能力扩展需求
+title: ""
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        新能力需求默认不直接进入 `status:ready-for-rd` 自动派单队列；待明确边界、架构约束与验收口径后再挂上 `status:ready-for-rd` 交由 RD 实现。
+
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 动机与业务场景
+      description: 说明研究、回测或运维痛点，以及现有字段、算子或接口为何无法等价表达。
+    validations:
+      required: true
+
+  - type: textarea
+    id: spec
+    attributes:
+      label: 期望规格与边界条件
+      description: 说明 CLI / HTTP 接口签名、物理量纲与 Shape 语义、缺失值/停牌/防未来函数（Point-in-Time）及持久化约束。
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 最小验收样例
+      description: 给出上线后预期可跑通的最小因子 TOML、命令行调用或验收断言。
+    validations:
+      required: true

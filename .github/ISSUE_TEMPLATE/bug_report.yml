@@ -1,0 +1,55 @@
+name: Bug 报告
+description: 报告 QSuite 命令行、常驻服务、算力节点或 Web 控制台的行为缺陷与口径偏差
+title: ""
+labels:
+  - bug
+  - status:ready-for-rd
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请提供**在隔离沙盒或合成行情下可确定性复现**的步骤与对照证据（严禁直接读写本机生产配置 `~/.config/qsuite/prod.toml`）。标题请直接概括「触发条件 + 异常结果」。
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 背景概述（可选）
+      description: 当标题不足以交代前置业务场景或受影响范围时简要补充；无额外背景可留空。
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现
+      description: 说明沙盒与行情准备方式，并给出可直接执行的 CLI 命令、API 请求或页面操作序列。
+      placeholder: |
+        在独立沙盒（scripts/init-dev-home.sh）中准备覆盖 2023–2024 年的沪深 300 行情：
+
+        1. ...
+        2. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际结果
+      description: 给出退出码、接口返回、关键字段/数值偏差，以及排除环境干扰的对照实验结果。
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+      description: 说明期望行为与业务不变量；涉及既有规范时请附上 docs/design/*.md 的具体章节或代码行锚点。
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: 验证版本与环境
+      description: 记录复现所用的精确 Commit SHA、目标平台架构及沙盒类型。
+      placeholder: "Commit 08c4e44，macOS arm64（或 Linux x86_64），独立工作区 + 合成行情"
+    validations:
+      required: true
