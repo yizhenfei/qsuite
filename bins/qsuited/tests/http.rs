@@ -308,8 +308,8 @@ Ok(tx.last_insert_rowid())
                 )?;
                 let tid = tx.last_insert_rowid();
                 tx.execute(
-                    "INSERT INTO jobs(task_id,title,status,stop_reason,pricing_model,currency,window_secs,max_total_cost,total_cost,total_rounds,created_at,updated_at,study_id,config_toml)
-                     VALUES(?1,?2,'completed','total_cost_exceeded','deepseek-chat',?3,3600,'0.25','0.296',2,'2026-01-01','2026-01-01',?4,'[llm]')",
+                    "INSERT INTO jobs(task_id,title,status,stop_reason,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,total_cost,total_rounds,created_at,updated_at,study_id,config_toml)
+                     VALUES(?1,?2,'completed','total_cost_exceeded','deepseek-chat',?3,'',3600,'0.25','0.296',2,'2026-01-01','2026-01-01',?4,'[llm]')",
                     params![tid, title, currency, study_id],
                 )?;
                 Ok(tid)
