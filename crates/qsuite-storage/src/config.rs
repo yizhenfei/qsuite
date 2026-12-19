@@ -209,10 +209,14 @@ impl std::fmt::Debug for WorkerServerConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoscalerConfig {
+    pub scale_up_debounce_secs: u64,
+    pub target_backlog_secs: u64,
+    pub boot_estimate_secs: u64,
     pub enabled: bool,
     pub max_instances: usize,
     pub idle_shutdown_secs: u64,
     pub boot_timeout_secs: u64,
+    #[serde(alias = "check_interval_secs")]
     pub reconcile_interval_secs: u64,
     pub allow_pay_as_you_go_fallback: bool,
     pub aliyun: Option<AliyunAutoscalerConfig>,
@@ -226,6 +230,9 @@ impl Default for AutoscalerConfig {
             idle_shutdown_secs: 600,
             boot_timeout_secs: 420,
             reconcile_interval_secs: 20,
+            scale_up_debounce_secs: 60,
+            target_backlog_secs: 300,
+            boot_estimate_secs: 120,
             allow_pay_as_you_go_fallback: true,
             aliyun: None,
         }
@@ -291,6 +298,9 @@ impl AutoscalerConfig {
             location: format!(" ([autoscaler] {reason})"),
         };
         if self.max_instances > 16
+            || self.scale_up_debounce_secs > 86400
+            || !(1..=86400).contains(&self.target_backlog_secs)
+            || self.boot_estimate_secs > 86400
             || !(60..=86400).contains(&self.idle_shutdown_secs)
             || !(60..=1800).contains(&self.boot_timeout_secs)
             || !(5..=300).contains(&self.reconcile_interval_secs)

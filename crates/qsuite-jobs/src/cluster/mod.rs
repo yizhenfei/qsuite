@@ -130,6 +130,10 @@ impl Drop for WaveWorkers<'_> {
 
 pub(crate) struct WorkerCluster {
     scheduler: Mutex<ComputeScheduler>,
+    pub(crate) scale_wake: Notify,
+    pub(crate) cloud_enabled: AtomicBool,
+    local_failed: AtomicBool,
+    starting: AtomicBool,
     pool: SqlitePool,
     cost_writer: Mutex<()>,
     last_job_workers: Mutex<HashMap<i64, JobWorkers>>,
@@ -177,6 +181,14 @@ impl WorkerCluster {
             scheduler: Mutex::new(ComputeScheduler::load(&pool)?),
             pool,
             cost_writer: Mutex::default(),
+            scale_wake: Notify::new(),
+            cloud_enabled: AtomicBool::new(
+                cfg.autoscaler.aliyun.is_some()
+                    && cfg.autoscaler.enabled
+                    && cfg.autoscaler.max_instances > 0,
+            ),
+            local_failed: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
             nodes: Mutex::default(),
             last_job_workers: Mutex::default(),
             seq: AtomicU64::new(1),
@@ -205,6 +217,7 @@ impl WorkerCluster {
         self.seq.fetch_add(1, Ordering::Relaxed)
     }
     pub(crate) fn changed(&self) {
+        self.scale_wake.notify_one();
         self.updates.send_replace(());
         self.wake.notify_one()
     }
@@ -216,6 +229,7 @@ impl WorkerCluster {
         }
     }
     pub(crate) fn set_limit(&self, limit: usize) {
+        self.local_failed.store(false, Ordering::Release);
         self.limit.store(limit, Ordering::Release);
         if limit == 0 {
             self.drain_local()
@@ -314,6 +328,9 @@ impl WorkerCluster {
 
     pub(crate) fn snapshot(&self) -> ClusterStatusSnapshot {
         let nodes = self.nodes.lock().unwrap();
+        self.snapshot_locked(&nodes)
+    }
+    fn snapshot_locked(&self, nodes: &BTreeMap<u64, Node>) -> ClusterStatusSnapshot {
         let mut workers: BTreeMap<_, _> = nodes
             .iter()
             .map(|(&id, n)| {
@@ -357,7 +374,7 @@ impl WorkerCluster {
                 }
             }
         }
-        let remote_capacity = Self::remote_capacity(&nodes);
+        let remote_capacity = Self::remote_capacity(nodes);
         let local_max_concurrent_jobs = self.local_limit();
         ClusterStatusSnapshot {
             workers: workers.into_values().collect(),
@@ -437,7 +454,35 @@ impl WorkerCluster {
             .kill_on_drop(true)
             .spawn()?)
     }
+    pub(crate) fn start_forecast_local(self: &Arc<Self>) {
+        if self.local_limit() == 0
+            || self.local_failed.load(Ordering::Acquire)
+            || self.demand_snapshot().forecast_core_secs <= 0.
+            || self
+                .nodes
+                .lock()
+                .unwrap()
+                .values()
+                .any(|n| !n.remote() && (n.active() || n.manual))
+            || self.starting.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let cluster = self.clone();
+        tokio::spawn(async move {
+            let _ = cluster.ensure_local(&AtomicBool::new(false)).await;
+            cluster.starting.store(false, Ordering::Release);
+        });
+    }
     async fn ensure_local(&self, drain: &AtomicBool) -> Result<(), ProtoError> {
+        let result = self.register_local(drain).await;
+        if !matches!(result, Err(ProtoError::Cancelled)) {
+            self.local_failed.store(result.is_err(), Ordering::Release);
+            self.scale_wake.notify_one();
+        }
+        result
+    }
+    async fn register_local(&self, drain: &AtomicBool) -> Result<(), ProtoError> {
         let finishing_round = drain.load(Ordering::Acquire);
         let mut updates = self.updates.subscribe();
         let mut child = self.child.lock().await;

@@ -1,7 +1,4 @@
 mod common;
-#[path = "common/expressions.rs"]
-mod expressions;
-use expressions::add_expressions;
 
 use axum::{
     Json, Router,
@@ -12,10 +9,11 @@ use axum::{
 use chrono::Utc;
 use common::Server;
 use hmac::{Hmac, Mac};
-use qsuite_factor_store::{CurationRunMode, FactorStore, StudySeedOptions, StudySeedRunStatus};
+use qsuite_factor_store::FactorStore;
 use qsuite_jobs::{
-    AutoscalerSnapshot, BackgroundTaskKind, CloudBillingKind, JobManager, JobStatus, JobsConfig,
-    SubmitBackgroundTaskInput, UpdateAutoscalerSettingsInput,
+    AutoscalerRuntimeSettings, AutoscalerSnapshot, Capacity, CloudBillingKind, DemandSlice,
+    JobManager, JobStatus, JobsConfig, ScalingPolicy, SchedulerDemandSnapshot, SupplyForecast,
+    UpdateAutoscalerSettingsInput,
 };
 use qsuite_storage::config::{self, AliyunAutoscalerConfig, AutoscalerConfig, WorkerServerConfig};
 use qsuite_worker_proto::{ws::*, *};
@@ -24,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -39,6 +37,9 @@ struct Ecs {
     launches: Vec<Params>,
     events: Vec<String>,
     images: usize,
+    pool: Option<qsuite_storage::sqlite::SqlitePool>,
+    lose_response: bool,
+    keep_deleting: bool,
     fatal: bool,
     disk_retry: bool,
     spot_available: bool,
@@ -140,6 +141,12 @@ async fn rpc(
             assert_eq!(p["Tag.3.Key"], "qsuite:billing");
             assert_eq!(p["Amount"], "1");
             assert_eq!(p["MinAmount"], "1");
+            assert_eq!(p["Tag.4.Key"], "qsuite:op_id");
+            assert_eq!(p["Tag.4.Value"], p["ClientToken"]);
+            if let Some(pool) = &ecs.pool {
+                let n:i64=pool.read().query_row("SELECT count(*) FROM cloud_instance_ops WHERE status='pending' AND op_kind='create' AND op_id=? AND instance_type=? AND billing_kind=? AND config_version>0 AND provider='aliyun'",[&p["ClientToken"],&p["InstanceType"],&p["Tag.3.Value"]],|r|r.get(0)).unwrap();
+                assert_eq!(n, 1);
+            }
             let cycle = ecs.reconciles;
             ecs.launch_cycles.push(cycle);
             ecs.launches.push(p.clone());
@@ -156,7 +163,14 @@ async fn rpc(
             let id = format!("i-{}", ecs.instances.len() + 1);
             let mut vm = instance(&id, &p["HostName"]);
             vm["SpotStrategy"] = json!(p["SpotStrategy"]);
+            vm["Tags"]["Tag"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"TagKey":"qsuite:op_id","TagValue":p["ClientToken"]}));
             ecs.instances.insert(id.clone(), vm);
+            if ecs.lose_response {
+                return (StatusCode::OK, Json(json!({})));
+            }
             json!({"InstanceIdSets":{"InstanceIdSet":[id]}})
         }
         "DeleteInstances" => {
@@ -165,7 +179,13 @@ async fn rpc(
             assert_eq!(p["ForceStop"], "true");
             let id = &p["InstanceId.1"];
             ecs.events.push(format!("delete {id}"));
-            ecs.instances.remove(id);
+            if let Some(pool) = &ecs.pool {
+                let n:i64=pool.read().query_row("SELECT count(*) FROM cloud_instance_ops WHERE op_kind='delete' AND status='pending' AND cloud_instance_id=?",[id],|r|r.get(0)).unwrap();
+                assert_eq!(n, 1);
+            }
+            if !ecs.keep_deleting {
+                ecs.instances.remove(id);
+            }
             if id == "stuck" {
                 return err("InvalidInstanceId.NotFound");
             }
@@ -259,6 +279,16 @@ impl Scheduler {
             self.manager.autoscaler_snapshot().await
         );
     }
+    fn supply(&self, units: usize) {
+        self.manager.report_compute_supply(SupplyForecast {
+            task_id: 999999,
+            run_epoch: 1,
+            kind: ComputeKind::EvalCandidates,
+            units,
+            max_parallelism: 128,
+            expires_at: Instant::now() + Duration::from_secs(90),
+        });
+    }
     fn submit(&self) -> i64 {
         self.manager
             .submit_mining_job(
@@ -336,6 +366,7 @@ async fn spot_fallback_stepwise_scale_and_idle_drain() {
     let server = Server::new(0).await;
     let (mut cfg, mock) = fixture(&server).await;
     cfg.autoscaler.allow_pay_as_you_go_fallback = false;
+    cfg.autoscaler.scale_up_debounce_secs = 0;
     let ready = server.dir.path().join("complete");
     let signal = ready.clone();
     cfg.wave_hook = Some(Arc::new(move |ctx| {
@@ -353,6 +384,7 @@ async fn spot_fallback_stepwise_scale_and_idle_drain() {
     }));
     let s = Scheduler::start(cfg, &server).await;
     s.submit();
+    s.supply(200);
     let failed = s.wait(|v| v.last_error.is_some()).await;
     assert!(
         failed
@@ -397,6 +429,7 @@ async fn spot_fallback_stepwise_scale_and_idle_drain() {
     for _ in 0..5 {
         s.submit();
     }
+    s.supply(14400);
     let two = s
         .wait(|v| v.instances.len() == 2 && v.desired_instances == 2 && v.demand_cores == 24)
         .await;
@@ -423,6 +456,7 @@ async fn spot_fallback_stepwise_scale_and_idle_drain() {
             mock.lock().unwrap().events.push(format!("drain {id}"));
         }));
     }
+    s.supply(0);
     std::fs::write(ready, "").unwrap();
     s.wait(|v| v.desired_instances == 0 && v.instances.iter().all(|n| n.idle_secs.is_some()))
         .await;
@@ -501,6 +535,9 @@ async fn disabled_gc_restart_and_release_during_compute() {
     assert_eq!(live.instances[0].active_batches, 1);
     let released = s.manager.release_all_autoscaler_instances().await.unwrap();
     assert!(!released.settings.enabled);
+    let summary = released.release_summary.unwrap();
+    assert_eq!(summary.instance_ids, ["live"]);
+    assert_eq!(summary.active_batches, 1);
     assert!(matches!(next(&mut ws).await, MasterToWorker::Drain { .. }));
     s.wait(|v| v.instances.first().is_some_and(|i| i.active_batches > 0))
         .await;
@@ -519,6 +556,7 @@ async fn fatal_errors_stop_fallback_and_disk_retry_stays_on_candidate() {
     mock.lock().unwrap().fatal = true;
     let s = Scheduler::start(cfg, &server).await;
     s.submit();
+    s.supply(200);
     let failed = s.wait(|v| v.last_error.is_some()).await;
     assert!(failed.last_error.unwrap().contains("NotEnoughBalance"));
     {
@@ -586,6 +624,7 @@ async fn lower_cap_keeps_connected_worker_and_manual_capacity_covers_demand() {
     s.wait(|_| s.manager.cluster_max_concurrent_jobs() == 8)
         .await;
     let id = s.submit();
+    s.supply(2400);
     let demand = s.wait(|v| v.demand_cores == 4).await;
     assert_eq!(demand.desired_instances, 0);
     assert!(demand.instances[0].idle_secs.is_some());
@@ -620,7 +659,8 @@ async fn release_never_deletes_untrusted_instances() {
         ecs.instances.insert("other".into(), other);
     }
     let s = Scheduler::start(cfg, &server).await;
-    s.wait(|v| v.instances.len() == 2).await;
+    s.wait(|v| v.last_error.is_some() && v.instances.is_empty())
+        .await;
     s.manager.release_all_autoscaler_instances().await.unwrap();
     s.wait(|v| {
         v.last_error
@@ -647,7 +687,7 @@ async fn young_stopped_and_draining_instances_never_exceed_max_instances() {
         ecs.instances.insert("init-1".into(), fresh);
     }
     let s = Scheduler::start(cfg, &server).await;
-    s.submit();
+    s.supply(200);
     let snap = s
         .wait(|v| v.desired_instances == 1 && v.instances.len() == 1)
         .await;
@@ -669,109 +709,289 @@ async fn young_stopped_and_draining_instances_never_exceed_max_instances() {
     s.finish().await;
 }
 
-async fn batch_fixture(server: &Server, count: usize) -> (Scheduler, Mock) {
-    let (mut cfg, mock) = fixture(server).await;
-    cfg.autoscaler.max_instances = 4;
+fn capacity(threads: usize, ready_secs: f64) -> Capacity {
+    Capacity {
+        threads,
+        ready_secs,
+        memory_mb: 8192,
+        capabilities: WorkerCapabilities::new(true),
+    }
+}
+fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
+    SchedulerDemandSnapshot {
+        unassigned: w,
+        work: vec![DemandSlice {
+            task_id: Some(1),
+            kind: ComputeKind::EvalCandidates,
+            lightgbm: false,
+            min_memory_mb: 0,
+            core_secs: w,
+            parallelism,
+        }],
+        ..Default::default()
+    }
+}
+#[test]
+fn local_mining_and_llm_wait_clear_gap_across_task_changes() {
+    let cfg = AutoscalerRuntimeSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        (
+            cfg.scale_up_debounce_secs,
+            cfg.target_backlog_secs,
+            cfg.check_interval_secs,
+            cfg.boot_timeout_secs,
+            cfg.idle_shutdown_secs
+        ),
+        (60, 300, 20, 420, 600)
+    );
+    let mut policy = ScalingPolicy::default();
+    let start = Instant::now();
+    let mut tick = |t, d| {
+        policy.decide(
+            start + Duration::from_secs(t),
+            &cfg,
+            d,
+            &[capacity(8, 0.)],
+            &capacity(16, 120.),
+            0,
+        )
+    };
+    assert_eq!(tick(0, demand(200., 8)).requested_instances, 0);
+    assert_eq!(tick(1, demand(7200., 128)).reason, "debouncing");
+    assert_eq!(tick(60, demand(7200., 128)).requested_instances, 0);
+    let llm = tick(61, Default::default());
+    assert_eq!(
+        (
+            llm.reason.as_str(),
+            llm.gap_duration_secs,
+            llm.requested_instances
+        ),
+        ("no_demand", 0, 0)
+    );
+    assert_eq!(tick(80, demand(20000., 128)).gap_duration_secs, 0);
+    assert_eq!(tick(139, demand(7200., 128)).requested_instances, 0);
+    let mut changed = demand(7200., 128);
+    changed.work[0].task_id = Some(2);
+    let d = tick(140, changed);
+    assert_eq!(
+        (
+            d.requested_instances,
+            d.gap_duration_secs,
+            d.existing_capacity_core_secs as usize,
+            d.gap_core_secs as usize
+        ),
+        (2, 60, 2400, 4800)
+    );
+    let d = policy.decide(
+        start + Duration::from_secs(141),
+        &cfg,
+        demand(7200., 128),
+        &[capacity(8, 0.), capacity(16, 120.)],
+        &capacity(16, 120.),
+        1,
+    );
+    assert_eq!((d.requested_instances, d.gap_core_secs as usize), (1, 1920));
+}
+#[test]
+fn release_boundaries_parallel_limits_zero_contribution_and_cap() {
+    let cfg = AutoscalerRuntimeSettings {
+        enabled: true,
+        scale_up_debounce_secs: 0,
+        ..Default::default()
+    };
+    let run = |d, pool: &[Capacity], boot, used| {
+        ScalingPolicy::default().decide(Instant::now(), &cfg, d, pool, &capacity(16, boot), used)
+    };
+    let local = [capacity(8, 0.)];
+    assert_eq!(
+        run(demand(7200., 128), &local, 300., 0).requested_instances,
+        1
+    );
+    assert_eq!(
+        run(demand(7200., 128), &local, 950., 0).requested_instances,
+        0
+    );
+    assert_eq!(run(demand(7200., 4), &local, 120., 0).reason, "no_speedup");
+    assert_eq!(
+        run(demand(7200., 12), &local, 120., 0).requested_instances,
+        1
+    );
+    assert_eq!(
+        run(demand(7200., 128), &local, 120., 2).reason,
+        "at_capacity"
+    );
+    assert_eq!(
+        run(
+            demand(2000., 128),
+            &[capacity(4, 0.), capacity(4, 100.)],
+            120.,
+            0
+        )
+        .requested_instances,
+        0
+    );
+    assert_eq!(
+        run(demand(100., 8), &[capacity(8, 1.)], 120., 0).requested_instances,
+        0
+    );
+    let mut small = capacity(8, 0.);
+    small.memory_mb = 128;
+    let mut d = demand(100., 8);
+    d.work[0].min_memory_mb = 512;
+    assert_eq!(run(d, &[small], 120., 0).reason, "cold_start");
+}
+#[test]
+fn idle_requires_continuous_six_hundred_seconds() {
+    let mut policy = ScalingPolicy::default();
+    let now = Instant::now();
+    let mut tick =
+        |t, idle| policy.idle_expired("managed", idle, now + Duration::from_secs(t), 600);
+    assert!(!tick(0, true));
+    assert!(!tick(599, true));
+    assert!(!tick(599, false));
+    assert!(!tick(600, true));
+    assert!(!tick(1199, true));
+    assert!(tick(1200, true));
+}
+#[tokio::test]
+async fn first_ready_work_wakes_once_and_restart_recovers_lost_create_reply() {
+    let server = Server::new(0).await;
+    let (mut cfg, mock) = fixture(&server).await;
     cfg.autoscaler.reconcile_interval_secs = 60;
-    cfg.autoscaler.allow_pay_as_you_go_fallback = false;
-    mock.lock().unwrap().spot_available = true;
-    add_expressions(&FactorStore::open_cli_default(cfg.layout.db_path()), count);
-    let s = Scheduler::start(cfg, server).await;
-    s.wait(|_| mock.lock().unwrap().reconciles > 0).await;
-    (s, mock)
+    let s = Scheduler::start(cfg.clone(), &server).await;
+    s.wait(|v| v.decision.reason == "no_demand").await;
+    {
+        let mut ecs = mock.lock().unwrap();
+        ecs.pool = Some(s.manager.store().pool().clone());
+        ecs.spot_available = true;
+        ecs.lose_response = true;
+    }
+    s.supply(200);
+    s.wait(|v| v.last_error.is_some()).await;
+    s.finish().await;
+    let s = Scheduler::start(cfg, &server).await;
+    s.supply(200);
+    s.wait(|v| v.instances.len() == 1 && v.decision.booting_threads == 16)
+        .await;
+    for units in [100, 200, 300] {
+        s.supply(units);
+        s.wait(|v| v.decision.demand_core_secs as usize == units / 2)
+            .await;
+    }
+    assert_eq!(mock.lock().unwrap().launches.len(), 1);
+    {
+        let db = s.manager.store().pool().read();
+        let n:i64=db.query_row("SELECT count(*) FROM cloud_instance_ops WHERE status='confirmed' AND cloud_instance_id='i-1'",[],|r|r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        let n:i64=db.query_row("SELECT count(*) FROM autoscaler_events WHERE reason='cold_start' AND target_delta=1",[],|r|r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+    s.finish().await;
+}
+#[tokio::test]
+async fn retained_fixed_worker_and_demand_spike_resume_cloud() {
+    let server = Server::new(0).await;
+    let (mut cfg, mock) = fixture(&server).await;
+    cfg.autoscaler.idle_shutdown_secs = 600;
+    mock.lock()
+        .unwrap()
+        .instances
+        .insert("vm".into(), instance("vm", "elastic"));
+    let s = Scheduler::start(cfg, &server).await;
+    s.wait(|v| v.instances.len() == 1).await;
+    let _fixed = s.connect("fixed").await;
+    let _elastic = s.connect("elastic").await;
+    s.supply(200);
+    s.wait(|v| v.instances[0].idle_secs.is_some() && v.decision.scale_down_candidates == ["vm"])
+        .await;
+    s.supply(14400);
+    s.wait(|v| {
+        v.instances[0].idle_secs.is_none()
+            && v.decision.scale_down_candidates.is_empty()
+            && v.decision.online_threads == 32
+    })
+    .await;
+    assert!(mock.lock().unwrap().events.is_empty());
+    s.finish().await;
 }
 
-async fn submit_rebuild(s: &Scheduler, total: usize) {
-    let task = s
-        .manager
-        .submit_background_task(SubmitBackgroundTaskInput {
-            kind: BackgroundTaskKind::FactorCuration,
-            params: json!({"mode":"full_rebuild"}),
+#[tokio::test]
+async fn unconfirmed_delete_keeps_quota_even_after_reenable() {
+    let server = Server::new(0).await;
+    let (mut cfg, mock) = fixture(&server).await;
+    cfg.autoscaler.max_instances = 1;
+    {
+        let mut ecs = mock.lock().unwrap();
+        ecs.instances.insert("vm".into(), instance("vm", "elastic"));
+        ecs.keep_deleting = true;
+        ecs.spot_available = true;
+    }
+    let s = Scheduler::start(cfg, &server).await;
+    s.wait(|v| v.instances.len() == 1).await;
+    mock.lock().unwrap().pool = Some(s.manager.store().pool().clone());
+    let released = s.manager.release_all_autoscaler_instances().await.unwrap();
+    assert!(!released.settings.enabled);
+    s.wait(|v| v.decision.pending_operations == 1).await;
+    s.manager
+        .update_autoscaler_settings(UpdateAutoscalerSettingsInput {
+            enabled: Some(true),
+            ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(task.progress_total, total);
-}
-
-async fn assert_four_spot_launches(s: &Scheduler, mock: &Mock) {
-    let v = s.wait(|v| v.instances.len() == 4).await;
-    assert_eq!((v.demand_cores, v.desired_instances), (50, 4));
-    assert!(
-        v.instances
-            .iter()
-            .all(|i| !i.worker_connected && i.billing == CloudBillingKind::Spot)
+    s.supply(200);
+    let v = s.wait(|v| v.decision.reason == "at_capacity").await;
+    assert_eq!(
+        v.instances[0].lifecycle,
+        qsuite_jobs::ManagedInstanceLifecycle::Draining
     );
-    let ecs = mock.lock().unwrap();
-    assert_eq!(ecs.launches.len(), 4);
-    assert!(
-        ecs.launches
-            .iter()
-            .all(|p| p["InstanceType"] == "ecs.c8a.4xlarge")
-    );
-    assert!(ecs.launch_cycles.iter().all(|c| *c == ecs.launch_cycles[0]));
-}
-
-#[tokio::test]
-async fn curation_reserves_a_machine_alongside_three_mining_jobs() {
-    let server = Server::new(0).await;
-    let (s, mock) = batch_fixture(&server, 1).await;
-    for _ in 0..3 {
-        s.submit();
-    }
-    let v = s
-        .wait(|v| v.demand_cores == 12 && v.instances.len() == 1)
+    assert!(mock.lock().unwrap().launches.is_empty());
+    mock.lock().unwrap().instances.clear();
+    s.supply(202);
+    s.wait(|v| v.instances.first().is_some_and(|i| i.instance_id == "i-1"))
         .await;
-    assert_eq!(v.desired_instances, 1);
-    submit_rebuild(&s, 1).await;
-    let v = s.wait(|v| v.instances.len() == 2).await;
-    assert_eq!((v.demand_cores, v.desired_instances), (28, 2));
-    assert_eq!(mock.lock().unwrap().launches.len(), 2);
     s.finish().await;
+    assert_eq!(mock.lock().unwrap().launches.len(), 1);
 }
-
 #[tokio::test]
-async fn full_rebuild_launches_four_spot_instances_in_one_reconcile() {
+async fn mining_waiting_for_llm_does_not_create() {
     let server = Server::new(0).await;
-    let (s, mock) = batch_fixture(&server, 400).await;
-    submit_rebuild(&s, 400).await;
-    assert_four_spot_launches(&s, &mock).await;
-    s.finish().await;
-}
-
-#[tokio::test]
-async fn queued_seed_estimate_launches_four_spot_instances_in_one_reconcile() {
-    let server = Server::new(0).await;
-    let (s, mock) = batch_fixture(&server, 200).await;
-    let store = s.manager.factor_store();
-    let study = common::seed_study(&store, "destination");
-    assert_eq!(store.estimate_study_seed_candidates(study.id).unwrap(), 200);
-    let run = s
-        .manager
-        .start_study_seed(
-            study.name,
-            StudySeedOptions {
-                auto_curate: false,
-                ..Default::default()
-            },
-            false,
-        )
+    let (cfg, mock) = fixture(&server).await;
+    let s = Scheduler::start(cfg, &server).await;
+    let id = s.submit();
+    let request = timeout(Duration::from_secs(10), server.request())
         .await
         .unwrap();
-    assert_eq!(run.status, StudySeedRunStatus::Queued);
-    assert_eq!(run.candidates_total, 0);
-    assert_four_spot_launches(&s, &mock).await;
+    s.supply(0);
+    let d = s.wait(|v| v.decision.reason == "no_demand").await;
+    assert_eq!(d.decision.gap_duration_secs, 0);
+    assert!(mock.lock().unwrap().launches.is_empty());
+    s.manager.cancel_job(id).unwrap();
+    drop(request);
     s.finish().await;
 }
 
 #[tokio::test]
-async fn standalone_curation_wakes_autoscaler() {
+async fn expired_intent_requires_a_second_scoped_absence_check() {
     let server = Server::new(0).await;
-    let (s, _) = batch_fixture(&server, 1).await;
-    s.manager
-        .trigger_curation(CurationRunMode::Incremental, false)
-        .await
-        .unwrap();
-    let v = s.wait(|v| v.instances.len() == 1).await;
-    assert_eq!((v.demand_cores, v.desired_instances), (16, 1));
+    let (cfg, mock) = fixture(&server).await;
+    mock.lock().unwrap().spot_available = true;
+    let s = Scheduler::start(cfg, &server).await;
+    s.wait(|v| v.decision.reason == "no_demand").await;
+    s.manager.store().pool().write_tx(|tx|tx.execute(
+        "INSERT INTO cloud_instance_ops(op_id,config_version,op_kind,provider,status,created_at,updated_at) VALUES('ambiguous',1,'create','aliyun','pending',?,?)",
+        [Utc::now().to_rfc3339(),Utc::now().to_rfc3339()]
+    )).unwrap();
+    s.supply(200);
+    s.wait(|v| v.decision.reason == "reconciling").await;
+    let before = mock.lock().unwrap().reconciles;
+    assert!(mock.lock().unwrap().launches.is_empty());
+    s.manager.store().pool().write_tx(|tx|tx.execute("UPDATE cloud_instance_ops SET created_at='2020-01-01T00:00:00Z' WHERE op_id='ambiguous'",[])).unwrap();
+    s.supply(300);
+    s.wait(|v| !v.instances.is_empty()).await;
+    assert!(mock.lock().unwrap().reconciles >= before + 2);
     s.finish().await;
 }

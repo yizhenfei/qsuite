@@ -415,7 +415,7 @@ async fn strategy_workbench() {
     }
     let first = submit(&router, &tasks, body("baseline")).await;
     wait_task(&manager, first, true).await;
-    assert!(manager.demand_cores().unwrap() >= 4);
+    assert!(manager.scheduler_demand().scalable_core_secs() > 0.);
     assert_eq!(manager.cluster_status().local_max_concurrent_jobs, 0);
     assert!(manager.cluster_status().workers.is_empty());
     assert_eq!(get(&router, &runs).await["total"], 0);

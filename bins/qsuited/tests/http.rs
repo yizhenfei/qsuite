@@ -2862,7 +2862,7 @@ async fn autoscaler_settings_validate_persist_and_release() {
         )
     };
     let router = reload();
-    let expected = json!({"enabled":true,"max_instances":3,"idle_shutdown_secs":120,"allow_pay_as_you_go_fallback":false});
+    let expected = json!({"scale_up_debounce_secs":60,"target_backlog_secs":300,"check_interval_secs":20,"boot_timeout_secs":420,"boot_estimate_secs":120,"enabled":true,"max_instances":3,"idle_shutdown_secs":120,"allow_pay_as_you_go_fallback":false});
     let saved = api(
         &router,
         Method::PUT,

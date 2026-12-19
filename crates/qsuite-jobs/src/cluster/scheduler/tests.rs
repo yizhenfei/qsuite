@@ -425,6 +425,22 @@ async fn memory_failure_escalates_once_and_drain_is_reversible() {
     assert!(c.scheduler.lock().unwrap().costs.is_empty());
 }
 #[test]
+fn scaling_candidates_receive_no_new_chunks_until_retained_again() {
+    let mut scheduler = ComputeScheduler::default();
+    let (local, _rx1) = node(1, 2);
+    let (elastic, _rx2) = node(2, 32);
+    let mut nodes = BTreeMap::from([(1, local), (2, elastic)]);
+    let input = Arc::new(Input::new(seeds(16), None).unwrap());
+    scheduler.submit(batch(1, 1, input), TaskPriority::Normal);
+    scheduler.surplus.insert(2);
+    let now = Instant::now();
+    let first = scheduler.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(first.worker, 1);
+    scheduler.surplus.clear();
+    let second = scheduler.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(second.worker, 2);
+}
+#[test]
 fn wfq_sustained_service_is_per_task_and_corrected_by_actual_cost() {
     let mut s = ComputeScheduler::default();
     let (n, _rx) = node(1, 1);

@@ -63,23 +63,6 @@ fn require_available(tx: &Transaction<'_>, include_paused: bool) -> Result<()> {
 }
 
 impl Store {
-    pub(crate) fn has_running_curation(&self) -> Result<bool> {
-        Ok(self
-            .pool
-            .read()
-            .prepare("SELECT 1 FROM factor_curation_runs WHERE status='running'")?
-            .exists([])?)
-    }
-
-    pub(crate) fn list_active_background_tasks(&self) -> Result<Vec<BackgroundTask>> {
-        many(
-            &self.pool.read(),
-            "SELECT * FROM background_tasks WHERE status IN ('queued','running') ORDER BY task_id",
-            [],
-            task_row,
-        )
-    }
-
     pub(crate) fn active_background_tasks(&self) -> Result<u64> {
         Ok(self.pool.read().query_row(
             "SELECT count(*) FROM background_tasks WHERE status IN ('queued','running')",

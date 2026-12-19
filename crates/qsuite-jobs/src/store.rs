@@ -891,6 +891,17 @@ pub enum JobSortOrder {
 #[serde(deny_unknown_fields)]
 pub struct AutoscalerSettingsOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_up_debounce_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_backlog_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_interval_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_estimate_secs: Option<u64>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_instances: Option<usize>,
@@ -1805,6 +1816,24 @@ impl Store {
         self.get_settings("autoscaler_settings")
     }
 
+    pub(crate) fn autoscaler_release_pending(&self) -> Result<bool> {
+        self.get_settings("autoscaler_release_pending")
+    }
+
+    pub(crate) fn save_autoscaler_change(
+        &self,
+        value: &AutoscalerSettingsOverride,
+        release: bool,
+    ) -> Result<()> {
+        let raw = serde_json::to_string(value)?;
+        self.pool.write_tx(|tx| {
+            Self::set_settings_in(tx, "autoscaler_settings", &raw)?;
+            if release {
+                Self::set_settings_in(tx, "autoscaler_release_pending", "true")?;
+            }
+            Ok(())
+        })
+    }
     pub fn set_autoscaler_settings(&self, value: &AutoscalerSettingsOverride) -> Result<()> {
         self.set_settings("autoscaler_settings", value)
     }
@@ -1824,15 +1853,17 @@ impl Store {
 
     fn set_settings(&self, key: &'static str, value: &impl Serialize) -> Result<()> {
         let raw = serde_json::to_string(value)?;
-        self.pool.write_tx(move |tx| {
-            tx.execute(
+        self.pool
+            .write_tx(move |tx| Self::set_settings_in(tx, key, &raw))
+    }
+    fn set_settings_in(tx: &rusqlite::Transaction<'_>, key: &str, raw: &str) -> Result<()> {
+        tx.execute(
                 "INSERT INTO settings(key,value_json,updated_at)
                 VALUES (?1,?2,?3)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
                 params![key, raw, now()],
             )?;
-            Ok(())
-        })
+        Ok(())
     }
 
     pub(crate) fn sync_error(&self, source: &PricingSource, error: &str) -> Result<()> {

@@ -1217,7 +1217,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
         .await
         .unwrap();
     wait(|| waiting(first.id)).await;
-    assert!(m.demand_cores().unwrap() > 0);
+    wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
     assert_eq!(
         m.cancel_study_combine_run(study.name.clone(), first.id)
             .await
@@ -1225,7 +1225,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             .status,
         StudyCombineRunStatus::Cancelled
     );
-    assert_eq!(m.demand_cores().unwrap(), 0);
+    wait(|| m.scheduler_demand().scalable_core_secs() <= 0.).await;
     let run = m
         .start_study_combine(study.name.clone(), input, false)
         .await
@@ -1331,10 +1331,11 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     worker.kill().await.unwrap();
     wait(|| m.cluster_status().workers.is_empty()).await;
     assert_eq!(m.advance_study(&study.name).unwrap().current_segment_seq, 2);
-    assert!(m.demand_cores().unwrap() > 0);
+    wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
     assert_eq!(factor().segment_evals.len(), 1);
     let _eval = cluster.remote("holdout", 2).await;
-    wait(|| factor().segment_evals.len() == 2 && m.demand_cores().unwrap() == 0).await;
+    wait(|| factor().segment_evals.len() == 2 && m.scheduler_demand().scalable_core_secs() <= 0.)
+        .await;
     check_cache(m, ["training", "holdout"]);
     cluster.finish().await;
 }

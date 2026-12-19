@@ -7,6 +7,7 @@ mod tests;
 
 use super::batch::Input;
 use super::*;
+use crate::{Capacity, DemandSlice};
 use qsuite_storage::{
     sqlite::SqlitePool,
     tasks::{ComputeCostStat, TaskPriority, TaskStore},
@@ -23,6 +24,9 @@ const REFILL: f64 = 5.;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SchedulerDemandSnapshot {
+    pub work: Vec<DemandSlice>,
+    #[serde(skip)]
+    pub releases: HashMap<u64, Vec<(usize, f64)>>,
     pub unassigned: f64,
     pub worker_queued: f64,
     pub in_flight_remaining: f64,
@@ -208,6 +212,7 @@ pub(super) struct ComputeScheduler {
     costs: HashMap<String, ComputeCostStat>,
     forecasts: HashMap<i64, SupplyForecast>,
     stats: SchedulerDemandSnapshot,
+    surplus: HashSet<u64>,
 }
 struct Choice {
     worker: u64,
@@ -310,11 +315,20 @@ impl ComputeScheduler {
                 continue;
             }
             let c = retry.map(|i| &b.retries[i]);
+            let retained_capable = !self.surplus.is_empty()
+                && nodes.iter().any(|(id, n)| {
+                    !self.surplus.contains(id)
+                        && n.active()
+                        && (local || n.remote())
+                        && n.hello.capabilities.supports(&b.input.payload)
+                        && c.is_none_or(|c| n.hello.memory_limit_mb >= c.min_memory)
+                });
             let candidates: Vec<_> = gaps
                 .iter()
                 .filter(|(id, _)| {
                     let n = &nodes[id];
-                    n.hello.capabilities.supports(&b.input.payload)
+                    (!retained_capable || !self.surplus.contains(id))
+                        && n.hello.capabilities.supports(&b.input.payload)
                         && c.is_none_or(|c| n.hello.memory_limit_mb >= c.min_memory)
                 })
                 .collect();
@@ -509,7 +523,7 @@ impl ComputeScheduler {
         now: Instant,
     ) -> SchedulerDemandSnapshot {
         let mut s = self.stats.clone();
-        for n in nodes.values() {
+        for (&id, n) in nodes {
             if !n.active() || (!local && !n.remote()) {
                 continue;
             }
@@ -519,6 +533,10 @@ impl ComputeScheduler {
                     && (p.reply.is_closed() || (load.serial && load.remaining(n, req).1))
                 {
                     reserved += load.threads;
+                    s.releases.entry(id).or_default().push((
+                        load.threads,
+                        load.remaining(n, req).0 / load.threads.max(1) as f64,
+                    ));
                     if load.serial {
                         s.serial_threads += 1;
                     }
@@ -527,20 +545,48 @@ impl ComputeScheduler {
             s.available_threads += n.effective_threads().saturating_sub(reserved);
         }
         for b in self.batches.values() {
+            let slice = |core_secs, parallelism: usize, min_memory_mb| DemandSlice {
+                task_id: b.task_id.task_id(),
+                kind: b.input.payload.kind(),
+                lightgbm: b.input.payload.requires_lightgbm(),
+                min_memory_mb,
+                core_secs,
+                parallelism: parallelism.max(1),
+            };
             if b.cursor < b.input.len() {
-                s.unassigned += b.input.units(b.cursor..b.input.len()) as f64
+                let w = b.input.units(b.cursor..b.input.len()) as f64
                     * self.unit(b.input.payload.kind());
+                s.unassigned += w;
+                let limit = if b.input.len() > 1 {
+                    b.input.len() - b.cursor
+                } else {
+                    b.input.work_units
+                };
+                s.work.push(slice(w, b.input.max_parallelism.min(limit), 0));
             }
-            s.unassigned += b.retries.iter().map(|c| c.estimate).sum::<f64>();
+            for c in &b.retries {
+                s.unassigned += c.estimate;
+                s.work.push(slice(
+                    c.estimate,
+                    c.range.len().min(b.input.max_parallelism),
+                    c.min_memory,
+                ));
+            }
             for a in b.active.values() {
                 let Some(n) = nodes.get(&a.worker) else {
                     s.unassigned += a.chunk.estimate;
+                    s.work
+                        .push(slice(a.chunk.estimate, a.load.threads, a.chunk.min_memory));
                     continue;
                 };
                 if !n.pending.contains_key(&a.req_id) {
                     continue;
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
+                if !waiting && (!running || !a.load.serial) {
+                    s.work
+                        .push(slice(remaining, a.load.threads, a.chunk.min_memory));
+                }
                 if waiting {
                     s.memory_wait_core_secs += remaining;
                 } else if !running {
@@ -555,13 +601,57 @@ impl ComputeScheduler {
             .values()
             .filter(|f| f.expires_at > now && f.units > 0 && f.max_parallelism > 0)
         {
-            s.forecast_core_secs += f.units as f64 * self.unit(f.kind);
+            let w = f.units as f64 * self.unit(f.kind);
+            s.work.push(DemandSlice {
+                task_id: Some(f.task_id),
+                kind: f.kind,
+                lightgbm: matches!(f.kind, ComputeKind::RunCombine | ComputeKind::EvalLgbm),
+                min_memory_mb: 0,
+                core_secs: w,
+                parallelism: f.max_parallelism.min(f.units),
+            });
+            s.forecast_core_secs += w;
             s.forecast_parallelism += f.max_parallelism.min(f.units);
         }
         s
     }
 }
 impl WorkerCluster {
+    pub(crate) fn scaling_snapshot(
+        &self,
+    ) -> (
+        SchedulerDemandSnapshot,
+        ClusterStatusSnapshot,
+        Option<Capacity>,
+    ) {
+        let scheduler = self.scheduler.lock().unwrap();
+        let nodes = self.nodes.lock().unwrap();
+        let local = self.local_limit() > 0;
+        let demand = scheduler.snapshot(&nodes, local, Instant::now());
+        let boot = (local
+            && !self.local_failed.load(Ordering::Acquire)
+            && !nodes
+                .values()
+                .any(|n| !n.remote() && (n.active() || n.manual))
+            && (demand.unassigned > 0. || demand.forecast_core_secs > 0.))
+            .then(|| Capacity {
+                ready_secs: 1.,
+                threads: self
+                    .worker
+                    .compute_threads
+                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
+                memory_mb: self.worker.memory_limit_mb.unwrap_or(u64::MAX),
+                capabilities: WorkerCapabilities::new(true),
+            });
+        (demand, self.snapshot_locked(&nodes), boot)
+    }
+    pub(crate) fn concentrate(&self, surplus: HashSet<u64>) {
+        let mut scheduler = self.scheduler.lock().unwrap();
+        if scheduler.surplus != surplus {
+            scheduler.surplus = surplus;
+            self.updates.send_replace(());
+        }
+    }
     pub(crate) fn demand_snapshot(&self) -> SchedulerDemandSnapshot {
         self.scheduler.lock().unwrap().snapshot(
             &self.nodes.lock().unwrap(),
@@ -577,12 +667,14 @@ impl WorkerCluster {
             .retain(|_, v| v.expires_at > now && v.units > 0);
         if f.kind != ComputeKind::FinalizeRound && f.expires_at > now {
             scheduler.forecasts.insert(f.task_id, f);
+            self.scale_wake.notify_one();
         }
     }
     pub(crate) fn end_epoch(&self, id: i64, epoch: i64) {
         let mut s = self.scheduler.lock().unwrap();
         if s.forecasts.get(&id).is_some_and(|f| f.run_epoch == epoch) {
             s.forecasts.remove(&id);
+            self.scale_wake.notify_one();
         }
         if !s.batches.values().any(|b| b.task_id.task_id() == Some(id)) {
             s.flows.retain(|k, _| k.task_id() != Some(id));
@@ -651,6 +743,7 @@ impl WorkerCluster {
     pub(super) fn release_batch(&self, batch: u64) {
         let mut s = self.scheduler.lock().unwrap();
         if let Some(b) = s.batches.remove(&batch) {
+            self.scale_wake.notify_one();
             let mut nodes = self.nodes.lock().unwrap();
             for a in b.active.values() {
                 s.flows.get_mut(&b.task_id).unwrap().service -= a.chunk.estimate / a.weight;

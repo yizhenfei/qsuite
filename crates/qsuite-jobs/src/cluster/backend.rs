@@ -113,6 +113,7 @@ impl Dispatch {
                         },
                         priority,
                     );
+                    cluster.scale_wake.notify_one();
                     cluster.updates.send_replace(());
                     return Ok(Ticket(cluster.clone(), batch_id));
                 }
@@ -309,7 +310,7 @@ impl Dispatch {
                 };
                 if !local && cluster.local_limit() > 0 && !startup_failed {
                     if let Err(e) = cluster.ensure_local(&self.drain).await {
-                        if !capable {
+                        if !capable && !cluster.cloud_enabled.load(Ordering::Acquire) {
                             return Err(e);
                         }
                         tracing::warn!(error=%e,"local worker startup failed");
@@ -317,7 +318,7 @@ impl Dispatch {
                     }
                     continue;
                 }
-                if online && !capable {
+                if online && !capable && !cluster.cloud_enabled.load(Ordering::Acquire) {
                     return Err(ProtoError::CapabilityUnavailable(format!(
                         "no qworker supports {:?}{}",
                         input.payload.kind(),
@@ -328,7 +329,7 @@ impl Dispatch {
                         }
                     )));
                 }
-                if min_memory > 0 && !memory {
+                if min_memory > 0 && !memory && !cluster.cloud_enabled.load(Ordering::Acquire) {
                     return Err(ProtoError::InsufficientMemory(format!(
                         "no compatible worker with at least {min_memory} MiB"
                     )));
