@@ -614,6 +614,14 @@ async fn local_reuse_cancel_idle_and_daemon_drain() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 2).await;
     let manager = cluster.manager.clone();
+    manager
+        .update_site_settings(UpdateSiteSettingsInput {
+            memory_limit_mb: Some(Some(1024)),
+            field_cache_mb: Some(Some(256)),
+            dedup_panel_cache_mb: Some(Some(256)),
+            ..Default::default()
+        })
+        .unwrap();
     let first = cluster.job(1, None);
     respond(
         server.request().await.0,
@@ -621,7 +629,9 @@ async fn local_reuse_cancel_idle_and_daemon_drain() {
     )
     .await;
     let (_blocked, _) = server.request().await;
-    let pid = manager.cluster_status().workers[0].hello.pid;
+    let worker = &manager.cluster_status().workers[0].hello;
+    assert_eq!(worker.memory_limit_mb, 1024);
+    let pid = worker.pid;
     let second = cluster.submit();
     let (socket, body) = server.request().await;
     assert!(!body.to_string().contains("mock-toml-key"));
