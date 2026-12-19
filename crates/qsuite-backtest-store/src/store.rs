@@ -324,6 +324,14 @@ impl BacktestStore {
 
     pub fn export_run(&self, target: &str, out_dir: &Path) -> Result<BacktestRunSummary> {
         let run = self.get_run(target)?;
+        for extra in ["orders.csv", "positions.csv"] {
+            if out_dir.join(extra).try_exists()? {
+                return Err(BacktestStoreError::Conflict(format!(
+                    "output directory {} already contains {extra} which archived export cannot replace; choose a separate directory",
+                    out_dir.display()
+                )));
+            }
+        }
         create_dir_all(out_dir)?;
         let mut summary = BufWriter::new(File::create(out_dir.join("summary.json"))?);
         serde_json::to_writer_pretty(&mut summary, &run.summary)?;
