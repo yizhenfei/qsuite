@@ -337,11 +337,34 @@ impl Dispatch {
         if !s.settle(&a, stats, false) {
             return Ok(());
         }
-        if s.batches[&a.batch_id].pinned_worker.is_some() {
+        let batch = s.batches.get_mut(&a.batch_id).unwrap();
+        if batch.pinned_worker.is_some() {
             return Err(error);
         }
         let mut c = a.chunk;
         c.failures += 1;
+        c.avoid = Some(a.worker);
+        c.memory_retry = matches!(error, ProtoError::InsufficientMemory(_));
+        if c.memory_retry || matches!(error, ProtoError::TooLarge) {
+            let mid = batch.input.split_point(&c.range);
+            let try_larger = c.memory_retry && c.failures == 1 && mid.is_some() && {
+                let local = self.cluster.local_limit() > 0;
+                self.cluster.nodes.lock().unwrap().values().any(|n| {
+                    n.usable(local)
+                        && n.hello.memory_limit_mb > a.memory
+                        && !n.telemetry.memory_pressure
+                        && n.hello.capabilities.supports(&batch.input.payload)
+                })
+            };
+            tracing::warn!(task_id = ?self.workload.task_id(), worker = a.worker,
+                kind = ?batch.input.payload.kind(), range = ?c.range, attempt = c.failures,
+                split = mid.is_some() && !try_larger, %error, "worker rejected chunk");
+            if !try_larger && let Some(mid) = mid {
+                batch.retry_smaller(c, mid);
+                self.cluster.updates.send_replace(());
+                return Ok(());
+            }
+        }
         if c.failures >= 3
             && let Some(id) = self.workload.task_id()
         {
@@ -355,17 +378,15 @@ impl Dispatch {
         if c.failures >= 4 {
             return Err(error);
         }
-        c.avoid = Some(a.worker);
         c.retry_at = Instant::now() + Duration::from_millis(100 << (c.failures - 1));
         match error {
-            ProtoError::InsufficientMemory(_) => {
-                c.min_memory = a.memory.saturating_add(1);
-                c.retry_at = Instant::now();
-            }
-            ProtoError::ManifestMismatch(_) | ProtoError::Storage(_) => {}
+            ProtoError::InsufficientMemory(_) if c.failures == 1 => c.retry_at = Instant::now(),
+            ProtoError::InsufficientMemory(_)
+            | ProtoError::ManifestMismatch(_)
+            | ProtoError::Storage(_) => {}
             _ => return Err(error),
         }
-        s.batches.get_mut(&a.batch_id).unwrap().retries.push(c);
+        batch.retries.push(c);
         self.cluster.updates.send_replace(());
         Ok(())
     }
@@ -442,29 +463,27 @@ impl Dispatch {
         state: &mut WorkerWait,
         pinned_worker: Option<u64>,
         payload: Option<&ComputeRequest>,
-        min_memory: u64,
+        waiting_for_memory: bool,
     ) -> Result<bool, ProtoError> {
         let cluster = &self.cluster;
         loop {
             self.check_drain()?;
-            let (local, online, capable, memory) = {
+            let (local, online, capable) = {
                 let nodes = cluster.nodes.lock().unwrap();
                 let local_enabled = cluster.local_limit() > 0;
                 let mut local = false;
                 let mut online = false;
                 let mut capable = false;
-                let mut memory = false;
                 for (&id, n) in nodes.iter() {
                     local |= !n.remote() && (n.active() || n.manual);
                     if n.usable(local_enabled) && pinned_worker.is_none_or(|target| target == id) {
                         online = true;
                         if payload.is_none_or(|req| n.hello.capabilities.supports(req)) {
                             capable = true;
-                            memory |= n.hello.memory_limit_mb >= min_memory;
                         }
                     }
                 }
-                (local, online, capable, memory)
+                (local, online, capable)
             };
             if let Some(id) = pinned_worker
                 && !online
@@ -504,17 +523,12 @@ impl Dispatch {
                     }
                 )));
             }
-            if min_memory > 0 && !memory && !can_scale {
-                return Err(ProtoError::InsufficientMemory(format!(
-                    "no compatible worker with at least {min_memory} MiB"
-                )));
-            }
             if !online && self.drain.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
             }
             let reason = if !online || !capable {
                 Some("worker")
-            } else if min_memory > 0 && !memory {
+            } else if waiting_for_memory {
                 Some("memory")
             } else {
                 None
@@ -536,7 +550,7 @@ impl Dispatch {
                 return Err(ProtoError::Cancelled);
             }
             self.epoch = Some(self.context()?.0);
-            if self.workers_ready(&mut state, None, None, 0).await? {
+            if self.workers_ready(&mut state, None, None, false).await? {
                 let nodes = self.cluster.nodes.lock().unwrap();
                 let local = self.cluster.local_limit() > 0;
                 let shards: Vec<_> = nodes
@@ -601,13 +615,10 @@ impl Dispatch {
                     ordered.push((worker, response));
                 }
             }
-            let (pending, min_memory) = {
+            let (pending, waiting_for_memory) = {
                 let s = cluster.scheduler.lock().unwrap();
                 let b = &s.batches[&ticket.1];
-                (
-                    b.pending(),
-                    b.retries.iter().map(|c| c.min_memory).max().unwrap_or(0),
-                )
+                (b.pending(), b.waiting_for_memory())
             };
             if !pending && tasks.is_empty() {
                 self.context()?;
@@ -620,9 +631,15 @@ impl Dispatch {
                 return Err(ProtoError::Cancelled);
             }
             if pending {
-                self.workers_ready(&mut state, pinned_worker, Some(&input.payload), min_memory)
-                    .await?;
+                self.workers_ready(
+                    &mut state,
+                    pinned_worker,
+                    Some(&input.payload),
+                    waiting_for_memory,
+                )
+                .await?;
                 if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
+                    state.set(None);
                     if let Err(e) = self.send(&input, &a) {
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
                             n.complete(a.req_id, cluster.grace);

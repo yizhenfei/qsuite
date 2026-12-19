@@ -183,10 +183,11 @@ impl TaskManager {
         }
         match result? {
             Ok(()) => Ok(None),
-            Err(FactorStoreError::Storage(_))
+            Err(FactorStoreError::Storage(error))
                 if failures < RETRY_SECONDS.len()
                     && self.task(id)?.status == TaskStatus::Running =>
             {
+                tracing::warn!(task_id = id, attempt = failures + 1, %error, "retrying factor set build");
                 Ok(Some(Duration::from_secs(RETRY_SECONDS[failures])))
             }
             Err(err) => Err(err.into()),

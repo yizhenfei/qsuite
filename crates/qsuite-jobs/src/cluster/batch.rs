@@ -177,6 +177,11 @@ impl Input {
             range.len()
         }
     }
+    pub fn split_point(&self, range: &Range<usize>) -> Option<usize> {
+        let first = self.ends.partition_point(|&n| n <= range.start);
+        let last = self.ends.partition_point(|&n| n < range.end);
+        (first < last).then(|| self.ends[first + (last - first - 1) / 2])
+    }
     pub fn end(&self, start: usize, target: usize) -> Result<usize, ProtoError> {
         if self.ends.is_empty() {
             return Ok(1);

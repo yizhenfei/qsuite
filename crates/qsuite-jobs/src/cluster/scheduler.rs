@@ -108,7 +108,7 @@ pub(super) struct Chunk {
     pub estimate: f64,
     pub failures: u32,
     pub retry_at: Instant,
-    pub min_memory: u64,
+    pub memory_retry: bool,
     pub avoid: Option<u64>,
 }
 pub(super) struct ComputeBatch {
@@ -132,7 +132,36 @@ impl ComputeBatch {
         self.cursor < self.input.len() || !self.retries.is_empty()
     }
     fn retry(&self, now: Instant) -> Option<usize> {
-        self.retries.iter().position(|c| c.retry_at <= now)
+        self.retries
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.retry_at <= now)
+            .min_by_key(|(_, c)| c.range.start)
+            .map(|(i, _)| i)
+    }
+    pub fn waiting_for_memory(&self) -> bool {
+        self.active.is_empty()
+            && !self.retries.is_empty()
+            && self.retries.iter().all(|c| c.memory_retry)
+            && (self.cursor == self.input.len()
+                || (self.streaming && self.buffered_result_bytes >= STREAM_BUFFER_WATERMARK))
+    }
+    pub fn retry_smaller(&mut self, mut chunk: Chunk, mid: usize) {
+        let right = mid..chunk.range.end;
+        let total = self.input.units(chunk.range.clone());
+        let estimate =
+            chunk.estimate * self.input.units(right.clone()) as f64 / total.max(1) as f64;
+        chunk.range.end = mid;
+        chunk.estimate -= estimate;
+        chunk.failures = 0;
+        chunk.retry_at = Instant::now();
+        self.retries.push(Chunk {
+            range: right,
+            chunk_id: mid as u64,
+            estimate,
+            ..chunk.clone()
+        });
+        self.retries.push(chunk);
     }
 }
 #[derive(Clone)]
@@ -202,7 +231,11 @@ impl Node {
                 });
             }
         }
-        if count >= 32 {
+        if count >= 32
+            || (count > 0
+                && (self.telemetry.memory_pressure
+                    || self.telemetry.wait_reason.as_deref() == Some("memory")))
+        {
             return None;
         }
         let seconds = used / threads;
@@ -331,9 +364,10 @@ impl ComputeScheduler {
             let eligible = |id: u64, n: &Node| {
                 b.pinned_worker.is_none_or(|target| id == target)
                     && n.hello.capabilities.supports(&b.input.payload)
-                    && c.is_none_or(|c| n.hello.memory_limit_mb >= c.min_memory)
             };
-            let retained_capable = !self.surplus.is_empty()
+            let memory_retry = c.is_some_and(|c| c.memory_retry);
+            let retained_capable = !memory_retry
+                && !self.surplus.is_empty()
                 && nodes.iter().any(|(id, n)| {
                     !self.surplus.contains(id) && n.usable(local) && eligible(*id, n)
                 });
@@ -343,6 +377,28 @@ impl ComputeScheduler {
                     (!retained_capable || !self.surplus.contains(id)) && eligible(**id, &nodes[id])
                 })
                 .collect();
+            if memory_retry {
+                let score = |id: u64| {
+                    let n = &nodes[&id];
+                    let t = &n.telemetry;
+                    let limit = if t.memory_safe_limit_mb == 0 {
+                        n.hello.memory_limit_mb
+                    } else {
+                        t.memory_safe_limit_mb.min(n.hello.memory_limit_mb)
+                    };
+                    (
+                        !t.memory_pressure && t.wait_reason.as_deref() != Some("memory"),
+                        c.is_none_or(|c| c.avoid != Some(id)),
+                        n.pending.is_empty(),
+                        limit
+                            .saturating_sub(t.memory_used_mb)
+                            .saturating_sub(t.memory_reserved_mb),
+                    )
+                };
+                if let Some(best) = candidates.iter().map(|(id, _)| score(**id)).max() {
+                    candidates.retain(|(id, _)| score(**id) == best);
+                }
+            }
             use qsuite_factor_types::gru::{DevicePreference, GruBackendCapability};
             if let ComputeRequest::RunGruTrain(req) = &b.input.payload
                 && req.device_preference == DevicePreference::Auto
@@ -473,7 +529,7 @@ impl ComputeScheduler {
                 estimate: choice.estimate,
                 failures: 0,
                 retry_at: now,
-                min_memory: 0,
+                memory_retry: false,
                 avoid: None,
             }
         };
@@ -574,11 +630,11 @@ impl ComputeScheduler {
             s.available_threads += n.effective_threads().saturating_sub(reserved);
         }
         for b in self.batches.values() {
-            let slice = |core_secs, parallelism: usize, min_memory_mb| DemandSlice {
+            let slice = |core_secs, parallelism: usize| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: b.input.payload.kind(),
                 lightgbm: b.input.payload.requires_lightgbm(),
-                min_memory_mb,
+                min_memory_mb: 0,
                 core_secs,
                 parallelism: parallelism.max(1),
             };
@@ -591,21 +647,19 @@ impl ComputeScheduler {
                 } else {
                     b.input.work_units
                 };
-                s.work.push(slice(w, b.input.max_parallelism.min(limit), 0));
+                s.work.push(slice(w, b.input.max_parallelism.min(limit)));
             }
             for c in &b.retries {
                 s.unassigned += c.estimate;
                 s.work.push(slice(
                     c.estimate,
                     c.range.len().min(b.input.max_parallelism),
-                    c.min_memory,
                 ));
             }
             for a in b.active.values() {
                 let Some(n) = nodes.get(&a.worker) else {
                     s.unassigned += a.chunk.estimate;
-                    s.work
-                        .push(slice(a.chunk.estimate, a.load.threads, a.chunk.min_memory));
+                    s.work.push(slice(a.chunk.estimate, a.load.threads));
                     continue;
                 };
                 if !n.pending.contains_key(&a.req_id) {
@@ -613,8 +667,7 @@ impl ComputeScheduler {
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
                 if !waiting && (!running || !a.load.serial) {
-                    s.work
-                        .push(slice(remaining, a.load.threads, a.chunk.min_memory));
+                    s.work.push(slice(remaining, a.load.threads));
                 }
                 if waiting {
                     s.memory_wait_core_secs += remaining;

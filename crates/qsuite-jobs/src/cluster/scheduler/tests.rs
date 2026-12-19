@@ -694,18 +694,113 @@ async fn memory_failure_escalates_once_and_drain_is_reversible() {
         );
         let (retry, range) = request(&mut large).await;
         assert_eq!(range, items);
-        reply(
-            &c,
-            2,
-            retry,
-            &range,
-            Some(ProtoError::InsufficientMemory("large".into())),
-        );
+        reply(&c, 2, retry, &range, None);
     };
     let (result, ()) = tokio::join!(backend.compute(seeds(2), None), serve);
-    assert!(matches!(result, Err(ProtoError::InsufficientMemory(_))));
+    result.unwrap();
+    assert_eq!(c.demand_snapshot().retry_core_secs, 2.);
+    assert_eq!(
+        c.scheduler.lock().unwrap().costs["EvalSeeds"].sample_count,
+        1
+    );
+}
+#[tokio::test]
+async fn equal_memory_cloud_workers_split_rejected_prefix_without_stalling() {
+    let (_dir, c) = cluster();
+    c.set_limit(0);
+    c.cloud_enabled.store(true, Ordering::Release);
+    let (id, mut backend) = task_backend(&c);
+    let mut receivers = Vec::new();
+    for worker in 2..6 {
+        let (mut n, rx) = node(worker, 16);
+        n.hello.memory_limit_mb = 26624;
+        n.hello.total_memory_mb = 32768;
+        c.nodes.lock().unwrap().insert(worker, n);
+        receivers.push((worker, rx));
+    }
+    let serve = async {
+        let mut received = HashSet::new();
+        let mut rejected = false;
+        let mut splits = 0;
+        while received.len() < 1900 {
+            for (worker, rx) in &mut receivers {
+                if rx.is_empty() {
+                    continue;
+                }
+                let (req, items) = request(rx).await;
+                if !rejected && items[0] == 0 {
+                    assert_eq!(items.len(), 320);
+                    rejected = true;
+                    reply(
+                        &c,
+                        *worker,
+                        req,
+                        &items,
+                        Some(ProtoError::InsufficientMemory("busy".into())),
+                    );
+                    continue;
+                }
+                if items[0] < 320 {
+                    splits += 1;
+                    assert_eq!(items.len(), 160);
+                }
+                assert!(items.iter().all(|i| received.insert(*i)));
+                reply(&c, *worker, req, &items, None);
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(splits, 2);
+    };
+    let (out, ()) = timeout(Duration::from_secs(4), async {
+        tokio::join!(backend.compute(seeds(1900), None), serve)
+    })
+    .await
+    .unwrap();
+    let ComputeResponse::SeedsEvaluated(out) = out.unwrap() else {
+        panic!()
+    };
+    assert!(out.items.iter().map(|i| i.factor_id).eq(0..1900));
+    assert_eq!(c.demand_snapshot().retry_core_secs, 320.);
+    assert_eq!(c.demand_snapshot().scalable_core_secs(), 0.);
+    let record: (Option<String>, f64) = c.pool.read().query_row(
+        "SELECT wait_reason,total_core_secs FROM tasks JOIN task_stats USING(task_id) WHERE task_id=?",
+        [id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(record, (None, 2220.));
+}
+#[tokio::test]
+async fn indivisible_memory_failure_is_bounded_even_with_cloud_enabled() {
+    let (_dir, c) = cluster();
+    c.cloud_enabled.store(true, Ordering::Release);
+    let (id, mut backend) = task_backend(&c);
+    let mut local = attach(&c, 1);
+    let serve = async {
+        for _ in 0..4 {
+            let (req, items) = request(&mut local).await;
+            reply(
+                &c,
+                1,
+                req,
+                &items,
+                Some(ProtoError::InsufficientMemory("too big".into())),
+            );
+        }
+    };
+    let (out, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(backend.compute(seeds(1), None), serve)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(out,Err(ProtoError::InsufficientMemory(e)) if e=="too big"));
     assert_eq!(c.demand_snapshot().retry_core_secs, 4.);
     assert!(c.scheduler.lock().unwrap().costs.is_empty());
+    let wait: Option<String> = c
+        .pool
+        .read()
+        .query_row("SELECT wait_reason FROM tasks WHERE task_id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(wait, None);
 }
 #[test]
 fn scaling_candidates_receive_no_new_chunks_until_retained_again() {
@@ -881,6 +976,9 @@ fn caps_grouping_and_response_identity() {
     let probe = Input::new(req, None).unwrap();
     assert_eq!(probe.end(0, 1).unwrap(), 3);
     assert_eq!(probe.end(3, 1).unwrap(), 5);
+    assert_eq!(probe.split_point(&(0..3)), None);
+    assert_eq!(probe.split_point(&(0..5)), Some(3));
+    assert_eq!(probe.split_point(&(3..6)), Some(5));
 }
 
 #[test]
@@ -932,7 +1030,7 @@ fn stream_watermark_allows_gap_retries() {
         estimate: 1.,
         failures: 1,
         retry_at: now,
-        min_memory: 0,
+        memory_retry: false,
         avoid: None,
     });
     assert_eq!(
