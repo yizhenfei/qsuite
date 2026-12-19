@@ -428,6 +428,17 @@ impl Booster {
         ncol: usize,
         num_iteration: usize,
     ) -> Result<Vec<f64>, LgbmError> {
+        self.predict_row_major_f32_with_threads(x, nrow, ncol, num_iteration, None)
+    }
+
+    pub fn predict_row_major_f32_with_threads(
+        &self,
+        x: &[f32],
+        nrow: usize,
+        ncol: usize,
+        num_iteration: usize,
+        num_threads: Option<usize>,
+    ) -> Result<Vec<f64>, LgbmError> {
         if nrow == 0 && x.is_empty() {
             return Ok(Vec::new());
         }
@@ -438,6 +449,11 @@ impl Booster {
             ));
         }
         let num_iteration = checked_int(num_iteration, "num_iteration")?;
+        let param_cstr = num_threads
+            .map(|n| CString::new(format!("num_threads={}", n.max(1))))
+            .transpose()
+            .map_err(|_| LgbmError::InvalidInput("invalid predict parameter string".into()))?;
+        let param_ptr = param_cstr.as_ref().map_or(c"".as_ptr(), |s| s.as_ptr());
         let mut predictions = vec![0.0; nrow];
         let mut out_len = 0;
         check_native(&self.api, unsafe {
@@ -451,7 +467,7 @@ impl Booster {
                 ffi::C_API_PREDICT_NORMAL,
                 0,
                 num_iteration,
-                c"".as_ptr(),
+                param_ptr,
                 &mut out_len,
                 predictions.as_mut_ptr(),
             )

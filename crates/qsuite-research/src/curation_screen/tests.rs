@@ -33,6 +33,7 @@ impl KernelBackend for Probe {
         let frame = MasterToWorker::Request {
             req_id: 1,
             manifest_id: None,
+            estimated_core_secs: None,
             payload: req,
         }
         .encode()?;

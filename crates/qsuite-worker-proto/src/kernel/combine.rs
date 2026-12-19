@@ -50,13 +50,18 @@ impl KernelSession<'_> {
                 })
             })
             .collect::<Result<Vec<_>, ProtoError>>()?;
+        let lease = self.lease_external(self.pool.num_threads(), stop)?;
+        let threads = lease.as_ref().map_or_else(
+            || self.pool.effective_threads(),
+            ExternalThreadLease::threads,
+        );
         let (panel_scope, mut report) = run_combine_with_progress(
             self.data,
             &inputs,
             &eval,
             &req.combine_config,
             self.lgbm_library_path,
-            Some(self.pool.effective_threads()),
+            Some(threads),
             || stop.load(Ordering::Acquire),
             Some(&mut |event| {
                 if let Some(callback) = &mut progress {
@@ -93,6 +98,11 @@ impl KernelSession<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
         check_stop(stop)?;
+        let lease = self.lease_external(self.pool.num_threads(), stop)?;
+        let threads = lease.as_ref().map_or_else(
+            || self.pool.effective_threads(),
+            ExternalThreadLease::threads,
+        );
         let ctx = EvalContext::prepare(self.data, &eval, warmup, FieldSet::from_batch(&checked))?;
         let signals = predict_on_view_with_runtime(
             ctx.0,
@@ -100,7 +110,7 @@ impl KernelSession<'_> {
             &checked,
             &req.fold_models,
             self.lgbm_library_path,
-            Some(self.pool.effective_threads()),
+            Some(threads),
             || stop.load(Ordering::Acquire),
         )?;
         check_stop(stop)?;

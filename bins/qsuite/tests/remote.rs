@@ -166,6 +166,38 @@ fn config_init_and_auth() {
     let mut cmd = m.cli(&format!("capabilities --url {} --token flag", m.url));
     cmd.env("QSUITE_URL", "bad").env("QSUITE_TOKEN", "override");
     m.execute(cmd, vec![("GET /capabilities", json!({}))], "flag", true);
+
+    // Explicit unknown profile must fail loudly even when QSUITE_URL is set.
+    let (err, _) = m.execute(m.cli("--profile typo auth whoami"), vec![], "", false);
+    assert!(
+        err.as_str().unwrap().contains("unknown profile 'typo'"),
+        "{err}"
+    );
+    let mut cmd = m.cli("--profile typo auth whoami");
+    cmd.env("QSUITE_URL", &m.url);
+    let (err, _) = m.execute(cmd, vec![], "", false);
+    assert!(
+        err.as_str().unwrap().contains("unknown profile 'typo'"),
+        "{err}"
+    );
+    let mut cmd = m.cli("auth whoami");
+    cmd.env("QSUITE_PROFILE", "missing_env")
+        .env("QSUITE_URL", &m.url);
+    let (err, _) = m.execute(cmd, vec![], "", false);
+    assert!(
+        err.as_str()
+            .unwrap()
+            .contains("unknown profile 'missing_env'"),
+        "{err}"
+    );
+    fs::write(m.path(".qsuite.toml"), "profile = \"missing_proj\"\n").unwrap();
+    let (err, _) = m.execute(m.cli("auth whoami"), vec![], "", false);
+    assert!(
+        err.as_str()
+            .unwrap()
+            .contains("unknown profile 'missing_proj'"),
+        "{err}"
+    );
 }
 fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))
@@ -375,10 +407,14 @@ fn remaining_routes() {
             "factor list --segment 2 --kind expr",
             "GET /factors?kind=expr&segment_seq=2",
         ),
+        (
+            "factor list --segment 2 --kind gru",
+            "GET /factors?kind=gru&segment_seq=2",
+        ),
         ("factor show a/b", "GET /factors/a%2Fb"),
         ("factor status a accepted", "PUT /factors/a"),
         ("curate stats", "GET /curation/stats"),
-        ("curate run --wait", "POST /curation/run"),
+        ("curate run", "POST /curation/run"),
         ("curate show 2", "GET /factors/2/curation"),
         (
             "curate override 2 --state clear",
@@ -430,6 +466,16 @@ fn remaining_routes() {
             ("GET /studies/s/seed-runs/1", json!({"status":"succeeded"})),
         ],
     );
+    let (curated, bodies) = m.run(
+        "curate run --wait --timeout 1 --wait-timeout-secs 5 --poll-ms 20",
+        vec![
+            ("POST /curation/run", json!({"id":7,"status":"running"})),
+            ("GET /curation/runs/7", json!({"id":7,"status":"running"})),
+            ("GET /curation/runs/7", json!({"id":7,"status":"completed"})),
+        ],
+    );
+    assert_eq!(bodies[0], json!({"wait": false}));
+    assert_eq!(curated["status"], "completed");
     m.run(
         "combine run --study s --factor-set 3 --wait",
         vec![

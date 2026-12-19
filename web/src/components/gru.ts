@@ -1,4 +1,4 @@
-import type { GruFeature, GruLoss, GruMiningRunRecord } from '../api/types';
+import type { GruFeature, GruLoss, GruMiningRunRecord, ServiceStatus } from '../api/types';
 
 export const features: Record<GruFeature, string> = {
   price_volume_std: '标准价量', ohlcv_basic: '基础行情 OHLCV', none: '仅附加因子',
@@ -9,4 +9,9 @@ export const runStates = {
 };
 export function runTab(run: GruMiningRunRecord) {
   return run.status === 'queued' || run.status === 'running' ? run.status : 'ended';
+}
+export function initialGruTab(run: GruMiningRunRecord, status?: ServiceStatus) {
+  if (run.status !== 'queued') return runTab(run);
+  const slotsFull = status !== undefined && status.running_jobs >= status.max_concurrent_jobs;
+  return slotsFull ? 'queued' : 'running';
 }

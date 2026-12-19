@@ -14,8 +14,9 @@ use qsuite_storage::{
 };
 use std::{ops::Range, time::Instant};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const PER_TASK: usize = 8;
+pub(super) const MAX_EXACT_WAVES: usize = 6;
 const GLOBAL: usize = 128;
 const TASK_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
 pub(super) const STREAM_BUFFER_WATERMARK: usize = TASK_BYTES / 2;
@@ -58,7 +59,28 @@ pub struct SupplyForecast {
     pub expires_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum FlowKey {
+    Workload(WorkloadId),
+    FactorEvalPool,
+}
+
+impl FlowKey {
+    fn task_id(self) -> Option<i64> {
+        match self {
+            Self::Workload(w) => w.task_id(),
+            Self::FactorEvalPool => None,
+        }
+    }
+}
+
 impl WorkloadId {
+    pub(super) fn flow_key(self) -> FlowKey {
+        match self {
+            Self::FactorEval(_) => FlowKey::FactorEvalPool,
+            other => FlowKey::Workload(other),
+        }
+    }
     pub(super) fn task_id(self) -> Option<i64> {
         match self {
             Self::MiningJob(id)
@@ -66,11 +88,9 @@ impl WorkloadId {
             | Self::BacktestTask(id)
             | Self::SeedRun(id)
             | Self::FactorSetBuild(id)
+            | Self::GruRun(id)
             | Self::CombineRun(id) => Some(id),
-            Self::GruRun(_)
-            | Self::CurationRun(_)
-            | Self::SegmentLgbmEval(..)
-            | Self::FactorEval(_) => None,
+            Self::CurationRun(_) | Self::SegmentLgbmEval(..) | Self::FactorEval(_) => None,
         }
     }
 }
@@ -84,8 +104,8 @@ fn weight(p: TaskPriority) -> f64 {
 fn cold(kind: ComputeKind) -> (&'static str, f64) {
     use ComputeKind::*;
     match kind {
-        RunBacktest => ("trading_day", 0.01),
-        RunGruTrain => ("trial", 60.),
+        RunBacktest => ("trading_day", 0.05),
+        RunGruTrain => ("fold_seed", 60.),
         EvalGru => ("segment", 5.),
         RunCombine => ("fold", 30.),
         EvalSingleFactor | EvalLgbm => ("segment", 3.),
@@ -109,10 +129,12 @@ pub(super) struct Chunk {
     pub failures: u32,
     pub retry_at: Instant,
     pub memory_retry: bool,
+    pub min_memory_mb: u64,
     pub avoid: Option<u64>,
 }
 pub(super) struct ComputeBatch {
     pub streaming: bool,
+    pub backpressure_paused: bool,
     pub buffered_result_bytes: usize,
     pub task_id: WorkloadId,
     pub run_epoch: i64,
@@ -214,6 +236,14 @@ impl Load {
     }
 }
 impl Node {
+    fn assigned_waves(&self) -> usize {
+        self.pending
+            .values()
+            .filter_map(|p| p.load)
+            .map(|load| load.threads)
+            .sum::<usize>()
+            .div_ceil(self.effective_threads().max(1))
+    }
     fn gap(&mut self) -> Option<(f64, f64)> {
         let threads = self.effective_threads() as f64;
         if !self.active() || threads == 0. {
@@ -251,11 +281,12 @@ impl Node {
 #[derive(Default)]
 pub(super) struct ComputeScheduler {
     pub batches: BTreeMap<u64, ComputeBatch>,
-    flows: HashMap<WorkloadId, Flow>,
+    flows: HashMap<FlowKey, Flow>,
     costs: HashMap<String, ComputeCostStat>,
     forecasts: HashMap<(i64, ComputeKind), SupplyForecast>,
     stats: SchedulerDemandSnapshot,
     surplus: HashSet<u64>,
+    cold_fetch_secs: f64,
 }
 struct Choice {
     worker: u64,
@@ -333,7 +364,7 @@ impl ComputeScheduler {
         {
             f.units = f.units.saturating_sub(b.input.work_units);
         }
-        self.flows.entry(b.task_id).or_default().weight = weight(priority);
+        self.flows.entry(b.task_id.flow_key()).or_default().weight = weight(priority);
         self.batches.insert(b.batch_id, b);
     }
     fn next(
@@ -347,9 +378,18 @@ impl ComputeScheduler {
             .filter(|(_, n)| local || n.remote())
             .filter_map(|(&id, n)| n.gap().map(|g| (id, g)))
             .collect();
-        let mut choices = HashMap::new();
-        for b in self.batches.values() {
-            if choices.contains_key(&b.task_id) {
+        let mut choices: HashMap<FlowKey, Choice> = HashMap::new();
+        // Prioritize non-streaming nested child batches (e.g. CurateScreen submitted inside
+        // CurateInspect's on_chunk callback) over outer streaming batches of the same flow,
+        // and skip any streaming batch currently blocked on channel backpressure.
+        let mut ordered_batches: Vec<&ComputeBatch> = self.batches.values().collect();
+        ordered_batches.sort_by_key(|b| (b.streaming, b.batch_id));
+        for b in ordered_batches {
+            if b.backpressure_paused {
+                continue;
+            }
+            let flow_key = b.task_id.flow_key();
+            if choices.contains_key(&flow_key) {
                 continue;
             }
             let retry = b.retry(now);
@@ -381,6 +421,17 @@ impl ComputeScheduler {
             if exact && b.pinned_worker.is_none() && !memory_retry {
                 let available = dedup_workers(nodes, local, ComputeKind::ExactDedup);
                 candidates.retain(|(id, _)| available(&nodes[id]));
+                let Some(minimum) = candidates
+                    .iter()
+                    .map(|(id, _)| nodes[id].assigned_waves())
+                    .min()
+                else {
+                    continue;
+                };
+                if minimum >= MAX_EXACT_WAVES {
+                    continue;
+                }
+                candidates.retain(|(id, _)| nodes[id].assigned_waves() == minimum);
             }
             if memory_retry {
                 let score = |id: u64| {
@@ -457,10 +508,13 @@ impl ComputeScheduler {
                 let warm = b.affinity == Some(id) || n.telemetry.warm_scopes.contains(&b.scope);
                 let fetch = if warm {
                     0.
-                } else if n.remote() {
-                    0.01
                 } else {
-                    0.005
+                    let base = if self.cold_fetch_secs > 0. {
+                        self.cold_fetch_secs
+                    } else {
+                        0.05
+                    };
+                    if n.remote() { base } else { base * 0.5 }
                 };
                 let finish = queue
                     + fetch
@@ -482,7 +536,7 @@ impl ComputeScheduler {
                 }
             }
             if let Some(choice) = best {
-                choices.insert(b.task_id, choice);
+                choices.insert(flow_key, choice);
             }
         }
         let floor = choices
@@ -536,10 +590,11 @@ impl ComputeScheduler {
                 failures: 0,
                 retry_at: now,
                 memory_retry: false,
+                min_memory_mb: 0,
                 avoid: None,
             }
         };
-        let flow = self.flows.get_mut(&b.task_id).unwrap();
+        let flow = self.flows.get_mut(&b.task_id.flow_key()).unwrap();
         flow.service += chunk.estimate / flow.weight;
         let threads =
             b.input
@@ -550,15 +605,31 @@ impl ComputeScheduler {
                 } else {
                     usize::MAX
                 });
-        let serial = matches!(b.input.payload, ComputeRequest::RunBacktest(_));
+        let serial = matches!(
+            b.input.payload,
+            ComputeRequest::RunBacktest(_)
+                | ComputeRequest::RunGruTrain(_)
+                | ComputeRequest::EvalSingleFactor(_)
+        ) || matches!(
+            &b.input.payload,
+            ComputeRequest::EvalGru(r)
+                if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
+        );
         let load = Load {
             estimate: chunk.estimate,
             threads,
             serial,
             report_seq: n.telemetry.report_seq,
         };
+        let min_deadline = match b.input.payload.kind() {
+            ComputeKind::RunGruTrain => 7200.,
+            ComputeKind::RunCombine | ComputeKind::RunBacktest => 3600.,
+            _ => 300.,
+        };
         let deadline = now
-            + Duration::from_secs_f64((chunk.estimate * 8. / threads as f64).clamp(300., 86400.));
+            + Duration::from_secs_f64(
+                (chunk.estimate * 10. / threads.max(1) as f64).clamp(min_deadline, 86400.),
+            );
         let attempt = Attempt {
             batch_id: b.batch_id,
             run_epoch: b.run_epoch,
@@ -594,10 +665,19 @@ impl ComputeScheduler {
         } else {
             0.
         };
-        self.flows.get_mut(&b.task_id).unwrap().service += (actual - a.chunk.estimate) / a.weight;
+        self.flows.get_mut(&b.task_id.flow_key()).unwrap().service +=
+            (actual - a.chunk.estimate) / a.weight;
         self.stats.compute_core_secs += actual;
         if !success {
             self.stats.retry_core_secs += actual;
+        }
+        if stats.data_fetch_ms > 0 {
+            let observed = (stats.data_fetch_ms as f64 / 1000.).clamp(0.01, 15.0);
+            self.cold_fetch_secs = if self.cold_fetch_secs <= 0. {
+                observed
+            } else {
+                0.8 * self.cold_fetch_secs + 0.2 * observed
+            };
         }
         self.stats.data_fetch_ms = self.stats.data_fetch_ms.saturating_add(stats.data_fetch_ms);
         self.stats.queue_wait_ms = self.stats.queue_wait_ms.saturating_add(stats.queue_wait_ms);
@@ -636,11 +716,24 @@ impl ComputeScheduler {
             s.available_threads += n.effective_threads().saturating_sub(reserved);
         }
         for b in self.batches.values() {
-            let slice = |core_secs, parallelism: usize| DemandSlice {
+            let required_gru_backend = match &b.input.payload {
+                ComputeRequest::RunGruTrain(r) => match r.device_preference {
+                    qsuite_factor_types::gru::DevicePreference::Cuda => {
+                        Some(GruBackendCapability::Cuda)
+                    }
+                    qsuite_factor_types::gru::DevicePreference::Metal => {
+                        Some(GruBackendCapability::Metal)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let slice = |core_secs, parallelism: usize, min_memory_mb: u64| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: b.input.payload.kind(),
                 lightgbm: b.input.payload.requires_lightgbm(),
-                min_memory_mb: 0,
+                required_gru_backend,
+                min_memory_mb,
                 core_secs,
                 parallelism: parallelism.max(1),
             };
@@ -653,19 +746,24 @@ impl ComputeScheduler {
                 } else {
                     b.input.work_units
                 };
-                s.work.push(slice(w, b.input.max_parallelism.min(limit)));
+                s.work.push(slice(w, b.input.max_parallelism.min(limit), 0));
             }
             for c in &b.retries {
                 s.unassigned += c.estimate;
                 s.work.push(slice(
                     c.estimate,
                     c.range.len().min(b.input.max_parallelism),
+                    c.min_memory_mb,
                 ));
             }
             for a in b.active.values() {
                 let Some(n) = nodes.get(&a.worker) else {
                     s.unassigned += a.chunk.estimate;
-                    s.work.push(slice(a.chunk.estimate, a.load.threads));
+                    s.work.push(slice(
+                        a.chunk.estimate,
+                        a.load.threads,
+                        a.chunk.min_memory_mb,
+                    ));
                     continue;
                 };
                 if !n.pending.contains_key(&a.req_id) {
@@ -673,7 +771,8 @@ impl ComputeScheduler {
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
                 if !waiting && (!running || !a.load.serial) {
-                    s.work.push(slice(remaining, a.load.threads));
+                    s.work
+                        .push(slice(remaining, a.load.threads, a.chunk.min_memory_mb));
                 }
                 if waiting {
                     s.memory_wait_core_secs += remaining;
@@ -694,6 +793,7 @@ impl ComputeScheduler {
                 task_id: Some(f.task_id),
                 kind: f.kind,
                 lightgbm: matches!(f.kind, ComputeKind::RunCombine | ComputeKind::EvalLgbm),
+                required_gru_backend: None,
                 min_memory_mb: 0,
                 core_secs: w,
                 parallelism: f.max_parallelism.min(f.units),
@@ -859,13 +959,23 @@ impl WorkerCluster {
         self.updates.send_replace(());
         Ok(Some((a, rx)))
     }
+    pub(super) fn set_backpressure(&self, batch: u64, paused: bool) {
+        let mut s = self.scheduler.lock().unwrap();
+        if let Some(b) = s.batches.get_mut(&batch)
+            && b.backpressure_paused != paused
+        {
+            b.backpressure_paused = paused;
+            self.updates.send_replace(());
+        }
+    }
     pub(super) fn release_batch(&self, batch: u64) {
         let mut s = self.scheduler.lock().unwrap();
         if let Some(b) = s.batches.remove(&batch) {
             self.scale_wake.notify_one();
             let mut nodes = self.nodes.lock().unwrap();
+            let flow_key = b.task_id.flow_key();
             for a in b.active.values() {
-                s.flows.get_mut(&b.task_id).unwrap().service -= a.chunk.estimate / a.weight;
+                s.flows.get_mut(&flow_key).unwrap().service -= a.chunk.estimate / a.weight;
                 if let Some(n) = nodes.get_mut(&a.worker)
                     && let Some(p) = n.pending.get_mut(&a.req_id)
                 {
@@ -873,8 +983,12 @@ impl WorkerCluster {
                     n.send(MasterToWorker::Cancel { req_id: a.req_id });
                 }
             }
-            if !s.batches.values().any(|other| other.task_id == b.task_id) {
-                s.flows.get_mut(&b.task_id).unwrap().ready = false;
+            if !s
+                .batches
+                .values()
+                .any(|other| other.task_id.flow_key() == flow_key)
+            {
+                s.flows.get_mut(&flow_key).unwrap().ready = false;
             }
         }
         self.updates.send_replace(());

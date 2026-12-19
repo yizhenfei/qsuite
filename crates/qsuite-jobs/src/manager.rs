@@ -81,7 +81,6 @@ struct Inner {
     factor_evals: Mutex<BTreeMap<u64, FactorEvalJobRecord>>,
     pending_segment_evals: Mutex<std::collections::VecDeque<combine_runs::SegmentEval>>,
     combine_changed: Notify,
-    gru_changed: Notify,
     seed_shutdown: watch::Sender<bool>,
     direct_runner: Arc<tokio::sync::Mutex<()>>,
     direct_drain: Arc<std::sync::atomic::AtomicBool>,
@@ -476,7 +475,6 @@ impl JobManager {
                 factor_evals: Default::default(),
                 pending_segment_evals: Default::default(),
                 combine_changed: Notify::new(),
-                gru_changed: Notify::new(),
                 seed_shutdown: watch::channel(false).0,
                 direct_runner: Default::default(),
                 direct_drain: Default::default(),
@@ -721,10 +719,18 @@ impl JobManager {
     }
 
     async fn autoscaler_loop(&self, mut shutdown: watch::Receiver<bool>) {
+        let min_event_interval = Duration::from_secs(5).min(Duration::from_millis(
+            self.inner
+                .cfg
+                .autoscaler
+                .reconcile_interval_secs
+                .saturating_mul(250),
+        ));
         let scaler = &self.inner.autoscaler;
         scaler.begin();
         let cluster = &self.inner.cluster;
         while !shutting_down(&shutdown) {
+            let started = Instant::now();
             cluster.start_forecast_local();
             let stop = shutdown.clone();
             if let Err(e) = self
@@ -737,11 +743,21 @@ impl JobManager {
             {
                 scaler.error(e);
             }
-            tokio::select! {
+            let wait_event = tokio::select! {
                 _ = shutdown_requested(&mut shutdown) => break,
-                _ = tokio::time::sleep(scaler.next_delay()) => {},
-                _ = scaler.wake.notified() => {},
-                _ = cluster.scale_wake.notified() => {},
+                _ = tokio::time::sleep(scaler.next_delay()) => false,
+                _ = scaler.wake.notified() => false,
+                _ = cluster.scale_wake.notified() => true,
+            };
+            if wait_event {
+                let remaining = min_event_interval.saturating_sub(started.elapsed());
+                if !remaining.is_zero() {
+                    tokio::select! {
+                        _ = shutdown_requested(&mut shutdown) => break,
+                        _ = scaler.wake.notified() => {},
+                        _ = tokio::time::sleep(remaining) => {},
+                    }
+                }
             }
         }
     }
@@ -1265,9 +1281,6 @@ impl JobManager {
         let observer = self.clone();
         let stop = self.inner.seed_shutdown.subscribe();
         services.spawn(async move { observer.monitor(stop).await });
-        let manager = self.clone();
-        let stop = self.inner.seed_shutdown.subscribe();
-        services.spawn(async move { manager.gru_loop(stop).await });
         if self.inner.cfg.autoscaler.aliyun.is_some() {
             let manager = self.clone();
             let stop = self.inner.seed_shutdown.subscribe();

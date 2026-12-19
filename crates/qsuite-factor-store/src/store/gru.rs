@@ -1,6 +1,7 @@
 use super::*;
 use FactorStoreError::InvalidInput;
 use qsuite_storage::blobs::validate_sha256;
+use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 
 fn mining_study(tx: &Connection, id: Option<i64>, seq: Option<i32>) -> Result<StudyRecord> {
     let study = load_study(tx, id)?;
@@ -151,17 +152,44 @@ impl FactorStore {
         } else {
             None
         };
+        let config = toml::from_str::<toml::Table>(input.config_toml).ok();
+        let title = config
+            .as_ref()
+            .and_then(|cfg| cfg.get("name"))
+            .and_then(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| match input.trials_total {
+                1 => "GRU 定向训练".into(),
+                n => format!("GRU 因子挖掘 ({n} 次试验)"),
+            });
+        let stamp = now();
+        let task_id = TaskStore::create_task_in(
+            tx,
+            TaskKind::Gru,
+            &title,
+            input.study_id,
+            TaskPriority::Normal,
+            None,
+            &stamp,
+        )?;
+        tx.execute(
+            "UPDATE tasks SET progress_unit='试验' WHERE task_id=?",
+            [task_id],
+        )?;
         Ok(tx.query_row(
-            "INSERT INTO gru_mining_runs(study_id, segment_seq, config_hash, config_toml, status,
-                 trials_total, started_at, updated_at) VALUES(?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?6)
+            "INSERT INTO gru_mining_runs(task_id, study_id, segment_seq, config_hash, config_toml, status,
+                 trials_total, started_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?7, ?7)
                  RETURNING *",
             params![
+                task_id,
                 input.study_id,
                 seq,
                 input.config_hash,
                 input.config_toml,
                 input.trials_total,
-                now()
+                stamp
             ],
             GruMiningRunRecord::read,
         )?)
@@ -169,7 +197,7 @@ impl FactorStore {
 
     pub fn gru_run_in(tx: &Connection, study_id: i64, id: i64) -> Result<GruMiningRunRecord> {
         tx.query_row(
-            "SELECT * FROM gru_mining_runs WHERE id=? AND study_id=?",
+            "SELECT * FROM gru_mining_runs WHERE task_id=? AND study_id=?",
             [id, study_id],
             GruMiningRunRecord::read,
         )
@@ -192,7 +220,7 @@ impl FactorStore {
 
     pub fn get_gru_mining_run(&self, id: i64) -> Result<GruMiningRunRecord> {
         Ok(self.initialized_reader()?.query_row(
-            "SELECT * FROM gru_mining_runs WHERE id=?",
+            "SELECT * FROM gru_mining_runs WHERE task_id=?",
             [id],
             GruMiningRunRecord::read,
         )?)
@@ -201,7 +229,7 @@ impl FactorStore {
     pub fn list_gru_mining_runs(&self, study_id: Option<i64>) -> Result<Vec<GruMiningRunRecord>> {
         let conn = self.initialized_reader()?;
         Ok(conn
-            .prepare("SELECT * FROM gru_mining_runs WHERE study_id IS ? ORDER BY id DESC")?
+            .prepare("SELECT * FROM gru_mining_runs WHERE study_id IS ? ORDER BY task_id DESC")?
             .query_map([study_id], GruMiningRunRecord::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -219,7 +247,7 @@ impl FactorStore {
     ) -> Result<GruMiningRunRecord> {
         const UPDATE_RUN: &str =
             "UPDATE gru_mining_runs SET status=?1, error_message=?2, updated_at=?3,
-             finished_at=CASE WHEN ?1!='running' THEN ?3 END WHERE id=?4 AND status IN
+             finished_at=CASE WHEN ?1!='running' THEN ?3 END WHERE task_id=?4 AND status IN
              ('queued', 'running') AND ?1!='queued' RETURNING *";
         Ok(tx.query_row(
             UPDATE_RUN,
@@ -246,7 +274,7 @@ impl FactorStore {
     ) -> Result<GruMiningAttemptRecord> {
         let accepted = input.outcome == GruMiningOutcome::Accepted;
         const CHECK_ACCEPTED: &str =
-            "SELECT 1 FROM factors f JOIN gru_mining_runs r ON r.id=? WHERE f.id=? AND
+            "SELECT 1 FROM factors f JOIN gru_mining_runs r ON r.task_id=? WHERE f.id=? AND
              f.expr_hash=? AND f.kind='gru' AND (r.study_id IS NULL OR EXISTS(SELECT 1 FROM
              study_factors WHERE factor_id=f.id AND study_id=r.study_id AND (status='accepted' OR
              (status='evaluated' AND f.source='manual' AND r.trials_total=1))))";
@@ -261,7 +289,7 @@ impl FactorStore {
         }
         const COUNT_ATTEMPT: &str =
             "UPDATE gru_mining_runs SET trials_completed=trials_completed+1,
-             total_accepted=total_accepted+?1, updated_at=?2 WHERE id=?3 AND status='running'
+             total_accepted=total_accepted+?1, updated_at=?2 WHERE task_id=?3 AND status='running'
              AND ?4<trials_total AND NOT EXISTS(SELECT 1 FROM gru_mining_attempts WHERE
              run_id=?3 AND trial_index=?4)";
         if tx.execute(

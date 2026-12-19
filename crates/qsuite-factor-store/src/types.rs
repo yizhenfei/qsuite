@@ -993,7 +993,9 @@ use qsuite_factor_types::{
     gru::{GruFoldSummary, GruTrainConfig},
 };
 macro_rules! mining_record {
-    ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty),+ $(,)?) => {
+    (@column $field:ident) => { stringify!($field) };
+    (@column $field:ident => $column:literal) => { $column };
+    ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty $(=> $column:literal)?),+ $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         pub struct $name { pub $label: $enum, $(pub $field: $ty),+ }
         impl $name {
@@ -1001,7 +1003,7 @@ macro_rules! mining_record {
                 let index = row.as_ref().column_index(stringify!($label))?;
                 let label = row.get::<_, String>(index)?.parse().map_err(|error: FactorStoreError|
                     rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(error)))?;
-                Ok(Self { $label: label, $($field: row.get(stringify!($field))?),+ })
+                Ok(Self { $label: label, $($field: row.get(mining_record!(@column $field $(=> $column)?))?),+ })
             }
         }
     };
@@ -1045,7 +1047,7 @@ controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFai
 
 mining_record! {
     GruMiningRunRecord, status: GruMiningRunStatus,
-    id: i64, study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
+    id: i64 => "task_id", study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
     error_message: Option<String>, finished_at: Option<String>, config_hash: String,
     config_toml: String, trials_completed: usize,
     total_accepted: usize, started_at: String, updated_at: String,

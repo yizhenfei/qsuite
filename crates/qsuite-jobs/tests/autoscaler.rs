@@ -741,6 +741,7 @@ fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
             task_id: Some(1),
             kind: ComputeKind::EvalCandidates,
             lightgbm: false,
+            required_gru_backend: None,
             min_memory_mb: 0,
             core_secs: w,
             parallelism,
@@ -1163,4 +1164,64 @@ async fn scale_down_waits_for_delayed_worker_drain_before_deleting_instance() {
     s.wait(|v| v.instances.is_empty()).await;
     s.finish().await;
     assert_eq!(mock.lock().unwrap().events, ["drain i-1", "delete i-1"]);
+}
+
+#[test]
+fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
+    let cpu_candidate = capacity(16, 60.);
+    let mut cuda_caps = WorkerCapabilities::new(true);
+    cuda_caps.gru_backend = qsuite_worker_proto::GruBackendCapability::Cuda;
+    let gpu_candidate = Capacity {
+        threads: 8,
+        ready_secs: 60.,
+        memory_mb: 16384,
+        capabilities: cuda_caps,
+    };
+    let cuda_demand = SchedulerDemandSnapshot {
+        unassigned: 600.,
+        work: vec![DemandSlice {
+            task_id: Some(1),
+            kind: ComputeKind::RunGruTrain,
+            lightgbm: false,
+            required_gru_backend: Some(qsuite_worker_proto::GruBackendCapability::Cuda),
+            min_memory_mb: 0,
+            core_secs: 600.,
+            parallelism: 1,
+        }],
+        ..Default::default()
+    };
+    assert!(!cpu_candidate.supports(&cuda_demand.work[0]));
+    assert!(gpu_candidate.supports(&cuda_demand.work[0]));
+
+    let cfg = AutoscalerRuntimeSettings {
+        enabled: true,
+        max_instances: 2,
+        scale_up_debounce_secs: 0,
+        ..Default::default()
+    };
+    let mut policy = ScalingPolicy::default();
+    let d_cpu = policy.decide(
+        Instant::now(),
+        &cfg,
+        cuda_demand.clone(),
+        &[],
+        &cpu_candidate,
+        0,
+    );
+    assert_eq!(d_cpu.requested_instances, 0);
+
+    let d_gpu = policy.decide(Instant::now(), &cfg, cuda_demand, &[], &gpu_candidate, 0);
+    assert_eq!(d_gpu.requested_instances, 1);
+
+    let big_mem_demand = DemandSlice {
+        task_id: Some(2),
+        kind: ComputeKind::EvalSeeds,
+        lightgbm: false,
+        required_gru_backend: None,
+        min_memory_mb: 12000,
+        core_secs: 300.,
+        parallelism: 4,
+    };
+    assert!(!cpu_candidate.supports(&big_mem_demand));
+    assert!(gpu_candidate.supports(&big_mem_demand));
 }

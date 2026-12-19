@@ -13,13 +13,13 @@ impl JobManager {
         options: StudySeedOptions,
         wait: bool,
     ) -> Result<StudySeedRunRecord> {
-        let mut run = self
+        let (mut run, standalone) = self
             .blocking(move |manager| {
                 let run = manager
                     .factor_store()
                     .create_study_seed_run(Some(&target), &options)?;
-                manager.wake_tasks();
-                Ok(run)
+                let standalone = manager.wake_tasks();
+                Ok((run, standalone))
             })
             .await?;
         let mut shutdown = self.inner.seed_shutdown.subscribe();
@@ -32,6 +32,15 @@ impl JobManager {
             run = self
                 .blocking(move |m| Ok(m.factor_store().get_study_seed_run(id)?))
                 .await?;
+        }
+        if wait
+            && !shutting_down(&shutdown)
+            && let Some(handle) = standalone
+        {
+            tokio::select! {
+                _ = shutdown_requested(&mut shutdown) => {}
+                _ = handle => {}
+            }
         }
         Ok(run)
     }

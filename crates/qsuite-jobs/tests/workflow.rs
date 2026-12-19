@@ -1952,6 +1952,23 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     ));
     let (stop, task) = scheduler(&manager);
     wait_combine(&store, 3, |r| r.started_at.is_some()).await;
+    timeout(JOB_TIMEOUT, async {
+        loop {
+            let started: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attempts WHERE run_id=3)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if started {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     wait_combine(&store, 1, |r| r.consecutive_failures == 1).await;
     manager.enqueue_post_advance_lgbm_eval(study.id, 1).unwrap();
     let cancelled = manager

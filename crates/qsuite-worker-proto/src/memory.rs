@@ -372,8 +372,8 @@ impl IncrementalMemoryGuard {
         })
     }
     pub(crate) fn report(&self, t: &mut WorkerTelemetry) {
-        let state = self.lock_state();
         let (rss, safe) = self.limits();
+        let state = self.lock_state();
         t.memory_used_mb = rss / MIB;
         t.memory_safe_limit_mb = safe / MIB;
         t.memory_reserved_mb = state.reserved.div_ceil(MIB);
@@ -421,13 +421,17 @@ impl ChunkAdmission {
                     });
                 }
                 if !evicted {
+                    drop(state);
                     (g.evict)();
+                    state = g.lock_state();
                     evicted = true;
                     continue;
                 }
-                if state.executing == 1 {
+                if state.executing == 1 && (state.waiting == 0 || waited) {
                     if let Some(evict) = last_resort.take() {
+                        drop(state);
                         evict();
+                        state = g.lock_state();
                         continue;
                     }
                     return Err(ProtoError::InsufficientMemory(format!(
@@ -606,6 +610,32 @@ mod admission_tests {
             assert_eq!(g.lock_state().reserved, 0);
         }
     }
+    #[test]
+    fn memory_admission_rejects_impossible_requests_when_all_peers_are_waiting() {
+        let g = guard(Arc::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let requests = [chunk(&g), g.enter(1, Arc::default(), Arc::default(), None)];
+        let stops = requests.each_ref().map(|c| c.stop.clone());
+        std::thread::scope(|scope| {
+            for r in requests {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let result = r.reserve_private(7 * GB);
+                    tx.send(matches!(result, Err(ProtoError::InsufficientMemory(_))))
+                        .unwrap();
+                });
+            }
+            let completed = (0..2).all(|_| rx.recv_timeout(Duration::from_secs(2)) == Ok(true));
+            for stop in stops {
+                stop.store(true, Ordering::Release);
+            }
+            g.wake_waiters();
+            assert!(completed);
+        });
+        assert_eq!(g.lock_state().executing, 0);
+        assert_eq!(g.lock_state().waiting, 0);
+    }
+
     #[test]
     fn concurrent_reservations_release_cancel_and_drain() {
         for action in 0..3 {

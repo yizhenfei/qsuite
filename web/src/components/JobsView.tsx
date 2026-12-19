@@ -4,7 +4,7 @@ import { api } from '../api/client';
 import type { Job, JobSortField, JobSortOrder, ServiceStatus, JobStatus, StudyRecord } from '../api/types';
 import GruRunDrawer from './GruRunDrawer';
 import NewGruRunModal from './NewGruRunModal';
-import { runStates, runTab } from './gru';
+import { initialGruTab, runStates, runTab } from './gru';
 import JobDrawer from './JobDrawer';
 import NewJobModal from './NewJobModal';
 import {
@@ -248,15 +248,32 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   const [columns, setColumns] = useState(savedColumns);
   const [selected, setSelected] = useState<Job>();
   useEffect(() => {
-    const id = Number(new URLSearchParams(location.search).get('task'));
-    if (!id) return;
+    const params = new URLSearchParams(location.search);
+    const gruParam = Number(params.get('gru'));
+    const taskParam = Number(params.get('task'));
+    if (!gruParam && !taskParam) return;
     const controller = new AbortController();
-    api.job(id, controller.signal).then(job => {
-      if (!controller.signal.aborted) setSelected(job);
-    }).catch(() => { if (!controller.signal.aborted) notify('无法加载挖掘任务'); });
+    const openGru = (id: number, errorText: string) => {
+      api.studyGruRunDetail(study.id, id, controller.signal).then(detail => {
+        if (controller.signal.aborted) return;
+        setKind('all');
+        onTabChange(runTab(detail));
+        setGruId(detail.id);
+      }).catch(() => { if (!controller.signal.aborted) notify(errorText); });
+    };
+    if (gruParam) {
+      openGru(gruParam, '无法加载神经挖掘任务');
+    } else {
+      api.job(taskParam, controller.signal).then(job => {
+        if (!controller.signal.aborted) setSelected(job);
+      }).catch(() => {
+        if (!controller.signal.aborted) openGru(taskParam, '无法加载挖掘任务');
+      });
+    }
     return () => controller.abort();
   }, [study.id]);
   const [creating, setCreating] = useState(false);
+  const createdGruRef = useRef<number | null>(null);
   const [stopping, setStopping] = useState<ReadonlySet<number>>(new Set());
   const [retrying, setRetrying] = useState<ReadonlySet<number>>(new Set());
   const [actionError, setActionError] = useState<string>();
@@ -266,6 +283,18 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   const runs = useQuery(useCallback((signal: AbortSignal) => api.studyGruRuns(study.id, signal), [study.id]),
     { refresh: revision, interval: 3000, enabled: kind !== 'llm' });
   const gru = kind === 'llm' ? [] : runs.data ?? [];
+  useEffect(() => {
+    const targetId = createdGruRef.current;
+    if (targetId === null || !runs.data) return;
+    const created = runs.data.find((item) => item.id === targetId);
+    if (!created) return;
+    createdGruRef.current = null;
+    const actualTab = runTab(created);
+    if (actualTab !== filter) {
+      onTabChange(actualTab);
+      setPage(0);
+    }
+  }, [runs.data, filter, onTabChange]);
   const matching = gru.filter(run => runTab(run) === filter);
   const offset = page * pageSize;
   const gruPage = matching.slice(offset, offset + pageSize);
@@ -286,6 +315,7 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
   }
 
   function selectFilter(next: Filter) {
+    createdGruRef.current = null;
     onTabChange(next);
     setPage(0);
   }
@@ -466,7 +496,8 @@ export default function JobsView({ study, jobCounts, canCreate, onMutated, tab, 
       {canCreate && creatingGru && <NewGruRunModal study={study} onClose={() => setCreatingGru(false)} onCreated={run => {
         setCreatingGru(false);
         setKind('gru');
-        selectFilter(runTab(run));
+        selectFilter(initialGruTab(run, status));
+        createdGruRef.current = run.id;
         setGruId(run.id);
         refresh();
       }} />}

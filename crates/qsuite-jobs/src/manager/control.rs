@@ -99,6 +99,7 @@ fn decorate(t: &mut Value, usd_to_cny: rust_decimal::Decimal) {
             "/api/studies/{}/combine-runs/{}",
             t["study_id"], t["task_id"]
         ),
+        Some("gru") => format!("/api/studies/{}/gru-runs/{}", t["study_id"], t["task_id"]),
         Some("factor_set") => match fs_set_id {
             Some(id) => format!("/api/studies/{}/factor-sets/{id}", t["study_id"]),
             None => format!("/api/studies/{}/factor-sets", t["study_id"]),
@@ -161,6 +162,7 @@ impl TaskManager {
                 "curation",
                 "backtest",
                 "factor_set",
+                "gru",
             ],
         )?;
         let statuses = [

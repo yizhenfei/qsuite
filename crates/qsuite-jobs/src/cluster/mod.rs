@@ -52,6 +52,7 @@ pub struct WorkerNodeSnapshot {
     pub active_batches: usize,
     pub telemetry: WorkerTelemetry,
     pub active_jobs: HashSet<i64>,
+    pub active_task_ids: HashSet<i64>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ClusterStatusSnapshot {
@@ -282,6 +283,7 @@ pub(crate) struct WorkerCluster {
     scheduler: Mutex<ComputeScheduler>,
     pub(crate) scale_wake: Notify,
     pub(crate) cloud_enabled: AtomicBool,
+    cloud_capabilities: Mutex<Vec<WorkerCapabilities>>,
     local_failed: AtomicBool,
     starting: AtomicBool,
     pool: SqlitePool,
@@ -342,6 +344,18 @@ impl WorkerCluster {
                 cfg.autoscaler.aliyun.is_some()
                     && cfg.autoscaler.enabled
                     && cfg.autoscaler.max_instances > 0,
+            ),
+            cloud_capabilities: Mutex::new(
+                cfg.autoscaler
+                    .aliyun
+                    .as_ref()
+                    .map(|a| {
+                        a.instance_types
+                            .iter()
+                            .map(|ty| crate::autoscaler::cloud_capabilities_for_instance(ty))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             ),
             local_failed: AtomicBool::new(false),
             starting: AtomicBool::new(false),
@@ -449,12 +463,33 @@ impl WorkerCluster {
         self.updates.subscribe()
     }
 
+    pub(crate) fn cloud_can_satisfy(&self, req: &ComputeRequest) -> bool {
+        if !self.cloud_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let caps = self.cloud_capabilities.lock().unwrap();
+        if caps.is_empty() {
+            return WorkerCapabilities::new(true).supports(req);
+        }
+        caps.iter().any(|c| c.supports(req))
+    }
+
     pub(crate) fn drain_worker(&self, worker_id: u64) {
         if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
             && node.remote()
             && (node.active() || node.manual || !node.drain_requested)
         {
             node.drain(self.grace);
+            self.changed();
+        }
+    }
+
+    pub(crate) fn retire_worker(&self, worker_id: u64) {
+        if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
+            && node.remote()
+            && (node.active() || node.manual)
+        {
+            node.retire(self.grace);
             self.changed();
         }
     }
@@ -631,6 +666,12 @@ impl WorkerCluster {
                                 _ => None,
                             })
                             .collect(),
+                        active_task_ids: n
+                            .pending
+                            .values()
+                            .filter(|p| p.load.is_some() && !p.reply.is_closed())
+                            .filter_map(|p| p.workload.task_id())
+                            .collect(),
                     },
                 )
             })
@@ -660,6 +701,7 @@ impl WorkerCluster {
     }
     pub(crate) async fn shutdown(&self) {
         let limit = self.limit.swap(0, Ordering::AcqRel);
+        self.serving.store(false, Ordering::Release);
         self.drain_local();
         self.changed();
         let mut child = self.child.lock().await;
@@ -670,11 +712,11 @@ impl WorkerCluster {
             child.shutdown().await;
         }
         let _ = std::fs::remove_file(&self.local_config_path);
-        self.serving.store(false, Ordering::Release);
         self.closing.send_replace(true);
         self.nodes.lock().unwrap().clear();
-        self.limit.store(limit, Ordering::Release);
+        *self.local_addr.lock().unwrap() = None;
         *self.remote_addr.lock().unwrap() = None;
+        self.limit.store(limit, Ordering::Release);
         self.changed()
     }
     fn spawn(&self) -> Result<Child, ProtoError> {
@@ -738,7 +780,8 @@ impl WorkerCluster {
             .spawn()?)
     }
     pub(crate) fn start_forecast_local(self: &Arc<Self>) {
-        if self.local_limit() == 0
+        if !self.serving.load(Ordering::Acquire)
+            || self.local_limit() == 0
             || self.local_failed.load(Ordering::Acquire)
             || self.demand_snapshot().forecast_core_secs <= 0.
             || self
@@ -793,6 +836,9 @@ impl WorkerCluster {
         let finishing_round = drain.load(Ordering::Acquire);
         let mut updates = self.updates.subscribe();
         let mut child = self.child.lock().await;
+        if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
+            return Err(ProtoError::Cancelled);
+        }
         if self.local_limit() == 0
             || self
                 .nodes
@@ -810,10 +856,16 @@ impl WorkerCluster {
             .values()
             .any(|n| !n.remote() && !n.pending.is_empty())
         {
-            if self.local_limit() == 0 || *self.closing.borrow() {
+            if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
+                return Err(ProtoError::Cancelled);
+            }
+            if self.local_limit() == 0 {
                 return Ok(());
             }
             let _ = updates.changed().await;
+        }
+        if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
+            return Err(ProtoError::Cancelled);
         }
         let _ = child.try_join_next();
         let started = child.is_empty();

@@ -41,24 +41,38 @@ pub fn detect_available_memory_mb() -> u64 {
         return avail;
     }
     #[cfg(target_os = "macos")]
-    if let Ok(out) = std::process::Command::new("/usr/bin/vm_stat").output() {
-        let raw = String::from_utf8_lossy(&out.stdout);
-        if let Some(page) = raw
-            .lines()
-            .next()
-            .and_then(|s| s.split_whitespace().find_map(|v| v.parse::<u64>().ok()))
+    {
+        static CACHE: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+            std::sync::Mutex::new(None);
+        if let Ok(guard) = CACHE.lock()
+            && let Some((ts, val)) = *guard
+            && ts.elapsed() < std::time::Duration::from_millis(250)
         {
-            return raw
+            return val;
+        }
+        if let Ok(out) = std::process::Command::new("/usr/bin/vm_stat").output() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(page) = raw
                 .lines()
-                .filter_map(|s| {
-                    let (key, value) = s.split_once(':')?;
-                    matches!(key, "Pages free" | "Pages inactive" | "Pages speculative")
-                        .then(|| value.trim().trim_end_matches('.').parse::<u64>().ok())
-                        .flatten()
-                })
-                .sum::<u64>()
-                * page
-                / 1048576;
+                .next()
+                .and_then(|s| s.split_whitespace().find_map(|v| v.parse::<u64>().ok()))
+            {
+                let mb = raw
+                    .lines()
+                    .filter_map(|s| {
+                        let (key, value) = s.split_once(':')?;
+                        matches!(key, "Pages free" | "Pages inactive" | "Pages speculative")
+                            .then(|| value.trim().trim_end_matches('.').parse::<u64>().ok())
+                            .flatten()
+                    })
+                    .sum::<u64>()
+                    * page
+                    / 1048576;
+                if let Ok(mut guard) = CACHE.lock() {
+                    *guard = Some((std::time::Instant::now(), mb));
+                }
+                return mb;
+            }
         }
     }
     detect_total_memory_mb()
@@ -77,12 +91,26 @@ pub fn process_rss_mb() -> u64 {
         return kb.div_ceil(1024);
     }
     #[cfg(target_os = "macos")]
-    if let Ok(out) = std::process::Command::new("/bin/ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        && let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
     {
-        return kb.div_ceil(1024);
+        static CACHE: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+            std::sync::Mutex::new(None);
+        if let Ok(guard) = CACHE.lock()
+            && let Some((ts, val)) = *guard
+            && ts.elapsed() < std::time::Duration::from_millis(250)
+        {
+            return val;
+        }
+        if let Ok(out) = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            && let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+        {
+            let mb = kb.div_ceil(1024);
+            if let Ok(mut guard) = CACHE.lock() {
+                *guard = Some((std::time::Instant::now(), mb));
+            }
+            return mb;
+        }
     }
     0
 }

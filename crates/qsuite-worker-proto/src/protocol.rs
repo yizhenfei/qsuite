@@ -71,6 +71,7 @@ impl From<ProtoError> for ComputeErrorWire {
     fn from(e: ProtoError) -> Self {
         let kind = match &e {
             ProtoError::Cancelled => ErrorKind::Cancelled,
+            ProtoError::DrainingRejected => ErrorKind::DrainingRejected,
             ProtoError::CapabilityUnavailable(_) => ErrorKind::CapabilityUnavailable,
             ProtoError::InsufficientMemory(_) => ErrorKind::InsufficientMemory,
             ProtoError::ManifestMismatch(_) => ErrorKind::ManifestMismatch,
@@ -89,7 +90,7 @@ impl From<ProtoError> for ComputeErrorWire {
                 | ProtoError::ManifestMismatch(message) => message,
                 _ => e.to_string(),
             },
-            retryable: kind == ErrorKind::Transient,
+            retryable: matches!(kind, ErrorKind::Transient | ErrorKind::DrainingRejected),
             cancelled: kind == ErrorKind::Cancelled,
         }
     }
@@ -100,6 +101,7 @@ pub enum ErrorKind {
     ManifestMismatch,
     CapabilityUnavailable,
     DeterministicInput,
+    DrainingRejected,
     Cancelled,
     Transient,
 }
@@ -251,6 +253,43 @@ impl ComputeRequest {
                 n.saturating_mul(b.representative_count.max(b.added_reps.len()))
                     .saturating_add(intra_pairs)
             }
+            Self::RunCombine(b) => {
+                let step = b.combine_config.retrain_every.max(1);
+                b.segment_end
+                    .map(|end| {
+                        let days = ((end.as_naive_date() - b.segment_start.as_naive_date())
+                            .num_days()
+                            .max(0)
+                            * 5
+                            / 7) as usize;
+                        days.div_ceil(step).max(1)
+                    })
+                    .unwrap_or(1)
+            }
+            Self::RunGruTrain(b) => {
+                let step = b.gru_config.retrain_every.max(1);
+                let seeds = b.gru_config.gru.seeds.len().max(1);
+                let folds = b
+                    .eval
+                    .end
+                    .map(|end| {
+                        let days = ((end.as_naive_date() - b.eval.start.as_naive_date())
+                            .num_days()
+                            .max(0)
+                            * 5
+                            / 7) as usize;
+                        days.div_ceil(step).max(1)
+                    })
+                    .unwrap_or(1);
+                folds.saturating_mul(seeds).max(1)
+            }
+            Self::EvalLgbm(b) => b.fold_models.len().max(1),
+            Self::EvalGru(b) => match &b.task {
+                GruEvalTask::Prepare => 1,
+                GruEvalTask::Evaluate(_) => 1,
+                GruEvalTask::Screen { history, .. } => history.len().max(1),
+                GruEvalTask::Exact { history, .. } => history.len().max(1),
+            },
             _ => 1,
         }
     }
@@ -258,7 +297,13 @@ impl ComputeRequest {
 impl ComputeResponse {
     pub fn completed_units(&self) -> u64 {
         match self {
-            Self::CombineCompleted(b) => b.fold_models.len() as u64,
+            Self::RunGruTrain(b) => b
+                .folds
+                .iter()
+                .map(|f| f.seeds.len().max(1))
+                .sum::<usize>()
+                .max(1) as u64,
+            Self::CombineCompleted(b) => b.fold_models.len().max(1) as u64,
             Self::BacktestCompleted(b) => b.run.equity_curve.len() as u64,
             Self::CurationInspected(b) => b.items.len() as u64,
             Self::SeedsEvaluated(b) => b.items.len() as u64,
@@ -281,6 +326,8 @@ pub enum MasterToWorker {
     Request {
         req_id: u64,
         manifest_id: Option<String>,
+        #[serde(default)]
+        estimated_core_secs: Option<f64>,
         payload: ComputeRequest,
     },
     Cancel {
@@ -906,6 +953,7 @@ fn backtest_request_uses_binary_plugin_attachment() {
     let request = MasterToWorker::Request {
         req_id: 42,
         manifest_id: None,
+        estimated_core_secs: None,
         payload: ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
             plugin_sha256: "hash".into(),
             plugin_blob: BlobRef {

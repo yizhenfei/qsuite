@@ -150,6 +150,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         )
         .route("/curation/stats", get(curation_stats))
         .route("/curation/run", post(run_curation))
+        .route("/curation/runs/{id}", get(get_curation_run))
         .route("/factors/{target}/curation", get(get_factor_curation))
         .route(
             "/factors/{target}/curation-override",
@@ -948,6 +949,28 @@ async fn run_curation(
     Ok((status, Json(run)))
 }
 
+async fn get_curation_run(
+    State(manager): State<JobManager>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<CurationRunRecord>, ApiError> {
+    let run = blocking(move || {
+        factor_store(&manager).get_curation_run(id).map_err(|err| {
+            if matches!(&err, FactorStoreError::InvalidInput(msg) if msg == "unknown curation run")
+            {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("curation run #{id} not found"),
+                )
+            } else {
+                err.into()
+            }
+        })
+    })
+    .await?;
+    Ok(Json(run))
+}
+
 async fn get_factor_curation(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
@@ -1310,6 +1333,7 @@ pub struct WorkerView {
     pub total_memory_mb: u64,
     pub active_batches: usize,
     pub active_jobs: Vec<i64>,
+    pub active_task_ids: Vec<i64>,
     pub field_cache_used_mb: u64,
     pub field_cache_limit_mb: u64,
     pub dedup_cache_used_mb: u64,
@@ -1338,6 +1362,8 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
         let telemetry = node.telemetry;
         let mut active_jobs: Vec<_> = node.active_jobs.into_iter().collect();
         active_jobs.sort_unstable();
+        let mut active_task_ids: Vec<_> = node.active_task_ids.into_iter().collect();
+        active_task_ids.sort_unstable();
         let effective_threads = match telemetry.effective_threads {
             0 => hello.compute_threads,
             n => n.min(hello.compute_threads),
@@ -1363,6 +1389,7 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
             total_memory_mb: hello.total_memory_mb,
             active_batches: node.active_batches,
             active_jobs,
+            active_task_ids,
             field_cache_used_mb: telemetry.field_cache_used_mb,
             field_cache_limit_mb: hello.field_cache_limit_mb,
             dedup_cache_used_mb: telemetry.dedup_cache_used_mb,

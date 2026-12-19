@@ -6,9 +6,9 @@ pub use preprocess::{rank, standardize, zscore};
 pub use engine::{
     CombineFoldProgress, CombineProgressEvent, compute_factor_signals,
     compute_factor_signals_cancellable, predict_combo_signals, predict_combo_signals_cancellable,
-    predict_on_view, predict_on_view_with_runtime, run_combine, run_combine_with_hooks,
-    run_combine_with_library, run_combine_with_progress, run_combine_with_runtime,
-    select_fold_index, signal_matrix,
+    predict_combo_signals_with_threads, predict_on_view, predict_on_view_with_runtime, run_combine,
+    run_combine_with_hooks, run_combine_with_library, run_combine_with_progress,
+    run_combine_with_runtime, select_fold_index, signal_matrix,
 };
 pub use qsuite_factor_types::combine::*;
 

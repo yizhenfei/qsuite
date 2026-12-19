@@ -2,7 +2,6 @@ use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_factor_store::{
     CreateGruMiningRunInput, GruMiningRunRecord as Run, GruMiningRunStatus as Status,
-    UpdateGruMiningRunInput,
 };
 use qsuite_factor_types::gru::{
     DevicePreference, GruGate1Config, GruGate2Config, GruMineConfig, GruMineEvalConfig,
@@ -178,128 +177,83 @@ impl StartGruRun {
 impl JobManager {
     pub async fn start_gru_run(&self, target: String, input: StartGruRun) -> Result<Run> {
         let run = self.blocking(move |m| input.create(&m, &target)).await?;
-        self.inner.gru_changed.notify_one();
+        self.wake_tasks();
         Ok(run)
     }
     pub async fn cancel_gru_run(&self, target: String, id: i64) -> Result<Run> {
-        let run = self
-            .blocking(move |m| {
-                m.db_pool().write_tx(|tx| {
-                    let study = FactorStore::resolve_study_in(tx, Some(&target))?;
-                    let run = FactorStore::gru_run_in(tx, study.id, id)?;
-                    if !matches!(run.status, Status::Running | Status::Queued) {
-                        return Err(JobsError::Conflict("GRU run has ended".into()));
-                    }
-                    Ok(FactorStore::update_gru_mining_run_in(
-                        tx,
-                        UpdateGruMiningRunInput {
-                            run_id: id,
-                            status: Status::Cancelled,
-                            error_message: None,
-                        },
-                    )?)
-                })
-            })
-            .await?;
-        self.inner.gru_changed.notify_waiters();
-        Ok(run)
-    }
-    pub(super) async fn gru_loop(&self, mut shutdown: watch::Receiver<bool>) {
-        let mut active = std::collections::HashSet::new();
-        let mut tasks = JoinSet::new();
-        while !shutting_down(&shutdown) {
-            let pending = self
-                .blocking(|m| {
-                    let db = m.db_pool().read();
-                    let mut q = db.prepare(
-                        "SELECT id,config_toml FROM gru_mining_runs
-                     WHERE study_id IS NOT NULL AND status IN ('queued','running') ORDER BY id",
-                    )?;
-                    let mut ids = Vec::new();
-                    let mut rows = q.query([])?;
-                    while let Some(row) = rows.next()? {
-                        let raw: String = row.get(1)?;
-                        if toml::from_str::<RunConfig>(&raw).is_ok() {
-                            ids.push(row.get::<_, i64>(0)?);
-                        }
-                    }
-                    Ok(ids)
-                })
-                .await;
-            match pending {
-                Ok(ids) => {
-                    for id in ids {
-                        if active.len() >= 8 {
-                            break;
-                        }
-                        if active.insert(id) {
-                            let m = self.clone();
-                            let rx = shutdown.clone();
-                            tasks.spawn(async move {
-                                m.run_gru(id, rx).await;
-                                id
-                            });
-                        }
-                    }
-                }
-                Err(e) => tracing::error!(%e,"GRU queue scan failed"),
+        self.blocking(move |m| {
+            let mut db = m.db_pool().read();
+            let tx = db.transaction()?;
+            let study = FactorStore::resolve_study_in(&tx, Some(&target))?;
+            let run = FactorStore::gru_run_in(&tx, study.id, id)?;
+            if !matches!(run.status, Status::Running | Status::Queued) {
+                return Err(JobsError::Conflict("GRU run has ended".into()));
             }
-            tokio::select! {
-                _ = shutdown_requested(&mut shutdown) => break,
-                _ = self.inner.gru_changed.notified() => {},
-                _ = sleep(Duration::from_secs(2)) => {},
-                Some(result) = tasks.join_next(), if !tasks.is_empty() => match result {
-                    Ok(id) => { active.remove(&id); }
-                    Err(e) => tracing::error!(%e, "GRU task failed"),
-                },
-            }
-        }
-        while tasks.join_next().await.is_some() {}
+            Ok(())
+        })
+        .await?;
+        self.cancel_current(id)?;
+        self.wait_control(id).await?;
+        self.blocking(move |m| Ok(m.factor_store().get_gru_mining_run(id)?))
+            .await
     }
-    async fn run_gru(&self, id: i64, mut shutdown: watch::Receiver<bool>) {
+
+    pub(super) async fn run_gru(
+        &self,
+        id: i64,
+        ctx: &TaskContext,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
         let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let drain = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
         let (cancel, rx) = watch::channel(false);
-        let work = self.blocking(move |m| {
-            m.with_backend(
-                WorkloadId::GruRun(id),
-                rx,
-                Arc::default(),
-                None,
-                |backend| {
-                    Ok(gru::execute(
-                        &m.factor_store(),
-                        id,
-                        backend,
-                        &m.layout().blobs_dir(),
-                        &flag,
-                    )?)
-                },
-            )
+        let mut control = ctx.control_signal();
+        let work = self.blocking({
+            let stop = stop.clone();
+            let drain = drain.clone();
+            let shutdown_flag = shutdown_flag.clone();
+            let ctx = ctx.clone();
+            move |m| {
+                m.with_backend(
+                    WorkloadId::GruRun(id),
+                    rx,
+                    drain,
+                    Some(Box::new(move |waiting_for_workers| {
+                        let _ = ctx
+                            .set_wait_reason(waiting_for_workers.then_some("waiting_for_workers"));
+                    })),
+                    |backend| {
+                        gru::execute_with_shutdown(
+                            &m.factor_store(),
+                            id,
+                            backend,
+                            &m.layout().blobs_dir(),
+                            &stop,
+                            Some(&shutdown_flag),
+                        )?;
+                        Ok(())
+                    },
+                )
+            }
         });
         tokio::pin!(work);
-        loop {
-            tokio::select! {
-                result = &mut work => {
-                    if let Err(e) = result {
-                        tracing::warn!(%e, id, "GRU run failed");
-                    }
-                    return
-                }
-                _ = shutdown_requested(&mut shutdown) => break,
-                _ = self.inner.gru_changed.notified() => {},
-                _ = sleep(Duration::from_secs(1)) => {},
+        tokio::select! {
+            result = &mut work => result,
+            _ = control_requested(&mut control) => {
+                stop.store(true, Ordering::Release);
+                cancel.send_replace(true);
+                let _ = work.await;
+                Ok(())
             }
-            if self
-                .blocking(move |m| Ok(m.factor_store().get_gru_mining_run(id)?.status))
-                .await
-                .is_ok_and(|s| s == Status::Cancelled)
-            {
-                break;
+            _ = shutdown_requested(shutdown) => {
+                shutdown_flag.store(true, Ordering::Release);
+                drain.store(true, Ordering::Release);
+                stop.store(true, Ordering::Release);
+                self.inner.cluster.changed();
+                let _ = work.await;
+                Ok(())
             }
         }
-        stop.store(true, Ordering::Release);
-        cancel.send_replace(true);
-        let _ = work.await;
     }
 }

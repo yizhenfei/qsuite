@@ -3,7 +3,7 @@ use qsuite_backtest::{
     BacktestConfig, BacktestEngine, BacktestError, DividendTaxMode, StampDutyMode,
 };
 use qsuite_combine::{
-    CombineError, compute_factor_signals_cancellable, predict_combo_signals_cancellable,
+    CombineError, compute_factor_signals_cancellable, predict_combo_signals_with_threads,
 };
 use qsuite_strategy_sdk::FactorView;
 use sha2::{Digest, Sha256};
@@ -105,7 +105,7 @@ impl KernelSession<'_> {
                                 .iter()
                                 .map(|s| FactorSpec::parse_toml(s))
                                 .collect::<Result<Vec<_>, _>>()?;
-                            predict_combo_signals_cancellable(
+                            predict_combo_signals_with_threads(
                                 &mut data,
                                 start,
                                 end,
@@ -116,6 +116,7 @@ impl KernelSession<'_> {
                                 &specs,
                                 &fold_models,
                                 library.as_deref(),
+                                Some(1),
                                 stop,
                             )
                         }
@@ -162,6 +163,7 @@ impl KernelSession<'_> {
         file.write_all(bytes)?;
         drop(file.persist(&path).map_err(|e| e.error)?);
         check_stop(stop)?;
+        let _lease = self.lease_external(1, stop)?;
         let mut strategy =
             qsuite_plugin_loader::DynamicStrategy::load(&path).map_err(config_error)?;
         let mut logs = Vec::new();

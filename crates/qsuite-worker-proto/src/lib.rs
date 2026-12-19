@@ -15,7 +15,7 @@ pub use protocol::*;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub const QSUITE_BUILD_ID: &str = env!("QSUITE_RESOLVED_BUILD_ID");
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const EXIT_UPGRADE_REQUIRED: i32 = 75;
 pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
     !expected.trim().is_empty()
@@ -53,6 +53,8 @@ pub enum ProtoError {
     CapabilityUnavailable(String),
     #[error("ManifestMismatch: {0}")]
     ManifestMismatch(String),
+    #[error("worker is draining and rejected request")]
+    DrainingRejected,
     #[error("compute cancelled")]
     Cancelled,
 }

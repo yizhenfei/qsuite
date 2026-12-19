@@ -104,32 +104,39 @@ impl Journal {
         d: &AutoscalerDecisionSnapshot,
         delete: &[CloudInstance],
         cap_alert: bool,
+        record_event: bool,
     ) -> Result<()> {
-        let tasks: std::collections::BTreeSet<_> =
-            d.demand.work.iter().filter_map(|w| w.task_id).collect();
-        let ids: Vec<_> = delete.iter().map(|i| &i.instance_id).collect();
-        let event = AutoscalerEvent {
-            event_id: 0,
-            action: if d.requested_instances > 0 {
-                "create"
-            } else if !ids.is_empty() {
-                "delete"
-            } else {
-                "hold"
-            }
-            .into(),
-            reason: d.reason.clone(),
-            demand_core_secs: d.demand_core_secs,
-            existing_capacity_core_secs: d.existing_capacity_core_secs,
-            gap_core_secs: d.gap_core_secs,
-            gap_duration_secs: d.gap_duration_secs as i64,
-            target_delta: d.requested_instances as i64 - ids.len() as i64,
-            related_task_ids_json: Some(serde_json::to_string(&tasks)?),
-            instance_ids_json: Some(serde_json::to_string(&ids)?),
-            created_at: Utc::now().to_rfc3339(),
+        let event = if record_event {
+            let tasks: std::collections::BTreeSet<_> =
+                d.demand.work.iter().filter_map(|w| w.task_id).collect();
+            let ids: Vec<_> = delete.iter().map(|i| &i.instance_id).collect();
+            Some(AutoscalerEvent {
+                event_id: 0,
+                action: if d.requested_instances > 0 {
+                    "create"
+                } else if !ids.is_empty() {
+                    "delete"
+                } else {
+                    "hold"
+                }
+                .into(),
+                reason: d.reason.clone(),
+                demand_core_secs: d.demand_core_secs,
+                existing_capacity_core_secs: d.existing_capacity_core_secs,
+                gap_core_secs: d.gap_core_secs,
+                gap_duration_secs: d.gap_duration_secs as i64,
+                target_delta: d.requested_instances as i64 - ids.len() as i64,
+                related_task_ids_json: Some(serde_json::to_string(&tasks)?),
+                instance_ids_json: Some(serde_json::to_string(&ids)?),
+                created_at: Utc::now().to_rfc3339(),
+            })
+        } else {
+            None
         };
         self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {
-            TaskStore::record_autoscaler_event_in(tx, &event)?;
+            if let Some(event) = &event {
+                TaskStore::record_autoscaler_event_in(tx, event)?;
+            }
             alert(tx, "capacity_capped", cap_alert)
         })?;
         Ok(())

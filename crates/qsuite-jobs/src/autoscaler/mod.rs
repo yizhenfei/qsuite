@@ -274,6 +274,7 @@ struct State {
 
     pending: HashMap<String, CloudInstance>,
     backoff: LaunchBackoff,
+    last_audited_decision: Option<(String, String)>,
 }
 
 pub(crate) struct CloudAutoscaler {
@@ -345,6 +346,7 @@ impl CloudAutoscaler {
                 policy: Default::default(),
                 pending: Default::default(),
                 backoff: Default::default(),
+                last_audited_decision: None,
             }),
         })
     }
@@ -727,6 +729,20 @@ impl Node<'_> {
     }
 }
 
+pub(crate) fn cloud_capabilities_for_instance(instance_type: &str) -> WorkerCapabilities {
+    let mut caps = WorkerCapabilities::new(true);
+    let lower = instance_type.to_ascii_lowercase();
+    let family = lower.split('.').nth(1).unwrap_or("");
+    if family.starts_with("gn")
+        || family.starts_with("vgn")
+        || family.starts_with("ebmgn")
+        || family.starts_with("sccgn")
+    {
+        caps.gru_backend = qsuite_worker_proto::GruBackendCapability::Cuda;
+    }
+    caps
+}
+
 fn estimated_memory(ty: &str) -> u64 {
     let ratio = match ty.split('.').nth(1).and_then(|s| s.chars().next()) {
         Some('r') => 8192,
@@ -913,15 +929,21 @@ impl State {
             .map(|w| w.min_memory_mb)
             .max()
             .unwrap_or(0);
+        let required_gru = demand.work.iter().find_map(|w| w.required_gru_backend);
         let ty = config.aliyun.as_ref().and_then(|a| {
-            a.instance_types
-                .iter()
-                .find(|ty| estimated_memory(ty) >= min_memory_mb)
+            a.instance_types.iter().find(|ty| {
+                estimated_memory(ty) >= min_memory_mb
+                    && required_gru
+                        .is_none_or(|req| cloud_capabilities_for_instance(ty).gru_backend == req)
+            })
         });
         let candidate = Capacity {
             threads: ty.map_or(0, |ty| infer_instance_vcpus(ty)),
             memory_mb: ty.map_or(0, |ty| estimated_memory(ty)),
-            capabilities: WorkerCapabilities::new(true),
+            capabilities: ty.map_or_else(
+                || WorkerCapabilities::new(true),
+                |ty| cloud_capabilities_for_instance(ty),
+            ),
             ready_secs: settings.boot_estimate_secs as f64,
         };
         let mut surplus = HashSet::new();
@@ -947,7 +969,7 @@ impl State {
                     } else {
                         node.inst.memory * 4 / 5
                     },
-                    capabilities: WorkerCapabilities::new(true),
+                    capabilities: cloud_capabilities_for_instance(&node.inst.instance_type),
                 });
             }
             groups.push(start..pool.len());
@@ -1019,8 +1041,12 @@ impl State {
                     w,
                 )
             }) {
-                if w.state == WorkerState::Active || !cluster.is_drain_complete(w.worker_id) {
-                    cluster.drain_worker(w.worker_id);
+                if self.release_all {
+                    if w.state == WorkerState::Active || !cluster.is_drain_complete(w.worker_id) {
+                        cluster.drain_worker(w.worker_id);
+                    }
+                } else if w.state == WorkerState::Active {
+                    cluster.retire_worker(w.worker_id);
                 }
                 busy |= w.state == WorkerState::Active
                     || w.active_batches > 0
@@ -1141,13 +1167,27 @@ impl CloudAutoscaler {
                 state.snapshot.release_pending = false;
                 state.snapshot.state_version += 1;
             }
+            let action = if state.snapshot.decision.requested_instances > 0 {
+                "create"
+            } else if !plan.delete.is_empty() {
+                "delete"
+            } else {
+                "hold"
+            };
+            let current_key = (action.to_owned(), state.snapshot.decision.reason.clone());
+            let record_event =
+                action != "hold" || state.last_audited_decision.as_ref() != Some(&current_key);
             let d = &state.snapshot.decision;
             journal.audit(
                 d,
                 &plan.delete,
                 d.reason == "at_capacity"
                     && d.gap_duration_secs >= state.snapshot.settings.scale_up_debounce_secs,
+                record_event,
             )?;
+            if record_event {
+                state.last_audited_decision = Some(current_key);
+            }
             plan
         };
 
@@ -1318,6 +1358,7 @@ fn live_worker_overlay_tracks_batches_and_disconnects() {
         active_batches: 3,
         telemetry: Default::default(),
         active_jobs: Default::default(),
+        active_task_ids: Default::default(),
     };
     for n in [3, 0, 2] {
         worker.active_batches = n;
@@ -1365,6 +1406,7 @@ pub(crate) fn plan_four_workers(cfg: &JobsConfig, cluster: &WorkerCluster) -> Au
         policy: Default::default(),
         pending: Default::default(),
         backoff: Default::default(),
+        last_audited_decision: None,
     };
     let instances = (2..=5)
         .map(|id| CloudInstance {

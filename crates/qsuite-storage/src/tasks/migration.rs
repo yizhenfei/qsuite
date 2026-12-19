@@ -1,12 +1,13 @@
 use crate::{Result, StorageError};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-const TABLES: [(&str, &str); 5] = [
+const TABLES: [(&str, &str); 6] = [
     ("jobs", "mining"),
     ("background_tasks", "curation"),
     ("study_seed_runs", "seed"),
     ("study_combine_runs", "combine"),
     ("backtest_tasks", "backtest"),
+    ("gru_mining_runs", "gru"),
 ];
 
 pub fn migrate_task_schema(db: &mut Connection) -> Result<()> {
@@ -118,6 +119,8 @@ fn rebuild(tx: &Transaction<'_>, table: &str, kind: &str) -> Result<()> {
         ("progress_total", "total_folds"),
         ("progress_done", "evaluated_count"),
         ("progress_total", "candidates_total"),
+        ("progress_done", "trials_completed"),
+        ("progress_total", "trials_total"),
     ] {
         if has(source) {
             fields.push((target, source));
@@ -127,9 +130,16 @@ fn rebuild(tx: &Transaction<'_>, table: &str, kind: &str) -> Result<()> {
         .into_iter()
         .find(|s| has(s))
         .unwrap_or("NULL");
-    let status = if has("status") { "status" } else { "'queued'" };
+    let status = if has("status") {
+        "CASE WHEN b.status='stopped' THEN 'cancelled' ELSE b.status END"
+    } else {
+        "'queued'"
+    };
+    let unit = if kind == "gru" { "'试验'" } else { "NULL" };
     let created = if has("created_at") {
         "created_at"
+    } else if has("started_at") {
+        "started_at"
     } else {
         "CURRENT_TIMESTAMP"
     };
@@ -153,8 +163,8 @@ fn rebuild(tx: &Transaction<'_>, table: &str, kind: &str) -> Result<()> {
     };
     tx.execute_batch(&format!("CREATE TEMP TABLE task_map(old_id INTEGER PRIMARY KEY,task_id INTEGER UNIQUE NOT NULL);
  INSERT INTO task_map SELECT id,{key} FROM {table};
- INSERT INTO tasks(task_id,kind,title,priority,status,created_at,enqueued_at,updated_at,run_epoch{targets})
- SELECT m.task_id,'{kind}',coalesce({title},'{kind} #'||b.id),2,{status},{created},{created},{updated},({status}='running'){sources}
+ INSERT INTO tasks(task_id,kind,title,priority,status,created_at,enqueued_at,updated_at,run_epoch,progress_unit{targets})
+ SELECT m.task_id,'{kind}',coalesce({title},'{kind} #'||b.id),2,{status},{created},{created},{updated},({status}='running'),{unit}{sources}
  FROM {table} b JOIN task_map m ON m.old_id=b.id ORDER BY m.task_id;
  ALTER TABLE {table} RENAME COLUMN id TO task_id;"))?;
     let children=tx.prepare("SELECT s.name,f.\"from\" FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) f WHERE s.type='table' AND f.\"table\"=? AND coalesce(f.\"to\",'task_id')='task_id'")?.query_map([table],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -212,11 +222,11 @@ fn rebuild(tx: &Transaction<'_>, table: &str, kind: &str) -> Result<()> {
  UPDATE tasks SET updated_at=NEW.updated_at{sync} WHERE task_id=NEW.task_id;
  END;
  CREATE TRIGGER sync_{table}_task AFTER UPDATE ON {table} BEGIN
- UPDATE tasks SET status=CASE WHEN OLD.status<>NEW.status THEN NEW.status ELSE status END,updated_at=NEW.updated_at,
+ UPDATE tasks SET status=CASE WHEN NEW.status='stopped' THEN 'cancelled' ELSE NEW.status END,updated_at=NEW.updated_at,
  state_version=state_version+(NEW.status<>OLD.status),
  run_epoch=run_epoch+(NEW.status='running' AND OLD.status<>'running'),
  enqueued_at=CASE WHEN NEW.status='queued' AND OLD.status<>'queued' THEN NEW.updated_at ELSE enqueued_at END{sync}
- WHERE task_id=NEW.task_id AND status=OLD.status; END;"))?;
+ WHERE task_id=NEW.task_id AND status=CASE WHEN OLD.status='stopped' THEN 'cancelled' ELSE OLD.status END; END;"))?;
         let timestamps = ["started_at", "finished_at", "stop_reason", "error_message"]
             .into_iter()
             .filter(|name| has(name))

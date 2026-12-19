@@ -132,11 +132,19 @@ impl KernelBackend for Backend {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+        if self.mode == Mode::Abort {
+            let start = std::time::Instant::now();
+            while !self.trace.lock().unwrap().inspected_in_background {
+                assert!(
+                    start.elapsed().as_secs() < 5,
+                    "expected background inspect before aborting screen"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            return Err(ProtoError::Cancelled);
+        }
         {
             let mut t = self.trace.lock().unwrap();
-            if self.mode == Mode::Abort {
-                return Err(ProtoError::Cancelled);
-            }
             if t.second && id == 2 {
                 if self.mode == Mode::Disconnect && !t.offline {
                     t.offline = true;
