@@ -42,6 +42,10 @@ struct Backend {
 impl Backend {
     fn new(f: &Fixture, mode: Mode) -> Self {
         drop(curation_market(f));
+        Self::from_market(f, mode)
+    }
+
+    fn from_market(f: &Fixture, mode: Mode) -> Self {
         let nodes = (0..if mode == Mode::Local { 1 } else { 3 })
             .map(|_| {
                 let engine = qsuite_data_engine::SharedDataEngine::new(
@@ -229,11 +233,11 @@ fn snapshot(store: &FactorStore) -> Snapshot {
     out
 }
 
-fn exercise(mode: Mode) -> Vec<Snapshot> {
+fn exercise(mut backend: Backend) -> Vec<Snapshot> {
     use CurationVerdict::*;
     let f = Fixture::new();
     let s = &f.store;
-    let mut backend = Backend::new(&f, mode);
+    let mode = backend.mode;
     let opts = CurateOptions {
         batch_size: Some(2),
         ..Default::default()
@@ -293,9 +297,19 @@ fn exercise(mode: Mode) -> Vec<Snapshot> {
     vec![first, snapshot(s)]
 }
 
+fn assert_matches_serial(mode: Mode) {
+    // 指纹配置包含行情清单的摘要。两端共享同一快照，数据库与计算缓存独立。
+    let market = Fixture::empty();
+    drop(curation_market(&market));
+    assert_eq!(
+        exercise(Backend::from_market(&market, Mode::Local)),
+        exercise(Backend::from_market(&market, mode))
+    );
+}
+
 #[test]
 fn warm_shards_and_prefetch_match_serial_records_and_blobs_bit_for_bit() {
-    assert_eq!(exercise(Mode::Local), exercise(Mode::Warm));
+    assert_matches_serial(Mode::Warm);
 }
 
 #[test]
@@ -314,11 +328,11 @@ fn intra_batch_near_duplicate_is_folded_without_historical_reps() {
 }
 #[test]
 fn pinned_worker_disconnect_repartitions_without_changing_results() {
-    assert_eq!(exercise(Mode::Local), exercise(Mode::Disconnect));
+    assert_matches_serial(Mode::Disconnect);
 }
 #[test]
 fn low_memory_retries_with_one_stream_bucket_per_worker() {
-    assert_eq!(exercise(Mode::Local), exercise(Mode::Memory));
+    assert_matches_serial(Mode::Memory);
 }
 #[test]
 fn failed_screen_aborts_and_joins_inspect_and_clears_forecast() {
