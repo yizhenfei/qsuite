@@ -71,6 +71,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route("/studies/{target}/advance", post(advance_study))
         .route("/studies/{target}/seed", post(seed_study))
         .route("/studies/{target}/seed-runs", get(list_seed_runs))
+        .route("/studies/{target}/seed-runs/{run_id}", get(get_seed_run))
         .route(
             "/studies/{target}/factor-sets",
             get(list_factor_sets).post(create_factor_set),
@@ -909,6 +910,13 @@ async fn list_seed_runs(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<Vec<StudySeedRunRecord>>, ApiError> {
     Ok(Json(manager.list_study_seed_runs(target).await?))
+}
+
+async fn get_seed_run(
+    State(manager): State<JobManager>,
+    ApiPath((target, run_id)): ApiPath<(String, i64)>,
+) -> Result<Json<StudySeedRunRecord>, ApiError> {
+    Ok(Json(manager.get_study_seed_run(target, run_id).await?))
 }
 
 async fn cancel_seed_run(

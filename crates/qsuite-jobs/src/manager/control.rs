@@ -51,8 +51,12 @@ fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<V
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd FROM tasks t LEFT JOIN task_stats s USING(task_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,t.source_task_id,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) _bt_run_id FROM tasks t LEFT JOIN task_stats s USING(task_id)";
 fn decorate(t: &mut Value) {
+    let bt_run_id = t
+        .as_object_mut()
+        .and_then(|o| o.remove("_bt_run_id"))
+        .and_then(|v| v.as_i64());
     let actions: &[&str] = match (t["status"].as_str(), t["kind"].as_str()) {
         (Some("running" | "queued"), Some("curation")) => &["pause", "cancel"],
         (Some("paused"), Some("curation")) => &["resume", "cancel"],
@@ -63,14 +67,23 @@ fn decorate(t: &mut Value) {
     t["allowed_actions"] = json!(actions);
     t["progress"] =
         json!({"done":t["progress_done"],"total":t["progress_total"],"unit":t["progress_unit"]});
-    let path = match t["kind"].as_str() {
-        Some("mining") => "jobs".into(),
-        Some("curation") => "background-tasks".into(),
-        Some("seed") => format!("studies/{}/seed-runs", t["study_id"]),
-        Some("combine") => format!("studies/{}/combine-runs", t["study_id"]),
-        _ => "backtests".into(),
+    let route = match t["kind"].as_str() {
+        Some("mining") => format!("/api/jobs/{}", t["task_id"]),
+        Some("curation") => format!("/api/background-tasks/{}", t["task_id"]),
+        Some("seed") => format!("/api/studies/{}/seed-runs/{}", t["study_id"], t["task_id"]),
+        Some("combine") => format!(
+            "/api/studies/{}/combine-runs/{}",
+            t["study_id"], t["task_id"]
+        ),
+        _ => match bt_run_id {
+            Some(run_id) => format!("/api/studies/{}/backtests/{run_id}", t["study_id"]),
+            None => format!(
+                "/api/studies/{}/backtest-tasks/{}",
+                t["study_id"], t["task_id"]
+            ),
+        },
     };
-    t["detail_route"] = json!(format!("/api/{path}/{}", t["task_id"]));
+    t["detail_route"] = json!(route);
 }
 impl TaskManager {
     pub fn task_view(&self, id: i64) -> Result<Value> {

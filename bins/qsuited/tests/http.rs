@@ -96,6 +96,109 @@ Ok(tx.last_insert_rowid())
     );
     assert!(get(&r, "/api/autoscaler/events").await["items"].is_array());
     assert!(get(&r, "/api/autoscaler").await["decision"].is_object());
+
+    let created_study = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "route_check",
+            "universe": "000300.SH",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "market",
+            "exec_price": "open",
+            "segments": [{"name": "S1", "start_date": "2024-01-02", "end_date": "2024-12-31"}],
+            "phases": [
+                {"phase_kind": "factor_mining", "segment_seq": 1},
+                {"phase_kind": "strategy_backtest", "segment_seq": 1}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let study_id = created_study["id"].as_i64().unwrap();
+    let (seed_task_id, queued_bt_task_id, done_bt_task_id, archived_run_id) = m
+        .db_pool()
+        .write_tx(|tx| -> Result<(i64, i64, i64, i64), qsuite_jobs::JobsError> {
+            tx.execute(
+                "INSERT INTO strategies(name,description,source_code,created_at,updated_at) VALUES('s','','code','2026-01-01','2026-01-01')",
+                [],
+            )?;
+            let strat_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO strategy_builds(strategy_id,build_seq,source_code,source_sha256,meta_name,meta_version,meta_description,compile_duration_ms,created_at)
+                 VALUES(?1,1,'code','src_sha','s','1.0','',1,'2026-01-01')",
+                [strat_id],
+            )?;
+            let build_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at) VALUES('seed','seed run',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [study_id],
+            )?;
+            let seed_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO study_seed_runs(task_id,study_id,segment_seq,status,options_json,created_at,updated_at) VALUES(?1,?2,1,'completed','{}','2026-01-01','2026-01-01')",
+                params![seed_id, study_id],
+            )?;
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at) VALUES('backtest','bt queued',?1,2,'queued','2026-01-01','2026-01-01','2026-01-01')",
+                [study_id],
+            )?;
+            let bt_queued = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO backtest_tasks(task_id,study_id,segment_seq,strategy_id,strategy_build_id,status,request_json,created_at,updated_at) VALUES(?1,?2,1,?3,?4,'queued','{}','2026-01-01','2026-01-01')",
+                params![bt_queued, study_id, strat_id, build_id],
+            )?;
+            let metrics_json = r#"{"trading_days":1,"start_date":"2024-01-02","end_date":"2024-01-05","initial_cash":"1000000","final_equity":"1000000","total_return":0.0,"annualized_return":null,"benchmark_total_return":null,"benchmark_annualized_return":null,"excess_return":null,"annualized_excess_return":null,"annualized_volatility":null,"sharpe_ratio":null,"sortino_ratio":null,"max_drawdown":0.0,"max_drawdown_peak_date":null,"max_drawdown_trough_date":null,"max_drawdown_recovery_date":null,"max_drawdown_days":0,"calmar_ratio":null,"information_ratio":null,"daily_win_rate":0.0,"total_fills":0,"closed_trades":0,"trade_win_rate":null,"profit_loss_ratio":null,"avg_daily_turnover":0.0,"annualized_turnover":0.0,"total_commission":"0","total_stamp_duty":"0","total_dividend_tax":"0","total_transfer_fee":"0","total_slippage_cost":"0","reject_stats":{"not_listed_or_delisted":0,"suspended":0,"invalid_lot_size":0,"insufficient_sellable_qty":0,"insufficient_cash":0,"limit_up_blocked":0,"limit_down_blocked":0,"price_out_of_limit":0,"zero_volume":0,"invalid_phase":0,"total_rejected":0,"partial_fill_count":0},"yearly":[]}"#;
+            for pad in 0..3 {
+                tx.execute(
+                    "INSERT INTO backtest_runs(strategy_name,strategy_version,strategy_description,plugin_sha256,start_date,end_date,data_latest_date,initial_cash,final_equity,config_json,params_json,metrics_json,created_at,study_id,segment_seq,strategy_id,strategy_build_id,factor_bindings_json)
+                     VALUES(?1,'1.0','','plug_sha','2024-01-02','2024-01-05','2024-01-05','1000000','1000000','{}','{}',?5,'2026-01-01',?2,1,?3,?4,'[]')",
+                    params![format!("pad_{pad}"), study_id, strat_id, build_id, metrics_json],
+                )?;
+            }
+            let run_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at) VALUES('backtest','bt done',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [study_id],
+            )?;
+            let bt_done = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO backtest_tasks(task_id,study_id,segment_seq,strategy_id,strategy_build_id,status,request_json,run_id,created_at,updated_at) VALUES(?1,?2,1,?3,?4,'completed','{}',?5,'2026-01-01','2026-01-01')",
+                params![bt_done, study_id, strat_id, build_id, run_id],
+            )?;
+            Ok((seed_id, bt_queued, bt_done, run_id))
+        })
+        .unwrap();
+    assert_ne!(done_bt_task_id, archived_run_id);
+
+    let seed_view = get(&r, &format!("/api/tasks/{seed_task_id}")).await;
+    let seed_route = seed_view["detail_route"].as_str().unwrap();
+    assert_eq!(
+        seed_route,
+        format!("/api/studies/{study_id}/seed-runs/{seed_task_id}")
+    );
+    assert_eq!(get(&r, seed_route).await["id"], seed_task_id);
+
+    let queued_bt_view = get(&r, &format!("/api/tasks/{queued_bt_task_id}")).await;
+    let queued_bt_route = queued_bt_view["detail_route"].as_str().unwrap();
+    assert_eq!(
+        queued_bt_route,
+        format!("/api/studies/{study_id}/backtest-tasks/{queued_bt_task_id}")
+    );
+    assert_eq!(get(&r, queued_bt_route).await["id"], queued_bt_task_id);
+
+    let done_bt_view = get(&r, &format!("/api/tasks/{done_bt_task_id}")).await;
+    let done_bt_route = done_bt_view["detail_route"].as_str().unwrap();
+    assert_eq!(
+        done_bt_route,
+        format!("/api/studies/{study_id}/backtests/{archived_run_id}")
+    );
+    assert_eq!(
+        get(&r, done_bt_route).await["summary"]["id"],
+        archived_run_id
+    );
 }
 fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
