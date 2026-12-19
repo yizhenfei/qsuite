@@ -477,6 +477,63 @@ fn offline_index_cli_fetch_build_verify_status_and_sync() {
     .unwrap();
     assert!(run(&["sync", "--only", "index", "--until", until]).contains("bars=23,"));
     assert!(run(&["verify", "--only", "index"]).contains("bars=23,"));
+    let manifest_path = tmp.path().join("market/manifest.json");
+    let orig_manifest = fs::read_to_string(&manifest_path).unwrap();
+    let mut tampered: serde_json::Value = serde_json::from_str(&orig_manifest).unwrap();
+    let orig_rows = tampered["tables"]["index_info"]["row_count"]
+        .as_u64()
+        .unwrap();
+    tampered["tables"]["index_info"]["row_count"] = serde_json::json!(orig_rows + 1);
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let err = qdata::run_with_transports(
+        cli(tmp.path(), &["verify", "--only", "index"]),
+        now(),
+        &http,
+        &mut || unreachable!(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(err.contains("index_info"), "{err}");
+
+    let mut info_rows = store.read_index_info().unwrap();
+    let info_rel = tampered["tables"]["index_info"]["path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let info_abs = tmp.path().join("market").join(&info_rel);
+    let orig_info_bytes = fs::read(&info_abs).unwrap();
+    let target_row = info_rows
+        .iter_mut()
+        .find(|row| row.daily_end.is_some())
+        .unwrap();
+    target_row.daily_end = target_row.daily_start;
+    qsuite_store::write_index_info_parquet(&info_abs, &info_rows).unwrap();
+    let (new_size, new_sha) = qsuite_store::hash_and_size_file(&info_abs).unwrap();
+    tampered["tables"]["index_info"]["row_count"] = serde_json::json!(orig_rows);
+    tampered["tables"]["index_info"]["byte_size"] = serde_json::json!(new_size);
+    tampered["tables"]["index_info"]["sha256"] = serde_json::json!(new_sha);
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    let err = qdata::run_with_transports(
+        cli(tmp.path(), &["verify", "--only", "index"]),
+        now(),
+        &http,
+        &mut || unreachable!(),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(err.contains("index_info"), "{err}");
+
+    fs::write(&info_abs, orig_info_bytes).unwrap();
+    fs::write(&manifest_path, orig_manifest).unwrap();
+    assert!(run(&["verify", "--only", "index"]).contains("bars=23,"));
     assert_eq!(store.read_index_daily_bar().unwrap(), bars);
     assert_eq!(calls.get(), 3);
 }
