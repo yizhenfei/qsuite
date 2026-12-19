@@ -62,6 +62,12 @@ impl FactorStore {
         self.require_database(target)?;
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study_id))?;
+            if study.status != StudyStatus::Active {
+                return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                    "study {} is {} and read-only",
+                    study.name, study.status
+                )));
+            }
             let start = report.config.start_date.to_string();
             let end = report.config.end_date.to_string();
             let seq = segment_seq.unwrap_or_else(|| {

@@ -507,6 +507,16 @@ fn execute(
             let config = &evaluation.config;
             let study_id = evaluation.study_id;
             if a.all || a.status.is_some() || a.targets.len() > 1 {
+                if !a.no_save
+                    && let Some(s) = &study
+                    && s.status != qsuite_factor_store::StudyStatus::Active
+                {
+                    return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                        "study {} is {} and read-only; pass --no-save for offline evaluation",
+                        s.name, s.status
+                    ))
+                    .into());
+                }
                 return evaluate_batch(
                     &factors,
                     &mut engine,
@@ -516,6 +526,17 @@ fn execute(
                     &evaluation,
                     out,
                 );
+            }
+            if !a.no_save
+                && a.targets.first().is_some_and(|t| t != "-")
+                && let Some(s) = &study
+                && s.status != qsuite_factor_store::StudyStatus::Active
+            {
+                return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                    "study {} is {} and read-only; pass --no-save for offline evaluation",
+                    s.name, s.status
+                ))
+                .into());
             }
             let registered = a
                 .targets

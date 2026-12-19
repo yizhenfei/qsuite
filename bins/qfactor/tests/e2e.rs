@@ -1927,9 +1927,30 @@ fn study_lifecycle_and_segment_visibility() {
         json(&["study", "complete", "--json"])["status"],
         "completed"
     );
+    let before_closed = json(&["list", "--json"]);
+    let closed_err = call(&["eval", "1"], 1);
+    assert!(closed_err.contains("read-only"));
+    assert_eq!(json(&["list", "--json"]), before_closed);
+    call(&["eval", "1", "--no-save"], 0);
+    assert_eq!(json(&["list", "--json"]), before_closed);
+
+    run(
+        dir,
+        &["--study", "other", "create", "--name", "draft_f"],
+        SPEC,
+        0,
+    );
     assert_eq!(
         json(&["study", "void", "other", "--json"])["status"],
         "voided"
+    );
+    let voided_err = call(&["--study", "other", "eval", "draft_f"], 1);
+    assert!(voided_err.contains("read-only"), "{voided_err}");
+    assert!(
+        json(&["--study", "other", "list", "--json"])[0]["segment_evals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 }
 

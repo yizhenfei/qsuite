@@ -611,4 +611,33 @@ fn study_run_requires_unlocked_dates_and_saves_binding() {
     assert_eq!(runs[0]["segment_seq"], 2);
     assert_eq!(runs[0]["start_date"], "2024-02-01");
     assert_eq!(runs[0]["end_date"], "2024-03-04");
+
+    factors
+        .update_study(
+            "trial",
+            qsuite_factor_store::UpdateStudyInput {
+                status: Some(qsuite_factor_store::StudyStatus::Completed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    run(&["--name", "after_complete"]).error(1, "read-only");
+    let runs_after = cli(home, &["list", "--study", "trial", "--format", "json"]).json();
+    assert_eq!(runs_after.as_array().unwrap().len(), 1);
+    cli(
+        home,
+        &[
+            "run",
+            plugin.to_str().unwrap(),
+            "--study",
+            "trial",
+            "--param",
+            "lookback=1",
+            "--param",
+            "pool=510300.SH,510500.SH",
+            "--format",
+            "json",
+        ],
+    )
+    .success();
 }
