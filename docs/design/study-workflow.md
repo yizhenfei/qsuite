@@ -456,7 +456,8 @@ qfactor study void <STUDY>
 | `PUT /api/studies/{id}` | 更新课题名称、描述及状态（`completed` 已完成 / `voided` 已作废；草稿态下允许调整样本段与绑定） |
 | `POST /api/studies/{id}/set-default` | 将指定课题设为当前默认活跃课题 |
 | `POST /api/studies/{id}/advance` | 定版推进 `current_segment_seq` 至下一样本段（若有在途挖掘/种子/合成任务一并终止，解锁下一段并冻结前序环节产出，同时由后台 `qworker` 自动异步为本课题 `已采纳` 的组合模型补跑新解锁样本段的选折推理评测） |
-| `GET /api/studies/{id}/combine-runs` / `POST /api/studies/{id}/combine-runs` | 查询课题下的异步合成任务列表，或提交新的单模型合成任务（严格限定本课题 `accepted` 公式因子，评测模拟口径与课题单因子评测 100% 锁定一致，支持 `combo_hash` 幂等查重与 `base_factor_id` 派生谱系记录） |
+| `GET /api/studies/{id}/combine-runs` / `POST /api/studies/{id}/combine-runs` | 查询课题下的异步合成任务列表，或提交新的单模型合成任务（指定 `factor_set_id` 或显式特征列表时允许引用课题内全部已评测公式因子 `status IN ('evaluated', 'accepted')`，未指定时默认取 `accepted` 公式因子；评测模拟口径与课题单因子评测 100% 锁定一致，支持幂等查重与 `base_factor_id` 派生谱系记录） |
+| `POST /api/studies/{id}/factor-sets/{set_id}/accept` | 在单因子挖掘准入开放阶段，将指定因子集中的 `evaluated` 公式因子一键批量晋升为 `accepted`（供后续 LLM 挖掘作为 Gate 2 相关性去重排斥基准） |
 | `GET /api/studies/{id}/combine-runs/{run_id}` / `POST .../cancel` | 获取单个合成任务详情（含实时折进度、运行日志与结构化派生 Diff）或取消在途合成任务 |
 | `GET /api/factors?study_id={id}&segment_seq={seq}&kind=&...` | 按课题查询因子分页列表（如 `kind=expr` 或 `kind=lgbm`），仅返回 `seq <= current_segment_seq` 的已解锁样本段成绩映射 |
 | `PUT /api/factors/{target}?study_id={id}` | 更新因子在该课题内的 `status` / `status_note`（仅当对应生产环节仍处于当前活跃样本段时允许修改） |
@@ -475,7 +476,7 @@ qfactor study void <STUDY>
      - **侧栏顶部常驻当前阶段与推进动作**：左侧面板最上方直接展示当前所处样本段真实名称（如 `当前阶段：因子训练段`）及次级描边按钮 **`推进至 <下一样本段名称> →`**（当已处于末段时显示 **`完成课题`**），在任意子视图工作或折叠菜单时位置固定不跳动，且不与右侧画布工具栏的主按钮产生视觉冲突；
      - **下方采用单展开手风琴菜单（未解锁环节不展开子项）**：课题未配置的环节隐藏；**尚未推进开启的后置环节仅显示带线性锁图标的一级父项，不展开其子菜单**；已解锁的研究环节采用单展开手风琴（Single-Accordion）模式——**同一时刻最多仅展开一个父菜单的子菜单**：
        - **`概览`**（一级独立项）
-       - **`因子挖掘`**（子菜单：**`挖掘任务`**、**`因子导入`**、**`公式因子`**）
+       - **`因子挖掘`**（子菜单：**`挖掘任务`**、**`因子同步`**、**`公式因子`**）
        - **`因子合成`**（子菜单：**`因子集`**、**`合成任务`**、**`组合模型`**、**`特征重要性`**）
        - **`策略回测`**（子菜单：**`回测记录`**、**`回测对比`**）
        - **`样本外验收`**（一级独立项）
@@ -483,9 +484,10 @@ qfactor study void <STUDY>
 3. **各子视图本期实现规范（100% 复用线上组件 + 未建 Web 环节留空占位）**：
    - **`概览`**：按线上 `index.css` 统一视觉规范呈现课题锁定的四个基础口径卡片、样本段起止与状态表，以及页面底部带二次确认的「作废此课题…」。
    - **`因子挖掘 → 挖掘任务`**：**100% 原样复用线上现有 `JobsView` + `JobDrawer` + `NewJobModal`**（完整保留自定义列开关、单因子/边际成本、通过率、拦截明细、轮次账单与实时日志抽屉），按 `study_id` 过滤任务列表；新建任务弹窗自动继承课题口径与训练段起止日期（无需手填 `[eval]` 日期）；当 `current_segment_seq > segment_seq(factor_mining)` 或课题非 `active` 时隐藏 `新建任务`。
+   - **`因子挖掘 → 因子同步`**：无参数增量同步视图，一键将全局精选代表池中适配本课题股票池的候选公式分发至 `qworker` 完成当前样本段评测与采样秩指纹提取，100% 归档写入课题 `evaluated` 原料池（不夹带前置筛选截断，不污染 `accepted` 挖掘排斥圈，存量已完成任务保留历史记录）。
    - **`因子挖掘 → 公式因子`**：**100% 原样复用线上现有 `FactorsView` + `FactorDrawer`**（限定 `kind = 'expr'`，完整保留全部排序指标列、状态计数、搜索与右侧公式/评测详情抽屉），将原工具栏「股票池筛选」（课题内已唯一锁定）替换为**「已解锁样本段切换 / 跨段核心指标对比」**（未解锁的后置样本段直接不渲染）；挖掘阶段定版后抽屉内的状态改判设为只读。
    - **`因子合成` 下的四个子视图**：
-     - **`因子集`（`combine-sets`）**：作为单因子原料池（500+ 项）与多因子合成之间的可复现中间资产层，每次「因子导入」完成后自动生成初始因子集；支持以「全部已采纳因子」或任意已有因子集为基底，叠加并集/交集/差集、指标与快慢半衰期过滤（`IR`、`Fitness`、`|RankIC|`、`双边换手上下限`、`日秩自相关上下限`、`正收益年份占比`）以及基于采样秩指纹的截面秩相关正交代表抽样（实时毫秒级预览过滤漏斗与同簇折叠数），保存为确定性快照因子集，并支持一键基于该因子集拉起合成训练或继续派生新版。
+     - **`因子集`（`combine-sets`）**：作为单因子原料池与多因子合成之间的唯一特征筛选与正交抽样中枢；顶部工具栏同步感知全局库待同步候选数并提供一键「同步全局因子」双入口联动；默认以课题「全部已评测公式因子（`evaluated + accepted`）」为基底（亦支持切换「仅已采纳因子」或任意已有因子集），叠加并集/交集/差集、指标与快慢半衰期过滤（`IR`、`Fitness`、`|RankIC|`、`双边换手上下限`、`日秩自相关上下限`、`正收益年份占比`）以及基于采样秩指纹的截面秩相关正交代表抽样（实时毫秒级预览过滤漏斗与同簇折叠数），保存为确定性快照因子集，支持一键基于该因子集拉起合成训练、继续派生新版或批量设为课题 `accepted`。
      - **`合成任务`（`combine-jobs`）**：对齐 `运行中 / 排队中 / 已结束` 三栏与 FIFO 串行调度，展示来源因子集、折训练进度、耗时、状态及操作（取消、失败重填参数、查看产出模型抽屉）；新建/派生弹窗默认优先按「选择因子集」极简选定入模特征（同时保留全部已采纳与手动勾选模式）。
      - **`组合模型`（`combine-models`）**：纯净展示已入库的 `kind = 'lgbm'` 组合模型排行榜（去除课题内恒定的股票池与类型冗余列），工具栏同步展示当前样本段「池内最优单因子」基准指标，支持已解锁样本段切换与跨段对比、多模型准入采纳，并在抽屉内展示来源因子集及自动根据 `base_factor_id` 计算的结构化特征与超参变更 Diff。
      - **`特征重要性`（`combine-importance`）**：纯粹针对单个选定组合模型的自身入模特征展示跨折平均 `Gain 占比`、`Split 占比`、`跨折有效折数` 与单因子 `IR`，支持一键剔除低贡献尾部与低跨折稳定特征后直接派生合成任务，或一键**「保存为因子集」**反哺后续多周期/多超参实验。
@@ -501,12 +503,12 @@ qfactor study void <STUDY>
 | 模块路径 | 核心改动职责 |
 | --- | --- |
 | `crates/qsuite-factor-store` | 新增 `factor` v9/v10/v11/v12/v13 迁移（含 `study_templates` 种子数据、存量基线自动纳管、精选与种子运行表、课题合成任务表 `study_combine_runs`、`factor_lgbm_specs.base_factor_id` 及课题因子集表 `study_factor_sets` / `study_factor_set_items`）；实现 `StudyFactorSet` 指标/半衰期筛选与采样秩指纹正交抽样预览及快照持久化、`StudyCombineRun` CRUD、结构化派生变更对比（`CombineDiff`）与推进风险提示检查器。 |
-| `crates/qsuite-research` | 基于 `KernelBackend` 统一编排因子库精选（Curation）、课题因子导入（Study Seed）、课题异步因子合成训练模型归档及阶段推进后的已采纳组合模型新样本段自动评测状态流转，将重度计算 100% 卸载至 `qworker`。 |
+| `crates/qsuite-research` | 基于 `KernelBackend` 统一编排因子库精选（Curation）、课题全局因子增量同步水化（Study Factor Sync）、课题异步因子合成训练模型归档及阶段推进后的已采纳组合模型新样本段自动评测状态流转，将重度计算 100% 卸载至 `qworker`。 |
 | `crates/qsuite-mining` / `bins/qworker` | `MineOrchestrator` 与去重门禁接入 `study_id` 作用域，确保候选去重、覆盖率统计、拥挤簇与避坑查询严格限定于目标课题；无状态 `qworker` 承载挖掘求值、因子治理、种子筛选、多核并行特征合成训练（`RunCombine`）与组合模型推理评测（`EvalLgbm`）。 |
 | `crates/qsuite-backtest-store` / `bins/qbacktest` | 新增 `backtest` v2 迁移（`study_id`, `segment_seq`）；`qbacktest run --study` 实现绑定样本段自动路由与 `> end_c` 后置不可见硬拦截。 |
 | `crates/qsuite-jobs` / `bins/qsuited` | 新增 `jobs` v11 迁移（`study_id`）；实现 `/api/study-templates`、`/api/studies/*` 分页查询、经 `WorkerCluster` + `CloudAutoscaler` 调度的 FIFO 串行因子合成任务（`/api/studies/{target}/combine-runs` 与 `/single-factor-benchmark`）及 `advance` 定版推进编排。 |
 | `bins/qfactor` | 新增 `qfactor study` 子命令组；`create / eval / combine / list / show / status` 全量支持 `--study`、默认课题路由及 `current_segment_seq` 可见性防火墙。 |
-| `web` | 顶栏升级为「研究 ▾ → 研究课题」；实现「研究课题」分页列表页、单课题「顶部阶段推进 + 单展开手风琴左侧栏」工作区、模板驱动的新建课题弹窗、`概览` 页、`因子挖掘`（挖掘任务 / 因子导入 / 公式因子）与 `因子合成`（因子集 / 合成任务 / 组合模型 / 特征重要性）双向闭环。 |
+| `web` | 顶栏升级为「研究 ▾ → 研究课题」；实现「研究课题」分页列表页、单课题「顶部阶段推进 + 单展开手风琴左侧栏」工作区、模板驱动的新建课题弹窗、`概览` 页、`因子挖掘`（挖掘任务 / 因子同步 / 公式因子）与 `因子合成`（因子集双入口同步与筛选 / 合成任务 / 组合模型 / 特征重要性）双向闭环。 |
 
 **核心验收基线**：
 1. **静态不变量与数据库模板完备**：单测覆盖迁移后默认 4 套 `study_templates` 数据完整性，以及样本段日期重叠、研究环节绑定倒挂、`holdout_audit` 未独占末段、已启用课题篡改契约等非法输入的精确报错拦截；

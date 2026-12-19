@@ -292,37 +292,57 @@ CREATE TABLE factor_curation_runs (
 
 ---
 
-## 6. 下游新课题冷启动选种契约（`Study Seed`）
+## 6. 下游课题全局因子同步契约（`Study Factor Sync`）
 
-当新研究课题立项并处于 `factor_mining` 绑定的 `Segment 1`（`[seg1_start, seg1_end]`）时，通过 `qfactor study seed`（或 Web `导入存量种子`）从全局库导入初始因子池：
+### 6.1 设计依据（Design Rationale）：水化与筛选解耦、零公式克隆、状态隔离
 
-1. **前置增量追平**：若检测到存在尚未写入 `factor_curations` 的新入库 `expr` 公式，先自动执行一次秒级增量 `curate`，确保最新跨课题入库的异构同质公式完成折叠。
-2. **治理侧表 SQL 索引直筛**：
-   设新课题股票池兼容作用域为 `:target_scope`（`all-etf` 为 `'etf_only'`，其余股票/指数池为 `'stock_only'`），可选换手自相关下限为 `:min_autocorr`：
+1. **「批量评测水化（Hydration）」与「特征筛选（Factor Set Filtering）」彻底解耦**：
+   - 将全局代表公式引入研究课题时，底层算力开销完全消耗在当前课题锁定口径（`universe`、`benchmark`、`neutralize`、`exec_price` 与当前样本段起止日）下的**单因子求值与采样秩指纹提取**上。若在同步入口耦合指标阈值与相关性去重，一方面会导致未过当次阈值的已评测结果被丢弃（无法沉淀入 `factor_evals` 全局缓存供换口径重筛），另一方面相关性去重具有强烈的排序优先级路径依赖（如按 `Fitness` 优先去重会不可逆地淘汰同簇低换手变体）。
+   - 因此，「因子同步」收敛为**零筛选参数的纯客观增量水化作业**（100% 归档评测结果与采样秩指纹），所有指标过滤、快慢周期分层与截面秩相关正交抽样 **100% 收口至下游毫秒级实时预览的「因子集（`StudyFactorSet`）」**。
+2. **源头符号校准与同步零克隆边界**：
+   - 反向有效公式的符号校准（`auto_flip_sign`）严格归属上游**因子生成（LLM 挖掘）**阶段在入库源头完成；「因子同步」严守只读评估既有全局公式资产的职责边界，**绝不向 `factors` 主表克隆写入 `-(expr)` 派生记录**（下游 LightGBM 分裂与 `|corr|` 聚类对特征正负号天然对称不变）。
+3. **`evaluated` 与 `accepted` 双态隔离**：
+   - 同步入池的全局代表因子在 `study_factors` 中统一标记为 **`status = 'evaluated'`（`origin = 'seeded'`）**，不自动晋升为 `'accepted'`。由此确保上千条宽口径同步原料不会污染课题精选名册，也不会堵塞同一课题内 LLM 挖掘任务的 Gate 2 相关性排斥圈（挖掘去重仅排斥 `'accepted'`）；同时「因子集」默认以课题内全部已评测公式因子（`status IN ('evaluated', 'accepted')`）作为筛选基底，并支持按需将选定因子集一键批量晋升为 `'accepted'`。
+
+### 6.2 阶段准入与增量同步流水线
+
+当研究课题处于单因子池开放阶段（若课题配置了 `factor_mining`，须满足 `current_segment_seq == segment_seq(factor_mining)`；若课题裁剪了 `factor_mining` 仅保留合成环节，则须满足 `current_segment_seq == segment_seq(factor_combine)`）时，通过 `qfactor study sync`（兼容别名 `seed`）或 Web `同步全局因子` 执行增量水化：
+
+1. **前置增量治理追平**：若检测到存在尚未写入 `factor_curations` 的新入库 `expr` 公式，先自动在 `qworker` 上执行一次秒级增量 `curate`，确保最新跨课题入库的同质公式完成折叠。
+2. **增量待同步候选发现**：
+   设课题股票池兼容作用域为 `:target_scope`（`all-etf` 为 `'etf_only'`，其余股票/指数池为 `'stock_only'`），当前样本段截止日为 `:seg_end`：
    ```sql
-   SELECT f.id, f.expr_toml
+   SELECT f.id, f.expr_toml, sf.status
    FROM factors f
    LEFT JOIN factor_curations c ON c.factor_id = f.id
+   LEFT JOIN study_factors sf ON sf.study_id = :study_id AND sf.factor_id = f.id
    WHERE f.kind = 'expr'
-     AND NOT EXISTS (
-         SELECT 1 FROM study_factors sf
-         WHERE sf.study_id = :study_id AND sf.factor_id = f.id
-     )
-     AND (c.asset_scope IS NULL OR c.asset_scope IN ('universal', :target_scope))
-     AND (:min_autocorr IS NULL OR c.rank_autocorr_1d IS NULL OR c.rank_autocorr_1d >= :min_autocorr)
+     AND COALESCE(sf.status, '') != 'rejected'
+     AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', :target_scope))
      AND COALESCE(c.manual_override, '') != 'force_skip'
      AND (
          c.factor_id IS NULL
          OR c.manual_override = 'force_keep'
          OR c.verdict = 'keep'
-         -- 时间防火墙兜底：仅当新课题 Segment 1 截止日早于实证锚定截止日时豁免死水标签，杜绝未来穿越
-         OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > :seg1_end)
+         -- 时间防火墙：仅当当前样本段截止日早于实证锚定截止日时豁免死水标签，杜绝未来穿越
+         OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > :seg_end)
+     )
+     AND (
+         sf.factor_id IS NULL
+         OR NOT EXISTS (
+             SELECT 1 FROM study_segment_evals sse
+             WHERE sse.study_id = :study_id AND sse.factor_id = f.id AND sse.segment_seq = :seg_seq
+         )
+         OR NOT EXISTS (
+             SELECT 1 FROM factor_fingerprints fp
+             WHERE fp.factor_id = f.id AND fp.fp_config_hash = :fp_config_hash
+         )
      )
    ORDER BY f.id ASC;
    ```
-3. **本课题 `Segment 1` 两阶段极速评估与正交入库**：
-   - **Phase A（截面信号快筛）**：优先命中同 `eval_config_hash` 的 `factor_evals` 缓存；未命中者在 `Segment 1` 面板调用 `EvalBatch::evaluate_screened` 仅跑截面 Rank IC 门禁初筛，数十秒内淘汰不适配当前课题股票池/区间的候选；
-   - **Phase B（完整评测与课题级 `Gate 2` 选优）**：对幸存的数百条候选补齐 `FactorEvalReport` 与本课题 `Segment 1` 指纹，按 `fitness DESC` 贪心执行本课题 `|corr| < 0.70` 正交去重，胜出者写入 `study_factors (status = 'accepted', origin = 'seeded')` 与 `study_segment_evals (segment_seq = 1)`（协同 `study-workflow.md` 在 `study_factors.origin` 中支持 `'seeded'` 来源标识）。
+3. **`qworker` 单遍求值提取与分批原子归档**：
+   - **缓存优先复用**：对已命中同 `eval_config_hash` 的 `factor_evals` 或同 `fp_config_hash` 的 `factor_fingerprints` 直接零算力复用；对均未命中的候选，在 `qworker` 单次面板求值中同步产出完整 `FactorEvalReport` 与 64 截面 `i8` `FactorFingerprint`，避免二次重复求值；
+   - **按批次原子落库（Chunk Checkpoint）**：每完成一个批次（默认 `128` 条）即在单次写事务内归档写入 `factor_evals`、`factor_fingerprints`、`study_segment_evals` 与 `study_factors`（新入池记为 `status = 'evaluated', origin = 'seeded'`；若已在课题中为 `'accepted'` 则保持原状态不降级），中途取消或重启后已归档批次立即可供下游「因子集」使用，续跑零重复计算。
 
 ---
 
@@ -346,15 +366,9 @@ qfactor curate inspect <FACTOR_ID_OR_NAME> [--json]
 # 5. 人工干预全局种子资格（强制保留 / 强制跳过 / 恢复自动判定）
 qfactor curate override <FACTOR_ID_OR_NAME> <keep|skip|clear>
 
-# 6. 为研究课题从治理后的全局库筛选并评估导入 Segment 1 种子因子
-qfactor study seed [<STUDY>] \
-  [--min-autocorr <FLOAT>] \
-  [--max-corr 0.70] \
-  [--min-fitness 1.0] \
-  [--min-rank-ic 0.02] \
-  [--no-auto-flip] \
-  [--no-curate] \
-  [--json]
+# 6. 为研究课题从治理后的全局代表库增量同步评估候选因子（无筛选截断，100% 归档入课题 evaluated 原料池）
+qfactor study sync [<STUDY>] [--no-curate] [--json]
+# （保留 qfactor study seed 作为向后兼容子命令别名）
 ```
 
 ### 7.2 `qsuited` 维护类后台任务编排与 HTTP API
@@ -376,12 +390,12 @@ qfactor study seed [<STUDY>] \
 | `POST /api/curation/run` | 兼容直调治理接口（`mode: "incremental" \| "full_rebuild"`，支持 `wait: true`） |
 | `GET /api/factors/{target}/curation` | 查询单个公式因子的全局治理画像、代表因子源码及折叠在其名下的重复变体列表 |
 | `PUT /api/factors/{target}/curation-override` | 设置或清除单个因子的全局 `manual_override`（支持尚未执行离线治理前的预先标记） |
-| `POST /api/studies/{target}/seed` | 在目标课题处于 `factor_mining` 活跃段时，执行存量种子筛选与活跃样本段正交评估入库 |
+| `POST /api/studies/{target}/seed` | 在目标课题单因子池开放阶段，触发无参数全局代表因子增量同步评测与指纹归档任务 |
 
 ### 7.3 Web 控制台交互要点
 
-1. **「维护任务 -> 后台任务」专门页面**：作为顶栏「维护任务」下拉菜单首项（与纯审核类的「维护事件」解耦），顶部展示全局因子库治理概览卡片与 `增量治理` / `全量重刷` 发起入口，下方采用面向百/千条规模的状态筛选与分页任务列表，实时展示批次进度条、代表/重复/低质累计产出、累计耗时，以及 `暂停` / `继续` / `取消` 操作。
-2. **「研究 -> 课题概览 / 因子库」模块**：处于活跃挖掘阶段的课题提供 **`导入存量种子`** 按钮；因子详情抽屉展示全局治理画像与人工强制保留/跳过开关。
+1. **「维护任务 -> 任务中心 / 因子治理」**：顶部展示全局因子库治理概览与 `增量治理` / `全量重刷` 入口，实时展示批次进度、代表/重复/低质累计产出与任务控制操作。
+2. **「研究 -> 课题工作区（因子同步 & 因子集双入口）」**：在 `因子挖掘 -> 因子同步` 与 `因子合成 -> 因子集` 工具栏均直接感知全局库待同步候选数并提供无弹窗一键 **`同步全局因子`** 按钮；所有指标筛选与正交代表抽样统一收口至「因子集」视图完成。
 
 ---
 

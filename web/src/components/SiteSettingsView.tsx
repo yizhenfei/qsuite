@@ -4,7 +4,6 @@ import { api, ApiRequestError } from '../api/client';
 import type { SiteResources, ServiceStatus } from '../api/types';
 import { ErrorText, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
-import FactorImportSettingsCard from './FactorImportSettingsCard';
 import MiningSettingsCard from './MiningSettingsCard';
 
 function bytesLabel(bytes: number | null | undefined) {
@@ -190,7 +189,6 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
         </section>
       </div>
       <MiningSettingsCard notify={notify} />
-      <FactorImportSettingsCard notify={notify} />
     </section>
   );
 }

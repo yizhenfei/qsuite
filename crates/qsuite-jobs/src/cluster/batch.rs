@@ -179,12 +179,7 @@ impl Input {
                 eval: b.eval.clone(),
                 warmup_days: b.warmup_days,
                 shared_exprs: b.shared_exprs.clone(),
-                min_rank_ic_mean: b.min_rank_ic_mean,
-                min_fitness: b.min_fitness,
-                min_ir: b.min_ir,
-                max_two_sided_turnover: b.max_two_sided_turnover,
-                min_positive_year_ratio: b.min_positive_year_ratio,
-                auto_flip_sign: b.auto_flip_sign,
+                fp: b.fp.clone(),
                 items: b.items[range].to_vec(),
             }),
             CurateInspect(b) => CurateInspect(CurateInspectBatch {
@@ -220,10 +215,21 @@ impl Input {
             _ => range,
         };
         let valid = match (&self.payload, out) {
-            (EvalSeeds(b), SeedsEvaluated(o)) => b.items[range]
-                .iter()
-                .map(|i| i.factor_id)
-                .eq(o.items.iter().map(|i| i.factor_id)),
+            (EvalSeeds(b), SeedsEvaluated(o)) => {
+                check_blobs(
+                    &o.meta,
+                    &o.blobs,
+                    o.items.iter().filter_map(|i| i.fingerprint.as_ref()),
+                )?;
+                o.panel_scope == o.meta.panel_scope
+                    && b.items[range]
+                        .iter()
+                        .map(|i| (i.factor_id, i.need_eval, i.need_fingerprint))
+                        .eq(o
+                            .items
+                            .iter()
+                            .map(|i| (i.factor_id, i.report.is_some(), i.fingerprint.is_some())))
+            }
             (CurateInspect(b), CurationInspected(o)) => {
                 check_blobs(
                     &o.meta,

@@ -15,7 +15,7 @@ import {
   useRead,
 } from './ConsoleUI';
 
-const kinds = { mining: '挖掘', curation: '治理', seed: '种子', combine: '组合', backtest: '回测' };
+const kinds = { mining: '挖掘', curation: '治理', seed: '同步', combine: '组合', backtest: '回测' };
 const priorities: Record<number, string> = { 4: '高', 2: '普通', 1: '低' };
 const pages = {
   mining: 'mining-jobs',

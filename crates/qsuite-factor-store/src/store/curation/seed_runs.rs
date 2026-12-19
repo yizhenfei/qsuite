@@ -89,28 +89,12 @@ impl FactorStore {
         self.write_seed_run(|db| {
             let id = study::resolve_id(db, study_target)?;
             let study = load_study(db, Some(id))?;
-            require_phase(&study, PhaseKind::FactorMining)?;
-            if !(0.0..=1.0).contains(&opts.max_abs_rank_corr)
-                || !(0.0..=1.0).contains(&opts.min_rank_ic_mean)
-                || opts
-                    .min_autocorr
-                    .is_some_and(|v| !(-1.0..=1.0).contains(&v))
-                || !opts.min_fitness.is_finite()
-                || opts.min_ir.is_some_and(|v| !v.is_finite())
-                || opts
-                    .max_two_sided_turnover
-                    .is_some_and(|v| !v.is_finite() || v < 0.0)
-                || opts
-                    .min_positive_year_ratio
-                    .is_some_and(|v| !(0.0..=1.0).contains(&v))
-            {
-                return Err(invalid("invalid seed thresholds"));
-            }
+            require_sync_phase(&study)?;
             use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
             let task_id = TaskStore::create_task_in(
                 db,
                 TaskKind::Seed,
-                "种子导入",
+                "因子同步",
                 Some(id),
                 TaskPriority::Normal,
                 None,
@@ -171,15 +155,7 @@ impl FactorStore {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(0);
         };
-        Ok(conn.query_row(
-            "SELECT count(*) FROM factors f
-             LEFT JOIN factor_curations c ON c.factor_id = f.id
-             WHERE f.kind = 'expr'
-               AND NOT EXISTS (SELECT 1 FROM study_factors sf WHERE sf.study_id = ?1 AND sf.factor_id = f.id)
-               AND COALESCE(c.manual_override, '') != 'force_skip'
-               AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict IN ('keep', 'empirical_deadwood'))",
-            [study_id], |r| r.get(0),
-        )?)
+        pending_sync_count(&conn, &load_study(&conn, Some(study_id))?)
     }
 
     pub fn list_active_study_seed_runs(&self) -> Result<Vec<StudySeedRunRecord>> {
@@ -250,7 +226,7 @@ impl FactorStore {
                 ));
             }
             let study = load_study(db, Some(run.study_id))?;
-            require_phase(&study, PhaseKind::FactorMining)?;
+            require_sync_phase(&study)?;
             if study.current_segment_seq != run.segment_seq {
                 return Err(FactorStoreError::StudyBoundaryViolation(
                     "mining segment changed".into(),

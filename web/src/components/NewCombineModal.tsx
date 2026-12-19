@@ -136,13 +136,14 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const [page, setPage] = useState(0);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const accepted = pool.data ?? [];
-  const allIds = accepted.map(({ factor }) => factor.id);
+  const usable = pool.data ?? [];
+  const accepted = usable.filter(({ factor }) => factor.status === 'accepted');
+  const allIds = usable.map(({ factor }) => factor.id);
   const selectedIds = new Set(allIds.filter((id) => selection.has(id)));
   const activeCount = mode === 'set' ? chosenSet?.factor_count ?? 0 : subset ? selectedIds.size : accepted.length;
   const waiting = !manualMode && (draft.factorSetId != null || !draft.initialFeatureIds) && setsQuery.loading;
   const base = draft.baseFactorFeatureIds && new Set(draft.baseFactorFeatureIds);
-  const filtered = accepted.filter(({ factor }) =>
+  const filtered = usable.filter(({ factor }) =>
     `#${factor.id} ${factor.name} ${factor.description ?? ''}`.toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => (b.eval?.[sort] ?? -Infinity) - (a.eval?.[sort] ?? -Infinity));
 
@@ -183,14 +184,14 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
           <label>实验备注（选填）<input name="description" defaultValue={draft.initialDescription} /></label>
         </div>
         <div className="toolbar">
-          <strong>输入特征池（本课题已采纳公式因子）</strong>
+          <strong>输入特征范围</strong>
           <div className="mode-switch">
             <button type="button" className={mode === 'set' ? 'active' : ''} onClick={() => setMode('set')}>按因子集选择 ({sets.length})</button>
             <button type="button" className={mode === 'all' ? 'active' : ''} onClick={() => setMode('all')}>全部已采纳 ({accepted.length})</button>
             <button type="button" className={subset ? 'active' : ''} onClick={() => {
               if (!subset && !selection.size && !draft.initialFeatureIds) setSelection(new Set(allIds));
               setMode('subset');
-            }}>{subset || draft.initialFeatureIds ? `手动勾选子集 (${selectedIds.size} / ${accepted.length})` : '手动勾选子集'}</button>
+            }}>{subset || draft.initialFeatureIds ? `手动勾选子集 (${selectedIds.size} / ${usable.length})` : '手动勾选子集'}</button>
           </div>
         </div>
         <ErrorText message={setsQuery.error} retry={setsQuery.retry} />

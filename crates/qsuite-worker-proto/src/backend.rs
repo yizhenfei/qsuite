@@ -222,11 +222,19 @@ pub fn merge_compute_responses(
         }
         SeedsEvaluated(mut out) => {
             for resp in responses {
-                let SeedsEvaluated(o) = resp else {
+                let SeedsEvaluated(mut o) = resp else {
                     return Err(mismatch());
                 };
                 if out.panel_scope != o.panel_scope {
-                    return Err(ProtoError::Config("compute contexts differ".into()));
+                    return Err(mismatch());
+                }
+                let offset = append_blobs(&out.meta, &o.meta, &mut out.blobs, o.blobs)?;
+                for fp in o.items.iter_mut().filter_map(|i| i.fingerprint.as_mut()) {
+                    fp.data.offset = fp
+                        .data
+                        .offset
+                        .checked_add(offset)
+                        .ok_or(ProtoError::TooLarge)?;
                 }
                 out.items.extend(o.items);
             }

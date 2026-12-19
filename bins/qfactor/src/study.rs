@@ -14,6 +14,7 @@ pub(super) enum Command {
         json: bool,
     },
     Create(Create),
+    #[command(name = "sync", visible_alias = "seed")]
     Seed(SeedArgs),
     List {
         #[arg(long)]
@@ -58,16 +59,6 @@ pub(super) enum Command {
 #[derive(Args)]
 pub(super) struct SeedArgs {
     study: Option<String>,
-    #[arg(long, allow_negative_numbers = true)]
-    min_autocorr: Option<f64>,
-    #[arg(long, default_value_t = 0.70)]
-    max_corr: f64,
-    #[arg(long, default_value_t = 1.0, allow_negative_numbers = true)]
-    min_fitness: f64,
-    #[arg(long, default_value_t = 0.02)]
-    min_rank_ic: f64,
-    #[arg(long)]
-    no_auto_flip: bool,
     #[arg(long)]
     no_curate: bool,
     #[arg(long)]
@@ -284,14 +275,8 @@ pub(super) fn execute(
     let (s, json) = match cmd {
         Command::Seed(args) => {
             let options = StudySeedOptions {
-                min_autocorr: args.min_autocorr,
-                max_abs_rank_corr: args.max_corr,
-                min_fitness: args.min_fitness,
-                min_rank_ic_mean: args.min_rank_ic,
                 auto_curate: !args.no_curate,
-                auto_flip_sign: !args.no_auto_flip,
                 compute_threads,
-                ..Default::default()
             };
             let mut data = qsuite_data_engine::DataEngine::new(market());
             let result =
@@ -301,13 +286,11 @@ pub(super) fn execute(
             } else {
                 writeln!(
                     out,
-                    "Study {} (segment {})  eligible {}  signal passed {}  quality passed {}  correlated {}  accepted {}",
+                    "Study {} (segment {})  eligible {}  cache hits {}  newly synced {}",
                     result.study_name,
                     result.segment_seq,
                     result.candidates_eligible,
-                    result.signal_passed,
-                    result.quality_passed,
-                    result.corr_rejected,
+                    result.eval_cache_hits,
                     result.accepted_count
                 )?;
             }
@@ -431,8 +414,11 @@ pub(super) fn execute(
             )?;
             writeln!(
                 out,
-                "Factors {} | accepted formulas {}",
-                d.total_factor_count, d.accepted_expr_count
+                "Factors {} | accepted formulas {} | evaluated or accepted formulas {} | pending sync {}",
+                d.total_factor_count,
+                d.accepted_expr_count,
+                d.evaluated_expr_count,
+                d.pending_sync_count
             )?;
             for w in d.advance_warnings {
                 writeln!(out, "{}: {}", w.code, w.message)?

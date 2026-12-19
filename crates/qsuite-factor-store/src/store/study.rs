@@ -244,18 +244,18 @@ fn is_draft(db: &Connection, s: &StudyRecord) -> Result<bool> {
     )?)
 }
 fn item(db: &Connection, id: i64) -> Result<StudyListItem> {
-    let (accepted_expr_count, total_factor_count) = db.query_row(
+    let (accepted_expr_count, total_factor_count,evaluated_expr_count) = db.query_row(
         "SELECT count(*) FILTER(WHERE sf.status='accepted'
-             AND f.kind='expr'),count(*)
+             AND f.kind='expr'),count(*),count(*) FILTER(WHERE sf.status IN ('evaluated','accepted') AND f.kind='expr')
              FROM study_factors sf
              JOIN factors f ON f.id=sf.factor_id
              WHERE sf.study_id=?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),    )?;
     Ok(StudyListItem {
         study: load_study(db, Some(id))?,
         accepted_expr_count,
+        evaluated_expr_count,
         total_factor_count,
     })
 }
@@ -384,6 +384,7 @@ impl FactorStore {
         let StudyListItem {
             study,
             accepted_expr_count,
+            evaluated_expr_count,
             total_factor_count,
         } = item(&tx, resolve_id(&tx, Some(target))?)?;
         let accepted_lgbm_count: usize = tx.query_row(
@@ -398,11 +399,11 @@ impl FactorStore {
         if study.status == StudyStatus::Active
             && study.segment(next).is_some()
             && study.phase_segment_seq(PhaseKind::FactorCombine) == Some(next)
-            && accepted_expr_count < 2
+            && evaluated_expr_count < 2
         {
             advance_warnings.push(AdvanceWarning {
                 code: "insufficient_accepted_factors".into(),
-                message: format!("当前已采纳公式因子仅 {accepted_expr_count} 个（不足 2 个），推进后无法直接运行 LightGBM 因子合成。"),
+                message: format!("当前可用（已评测/已采纳）公式因子仅 {evaluated_expr_count} 个（不足 2 个），推进后无法运行 LightGBM 因子合成。"),
             });
         }
         if study.status == StudyStatus::Active && study.segment(next).is_some() {
@@ -438,8 +439,10 @@ impl FactorStore {
             }
         }
         Ok(StudyDetail {
+            pending_sync_count: curation::pending_sync_count(&tx, &study)?,
             study,
             accepted_expr_count,
+            evaluated_expr_count,
             total_factor_count,
             accepted_lgbm_count,
             is_draft,
@@ -449,7 +452,7 @@ impl FactorStore {
 
     fn saved_study(tx: &Transaction<'_>, id: i64) -> Result<StudyRecord> {
         let saved = load_study(tx, Some(id))?;
-        if !saved.is_phase_active(PhaseKind::FactorMining) {
+        if !saved.can_sync_factors() {
             curation::cancel_study_seeds(tx, id)?;
         }
         if !saved.is_phase_active(PhaseKind::FactorCombine) {

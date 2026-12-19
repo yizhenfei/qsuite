@@ -192,17 +192,13 @@ fn seeds(len: usize) -> ComputeRequest {
         eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
         warmup_days: 0,
         shared_exprs: vec![],
-        min_rank_ic_mean: 0.,
-        min_fitness: 0.,
-        min_ir: None,
-        max_two_sided_turnover: None,
-        min_positive_year_ratio: None,
-        auto_flip_sign: false,
+        fp: Default::default(),
         items: (0..len)
             .map(|i| EvalSeedItem {
                 factor_id: i as i64,
                 expr_toml: format!("expr{i}"),
-                flip_only: false,
+                need_eval: false,
+                need_fingerprint: false,
             })
             .collect(),
     })
@@ -361,13 +357,20 @@ fn reply(c: &WorkerCluster, id: u64, req: u64, items: &[i64], err: Option<ProtoE
         Err(e.into())
     } else {
         Ok(ComputeResponse::SeedsEvaluated(EvalSeedOutput {
+            meta: ContextMeta {
+                warmup_days: 0,
+                panel_scope: "scope".into(),
+                fp_config_hash: "fp".into(),
+                expected_dims: (1, 1),
+            },
+            blobs: vec![],
             panel_scope: "scope".into(),
             items: items
                 .iter()
                 .map(|&factor_id| EvalSeedResult {
                     factor_id,
-                    signal_passed: factor_id % 2 == 0,
-                    winner: None,
+                    report: None,
+                    fingerprint: None,
                 })
                 .collect(),
         }))
@@ -427,11 +430,8 @@ async fn unified_pool_out_of_order_replay_preserves_siblings_and_cost() {
         panic!()
     };
     assert_eq!(
-        out.items
-            .iter()
-            .map(|i| (i.factor_id, i.signal_passed))
-            .collect::<Vec<_>>(),
-        (0..8).map(|i| (i, i % 2 == 0)).collect::<Vec<_>>()
+        out.items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
+        (0..8).collect::<Vec<_>>()
     );
     let s = ComputeScheduler::load(&c.pool).unwrap();
     assert_eq!(s.costs["EvalSeeds"].sample_count, 2);
@@ -614,6 +614,13 @@ fn caps_grouping_and_response_identity() {
             .validate(
                 0..1,
                 &ComputeResponse::SeedsEvaluated(EvalSeedOutput {
+                    meta: ContextMeta {
+                        warmup_days: 0,
+                        panel_scope: "scope".into(),
+                        fp_config_hash: "fp".into(),
+                        expected_dims: (1, 1)
+                    },
+                    blobs: vec![],
                     panel_scope: String::new(),
                     items: vec![]
                 })
