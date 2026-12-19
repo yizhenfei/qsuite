@@ -150,6 +150,7 @@ pub struct DedupBreakdownPerf {
 pub(crate) enum PreparePhase {
     Eval,
     Dedup,
+    Replacement,
     Sync,
 }
 
@@ -165,7 +166,7 @@ impl DataEnginePerf {
         self.sim_build_ms += stats.sim_build_ms;
         let ms = match phase {
             PreparePhase::Eval => &mut self.eval_prepare_ms,
-            PreparePhase::Dedup => &mut self.dedup_prepare_ms,
+            PreparePhase::Dedup | PreparePhase::Replacement => &mut self.dedup_prepare_ms,
             PreparePhase::Sync => &mut self.sync_prepare_ms,
         };
         *ms += stats.elapsed_ms;

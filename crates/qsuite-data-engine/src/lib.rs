@@ -204,15 +204,29 @@ impl DataEngine {
         self.prepare(c)?;
         Ok(self.session.resident.as_ref().unwrap().view.clone())
     }
+    pub fn prepare_projection_shared(
+        &mut self,
+        c: &DataRequest,
+    ) -> Result<Arc<DataView>, DataEngineError> {
+        self.prepare_view(c, true)?;
+        Ok(self.session.resident.as_ref().unwrap().view.clone())
+    }
     pub fn new(store: DataStore) -> Self {
         Self {
             session: Arc::new(SharedDataEngine::new(store)).new_session(),
         }
     }
     pub fn prepare(&mut self, c: &DataRequest) -> Result<&DataView, DataEngineError> {
+        self.prepare_view(c, false)
+    }
+    fn prepare_view(
+        &mut self,
+        c: &DataRequest,
+        projection: bool,
+    ) -> Result<&DataView, DataEngineError> {
         let admission = self.session.admission.clone();
         let start = Instant::now();
-        let result = self.session.prepare(c);
+        let result = self.session.prepare_view(c, projection);
         if let Some(a) = admission {
             a.prepared(start.elapsed());
         }
@@ -350,6 +364,13 @@ impl JobDataSession {
         self.resident.as_ref().map(|r| &r.layout.keys[0][0].0)
     }
     pub fn prepare(&mut self, c: &DataRequest) -> Result<&DataView, DataEngineError> {
+        self.prepare_view(c, false)
+    }
+    fn prepare_view(
+        &mut self,
+        c: &DataRequest,
+        projection: bool,
+    ) -> Result<&DataView, DataEngineError> {
         use qsuite_factor::BuiltinField::*;
         let started = Instant::now();
         let snap = self.shared.snapshot()?;
@@ -446,6 +467,10 @@ impl JobDataSession {
         }) = grid
         {
             self.load_bases(&snap, &layout, &mut timing.panel_load)?;
+            if projection {
+                self.shared
+                    .cache_projection_bases(&snap.id, &self.active_bases);
+            }
             timing.panel_load.rows = dates.len();
             timing.panel_load.cols = securities.len();
             let panel = layout.panel(
@@ -511,7 +536,8 @@ impl JobDataSession {
                 layout.attach(&mut view.panel, &self.active_blocks, f, benchmark);
             }
         }
-        let rebuild = view.sim_context != c.sim_context;
+        let rebuild = view.sim_context != c.sim_context
+            || (!projection && c.sim_context.is_some() && view.prices.is_empty());
         if rebuild {
             view.sim_context = None;
             view.obs_dates = vec![];
@@ -534,7 +560,7 @@ impl JobDataSession {
                     "security_industry missing from manifest".into(),
                 ));
             }
-            build_sim(view, &self.shared.store, sim, &mut timing)?;
+            build_sim(view, &self.shared.store, sim, projection, &mut timing)?;
         }
         self.shared.ensure_current(&snap.id)?;
         let fields_reused = c.fields.difference(&loaded).iter().count();

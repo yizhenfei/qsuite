@@ -14,6 +14,7 @@ pub(super) fn build_sim(
     view: &mut DataView,
     store: &qsuite_store::DataStore,
     sim: SimContextRequest,
+    projection: bool,
     timing: &mut ContextLoadTiming,
 ) -> Result<(), DataEngineError> {
     let mode = sim.neutralize;
@@ -40,8 +41,15 @@ pub(super) fn build_sim(
     } else {
         0
     };
+    timing.read_industry_us = read_industry_us;
+    view.obs_dates = obs_dates;
+    view.obs_groups = obs_groups;
+    view.first = eval_start - panel.eval_start_idx - 1;
+    if projection {
+        view.sim_context = Some(sim);
+        return Ok(());
+    }
     let stage = Instant::now();
-    let first = eval_start - panel.eval_start_idx - 1;
     let exec_start = eval_start;
     let end = panel.dates.len();
     let quote_start =
@@ -137,12 +145,8 @@ pub(super) fn build_sim(
             initial_price_history[col] = prior[col].map(|row| (row, first_trade[col] - exec_start));
         }
     }
-    timing.read_industry_us = read_industry_us;
     timing.build_prices_limits_us = dur_us(stage.elapsed());
 
-    view.obs_dates = obs_dates;
-    view.obs_groups = obs_groups;
-    view.first = first;
     view.prices = prices;
     view.limits = limits;
     view.initial_price_history = initial_price_history;

@@ -372,7 +372,12 @@ fn prepare_fields(
     perf: &mut DataEnginePerf,
     phase: PreparePhase,
 ) -> Result<Arc<DataView>, ProtoError> {
-    let ctx = engine.prepare_shared(&config.data_request(warmup, fields)?)?;
+    let request = config.data_request(warmup, fields)?;
+    let ctx = if matches!(phase, PreparePhase::Dedup) {
+        engine.prepare_projection_shared(&request)?
+    } else {
+        engine.prepare_shared(&request)?
+    };
     perf.record(phase, ctx.last_prepare_stats());
     Ok(ctx)
 }
@@ -893,7 +898,7 @@ impl KernelSession<'_> {
                     &req.eval,
                     jobs.iter().map(|(_, s)| s),
                     &mut work.perf.engine,
-                    PreparePhase::Dedup,
+                    PreparePhase::Replacement,
                 )?;
                 let eval = req.eval.clone();
                 for (id, r) in self

@@ -199,6 +199,67 @@ fn screen_fingerprint_attachments_are_accounted_once() {
     assert_eq!(b.blobs, vec![255; n]);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_stream_overlaps_two_waves_and_commits_in_input_order() {
+    let (_d, c) = cluster();
+    let mut remote = attach(&c, 1);
+    let mut backend = backend(&c);
+    let work = tokio::task::spawn_blocking(move || {
+        let mut next = vec![23, 17].into_iter();
+        let mut applied = Vec::new();
+        backend
+            .execute_exact_stream(&AtomicBool::new(false), &mut |_, reply| {
+                if let Some(out) = reply {
+                    applied.extend(out.historical_conflicts_by_pos.into_keys());
+                }
+                Ok(next.next().map(|pos| {
+                    let mut b = exact_sample(false);
+                    b.candidates.truncate(1);
+                    b.candidates[0].candidate_pos = pos;
+                    b.candidates[0].historical_suspect_ids.truncate(1);
+                    b.intra_round_pairs.clear();
+                    b
+                }))
+            })
+            .unwrap();
+        applied
+    });
+    let mut pending = Vec::new();
+    for _ in 0..2 {
+        let Some((_, WsMessage::Binary(bytes))) = timeout(Duration::from_secs(4), remote.recv())
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let MasterToWorker::Request {
+            req_id,
+            payload: ComputeRequest::ExactDedup(b),
+            ..
+        } = MasterToWorker::decode(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        pending.push((b.candidates[0].candidate_pos, req_id, exact_reply(&b)));
+    }
+    pending.sort_by_key(|p| p.0);
+    for (_, req_id, out) in pending {
+        let p = c
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .pending
+            .remove(&req_id)
+            .unwrap();
+        p.reply.send((Ok(out), Default::default())).unwrap();
+        c.changed();
+    }
+    assert_eq!(work.await.unwrap(), [23, 17]);
+    assert!(c.scheduler.lock().unwrap().batches.is_empty());
+}
+
 #[tokio::test]
 async fn binary_fingerprints_preserve_bytes_and_offsets_across_nodes() {
     let (_d, c) = cluster();

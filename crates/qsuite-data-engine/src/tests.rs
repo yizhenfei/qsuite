@@ -1784,6 +1784,52 @@ fn prepare_drops_before_loading_and_reuses_surviving_columns() {
     );
 }
 #[test]
+fn projection_skips_quotes_reuses_partition_bases_and_upgrades_to_full_simulation() {
+    let f = market_fixture();
+    let shared = Arc::new(SharedDataEngine::with_field_cache_bytes(
+        f.store.clone(),
+        1 << 20,
+    ));
+    let mut req = request(&f, [BuiltinField::AdjClose]);
+    req.sim_context = Some(super::SimContextRequest {
+        neutralize: super::NeutralizeMode::Market,
+        exec_price: super::ExecPriceMode::Open,
+        decay: 0,
+        history_days: None,
+    });
+    let mut engine = super::DataEngine::from(shared.new_session());
+    let view = engine.prepare_projection_shared(&req).unwrap();
+    assert!(view.prices.is_empty() && view.limits.is_empty());
+    let obs = (view.obs_dates.clone(), view.obs_groups.clone(), view.first);
+    let base = Arc::downgrade(engine.session.active_bases.values().next().unwrap());
+    drop(view);
+    drop(engine);
+    assert!(base.upgrade().is_some());
+    let mut second = super::DataEngine::from(shared.new_session());
+    let view = second.prepare_projection_shared(&req).unwrap();
+    assert!(view.prepare_stats.fields_loaded.is_empty());
+    assert!(
+        second
+            .session
+            .active_bases
+            .values()
+            .any(|b| Arc::ptr_eq(b, &base.upgrade().unwrap()))
+    );
+    drop(view);
+    let full = second.prepare(&req).unwrap();
+    assert!(!full.prices.is_empty() && !full.limits.is_empty());
+    assert_eq!(
+        (full.obs_dates.clone(), full.obs_groups.clone(), full.first),
+        obs
+    );
+    assert!(shared.field_cache_used_bytes() <= shared.field_cache_max_bytes());
+    drop(second);
+    shared.set_field_cache_target(0);
+    assert_eq!(shared.field_cache_used_bytes(), 0);
+    assert!(base.upgrade().is_none());
+}
+
+#[test]
 fn simulation_can_be_added_reused_and_removed_on_a_resident_grid() {
     fn assert_sync<T: Sync>() {}
     assert_sync::<super::DataView>();

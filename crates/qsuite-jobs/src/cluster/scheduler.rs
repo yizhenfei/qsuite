@@ -434,7 +434,7 @@ impl ComputeScheduler {
                     let target = ((gap / unit).floor() as usize).max(1);
                     let share = left.div_ceil(idle.max(1));
                     let share = if exact {
-                        share.min(threads.saturating_mul(2))
+                        share.min(threads.max(4))
                     } else {
                         share
                     };

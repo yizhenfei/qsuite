@@ -111,13 +111,22 @@ struct Hit {
     obvious: bool,
 }
 
+struct ScreenedWave {
+    base: usize,
+    start: usize,
+    hits: Vec<Vec<Hit>>,
+    comparisons: usize,
+}
+
 impl<'a> Representatives<'a> {
     fn add(&mut self, candidate: &'a Candidate, folded: usize) {
         let id = candidate.id;
         self.rank.insert(id, self.rank.len());
         self.meta.insert(id, candidate);
         self.folded.insert(id, folded);
-        self.library.add_persisted(id);
+        if !self.library.active_ids.contains(&id) {
+            self.library.add_persisted(id);
+        }
     }
 
     fn restore(
@@ -181,21 +190,21 @@ impl<'a> Representatives<'a> {
         backend.report_supply(ComputeKind::ExactDedup, comparisons, comparisons);
     }
 
-    fn resolve(
-        &mut self,
+    fn comparisons(
+        &self,
         wave: &'a [Candidate],
         rows: Vec<Vec<CoarseMatchWire>>,
         limit: f64,
         prepared: &PrepareSeedEvalOutput,
-        backend: &mut dyn KernelBackend,
-        stop: Option<&AtomicBool>,
-    ) -> Result<()> {
+    ) -> (Vec<Vec<Hit>>, ExactDedupBatch) {
+        let prefix = wave.len() - rows.len();
         let positions: HashMap<_, _> = wave.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
         let mut suspects: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
         let mut history = BTreeSet::new();
         let mut pairs = Vec::new();
         let mut ordered = Vec::new();
         for (i, row) in rows.into_iter().enumerate() {
+            let i = i + prefix;
             let mut hits: Vec<_> = row
                 .into_iter()
                 .filter(|h| h.approx_abs_corr >= (limit - 0.06).max(0.01))
@@ -229,74 +238,83 @@ impl<'a> Representatives<'a> {
             }
             ordered.push(hits);
         }
+        let warmup_days = suspects
+            .keys()
+            .map(|&i| wave[i].warmup)
+            .chain(history.iter().map(|id| self.meta[id].warmup))
+            .max()
+            .unwrap_or_default();
+        let batch = ExactDedupBatch {
+            eval: prepared.eval.clone(),
+            fp: FingerprintConfig::default(),
+            panel_scope: prepared.panel_scope.clone(),
+            warmup_days,
+            dedup_gate: DedupGateConfig {
+                max_abs_rank_corr: limit.next_up(),
+                allow_replace: false,
+                ..Default::default()
+            },
+            candidates: suspects
+                .into_iter()
+                .map(|(i, historical_suspect_ids)| DedupCandidateSpec {
+                    candidate_pos: i,
+                    expr_toml: wave[i].expr.clone(),
+                    expr_hash: wave[i].hash.clone(),
+                    historical_suspect_ids,
+                })
+                .collect(),
+            historical_factors: history
+                .into_iter()
+                .map(|id| (id, self.meta[&id].expr.clone()))
+                .collect(),
+            intra_round_pairs: pairs,
+        };
+        (ordered, batch)
+    }
+
+    fn resolve(
+        &mut self,
+        compiled: &'a [Candidate],
+        pending: ScreenedWave,
+        out: ExactDedupOutput,
+        limit: f64,
+        stop: Option<&AtomicBool>,
+    ) -> Result<usize> {
         let mut exact = HashSet::new();
-        if !suspects.is_empty() {
-            let warmup_days = suspects
-                .keys()
-                .map(|&i| wave[i].warmup)
-                .chain(history.iter().map(|id| self.meta[id].warmup))
-                .max()
-                .unwrap_or_default();
-            let batch = ExactDedupBatch {
-                eval: prepared.eval.clone(),
-                fp: FingerprintConfig::default(),
-                panel_scope: prepared.panel_scope.clone(),
-                warmup_days,
-                dedup_gate: DedupGateConfig {
-                    max_abs_rank_corr: limit.next_up(),
-                    allow_replace: false,
-                    ..Default::default()
-                },
-                candidates: suspects
-                    .into_iter()
-                    .map(|(i, historical_suspect_ids)| DedupCandidateSpec {
-                        candidate_pos: i,
-                        expr_toml: wave[i].expr.clone(),
-                        expr_hash: wave[i].hash.clone(),
-                        historical_suspect_ids,
-                    })
-                    .collect(),
-                historical_factors: history
-                    .into_iter()
-                    .map(|id| (id, self.meta[&id].expr.clone()))
-                    .collect(),
-                intra_round_pairs: pairs,
-            };
-            let request = ComputeRequest::ExactDedup(batch);
-            self.exact_pairs += request.estimated_units();
-            let ComputeResponse::DedupCompleted(out) = compute(backend, request, stop)? else {
-                return Err(invalid("expected DedupCompleted"));
-            };
-            for (i, hits) in out.historical_conflicts_by_pos {
-                for (id, corr) in hits {
-                    if corr > limit {
-                        exact.insert((i, id));
-                    }
-                }
-            }
-            for (j, i, corr) in out.intra_round_corrs {
+        let end = pending.start + pending.hits.len();
+        let wave = &compiled[pending.base..end];
+        for (i, hits) in out.historical_conflicts_by_pos {
+            for (id, corr) in hits {
                 if corr > limit {
-                    exact.insert((
-                        i,
-                        wave.get(j)
-                            .ok_or_else(|| invalid("invalid pair position"))?
-                            .id,
-                    ));
+                    exact.insert((i, id));
                 }
             }
         }
-        for (i, hits) in ordered.into_iter().enumerate() {
+        for (j, i, corr) in out.intra_round_corrs {
+            if corr > limit {
+                exact.insert((
+                    i,
+                    wave.get(j)
+                        .ok_or_else(|| invalid("invalid pair position"))?
+                        .id,
+                ));
+            }
+        }
+        for (i, hits) in pending.hits.into_iter().enumerate() {
+            let i = i + pending.start - pending.base;
             check_stop(stop)?;
             let winner = hits.iter().find(|h| {
                 self.folded.contains_key(&h.id) && (h.obvious || exact.contains(&(i, h.id)))
             });
             if let Some(h) = winner {
                 *self.folded.get_mut(&h.id).unwrap() += 1;
+                self.library.remove(wave[i].id);
             } else {
                 self.add(&wave[i], 0);
             }
         }
-        Ok(())
+        self.exact_pairs += pending.comparisons;
+        Ok(end)
     }
 }
 
@@ -391,26 +409,44 @@ pub(super) fn execute(
     };
     let screen_supply = SupplyClear(backend, ComputeKind::CurateScreen);
     let supply = SupplyClear(screen_supply.0, ComputeKind::ExactDedup);
-    while offset < compiled.len() {
+    let mut submitted = offset;
+    let mut pending = VecDeque::<ScreenedWave>::new();
+    let mut step = |backend: &mut dyn KernelBackend,
+                    out: Option<ExactDedupOutput>|
+     -> Result<Option<ExactDedupBatch>> {
         check_stop(stop)?;
-        let remaining = compiled.len() - offset;
-        reps.forecast(supply.0, offset, remaining);
+        if let Some(out) = out {
+            let state = pending
+                .pop_front()
+                .ok_or_else(|| invalid("unexpected exact response"))?;
+            if state.start != offset {
+                return Err(invalid("out-of-order exact response"));
+            }
+            offset = reps.resolve(&compiled, state, out, limit, stop)?;
+            checkpoint(&reps, offset)?;
+            progress("正交去重", offset, compiled.len())?;
+        }
+        if submitted == compiled.len() {
+            return Ok(None);
+        }
+        let remaining = compiled.len() - submitted;
+        reps.forecast(backend, offset, remaining);
         let mut bytes = 0usize;
         let mut width = 0;
-        for candidate in compiled[offset..].iter().take(256) {
+        for candidate in compiled[submitted..].iter().take(256) {
             bytes = bytes.saturating_add(reps.library.fingerprints[&candidate.id].expanded_bytes);
             if width > 0 && bytes > SCREEN_BLOB_BUDGET / 2 {
                 break;
             }
             width += 1;
         }
-        let wave = &compiled[offset..offset + width];
+        let wave = &compiled[submitted..submitted + width];
         let (wires, blobs) = pack(store, hash, wave, stop)?;
         let rows = reps
             .library
             .screen(
                 store,
-                supply.0,
+                backend,
                 hash,
                 &wires,
                 &blobs,
@@ -423,10 +459,42 @@ pub(super) fn execute(
         if n == 0 || n > wave.len() {
             return Err(invalid("invalid screen response size"));
         }
-        reps.resolve(&wave[..n], rows, limit, &prepared, supply.0, stop)?;
-        offset += n;
-        checkpoint(&reps, offset)?;
-        progress("正交去重", offset, compiled.len())?;
+        let end = submitted + n;
+        let (hits, batch) = reps.comparisons(&compiled[offset..end], rows, limit, &prepared);
+        let comparisons = batch.intra_round_pairs.len()
+            + batch
+                .candidates
+                .iter()
+                .map(|c| c.historical_suspect_ids.len())
+                .sum::<usize>();
+        pending.push_back(ScreenedWave {
+            base: offset,
+            start: submitted,
+            hits,
+            comparisons,
+        });
+        for c in &wave[..n] {
+            reps.library.add_persisted(c.id);
+        }
+        submitted = end;
+        Ok(Some(batch))
+    };
+    let mut error = None;
+    let idle = AtomicBool::new(false);
+    let result = supply
+        .0
+        .execute_exact_stream(stop.unwrap_or(&idle), &mut |backend, out| {
+            step(backend, out).map_err(|e| {
+                error = Some(e);
+                ProtoError::Cancelled
+            })
+        });
+    if let Some(e) = error {
+        return Err(e);
+    }
+    result.map_err(proto_error)?;
+    if offset != compiled.len() || !pending.is_empty() {
+        return Err(invalid("incomplete exact stream"));
     }
     drop(supply);
     drop(screen_supply);
@@ -453,4 +521,73 @@ pub(super) fn execute(
         Some(&plan.study.id.to_string()),
         plan.set_id,
     )?))
+}
+
+#[test]
+fn provisional_matches_only_fold_against_committed_winners() {
+    let candidates: Vec<_> = (10..14)
+        .map(|id| Candidate {
+            id,
+            expr: id.to_string(),
+            hash: id.to_string(),
+            warmup: 1,
+        })
+        .collect();
+    let mut reps = Representatives::default();
+    for c in &candidates {
+        reps.library.add_persisted(c.id);
+    }
+    let first = ScreenedWave {
+        base: 0,
+        start: 0,
+        hits: vec![
+            vec![],
+            vec![Hit {
+                id: 10,
+                intra: Some(0),
+                obvious: true,
+            }],
+        ],
+        comparisons: 0,
+    };
+    let second = ScreenedWave {
+        base: 0,
+        start: 2,
+        hits: vec![
+            vec![Hit {
+                id: 11,
+                intra: Some(1),
+                obvious: true,
+            }],
+            vec![
+                Hit {
+                    id: 11,
+                    intra: Some(1),
+                    obvious: false,
+                },
+                Hit {
+                    id: 12,
+                    intra: Some(2),
+                    obvious: false,
+                },
+            ],
+        ],
+        comparisons: 2,
+    };
+    assert_eq!(
+        reps.resolve(&candidates, first, Default::default(), 0.75, None)
+            .unwrap(),
+        2
+    );
+    assert_eq!(reps.snapshot(2, "s").representatives, [(10, 1)]);
+    let out = ExactDedupOutput {
+        intra_round_corrs: vec![(1, 3, 0.86), (2, 3, 0.8)],
+        ..Default::default()
+    };
+    assert_eq!(
+        reps.resolve(&candidates, second, out, 0.75, None).unwrap(),
+        4
+    );
+    assert_eq!(reps.snapshot(4, "s").representatives, [(10, 1), (12, 1)]);
+    assert_eq!(reps.library.active_ids, BTreeSet::from([10, 12]));
 }

@@ -677,6 +677,23 @@ pub(crate) struct ClusterComputeBackend {
     telemetry: WorkerTelemetry,
 }
 impl ClusterComputeBackend {
+    fn fork_backend(&self) -> Self {
+        let mut fork = Self::new(
+            self.dispatch.cluster.clone(),
+            self.dispatch.workload,
+            self.cancel.clone(),
+            self.dispatch.drain.clone(),
+        );
+        fork.runtime = self
+            .runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        fork.dispatch.on_waiting = self.dispatch.on_waiting.clone();
+        fork.dispatch.epoch = self.dispatch.epoch;
+        fork.dispatch.manifest = self.dispatch.manifest.clone();
+        fork.dispatch.scope = self.dispatch.scope.clone();
+        fork
+    }
     #[cfg(test)]
     pub(super) fn expire_first_attempt(&mut self) {
         self.dispatch.timeout = Some(Duration::from_millis(20));
@@ -1062,6 +1079,97 @@ fn run_until_cancelled<T>(
 }
 
 impl KernelBackend for ClusterComputeBackend {
+    fn execute_exact_stream(
+        &mut self,
+        stop: &AtomicBool,
+        feed: &mut ExactFeed<'_>,
+    ) -> Result<(), ProtoError> {
+        use std::collections::VecDeque;
+        self.refresh_manifest()?;
+        self.dispatch.epoch = Some(self.dispatch.context()?.0);
+        let handle = self
+            .runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
+        let mut tasks = JoinSet::new();
+        let mut queue = VecDeque::new();
+        let mut completed = None;
+        let mut exhausted = false;
+        let mut cancel = self.cancel.clone();
+        let result = (|| {
+            loop {
+                self.dispatch.check_drain()?;
+                if stop.load(Ordering::Acquire) || *cancel.borrow() {
+                    return Err(ProtoError::Cancelled);
+                }
+                if !exhausted || completed.is_some() {
+                    if let Some(batch) = feed(self, completed.take())? {
+                        let (tx, rx) = oneshot::channel();
+                        let mut fork = self.fork_backend();
+                        tasks.spawn_on(
+                            async move {
+                                let result = if batch.candidates.is_empty() {
+                                    Ok(ExactDedupOutput::default())
+                                } else {
+                                    match fork
+                                        .compute_on(ComputeRequest::ExactDedup(batch), None, None)
+                                        .await
+                                    {
+                                        Ok(ComputeResponse::DedupCompleted(out)) => Ok(out),
+                                        Ok(_) => {
+                                            Err(ProtoError::Invalid("expected DedupCompleted"))
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                };
+                                let _ = tx.send(result);
+                            },
+                            &handle,
+                        );
+                        queue.push_back(rx);
+                    } else {
+                        exhausted = true;
+                    }
+                }
+                if queue.is_empty() {
+                    return Ok(());
+                }
+                let threads = self
+                    .dispatch
+                    .cluster
+                    .nodes
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|n| n.usable(self.dispatch.cluster.local_limit() > 0))
+                    .map(Node::effective_threads)
+                    .sum::<usize>();
+                let depth = threads.div_ceil(16).clamp(2, 6);
+                let can_submit = !exhausted && queue.len() < depth;
+                let first = queue.front_mut().unwrap();
+                if can_submit {
+                    match first.try_recv() {
+                        Ok(out) => completed = Some(out?),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => continue,
+                        Err(_) => return Err(ProtoError::Invalid("exact stream closed")),
+                    }
+                } else {
+                    completed=Some(handle.block_on(async {
+                        tokio::select!{
+                            biased;
+                            Ok(_)=cancel.wait_for(|v|*v)=>Err(ProtoError::Cancelled),
+                            _=async {while !stop.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(ProtoError::Cancelled),
+                            out=first=>out.map_err(|_|ProtoError::Invalid("exact stream closed"))?,
+                        }
+                    })?);
+                }
+                queue.pop_front();
+                while tasks.try_join_next().is_some() {}
+            }
+        })();
+        handle.block_on(tasks.shutdown());
+        result
+    }
     fn execute_request_stream(
         &mut self,
         req: ComputeRequest,
@@ -1118,21 +1226,7 @@ impl KernelBackend for ClusterComputeBackend {
         });
     }
     fn fork(&self) -> Option<Box<dyn KernelBackend + Send>> {
-        let mut fork = Self::new(
-            self.dispatch.cluster.clone(),
-            self.dispatch.workload,
-            self.cancel.clone(),
-            self.dispatch.drain.clone(),
-        );
-        fork.runtime = self
-            .runtime
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok());
-        fork.dispatch.on_waiting = self.dispatch.on_waiting.clone();
-        fork.dispatch.epoch = self.dispatch.epoch;
-        fork.dispatch.manifest = self.dispatch.manifest.clone();
-        fork.dispatch.scope = self.dispatch.scope.clone();
-        Some(Box::new(fork))
+        Some(Box::new(self.fork_backend()))
     }
     fn screen_nodes(&mut self, stop: &AtomicBool) -> Result<Vec<ScreenShardNode>, ProtoError> {
         let _enter = self.runtime.as_ref().map(|h| h.enter());

@@ -834,7 +834,7 @@ impl EvalContext<'_> {
         warmup_days: usize,
         config: &EvalConfig,
     ) -> Result<NeutralizedPanel, EvalError> {
-        self.check_config(config)?;
+        self.check_projection_config(config)?;
         let sample = self.build_sample_from_factor_signal(values, warmup_days)?;
         Ok(self.neutralized_panel_from_sample(sample))
     }
@@ -917,7 +917,7 @@ impl EvalContext<'_> {
         spec: &FactorSpec,
         config: &EvalConfig,
     ) -> Result<DedupRankPanel, EvalError> {
-        self.check_config(config)?;
+        self.check_projection_config(config)?;
         let (_, checked) = prepare_factor(spec, config)?;
         let (values, _) = self.evaluate_factor_signal(&checked)?;
         let signal = self.observation_values(&values, checked.warmup_days)?;
