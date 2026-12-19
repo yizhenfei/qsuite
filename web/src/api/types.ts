@@ -192,6 +192,7 @@ export type StudyCombineRunStatus = 'queued' | 'running' | 'completed' | 'cancel
 export type CombineRunListFilter = StudyCombineRunStatus | 'ended';
 
 export type FactorSetSourceKind = 'seed_import' | 'derived' | 'model_prune' | 'manual';
+export type FactorSetStatus = 'queued' | 'running' | 'ready' | 'cancelled' | 'failed';
 export type FactorSetCombineOp = 'union' | 'intersect' | 'subtract';
 export type FactorSetPriority = 'fitness' | 'ir' | 'abs_rank_ic_ir' | 'low_turnover';
 
@@ -209,7 +210,6 @@ export interface FactorSetFilterSpec {
   max_autocorr?: number | null;
   min_positive_year_ratio?: number | null;
   max_abs_rank_corr?: number | null;
-  max_candidates?: number | null;
   priority?: FactorSetPriority;
   include_ids?: number[];
   exclude_ids?: number[];
@@ -237,7 +237,6 @@ export interface FactorSetPreview {
   corr_folded_count: number;
   missing_fingerprint_count: number;
   selected_count: number;
-  cluster_limit_exceeded?: number | null;
   items_truncated?: boolean;
   cycle_mix?: string | null;
   mean_ir: number | null;
@@ -253,6 +252,12 @@ export interface StudyFactorSetRecord {
   name: string;
   description: string | null;
   source_kind: FactorSetSourceKind;
+  status: FactorSetStatus;
+  build_task_id: number | null;
+  build_stage: string | null;
+  progress_done: number;
+  progress_total: number | null;
+  error_message: string | null;
   source_model_id: number | null;
   spec: FactorSetFilterSpec;
   parent_set_id: number | null;

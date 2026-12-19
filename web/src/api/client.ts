@@ -149,6 +149,10 @@ export const api = {
     write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}`, 'PUT', input),
   deleteStudyFactorSet: (studyId: number, setId: number) =>
     write<{ id: number; deleted: boolean }>(`/studies/${studyId}/factor-sets/${setId}`, 'DELETE'),
+  cancelStudyFactorSet: (studyId: number, setId: number) =>
+    write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}/cancel`, 'POST'),
+  retryStudyFactorSet: (studyId: number, setId: number) =>
+    write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}/retry`, 'POST'),
   acceptStudyFactorSet: (studyId: number, setId: number) =>
     write<{ accepted_count: number }>(`/studies/${studyId}/factor-sets/${setId}/accept`, 'POST'),
   studyCombineRuns: (studyId: number, params: { status?: CombineRunListFilter; limit?: number } = {}, signal?: AbortSignal) =>

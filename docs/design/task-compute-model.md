@@ -135,7 +135,8 @@ pub trait TaskExecutor: Send + Sync {
 | --- | --- | --- |
 | **因子挖掘** | `生成候选 → 校验初筛 → 评估 → 去重 → 入库 → 更新上下文`（按轮循环） | 轮次、候选数、准入数、Token 与 LLM 费用；达到目标或预算停止 |
 | **因子治理** | `准备范围 → 股票域 → ETF 域 → 汇总` | 已提交因子数及各类判定统计 |
-| **种子生成** | `可选治理 → 选择 → 评估 → 去重 → 准入` | 当前阶段完成数 / 总数 |
+| **因子同步** | `可选治理 → 扫描候选 → 样本段评测` | 当前阶段已同步因子数 / 待同步候选总数 |
+| **因子集构建** | `准备指纹 → 正交去重 → 写入集合` | 已完成正交比对候选数 / 标量达标候选总数（仅开启截面秩相关去重时生成任务） |
 | **因子组合** | `样本准备 → 训练 → 评估 → 归档` | 已完成折数与模型产物 |
 | **策略回测** | `准备数据 → 执行 → 保存报告` | 可获取时展示已处理交易日 |
 
@@ -155,13 +156,13 @@ pub trait TaskExecutor: Send + Sync {
 
 ### 3.1 逻辑 Schema 与表职责
 
-`tasks` 为所有任务生命周期的唯一权威主表与全局主键来源。5 张业务表（`jobs`、`background_tasks`、`study_seed_runs`、`study_combine_runs`、`backtest_tasks`）采用**共享主键扩展模式（PK = FK）**，直接以 `task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id)` 作为主键保存各自的强类型参数、报告与产物引用，不设 `task_bindings` 中间映射表；所有业务子表（日志、轮次、治理明细等）的外键统一指向对应业务表的 `task_id`。核心逻辑表定义如下：
+`tasks` 为所有任务生命周期的唯一权威主表与全局主键来源。6 张业务扩展表（`jobs`、`background_tasks`、`study_seed_runs`、`study_factor_set_tasks`、`study_combine_runs`、`backtest_tasks`）采用**共享主键扩展模式（PK = FK）**，直接以 `task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id)` 作为主键保存各自的强类型参数、报告与产物引用，不设 `task_bindings` 中间映射表；其中 `study_factor_set_tasks(task_id, study_id, set_id, segment_seq)` 严格遵循 1:1 子表零冗余列原则，运行状态、进度与错误信息完全由父表 `tasks` 投影，避免双表状态漂移。所有业务子表（日志、轮次、治理明细等）的外键统一指向对应业务表的 `task_id`。核心逻辑表定义如下：
 
 ```sql
 -- 全局任务主表（生命周期唯一真相源）
 CREATE TABLE tasks (
     task_id          INTEGER PRIMARY KEY,
-    kind             TEXT    NOT NULL, -- mining | curation | seed | combine | backtest
+    kind             TEXT    NOT NULL, -- mining | curation | seed | factor_set | combine | backtest
     title            TEXT    NOT NULL,
     study_id         INTEGER,
     source_task_id   INTEGER,          -- 手动重试来源任务

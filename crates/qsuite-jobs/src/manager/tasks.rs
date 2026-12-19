@@ -121,6 +121,8 @@ impl TaskContext {
     }
 }
 
+const FACTOR_SET_INPUTS:&str="SELECT json_object('set_id',fst.set_id,'segment',fst.segment_seq,'spec',s.spec_json)
+    FROM study_factor_set_tasks fst JOIN study_factor_sets s ON s.id=fst.set_id WHERE fst.task_id=?";
 struct Business(TaskKind);
 impl TaskExecutor for Business {
     fn kind(&self) -> TaskKind {
@@ -140,6 +142,7 @@ impl TaskExecutor for Business {
         let run = async {
             let (stage, unit) = match self.0 {
                 TaskKind::Mining => ("生成候选", "轮"),
+                TaskKind::FactorSet => ("准备指纹", "因子"),
                 TaskKind::Seed => ("扫描候选", "因子"),
                 TaskKind::Curation => ("准备范围", "因子"),
                 TaskKind::Combine => ("样本准备", "折"),
@@ -147,6 +150,27 @@ impl TaskExecutor for Business {
             };
             if checkpoint.is_none() || self.0 == TaskKind::Backtest {
                 ctx.update_stage(stage, unit)?;
+            }
+            if self.0 == TaskKind::FactorSet && checkpoint.is_none() {
+                let cursor_json =
+                    manager
+                        .db_pool()
+                        .read()
+                        .query_row(FACTOR_SET_INPUTS, [id], |r| r.get(0))?;
+                if !ctx.commit_step(
+                    &TaskCheckpoint {
+                        task_id: id,
+                        commit_seq: 1,
+                        schema_version: 1,
+                        snapshot_ref: None,
+                        artifact_refs: None,
+                        cursor_json,
+                        updated_at: now(),
+                    },
+                    |_| Ok(()),
+                )? {
+                    return Err(conflict(id));
+                }
             }
             if self.0 == TaskKind::Backtest {
                 let task = manager.backtest_store().get_backtest_task(id)?;
@@ -178,6 +202,7 @@ impl TaskExecutor for Business {
                 let job = manager.execution_state(id).await?;
                 manager.run_job_inner(job, shutdown, &ctx).await?;
             } else {
+                let mut failures = 0;
                 let mut resume = ctx.task.run_epoch > 1;
                 let mut stop = ctx.control_signal();
                 loop {
@@ -186,6 +211,11 @@ impl TaskExecutor for Business {
                     }
                     let mut retry = manager.inner.retry_signal.subscribe();
                     let delay = match self.0 {
+                        TaskKind::FactorSet => {
+                            manager
+                                .factor_set_attempt(id, &ctx, &mut shutdown, failures)
+                                .await?
+                        }
                         TaskKind::Seed => manager.seed_attempt(id, resume, &shutdown).await?,
                         _ => {
                             let run = manager
@@ -197,6 +227,7 @@ impl TaskExecutor for Business {
                         }
                     };
                     let Some(delay) = delay else { break };
+                    failures += 1;
                     resume = true;
                     ctx.set_wait_reason(Some("backoff"))?;
                     let interrupted = tokio::select! {
@@ -518,6 +549,7 @@ impl TaskContext {
                 validate_checkpoint(m.layout(),c)?;
                 let cursor=serde_json::from_str::<serde_json::Value>(&c.cursor_json)?;
                 let matches_input=match state.kind {
+                    TaskKind::FactorSet=>db.query_row(FACTOR_SET_INPUTS,[id],|r|r.get(0))?,
                     TaskKind::Mining=>db.query_row("SELECT json_object('run',current_run_id,'rounds',total_rounds,'waves',waves_completed) FROM jobs WHERE task_id=?",[id],|r|r.get::<_,String>(0))?,
                     TaskKind::Combine=>db.query_row("SELECT json_object('segment',segment_seq,'inputs',input_factor_ids_json,'config',combine_config_json) FROM study_combine_runs WHERE task_id=?",[id],|r|r.get(0))?,
                     TaskKind::Seed=>db.query_row("SELECT json_object('segment',segment_seq,'phase',phase,'evaluated',evaluated_count,'total',candidates_total) FROM study_seed_runs WHERE task_id=?",[id],|r|r.get(0))?,
@@ -626,15 +658,28 @@ impl TaskManager {
             let old=current(tx,id)?;
 if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
             if !matches!(old.status,Cancelled|Completed|Failed){return Err(conflict(id))}
+            if old.kind==TaskKind::FactorSet && (!matches!(old.status,Cancelled|Failed)||old.study_id.is_none()){return Err(conflict(id))}
             let stamp=now();
             let new=TaskStore::create_task_in(tx,old.kind,&old.title,old.study_id,old.priority,Some(id),&stamp)?;
             if let Some(study)=old.study_id{
                 let study=FactorStore::resolve_study_in(tx,Some(&study.to_string()))?;
                 if study.status!=StudyStatus::Active{return Err(conflict(id))}
-                let table=match old.kind{TaskKind::Seed=>Some("study_seed_runs"),TaskKind::Combine=>Some("study_combine_runs"),TaskKind::Backtest=>Some("backtest_tasks"),_=>None};
+                if old.kind==TaskKind::FactorSet && !qsuite_factor_store::is_editable_study(&study){return Err(conflict(id))}
+                let table=match old.kind{TaskKind::FactorSet=>Some("study_factor_set_tasks"),TaskKind::Seed=>Some("study_seed_runs"),TaskKind::Combine=>Some("study_combine_runs"),TaskKind::Backtest=>Some("backtest_tasks"),_=>None};
                 if let Some(table)=table && !tx.prepare(&format!("SELECT 1 FROM {table} WHERE task_id=? AND segment_seq=?"))?.exists(params![id,study.current_segment_seq])?{return Err(conflict(id))}
             }
             let sql=match old.kind{
+                TaskKind::FactorSet=>{
+                    if tx.execute("INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
+                        SELECT ?1,fst.study_id,fst.set_id,fst.segment_seq FROM study_factor_set_tasks fst
+                        JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id
+                        WHERE fst.task_id=?2 AND fst.study_id=?3 AND
+                        (SELECT t.status FROM study_factor_set_tasks f JOIN tasks t USING(task_id)
+                         WHERE f.set_id=fst.set_id ORDER BY f.task_id DESC LIMIT 1) IN ('cancelled','failed')",
+                        params![new,id,old.study_id])?!=1{return Err(conflict(id))}
+                    tx.execute("UPDATE tasks SET stage='排队等待执行',progress_total=?,progress_unit='因子' WHERE task_id=?",params![old.progress_total,new])?;
+                    None
+                }
                 TaskKind::Mining=>{
                     tx.execute("INSERT INTO jobs(task_id,title,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,created_at,updated_at,model_id,reasoning_effort,study_id,config_toml)
                     SELECT ?1,title,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,?2,?2,model_id,reasoning_effort,study_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;

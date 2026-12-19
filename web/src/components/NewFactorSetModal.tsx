@@ -75,8 +75,16 @@ function mean(items: FactorSetItemSummary[], key: 'ir' | 'two_sided_turnover') {
   return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
 }
 
-export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acceptedExprCount, initialSpec, parentSetId, canCombine, onClose, onSaved }: {
-  study: StudyRecord; sets: StudyFactorSetRecord[]; evaluatedExprCount: number; acceptedExprCount: number;
+function uniqueSetName(base: string, existing: Set<string>): string {
+  if (!existing.has(base)) return base;
+  for (let seq = 2; ; seq++) {
+    const candidate = `${base}_${seq}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+}
+
+export default function NewFactorSetModal({ study, sets, existingNames, evaluatedExprCount, acceptedExprCount, initialSpec, parentSetId, canCombine, onClose, onSaved }: {
+  study: StudyRecord; sets: StudyFactorSetRecord[]; existingNames?: string[]; evaluatedExprCount: number; acceptedExprCount: number;
   initialSpec?: Spec; parentSetId?: number;
   canCombine: boolean; onClose: () => void; onSaved: (detail: StudyFactorSetDetail, startCombine: boolean) => void;
 }) {
@@ -84,10 +92,10 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
   const [excluded, setExcluded] = useState(() => new Set(initialSpec?.exclude_ids?.filter(id => !initialSpec.include_ids?.includes(id))));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const { parent_set_id, combine_op, secondary_set_id, max_abs_rank_corr, max_candidates } = spec;
+  const { parent_set_id, combine_op, secondary_set_id, max_abs_rank_corr } = spec;
+  const isAsyncBuild = max_abs_rank_corr != null;
   const ready = (!combine_op || secondary_set_id != null)
-    && (max_abs_rank_corr == null || (max_abs_rank_corr > 0 && max_abs_rank_corr <= 1))
-    && (max_candidates == null || max_candidates >= 1);
+    && (max_abs_rank_corr == null || (max_abs_rank_corr > 0 && max_abs_rank_corr <= 1));
   const query = useQuery(useCallback(async (signal: AbortSignal) => {
     await new Promise<void>(resolve => {
       const timer = window.setTimeout(resolve, 200);
@@ -97,10 +105,9 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
     return api.previewStudyFactorSet(study.id, spec, signal);
   }, [study.id, spec]), { enabled: ready });
   const preview = query.data;
-  const overClusterLimit = preview?.cluster_limit_exceeded;
   const selectedItems = preview?.items.filter(f => !excluded.has(f.factor_id)) ?? [];
   const excludedVisibleCount = preview ? preview.items.length - selectedItems.length : 0;
-  const count = !preview || overClusterLimit ? 0
+  const count = !preview ? 0
     : preview.items_truncated ? Math.max(0, preview.selected_count - excludedVisibleCount)
       : selectedItems.length;
   const previewMeanIr = preview && (preview.items_truncated || excluded.size === 0) ? preview.mean_ir : mean(selectedItems, 'ir');
@@ -108,17 +115,22 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
   const previewCycleMix = preview && (preview.items_truncated || excluded.size === 0)
     ? (preview.cycle_mix ?? '—')
     : summarizeCycleMix(selectedItems);
-  const hint = spec.max_two_sided_turnover != null ? '低换手' : max_abs_rank_corr != null
-    ? '正交基底_r' + Math.round(max_abs_rank_corr * 100) : '筛选派生';
+  const takenNames = new Set(existingNames ?? sets.map(s => s.name));
+  const corrSuffix = max_abs_rank_corr != null ? `_r${Math.round(max_abs_rank_corr * 100)}` : '';
+  const hint = spec.max_two_sided_turnover != null
+    ? `低换手${corrSuffix}`
+    : max_abs_rank_corr != null
+      ? `正交基底${corrSuffix}`
+      : '筛选派生';
+  const defaultName = uniqueSetName(!isAsyncBuild && preview ? `${hint}_${count}项` : hint, takenNames);
   const patch = (changes: Spec) => setSpec({ ...spec, ...changes });
 
   async function save(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy || !count) return;
     const form = new FormData(e.currentTarget);
-    const autoName = preview ? `${hint}_${count}项` : hint;
-    const name = String(form.get('name')).trim() || autoName;
-    const start = (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'combine';
+    const name = String(form.get('name')).trim() || defaultName;
+    const start = !isAsyncBuild && (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'combine';
     setBusy(true);
     setError(undefined);
     try {
@@ -126,7 +138,7 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
         name, description: String(form.get('description')).trim() || null, source_kind: 'derived',
         spec: { ...spec, include_ids: spec.include_ids?.filter(id => !excluded.has(id)), exclude_ids: Array.from(excluded) },
       });
-      onSaved(detail, start && detail.factor_count >= 2);
+      onSaved(detail, start && detail.status === 'ready' && detail.factor_count >= 2);
     } catch (cause) {
       setError(errorMessage(cause));
       setBusy(false);
@@ -137,7 +149,7 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
     <form className="dialog-form combine-form" onSubmit={save}>
       <fieldset className="dialog-body form-stack" disabled={busy}>
         <div className="field-grid two">
-          <label>因子集名称（留空自动命名）<input name="name" placeholder={preview ? `${hint}_${count}项` : hint} /></label>
+          <label>因子集名称（留空自动命名）<input name="name" placeholder={defaultName} /></label>
           <label>说明备注（选填）<input name="description" /></label>
         </div>
         <div className="field-grid two">
@@ -169,58 +181,59 @@ export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acc
               }} /></label>;
           })}
           {spec.min_two_sided_turnover != null && <span className="muted">原规则双边换手下限 {percent(spec.min_two_sided_turnover)}</span>}
-          {max_abs_rank_corr != null && <>
+          {isAsyncBuild && (
             <label>簇代表保留优先级<select value={spec.priority ?? 'fitness'}
               onChange={e => patch({ priority: e.target.value as Spec['priority'] })}>
               {Object.entries(priorities).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select></label>
-            <label>正交前候选上限（选填）<input type="number" step="1" min={1} max={4000} placeholder="默认不限 (≤4000)"
-              value={max_candidates ?? ''}
-              onChange={e => {
-                const n = Math.floor(e.target.valueAsNumber);
-                patch({ max_candidates: e.target.value === '' || !Number.isFinite(n) ? null : n });
-              }} /></label>
-          </>}
+          )}
         </div>
         <ErrorText message={query.error} retry={query.retry} />
         {!ready
-          ? <span className="muted">{combine_op && secondary_set_id == null ? '请选择目标因子集' : '请输入有效的正交相关性 (0 ~ 1) 或候选上限 (≥1)'}</span>
+          ? <span className="muted">{combine_op && secondary_set_id == null ? '请选择目标因子集' : '请输入有效的最大截面秩相关 (0 ~ 1)'}</span>
           : query.loading && <span className="muted">正在预览…</span>}
         {preview && <>
           <dl className="combine-contract" aria-live="polite">
             <div><dt className="muted">基底因子</dt><dd>{preview.source_count} 项</dd></div>
             <div><dt className="muted">指标达标</dt><dd>{preview.metric_passed_count} 项</dd></div>
-            <div><dt className="muted">正交折叠剔除</dt><dd>{overClusterLimit ? '—' : `${preview.corr_folded_count} 项`}</dd></div>
-            <div><dt className="muted">最终入选</dt><dd><strong className={overClusterLimit ? 'muted mono' : 'green mono'}>{overClusterLimit ? '待收窄' : `${count} 项`}</strong></dd></div>
-            <div><dt className="muted">入选均值 IR / 换手</dt>
-              <dd>{overClusterLimit ? '—' : `${metric(previewMeanIr)} / ${percent(previewMeanTurnover)}`}</dd></div>
-            <div><dt className="muted">周期分布（快/中/慢）</dt>
-              <dd className="mono">{overClusterLimit ? '—' : previewCycleMix}</dd></div>
+            {isAsyncBuild ? <>
+              <div><dt className="muted">待正交候选</dt><dd><strong className="mono">{count} 项</strong></dd></div>
+              <div><dt className="muted">正交去重方式</dt><dd className="mono">|r| ≤ {max_abs_rank_corr}（提交后后台执行）</dd></div>
+              <div><dt className="muted">候选均值 IR / 换手</dt>
+                <dd>{metric(previewMeanIr)} / {percent(previewMeanTurnover)}</dd></div>
+              <div><dt className="muted">候选周期分布</dt>
+                <dd className="mono">{previewCycleMix}</dd></div>
+            </> : <>
+              <div><dt className="muted">最终入选</dt><dd><strong className="green mono">{count} 项</strong></dd></div>
+              <div><dt className="muted">入选均值 IR / 换手</dt>
+                <dd>{metric(previewMeanIr)} / {percent(previewMeanTurnover)}</dd></div>
+              <div><dt className="muted">周期分布（快/中/慢）</dt>
+                <dd className="mono">{previewCycleMix}</dd></div>
+            </>}
           </dl>
-          {overClusterLimit ? (
-            <div className="study-warning amber toolbar">
-              <span>
-                当前指标达标候选共 <strong className="mono">{preview.metric_passed_count}</strong> 项，超出实时正交聚类上限（<span className="mono">{overClusterLimit}</span> 项）。请先填写 IR / Fitness / |RankIC| 等指标下限收窄范围，或直接截取头部高分候选抽样：
-              </span>
-              <button type="button" className="button" onClick={() => patch({ max_candidates: 2000 })}>
-                取排序前 2000 项执行正交抽样
-              </button>
-            </div>
-          ) : (
-            <>
-              {preview.items_truncated && (
-                <span className="muted">共入选 <span className="mono">{count}</span> 项，预览表格仅展示排序前 <span className="mono">{preview.items.length}</span> 项</span>
-              )}
-              <MemberTable items={preview.items} excluded={excluded} onToggle={id => setExcluded(toggleId(excluded, id))} />
-            </>
+          {preview.items_truncated && (
+            <span className="muted">
+              {isAsyncBuild ? '共筛选出待正交候选' : '共入选'} <span className="mono">{count}</span> 项，预览表格仅展示排序前 <span className="mono">{preview.items.length}</span> 项
+            </span>
           )}
+          <MemberTable items={preview.items} excluded={excluded} onToggle={id => setExcluded(toggleId(excluded, id))} />
         </>}
       </fieldset>
       <footer className="dialog-footer study-footer">
         <ErrorText message={error} />
         <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
-        <button className={canCombine ? 'button' : 'button primary'} disabled={busy || !count}>保存因子集 ({count} 项)</button>
-        {canCombine && count >= 2 && <button type="submit" value="combine" className="button primary" disabled={busy}>保存并发起合成 →</button>}
+        {isAsyncBuild ? (
+          <button type="submit" className="button primary" disabled={busy || !count}>
+            提交正交建集（候选 {count} 项）
+          </button>
+        ) : <>
+          <button className={canCombine && count >= 2 ? 'button' : 'button primary'} disabled={busy || !count}>
+            保存因子集 ({count} 项)
+          </button>
+          {canCombine && count >= 2 && (
+            <button type="submit" value="combine" className="button primary" disabled={busy}>保存并发起合成 →</button>
+          )}
+        </>}
       </footer>
     </form>
   </Dialog>;

@@ -20,8 +20,32 @@ function useRows<T>(rows: T[], size: number, match: (row: T) => string, label: s
   };
 }
 
-export function SetTable({ sets, selected, onOpen, actions }: {
-  sets: StudyFactorSetRecord[]; selected?: number | null; onOpen: (id: number) => void;
+export function FactorSetBuildProgress({ set }: { set: StudyFactorSetRecord }) {
+  if (set.status === 'failed') {
+    return <span className="red wrap-anywhere">构建失败{set.error_message ? `：${set.error_message}` : ''}</span>;
+  }
+  if (set.status === 'cancelled') {
+    return <span className="muted">已取消构建</span>;
+  }
+  const total = set.progress_total ?? 0;
+  const pct = set.status === 'running' && total > 0
+    ? Math.min(100, Math.round((set.progress_done / total) * 100))
+    : 0;
+  const text = set.status === 'queued'
+    ? (total > 0 ? `排队等待执行 · 候选 ${total} 项` : '排队等待执行')
+    : `${set.build_stage || '正交去重'} · ${set.progress_done}${total > 0 ? ` / ${total}` : ''}`;
+  return (
+    <div className="seed-progress-cell">
+      <div className="seed-progress-track" aria-hidden="true">
+        <div className="seed-progress-fill" style={{ width: `${pct}%` }} />
+      </div>
+      <span className="mono muted">{text}</span>
+    </div>
+  );
+}
+
+export function SetTable({ sets, selected, highlightTaskId, onOpen, actions }: {
+  sets: StudyFactorSetRecord[]; selected?: number | null; highlightTaskId?: number; onOpen: (id: number) => void;
   actions?: (set: StudyFactorSetRecord) => ReactNode;
 }) {
   const picking = !actions;
@@ -39,22 +63,34 @@ export function SetTable({ sets, selected, onOpen, actions }: {
           <th className="numeric">{picking ? '均值 IR' : '均值 IR / Fitness'}</th>
           <th className="numeric">{picking ? '均值换手' : '均值换手 / 自相关'}</th>
           {actions && <th className="numeric">操作</th>}</tr></thead>
-        <tbody>{visible.map(s => <tr key={s.id} onClick={() => onOpen(s.id)}
-          className={selected === s.id ? 'clickable-row factor-row-selected' : 'clickable-row'}>
-          {picking && <td><input type="radio" name="factorSet" aria-label={s.name} checked={selected === s.id}
-            onChange={() => onOpen(s.id)} /></td>}
-          <td className="numeric mono">#{s.id}{actions && <div className="muted nowrap">{dateLabel(s.created_at)}</div>}</td>
-          <td className="factor-name">{picking ? s.name : <>
-            <button type="button" className="text-button">{s.name}</button>
-            {(s.description || formatFactorSetRules(s.spec).length > 0) && (() => {
-              const sub = s.description || formatFactorSetRules(s.spec).join('，');
-              return <div className="muted truncate" title={sub}>{sub}</div>;
-            })()}</>}</td>
-          <td>{formatFactorSetLineage(s)}</td><td className="numeric mono strong">{s.factor_count}</td>
-          <td className="numeric mono">{metric(s.mean_ir)}{actions && ' / ' + metric(s.mean_fitness)}</td>
-          <td className="numeric mono">{percent(s.mean_turnover)}{actions && ' / ' + metric(s.mean_autocorr)}</td>
-          {actions && <td className="numeric nowrap" onClick={e => e.stopPropagation()}>{actions(s)}</td>}
-        </tr>)}</tbody>
+        <tbody>{visible.map(s => {
+          const isReady = !s.status || s.status === 'ready';
+          const rowClass = [
+            'clickable-row',
+            selected === s.id ? 'factor-row-selected' : '',
+            highlightTaskId != null && s.build_task_id === highlightTaskId ? 'linked-task' : '',
+          ].filter(Boolean).join(' ');
+          return <tr key={s.id} onClick={() => onOpen(s.id)} className={rowClass}>
+            {picking && <td><input type="radio" name="factorSet" aria-label={s.name} checked={selected === s.id}
+              onChange={() => onOpen(s.id)} /></td>}
+            <td className="numeric mono">#{s.id}{actions && <div className="muted nowrap">{dateLabel(s.created_at)}</div>}</td>
+            <td className="factor-name">{picking ? s.name : <>
+              <button type="button" className="text-button">{s.name}</button>
+              {(s.description || formatFactorSetRules(s.spec).length > 0) && (() => {
+                const sub = s.description || formatFactorSetRules(s.spec).join('，');
+                return <div className="muted truncate" title={sub}>{sub}</div>;
+              })()}</>}</td>
+            <td>{formatFactorSetLineage(s)}</td>
+            {isReady ? <>
+              <td className="numeric mono strong">{s.factor_count}</td>
+              <td className="numeric mono">{metric(s.mean_ir)}{actions && ' / ' + metric(s.mean_fitness)}</td>
+              <td className="numeric mono">{percent(s.mean_turnover)}{actions && ' / ' + metric(s.mean_autocorr)}</td>
+            </> : (
+              <td colSpan={3}><FactorSetBuildProgress set={s} /></td>
+            )}
+            {actions && <td className="numeric nowrap" onClick={e => e.stopPropagation()}>{actions(s)}</td>}
+          </tr>;
+        })}</tbody>
       </table>
       {!visible.length && <Empty>暂无匹配的因子集</Empty>}
     </div>
@@ -74,7 +110,8 @@ export function MemberTable({ items, excluded, onToggle, onOpen }: {
         <thead><tr>{onToggle && <th />}<th>#ID</th><th>公式因子名称</th>
           <th className="numeric">单因子 IR</th><th className="numeric">Fitness</th>
           {onOpen && <th className="numeric">|RankIC|</th>}
-          <th className="numeric">双边换手</th><th className="numeric">日秩自相关</th><th className="numeric">同簇折叠</th>
+          <th className="numeric">双边换手</th><th className="numeric">日秩自相关</th>
+          {!onToggle && <th className="numeric">同簇折叠</th>}
         </tr></thead>
         <tbody>{visible.map(f => <tr key={f.factor_id}>
           {onToggle && <td><input type="checkbox" aria-label={`保留 #${f.factor_id}`} checked={!excluded?.has(f.factor_id)}
@@ -85,7 +122,7 @@ export function MemberTable({ items, excluded, onToggle, onOpen }: {
           <td className="numeric mono">{metric(f.ir)}</td><td className="numeric mono">{metric(f.fitness)}</td>
           {onOpen && <td className="numeric mono">{metric(f.rank_ic_mean == null ? null : Math.abs(f.rank_ic_mean), 4)}</td>}
           <td className="numeric mono">{percent(f.two_sided_turnover)}</td><td className="numeric mono">{metric(f.rank_autocorr_1d)}</td>
-          <td className="numeric mono">{f.folded_count > 0 ? '+' + f.folded_count : '—'}</td>
+          {!onToggle && <td className="numeric mono">{f.folded_count > 0 ? '+' + f.folded_count : '—'}</td>}
         </tr>)}</tbody>
       </table>
       {!visible.length && <Empty>暂无匹配的公式因子</Empty>}

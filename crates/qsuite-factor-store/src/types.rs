@@ -842,6 +842,7 @@ pub struct SingleFactorBenchmark {
     pub ann_excess_return: f64,
 }
 
+controlled_enum!(FactorSetStatus, "snake_case", Queued => "queued", Running => "running", Ready => "ready", Cancelled => "cancelled", Failed => "failed");
 controlled_enum!(FactorSetSourceKind,"snake_case",SeedImport=>"seed_import",Derived=>"derived",ModelPrune=>"model_prune",Manual=>"manual");
 controlled_enum!(FactorSetCombineOp,"snake_case",Union=>"union",Intersect=>"intersect",Subtract=>"subtract");
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -873,8 +874,6 @@ pub struct FactorSetFilterSpec {
     pub max_autocorr: Option<f64>,
     pub min_positive_year_ratio: Option<f64>,
     pub max_abs_rank_corr: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_candidates: Option<usize>,
     #[serde(default)]
     pub priority: FactorSetPriority,
     #[serde(default)]
@@ -906,8 +905,6 @@ pub struct FactorSetPreview {
     pub missing_fingerprint_count: usize,
     pub selected_count: usize,
     #[serde(default)]
-    pub cluster_limit_exceeded: Option<usize>,
-    #[serde(default)]
     pub items_truncated: bool,
     #[serde(default)]
     pub cycle_mix: Option<String>,
@@ -919,6 +916,12 @@ pub struct FactorSetPreview {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StudyFactorSetRecord {
+    pub status: FactorSetStatus,
+    pub build_task_id: Option<i64>,
+    pub build_stage: Option<String>,
+    pub progress_done: usize,
+    pub progress_total: Option<usize>,
+    pub error_message: Option<String>,
     pub id: i64,
     pub study_id: i64,
     pub name: String,

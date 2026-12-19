@@ -261,7 +261,13 @@ pub(crate) fn authorize(
             ]
             | ["studies", _, "seed-runs", _, "cancel" | "retry"]
             | ["studies", _, "factor-sets", "preview"]
-            | ["studies", _, "factor-sets", _, "accept"]
+            | [
+                "studies",
+                _,
+                "factor-sets",
+                _,
+                "accept" | "cancel" | "retry",
+            ]
             | [
                 "studies",
                 _,
@@ -635,6 +641,8 @@ mod tests {
             (Method::POST, "/studies/t/factor-sets/preview"),
             (Method::PUT, "/studies/t/factor-sets/f"),
             (Method::POST, "/studies/t/factor-sets/f/accept"),
+            (Method::POST, "/studies/t/factor-sets/f/cancel"),
+            (Method::POST, "/studies/t/factor-sets/f/retry"),
             (Method::POST, "/studies/t/gru-runs"),
             (Method::POST, "/studies/t/gru-runs/r/cancel"),
             (Method::POST, "/studies/t/combine-runs"),

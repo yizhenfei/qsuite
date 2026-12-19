@@ -12,12 +12,7 @@ impl FactorStore {
         if batch.is_empty() {
             return Ok(());
         }
-        self.with_rw(|conn| {
-            let tx = conn.transaction()?;
-            Self::write_fingerprints(&tx, &self.blobs_dir(), batch)?;
-            tx.commit()?;
-            Ok(())
-        })
+        self.write_tx(|tx| Self::write_fingerprints(tx, &self.blobs_dir(), batch))
     }
     pub(super) fn write_fingerprints(
         tx: &Connection,

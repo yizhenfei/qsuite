@@ -122,7 +122,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
   const pool = useQuery(useCallback((signal: AbortSignal) => loadFactors(study.id, 'expr', signal), [study.id]));
   const [config, setConfig] = useState(draft.initialConfig ?? defaults);
   const setsQuery = useQuery(useCallback((signal: AbortSignal) => api.studyFactorSets(study.id, signal), [study.id]));
-  const sets = setsQuery.data ?? [];
+  const sets = (setsQuery.data ?? []).filter(s => s.status === 'ready');
   const [manualMode, setMode] = useState<'set' | 'all' | 'subset'>();
   const hasDraftSet = draft.factorSetId != null && (!setsQuery.data || sets.some(s => s.id === draft.factorSetId));
   const mode = manualMode ?? (hasDraftSet ? 'set' : draft.initialFeatureIds ? 'subset' : sets.length ? 'set' : 'all');
