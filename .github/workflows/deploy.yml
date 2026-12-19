@@ -155,7 +155,7 @@ jobs:
           docker compose up -d qsuited
 
           healthy=0
-          for _ in $(seq 1 15); do
+          for _ in $(seq 1 120); do
             if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:7878/api/health >/dev/null 2>&1; then
               healthy=1
               break
@@ -164,6 +164,7 @@ jobs:
           done
           if [ "${healthy}" -ne 1 ]; then
             echo "qsuited failed health check on 127.0.0.1:7878/api/health" >&2
+            docker logs --tail 50 qsuited >&2 || true
             exit 1
           fi
 
