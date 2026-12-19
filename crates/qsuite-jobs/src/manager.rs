@@ -1003,15 +1003,16 @@ impl JobManager {
         target: &str,
     ) -> std::result::Result<StudyRecord, FactorStoreError> {
         let (advanced, cancelled, bt_ids) = self.db_pool().write_tx(|tx| {
-            let advanced = FactorStore::advance_study_in(tx, target)?;
-            let cancelled = Store::cancel_study_jobs_in(tx, advanced.id)
-                .map_err(jobs_err_to_factor_store_err)?;
+            let study_id = FactorStore::resolve_study_in(tx, Some(target))?.id;
             let bt_ids = qsuite_backtest_store::BacktestStore::cancel_active_backtest_tasks_in(
                 tx,
-                advanced.id,
+                study_id,
                 "课题阶段推进或状态变更，自动取消在途回测",
             )
             .map_err(|e| jobs_err_to_factor_store_err(e.into()))?;
+            let advanced = FactorStore::advance_study_in(tx, target)?;
+            let cancelled = Store::cancel_study_jobs_in(tx, advanced.id)
+                .map_err(jobs_err_to_factor_store_err)?;
             Ok::<_, FactorStoreError>((advanced, cancelled, bt_ids))
         })?;
         self.signal_backtest_cancellation(&bt_ids);
@@ -1033,19 +1034,23 @@ impl JobManager {
         input: UpdateStudyInput<'_>,
     ) -> std::result::Result<StudyRecord, FactorStoreError> {
         let (updated, cancelled, bt_ids) = self.db_pool().write_tx(|tx| {
-            let updated = FactorStore::update_study_in(tx, target, input)?;
-            let cancelled = if input.status == Some(StudyStatus::Voided) {
-                Store::cancel_study_jobs_in(tx, updated.id).map_err(jobs_err_to_factor_store_err)?
-            } else {
-                Vec::new()
-            };
-            let bt_ids = if updated.status != StudyStatus::Active {
+            let study_id = FactorStore::resolve_study_in(tx, Some(target))?.id;
+            let bt_ids = if input
+                .status
+                .is_some_and(|status| status != StudyStatus::Active)
+            {
                 qsuite_backtest_store::BacktestStore::cancel_active_backtest_tasks_in(
                     tx,
-                    updated.id,
+                    study_id,
                     "课题阶段推进或状态变更，自动取消在途回测",
                 )
                 .map_err(|e| jobs_err_to_factor_store_err(e.into()))?
+            } else {
+                Vec::new()
+            };
+            let updated = FactorStore::update_study_in(tx, target, input)?;
+            let cancelled = if input.status == Some(StudyStatus::Voided) {
+                Store::cancel_study_jobs_in(tx, updated.id).map_err(jobs_err_to_factor_store_err)?
             } else {
                 Vec::new()
             };

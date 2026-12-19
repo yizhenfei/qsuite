@@ -712,6 +712,83 @@ async fn strategy_workbench() {
         StatusCode::CONFLICT,
     )
     .await;
+    let cli_adv_study = self::study(&router, "cli_adv", &dates).await;
+    let cli_void_study = self::study(&router, "cli_void", &dates).await;
+    let cli_store = FactorStore::open_cli_default(manager.layout().db_path());
+    for sid in [cli_adv_study, cli_void_study] {
+        cli_store
+            .create_factor_in_study(
+                sid,
+                CreateFactorInput {
+                    name: None,
+                    expr_toml: "[steps]\noutput = 'close'",
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+    }
+    let adv_tasks_url = format!("/api/studies/{cli_adv_study}/backtest-tasks");
+    let void_tasks_url = format!("/api/studies/{cli_void_study}/backtest-tasks");
+    let adv_bt = submit(&router, &adv_tasks_url, body("adv_inflight")).await;
+    let void_bt = submit(&router, &void_tasks_url, body("void_inflight")).await;
+    wait_task(&manager, adv_bt, true).await;
+    wait_task(&manager, void_bt, true).await;
+
+    cli_store.advance_study("cli_adv").unwrap();
+    cli_store
+        .update_study(
+            "cli_void",
+            qsuite_factor_store::UpdateStudyInput {
+                status: Some(qsuite_factor_store::StudyStatus::Voided),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{adv_bt}")).await["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{void_bt}")).await["status"],
+        "cancelled"
+    );
+
+    let control_study = self::study(&router, "cli_control", &dates).await;
+    cli_store
+        .create_factor_in_study(
+            control_study,
+            CreateFactorInput {
+                name: None,
+                expr_toml: "[steps]\noutput = 'close'",
+                description: None,
+                parents: &[],
+                source: FactorSource::Manual,
+                source_model: None,
+            },
+        )
+        .unwrap();
+    let control_tasks_url = format!("/api/studies/{control_study}/backtest-tasks");
+    let control_bt = submit(&router, &control_tasks_url, body("control_ok")).await;
+    let mut late_worker = remote(&manager, &worker_bin);
+    wait_task(&manager, control_bt, false).await;
+    late_worker.kill().await.unwrap();
+    let _ = late_worker.wait().await;
+    assert_eq!(
+        get(&router, &format!("/api/tasks/{control_bt}")).await["status"],
+        "completed"
+    );
+    assert_eq!(
+        get(&router, &format!("/api/studies/{cli_adv_study}/backtests")).await["total"],
+        0
+    );
+    assert_eq!(
+        get(&router, &format!("/api/studies/{cli_void_study}/backtests")).await["total"],
+        0
+    );
+
     stop.send_replace(true);
     timeout(Duration::from_secs(5), scheduler)
         .await

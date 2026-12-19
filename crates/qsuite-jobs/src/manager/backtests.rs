@@ -246,18 +246,19 @@ impl JobManager {
     ) -> Result<()> {
         let task = self.backtest_store().get_backtest_task(id)?;
         let (cancel, rx) = watch::channel(false);
+        let abort = cancel.clone();
         let mut control = self.control.clone().unwrap();
-        let work = self.blocking(move |m| m.dispatch_backtest(task, rx));
+        let work = self.blocking(move |m| m.dispatch_backtest(task, rx, cancel));
         tokio::pin!(work);
         let result = tokio::select! {
             biased;
             _ = shutdown_requested(shutdown) => {
-                cancel.send_replace(true);
+                abort.send_replace(true);
                 let _ = work.await;
                 return Ok(());
             }
             _ = super::control_requested(&mut control) => {
-                cancel.send_replace(true);
+                abort.send_replace(true);
                 let _ = work.await;
                 append_log(&self.backtest_log(id),"[qsuited] 回测任务已取消");
                 return Ok(());
@@ -273,13 +274,22 @@ impl JobManager {
         &self,
         task: BacktestTaskRecord,
         cancel: watch::Receiver<bool>,
+        cancel_tx: watch::Sender<bool>,
     ) -> Result<Option<(String, Box<RunBacktestOutput>)>> {
         let log = self.backtest_log(task.id);
         let req = self.backtest_request(&task)?;
         let hash = req.plugin_sha256.clone();
         let changes = self.inner.bt_changes.clone();
         let waiting = AtomicBool::new(false);
+        let store = self.backtest_store();
+        let task_id = task.id;
         let on_waiting = Box::new(move |is_waiting: bool| {
+            if let Ok(record) = store.get_backtest_task(task_id)
+                && record.status != BacktestTaskStatus::Running
+            {
+                cancel_tx.send_replace(true);
+                return;
+            }
             if is_waiting && !waiting.swap(true, Ordering::Relaxed) {
                 append_log(&log, "[qsuited] 等待算力节点 (qworker) 接入...");
                 changes.send_replace(());
@@ -287,13 +297,16 @@ impl JobManager {
         });
         let stop = AtomicBool::new(*cancel.borrow());
         let db_pool = self.db_pool().clone();
-        let task_id = task.id;
+        let bt_store = self.backtest_store();
         self.with_backend(
             WorkloadId::BacktestTask(task.id),
             cancel,
             Arc::default(),
             Some(on_waiting),
             |backend| {
+                if bt_store.get_backtest_task(task_id)?.status != BacktestTaskStatus::Running {
+                    return Ok(None);
+                }
                 let _ = db_pool.write_tx(|tx| {
                     tx.execute(
                         "UPDATE tasks SET stage='执行', updated_at=?1 WHERE task_id=?2 AND status='running'",

@@ -461,6 +461,30 @@ impl FactorStore {
         if !saved.is_phase_active(PhaseKind::FactorCombine) {
             lgbm::cancel_runs(tx, id, None)?;
         }
+        if tx
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='backtest_tasks'",
+            )?
+            .exists([])?
+        {
+            let stamp = now();
+            let reason = "课题阶段推进或状态变更，自动取消在途回测";
+            if saved.status != StudyStatus::Active {
+                tx.execute(
+                    "UPDATE backtest_tasks
+                     SET status='cancelled', finished_at=?1, updated_at=?1, error_message=?2
+                     WHERE study_id=?3 AND status IN ('queued','running')",
+                    params![stamp, reason, id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE backtest_tasks
+                     SET status='cancelled', finished_at=?1, updated_at=?1, error_message=?2
+                     WHERE study_id=?3 AND segment_seq<>?4 AND status IN ('queued','running')",
+                    params![stamp, reason, id, saved.current_segment_seq],
+                )?;
+            }
+        }
         Ok(saved)
     }
 

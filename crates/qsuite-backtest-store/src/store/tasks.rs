@@ -239,6 +239,25 @@ impl BacktestStore {
             if t.status != BacktestTaskStatus::Running {
                 return Err(Error::Conflict(format!("task {id} is not running")));
             }
+            if tx
+                .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='studies'")?
+                .exists([])?
+            {
+                let valid = tx
+                    .query_row(
+                        "SELECT status='active' AND current_segment_seq=?2 FROM studies WHERE id=?1",
+                        params![t.study_id, t.segment_seq],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !valid {
+                    return Err(Error::Conflict(format!(
+                        "study {} changed segment or closed before task {id} finished",
+                        t.study_id
+                    )));
+                }
+            }
             let trading_days = run.metrics.trading_days as i64;
             let saved = Self::save_run_with_lineage_in(
                 tx,
