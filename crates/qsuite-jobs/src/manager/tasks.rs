@@ -648,12 +648,36 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
                 TaskKind::Seed=>Some("INSERT INTO study_seed_runs(task_id,study_id,segment_seq,status,options_json,created_at,updated_at)
                     SELECT ?1,study_id,segment_seq,'queued',options_json,?2,?2 FROM study_seed_runs WHERE task_id=?3"),
                 TaskKind::Combine=>{
-                    if tx.prepare("SELECT 1 FROM study_combine_runs a JOIN study_combine_runs b USING(study_id) WHERE a.task_id=? AND b.status IN ('queued','running') AND (a.target_name=b.target_name OR (a.input_factor_ids_json=b.input_factor_ids_json AND a.combine_config_json=b.combine_config_json))")?.exists([id])?{return Err(conflict(id))}
-                    Some("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,status,target_name,description,base_factor_id,input_factor_ids_json,combine_config_json,created_at,updated_at,factor_set_id)
-                    SELECT ?1,study_id,segment_seq,'queued',target_name,description,base_factor_id,input_factor_ids_json,combine_config_json,?2,?2,factor_set_id FROM study_combine_runs WHERE task_id=?3")
+                    if tx.prepare("SELECT 1 FROM study_combine_runs a JOIN study_combine_runs b USING(study_id) WHERE a.task_id=? AND b.status IN ('queued','running') AND a.input_factor_ids_json=b.input_factor_ids_json AND a.combine_config_json=b.combine_config_json")?.exists([id])?{return Err(conflict(id))}
+                    let orig_name:Option<String>=tx.query_row("SELECT target_name FROM study_combine_runs WHERE task_id=?",[id],|r|r.get(0)).optional()?.flatten();
+                    let resolved_name=match orig_name.as_deref(){
+                        Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{
+                            Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs WHERE target_name=?1 AND status IN ('queued','running'))",[candidate],|r|r.get(0))?)
+                        })?),
+                        None=>None,
+                    };
+                    if let (Some(orig),Some(next))=(orig_name.as_deref(),resolved_name.as_deref()) && orig!=next {
+                        tx.execute("UPDATE tasks SET title=?1 WHERE task_id=?2",params![old.title.replace(orig,next),new])?;
+                    }
+                    if tx.execute("INSERT INTO study_combine_runs(task_id,study_id,segment_seq,status,target_name,description,base_factor_id,input_factor_ids_json,combine_config_json,created_at,updated_at,factor_set_id)
+                        SELECT ?1,study_id,segment_seq,'queued',?4,description,base_factor_id,input_factor_ids_json,combine_config_json,?2,?2,factor_set_id FROM study_combine_runs WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
+                    None
                 }
-                TaskKind::Backtest=>Some("INSERT INTO backtest_tasks(task_id,study_id,segment_seq,name,strategy_id,strategy_build_id,status,request_json,created_at,updated_at)
-                    SELECT ?1,study_id,segment_seq,name,strategy_id,strategy_build_id,'queued',request_json,?2,?2 FROM backtest_tasks WHERE task_id=?3"),
+                TaskKind::Backtest=>{
+                    let orig_name:Option<String>=tx.query_row("SELECT name FROM backtest_tasks WHERE task_id=?",[id],|r|r.get(0)).optional()?.flatten();
+                    let resolved_name=match orig_name.as_deref(){
+                        Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{
+                            Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM backtest_runs WHERE name=?1) OR EXISTS(SELECT 1 FROM backtest_tasks WHERE name=?1 AND status IN ('queued','running'))",[candidate],|r|r.get(0))?)
+                        })?),
+                        None=>None,
+                    };
+                    if let (Some(orig),Some(next))=(orig_name.as_deref(),resolved_name.as_deref()) && orig!=next {
+                        tx.execute("UPDATE tasks SET title=?1 WHERE task_id=?2",params![old.title.replace(orig,next),new])?;
+                    }
+                    if tx.execute("INSERT INTO backtest_tasks(task_id,study_id,segment_seq,name,strategy_id,strategy_build_id,status,request_json,created_at,updated_at)
+                        SELECT ?1,study_id,segment_seq,?4,strategy_id,strategy_build_id,'queued',request_json,?2,?2 FROM backtest_tasks WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
+                    None
+                }
             };
             if let Some(sql)=sql && tx.execute(sql,params![new,stamp,id])?!=1{return Err(conflict(id))}
             if old.kind==TaskKind::Mining && !tx.prepare("SELECT 1 FROM jobs WHERE task_id=?")?.exists([new])?{return Err(conflict(id))}
@@ -664,6 +688,35 @@ if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
         self.inner.autoscaler.wake.notify_one();
         Ok(record)
     }
+}
+
+fn strip_retry_suffix(name: &str) -> &str {
+    if let Some((base, suffix)) = name.rsplit_once("_retry_")
+        && !base.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base;
+    }
+    name
+}
+
+fn resolve_retry_name(
+    tx: &Transaction<'_>,
+    original: &str,
+    mut taken: impl FnMut(&Transaction<'_>, &str) -> Result<bool>,
+) -> Result<String> {
+    if !taken(tx, original)? {
+        return Ok(original.to_owned());
+    }
+    let base = strip_retry_suffix(original);
+    for seq in 2.. {
+        let candidate = format!("{base}_retry_{seq}");
+        if !taken(tx, &candidate)? {
+            return Ok(candidate);
+        }
+    }
+    unreachable!()
 }
 
 fn backtest_inputs(task: &qsuite_backtest_store::BacktestTaskRecord) -> serde_json::Value {

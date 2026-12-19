@@ -199,6 +199,103 @@ Ok(tx.last_insert_rowid())
         get(&r, done_bt_route).await["summary"]["id"],
         archived_run_id
     );
+
+    let (named_bt_task_id, named_combo_task_id) = m
+        .db_pool()
+        .write_tx(|tx| -> Result<(i64, i64), qsuite_jobs::JobsError> {
+            tx.execute(
+                "INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES(?1,'factor_combine',1);",
+                [study_id],
+            )?;
+            tx.execute(
+                "UPDATE backtest_runs SET name='named_bt' WHERE id=?1",
+                [archived_run_id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET title='named_bt' WHERE task_id=?1",
+                [done_bt_task_id],
+            )?;
+            tx.execute(
+                "UPDATE backtest_tasks SET name='named_bt' WHERE task_id=?1",
+                [done_bt_task_id],
+            )?;
+            tx.execute(
+                "INSERT INTO factors(name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
+                 VALUES('web_combo','','','combo_hash_1','lgbm','manual','2026-01-01','2026-01-01')",
+                [],
+            )?;
+            let combo_factor_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at)
+                 VALUES('combine','web_combo',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [study_id],
+            )?;
+            let combo_task_id = tx.last_insert_rowid();
+            let cfg_json = r#"{"window_mode":"rolling","train_window":242,"valid_window":60,"retrain_every":20,"embargo_days":null,"label_horizon":5,"label_mode":"cs_rank","preprocess":"cs_rank","lgbm":{"objective":"regression","num_boost_round":150,"early_stopping_rounds":20,"learning_rate":0.05,"num_leaves":15,"max_depth":4,"min_data_in_leaf":100,"feature_fraction":0.7,"bagging_fraction":0.8,"bagging_freq":1,"lambda_l1":1.0,"lambda_l2":5.0,"seed":42,"num_threads":4}}"#;
+            tx.execute(
+                "INSERT INTO study_combine_runs(task_id,study_id,segment_seq,status,target_name,input_factor_ids_json,combine_config_json,result_factor_id,created_at,updated_at)
+                 VALUES(?1,?2,1,'completed','web_combo','[1,2]',?4,?3,'2026-01-01','2026-01-01')",
+                params![combo_task_id, study_id, combo_factor_id, cfg_json],
+            )?;
+            Ok((done_bt_task_id, combo_task_id))
+        })
+        .unwrap();
+
+    let bt_ver = get(&r, &format!("/api/tasks/{named_bt_task_id}")).await["state_version"]
+        .as_i64()
+        .unwrap();
+    let retried_bt = api(
+        &r,
+        Method::POST,
+        &format!("/api/tasks/{named_bt_task_id}/retry"),
+        Some(json!({"expected_state_version": bt_ver, "op_id": "retry-bt-1"})),
+        StatusCode::OK,
+    )
+    .await;
+    let retried_bt_id = retried_bt["task_id"].as_i64().unwrap();
+    assert_ne!(retried_bt_id, named_bt_task_id);
+    assert_eq!(retried_bt["title"], "named_bt_retry_2");
+    assert_eq!(
+        api(
+            &r,
+            Method::POST,
+            &format!("/api/tasks/{named_bt_task_id}/retry"),
+            Some(json!({"expected_state_version": bt_ver, "op_id": "retry-bt-1"})),
+            StatusCode::OK,
+        )
+        .await["task_id"],
+        retried_bt_id
+    );
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{study_id}/backtest-tasks/{retried_bt_id}")
+        )
+        .await["name"],
+        "named_bt_retry_2"
+    );
+
+    let combo_ver = get(&r, &format!("/api/tasks/{named_combo_task_id}")).await["state_version"]
+        .as_i64()
+        .unwrap();
+    let retried_combo = api(
+        &r,
+        Method::POST,
+        &format!("/api/tasks/{named_combo_task_id}/retry"),
+        Some(json!({"expected_state_version": combo_ver, "op_id": "retry-combo-1"})),
+        StatusCode::OK,
+    )
+    .await;
+    let retried_combo_id = retried_combo["task_id"].as_i64().unwrap();
+    assert_eq!(retried_combo["title"], "web_combo_retry_2");
+    assert_eq!(
+        get(
+            &r,
+            &format!("/api/studies/{study_id}/combine-runs/{retried_combo_id}")
+        )
+        .await["target_name"],
+        "web_combo_retry_2"
+    );
 }
 fn fixture(hook: Option<qsuite_jobs::config::WaveHook>) -> (TempDir, JobManager, Router) {
     let dir = tempfile::tempdir().unwrap();
