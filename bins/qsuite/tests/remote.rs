@@ -166,6 +166,38 @@ fn config_init_and_auth() {
     let mut cmd = m.cli(&format!("capabilities --url {} --token flag", m.url));
     cmd.env("QSUITE_URL", "bad").env("QSUITE_TOKEN", "override");
     m.execute(cmd, vec![("GET /capabilities", json!({}))], "flag", true);
+
+    // Explicit unknown profile must fail loudly even when QSUITE_URL is set.
+    let (err, _) = m.execute(m.cli("--profile typo auth whoami"), vec![], "", false);
+    assert!(
+        err.as_str().unwrap().contains("unknown profile 'typo'"),
+        "{err}"
+    );
+    let mut cmd = m.cli("--profile typo auth whoami");
+    cmd.env("QSUITE_URL", &m.url);
+    let (err, _) = m.execute(cmd, vec![], "", false);
+    assert!(
+        err.as_str().unwrap().contains("unknown profile 'typo'"),
+        "{err}"
+    );
+    let mut cmd = m.cli("auth whoami");
+    cmd.env("QSUITE_PROFILE", "missing_env")
+        .env("QSUITE_URL", &m.url);
+    let (err, _) = m.execute(cmd, vec![], "", false);
+    assert!(
+        err.as_str()
+            .unwrap()
+            .contains("unknown profile 'missing_env'"),
+        "{err}"
+    );
+    fs::write(m.path(".qsuite.toml"), "profile = \"missing_proj\"\n").unwrap();
+    let (err, _) = m.execute(m.cli("auth whoami"), vec![], "", false);
+    assert!(
+        err.as_str()
+            .unwrap()
+            .contains("unknown profile 'missing_proj'"),
+        "{err}"
+    );
 }
 fn hash(s: &str) -> String {
     format!("{:x}", Sha256::digest(s.as_bytes()))

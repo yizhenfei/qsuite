@@ -57,10 +57,12 @@ impl Options {
             .map(PathBuf::from)
             .or_else(|| env::home_dir().map(|p| p.join(".config/qsuite/client.toml")));
         let mut credentials = Credentials::default();
-        if let Some(path) = path
-            && path.try_exists()?
-        {
-            let file = fs::File::open(&path)?;
+        let config_exists = match &path {
+            Some(path) => path.try_exists()?,
+            None => false,
+        };
+        if config_exists && let Some(path) = &path {
+            let file = fs::File::open(path)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -78,10 +80,32 @@ impl Options {
             .profile
             .or(project.profile)
             .or(credentials.default_profile);
-        let selected = profile
-            .as_ref()
-            .and_then(|key| credentials.profiles.remove(key))
-            .unwrap_or_default();
+        let selected = match profile.as_deref() {
+            Some(key) => match credentials.profiles.remove(key) {
+                Some(selected) => selected,
+                None if init && !config_exists => Profile::default(),
+                None => {
+                    let available: Vec<_> = credentials.profiles.keys().cloned().collect();
+                    let detail = match (&path, config_exists) {
+                        (Some(p), true) if !available.is_empty() => format!(
+                            "unknown profile '{key}' in {} (available: {})",
+                            p.display(),
+                            available.join(", ")
+                        ),
+                        (Some(p), true) => format!(
+                            "unknown profile '{key}' in {} (no profiles configured)",
+                            p.display()
+                        ),
+                        (Some(p), false) => {
+                            format!("unknown profile '{key}': {} not found", p.display())
+                        }
+                        (None, _) => format!("unknown profile '{key}': client config not found"),
+                    };
+                    return Err(detail.into());
+                }
+            },
+            None => Profile::default(),
+        };
         Ok(Config {
             profile,
             study: self.study.or(project.study),
