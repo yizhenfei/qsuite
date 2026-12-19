@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  guards:
+    name: Format & Invariant Guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+      - run: scripts/qa-check.sh guards
+
+  web:
+    name: Web Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci --no-audit --no-fund
+      - run: scripts/qa-check.sh web
+
+  jq-reconcile:
+    name: JoinQuant Reconcile Offline Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tools/jq_reconcile/requirements.txt
+      - run: python3 -m pip install -r tools/jq_reconcile/requirements.txt
+      - run: scripts/qa-check.sh reconcile
+
+  rust-test:
+    name: Rust Clippy & Nextest (Linux x86_64)
+    runs-on: ubuntu-latest
+    env:
+      LIGHTGBM_VERSION: v4.6.0
+      LIGHTGBM_SO_SHA256: 237f15e1362a5abab4be0fae14aebba7bb278763f3412a82c50ab9d1fc0dc8bd
+      QSUITE_NEXTEST_PROFILE: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install LightGBM shared library (matches Dockerfile)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgomp1
+          curl -fsSL "https://github.com/lightgbm-org/LightGBM/releases/download/${LIGHTGBM_VERSION}/lib_lightgbm.so" \
+            -o /tmp/lib_lightgbm.so
+          echo "${LIGHTGBM_SO_SHA256}  /tmp/lib_lightgbm.so" | sha256sum -c -
+          sudo install -m 0755 /tmp/lib_lightgbm.so /usr/local/lib/lib_lightgbm.so
+          sudo ldconfig
+
+      - name: Run Clippy, build qworker, and run nextest
+        run: scripts/qa-check.sh rust
+
+      - name: Upload JUnit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-junit
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore

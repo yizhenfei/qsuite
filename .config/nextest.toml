@@ -1,0 +1,18 @@
+# Nextest configuration for QSuite (local + CI).
+
+[profile.default]
+slow-timeout = { period = "30s", terminate-after = 4 }
+leak-timeout = "2s"
+final-status-level = "slow"
+
+[profile.ci]
+slow-timeout = { period = "45s", terminate-after = 4 }
+leak-timeout = "2s"
+status-level = "fail"
+final-status-level = "slow"
+fail-fast = false
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true

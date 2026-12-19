@@ -13,7 +13,7 @@
 | `make_plan.py` | **行情对账 Step 1**：基于本地快照生成分层确定性抽样清单 `reconcile_plan.json`。 |
 | `jq_export.py` | **行情对账 Step 2**：在聚宽研究内核中按抽样清单导出参照数据包 `jq_export.zip`。 |
 | `compare.py` | **行情对账 Step 3**：本地逐项比对 `C1`–`C8` 八大场景组，输出 `summary.json` 与分级差异明细 `diffs/*.jsonl`。 |
-| `factor_core.py` | 兼容聚宽 Python 3.6 / NumPy 1.14 与本地 Python 3.9+ 的通用 TOML 因子公式解析器及 `qsuite-eval` 评测复刻内核（支持全部 16 个内置字段与 35 个算子）。 |
+| `factor_core.py` | 兼容聚宽 Python 3.6 / NumPy 1.14 与本地 Python 3.11+ 的通用 TOML 因子公式解析器及 `qsuite-eval` 评测复刻内核（与 `qsuite-factor` 同步维护全部内置字段与算子，受 `scripts/check-invariants.py` 零漂移守卫约束）。 |
 | `jq_factor_eval.py` | **因子对账远端脚本**：在聚宽研究内核中拉取原生行情、复权因子、风险状态与申万行业，运行 `jq_native` 及归因对照评测并打包回传 `jq_factor_bundle.zip`。 |
 | `factor_reconcile.py` | **因子对账编排 CLI**：提供 `plan`（通过 `qsuite` 调本地 dev `qsuited` 沙盒执行 + Python 内核 `< 1e-9` 零偏差自检）、`compare`（汇总指标 / 逐日序列 / 截面 `alpha` 对比与归因）与 `run`（一键全流程）三个子命令。 |
 | `test_reconcile.py` / `test_factor_reconcile.py` | 离线可重复运行的单元测试套件（零外部网络依赖）。 |
@@ -22,7 +22,7 @@
 
 ## 2. 环境依赖与登录态准备
 
-- **本地 Python 环境**：Python 3.9+，安装 `numpy` 与 `pyarrow`（用于读取本地 Parquet 与向量化计算）。
+- **本地 Python 环境**：Python 3.11+（`test_factor_reconcile.py` 使用标准库 `tomllib`），并通过 `pip install -r tools/jq_reconcile/requirements.txt` 安装 `numpy` 与 `pyarrow`（用于读取本地 Parquet 与向量化计算）。
 - **本地 Node.js 环境**：Node.js 18+ 及 `playwright`，本机装有 Chrome / Chromium。
 - **聚宽研究环境登录态**：
   - `jq_research_exec.mjs` 默认读取 `~/.antigravity-chrome-profile/storage-state.json`（可通过 `--storage-state <path>` 或环境变量 `JQ_STORAGE_STATE` 指定）。
