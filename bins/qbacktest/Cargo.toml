@@ -5,7 +5,13 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+metal = ["qsuite-gru/metal"]
+cuda = ["qsuite-gru/cuda"]
+
 [dependencies]
+qsuite-gru.workspace = true
 qsuite-data-engine.workspace = true
 clap.workspace = true
 qsuite-backtest.workspace = true

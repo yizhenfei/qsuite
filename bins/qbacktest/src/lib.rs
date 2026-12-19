@@ -196,6 +196,15 @@ fn run(
         if s.status == StudyStatus::Voided {
             return Err(Failure(1, "study is voided".into()));
         }
+        if args.save && s.status != StudyStatus::Active {
+            return Err(Failure(
+                1,
+                format!(
+                    "study {} is {} and read-only; omit --save for offline replay",
+                    s.name, s.status
+                ),
+            ));
+        }
         if s.current_segment_seq < seq {
             return Err(Failure(
                 1,

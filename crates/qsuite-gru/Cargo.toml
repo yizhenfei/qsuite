@@ -1,0 +1,32 @@
+[package]
+name = "qsuite-gru"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+metal = ["candle-core/metal", "candle-nn/metal"]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+
+[dependencies]
+candle-core.workspace = true
+candle-nn.workspace = true
+qsuite-combine.workspace = true
+qsuite-core.workspace = true
+qsuite-eval.workspace = true
+qsuite-factor.workspace = true
+qsuite-data-engine.workspace = true
+qsuite-factor-types.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+safetensors.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+qsuite-store.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

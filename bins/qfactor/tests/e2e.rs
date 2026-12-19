@@ -456,7 +456,8 @@ fn capabilities_json_without_data_store() {
             "show",
             "status",
             "capabilities",
-            "dedup"
+            "dedup",
+            "gru"
         ])
     );
 }
@@ -1926,9 +1927,30 @@ fn study_lifecycle_and_segment_visibility() {
         json(&["study", "complete", "--json"])["status"],
         "completed"
     );
+    let before_closed = json(&["list", "--json"]);
+    let closed_err = call(&["eval", "1"], 1);
+    assert!(closed_err.contains("read-only"));
+    assert_eq!(json(&["list", "--json"]), before_closed);
+    call(&["eval", "1", "--no-save"], 0);
+    assert_eq!(json(&["list", "--json"]), before_closed);
+
+    run(
+        dir,
+        &["--study", "other", "create", "--name", "draft_f"],
+        SPEC,
+        0,
+    );
     assert_eq!(
         json(&["study", "void", "other", "--json"])["status"],
         "voided"
+    );
+    let voided_err = call(&["--study", "other", "eval", "draft_f"], 1);
+    assert!(voided_err.contains("read-only"), "{voided_err}");
+    assert!(
+        json(&["--study", "other", "list", "--json"])[0]["segment_evals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -2051,4 +2073,475 @@ fn explicit_and_study_none_neutralization_is_preserved() {
         combo_detail["segment_evals"][0]["eval"]["neutralize"],
         "none"
     );
+}
+
+const GRU_TRAIN_ARGS: &[&str] = &[
+    "--start",
+    "2024-01-05",
+    "--end",
+    "2024-01-26",
+    "--min-list-days",
+    "0",
+    "--neutralize",
+    "market",
+    "--train-window",
+    "8",
+    "--valid-window",
+    "3",
+    "--retrain-every",
+    "8",
+    "--label-horizon",
+    "1",
+    "--feature-set",
+    "ohlcv_basic",
+    "--seq-len",
+    "2",
+    "--hidden-size",
+    "3",
+    "--dropout",
+    "0",
+    "--loss",
+    "mse",
+    "--epochs",
+    "1",
+    "--days-per-batch",
+    "8",
+    "--device",
+    "cpu",
+];
+
+#[test]
+fn gru_train_registers_and_evaluates_builtin_and_expression_features() {
+    use qsuite_factor_store::{
+        FactorDetail, FactorKind, FactorListItem, FactorSource, FactorStatus, FactorStore,
+    };
+
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    run(dir, BASELINE, "", 0);
+    run(dir, &["create", "--name", "momentum"], SPEC, 0);
+    let train = |extra: &[&str], code| {
+        let mut args = vec!["gru", "train", "--study", "baseline"];
+        args.extend_from_slice(GRU_TRAIN_ARGS);
+        args.extend_from_slice(extra);
+        run(dir, &args, "", code)
+    };
+    let text = train(&["--name", "gru_builtin", "--seeds", "42,43"], 0);
+    assert!(text.contains("gru_builtin | evaluated"), "{text}");
+    let text = train(
+        &["momentum", "--name", "gru_expr", "--desc", "extra channel"],
+        0,
+    );
+    assert!(text.contains("gru_expr | evaluated"), "{text}");
+    let text = train(&["gru_builtin", "--no-save"], 1);
+    assert!(text.contains("Expected an expr factor"), "{text}");
+
+    let models = dir.join("blobs");
+    let before = fs::read_dir(&models).unwrap().count();
+    train(
+        &[
+            "--no-save",
+            "--seeds",
+            "99",
+            "--json",
+            "gru.json",
+            "--daily-csv",
+            "gru_daily.csv",
+            "--ic-csv",
+            "gru_ic.csv",
+        ],
+        0,
+    );
+    assert!(
+        report(dir, "gru.json")["oos_predicted_cells"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        fs::read_to_string(dir.join("gru_daily.csv"))
+            .unwrap()
+            .starts_with("date,excess_pnl,")
+    );
+    assert!(
+        fs::read_to_string(dir.join("gru_ic.csv"))
+            .unwrap()
+            .starts_with("obs_date,sample_count,")
+    );
+    assert_eq!(fs::read_dir(&models).unwrap().count(), before);
+
+    let list: Vec<FactorListItem> = serde_json::from_str(&run(
+        dir,
+        &["list", "--kind", "gru", "--source", "manual", "--json"],
+        "",
+        0,
+    ))
+    .unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().all(|item| item.factor.kind == FactorKind::Gru
+        && item.factor.source == FactorSource::Manual
+        && item.factor.status == FactorStatus::Evaluated));
+    let text = run(dir, &["show", "gru_builtin"], "", 0);
+    for field in [
+        "ohlcv_basic",
+        "seq_len",
+        "hidden_size",
+        "num_layers",
+        "loss",
+        "seeds",
+        "Saved models",
+        "Best/Run epochs",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+    let shown: Value =
+        serde_json::from_str(&run(dir, &["show", "gru_builtin", "--json"], "", 0)).unwrap();
+    let count = shown["gru_spec"]["model_count"].clone();
+    let builtin: FactorDetail = serde_json::from_value(shown).unwrap();
+    let builtin_spec = builtin.gru_spec.unwrap();
+    let bytes = qsuite_storage::blobs::read_blob(&models, &builtin_spec.model_blob_sha256).unwrap();
+    let entries = qsuite_gru::decode_gru_models_blob(&bytes).unwrap();
+    assert!(text.contains(&builtin_spec.model_blob_sha256));
+    assert!(text.contains(&format!("Saved models: {}", entries.len())));
+    assert_eq!(count, entries.len());
+    assert_eq!(entries.len(), builtin_spec.folds.len() * 2);
+    assert!(builtin_spec.extra_factors.is_empty());
+    let store = FactorStore::open_cli_default(dir.join("db/qsuite.db"));
+    let expr = store.get_factor_detail("gru_expr").unwrap();
+    let expr_spec = expr.gru_spec.unwrap();
+    assert_eq!(expr.factor.parent_ids, [1]);
+    assert_eq!(
+        expr_spec.extra_factors[0].expr_hash,
+        store.get_factor("momentum").unwrap().expr_hash
+    );
+
+    let eval = [
+        "eval",
+        "gru_expr",
+        "--start",
+        "2024-01-08",
+        "--end",
+        "2024-01-26",
+        "--neutralize",
+        "market",
+    ];
+    run(dir, &eval, "", 0);
+    run(
+        dir,
+        &[
+            "eval",
+            "gru_builtin",
+            "gru_expr",
+            "momentum",
+            "--start",
+            "2024-01-08",
+            "--end",
+            "2024-01-26",
+            "--no-save",
+        ],
+        "",
+        0,
+    );
+    assert_eq!(store.get_factor_detail("gru_expr").unwrap().evals.len(), 2);
+    run(dir, &["status", "gru_expr", "accepted"], "", 0);
+    let built = dedup_json(dir, "build", &["--force"], "");
+    assert_eq!(built["built"], 1);
+    let matches = dedup_json(dir, "check", &["gru_builtin", "--threshold", "0"], "");
+    assert_eq!(matches["matches"][0]["id"], expr.factor.id);
+    assert_eq!(dedup_json(dir, "build", &[], "")["skipped"], 1);
+    accept_factor(dir, "price", "[steps]\noutput = 'close'");
+    run(
+        dir,
+        &[
+            "combine",
+            "price",
+            "momentum",
+            "--name",
+            "combo",
+            "--start",
+            "2024-01-05",
+            "--end",
+            "2024-01-26",
+            "--min-list-days",
+            "0",
+            "--neutralize",
+            "market",
+            "--train-window",
+            "8",
+            "--valid-window",
+            "4",
+            "--retrain-every",
+            "7",
+            "--label-horizon",
+            "2",
+            "--num-boost-round",
+            "8",
+            "--min-data-in-leaf",
+            "4",
+            "--num-threads",
+            "1",
+        ],
+        "",
+        0,
+    );
+    run(dir, &["status", "combo", "accepted"], "", 0);
+    let check = dedup_json(dir, "check", &["gru_builtin", "--threshold", "0"], "");
+    assert_eq!(check["matches"].as_array().unwrap().len(), 3, "{check}");
+    assert_eq!(
+        dedup_json(dir, "audit", &["--threshold", "0"], "")
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    fs::write(dir.join("mixed.toml"), GRU_MINE_TOML).unwrap();
+    let rejected: Value = serde_json::from_str(&run(
+        dir,
+        &[
+            "gru",
+            "mine",
+            "--mine-config",
+            "mixed.toml",
+            "--max-trials",
+            "1",
+            "--json",
+        ],
+        "",
+        0,
+    ))
+    .unwrap();
+    assert_eq!(rejected["run"]["total_accepted"], 0);
+    assert_eq!(
+        rejected["attempts"][0]["outcome"], "gate2_dup",
+        "{rejected}"
+    );
+    fs::write(
+        qsuite_storage::blobs::blob_path(&models, &expr_spec.model_blob_sha256).unwrap(),
+        b"tampered weights",
+    )
+    .unwrap();
+    assert!(run(dir, &eval, "", 2).contains("SHA-256 mismatch"));
+}
+
+const GRU_MINE_TOML: &str = r#"
+[eval]
+start_date = "2024-01-05"
+end_date = "2024-01-26"
+universe = "000300.SH"
+benchmark = "000300.SH"
+min_list_days = 0
+neutralize = "market"
+exec_price = "open"
+truncation = 0.25
+decay = 0
+booksize = 10000000.0
+ic_horizon = 1
+
+[walk_forward]
+window_mode = "rolling"
+train_window = 8
+valid_window = 3
+retrain_every = 8
+label_mode = "cs_rank"
+preprocess = "cs_zscore"
+
+[search]
+strategy = "grid"
+max_trials = 3
+max_accepted = 2
+search_seed = 2026
+device = "cpu"
+feature_sets = ["ohlcv_basic"]
+seq_lens = [2]
+hidden_sizes = [3]
+num_layers = [1]
+dropouts = [0.0]
+losses = ["mse"]
+label_horizons = [1]
+learning_rates = [0.001]
+epochs = 1
+early_stopping_patience = 5
+days_per_batch = 8
+seeds_groups = [[2], [2], [15]]
+
+[gate1]
+min_coverage_ratio = 0.0
+min_ic_periods = 1
+max_limit_up_blocked_ratio = 1.0
+min_rank_ic_mean = 0.0
+min_rank_ic_ann_ir = -100.0
+min_rank_ic_t_stat = -100.0
+min_monotonicity_corr = -1.0
+min_ir = -100.0
+min_fitness = -100.0
+min_margin_bps = -1000000.0
+min_positive_year_ratio = 0.0
+max_single_year_pnl_share = 1.0
+max_two_sided_turnover = 100.0
+
+[gate2]
+max_abs_corr = 0.0
+sample_days = 60
+"#;
+
+#[test]
+fn gru_mine_dry_run_gates_and_resume() {
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    fs::write(dir.join("mine.toml"), GRU_MINE_TOML).unwrap();
+    let mine = |file, extra: &[&str]| {
+        let mut args = vec!["gru", "mine", "--mine-config", file, "--json"];
+        args.extend_from_slice(extra);
+        serde_json::from_str::<Value>(&run(dir, &args, "", 0)).unwrap()
+    };
+    let dry_run = mine("mine.toml", &["--dry-run"]);
+    assert_eq!(dry_run["candidates"].as_array().unwrap().len(), 3);
+    assert!(!dir.join("db/qsuite.db").exists());
+    run(dir, BASELINE, "", 0);
+    let first = mine("mine.toml", &["--max-trials", "1", "--study", "baseline"]);
+    assert_eq!(first["run"]["study_id"], 1);
+    assert_eq!(first["run"]["segment_seq"], 1);
+    assert_eq!(first["run"]["total_accepted"], 1, "{first:#}");
+    assert_eq!(first["attempts"][0]["outcome"], "accepted");
+    let id = first["run"]["id"].to_string();
+    let resumed = mine("mine.toml", &["--resume", &id]);
+    assert_eq!(resumed["run"]["trials_completed"], 3, "{resumed:#}");
+    assert_eq!(resumed["attempts"][0]["id"], first["attempts"][0]["id"]);
+    assert_eq!(resumed["attempts"][1]["outcome"], "hash_dup");
+    assert_eq!(
+        resumed["attempts"][2]["outcome"], "gate2_dup",
+        "{resumed:#}"
+    );
+    let diagnostic: Value =
+        serde_json::from_str(resumed["attempts"][2]["diagnostic_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        diagnostic["conflict_factor_id"],
+        first["attempts"][0]["factor_id"]
+    );
+    let mined: Value = serde_json::from_str(&run(
+        dir,
+        &["list", "--kind", "gru", "--source", "gru", "--json"],
+        "",
+        0,
+    ))
+    .unwrap();
+    assert_eq!(mined.as_array().unwrap().len(), 1);
+    assert!(
+        mined[0]["factor"]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("gru_")
+    );
+
+    let strict = GRU_MINE_TOML
+        .replace("min_ic_periods = 1", "min_ic_periods = 1000")
+        .replace("seeds_groups = [[2], [2], [15]]", "seeds_groups = [[99]]");
+    fs::write(dir.join("strict.toml"), strict).unwrap();
+    let message = run(
+        dir,
+        &[
+            "gru",
+            "mine",
+            "--mine-config",
+            "strict.toml",
+            "--resume",
+            &id,
+        ],
+        "",
+        1,
+    );
+    assert!(message.contains("config_hash mismatch"), "{message}");
+    let failed = mine("strict.toml", &[]);
+    assert_eq!(
+        failed["attempts"][0]["outcome"], "gate1_failed",
+        "{failed:#}"
+    );
+    let store = qsuite_factor_store::FactorStore::open_cli_default(dir.join("db/qsuite.db"));
+    let models = store.active_model_blob_hashes().unwrap();
+    assert_eq!(models.len(), 1);
+    let blobs = dir.join("blobs");
+    let saved_models = fs::read_dir(&blobs)
+        .unwrap()
+        .flat_map(|entry| fs::read_dir(entry.unwrap().path()).unwrap())
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            qsuite_gru::decode_gru_models_blob(&fs::read(&path).unwrap())
+                .ok()
+                .map(|_| path)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        saved_models,
+        [qsuite_storage::blobs::blob_path(&blobs, models.first().unwrap()).unwrap()]
+    );
+    assert_eq!(mined[0]["factor"]["status"], "accepted");
+}
+
+#[cfg(unix)]
+#[test]
+fn gru_mine_interrupt_leaves_trial_resumable_in_its_study() {
+    use std::io::{BufRead, BufReader};
+
+    let tmp = Temp::new();
+    let dir = &tmp.0;
+    fixture(&dir.join("market"));
+    run(dir, BASELINE, "", 0);
+    let mut other = BASELINE.to_vec();
+    other[2] = "other";
+    run(dir, &other, "", 0);
+    let config = GRU_MINE_TOML.replace("epochs = 1", "epochs = 25").replace(
+        "early_stopping_patience = 5",
+        "early_stopping_patience = 25",
+    );
+    fs::write(dir.join("interrupt.toml"), config).unwrap();
+    let args = [
+        "gru",
+        "mine",
+        "--mine-config",
+        "interrupt.toml",
+        "--max-trials",
+        "1",
+        "--json",
+    ];
+    let mut child = fixture_command(dir)
+        .args(args)
+        .args(["--study", "baseline"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first_line = String::new();
+    BufReader::new(child.stderr.as_mut().unwrap())
+        .read_line(&mut first_line)
+        .unwrap();
+    assert!(first_line.contains("running"), "{first_line}");
+    assert!(
+        Command::new("kill")
+            .arg("-INT")
+            .arg(child.id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stopped: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stopped["run"]["status"], "stopped");
+    assert_eq!(stopped["run"]["trials_completed"], 0);
+    let id = stopped["run"]["id"].to_string();
+    let resume = |study, code| {
+        let mut resume = args.to_vec();
+        resume.extend(["--study", study, "--resume", &id]);
+        run(dir, &resume, "", code)
+    };
+    assert!(resume("other", 1).contains("study or segment mismatch"));
+    let result: Value = serde_json::from_str(&resume("baseline", 0)).unwrap();
+    assert_eq!(result["run"]["status"], "completed");
+    assert_eq!(result["run"]["trials_completed"], 1);
 }

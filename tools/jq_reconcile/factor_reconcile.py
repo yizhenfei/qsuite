@@ -133,6 +133,7 @@ class LocalMarket:
                             [self.securities[k]['delist_date'] for k in codes],
                             bars, factor.fields, config['exec_price'])
         panel.groups = groups
+        panel.calendar_offset = window.start
         return panel, panel.universe(config, member), groups.get(mode), obs, first
 
     def daily_bars(self, dates, codes, fields, need_st):
@@ -263,7 +264,8 @@ def plan(args):
             qfactor_eval(args, config, report_path, config_path)
             panel, mask, group, obs, first = market.load(config, factor)
             config['snapshot_dates'] = snapshot_dates(panel.dates, obs, config)
-            signals = factor.evaluate(panel.fields, mask, panel.adj_factor, panel.groups)
+            signals = factor.evaluate(panel.fields, mask, panel.adj_factor, panel.groups,
+                                      start=obs, calendar_offset=panel.calendar_offset)
             panel.fields.clear()
             report = simulate(panel, signals, mask, panel.normal, group, obs, first, config)
             dump(folder / (run_id + '_alpha.json'), report['snapshots'])

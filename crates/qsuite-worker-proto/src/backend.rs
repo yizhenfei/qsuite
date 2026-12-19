@@ -1,5 +1,129 @@
 use crate::*;
-use std::sync::atomic::AtomicBool;
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+pub fn request_stream_len(req: &ComputeRequest) -> Option<usize> {
+    match req {
+        ComputeRequest::EvalSeeds(b) => Some(b.items.len()),
+        ComputeRequest::CurateInspect(b) => Some(b.items.len()),
+        ComputeRequest::ComputeFingerprints(b) => Some(b.items.len()),
+        ComputeRequest::EvalCandidates(b) if !b.probe => Some(b.items.len()),
+        _ => None,
+    }
+}
+pub fn slice_request_range(req: &ComputeRequest, range: Range<usize>) -> ComputeRequest {
+    use ComputeRequest::*;
+    match req {
+        EvalSeeds(b) => EvalSeeds(EvalSeedBatch {
+            eval: b.eval.clone(),
+            warmup_days: b.warmup_days,
+            fp: b.fp.clone(),
+            items: b.items[range].to_vec(),
+        }),
+        CurateInspect(b) => CurateInspect(CurateInspectBatch {
+            eval: b.eval.clone(),
+            fp: b.fp.clone(),
+            warmup_days: b.warmup_days,
+            items: b.items[range].to_vec(),
+        }),
+        ComputeFingerprints(b) => ComputeFingerprints(ComputeFingerprintsBatch {
+            eval: b.eval.clone(),
+            fp: b.fp.clone(),
+            warmup_days: b.warmup_days,
+            items: b.items[range].to_vec(),
+        }),
+        EvalCandidates(b) => EvalCandidates(EvalCandidatesBatch {
+            eval: b.eval.clone(),
+            fp: b.fp.clone(),
+            quality_gate: b.quality_gate.clone(),
+            warmup_days: b.warmup_days,
+            probe: b.probe,
+            extra_fields: b.extra_fields.clone(),
+            items: b.items[range].to_vec(),
+        }),
+        other => other.clone(),
+    }
+}
+
+type SliceResults = Result<Vec<(Range<usize>, ComputeResponse)>, ProtoError>;
+fn exec_slice(
+    backend: &mut dyn KernelBackend,
+    req: &ComputeRequest,
+    range: Range<usize>,
+    stop: &AtomicBool,
+) -> SliceResults {
+    if stop.load(Ordering::Acquire) {
+        return Err(ProtoError::Cancelled);
+    }
+    match backend.execute_request(slice_request_range(req, range.clone()), stop) {
+        Err(ProtoError::TooLarge) if range.len() > 1 => {
+            let mid = range.start + range.len() / 2;
+            let mut left = exec_slice(backend, req, range.start..mid, stop)?;
+            left.extend(exec_slice(backend, req, mid..range.end, stop)?);
+            Ok(left)
+        }
+        result => Ok(vec![(range, result?)]),
+    }
+}
+
+struct PrefetchGuard {
+    abort: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<SliceResults>>,
+}
+impl PrefetchGuard {
+    fn start(
+        mut backend: Box<dyn KernelBackend + Send>,
+        req: Arc<ComputeRequest>,
+        range: Range<usize>,
+    ) -> Self {
+        let abort = Arc::new(AtomicBool::new(false));
+        let stop = abort.clone();
+        let handle = thread::spawn(move || exec_slice(&mut *backend, &req, range, &stop));
+        Self {
+            abort,
+            handle: Some(handle),
+        }
+    }
+    fn wait(mut self, stop: &AtomicBool) -> SliceResults {
+        while !self.handle.as_ref().unwrap().is_finished() {
+            if stop.load(Ordering::Acquire) {
+                return Err(ProtoError::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.handle
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| ProtoError::Invalid("compute prefetch panicked"))?
+    }
+}
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.abort.store(true, Ordering::Release);
+            let _ = handle.join();
+        }
+    }
+}
+
+pub type ChunkCallback<'a> =
+    dyn FnMut(&mut dyn KernelBackend, Range<usize>, ComputeResponse) -> Result<(), ProtoError> + 'a;
+pub trait AsKernelBackend {
+    fn as_kernel_backend(&mut self) -> &mut dyn KernelBackend;
+}
+impl<T: KernelBackend> AsKernelBackend for T {
+    fn as_kernel_backend(&mut self) -> &mut dyn KernelBackend {
+        self
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenShardNode {
@@ -7,9 +131,48 @@ pub struct ScreenShardNode {
     pub memory_limit_mb: u64,
 }
 
-pub trait KernelBackend {
-    fn parallel_threads(&self) -> usize {
-        1
+pub trait KernelBackend: AsKernelBackend {
+    fn execute_request_stream(
+        &mut self,
+        req: ComputeRequest,
+        max_chunk_items: Option<usize>,
+        stop: &AtomicBool,
+        on_chunk: &mut ChunkCallback<'_>,
+    ) -> Result<(), ProtoError> {
+        if stop.load(Ordering::Acquire) {
+            return Err(ProtoError::Cancelled);
+        }
+        let len = request_stream_len(&req);
+        let Some(total @ 1..) = len else {
+            let out = self.execute_request(req, stop)?;
+            return on_chunk(self.as_kernel_backend(), 0..len.unwrap_or(1), out);
+        };
+        let stride = max_chunk_items.unwrap_or(256).max(1);
+        let req = Arc::new(req);
+        let mut ranges = (0..total)
+            .step_by(stride)
+            .map(|s| s..s.saturating_add(stride).min(total))
+            .peekable();
+        let mut prefetch: Option<PrefetchGuard> = None;
+        while let Some(range) = ranges.next() {
+            let results = match prefetch.take() {
+                Some(guard) => guard.wait(stop)?,
+                None => exec_slice(self.as_kernel_backend(), &req, range, stop)?,
+            };
+            if let Some(next) = ranges.peek()
+                && !stop.load(Ordering::Acquire)
+                && let Some(fork) = self.fork()
+            {
+                prefetch = Some(PrefetchGuard::start(fork, req.clone(), next.clone()));
+            }
+            for (range, out) in results {
+                if stop.load(Ordering::Acquire) {
+                    return Err(ProtoError::Cancelled);
+                }
+                on_chunk(self.as_kernel_backend(), range, out)?;
+            }
+        }
+        Ok(())
     }
 
     fn report_supply(&mut self, _kind: ComputeKind, _units: usize, _max_parallelism: usize) {}
@@ -50,10 +213,6 @@ pub trait KernelBackend {
     ) -> Result<ComputeResponse, ProtoError>;
 }
 impl KernelBackend for KernelSession<'_> {
-    fn parallel_threads(&self) -> usize {
-        self.pool.num_threads().max(1)
-    }
-
     fn execute_request(
         &mut self,
         req: ComputeRequest,
@@ -71,10 +230,6 @@ impl KernelBackend for KernelSession<'_> {
     }
 }
 impl KernelBackend for ComputeKernel {
-    fn parallel_threads(&self) -> usize {
-        self.num_threads().max(1)
-    }
-
     fn execute_request(
         &mut self,
         req: ComputeRequest,

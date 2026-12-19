@@ -12,44 +12,50 @@ fn backfill(
     store: &FactorStore,
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
-    chunk: &[&Candidate],
+    jobs: &[&Candidate],
     stop: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<()> {
-    check_stop(stop)?;
+    let total = jobs.len();
+    let supply = SupplyClear(backend, ComputeKind::ComputeFingerprints);
+    supply.0.report_supply(supply.1, total, total);
+    progress("补齐截面指纹", 0, total)?;
     let req = ComputeFingerprintsBatch {
         eval: prepared.eval.clone(),
         fp: FingerprintConfig::default(),
-        warmup_days: chunk.iter().map(|c| c.warmup).max().unwrap_or_default(),
-        items: chunk.iter().map(|c| (c.id, c.expr.clone())).collect(),
+        warmup_days: jobs.iter().map(|c| c.warmup).max().unwrap_or_default(),
+        items: jobs.iter().map(|c| (c.id, c.expr.clone())).collect(),
     };
-    let out = match backend.execute_request(
+    stream_compute(
+        supply.0,
         ComputeRequest::ComputeFingerprints(req),
-        stop.unwrap_or(&AtomicBool::new(false)),
-    ) {
-        Err(ProtoError::TooLarge) if chunk.len() > 1 => {
-            let (a, b) = chunk.split_at(chunk.len() / 2);
-            backfill(store, backend, prepared, a, stop)?;
-            return backfill(store, backend, prepared, b, stop);
-        }
-        Err(e) => return Err(proto_error(e)),
-        Ok(ComputeResponse::FingerprintsComputed(out)) => out,
-        _ => return Err(invalid("expected FingerprintsComputed")),
-    };
-    let mut expected: HashSet<_> = chunk.iter().map(|c| c.id).collect();
-    if out.meta.fp_config_hash != prepared.fp_config_hash
-        || out.fingerprints.len() != expected.len()
-    {
-        return Err(invalid("fingerprint batch mismatch"));
-    }
-    let mut fps = Vec::with_capacity(expected.len());
-    for (id, wire) in out.fingerprints {
-        if !expected.remove(&id) || wire.fp_config_hash != prepared.fp_config_hash {
-            return Err(invalid("unexpected fingerprint"));
-        }
-        fps.push((id, wire.unpack(&out.blobs).map_err(proto_error)?));
-    }
-    check_stop(stop)?;
-    store.upsert_fingerprints(&fps.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>())
+        Some(128),
+        stop,
+        |backend, range, resp| {
+            let ComputeResponse::FingerprintsComputed(out) = resp else {
+                return Err(invalid("expected FingerprintsComputed"));
+            };
+            let slice = &jobs[range.clone()];
+            let mut expected: HashSet<_> = slice.iter().map(|c| c.id).collect();
+            if out.meta.fp_config_hash != prepared.fp_config_hash
+                || out.fingerprints.len() != expected.len()
+            {
+                return Err(invalid("fingerprint batch mismatch"));
+            }
+            let mut fps = Vec::with_capacity(expected.len());
+            for (id, wire) in out.fingerprints {
+                if !expected.remove(&id) || wire.fp_config_hash != prepared.fp_config_hash {
+                    return Err(invalid("unexpected fingerprint"));
+                }
+                fps.push((id, wire.unpack(&out.blobs).map_err(proto_error)?));
+            }
+            check_stop(stop)?;
+            store.upsert_fingerprints(&fps.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>())?;
+            let left = total - range.end;
+            backend.report_supply(ComputeKind::ComputeFingerprints, left, left);
+            progress("补齐截面指纹", range.end, total)
+        },
+    )
 }
 
 fn pack(
@@ -252,20 +258,11 @@ pub(super) fn execute(
     let ids = compiled.iter().map(|c| c.id).collect::<Vec<_>>();
     let missing = store.missing_fingerprint_factor_ids(hash, &ids)?;
     if !missing.is_empty() {
-        let supply = SupplyClear(backend, ComputeKind::ComputeFingerprints);
-        let mut done = 0;
-        progress("补齐截面指纹", done, missing.len())?;
         let jobs: Vec<_> = compiled
             .iter()
             .filter(|c| missing.contains(&c.id))
             .collect();
-        for chunk in jobs.chunks(128) {
-            let remaining = jobs.len() - done;
-            supply.0.report_supply(supply.1, remaining, remaining);
-            backfill(store, supply.0, &prepared, chunk, stop)?;
-            done += chunk.len();
-            progress("补齐截面指纹", done, jobs.len())?;
-        }
+        backfill(store, backend, &prepared, &jobs, stop, progress)?;
     }
     let mut reps = Representatives::default();
     let mut offset = 0;

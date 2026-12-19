@@ -10,6 +10,7 @@ use crate::{
     sim::GroupMeans,
 };
 use qsuite_core::TradeDate;
+use qsuite_data_engine::DataView;
 use qsuite_factor::FactorSpec;
 
 use sha2::{Digest, Sha256};
@@ -966,6 +967,25 @@ impl EvalContext<'_> {
         Ok((DedupRankPanel::new(Arc::new(raw)), fp))
     }
 
+    pub fn extract_neutralized_panel_from_signals(
+        &self,
+        values: &[f64],
+        config: &EvalConfig,
+    ) -> Result<NeutralizedPanel, EvalError> {
+        self.extract_neutralized_panel_from_signal(values, 0, config)
+    }
+
+    pub fn extract_fingerprint_from_signals(
+        &self,
+        values: &[f64],
+        config: &EvalConfig,
+        fp_cfg: &FingerprintConfig,
+    ) -> Result<(NeutralizedPanel, FactorFingerprint), EvalError> {
+        let panel = self.extract_neutralized_panel_from_signals(values, config)?;
+        let fingerprint = self.fingerprint_from_panel(&panel, config, fp_cfg);
+        Ok((panel, fingerprint))
+    }
+
     pub fn extract_fingerprint(
         &self,
         spec: &FactorSpec,
@@ -1049,8 +1069,67 @@ impl EvalContext<'_> {
     }
 }
 
+pub fn aligned_signals<'a>(
+    source: &DataView,
+    target: &DataView,
+    values: &'a [f64],
+) -> Result<std::borrow::Cow<'a, [f64]>, EvalError> {
+    let width = source.securities().len();
+    if source.latest_trade_date() != target.latest_trade_date()
+        || source.obs_dates() != target.obs_dates()
+        || values.len() != source.obs_dates().len() * width
+    {
+        return Err(EvalError::InvalidConfig(
+            "inconsistent GRU observation grid".into(),
+        ));
+    }
+    let source_ids = source.securities().iter().map(|s| s.security_id);
+    let target_ids = target.securities().iter().map(|s| s.security_id);
+    if source_ids.clone().eq(target_ids.clone()) {
+        return Ok(values.into());
+    }
+    let cols: std::collections::BTreeMap<_, _> =
+        source_ids.enumerate().map(|(i, id)| (id, i)).collect();
+    let indices: Vec<_> = target_ids.map(|id| cols.get(&id).copied()).collect();
+    let mut aligned = Vec::with_capacity(target.obs_dates().len() * indices.len());
+    for row in values.chunks_exact(width.max(1)) {
+        aligned.extend(
+            indices
+                .iter()
+                .map(|index| index.map_or(f64::NAN, |i| row[i])),
+        );
+    }
+    Ok(aligned.into())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn formula_and_evaluated_signals_produce_identical_dedup_fingerprints() {
+        let mut config = EvalConfig::new("2024-01-04".parse().unwrap());
+        config.neutralize = Some(NeutralizeMode::Market);
+        let context = EvalContext(&EvalContext::fingerprint_fixture(&config));
+        let spec = FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap();
+        let (_, values) = context.evaluate_with_signal(&spec, &config).unwrap();
+        let values = &values;
+        let fp_config = FingerprintConfig::default();
+        let expected = context
+            .extract_fingerprint(&spec, &config, &fp_config)
+            .unwrap();
+        let (_, actual) = context
+            .extract_fingerprint_from_signals(values, &config, &fp_config)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert!(
+            context
+                .extract_neutralized_panel_from_signals(&[], &config)
+                .is_err()
+        );
+    }
+
     use super::*;
     use crate::{ExecPriceMode, UniverseSpec};
 

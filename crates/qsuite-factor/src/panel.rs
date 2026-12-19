@@ -138,6 +138,7 @@ impl UniverseMask {
 
 #[derive(Debug, Clone)]
 pub struct MarketPanel {
+    pub calendar_offset: usize,
     pub loaded: LoadedColumns,
     pub dates: Vec<TradeDate>,
     pub eval_start_idx: usize,

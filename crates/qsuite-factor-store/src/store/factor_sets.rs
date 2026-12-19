@@ -384,15 +384,27 @@ fn populate_positive_year_ratios(
     Ok(())
 }
 
+fn study_fingerprint_bounds(study: &StudyRecord) -> (&str, Option<&str>) {
+    let min_start = study
+        .segments
+        .first()
+        .map_or("", |seg| seg.start_date.as_str());
+    let max_end = study
+        .current_segment()
+        .and_then(|seg| seg.end_date.as_deref());
+    (min_start, max_end)
+}
+
 fn populate_has_fingerprint(
     db: &Connection,
-    universe: &str,
+    study: &StudyRecord,
     items: &mut [FactorSetItemSummary],
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
+    let (min_start, max_end) = study_fingerprint_bounds(study);
     let ids: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
     let mut present: HashSet<i64> = HashSet::with_capacity(ids.len());
     for chunk in ids.chunks(SQL_BATCH_SIZE) {
@@ -400,11 +412,20 @@ fn populate_has_fingerprint(
         let placeholders = vec!["?"; chunk.len()].join(",");
         let mut stmt = db.prepare_cached(&format!(
             "SELECT DISTINCT factor_id FROM factor_fingerprints
-             WHERE universe = ?1 AND factor_id IN ({placeholders})"
+             WHERE universe = ?1
+               AND neutralize = ?2
+               AND start_date >= ?3
+               AND (?4 IS NULL OR end_date <= ?4)
+               AND sample_days > 0
+               AND security_count > 0
+               AND factor_id IN ({placeholders})"
         ))?;
-        stmt.raw_bind_parameter(1, universe)?;
+        stmt.raw_bind_parameter(1, &study.universe)?;
+        stmt.raw_bind_parameter(2, &study.neutralize)?;
+        stmt.raw_bind_parameter(3, min_start)?;
+        stmt.raw_bind_parameter(4, max_end)?;
         for (idx, fid) in chunk.iter().enumerate() {
-            stmt.raw_bind_parameter(idx + 2, fid)?;
+            stmt.raw_bind_parameter(idx + 5, fid)?;
         }
         let mut rows = stmt.raw_query();
         while let Some(r) = rows.next()? {
@@ -571,7 +592,7 @@ fn evaluate_set(
     let items_truncated = items.len() > PREVIEW_ITEMS_LIMIT;
     items.truncate(PREVIEW_ITEMS_LIMIT);
     populate_positive_year_ratios(db, &mut items, all, stop)?;
-    populate_has_fingerprint(db, &study.universe, &mut items, stop)?;
+    populate_has_fingerprint(db, study, &mut items, stop)?;
     Ok(FactorSetPreview {
         source_count,
         metric_passed_count,
@@ -632,7 +653,7 @@ fn records(
         }
         if include_items {
             populate_positive_year_ratios(db, &mut items, &all, None)?;
-            populate_has_fingerprint(db, &study.universe, &mut items, None)?;
+            populate_has_fingerprint(db, study, &mut items, None)?;
             sort(&mut items, spec.priority);
         }
         let status = readiness(r.get("status")?);
@@ -685,7 +706,11 @@ fn records(
     Ok(result)
 }
 
-fn detail(db: &Connection, study: &StudyRecord, id: i64) -> Result<StudyFactorSetDetail> {
+pub(super) fn detail(
+    db: &Connection,
+    study: &StudyRecord,
+    id: i64,
+) -> Result<StudyFactorSetDetail> {
     records(db, study, Some(id))?
         .pop()
         .ok_or_else(|| NotFound(format!("set #{id}")))

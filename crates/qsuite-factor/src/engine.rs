@@ -1,5 +1,5 @@
 use crate::shared::SharedColumn;
-use crate::typecheck::{Instruction, Program};
+use crate::typecheck::{Instruction, Program, sma_warmup};
 use crate::{
     BoolVal, BuiltinField, CheckedFactor, ColumnBuffer, ExprType, FactorError, FactorSpec,
     LoadedColumns, MarketPanel, Op, Shape, UniverseMask, ValueType, check_factor, ops, ts_ops,
@@ -218,6 +218,7 @@ impl Pool {
     }
 }
 struct CrossSection<'a> {
+    calendar_offset: usize,
     mask: &'a UniverseMask,
     adj_factor: &'a ColumnBuffer<f64>,
     sector_group: &'a ColumnBuffer<u16>,
@@ -323,12 +324,14 @@ fn execute_call(
     } else if op == TsSma {
         let n = args[1].numbers(0)[0] as usize;
         let m = args[2].numbers(0)[0] as usize;
+        let init_row = first.saturating_sub(sma_warmup(n, m));
         out.resize(len, f64::NAN);
         ts_ops::sma_panel(
             |t| args[0].data.numbers().row(t, width),
             width,
             n,
             m,
+            init_row,
             &mut out,
         );
     } else if op.rolling() || op == TsRegBetaIf {
@@ -338,7 +341,7 @@ fn execute_call(
             ts_ops::rolling_panel_from(
                 op,
                 args.last().unwrap().numbers(0)[0] as usize,
-                (width, first),
+                (width, first, cross.calendar_offset),
                 args[0].numeric_rows(rows),
                 matches!(op, TsCorr | TsRegBetaIf).then(|| args[1].numeric_rows(rows)),
                 (op == TsRegBetaIf).then(|| args[2].boolean_rows(rows)),
@@ -445,7 +448,6 @@ fn node_plan(
     start: usize,
     cached: impl Fn(usize) -> bool,
 ) -> (Vec<usize>, Vec<usize>) {
-    // Pin Scalar, TsSma subtrees, unknown d, and shared inits to 0; clamp first <= rows.
     let mut first = vec![start; p.nodes.len()];
     let mut uses = vec![0usize; p.nodes.len()];
     uses[root] = 1;
@@ -455,8 +457,16 @@ fn node_plan(
             && !cached(i)
             && let Instruction::Call(op, args) = &node.instruction
         {
-            let begin = if *op == Op::TsSma || first[i] == 0 {
+            let begin = if first[i] == 0 {
                 0
+            } else if *op == Op::TsSma {
+                match (&p.nodes[args[1]].instruction, &p.nodes[args[2]].instruction) {
+                    (
+                        Instruction::Constant(crate::ParamValue::Int(n)),
+                        Instruction::Constant(crate::ParamValue::Int(m)),
+                    ) => first[i].saturating_sub(sma_warmup(*n as usize, *m as usize)),
+                    _ => 0,
+                }
             } else if op.rolling() || *op == Op::TsRegBetaIf {
                 match args.last().map(|&window| &p.nodes[window].instruction) {
                     Some(Instruction::Constant(crate::ParamValue::Int(window))) => {
@@ -515,6 +525,7 @@ pub(crate) fn evaluate_planned(
         ));
     }
     let cross = CrossSection {
+        calendar_offset: panel.calendar_offset,
         mask: universe,
         adj_factor: &panel.adj_factor,
         sector_group: &panel.sector_group,
@@ -668,7 +679,7 @@ impl<'a> Execution<'a> {
                         (
                             len,
                             width,
-                            if node.ty.shape == Shape::Panel {
+                            if node.ty.shape != Shape::Scalar {
                                 first[id]
                             } else {
                                 0
@@ -819,6 +830,7 @@ mod tests {
         };
         let universe = UniverseMask::new(1, 2, vec![true, true]).unwrap();
         let cross = CrossSection {
+            calendar_offset: 0,
             mask: &universe,
             adj_factor: &ColumnBuffer::contiguous(vec![], 2),
             sector_group: &ColumnBuffer::contiguous(vec![], 2),

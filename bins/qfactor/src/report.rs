@@ -781,6 +781,9 @@ pub fn detail(out: &mut dyn Write, d: &FactorDetail) -> io::Result<()> {
     if f.kind == qsuite_factor_store::FactorKind::Expr {
         writeln!(out, "expr_toml:\n{}", f.expr_toml)?;
     }
+    if let Some(spec) = &d.gru_spec {
+        super::gru::show(out, spec)?;
+    }
     if let Some(spec) = &d.lgbm_spec {
         super::combine::show(out, spec)?;
     }

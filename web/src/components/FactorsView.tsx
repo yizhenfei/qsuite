@@ -25,6 +25,32 @@ const columns: { label: string; numeric?: boolean; sort?: FactorSort; defaultOrd
   { label: '更新时间', sort: 'updated_at', defaultOrder: 'desc' },
 ];
 
+type Filters = FactorQuery & { sort: FactorSort; order: FactorSortOrder; offset: number };
+type Row = FactorPage['items'][number];
+
+function sortValue(row: Row, sort: FactorSort) {
+  if (sort === 'id' || sort === 'created_at' || sort === 'updated_at') return row.factor[sort];
+  return row.eval?.[sort];
+}
+
+async function researchFactors(filters: Filters, gruOffset: number, signal: AbortSignal): Promise<FactorPage> {
+  if (filters.kind) return api.factors(filters, signal);
+  const [expr, gru] = await Promise.all([
+    api.factors({ ...filters, kind: 'expr', offset: filters.offset - gruOffset }, signal),
+    api.factors({ ...filters, kind: 'gru', offset: gruOffset }, signal),
+  ]);
+  const items = [...expr.items, ...gru.items].sort((a, b) => {
+    const x = sortValue(a, filters.sort);
+    const y = sortValue(b, filters.sort);
+    if (x == null || y == null) return Number(x == null) - Number(y == null) || a.factor.id - b.factor.id;
+    if (x === y) return a.factor.id - b.factor.id;
+    return (x < y ? -1 : 1) * (filters.order === 'asc' ? 1 : -1);
+  }).slice(0, pageSize);
+  const status_counts = { ...expr.status_counts };
+  for (const key of statusFilters) status_counts[key] += gru.status_counts[key];
+  return { ...expr, items, status_counts, total: expr.total + gru.total };
+}
+
 export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, statusTab, onStatusTabChange, notify }: {
   study: StudyRecord;
   onMutated?: () => void;
@@ -34,7 +60,7 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
   onStatusTabChange: (status?: FactorStatus) => void;
   notify: Notify;
 }) {
-  const [filters, setFilters] = useState<FactorQuery & { sort: FactorSort; order: FactorSortOrder; offset: number }>({
+  const [filters, setFilters] = useState<Filters>({
     segment_seq: phaseSeq(study, 'factor_mining') ?? study.current_segment_seq,
     status: statusTab,
     sort: 'fitness',
@@ -49,8 +75,11 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
   const [selected, setSelected] = useState<number>();
   const [revision, setRevision] = useState(0);
   const [metadata, setMetadata] = useState<Pick<FactorPage, 'status_counts'>>();
+  const [gruOffsets, setGruOffsets] = useState([0]);
+  const page = filters.offset / pageSize;
+  const gruOffset = gruOffsets[page] ?? 0;
   const readFactors = useCallback((signal: AbortSignal) =>
-    api.factors({ ...filters, study_id: study.id, kind: 'expr', limit: pageSize }, signal), [filters, study.id, study.current_segment_seq]);
+    researchFactors({ ...filters, study_id: study.id, limit: pageSize }, gruOffset, signal), [filters, gruOffset, study.id, study.current_segment_seq]);
   const { data, error, loading, retry } = useQuery(readFactors, { refresh: revision + refreshKey });
 
   function changeFilters(changes: FactorQuery) {
@@ -85,11 +114,16 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
   const canEditStatus = study.status === 'active' && study.phases.some((p) =>
     p.phase_kind === 'factor_mining' && p.segment_seq === study.current_segment_seq);
   const compare = filters.segment_seq === undefined;
-  const visibleColumns: typeof columns = compare ? [columns[0], columns[1], columns[3],
+  const visibleColumns: typeof columns = compare ? [columns[0], columns[1], columns[2], columns[3],
     ...unlocked.flatMap((s) => [{ label: s.name + ' IR', numeric: true }, { label: s.name + ' 年化超额', numeric: true }]),
   ] : columns;
   const items = data?.items ?? [];
-  const page = filters.offset / pageSize;
+  function changePage(next: number) {
+    if (next > page && !filters.kind) {
+      setGruOffsets([...gruOffsets.slice(0, page + 1), gruOffset + items.filter(row => row.factor.kind === 'gru').length]);
+    }
+    setFilters(current => ({ ...current, offset: next * pageSize }));
+  }
 
   return (
     <section className="view" aria-label="因子库">
@@ -121,6 +155,10 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
           {search && <button type="button" className="icon-button" aria-label="清除搜索" title="清除搜索"
             onClick={() => { setSearch(''); changeFilters({ q: undefined }); }}>×</button>}
         </div>
+        <select aria-label="因子类型" value={filters.kind ?? ''} onChange={event =>
+          changeFilters({ kind: (event.target.value as FactorQuery['kind']) || undefined })}>
+          <option value="">全部类型</option><option value="expr">公式 EXPR</option><option value="gru">神经 GRU</option>
+        </select>
         <select aria-label="样本段" value={filters.segment_seq ?? 'compare'}
           onChange={(event) => changeFilters({ segment_seq: event.target.value === 'compare' ? undefined : Number(event.target.value) })}>
           {unlocked.map((s) => <option key={s.seq} value={s.seq}>{s.name}</option>)}
@@ -128,7 +166,7 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
         </select>
         <select aria-label="来源" value={filters.source ?? ''} onChange={(event) =>
           changeFilters({ source: (event.target.value as FactorQuery['source']) || undefined })}>
-          <option value="">全部来源</option><option value="llm">LLM 挖掘</option><option value="manual">人工</option>
+          <option value="">全部来源</option><option value="llm">LLM 挖掘</option><option value="gru">GRU 挖掘</option><option value="manual">人工</option>
         </select>
       </div>
 
@@ -167,7 +205,7 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
                     onClick={(event) => { event.stopPropagation(); setSelected(factor.id); }}>{factorName(factor.name)}</button>
                   {factor.description && <div className="muted truncate" title={factor.description}>{factor.description}</div>}
                 </td>
-                {!compare && <td><FactorKindPill kind={factor.kind} /></td>}
+                <td><FactorKindPill kind={factor.kind} /></td>
                 <td><FactorState status={factor.status} /></td>
                 {compare ? unlocked.flatMap((s) => {
                   const result = segment_evals?.find((entry) => entry.segment_seq === s.seq)?.eval;
@@ -185,7 +223,7 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
                   <td className={`numeric mono ${returnTone(evaluation?.ann_excess_return)}`}>{percent(evaluation?.ann_excess_return)}</td>
                   <td className={`numeric mono ${evaluation?.max_drawdown != null ? 'red' : 'muted'}`}>{percent(evaluation?.max_drawdown)}</td>
                   <td className="numeric mono">{percent(evaluation?.two_sided_turnover)}</td>
-                  {factor.source_model
+                  {factor.source === 'llm' && factor.source_model
                     ? <td className="mono muted nowrap" title={`LLM 挖掘 · ${factor.source_model}`}>{factor.source_model}</td>
                     : <td className="muted nowrap">{factorSources[factor.source]}</td>}
                   <td className="mono muted nowrap"><time dateTime={factor.updated_at} title={factor.updated_at}>
@@ -202,7 +240,7 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
           {items.length ? `${filters.offset + 1}–${filters.offset + items.length} / ` : ''}共 {data.total} 项
         </span>
         <Pagination page={page} hasNext={filters.offset + pageSize < data.total}
-          onChange={(next) => setFilters((current) => ({ ...current, offset: next * pageSize }))} />
+          onChange={changePage} />
       </div>}
       {selected !== undefined && <FactorDrawer studyId={study.id} canEditStatus={canEditStatus} id={selected} notify={notify} onNavigate={setSelected}
         onClose={() => setSelected(undefined)} onUpdated={() => { setRevision((value) => value + 1); onMutated?.(); }} />}

@@ -136,6 +136,32 @@ fn resolve_source(
     let start = config.start_date;
     let end = config.end_date;
     let rows = match detail.factor.kind {
+        FactorKind::Gru => {
+            let spec = detail
+                .gru_spec
+                .as_ref()
+                .ok_or("missing GRU specification")?;
+            let bytes = qsuite_storage::blobs::read_blob(blobs_dir, &spec.model_blob_sha256)?;
+            let models = qsuite_gru::decode_gru_models_blob(&bytes)?;
+            let inputs = spec
+                .extra_factors
+                .iter()
+                .map(|f| FactorSpec::parse_toml(&f.expr_toml))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut eval = qsuite_eval::EvalConfig::new(start);
+            eval.end = Some(end);
+            eval.universe = spec.train_universe.parse()?;
+            eval.benchmark = Some(spec.train_benchmark.parse()?);
+            eval.min_list_days = spec.train_min_list_days;
+            qsuite_gru::predict_gru_signals_for_backtest(
+                market,
+                &eval,
+                &inputs,
+                &spec.gru_config,
+                &models,
+                &std::sync::atomic::AtomicBool::new(false),
+            )?
+        }
         FactorKind::Lgbm => {
             let spec = detail
                 .lgbm_spec

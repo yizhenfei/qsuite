@@ -111,9 +111,16 @@ pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>
     {
         return Ok(BTreeSet::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT model_blob_sha256 FROM factor_lgbm_specs WHERE model_blob_sha256 != ''",
-    )?;
+    let sql = if conn
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='factor_gru_specs'")?
+        .exists([])?
+    {
+        "SELECT model_blob_sha256 FROM factor_lgbm_specs WHERE model_blob_sha256 != ''
+         UNION SELECT model_blob_sha256 FROM factor_gru_specs WHERE model_blob_sha256 != ''"
+    } else {
+        "SELECT DISTINCT model_blob_sha256 FROM factor_lgbm_specs WHERE model_blob_sha256 != ''"
+    };
+    let mut stmt = conn.prepare(sql)?;
     Ok(stmt
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)

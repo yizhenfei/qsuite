@@ -23,7 +23,7 @@ macro_rules! controlled_enum {
         }
     };
 }
-controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm");
+controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm", Gru => "gru");
 use qsuite_core::TradeDate;
 use std::collections::BTreeMap;
 pub const CURATION_VERSION: i32 = 1;
@@ -249,7 +249,7 @@ impl Default for StudySeedOptions {
     }
 }
 controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
-controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm");
+controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm", Gru => "gru");
 controlled_enum!(
     FactorSortField,
     "snake_case",
@@ -472,6 +472,8 @@ pub struct FactorDetail {
     pub segment_evals: Vec<FactorSegmentEval>,
     pub evals: Vec<FactorEvalSummary>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
+    #[serde(default)]
+    pub gru_spec: Option<FactorGruSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,6 +494,8 @@ pub struct FactorFullDetail {
     pub segment_evals: Vec<FactorSegmentEval>,
     pub evals: Vec<FactorEvalWithDetail>,
     pub lgbm_spec: Option<LgbmFactorSpec>,
+    #[serde(default)]
+    pub gru_spec: Option<FactorGruSpec>,
 }
 
 fn default_benchmark() -> String {
@@ -961,4 +965,98 @@ pub struct CreateStudyFactorSetInput {
 pub struct UpdateStudyFactorSetInput {
     pub name: Option<String>,
     pub description: Option<String>,
+}
+
+use qsuite_factor_types::{
+    eval::{FactorEvalReport, FactorFingerprint},
+    gru::{GruFoldSummary, GruTrainConfig},
+};
+macro_rules! mining_record {
+    ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $name { pub $label: $enum, $(pub $field: $ty),+ }
+        impl $name {
+            pub(crate) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+                let index = row.as_ref().column_index(stringify!($label))?;
+                let label = row.get::<_, String>(index)?.parse().map_err(|error: FactorStoreError|
+                    rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(error)))?;
+                Ok(Self { $label: label, $($field: row.get(stringify!($field))?),+ })
+            }
+        }
+    };
+}
+controlled_enum!(GruMiningRunStatus,"lowercase",Queued=>"queued",Running=>"running",Completed=>"completed",Stopped=>"stopped",Cancelled=>"cancelled",Failed=>"failed");
+pub type GruExtraFactorSnapshot = LgbmInputFactorSnapshot;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorGruSpec {
+    pub train_universe: String,
+    pub train_benchmark: String,
+    pub train_min_list_days: i32,
+    pub train_start_date: String,
+    pub train_end_date: String,
+    pub gru_config: GruTrainConfig,
+    pub extra_factors: Vec<GruExtraFactorSnapshot>,
+    pub model_blob_sha256: String,
+    pub factor_set_id: Option<i64>,
+    pub folds: Vec<GruFoldSummary>,
+    pub oos_predicted_cells: usize,
+}
+
+pub struct CreateGruFactorInput<'a> {
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub status: FactorStatus,
+    pub source: FactorSource,
+    pub study_id: Option<i64>,
+    pub segment_seq: Option<i32>,
+    pub model_blob_sha256: &'a str,
+    pub factor_set_id: Option<i64>,
+    pub gru_config: &'a GruTrainConfig,
+    pub extra_factors: &'a [GruExtraFactorSnapshot],
+    pub folds: &'a [GruFoldSummary],
+    pub oos_predicted_cells: usize,
+    pub report: &'a FactorEvalReport,
+    pub fingerprint: Option<&'a FactorFingerprint>,
+}
+
+controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFailed => "train_failed", Gate1Failed => "gate1_failed", Gate2Dup => "gate2_dup", Accepted => "accepted");
+
+mining_record! {
+    GruMiningRunRecord, status: GruMiningRunStatus,
+    id: i64, study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
+    error_message: Option<String>, finished_at: Option<String>, config_hash: String,
+    config_toml: String, trials_completed: usize,
+    total_accepted: usize, started_at: String, updated_at: String,
+}
+mining_record! {
+    GruMiningAttemptRecord, outcome: GruMiningOutcome,
+    id: i64, run_id: i64, trial_index: usize, factor_id: Option<i64>, spec_hash: String,
+    candidate_json: String, diagnostic_json: String, elapsed_ms: u64, created_at: String,
+}
+
+pub struct CreateGruMiningRunInput<'a> {
+    pub study_id: Option<i64>,
+    pub segment_seq: Option<i32>,
+    pub trials_total: usize,
+    pub config_hash: &'a str,
+    pub config_toml: &'a str,
+}
+
+pub struct UpdateGruMiningRunInput {
+    pub run_id: i64,
+    pub status: GruMiningRunStatus,
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CreateGruMiningAttemptInput<'a> {
+    pub run_id: i64,
+    pub trial_index: usize,
+    pub factor_id: Option<i64>,
+    pub spec_hash: &'a str,
+    pub candidate_json: &'a str,
+    pub outcome: GruMiningOutcome,
+    pub diagnostic_json: &'a str,
+    pub elapsed_ms: u64,
 }

@@ -5,20 +5,6 @@ use std::{cmp::Reverse, collections::VecDeque, fmt, str::FromStr};
 controlled_enum!(MiningRunStatus, "lowercase", Running => "running", Completed => "completed", Stopped => "stopped", Failed => "failed");
 controlled_enum!(MiningOutcome, "snake_case", ParseError => "parse_error", TypeError => "type_error", ComplexityExceeded => "complexity_exceeded", HashDup => "hash_dup", QualityFailed => "quality_failed", TooCorrelated => "too_correlated", Accepted => "accepted");
 controlled_enum!(MiningMessageRole, "lowercase", System => "system", User => "user", Assistant => "assistant");
-macro_rules! mining_record {
-    ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty),+ $(,)?) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        pub struct $name { pub $label: $enum, $(pub $field: $ty),+ }
-        impl $name {
-            fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-                let index = row.as_ref().column_index(stringify!($label))?;
-                let label = row.get::<_, String>(index)?.parse().map_err(|error: FactorStoreError|
-                    rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(error)))?;
-                Ok(Self { $label: label, $($field: row.get(stringify!($field))?),+ })
-            }
-        }
-    };
-}
 mining_record! {
     MiningRunRecord, status: MiningRunStatus,
     id: i64, study_id:i64, model: String, endpoint: String, config_hash: String, config_toml: String,

@@ -2,6 +2,7 @@ mod capabilities;
 mod combine;
 mod curate;
 mod dedup;
+mod gru;
 mod report;
 mod study;
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
@@ -63,18 +64,19 @@ enum Command {
         source: FactorSource,
     },
     Eval(EvalArgs),
+    Gru(gru::GruArgs),
     Combine(combine::CombineArgs),
     Dedup(dedup::DedupArgs),
     List {
         #[arg(long)]
         segment: Option<i32>,
-        #[arg(long, value_name = "expr|lgbm")]
+        #[arg(long, value_name = "expr|lgbm|gru")]
         kind: Option<FactorKind>,
         #[arg(long)]
         status: Option<FactorStatus>,
         #[arg(long)]
         universe: Option<String>,
-        #[arg(long, value_name = "manual|llm")]
+        #[arg(long, value_name = "manual|llm|gru")]
         source: Option<FactorSource>,
         #[arg(
             long,
@@ -389,7 +391,16 @@ fn execute(
     let (layout, settings, lightgbm, worker) =
         config::resolve_with_settings_lightgbm_and_worker(cli.config)
             .map_err(|e| Failure(1, e.to_string()))?;
-    let factors = FactorStore::open_cli_lazy(layout.db_path(), &SqliteConfig::from(&settings));
+    let sqlite = SqliteConfig::from(&settings);
+    let factors = FactorStore::open_cli_lazy(layout.db_path(), &sqlite);
+    let inference = dedup::Inference {
+        layout: &layout,
+        library_path: lightgbm.library_path.as_deref(),
+        workers: worker
+            .compute_threads
+            .unwrap_or_else(qsuite_eval::default_compute_threads)
+            .max(1),
+    };
     let market = || DataStore::new(layout.market_dir());
     let read = |path: Option<&str>, input: &mut dyn Read| read_factor_toml(path, input, tty);
     let target_study = cli.study.as_deref();
@@ -450,9 +461,18 @@ fn execute(
             )?;
             report::record(out, &factor)?;
         }
+        Command::Gru(args) => gru::execute(
+            args,
+            target_study,
+            &sqlite,
+            inference,
+            &mut DataEngine::new(market()),
+            out,
+            err,
+        )?,
         Command::Dedup(args) => dedup::run(
             args,
-            worker,
+            inference,
             (&factors, &factors.resolve_study(target_study)?),
             &mut DataEngine::new(market()),
             stdin,
@@ -487,6 +507,16 @@ fn execute(
             let config = &evaluation.config;
             let study_id = evaluation.study_id;
             if a.all || a.status.is_some() || a.targets.len() > 1 {
+                if !a.no_save
+                    && let Some(s) = &study
+                    && s.status != qsuite_factor_store::StudyStatus::Active
+                {
+                    return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                        "study {} is {} and read-only; pass --no-save for offline evaluation",
+                        s.name, s.status
+                    ))
+                    .into());
+                }
                 return evaluate_batch(
                     &factors,
                     &mut engine,
@@ -496,6 +526,17 @@ fn execute(
                     &evaluation,
                     out,
                 );
+            }
+            if !a.no_save
+                && a.targets.first().is_some_and(|t| t != "-")
+                && let Some(s) = &study
+                && s.status != qsuite_factor_store::StudyStatus::Active
+            {
+                return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                    "study {} is {} and read-only; pass --no-save for offline evaluation",
+                    s.name, s.status
+                ))
+                .into());
             }
             let registered = a
                 .targets
@@ -518,6 +559,11 @@ fn execute(
                     let (r, eval) = evaluate_factor_report_with_timing(&mut engine, &spec, config)?;
                     let effective = effective_spec(&spec, config)?;
                     (r, eval, Some(effective))
+                }
+                EvalInput::Gru(spec) => {
+                    let factor = registered.as_ref().expect("registered GRU factor");
+                    let (r, timing) = gru::evaluate(&layout, &mut engine, config, factor, &spec)?;
+                    (r, timing, None)
                 }
                 EvalInput::Lgbm(spec) => {
                     let stage = Instant::now();
@@ -607,10 +653,14 @@ fn execute(
         }
         Command::Show { target, json } => {
             let detail = factors.get_factor_detail_in_study(explicit_id()?, &target)?;
-            if json {
-                report::json(out, &detail)?;
-            } else {
+            if !json {
                 report::detail(out, &detail)?;
+            } else if let Some(spec) = &detail.gru_spec {
+                let mut value = serde_json::to_value(&detail).map_err(io::Error::other)?;
+                value["gru_spec"]["model_count"] = gru::model_count(spec).into();
+                report::json(out, &value)?;
+            } else {
+                report::json(out, &detail)?;
             }
         }
         Command::Status {
@@ -699,6 +749,7 @@ fn evaluate_batch(
                 fields = fields.union(&FieldSet::from_checked(&checked));
                 checked.warmup_days
             }
+            EvalInput::Gru(spec) => gru::warmup_days(spec),
             EvalInput::Lgbm(spec) => {
                 fields = fields.union(&combine::fields(spec)?);
                 combine::warmup_days(spec)
@@ -708,6 +759,7 @@ fn evaluate_batch(
         inputs.push(input);
     }
     let load_spec_us = report::elapsed_us(started);
+    let mut gru_engine = DataEngine::from(market.shared().new_session());
     let (context, context_load) =
         EvalContext::load_with_timing(market, config, max_warmup_days, fields)?;
     let mut results = Vec::with_capacity(factors.len());
@@ -715,6 +767,17 @@ fn evaluate_batch(
     for (factor, input) in factors.into_iter().zip(inputs) {
         let (evaluation, run) = match input {
             EvalInput::Expr(spec) => context.evaluate_with_timing(&spec, config)?,
+            EvalInput::Gru(spec) => {
+                let (report, timing) =
+                    gru::evaluate(layout, &mut gru_engine, config, &factor, &spec)?;
+                (
+                    report,
+                    FactorEvalRunTiming {
+                        total_us: timing.total_us,
+                        ..Default::default()
+                    },
+                )
+            }
             EvalInput::Lgbm(spec) => {
                 let stage = Instant::now();
                 let evaluation =
@@ -765,6 +828,7 @@ fn evaluate_batch(
 enum EvalInput {
     Expr(FactorSpec),
     Lgbm(Box<LgbmFactorSpec>),
+    Gru(Box<FactorGruSpec>),
 }
 
 impl EvalInput {
@@ -776,6 +840,22 @@ impl EvalInput {
     ) -> Result<Self, Failure> {
         match factor.kind {
             FactorKind::Expr => Ok(Self::Expr(FactorSpec::parse_toml(&factor.expr_toml)?)),
+            FactorKind::Gru => {
+                if !config.param_overrides.is_empty() {
+                    return Err(Failure(
+                        1,
+                        format!("--param is unavailable for GRU factor #{}", factor.id),
+                    ));
+                }
+                let detail = store.get_factor_detail_in_study(study_id, &factor.id.to_string())?;
+                let spec = detail.gru_spec.ok_or_else(|| {
+                    Failure(
+                        3,
+                        format!("missing GRU specification for factor #{}", factor.id),
+                    )
+                })?;
+                Ok(Self::Gru(Box::new(spec)))
+            }
             FactorKind::Lgbm => {
                 if !config.param_overrides.is_empty() {
                     return Err(Failure(

@@ -191,7 +191,6 @@ fn seeds(len: usize) -> ComputeRequest {
     ComputeRequest::EvalSeeds(EvalSeedBatch {
         eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
         warmup_days: 0,
-        shared_exprs: vec![],
         fp: Default::default(),
         items: (0..len)
             .map(|i| EvalSeedItem {
@@ -205,6 +204,8 @@ fn seeds(len: usize) -> ComputeRequest {
 }
 fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
     ComputeBatch {
+        streaming: false,
+        buffered_result_bytes: 0,
         task_id: WorkloadId::SeedRun(task),
         run_epoch: 1,
         batch_id: id,
@@ -362,31 +363,6 @@ fn task_backend(c: &Arc<WorkerCluster>) -> (i64, ClusterComputeBackend) {
             Arc::default(),
         ),
     )
-}
-
-#[test]
-fn cluster_threads_follow_effective_capacity_and_cold_start() {
-    let (_dir, c) = cluster();
-    let backend = backend(&c);
-    c.worker.lock().unwrap().compute_threads = Some(6);
-    assert_eq!(backend.parallel_threads(), 6);
-    let _local = attach(&c, 1);
-    let _remote = attach(&c, 2);
-    c.nodes
-        .lock()
-        .unwrap()
-        .get_mut(&2)
-        .unwrap()
-        .telemetry
-        .effective_threads = 1;
-    assert_eq!(backend.parallel_threads(), 3);
-    c.set_limit(0);
-    assert_eq!(backend.parallel_threads(), 1);
-    c.nodes.lock().unwrap().get_mut(&2).unwrap().state = WorkerState::Draining;
-    c.cloud_enabled.store(true, Ordering::Release);
-    assert_eq!(backend.parallel_threads(), 16);
-    c.cloud_enabled.store(false, Ordering::Release);
-    assert_eq!(backend.parallel_threads(), 1);
 }
 
 #[test]
@@ -902,4 +878,167 @@ fn caps_grouping_and_response_identity() {
     let probe = Input::new(req, None).unwrap();
     assert_eq!(probe.end(0, 1).unwrap(), 3);
     assert_eq!(probe.end(3, 1).unwrap(), 5);
+}
+
+#[test]
+fn scale_down_and_dispatch_use_different_horizons() {
+    for (units, retained, dispatch) in [(8000, 1, 4), (12000, 2, 4), (200, 1, 1)] {
+        let (dir, c) = cluster();
+        c.set_limit(0);
+        let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
+        let mut receivers = vec![];
+        for id in 2..=5 {
+            let (n, rx) = node(id, 16);
+            c.nodes.lock().unwrap().insert(id, n);
+            receivers.push(rx);
+        }
+        let input = Arc::new(Input::new(seeds(units), None).unwrap());
+        c.scheduler
+            .lock()
+            .unwrap()
+            .submit(batch(1, 1, input), TaskPriority::Normal);
+        assert_eq!(c.demand_snapshot().unassigned, units as f64 / 2.);
+        let snapshot = crate::autoscaler::plan_four_workers(&cfg, &c);
+        assert_eq!(snapshot.decision.scale_down_candidates.len(), 4 - retained);
+        assert_eq!(snapshot.desired_instances, retained);
+        let surplus = c.scheduler.lock().unwrap().surplus.clone();
+        assert_eq!(surplus.len(), 4 - dispatch);
+        let mut workers = HashSet::new();
+        while let Some((a, _)) = c.allocate(1, None).unwrap() {
+            assert!(!surplus.contains(&a.worker));
+            workers.insert(a.worker);
+        }
+        assert_eq!(workers.len(), dispatch);
+    }
+}
+#[test]
+fn stream_watermark_allows_gap_retries() {
+    let mut scheduler = ComputeScheduler::default();
+    let (n, _rx) = node(1, 2);
+    let mut nodes = BTreeMap::from([(1, n)]);
+    let mut b = batch(1, 1, Arc::new(Input::new(seeds(20), None).unwrap()));
+    b.cursor = 2;
+    b.streaming = true;
+    b.buffered_result_bytes = STREAM_BUFFER_WATERMARK;
+    scheduler.submit(b, TaskPriority::Normal);
+    let now = Instant::now();
+    assert!(scheduler.next(&mut nodes, true, now).unwrap().is_none());
+    scheduler.batches.get_mut(&1).unwrap().retries.push(Chunk {
+        chunk_id: 0,
+        range: 0..2,
+        estimate: 1.,
+        failures: 1,
+        retry_at: now,
+        min_memory: 0,
+        avoid: None,
+    });
+    assert_eq!(
+        scheduler
+            .next(&mut nodes, true, now)
+            .unwrap()
+            .unwrap()
+            .retry,
+        Some(0)
+    );
+}
+#[tokio::test]
+async fn seed_stream_recycles_bytes_and_cancels_outstanding_work() {
+    let (_dir, c) = cluster();
+    let mut one = attach(&c, 1);
+    let mut two = attach(&c, 2);
+    let mut backend = backend(&c);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let run = tokio::task::spawn_blocking({
+        let stop = stop.clone();
+        let c = c.clone();
+        move || {
+            backend.execute_request_stream(seeds(200), Some(2), &stop, &mut |_, range, _| {
+                let s = c.scheduler.lock().unwrap();
+                let b = s.batches.values().next().unwrap();
+                assert!(b.streaming);
+                assert!(b.buffered_result_bytes > 0);
+                assert_eq!(b.bytes, b.input.bytes + b.buffered_result_bytes);
+                tx.send((range, b.batch_id)).unwrap();
+                Ok(())
+            })
+        }
+    });
+    let (first, a) = request(&mut one).await;
+    let (second, b) = request(&mut two).await;
+    assert_eq!(a, [0, 1]);
+    assert_eq!(b, [2, 3]);
+    reply(&c, 2, second, &b, None);
+    let (third, items) = request(&mut two).await;
+    assert!(items[0] > 3);
+    assert!(rx.try_recv().is_err());
+    reply(&c, 1, first, &a, None);
+    let (range, id) = timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(range, 0..2);
+    assert_eq!(rx.recv().await.unwrap(), (2..4, id));
+    let mut updates = c.updates();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let s = c.scheduler.lock().unwrap();
+                let batch = &s.batches[&id];
+                if batch.bytes == batch.input.bytes {
+                    assert_eq!(batch.buffered_result_bytes, 0);
+                    assert_eq!(s.costs["EvalSeeds"].sample_count, 2);
+                    break;
+                }
+            }
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(c.nodes.lock().unwrap()[&2].pending.contains_key(&third));
+    stop.store(true, Ordering::Release);
+    assert!(matches!(
+        timeout(Duration::from_secs(3), run).await.unwrap().unwrap(),
+        Err(ProtoError::Cancelled)
+    ));
+    assert!(c.scheduler.lock().unwrap().batches.is_empty());
+}
+
+#[test]
+fn gru_idle_device_order_and_explicit_routing() {
+    use qsuite_factor_types::gru::{DevicePreference as D, GruBackendCapability as B};
+    for (device, gpu, expected) in [
+        (D::Auto, B::Cuda, 3),
+        (D::Auto, B::Cpu, 2),
+        (D::Metal, B::Cuda, 2),
+        (D::Cuda, B::Cuda, 3),
+    ] {
+        let mut s = ComputeScheduler::default();
+        let (cpu, _cpu) = node(1, 64);
+        let (mut metal, _metal) = node(2, 8);
+        let (mut cuda, _cuda) = node(3, 1);
+        metal.hello.capabilities.gru_backend = B::Metal;
+        cuda.hello.capabilities.gru_backend = gpu;
+        let mut nodes = BTreeMap::from([(1, cpu), (2, metal), (3, cuda)]);
+        nodes.get_mut(&1).unwrap().hello.capabilities.gru_backend = B::Cpu;
+        let request = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+            gru_config: Default::default(),
+            extra_factors: vec![],
+            device_preference: device,
+            fingerprint: None,
+        });
+        s.submit(
+            batch(1, 1, Arc::new(Input::new(request, None).unwrap())),
+            TaskPriority::Normal,
+        );
+        assert_eq!(
+            s.next(&mut nodes, true, Instant::now())
+                .unwrap()
+                .unwrap()
+                .worker,
+            expected
+        );
+    }
 }

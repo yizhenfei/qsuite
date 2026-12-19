@@ -236,13 +236,18 @@ pub(super) fn execute(
                     format!("factor #{} is not evaluated or accepted", factor.id),
                 ));
             }
-            if factor.kind == FactorKind::Lgbm {
+            if factor.kind != FactorKind::Expr {
                 return Err(Failure(
                     1,
                     format!(
-                        "factor #{} ({}) is LightGBM. combine accepts only expression factors",
+                        "factor #{} ({}) is {}. combine accepts only expression factors",
                         factor.id,
-                        factor.name.as_deref().unwrap_or("-")
+                        factor.name.as_deref().unwrap_or("-"),
+                        if factor.kind == FactorKind::Gru {
+                            "GRU"
+                        } else {
+                            "LightGBM"
+                        }
                     ),
                 ));
             }

@@ -24,24 +24,28 @@ fn now() -> String {
 const NAMESPACE: &str = "backtest";
 pub const BACKTEST_MIGRATIONS: &[Migration] = &[
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 1,
         name: "init_backtests",
         sql: include_str!("schema_v2.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 2,
         name: "backtest_study_binding",
         sql: include_str!("backtest_study_binding.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 3,
         name: "strategy_workbench",
         sql: include_str!("schema_v3.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 4,
         name: "strategy_source_builds",
@@ -143,6 +147,23 @@ impl BacktestStore {
         result: impl Into<BacktestRunInput>,
     ) -> Result<BacktestRunSummary> {
         let result = result.into();
+        if let Some(sid) = study_id
+            && tx
+                .prepare_cached(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='studies'",
+                )?
+                .exists([])?
+            && let Some(status) = tx
+                .query_row("SELECT status FROM studies WHERE id=?1", [sid], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            && status != "active"
+        {
+            return Err(BacktestStoreError::Conflict(
+                "课题已结束或已作废，不可新增归档回测".into(),
+            ));
+        }
         let config_json = serde_json::to_string(&result.config_json)?;
         let params_json = serde_json::to_string(&result.params)?;
         let metrics_json = serde_json::to_string(&result.metrics)?;

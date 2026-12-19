@@ -1,12 +1,17 @@
 use super::*;
 
-#[test]
-fn v9_to_v10_migration_preserves_study_factors_and_segment_evals_and_supports_seeded_origin() {
+fn populated_v8() -> (Fixture, Connection) {
     let f = Fixture::empty();
-    let mut db = legacy_db(&f, 8);
+    let db = legacy_db(&f, 8);
     db.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,status,status_note,source,created_at,updated_at,canonical_hash) VALUES(7,'expr','formula','h','accepted','keep','llm','old','new','h');
  INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
  VALUES(11,7,'hash','d','s','e',1,'all-stock','000905.SH',30,'market','vwap',0,0,1,1,'{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}','d');").unwrap();
+    (f, db)
+}
+
+#[test]
+fn v9_to_v10_migration_preserves_study_factors_and_segment_evals_and_supports_seeded_origin() {
+    let (_f, mut db) = populated_v8();
     qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..9]).unwrap();
     let verify = |db: &Connection| {
         assert!(db.prepare("SELECT 1 FROM study_factors WHERE study_id=1 AND factor_id=7 AND status='accepted' AND status_note='keep' AND origin='mined' AND added_at='old' AND updated_at='new'").unwrap().exists([]).unwrap());
@@ -3064,8 +3069,11 @@ fn factor_set_metrics_clustering_and_operations() {
     let db = Connection::open(s.path()).unwrap();
     db.execute_batch(r#"UPDATE factor_curations SET rank_autocorr_1d=0.6;
  UPDATE factor_evals SET two_sided_turnover=0.25,detail_json='{"yearly_breakdown":[{"trading_days":3,"ann_excess_return":1},{"trading_days":2,"ann_excess_return":-1},{"trading_days":0,"ann_excess_return":0}]}';"#).unwrap();
-    let fp = fingerprint("main");
-    s.upsert_fingerprints(&[(a, &fp), (b, &fp), (c, &fingerprint("other"))])
+    let mut fp = fingerprint("main");
+    fp.neutralize = NeutralizeMode::Sector;
+    let mut other_fp = fingerprint("other");
+    other_fp.neutralize = NeutralizeMode::Sector;
+    s.upsert_fingerprints(&[(a, &fp), (b, &fp), (c, &other_fp)])
         .unwrap();
     let spec = FactorSetFilterSpec {
         min_ir: Some(1.),
@@ -3538,6 +3546,151 @@ fn v13_models_migrate_losslessly_and_failures_roll_back() {
 }
 
 #[test]
+fn populated_v14_preserves_studies_models_and_factor_sequence() {
+    let (_fixture, mut db) = populated_v8();
+    qsuite_storage::sqlite::migrate(&mut db, "factor", &FACTOR_MIGRATIONS[..14]).unwrap();
+    db.execute_batch("ALTER TABLE factor_lgbm_specs DROP COLUMN model_artifacts_json;
+UPDATE factors SET source_model='model' WHERE id=7;
+INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES(9,'lgbm','','combo','manual','old','new');
+INSERT INTO factor_parents VALUES(9,7);
+INSERT INTO factor_fingerprints VALUES(4,7,'fp','d','s','e','u','sector',1,1,1,X'02','created');
+INSERT INTO study_factor_sets(id,study_id,name,source_kind,created_at,updated_at) VALUES(5,1,'inputs','manual','old','new');
+INSERT INTO study_factor_set_items(set_id,factor_id) VALUES(5,7);
+INSERT INTO factor_lgbm_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,folds_json,feature_importance_json,oos_predicted_cells,factor_set_id,model_blob_sha256)
+VALUES(9,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','[]','[]',123,5,'lgbm-blob');
+UPDATE sqlite_sequence SET seq=99 WHERE name='factors';").unwrap();
+    assert_eq!(factor_version(&db), 14);
+    assert_eq!(
+        active_blob_hashes_in(&db).unwrap(),
+        ["lgbm-blob".to_string()].into()
+    );
+    migrate_factor_schema(&mut db).unwrap();
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
+    assert_fk(&db);
+    assert!(db.prepare("SELECT 1 FROM factors f JOIN study_factors sf ON sf.factor_id=f.id JOIN studies s ON s.id=sf.study_id
+JOIN factor_evals e ON e.factor_id=f.id JOIN factor_fingerprints fp ON fp.factor_id=f.id
+JOIN study_factor_set_items i ON i.factor_id=f.id JOIN study_factor_sets fs ON fs.id=i.set_id
+JOIN factor_parents p ON p.parent_id=f.id JOIN factor_lgbm_specs l ON l.factor_id=p.child_id AND l.factor_set_id=fs.id
+JOIN factors m ON m.id=l.factor_id
+WHERE f.kind='expr' AND f.source_model='model' AND f.canonical_hash='h' AND sf.status='accepted' AND sf.status_note='keep' AND e.id=11 AND fp.id=4 AND m.kind='lgbm' AND l.model_blob_sha256='lgbm-blob'").unwrap().exists([]).unwrap());
+    db.execute_batch("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru','','gru-hash','gru','old','new');").unwrap();
+    assert_eq!(db.last_insert_rowid(), 100);
+    db.execute_batch("INSERT INTO factor_gru_specs VALUES(100,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','gru-blob','[]',123,5)").unwrap();
+    assert_eq!(
+        active_model_blob_hashes_in(&db).unwrap(),
+        ["gru-blob".to_string(), "lgbm-blob".to_string()].into()
+    );
+    assert_fk(&db);
+}
+
+#[test]
+fn gru_mining_archives_atomically_in_shared_pool() {
+    use qsuite_storage::sqlite::SqlitePool;
+    let f = Fixture::new();
+    let pool = SqlitePool::open_with_init(
+        f.store.path(),
+        &Default::default(),
+        2,
+        migrate_factor_schema,
+    )
+    .unwrap();
+    let store = FactorStore::from_pool(pool.clone());
+    let study = store.resolve_study(None).unwrap();
+    let parent = create_accepted(&store, "parent", "open");
+    let mut eval = report(&parent, "stocks");
+    eval.expr_hash = "gru-hash".into();
+    let run = store
+        .create_gru_mining_run(CreateGruMiningRunInput {
+            study_id: Some(study.id),
+            segment_seq: None,
+            trials_total: 1,
+            config_hash: "config",
+            config_toml: "",
+        })
+        .unwrap();
+    let update = |status| {
+        store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: run.id,
+                status,
+                error_message: None,
+            })
+            .unwrap()
+    };
+    update(GruMiningRunStatus::Running);
+    let sha = "a".repeat(64);
+    let save = |trial_index| {
+        pool.write_tx(|tx| -> Result<_, FactorStoreError> {
+            let (factor, _) = FactorStore::create_gru_factor_in(
+                tx,
+                &store.blobs_dir(),
+                CreateGruFactorInput {
+                    name: Some("net"),
+                    description: None,
+                    status: FactorStatus::Accepted,
+                    source: FactorSource::Gru,
+                    study_id: run.study_id,
+                    segment_seq: run.segment_seq,
+                    model_blob_sha256: &sha,
+                    factor_set_id: None,
+                    gru_config: &Default::default(),
+                    extra_factors: &[GruExtraFactorSnapshot {
+                        id: Some(parent.id),
+                        name: "parent".into(),
+                        expr_hash: parent.expr_hash.clone(),
+                        expr_toml: parent.expr_toml.clone(),
+                        warmup_days: 0,
+                    }],
+                    folds: &[],
+                    oos_predicted_cells: 3,
+                    report: &eval,
+                    fingerprint: Some(&fingerprint("gru-fp")),
+                },
+            )?;
+            FactorStore::record_gru_mining_attempt_in(
+                tx,
+                CreateGruMiningAttemptInput {
+                    run_id: run.id,
+                    trial_index,
+                    factor_id: Some(factor.id),
+                    spec_hash: &eval.expr_hash,
+                    candidate_json: "{}",
+                    outcome: GruMiningOutcome::Accepted,
+                    diagnostic_json: "{}",
+                    elapsed_ms: 42,
+                },
+            )
+        })
+    };
+    assert!(save(1).is_err());
+    assert!(store.get_factor_detail("net").is_err());
+    let attempt = save(0).unwrap();
+    let detail = store.get_factor_detail("net").unwrap();
+    assert_eq!(detail.factor.kind, FactorKind::Gru);
+    assert_eq!(detail.factor.status, FactorStatus::Accepted);
+    assert_eq!(detail.parents.len(), 1);
+    assert_eq!(detail.evals.len(), 1);
+    assert_eq!(detail.gru_spec.unwrap().model_blob_sha256, sha);
+    assert_eq!(store.list_gru_mining_attempts(run.id).unwrap(), [attempt]);
+    let done = update(GruMiningRunStatus::Completed);
+    assert_eq!(store.get_gru_mining_run(run.id).unwrap(), done);
+    assert_eq!((done.total_accepted, done.trials_completed), (1, 1));
+    assert!(done.finished_at.is_some());
+    let mut rows = store
+        .load_raw_fingerprint_rows("gru-fp", &[detail.factor.id])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_fingerprint_eq(
+        &rows.pop().unwrap().decode().unwrap().1,
+        &fingerprint("gru-fp"),
+    );
+    let mut hashes = store.active_fingerprint_blob_hashes().unwrap();
+    assert_eq!(hashes.len(), 1);
+    hashes.insert(sha);
+    assert_eq!(store.active_blob_hashes().unwrap(), hashes);
+}
+
+#[test]
 fn large_pool_scalar_preview_and_cancel() {
     use rusqlite::params;
     use std::sync::atomic::AtomicBool;
@@ -3613,8 +3766,10 @@ fn large_pool_scalar_preview_and_cancel() {
         tx.commit().unwrap();
     }
 
-    let fp_a = fingerprint("cluster_cfg");
+    let mut fp_a = fingerprint("cluster_cfg");
+    fp_a.neutralize = NeutralizeMode::Sector;
     let mut fp_b = fingerprint("cluster_cfg");
+    fp_b.neutralize = NeutralizeMode::Sector;
     fp_b.data = vec![127, -128, 0, 127, -128, 0];
     let top_a = total as i64;
     let top_b = (total - 1) as i64;
@@ -3786,7 +3941,7 @@ fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
     let before = size();
     migrate_factor_namespace(&mut db).unwrap();
     assert!(size() < before / 2);
-    assert_eq!(factor_version(&db), 16);
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
     assert!(
         db.prepare("SELECT fingerprint_blob FROM factor_fingerprints")
             .is_err()
@@ -3937,4 +4092,208 @@ fn queued_factor_set_blocks_consumers_and_late_commits() {
         !s.complete_factor_set_build(task, queued.study_id, 1, id, &[(a, 0)])
             .unwrap()
     );
+}
+
+#[test]
+fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprints() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let study_a = s
+        .create_study(CreateStudyInput {
+            name: "study_a",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: Some("2024-06-28".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2024-07-01".into(),
+                    end_date: Some("2024-12-31".into()),
+                },
+            ],
+            phases: &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorCombine, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+            set_default: true,
+        })
+        .unwrap();
+    let study_b = s
+        .create_study(CreateStudyInput {
+            name: "study_b",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-07-01".into(),
+                    end_date: Some("2024-12-31".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2025-01-02".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorCombine, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+            set_default: false,
+        })
+        .unwrap();
+
+    let expr1 = "[steps]\noutput = 'ts_ret(close, 7) * 1.123'";
+    let expr2 = "[steps]\noutput = 'where(list_days > 1640, ts_ret(close, 7), cs_rank(volume))'";
+    let mut ids = Vec::new();
+    for (name, expr) in [("f1", expr1), ("f2", expr2)] {
+        let rec_a = s
+            .create_factor_in_study(
+                study_a.id,
+                CreateFactorInput {
+                    name: Some(name),
+                    ..expr_input(expr)
+                },
+            )
+            .unwrap();
+        let rec_b = s
+            .create_factor_in_study(
+                study_b.id,
+                CreateFactorInput {
+                    name: Some(name),
+                    ..expr_input(expr)
+                },
+            )
+            .unwrap();
+        assert_eq!(rec_a.id, rec_b.id);
+
+        let mut ev_a = report(&rec_a, "000300.SH");
+        ev_a.config.start_date = "2024-01-02".parse().unwrap();
+        ev_a.config.end_date = "2024-06-28".parse().unwrap();
+        ev_a.config.data_latest_date = "2024-12-31".parse().unwrap();
+        ev_a.config.neutralize = NeutralizeMode::Market;
+        s.save_factor_eval_in_study(study_a.id, Some(1), &rec_a.id.to_string(), &ev_a)
+            .unwrap();
+        let target = rec_a.id.to_string();
+        s.update_factor_status_in_study(
+            study_a.id,
+            UpdateStatusInput {
+                target: &target,
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: None,
+                description: None,
+            },
+        )
+        .unwrap();
+
+        let mut ev_b = report(&rec_b, "000300.SH");
+        ev_b.config.start_date = "2024-07-01".parse().unwrap();
+        ev_b.config.end_date = "2024-12-31".parse().unwrap();
+        ev_b.config.data_latest_date = "2024-12-31".parse().unwrap();
+        ev_b.config.neutralize = NeutralizeMode::Market;
+        s.save_factor_eval_in_study(study_b.id, Some(1), &target, &ev_b)
+            .unwrap();
+        s.update_factor_status_in_study(
+            study_b.id,
+            UpdateStatusInput {
+                target: &target,
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: None,
+                description: None,
+            },
+        )
+        .unwrap();
+        ids.push(rec_a.id);
+    }
+
+    let filter = FactorSetFilterSpec {
+        max_abs_rank_corr: Some(0.9),
+        ..Default::default()
+    };
+
+    // 1. Before any fingerprints exist: scalar preview selects both items with has_fingerprint=false.
+    let pa0 = s
+        .preview_study_factor_set(Some("study_a"), &filter)
+        .unwrap();
+    assert_eq!(
+        (
+            pa0.missing_fingerprint_count,
+            pa0.corr_folded_count,
+            pa0.selected_count
+        ),
+        (0, 0, 2)
+    );
+    assert!(pa0.items.iter().all(|item| !item.has_fingerprint));
+
+    // 2. Build fingerprints only for Study B (2024-07-01..2024-12-31) + a mismatched neutralize in Study A's dates.
+    let fp_b = FactorFingerprint {
+        fp_config_hash: "fp_b_h2".into(),
+        data_latest_date: "2024-12-31".parse().unwrap(),
+        start_date: "2024-07-01".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        universe: "000300.SH".into(),
+        neutralize: NeutralizeMode::Market,
+        sample_days: 2,
+        security_count: 3,
+        coverage_ratio: 1.0,
+        data: vec![-100, 0, 100, -100, 0, 100],
+    };
+    let mut fp_wrong_neut = fp_b.clone();
+    fp_wrong_neut.fp_config_hash = "fp_a_sector".into();
+    fp_wrong_neut.start_date = "2024-01-02".parse().unwrap();
+    fp_wrong_neut.end_date = "2024-06-28".parse().unwrap();
+    fp_wrong_neut.neutralize = NeutralizeMode::Sector;
+    s.upsert_fingerprints(&[
+        (ids[0], &fp_b),
+        (ids[1], &fp_b),
+        (ids[0], &fp_wrong_neut),
+        (ids[1], &fp_wrong_neut),
+    ])
+    .unwrap();
+
+    // Study A MUST NOT mark items as having fingerprints from Study B's future holdout or mismatched neutralize.
+    let pa1 = s
+        .preview_study_factor_set(Some("study_a"), &filter)
+        .unwrap();
+    assert!(pa1.items.iter().all(|item| !item.has_fingerprint));
+    let pb1 = s
+        .preview_study_factor_set(Some("study_b"), &filter)
+        .unwrap();
+    assert!(pb1.items.iter().all(|item| item.has_fingerprint));
+
+    // 3. Build fingerprints for Study A (2024-01-02..2024-06-28, matching neutralize): both A and B now show has_fingerprint=true.
+    let mut fp_a1 = fp_b.clone();
+    fp_a1.fp_config_hash = "fp_a_h1".into();
+    fp_a1.start_date = "2024-01-02".parse().unwrap();
+    fp_a1.end_date = "2024-06-28".parse().unwrap();
+    fp_a1.data = vec![-100, 0, 100, -100, 0, 100];
+    let mut fp_a2 = fp_a1.clone();
+    fp_a2.data = vec![100, 0, -100, -100, 0, 100];
+    s.upsert_fingerprints(&[(ids[0], &fp_a1), (ids[1], &fp_a2)])
+        .unwrap();
+
+    let pa2 = s
+        .preview_study_factor_set(Some("study_a"), &filter)
+        .unwrap();
+    assert!(pa2.items.iter().all(|item| item.has_fingerprint));
+    let pb2 = s
+        .preview_study_factor_set(Some("study_b"), &filter)
+        .unwrap();
+    assert!(pb2.items.iter().all(|item| item.has_fingerprint));
 }

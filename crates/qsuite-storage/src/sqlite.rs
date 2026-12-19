@@ -274,6 +274,7 @@ pub struct Migration {
     pub version: i64,
     pub name: &'static str,
     pub sql: &'static str,
+    pub disable_foreign_keys: bool,
 }
 
 const MIGRATION_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -405,22 +406,58 @@ pub fn migrate_with<E: From<StorageError>>(
     mut on_apply: impl FnMut(&Transaction<'_>, &Migration) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     let supported = validate_sequence(namespace, migrations)?;
+    let mut disable_foreign_keys = false;
     loop {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(StorageError::from)?;
-        tx.execute_batch(MIGRATION_TABLE)
-            .map_err(StorageError::from)?;
-        let applied = applied_version(&tx, namespace, migrations, supported)?;
-        if let Some(migration) = migrations.get(applied as usize) {
-            tx.execute_batch(migration.sql)
+        if disable_foreign_keys {
+            conn.pragma_update(None, "foreign_keys", false)
                 .map_err(StorageError::from)?;
-            on_apply(&tx, migration)?;
-            record(&tx, migration)?;
         }
-        tx.commit().map_err(StorageError::from)?;
-        if applied + 1 >= supported {
-            return Ok(());
+        let result = (|| -> std::result::Result<Option<bool>, E> {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(StorageError::from)?;
+            tx.execute_batch(MIGRATION_TABLE)
+                .map_err(StorageError::from)?;
+            let applied = applied_version(&tx, namespace, migrations, supported)?;
+            if let Some(migration) = migrations.get(applied as usize) {
+                if migration.disable_foreign_keys != disable_foreign_keys {
+                    return Ok(Some(migration.disable_foreign_keys));
+                }
+                tx.execute_batch(migration.sql)
+                    .map_err(StorageError::from)?;
+                on_apply(&tx, migration)?;
+                record(&tx, migration)?;
+                if disable_foreign_keys {
+                    let mut check = tx
+                        .prepare("PRAGMA foreign_key_check")
+                        .map_err(StorageError::from)?;
+                    if check
+                        .query([])
+                        .map_err(StorageError::from)?
+                        .next()
+                        .map_err(StorageError::from)?
+                        .is_some()
+                    {
+                        return Err(StorageError::MigrationForeignKeyViolation {
+                            namespace: namespace.into(),
+                            version: migration.version,
+                        }
+                        .into());
+                    }
+                }
+            }
+            tx.commit().map_err(StorageError::from)?;
+            Ok(migrations
+                .get(applied as usize + 1)
+                .map(|next| next.disable_foreign_keys))
+        })();
+        if disable_foreign_keys {
+            conn.pragma_update(None, "foreign_keys", true)
+                .map_err(StorageError::from)?;
+        }
+        match result? {
+            Some(next_mode) => disable_foreign_keys = next_mode,
+            None => return Ok(()),
         }
     }
 }

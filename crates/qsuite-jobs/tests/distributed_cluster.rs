@@ -374,13 +374,16 @@ async fn running_control_plane_wakes_on_remote_hello() {
     cluster.finish().await;
 }
 async fn mock_worker(cluster: &Cluster) -> WebSocket<TcpStream> {
+    named_mock_worker(cluster, "spot").await
+}
+async fn named_mock_worker(cluster: &Cluster, name: &str) -> WebSocket<TcpStream> {
     let mut spot = cluster.connect(QSUITE_BUILD_ID, "secret").await.unwrap();
     let hello = WorkerHello {
-        worker_id: "spot".into(),
-        session_id: "test-session".into(),
+        worker_id: name.into(),
+        session_id: format!("test-session-{name}"),
         memory_limit_mb: 768,
         capabilities: qsuite_worker_proto::WorkerCapabilities::new(true),
-        name: "spot".into(),
+        name: name.into(),
         kind: WorkerKind::Remote,
         build_id: QSUITE_BUILD_ID.into(),
         protocol_version: PROTOCOL_VERSION,
@@ -1091,14 +1094,6 @@ async fn seed_batches_are_independent_of_thread_capacity() {
             self.forecast.push(units);
         }
 
-        fn parallel_threads(&self) -> usize {
-            match self.sizes.len() {
-                0 => self.kernel.parallel_threads(),
-                1 => 24,
-                _ => 160,
-            }
-        }
-
         fn execute_request(
             &mut self,
             req: ComputeRequest,
@@ -1132,8 +1127,8 @@ async fn seed_batches_are_independent_of_thread_capacity() {
     store
         .execute_study_seed_run_with_backend(run.id, &mut backend, None)
         .unwrap();
-    assert_eq!(backend.sizes, [128, 128, 69]);
-    assert_eq!(backend.forecast, [325, 197, 69, 0]);
+    assert_eq!(backend.sizes, [256, 69]);
+    assert!(backend.forecast.is_empty());
 }
 
 #[tokio::test]
@@ -1175,7 +1170,7 @@ async fn cached_sync_requests_only_missing_outputs() {
         batches: Vec::new(),
         finalized: false,
     };
-    assert_eq!(backend.inner.parallel_threads(), 4);
+
     let mut eval = EvalConfig::new("2024-01-05".parse().unwrap());
     eval.universe = UniverseSpec::AllStock;
     eval.neutralize = Some(NeutralizeMode::None);
@@ -1235,7 +1230,7 @@ async fn cached_sync_requests_only_missing_outputs() {
     assert_eq!(done.evaluated_count, 4);
     assert_eq!(backend.batches.len(), 1);
     let batch = &backend.batches[0];
-    assert_eq!(batch.shared_exprs.len(), 4);
+    assert_eq!(batch.items.len(), 4);
     assert_eq!(batch.warmup_days, 5);
     assert_eq!(
         batch
@@ -1487,6 +1482,124 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     wait(|| factor().segment_evals.len() == 2 && m.scheduler_demand().scalable_core_secs() <= 0.)
         .await;
     check_cache(m, ["training", "holdout"]);
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = FactorStore::open_cli_default(m.layout().db_path());
+    let db = rusqlite::Connection::open(store.path()).unwrap();
+    add_expressions(&store, 325);
+    seed_study(&store, "stream");
+    let mut workers = [
+        named_mock_worker(&cluster, "first").await,
+        named_mock_worker(&cluster, "second").await,
+    ];
+    wait(|| m.cluster_status().workers.len() == 2).await;
+    let run = m
+        .start_study_seed(
+            "stream".into(),
+            StudySeedOptions {
+                auto_curate: false,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let kernel = seed_kernel(&server);
+    let mut head = None;
+    let mut held = None;
+    let mut saw_refill = false;
+    let [first, second] = &mut workers;
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let (idx, msg) = tokio::select! {
+                m=first.recv()=>(0,m.unwrap()),
+                m=second.recv()=>(1,m.unwrap()),
+            };
+            let socket = if idx == 0 { &mut *first } else { &mut *second };
+            match msg {
+                WsMessage::Ping(data) => socket.send(WsMessage::Pong(data)).await.unwrap(),
+                WsMessage::Binary(bytes) => {
+                    let MasterToWorker::Request {
+                        req_id, payload, ..
+                    } = MasterToWorker::decode(&bytes).unwrap()
+                    else {
+                        continue;
+                    };
+                    if let ComputeRequest::EvalSeeds(b) = &payload {
+                        if b.items[0].factor_id == 1 {
+                            head = Some(idx);
+                        } else if held.is_none() && head != Some(idx) {
+                            held = Some((idx, req_id, payload));
+                            continue;
+                        } else if head == Some(idx) {
+                            saw_refill = true;
+                        }
+                    }
+                    let result = kernel.execute(payload, &AtomicBool::new(false)).unwrap();
+                    socket
+                        .send(WsMessage::Binary(
+                            WorkerToMaster::Response {
+                                req_id,
+                                result: Ok(result),
+                                telemetry: Default::default(),
+                                stats: Default::default(),
+                            }
+                            .encode()
+                            .unwrap(),
+                        ))
+                        .await
+                        .unwrap();
+                    if saw_refill && held.is_some() {
+                        break;
+                    }
+                }
+                _ => panic!(),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (idx, req_id, payload) = held.unwrap();
+    assert_ne!(Some(idx), head);
+    wait(|| {
+        let rows: usize = db
+            .query_row(
+                "SELECT count(*) FROM study_seed_run_items WHERE run_id=?",
+                [run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (1..325).contains(&rows)
+    })
+    .await;
+    let result = kernel.execute(payload, &AtomicBool::new(false)).unwrap();
+    workers[idx]
+        .send(WsMessage::Binary(
+            WorkerToMaster::Response {
+                req_id,
+                result: Ok(result),
+                telemetry: Default::default(),
+                stats: Default::default(),
+            }
+            .encode()
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    drop(workers);
+    let _finisher = cluster.remote("finisher", 2).await;
+    wait(|| store.get_study_seed_run(run.id).unwrap().status == StudySeedRunStatus::Completed)
+        .await;
+    assert_eq!(
+        store.get_study_seed_run(run.id).unwrap().evaluated_count,
+        325
+    );
     cluster.finish().await;
 }
 

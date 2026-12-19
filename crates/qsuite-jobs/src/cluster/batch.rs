@@ -21,6 +21,8 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
     use ComputeResponse::*;
     Ok(size(out)?
         + match out {
+            SeedsEvaluated(v) => v.blobs.len(),
+            RunGruTrain(v) => v.blobs.len(),
             CurationInspected(v) => v.blobs.len(),
             FingerprintsComputed(v) | FingerprintsRefreshed(v) => v.blobs.len(),
             CandidatesEvaluated(v) => v.blobs.len(),
@@ -38,6 +40,7 @@ pub(super) struct Input {
     ends: Vec<usize>,
     offsets: Vec<usize>,
     frame_budget: usize,
+    max_chunk_items: Option<usize>,
 }
 
 fn offsets<T: Serialize>(items: &[T]) -> Result<Vec<usize>, ProtoError> {
@@ -51,6 +54,15 @@ fn offsets<T: Serialize>(items: &[T]) -> Result<Vec<usize>, ProtoError> {
 }
 impl Input {
     pub fn new(payload: ComputeRequest, manifest_id: Option<String>) -> Result<Self, ProtoError> {
+        let input = Self::with_max_chunk_items(payload, manifest_id, None)?;
+        input.check_frame_budget()?;
+        Ok(input)
+    }
+    pub fn with_max_chunk_items(
+        payload: ComputeRequest,
+        manifest_id: Option<String>,
+        max_chunk_items: Option<usize>,
+    ) -> Result<Self, ProtoError> {
         use ComputeRequest::*;
         let mut ends = Vec::new();
         let mut ref_version = None;
@@ -96,7 +108,12 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
-            RunCombine(_) | EvalLgbm(_) | RefreshFingerprints(_) | ExactDedup(_) => Vec::new(),
+            RunGruTrain(_)
+            | EvalGru(_)
+            | RunCombine(_)
+            | EvalLgbm(_)
+            | RefreshFingerprints(_)
+            | ExactDedup(_) => Vec::new(),
             FinalizeRound(_) => {
                 return Err(ProtoError::Invalid("control message in compute queue"));
             }
@@ -104,6 +121,7 @@ impl Input {
         let bytes = size(&payload)?
             + match &payload {
                 RunBacktest(b) => b.blobs.len(),
+                EvalGru(b) => b.blobs.len(),
                 CurateScreen(b) => b.blobs.len(),
                 _ => 0,
             };
@@ -117,6 +135,7 @@ impl Input {
             ends,
             offsets,
             frame_budget: 0,
+            max_chunk_items: max_chunk_items.map(|n| n.max(1)),
         };
         if !input.offsets.is_empty() {
             let len = input.offsets.len() - 1;
@@ -134,15 +153,18 @@ impl Input {
                 payload: input.slice(0..0),
             };
             input.frame_budget = MAX_MESSAGE_BYTES.saturating_sub(size(&header)? + 4);
-            let mut start = 0;
-            for &end in &input.ends {
-                if input.offsets[end] - input.offsets[start] > input.frame_budget {
-                    return Err(ProtoError::TooLarge);
-                }
-                start = end;
-            }
         }
         Ok(input)
+    }
+    pub fn check_frame_budget(&self) -> Result<(), ProtoError> {
+        let mut start = 0;
+        for &end in &self.ends {
+            if self.offsets[end] - self.offsets[start] > self.frame_budget {
+                return Err(ProtoError::TooLarge);
+            }
+            start = end;
+        }
+        Ok(())
     }
     pub fn len(&self) -> usize {
         self.ends.last().copied().unwrap_or(1)
@@ -159,6 +181,7 @@ impl Input {
             return Ok(1);
         }
         let lower = self.ends.partition_point(|&n| n <= start);
+        let target = self.max_chunk_items.map_or(target, |cap| target.min(cap));
         let upper = self.ends.partition_point(|&n| {
             n <= start.saturating_add(target)
                 && self.offsets[n] - self.offsets[start.min(n)] <= self.frame_budget
@@ -173,38 +196,7 @@ impl Input {
         if self.ends.is_empty() {
             return self.payload.clone();
         }
-        use ComputeRequest::*;
-        match &self.payload {
-            EvalSeeds(b) => EvalSeeds(EvalSeedBatch {
-                eval: b.eval.clone(),
-                warmup_days: b.warmup_days,
-                shared_exprs: b.shared_exprs.clone(),
-                fp: b.fp.clone(),
-                items: b.items[range].to_vec(),
-            }),
-            CurateInspect(b) => CurateInspect(CurateInspectBatch {
-                eval: b.eval.clone(),
-                fp: b.fp.clone(),
-                warmup_days: b.warmup_days,
-                items: b.items[range].to_vec(),
-            }),
-            ComputeFingerprints(b) => ComputeFingerprints(ComputeFingerprintsBatch {
-                eval: b.eval.clone(),
-                fp: b.fp.clone(),
-                warmup_days: b.warmup_days,
-                items: b.items[range].to_vec(),
-            }),
-            EvalCandidates(b) => EvalCandidates(EvalCandidatesBatch {
-                eval: b.eval.clone(),
-                fp: b.fp.clone(),
-                quality_gate: b.quality_gate.clone(),
-                warmup_days: b.warmup_days,
-                probe: b.probe,
-                extra_fields: b.extra_fields.clone(),
-                items: b.items[range].to_vec(),
-            }),
-            other => other.clone(),
-        }
+        slice_request_range(&self.payload, range)
     }
     pub fn validate(&self, range: Range<usize>, out: &ComputeResponse) -> Result<(), ProtoError> {
         use ComputeRequest::*;
@@ -275,6 +267,20 @@ impl Input {
             (CurateScreen(_), CurationScreened(CurateScreenOutput::NeedsFullSync)) => {
                 self.ref_version != Some(0)
             }
+            (ComputeRequest::RunGruTrain(b), ComputeResponse::RunGruTrain(o)) => {
+                let model = o.model_blob.bytes(&o.blobs)?;
+                if let Some(fp) = &o.fingerprint {
+                    fp.data.bytes(&o.blobs)?;
+                }
+                !model.is_empty() && b.fingerprint.is_some() == o.fingerprint.is_some()
+            }
+            (ComputeRequest::EvalGru(b), ComputeResponse::EvalGru(o)) => matches!(
+                (&b.task, o.as_ref()),
+                (GruEvalTask::Prepare, EvalGruResponse::Prepared { .. })
+                    | (GruEvalTask::Evaluate(_), EvalGruResponse::Evaluated(_))
+                    | (GruEvalTask::Screen { .. }, EvalGruResponse::Screened(_))
+                    | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
+            ),
             (RunCombine(_), CombineCompleted(o)) => {
                 o.fold_models
                     .windows(2)

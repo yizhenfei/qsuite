@@ -1,5 +1,4 @@
 use super::*;
-use std::{sync::Arc, thread, time::Duration};
 
 enum Slot {
     Ready(FactorCurationRecord),
@@ -18,50 +17,6 @@ impl PreparedBatch {
     }
 }
 
-struct PrefetchHandle {
-    abort: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<Result<(PreparedBatch, CurateInspectOutput)>>>,
-}
-impl PrefetchHandle {
-    fn start(
-        mut anchor: Anchor,
-        mut backend: Box<dyn KernelBackend + Send>,
-        batch: PreparedBatch,
-    ) -> Self {
-        let abort = Arc::new(AtomicBool::new(false));
-        let stop = abort.clone();
-        let handle = thread::spawn(move || {
-            let output = anchor.inspect(&mut *backend, &batch.targets, Some(&stop))?;
-            Ok((batch, output))
-        });
-        Self {
-            abort,
-            handle: Some(handle),
-        }
-    }
-    fn wait(mut self, stop: Option<&AtomicBool>) -> Result<(PreparedBatch, CurateInspectOutput)> {
-        if stop.is_some() {
-            while !self.handle.as_ref().unwrap().is_finished() {
-                check_stop(stop)?;
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
-        self.handle
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| invalid("curation inspect thread panicked"))?
-    }
-}
-impl Drop for PrefetchHandle {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            self.abort.store(true, Ordering::Release);
-            let _ = handle.join();
-        }
-    }
-}
-
 impl Representatives {
     fn better_static_hit(&self, cand: &Candidate) -> Option<(i64, CurationVerdict, f64)> {
         if cand.forced() {
@@ -73,20 +28,12 @@ impl Representatives {
 }
 
 impl Checkpoints<'_, '_, '_> {
-    fn prepare_inspect_batch(
-        &self,
-        anchor: &Anchor,
-        queue: &mut VecDeque<Target>,
-        size: usize,
-        in_flight: Option<&Candidate>,
-    ) -> Result<PreparedBatch> {
+    fn prepare_wave(&self, anchor: &Anchor, queue: &mut VecDeque<Target>) -> Result<PreparedBatch> {
         let mut batch = PreparedBatch::default();
         let mut ranks = HashSet::new();
         let mut hashes = HashSet::new();
         let mut deferred = VecDeque::new();
-        while batch.len() < size
-            && let Some(mut t) = queue.pop_front()
-        {
+        while let Some(mut t) = queue.pop_front() {
             check_stop(self.opts.stop.as_deref())?;
             let c = &t.cand.c;
             if !t.cand.forced()
@@ -95,9 +42,7 @@ impl Checkpoints<'_, '_, '_> {
                 deferred.push_back(t);
                 continue;
             }
-            if let Some((id, v, r)) = self.reps.better_static_hit(&t.cand)
-                && in_flight.is_none_or(|first| self.reps.active[&id].priority() < first.priority())
-            {
+            if let Some((id, v, r)) = self.reps.better_static_hit(&t.cand) {
                 t.cand.fold(id, v, r);
                 batch.folded.insert(batch.len(), t.cand.c);
                 continue;
@@ -106,9 +51,7 @@ impl Checkpoints<'_, '_, '_> {
             hashes.insert(c.canonical_hash.clone());
             batch.targets.push(t);
         }
-        while let Some(t) = deferred.pop_back() {
-            queue.push_front(t);
-        }
+        *queue = deferred;
         let ids = batch
             .targets
             .iter()
@@ -249,81 +192,95 @@ impl Checkpoints<'_, '_, '_> {
             cb(stage);
         }
         let stop = self.opts.stop.as_deref().or(self.seed.and_then(|s| s.stop));
-        let mut background: Option<PrefetchHandle> = None;
-        let mut prepared = None;
-        let report = |backend: &mut dyn KernelBackend, left: usize| {
-            backend.report_supply(ComputeKind::CurateInspect, left + later, left + later);
-        };
-        while background.is_some() || prepared.is_some() || !queue.is_empty() {
+        while !queue.is_empty() {
             check_stop(stop)?;
             if let Some(seed) = self.seed
                 && seed.interrupted(self.db)?
             {
-                return Err(invalid("study seed interrupted"));
+                return Err(FactorStoreError::Interrupted("paused".into()));
             }
-            let (batch, output) = if let Some(handle) = background.take() {
-                let (batch, out) = handle.wait(stop)?;
-                anchor.cfg = out.resolved_eval.clone();
-                anchor.hash = Some(out.meta.fp_config_hash.clone());
-                (batch, Some(out))
-            } else {
-                let batch = if let Some(batch) = prepared.take() {
-                    batch
-                } else {
-                    let batch = self.prepare_inspect_batch(
-                        anchor,
-                        &mut queue,
-                        target_batch_size(self.opts, backend),
-                        None,
-                    )?;
-                    report(backend, queue.len());
-                    batch
-                };
-                let output = if batch.targets.is_empty() && anchor.hash.is_some() {
-                    None
-                } else {
-                    Some(anchor.inspect(backend, &batch.targets, stop)?)
-                };
-                (batch, output)
-            };
-            if etf {
-                self.run.etf_anchor_range = Some(anchor.range());
-                self.run.etf_fp_hash.clone_from(&anchor.hash);
-            } else {
-                self.run.stock_fp_hash = anchor.hash.clone().unwrap();
-            }
-            if !queue.is_empty()
-                && check_drain(self.opts).is_ok()
-                && let Some(fork) = backend.fork()
-            {
-                let next = self.prepare_inspect_batch(
-                    anchor,
-                    &mut queue,
-                    target_batch_size(self.opts, backend),
-                    batch.targets.first().map(|t| &t.cand),
-                )?;
-                report(backend, queue.len());
-                if next.targets.is_empty() {
-                    prepared = Some(next);
-                } else {
-                    background = Some(PrefetchHandle::start(anchor.clone(), fork, next));
+            check_drain(self.opts)?;
+            let mut wave = self.prepare_wave(anchor, &mut queue)?;
+            let supply = wave.targets.len() + queue.len() + later;
+            backend.report_supply(ComputeKind::CurateInspect, supply, supply);
+            if wave.targets.is_empty() {
+                if anchor.hash.is_none() {
+                    anchor.inspect(backend, &[], stop)?;
                 }
+                self.record_anchor(anchor, etf);
+                let records = wave.folded.into_values().collect::<Vec<_>>();
+                if queue.is_empty() {
+                    self.flush_screens(backend, stop)?;
+                }
+                self.commit(stage, &records)?;
+                continue;
             }
-            let records = self.replay(backend, anchor, batch, output)?;
-            if queue.is_empty()
-                && background.is_none()
-                && prepared.is_none()
-                && !self.opts.dry_run
-                && check_drain(self.opts).is_ok()
-            {
-                for (hash, lib) in &mut self.reps.libraries {
-                    if lib.needs_flush() {
-                        lib.screen(self.store, backend, hash, &[], &[], 0.88, FP, stop)
-                            .map_err(proto_error)?;
+            let total = wave.len();
+            let slots = (0..total)
+                .filter(|pos| !wave.folded.contains_key(pos))
+                .collect::<Vec<_>>();
+            let req = anchor.inspect_request(&wave.targets);
+            let mut targets = wave.targets.into_iter();
+            let mut cursor = 0;
+            stream_compute(
+                backend,
+                req,
+                self.opts.batch_size,
+                stop,
+                |backend, range, resp| {
+                    let ComputeResponse::CurationInspected(out) = resp else {
+                        return Err(invalid("expected CurationInspected"));
+                    };
+                    if out.items.len() != range.len() {
+                        return Err(invalid("curation batch length"));
                     }
+                    anchor.cfg = out.resolved_eval.clone();
+                    anchor.hash = Some(out.meta.fp_config_hash.clone());
+                    self.record_anchor(anchor, etf);
+                    let end = slots.get(range.end).copied().unwrap_or(total);
+                    let mut batch = PreparedBatch {
+                        targets: targets.by_ref().take(range.len()).collect(),
+                        folded: BTreeMap::new(),
+                    };
+                    while wave
+                        .folded
+                        .first_key_value()
+                        .is_some_and(|(&pos, _)| pos < end)
+                    {
+                        let (pos, record) = wave.folded.pop_first().unwrap();
+                        batch.folded.insert(pos - cursor, record);
+                    }
+                    cursor = end;
+                    let records = self.replay(backend, anchor, batch, Some(out))?;
+                    if queue.is_empty() && end == total {
+                        self.flush_screens(backend, stop)?;
+                    }
+                    self.commit(stage, &records)
+                },
+            )?;
+        }
+        Ok(())
+    }
+    fn record_anchor(&mut self, anchor: &Anchor, etf: bool) {
+        if etf {
+            self.run.etf_anchor_range = Some(anchor.range());
+            self.run.etf_fp_hash.clone_from(&anchor.hash);
+        } else {
+            self.run.stock_fp_hash = anchor.hash.clone().unwrap();
+        }
+    }
+    fn flush_screens(
+        &mut self,
+        backend: &mut dyn KernelBackend,
+        stop: Option<&AtomicBool>,
+    ) -> Result<()> {
+        if !self.opts.dry_run && check_drain(self.opts).is_ok() {
+            for (hash, lib) in &mut self.reps.libraries {
+                if lib.needs_flush() {
+                    lib.screen(self.store, backend, hash, &[], &[], 0.88, FP, stop)
+                        .map_err(proto_error)?;
                 }
             }
-            self.commit(stage, &records)?;
         }
         Ok(())
     }

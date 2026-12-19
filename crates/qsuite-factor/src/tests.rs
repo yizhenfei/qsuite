@@ -654,6 +654,7 @@ fn fill_nan_respects_universe_before_rolling() {
         ColumnBuffer::contiguous(vec![f64::NAN, 6., f64::NAN, 8.], 1),
     );
     let panel = MarketPanel {
+        calendar_offset: 0,
         loaded,
         eval_start_idx: 0,
         latest_trade_date: dates[3],

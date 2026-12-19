@@ -78,6 +78,8 @@ pub enum StorageError {
         found: i64,
         supported: i64,
     },
+    #[error("foreign key violation after migration {version} for {namespace:?}")]
+    MigrationForeignKeyViolation { namespace: String, version: i64 },
     #[error("invalid baseline version {version} for {namespace:?}")]
     InvalidBaselineVersion { namespace: String, version: i64 },
     #[error(

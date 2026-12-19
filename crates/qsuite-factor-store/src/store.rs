@@ -17,6 +17,7 @@ mod fingerprint;
 pub use fingerprint::{
     RawFingerprintRow, active_blob_hashes_in, active_fingerprint_blob_hashes_in,
 };
+mod gru;
 mod lgbm;
 pub use lgbm::active_model_blob_hashes_in;
 pub(crate) mod mining;
@@ -61,90 +62,105 @@ type Result<T> = std::result::Result<T, FactorStoreError>;
 const NAMESPACE: &str = "factor";
 pub const FACTOR_MIGRATIONS: &[Migration] = &[
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 1,
         name: "init_factors",
         sql: include_str!("schema.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 2,
         name: "factor_fingerprints",
         sql: include_str!("schema_v2.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 3,
         name: "mining_runs_and_attempts",
         sql: include_str!("schema_v3.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 4,
         name: "mining_messages",
         sql: include_str!("schema_v4.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 5,
         name: "factor_lgbm_specs",
         sql: include_str!("schema_v5.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 6,
         name: "rename_mining_outcomes",
         sql: include_str!("schema_v6.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 7,
         name: "factor_source_model",
         sql: include_str!("schema_v7.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 8,
         name: "factor_canonical_hashes",
         sql: include_str!("schema_v8.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 9,
         name: "research_studies",
         sql: include_str!("schema_v9.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 10,
         name: "factor_curation",
         sql: include_str!("schema_v10.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 11,
         name: "study_seed_runs",
         sql: include_str!("schema_v11.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 12,
         name: "study_combine_runs",
         sql: include_str!("schema_v12.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 13,
         name: "study_factor_sets",
         sql: include_str!("schema_v13.sql"),
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 14,
         name: "lgbm_model_blobs",
         sql: "ALTER TABLE factor_lgbm_specs ADD COLUMN model_blob_sha256 TEXT NOT NULL DEFAULT '';",
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 15,
         name: "factor_fingerprints_meta_idx",
@@ -152,10 +168,18 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
               ON factor_fingerprints(factor_id, universe, fp_config_hash, sample_days, security_count, data_latest_date);",
     },
     Migration {
+        disable_foreign_keys: false,
         namespace: NAMESPACE,
         version: 16,
         name: "factor_fingerprint_blobs",
         sql: "ALTER TABLE factor_fingerprints ADD COLUMN blob_sha256 TEXT NOT NULL DEFAULT '';",
+    },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 17,
+        name: "gru_factors",
+        sql: include_str!("schema_v17.sql"),
     },
 ];
 
@@ -417,7 +441,7 @@ fn attach(db: &Connection, study_id: i64, id: i64, origin: StudyFactorOrigin) ->
 }
 fn production_phase(kind: FactorKind) -> PhaseKind {
     match kind {
-        FactorKind::Expr => PhaseKind::FactorMining,
+        FactorKind::Expr | FactorKind::Gru => PhaseKind::FactorMining,
         FactorKind::Lgbm => PhaseKind::FactorCombine,
     }
 }
@@ -559,7 +583,7 @@ impl FactorStore {
         Ok(conn)
     }
 
-    fn write_tx<T>(&self, work: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub fn write_tx<T>(&self, work: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         match &self.backend {
             Backend::Lazy { path, config } => {
                 let mut conn = self.open_rw(path, config)?;
@@ -696,6 +720,11 @@ impl FactorStore {
                 study_id,
                 id,
                 match input.source {
+                    FactorSource::Gru => {
+                        return Err(FactorStoreError::InvalidInput(
+                            "expression factors cannot use GRU source".into(),
+                        ));
+                    }
                     FactorSource::Llm => StudyFactorOrigin::Mined,
                     FactorSource::Manual => StudyFactorOrigin::Manual,
                 },

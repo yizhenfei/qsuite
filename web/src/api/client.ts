@@ -1,4 +1,5 @@
 import type {
+  GruMiningRunRecord, GruMiningRunDetail, StartGruRunRequest,
   StrategyTemplate, StrategyFilterStatus, StrategyDetail, StrategyPage, StrategyBuildRecord,
   CreateStrategyInput, UpdateStrategyInput, BacktestTaskRecord, SubmitBacktestTaskInput,
   BacktestRunPage, BacktestRunDetail, BacktestTradePage, BacktestCompareItem,
@@ -128,6 +129,14 @@ export const api = {
   updateStudy: (id: number, input: UpdateStudyInput) => write<StudyDetail>(`/studies/${id}`, 'PUT', input),
   setDefaultStudy: (id: number) => write<StudyDetail>(`/studies/${id}/set-default`, 'POST'),
   advanceStudy: (id: number) => write<StudyDetail>(`/studies/${id}/advance`, 'POST'),
+  studyGruRuns: (id: number, signal?: AbortSignal) =>
+    request<GruMiningRunRecord[]>(`/studies/${id}/gru-runs`, { signal }),
+  startStudyGruRun: (id: number, input: StartGruRunRequest) =>
+    write<GruMiningRunRecord>(`/studies/${id}/gru-runs`, 'POST', input),
+  studyGruRunDetail: (id: number, run: number, signal?: AbortSignal) =>
+    request<GruMiningRunDetail>(`/studies/${id}/gru-runs/${run}`, { signal }),
+  cancelStudyGruRun: (id: number, run: number) =>
+    write<GruMiningRunRecord>(`/studies/${id}/gru-runs/${run}/cancel`, 'POST'),
   studyFactorSets: (studyId: number, signal?: AbortSignal) =>
     request<StudyFactorSetRecord[]>(`/studies/${studyId}/factor-sets`, { signal }),
   previewStudyFactorSet: (studyId: number, spec: FactorSetFilterSpec, signal?: AbortSignal) =>

@@ -1,14 +1,17 @@
-use super::{Failure, read_factor_toml, report};
+use super::{EvalInput, Failure, combine, gru, read_factor_toml, report};
 use clap::{Args, Subcommand};
 use qsuite_core::TradeDate;
 use qsuite_data_engine::DataEngine;
+use qsuite_eval::aligned_signals;
 use qsuite_eval::{
     EvalConfig, EvalContext, ExactCorrResult, FactorFingerprint, FingerprintConfig,
     NeutralizedPanel, UniverseSpec, coarse_screen, evaluate_batch, exact_rank_corr,
 };
 use qsuite_factor::{FactorSpec, FieldSet, check_factor};
-use qsuite_factor_store::FactorStore;
+use qsuite_factor_store::{FactorStatus, FactorStore, ListFactorsQuery};
+use qsuite_storage::StorageLayout;
 use serde::Serialize;
+use std::sync::Arc;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
@@ -89,10 +92,10 @@ struct BuildReport<'a> {
 }
 
 #[derive(Serialize)]
-struct Match {
-    id: i64,
+pub(super) struct Match {
+    pub id: i64,
     mean_rank_corr: f64,
-    abs_mean_rank_corr: f64,
+    pub abs_mean_rank_corr: f64,
     overlap_days: usize,
     avg_overlap_securities: f64,
 }
@@ -129,53 +132,37 @@ struct Candidate {
     panel: NeutralizedPanel,
     fp: FactorFingerprint,
 }
-struct Session {
-    workers: usize,
+#[derive(Clone, Copy)]
+pub(super) struct Inference<'a> {
+    pub layout: &'a StorageLayout,
+    pub library_path: Option<&'a Path>,
+    pub workers: usize,
+}
+
+struct Session<'a> {
+    inference: Inference<'a>,
+    shared: Arc<qsuite_data_engine::SharedDataEngine>,
     warmup: usize,
     fingerprints: BTreeMap<i64, FactorFingerprint>,
     eval_config: EvalConfig,
     fp_config: FingerprintConfig,
 
-    specs: BTreeMap<i64, FactorSpec>,
+    specs: BTreeMap<i64, EvalInput>,
 }
 
 pub(super) fn run(
     args: DedupArgs,
-    worker: qsuite_storage::config::WorkerConfig,
+    inference: Inference<'_>,
     (store, study): (&FactorStore, &qsuite_factor_store::StudyRecord),
     data: &mut DataEngine,
     stdin: &mut dyn Read,
     tty: bool,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
-    let (scope, candidate) = match &args.command {
-        DedupCommand::Build { scope, .. } | DedupCommand::Audit { scope, .. } => (scope, None),
-        DedupCommand::Check {
-            scope,
-            target,
-            named_target,
-            ..
-        } => {
-            let target = target.as_deref().or(named_target.as_deref());
-            let (id, spec) = match target {
-                Some(value) if value != "-" && !Path::new(value).exists() => {
-                    qsuite_factor_store::TargetRef::parse(value)?;
-                    let factor = store.get_factor_in_study(Some(study.id), value)?;
-                    if factor.kind != qsuite_factor_store::FactorKind::Expr {
-                        return Err(Failure(
-                            1,
-                            format!("dedup requires an expression factor: {value}"),
-                        ));
-                    }
-                    (Some(factor.id), FactorSpec::parse_toml(&factor.expr_toml)?)
-                }
-                _ => (
-                    None,
-                    FactorSpec::parse_toml(&read_factor_toml(target, stdin, tty)?)?,
-                ),
-            };
-            (scope, Some((id, spec)))
-        }
+    let scope = match &args.command {
+        DedupCommand::Build { scope, .. }
+        | DedupCommand::Audit { scope, .. }
+        | DedupCommand::Check { scope, .. } => scope,
     };
     let (start, end) = super::study_dates(
         study,
@@ -203,42 +190,46 @@ pub(super) fn run(
         coarse_margin: scope.coarse_margin,
         low_coverage_fallback: scope.low_coverage_fallback,
     };
-    let accepted = store.list_accepted_expressions_in_study(study.id)?;
-    let mut warmup = 0;
-    if let Some((_, spec)) = &candidate {
-        warmup = check_factor(spec)?.warmup_days;
-    }
-    let mut specs = BTreeMap::new();
-    for record in accepted {
-        let spec = FactorSpec::parse_toml(&record.expr_toml)?;
-        warmup = warmup.max(check_factor(&spec)?.warmup_days);
-        specs.insert(record.id, spec);
-    }
-    let grid = EvalContext::load(data, &eval_config, warmup)?;
-    let hash = grid.fingerprint_config_hash(&eval_config, &fp_config);
-    let expected = grid.fingerprint_dimensions(&fp_config);
-    let force = matches!(args.command, DedupCommand::Build { force: true, .. });
-    let fingerprints = if force {
-        BTreeMap::new()
+    let candidate = if let DedupCommand::Check {
+        target,
+        named_target,
+        ..
+    } = &args.command
+    {
+        let target = target.as_deref().or(named_target.as_deref());
+        Some(match target {
+            Some(value) if value != "-" && !Path::new(value).exists() => {
+                qsuite_factor_store::TargetRef::parse(value)?;
+                let factor = store.get_factor_in_study(Some(study.id), value)?;
+                (
+                    Some(factor.id),
+                    EvalInput::registered(store, Some(study.id), &factor, &eval_config)?,
+                )
+            }
+            _ => (
+                None,
+                EvalInput::Expr(FactorSpec::parse_toml(&read_factor_toml(
+                    target, stdin, tty,
+                )?)?),
+            ),
+        })
     } else {
-        store
-            .list_accepted_fingerprints_in_study(study.id, &hash)?
-            .into_iter()
-            .filter(|(id, fp)| {
-                specs.contains_key(id) && (fp.security_count, fp.sample_days) == expected
-            })
-            .collect()
+        None
     };
-    let mut session = Session {
-        workers: worker
-            .compute_threads
-            .unwrap_or_else(qsuite_eval::default_compute_threads),
-        warmup,
+    let force = matches!(args.command, DedupCommand::Build { force: true, .. });
+    let (mut session, hash) = Session::new(
+        inference,
+        data,
+        (store, study.id),
         eval_config,
         fp_config,
-        specs,
-        fingerprints,
-    };
+        force,
+        candidate
+            .as_ref()
+            .map(|(_, spec)| warmup(spec))
+            .transpose()?
+            .unwrap_or(0),
+    )?;
     let (built, candidate_panel) =
         session.fill_missing(data, store, candidate.as_ref().map(|(_, spec)| spec))?;
     match args.command {
@@ -302,15 +293,170 @@ pub(super) fn run(
     Ok(())
 }
 
-impl Session {
+fn warmup(input: &EvalInput) -> Result<usize, Failure> {
+    Ok(match input {
+        EvalInput::Expr(spec) => check_factor(spec)?.warmup_days,
+        EvalInput::Gru(spec) => gru::warmup_days(spec),
+        EvalInput::Lgbm(spec) => combine::warmup_days(spec),
+    })
+}
+
+pub(super) enum GateResult {
+    Duplicate(Match),
+    Passed(Vec<i64>),
+}
+
+pub(super) fn check_gate(
+    inference: Inference<'_>,
+    training: &DataEngine,
+    store: &FactorStore,
+    study_id: i64,
+    eval: &EvalConfig,
+    gate: &qsuite_gru::GruGate2Config,
+    signals: &[f64],
+) -> Result<GateResult, Failure> {
+    let mut engine = DataEngine::from(training.shared().new_session());
+    let data = &mut engine;
+    let fp_config = FingerprintConfig {
+        sample_days: gate.sample_days,
+        coarse_margin: gate.coarse_margin,
+        low_coverage_fallback: gate.low_coverage_fallback,
+    };
+    let (mut session, _) = Session::new(
+        inference,
+        data,
+        (store, study_id),
+        eval.clone(),
+        fp_config,
+        false,
+        0,
+    )?;
+    if session.specs.is_empty() {
+        return Ok(GateResult::Passed(Vec::new()));
+    }
+    session.fill_missing(data, store, None)?;
+    let ctx = EvalContext::load(data, eval, session.warmup)?;
+    let signals = aligned_signals(
+        training.resident_view().expect("training view"),
+        ctx.0,
+        signals,
+    )?;
+    let (panel, fp) = ctx.extract_fingerprint_from_signals(&signals, eval, &session.fp_config)?;
+    let check = session.check(
+        data,
+        None,
+        Candidate { panel, fp },
+        gate.max_abs_rank_corr,
+        1,
+    )?;
+    if let Some(hit) = check
+        .matches
+        .into_iter()
+        .find(|m| m.abs_mean_rank_corr >= gate.max_abs_rank_corr)
+    {
+        return Ok(GateResult::Duplicate(hit));
+    }
+    Ok(GateResult::Passed(session.specs.into_keys().collect()))
+}
+
+impl<'s> Session<'s> {
+    fn new(
+        inference: Inference<'s>,
+        data: &mut DataEngine,
+        (store, study_id): (&FactorStore, i64),
+        eval_config: EvalConfig,
+        fp_config: FingerprintConfig,
+        force: bool,
+        mut max_warmup: usize,
+    ) -> Result<(Self, String), Failure> {
+        let accepted = store.list_factors(&ListFactorsQuery {
+            study_id: Some(study_id),
+            status: Some(FactorStatus::Accepted),
+            limit: usize::MAX,
+            ..Default::default()
+        })?;
+        let mut specs = BTreeMap::new();
+        for item in accepted {
+            let spec = EvalInput::registered(store, Some(study_id), &item.factor, &eval_config)?;
+            max_warmup = max_warmup.max(warmup(&spec)?);
+            specs.insert(item.factor.id, spec);
+        }
+        let grid = EvalContext::load(data, &eval_config, max_warmup)?;
+        let hash = grid.fingerprint_config_hash(&eval_config, &fp_config);
+        let expected = grid.fingerprint_dimensions(&fp_config);
+        let mut fingerprints = BTreeMap::new();
+        if !force {
+            let ids = specs.keys().copied().collect::<Vec<_>>();
+            for row in store.load_raw_fingerprint_rows(&hash, &ids)? {
+                let (id, fp) = row.decode()?;
+                if (fp.security_count, fp.sample_days) == expected {
+                    fingerprints.insert(id, fp);
+                }
+            }
+        }
+        Ok((
+            Self {
+                inference,
+                shared: data.shared().clone(),
+                warmup: max_warmup,
+                eval_config,
+                fp_config,
+                specs,
+                fingerprints,
+            },
+            hash,
+        ))
+    }
+
+    fn panel(&self, ctx: &EvalContext, input: &EvalInput) -> Result<NeutralizedPanel, Failure> {
+        let signals = match input {
+            EvalInput::Expr(spec) => {
+                return Ok(ctx.extract_neutralized_panel(spec, &self.eval_config)?);
+            }
+            EvalInput::Gru(spec) => {
+                let mut engine = DataEngine::from(self.shared.new_session());
+                let values =
+                    gru::signals(self.inference.layout, &mut engine, &self.eval_config, spec)?;
+                let signals = aligned_signals(
+                    engine.resident_view().expect("GRU inference view"),
+                    ctx.0,
+                    &values,
+                )?;
+                return Ok(ctx.extract_neutralized_panel_from_signals(&signals, &self.eval_config)?);
+            }
+            EvalInput::Lgbm(spec) => {
+                let bytes = qsuite_storage::blobs::read_blob(
+                    &self.inference.layout.blobs_dir(),
+                    &spec.model_blob_sha256,
+                )
+                .map_err(|e| Failure(2, e.to_string()))?;
+                let models = qsuite_combine::decode_fold_models_blob(&bytes)
+                    .map_err(|e| Failure(2, e.to_string()))?;
+                let rows = qsuite_combine::predict_on_view(
+                    ctx.0,
+                    spec.combine_config.preprocess,
+                    &spec.checked_inputs()?,
+                    &models,
+                    self.inference.library_path,
+                )?;
+                qsuite_combine::signal_matrix(ctx, rows)
+            }
+        };
+        Ok(ctx.extract_neutralized_panel_from_signals(&signals, &self.eval_config)?)
+    }
+
     fn prepare<'a, 'b>(
         &self,
         data: &'a mut DataEngine,
-        specs: impl IntoIterator<Item = &'b FactorSpec>,
+        specs: impl IntoIterator<Item = &'b EvalInput>,
     ) -> Result<EvalContext<'a>, Failure> {
         let mut fields = FieldSet::new();
         for spec in specs {
-            fields = fields.union(&FieldSet::from_factor(spec)?);
+            match spec {
+                EvalInput::Expr(expr) => fields = fields.union(&FieldSet::from_factor(expr)?),
+                EvalInput::Lgbm(model) => fields = fields.union(&combine::fields(model)?),
+                EvalInput::Gru(_) => {}
+            }
         }
         Ok(EvalContext::prepare(
             data,
@@ -324,7 +470,7 @@ impl Session {
         &mut self,
         data: &mut DataEngine,
         store: &FactorStore,
-        candidate: Option<&FactorSpec>,
+        candidate: Option<&EvalInput>,
     ) -> Result<(usize, Option<Candidate>), Failure> {
         let missing: Vec<_> = self
             .specs
@@ -335,14 +481,23 @@ impl Session {
             return Ok((0, None));
         }
         let ctx = self.prepare(data, missing.iter().map(|(_, spec)| *spec).chain(candidate))?;
-        let computed = evaluate_batch(missing, self.workers, |(id, spec)| {
-            ctx.extract_fingerprint(spec, &self.eval_config, &self.fp_config)
-                .map(|fp| (*id, fp))
+        let computed = evaluate_batch(missing, self.inference.workers, |(id, spec)| {
+            let fp = match spec {
+                EvalInput::Expr(expr) => {
+                    ctx.extract_fingerprint(expr, &self.eval_config, &self.fp_config)?
+                }
+                _ => ctx.fingerprint_from_panel(
+                    &self.panel(&ctx, spec)?,
+                    &self.eval_config,
+                    &self.fp_config,
+                ),
+            };
+            Ok::<_, Failure>((*id, fp))
         })
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
         let panel = candidate
-            .map(|spec| ctx.extract_neutralized_panel(spec, &self.eval_config))
+            .map(|spec| self.panel(&ctx, spec))
             .transpose()?
             .map(|panel| Candidate {
                 fp: ctx.fingerprint_from_panel(&panel, &self.eval_config, &self.fp_config),
@@ -381,10 +536,9 @@ impl Session {
         let mut matches = Vec::<Match>::with_capacity(coarse.len());
         if !coarse.is_empty() {
             let ctx = self.prepare(data, coarse.iter().map(|hit| &self.specs[&hit.id]))?;
-            matches = evaluate_batch(coarse.iter().collect(), self.workers, |hit| {
-                let other =
-                    ctx.extract_neutralized_panel(&self.specs[&hit.id], &self.eval_config)?;
-                exact_rank_corr(hit.id, &panel, &other).map(Match::from)
+            matches = evaluate_batch(coarse.iter().collect(), self.inference.workers, |hit| {
+                let other = self.panel(&ctx, &self.specs[&hit.id])?;
+                Ok::<_, Failure>(Match::from(exact_rank_corr(hit.id, &panel, &other)?))
             })
             .into_iter()
             .collect::<Result<_, _>>()?;
@@ -397,7 +551,7 @@ impl Session {
         let max_abs_corr = matches.first().map_or(0.0, |m| m.abs_mean_rank_corr);
         matches.truncate(top);
         Ok(CheckReport {
-            is_duplicate: max_abs_corr >= threshold,
+            is_duplicate: !coarse.is_empty() && max_abs_corr >= threshold,
             threshold,
             max_abs_corr,
             coarse_candidates: coarse.len(),
@@ -425,10 +579,13 @@ impl Session {
         for &lhs in edges.values().flatten() {
             *remaining.entry(lhs).or_insert(0usize) += 1;
         }
-        for chunk in ids.into_iter().collect::<Vec<_>>().chunks(self.workers) {
-            let batch = evaluate_batch(chunk.to_vec(), self.workers, |id| {
-                ctx.extract_neutralized_panel(&self.specs[&id], &self.eval_config)
-                    .map(|p| (id, p))
+        for chunk in ids
+            .into_iter()
+            .collect::<Vec<_>>()
+            .chunks(self.inference.workers)
+        {
+            let batch = evaluate_batch(chunk.to_vec(), self.inference.workers, |id| {
+                self.panel(&ctx, &self.specs[&id]).map(|p| (id, p))
             });
             for result in batch {
                 let (rhs, panel) = result?;
