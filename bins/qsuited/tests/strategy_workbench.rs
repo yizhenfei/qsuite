@@ -533,7 +533,28 @@ async fn strategy_workbench() {
     );
     assert_eq!(get(&router, &runs).await["total"], 2);
     let run = get(&router, &format!("{runs}/{a}")).await;
-    assert!(!run["equity_curve"].as_array().unwrap().is_empty());
+    let run_days = run["equity_curve"].as_array().unwrap().len() as i64;
+    assert!(run_days > 0);
+    let first_task_view = get(&router, &format!("/api/tasks/{first}")).await;
+    assert_eq!(first_task_view["status"], "completed");
+    assert_eq!(first_task_view["stage"], "保存报告");
+    assert_eq!(first_task_view["progress"]["done"], run_days);
+    assert_eq!(first_task_view["progress"]["total"], run_days);
+    assert_eq!(first_task_view["progress"]["unit"], "交易日");
+    let first_events = get(&router, &format!("/api/tasks/{first}/events")).await;
+    let stages: Vec<_> = first_events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_kind"] == "stage")
+        .filter_map(|e| e["stage"].as_str())
+        .collect();
+    for expected in ["准备数据", "执行", "保存报告"] {
+        assert!(
+            stages.contains(&expected),
+            "missing stage {expected} in {stages:?}"
+        );
+    }
     assert_eq!(run["frozen_source_code"], source);
     let trades = get(&router, &format!("{runs}/{a}/trades?limit=1")).await;
     assert_eq!(trades["total"], run["trade_count"]);

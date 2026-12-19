@@ -1412,6 +1412,26 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     .await;
     let StudyCombineRunDetail { run, log_text, .. } = detail();
     assert_eq!(run.status, StudyCombineRunStatus::Completed, "{log_text}");
+    let combine_task_view = m.task_view(run.id).unwrap();
+    assert_eq!(combine_task_view["status"], "completed");
+    assert_eq!(combine_task_view["stage"], "归档");
+    assert_eq!(combine_task_view["progress"]["done"], run.total_folds);
+    assert_eq!(combine_task_view["progress"]["total"], run.total_folds);
+    assert_eq!(combine_task_view["progress"]["unit"], "折");
+    let combine_events = m.event_page(Some(run.id), &Default::default()).unwrap();
+    let combine_stages: Vec<_> = combine_events["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_kind"] == "stage")
+        .filter_map(|e| e["stage"].as_str())
+        .collect();
+    for expected in ["样本准备", "训练", "评估", "归档"] {
+        assert!(
+            combine_stages.contains(&expected),
+            "missing combine stage {expected} in {combine_stages:?}"
+        );
+    }
     assert!(run.done_folds > 1);
     assert_eq!(run.total_folds, run.done_folds);
     assert!(log_text.contains("正在使用 4 线程"));

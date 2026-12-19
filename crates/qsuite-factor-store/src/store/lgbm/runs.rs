@@ -440,11 +440,35 @@ impl FactorStore {
         line: &str,
     ) -> Result<bool> {
         self.write_tx(|tx| {
+            let stamp = now();
             let changed = tx.execute(
                 "UPDATE study_combine_runs SET done_folds=?,total_folds=?,
                     log_text=log_text||?,updated_at=? WHERE task_id=? AND status='running'",
-                params![done, total, line, now(), run_id],
+                params![done, total, line, &stamp, run_id],
             )?;
+            if changed == 1
+                && total > 0
+                && tx
+                    .prepare_cached(
+                        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'",
+                    )?
+                    .exists([])?
+            {
+                let next_stage = if done >= total {
+                    Some("评估")
+                } else if done > 0 || line.contains("滚动训练") {
+                    Some("训练")
+                } else {
+                    Some("样本准备")
+                };
+                if let Some(stage) = next_stage {
+                    tx.execute(
+                        "UPDATE tasks SET stage=?1, updated_at=?2
+                         WHERE task_id=?3 AND status='running' AND stage IS NOT ?1",
+                        params![stage, &stamp, run_id],
+                    )?;
+                }
+            }
             Ok(changed == 1)
         })
     }
@@ -487,11 +511,24 @@ impl FactorStore {
                     report,
                 },
             )?;
+            let stamp = now();
+            let folds = report.folds.len() as i64;
+            if tx
+                .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'")?
+                .exists([])?
+            {
+                tx.execute(
+                    "UPDATE tasks
+                     SET stage='归档', progress_done=?1, progress_total=?1, progress_unit='折', updated_at=?2
+                     WHERE task_id=?3",
+                    params![folds, &stamp, run_id],
+                )?;
+            }
             tx.execute(
                 "UPDATE study_combine_runs SET status='completed',result_factor_id=?1,
                     updated_at=?2,finished_at=?2,consecutive_failures=0,error_message=NULL
                  WHERE task_id=?3",
-                params![factor.id, now(), run_id],
+                params![factor.id, &stamp, run_id],
             )?;
             let saved = run_record(tx, run_id)?;
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {

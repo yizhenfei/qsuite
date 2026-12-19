@@ -286,18 +286,29 @@ impl JobManager {
             }
         });
         let stop = AtomicBool::new(*cancel.borrow());
+        let db_pool = self.db_pool().clone();
+        let task_id = task.id;
         self.with_backend(
             WorkloadId::BacktestTask(task.id),
             cancel,
             Arc::default(),
             Some(on_waiting),
-            |backend| match backend
-                .execute_request(ComputeRequest::RunBacktest(Box::new(req)), &stop)
-            {
-                Ok(ComputeResponse::BacktestCompleted(out)) => Ok(Some((hash, out))),
-                Ok(_) => Err(JobsError::External("unexpected backtest response".into())),
-                Err(ProtoError::Cancelled) => Ok(None),
-                Err(e) => Err(JobsError::External(e.to_string())),
+            |backend| {
+                let _ = db_pool.write_tx(|tx| {
+                    tx.execute(
+                        "UPDATE tasks SET stage='执行', updated_at=?1 WHERE task_id=?2 AND status='running'",
+                        rusqlite::params![super::timestamp(chrono::Utc::now()), task_id],
+                    )?;
+                    Ok::<_, rusqlite::Error>(())
+                });
+                match backend
+                    .execute_request(ComputeRequest::RunBacktest(Box::new(req)), &stop)
+                {
+                    Ok(ComputeResponse::BacktestCompleted(out)) => Ok(Some((hash, out))),
+                    Ok(_) => Err(JobsError::External("unexpected backtest response".into())),
+                    Err(ProtoError::Cancelled) => Ok(None),
+                    Err(e) => Err(JobsError::External(e.to_string())),
+                }
             },
         )
     }

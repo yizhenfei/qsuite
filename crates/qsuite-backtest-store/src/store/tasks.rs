@@ -239,6 +239,7 @@ impl BacktestStore {
             if t.status != BacktestTaskStatus::Running {
                 return Err(Error::Conflict(format!("task {id} is not running")));
             }
+            let trading_days = run.metrics.trading_days as i64;
             let saved = Self::save_run_with_lineage_in(
                 tx,
                 Some(t.study_id),
@@ -250,6 +251,17 @@ impl BacktestStore {
                 &t.request.factor_bindings,
                 run,
             )?;
+            if tx
+                .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tasks'")?
+                .exists([])?
+            {
+                tx.execute(
+                    "UPDATE tasks
+                     SET stage='保存报告', progress_done=?1, progress_total=?1, progress_unit='交易日', updated_at=?2
+                     WHERE task_id=?3",
+                    params![trading_days, now(), id],
+                )?;
+            }
             Self::finish_task_in(tx, id, Some(saved.id), None)
         })
     }
