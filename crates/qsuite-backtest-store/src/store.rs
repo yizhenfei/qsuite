@@ -362,7 +362,7 @@ impl BacktestStore {
         write_csv(
             out_dir,
             "trades.csv",
-            "order_id,trade_date,security_id,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost",
+            "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost",
             run.trades.into_iter().map(StoredBacktestTrade::csv_row),
         )?;
         Ok(run.summary)

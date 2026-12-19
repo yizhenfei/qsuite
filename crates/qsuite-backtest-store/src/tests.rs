@@ -387,6 +387,12 @@ fn saves_lists_gets_exports_and_deletes_runs() {
     assert_eq!(equity.lines().count(), 3);
     assert!(equity.contains("2024-01-03,998994.9901,1000.0100,999995.0001"));
     let trades = fs::read_to_string(out.join("trades.csv")).unwrap();
+    assert_eq!(
+        trades.lines().next(),
+        Some(
+            "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost"
+        )
+    );
     assert!(trades.contains("42,2024-01-03,510300.SH,Buy,100,10.0000,1000.0000,5.0000,0,0.0100,0"));
 
     assert_eq!(store.delete_run(&saved.id.to_string()).unwrap(), saved);

@@ -426,5 +426,116 @@ class ReconciliationTest(unittest.TestCase):
         self.assertEqual(groups["C7"]["status"],"PASS")
 
 
+class BacktestCompareTest(unittest.TestCase):
+    def test_direct_archived_and_remote_exports_reconcile_identically(self):
+        from tempfile import TemporaryDirectory
+        import backtest_compare
+
+        with TemporaryDirectory() as root_str:
+            root = Path(root_str)
+            jq_dir = root / "jq"
+            direct = root / "direct"
+            archived = root / "archived"
+            remote = root / "remote"
+            for d in (jq_dir, direct, archived, remote):
+                d.mkdir()
+
+            (jq_dir / "summary_metrics.json").write_text(
+                json.dumps(
+                    {
+                        "metrics": {
+                            "algorithm_return": "0.01",
+                            "annual_algo_return": "0.12",
+                            "benchmark_return": "0.005",
+                            "max_drawdown": "0.02",
+                            "sharpe": "1.5",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (jq_dir / "daily_returns.csv").write_text(
+                "date,nav\n2024-01-02,1.0000\n2024-01-03,1.0100\n",
+                encoding="utf-8",
+            )
+            (jq_dir / "transactions.csv").write_text(
+                "datetime,security_code,security_name,side,shares,price,commission\n"
+                "2024-01-03 09:30:00,510300.XSHG,沪深300ETF,买,100股,10.0000,5.0000\n",
+                encoding="utf-8",
+            )
+
+            metrics = {
+                "total_return": 0.01,
+                "annualized_return": 0.12,
+                "benchmark_total_return": 0.005,
+                "max_drawdown": 0.02,
+                "sharpe_ratio": 1.5,
+                "total_commission": "5.0000",
+            }
+            equity_csv = (
+                "trade_date,cash,market_value,total_equity,daily_return,benchmark_close,"
+                "benchmark_nav,drawdown,position_count,turnover_amount\n"
+                "2024-01-02,1000000.0000,0,1000000.0000,0,1000,1.0,0,0,0\n"
+                "2024-01-03,998995.0000,11005.0000,1010000.0000,0.01,1005,1.005,0,1,1000.0000\n"
+            )
+            trades_csv = (
+                "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost\n"
+                "42,2024-01-03,510300.SH,Buy,100,10.0000,1000.0000,5.0000,0,0.0100,0\n"
+            )
+
+            (direct / "summary.json").write_text(
+                json.dumps(
+                    {
+                        "strategy_meta": {"name": "etf_momentum"},
+                        "config": {"initial_cash": "1000000"},
+                        "metrics": metrics,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (direct / "equity.csv").write_text(equity_csv, encoding="utf-8")
+            (direct / "trades.csv").write_text(trades_csv, encoding="utf-8")
+
+            archived_summary = {
+                "strategy_name": "etf_momentum",
+                "initial_cash": "1000000",
+                "config": {"initial_cash": "1000000"},
+                "metrics": metrics,
+            }
+            (archived / "summary.json").write_text(json.dumps(archived_summary), encoding="utf-8")
+            (archived / "equity.csv").write_text(equity_csv, encoding="utf-8")
+            (archived / "trades.csv").write_text(trades_csv, encoding="utf-8")
+
+            (remote / "export.json").write_text(
+                json.dumps(
+                    {
+                        "summary": archived_summary,
+                        "equity_curve": [
+                            {"trade_date": "2024-01-02", "total_equity": "1000000.0000"},
+                            {"trade_date": "2024-01-03", "total_equity": "1010000.0000"},
+                        ],
+                        "trades": [
+                            {
+                                "order_id": 42,
+                                "trade_date": "2024-01-03",
+                                "security_id": "510300.SH",
+                                "side": "Buy",
+                                "qty": 100,
+                                "price": "10.0000",
+                                "commission": "5.0000",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            expected = backtest_compare.compare(jq_dir, direct)
+            self.assertEqual(expected["name"], "etf_momentum")
+            self.assertEqual(expected["trade_comparison"]["exact_match_count"], 1)
+            self.assertEqual(backtest_compare.compare(jq_dir, archived), expected)
+            self.assertEqual(backtest_compare.compare(jq_dir, remote), expected)
+
+
 if __name__=="__main__":
     unittest.main()

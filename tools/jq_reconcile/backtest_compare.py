@@ -239,20 +239,44 @@ def metric_pair(jq, qbt):
     return {"jq": as_number(jq), "qbt": as_number(qbt), "diff": as_number(difference)}
 
 
+def qbt_bundle(directory):
+    if (directory / "summary.json").is_file():
+        summary = read_json(directory, "summary.json")
+        equity = date_values(read_csv(directory, "equity.csv"), "trade_date", "total_equity")
+        fills = qbt_trades(directory)
+        return summary, equity, fills
+    if (directory / "export.json").is_file():
+        bundle = read_json(directory, "export.json")
+        summary = bundle["summary"]
+        equity = date_values(bundle["equity_curve"], "trade_date", "total_equity")
+        fills = [
+            Trade(
+                row["trade_date"],
+                normalize_symbol(row.get("symbol"), row.get("security_id")),
+                SIDE[row["side"].strip().lower()],
+                abs(int(number(row["qty"]))),
+                number(row["price"]),
+                number(row["commission"]),
+            )
+            for row in bundle["trades"]
+        ]
+        return summary, equity, fills
+    raise FileNotFoundError(f"expected summary.json or export.json in {directory}")
+
+
 def compare(jq_dir, qbt_dir):
     jq_summary = read_json(jq_dir, "summary_metrics.json")
-    qbt_summary = read_json(qbt_dir, "summary.json")
+    qbt_summary, qbt_equity, qbt_fills = qbt_bundle(qbt_dir)
     jq_metrics = jq_summary["metrics"]
     qbt_metrics = qbt_summary["metrics"]
     jq_nav = date_values(read_csv(jq_dir, "daily_returns.csv"), "date", "nav")
-    qbt_equity = date_values(read_csv(qbt_dir, "equity.csv"), "trade_date", "total_equity")
-    initial_cash = number(qbt_summary["config"]["initial_cash"])
+    raw_cash = (qbt_summary.get("config") or {}).get("initial_cash") or qbt_summary.get("initial_cash")
+    initial_cash = number(raw_cash)
     if initial_cash <= 0:
         raise ValueError("qsuite initial cash must be positive")
     qbt_nav = {date: equity / initial_cash for date, equity in qbt_equity.items()}
 
     jq_fills, unfilled = jq_trades(jq_dir)
-    qbt_fills = qbt_trades(qbt_dir)
     metrics = {
         field: metric_pair(jq_metrics[jq_field], qbt_metrics[qbt_field])
         for field, jq_field, qbt_field in [
@@ -267,9 +291,14 @@ def compare(jq_dir, qbt_dir):
     metrics["total_commission"] = metric_pair(
         sum(trade.commission for trade in jq_fills), qbt_metrics["total_commission"],
     )
+    strategy_name = (
+        jq_summary.get("strategy")
+        or (qbt_summary.get("strategy_meta") or {}).get("name")
+        or qbt_summary.get("strategy_name")
+    )
     return {
         "slug": jq_dir.resolve().name,
-        "name": jq_summary.get("strategy") or qbt_summary["strategy_meta"]["name"],
+        "name": strategy_name,
         "start_date": (jq_summary.get("configured_start_date") or min(jq_nav))[:10],
         "end_date": (jq_summary.get("configured_end_date") or max(jq_nav))[:10],
         "jq_days": len(jq_nav),
