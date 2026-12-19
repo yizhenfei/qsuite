@@ -6,7 +6,8 @@
 FROM node:22-bookworm-slim AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --include=dev
+RUN --mount=type=cache,id=qsuite-npm-cache,target=/root/.npm \
+    npm ci --include=dev
 COPY web/ ./
 RUN npm run build
 
@@ -29,18 +30,43 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # -----------------------------------------------------------------------------
 FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
-ARG QSUITE_BUILD_ID=""
-ENV QSUITE_BUILD_ID=${QSUITE_BUILD_ID}
+ARG TARGETARCH
 COPY Cargo.toml Cargo.lock qsuited.toml.example qworker.toml.example ./
 COPY data/ ./data/
 COPY crates/ ./crates/
 COPY bins/ ./bins/
-RUN cargo build --release --locked \
-    --bin qsuited \
-    --bin qworker \
-    --bin qdata \
-    --bin qfactor \
-    --bin qbacktest
+ARG QSUITE_BUILD_ID=""
+ENV QSUITE_BUILD_ID=${QSUITE_BUILD_ID}
+RUN --mount=type=cache,id=qsuite-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=qsuite-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=qsuite-cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked \
+      --bin qsuited \
+      --bin qworker \
+      --bin qdata \
+      --bin qfactor \
+      --bin qbacktest \
+    && mkdir -p /out \
+    && cp /src/target/release/qsuited \
+          /src/target/release/qworker \
+          /src/target/release/qdata \
+          /src/target/release/qfactor \
+          /src/target/release/qbacktest \
+          /out/
+
+# -----------------------------------------------------------------------------
+# Stage 3.5: Minimal release payload (binaries + web static assets only)
+# Used by scripts/deploy-prod.sh to transfer only the ~25-30 MiB app payload.
+# -----------------------------------------------------------------------------
+FROM scratch AS artifacts
+COPY --from=rust-builder \
+    /out/qsuited \
+    /out/qworker \
+    /out/qdata \
+    /out/qfactor \
+    /out/qbacktest \
+    /bin/
+COPY --from=web-builder /src/web/dist /web/dist
 
 # -----------------------------------------------------------------------------
 # Stage 4: Unified Runtime Image (Master qsuited + Remote stateless qworker)
@@ -82,11 +108,11 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH="/usr/local/c
 
 # Frequently updated application layer placed last for fast incremental push/pull
 COPY --from=rust-builder \
-    /src/target/release/qsuited \
-    /src/target/release/qworker \
-    /src/target/release/qdata \
-    /src/target/release/qfactor \
-    /src/target/release/qbacktest \
+    /out/qsuited \
+    /out/qworker \
+    /out/qdata \
+    /out/qfactor \
+    /out/qbacktest \
     /usr/local/bin/
 COPY --from=web-builder /src/web/dist /app/web/dist
 
