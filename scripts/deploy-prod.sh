@@ -130,9 +130,12 @@ SSH_OPTS=(
 )
 
 # 3. 本地构建 linux/amd64 产物
+# 显式关闭 provenance / SBOM 附加层，避免生成多余的 unknown/unknown 证明子 manifest
 COMMON_BUILD_ARGS=(
   buildx build
   --platform linux/amd64
+  --provenance=false
+  --sbom=false
   --build-arg "QSUITE_BUILD_ID=${BUILD_ID}"
 )
 if [[ "${NO_CACHE}" -eq 1 ]]; then
@@ -194,6 +197,50 @@ docker tag "${SRC_IMG}" "${BASE_TAG}"
 docker tag "${SRC_IMG}" "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
 docker tag "${SRC_IMG}" "127.0.0.1:5000/qsuite:latest"
 docker rmi "${SRC_IMG}" >/dev/null 2>&1 || true
+
+# 若目标 tag 曾被旧版 --delete-untagged 误删子 manifest，先移除残缺顶层 index 确保重推完整入库
+python3 - "${CURRENT_SHA}" "latest" <<'PY'
+import json, sys, urllib.error, urllib.request
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+BASE = "http://127.0.0.1:5000/v2/qsuite/manifests"
+for tag in dict.fromkeys(sys.argv[1:]):
+    try:
+        req = urllib.request.Request(f"{BASE}/{tag}", headers={"Accept": ACCEPT})
+        with opener.open(req, timeout=5) as resp:
+            top_digest = resp.headers.get("Docker-Content-Digest")
+            doc = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            continue
+        raise
+    broken = False
+    for child in doc.get("manifests") or []:
+        d = child.get("digest")
+        if not d:
+            continue
+        try:
+            with opener.open(urllib.request.Request(f"{BASE}/{d}", method="HEAD", headers={"Accept": ACCEPT}), timeout=5):
+                pass
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                broken = True
+                break
+            raise
+    if broken and top_digest:
+        try:
+            with opener.open(urllib.request.Request(f"{BASE}/{top_digest}", method="DELETE"), timeout=5):
+                pass
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+PY
+
 docker push "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
 docker push "127.0.0.1:5000/qsuite:latest"
 REMOTE_FULL
@@ -226,10 +273,58 @@ COPY bin/ /usr/local/bin/
 COPY web/dist /app/web/dist
 DOCKERFILE
 
-docker build -q \
+docker buildx build \
+  --platform linux/amd64 \
+  --provenance=false \
+  --sbom=false \
+  --load \
+  -q \
   -t "127.0.0.1:5000/qsuite:${CURRENT_SHA}" \
   -t "127.0.0.1:5000/qsuite:latest" \
   "${WORK_DIR}"
+
+# 若目标 tag 曾被旧版 --delete-untagged 误删子 manifest，先移除残缺顶层 index 确保重推完整入库
+python3 - "${CURRENT_SHA}" "latest" <<'PY'
+import json, sys, urllib.error, urllib.request
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+BASE = "http://127.0.0.1:5000/v2/qsuite/manifests"
+for tag in dict.fromkeys(sys.argv[1:]):
+    try:
+        req = urllib.request.Request(f"{BASE}/{tag}", headers={"Accept": ACCEPT})
+        with opener.open(req, timeout=5) as resp:
+            top_digest = resp.headers.get("Docker-Content-Digest")
+            doc = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            continue
+        raise
+    broken = False
+    for child in doc.get("manifests") or []:
+        d = child.get("digest")
+        if not d:
+            continue
+        try:
+            with opener.open(urllib.request.Request(f"{BASE}/{d}", method="HEAD", headers={"Accept": ACCEPT}), timeout=5):
+                pass
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                broken = True
+                break
+            raise
+    if broken and top_digest:
+        try:
+            with opener.open(urllib.request.Request(f"{BASE}/{top_digest}", method="DELETE"), timeout=5):
+                pass
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+PY
 
 docker push "127.0.0.1:5000/qsuite:${CURRENT_SHA}"
 docker push "127.0.0.1:5000/qsuite:latest"
@@ -268,22 +363,132 @@ fi
 
 printf '%s\n' "${CURRENT_SHA}" > .last_deployed_sha
 
-# 清理私有 registry 旧 tag（保留 latest + 当前 SHA + 上一个 SHA）
-tags_json="$(curl --noproxy '*' -fsS http://127.0.0.1:5000/v2/qsuite/tags/list || echo '{}')"
-OLD_TAGS="$(python3 -c 'import json,sys; keep={"latest",sys.argv[1],sys.argv[2]}; print("\n".join(t for t in (json.loads(sys.argv[3]).get("tags") or []) if t not in keep))' "${CURRENT_SHA}" "${prev_keep}" "${tags_json}")"
+# 清理私有 registry 旧 tag（保留 latest + 当前 SHA + 上一个完好 SHA）
+# 注意：Docker 29 (containerd image store) 推送的顶层对象为 OCI Image Index，子 manifest 无独立 tag；
+# registry:2 (v2.8) 的 `garbage-collect --delete-untagged` 不识别 OCI Index 子引用，会误删有效子 manifest。
+# 因此这里通过 Registry HTTP API 显式按引用计数删除旧 tag 的顶层 Index 与孤儿子 manifest，
+# 再执行不带 `--delete-untagged` 的 `garbage-collect` 安全回收无主 blob，并在回收后校验算力机拉取完整性。
+python3 - "${CURRENT_SHA}" "${prev_keep}" <<'PY'
+import json, sys, urllib.error, urllib.request
 
-for tag in ${OLD_TAGS}; do
-  digest="$(curl --noproxy '*' -fsSI \
-    -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-    "http://127.0.0.1:5000/v2/qsuite/manifests/${tag}" \
-    | awk 'tolower($1)=="docker-content-digest:" {gsub("\r","",$2); print $2}' || true)"
-  if [ -n "${digest}" ]; then
-    curl --noproxy '*' -fsS -X DELETE "http://127.0.0.1:5000/v2/qsuite/manifests/${digest}" >/dev/null 2>&1 || true
-  fi
-done
+current_sha, prev_keep = sys.argv[1], sys.argv[2]
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+REPO = "http://127.0.0.1:5000/v2/qsuite"
 
-docker exec qsuite-registry /bin/registry garbage-collect --delete-untagged /etc/docker/registry/config.yml >/dev/null 2>&1 || true
+def fetch_manifest(ref):
+    req = urllib.request.Request(f"{REPO}/manifests/{ref}", headers={"Accept": ACCEPT})
+    with opener.open(req, timeout=5) as resp:
+        return resp.headers.get("Docker-Content-Digest"), json.loads(resp.read().decode("utf-8"))
+
+def head_ok(path):
+    try:
+        with opener.open(urllib.request.Request(f"{REPO}/{path}", method="HEAD", headers={"Accept": ACCEPT}), timeout=5):
+            return True
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False
+        raise
+
+try:
+    with opener.open(urllib.request.Request(f"{REPO}/tags/list"), timeout=5) as resp:
+        tags = json.loads(resp.read().decode("utf-8")).get("tags") or []
+except urllib.error.HTTPError as e:
+    tags = [] if e.code == 404 else (_ for _ in ()).throw(e)
+
+keep_tags = {"latest", current_sha}
+if prev_keep and prev_keep in tags:
+    keep_tags.add(prev_keep)
+
+tag_info = {}
+for tag in tags:
+    try:
+        top_digest, doc = fetch_manifest(tag)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            continue
+        raise
+    children = [m["digest"] for m in (doc.get("manifests") or []) if m.get("digest")]
+    healthy = all(head_ok(f"manifests/{d}") for d in children)
+    tag_info[tag] = (top_digest, children, healthy)
+
+# 若上一个保留 tag 已残缺，不再保留以免残留无效引用
+if prev_keep in keep_tags and not tag_info.get(prev_keep, (None, [], False))[2]:
+    keep_tags.discard(prev_keep)
+
+protected = set()
+for tag in keep_tags:
+    info = tag_info.get(tag)
+    if not info:
+        continue
+    top_digest, children, _ = info
+    if top_digest:
+        protected.add(top_digest)
+    protected.update(children)
+
+to_delete = []
+for tag, (top_digest, children, _) in tag_info.items():
+    if tag in keep_tags:
+        continue
+    if top_digest and top_digest not in protected:
+        to_delete.append(top_digest)
+    for child in children:
+        if child not in protected:
+            to_delete.append(child)
+
+for digest in dict.fromkeys(to_delete):
+    try:
+        with opener.open(urllib.request.Request(f"{REPO}/manifests/{digest}", method="DELETE"), timeout=5):
+            pass
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+PY
+
+docker exec qsuite-registry /bin/registry garbage-collect /etc/docker/registry/config.yml >/dev/null 2>&1 || true
 docker image prune -f >/dev/null 2>&1 || true
+
+# 端到端校验 latest 与当前 SHA 在 GC 后仍具备完整 linux/amd64 manifest 及全部层 blob，杜绝算力机拉取 404
+python3 - "${CURRENT_SHA}" "latest" <<'PY'
+import json, sys, urllib.request
+
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+REPO = "http://127.0.0.1:5000/v2/qsuite"
+
+def get_manifest(ref):
+    req = urllib.request.Request(f"{REPO}/manifests/{ref}", headers={"Accept": ACCEPT})
+    with opener.open(req, timeout=5) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+for tag in dict.fromkeys(sys.argv[1:]):
+    doc = get_manifest(tag)
+    if "manifests" in doc:
+        amd64 = [
+            m["digest"]
+            for m in doc["manifests"]
+            if m.get("platform", {}).get("os") == "linux"
+            and m.get("platform", {}).get("architecture") == "amd64"
+        ]
+        if not amd64:
+            raise SystemExit(f"registry 校验失败: qsuite:{tag} 缺少 linux/amd64 子 manifest")
+        doc = get_manifest(amd64[0])
+    blobs = [doc["config"]["digest"], *(layer["digest"] for layer in doc.get("layers") or [])]
+    for digest in blobs:
+        req = urllib.request.Request(f"{REPO}/blobs/{digest}", method="HEAD")
+        with opener.open(req, timeout=5):
+            pass
+PY
 REMOTE_RESTART
 
 log "部署完成！当前运行版本: ${BUILD_SHA}"
