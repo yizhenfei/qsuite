@@ -557,7 +557,7 @@ impl TaskContext {
             let cp=db.query_row("SELECT * FROM task_checkpoints WHERE task_id=?",[id],TaskCheckpoint::from_row).optional()?;
             if let Some(c)=&cp {
                 validate_checkpoint(m.layout(),c)?;
-                let cursor=serde_json::from_str::<serde_json::Value>(&c.cursor_json)?;
+                let cursor=checkpoint_inputs(state.kind,c)?;
                 let matches_input=match state.kind {
                     TaskKind::FactorSet=>db.query_row(FACTOR_SET_INPUTS,[id],|r|r.get(0))?,
                     TaskKind::Gru=>db.query_row("SELECT json_object('segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",[id],|r|r.get(0))?,
@@ -588,6 +588,16 @@ impl TaskContext {
             Err(e) => TaskOutcome::Failed(e.to_string()),
         }
     }
+}
+
+fn checkpoint_inputs(kind: TaskKind, checkpoint: &TaskCheckpoint) -> Result<serde_json::Value> {
+    let mut cursor = serde_json::from_str::<serde_json::Value>(&checkpoint.cursor_json)?;
+    if kind == TaskKind::FactorSet
+        && let Some(inputs) = cursor.as_object_mut()
+    {
+        inputs.remove("orthogonal");
+    }
+    Ok(cursor)
 }
 
 fn validate_checkpoint(layout: &StorageLayout, c: &TaskCheckpoint) -> Result<()> {

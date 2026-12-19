@@ -116,6 +116,11 @@ impl Drop for PrefetchGuard {
 
 pub type ChunkCallback<'a> =
     dyn FnMut(&mut dyn KernelBackend, Range<usize>, ComputeResponse) -> Result<(), ProtoError> + 'a;
+pub type ExactFeed<'a> = dyn FnMut(
+        &mut dyn KernelBackend,
+        Option<ExactDedupOutput>,
+    ) -> Result<Option<ExactDedupBatch>, ProtoError>
+    + 'a;
 pub trait AsKernelBackend {
     fn as_kernel_backend(&mut self) -> &mut dyn KernelBackend;
 }
@@ -173,6 +178,32 @@ pub trait KernelBackend: AsKernelBackend {
             }
         }
         Ok(())
+    }
+
+    fn execute_exact_stream(
+        &mut self,
+        stop: &AtomicBool,
+        feed: &mut ExactFeed<'_>,
+    ) -> Result<(), ProtoError> {
+        let mut completed = None;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err(ProtoError::Cancelled);
+            }
+            let Some(batch) = feed(self.as_kernel_backend(), completed.take())? else {
+                return Ok(());
+            };
+            completed = Some(if batch.candidates.is_empty() {
+                ExactDedupOutput::default()
+            } else {
+                let ComputeResponse::DedupCompleted(out) =
+                    self.execute_request(ComputeRequest::ExactDedup(batch), stop)?
+                else {
+                    return Err(ProtoError::Invalid("expected DedupCompleted"));
+                };
+                out
+            });
+        }
     }
 
     fn report_supply(&mut self, _kind: ComputeKind, _units: usize, _max_parallelism: usize) {}

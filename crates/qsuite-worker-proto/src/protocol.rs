@@ -112,7 +112,7 @@ pub struct ChunkExecStats {
     pub memory_wait_ms: u64,
     pub queue_wait_ms: u64,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum ComputeKind {
     RunGruTrain,
     EvalGru,
@@ -248,7 +248,7 @@ impl ComputeRequest {
                 } else {
                     0
                 };
-                n.saturating_mul(b.added_reps.len())
+                n.saturating_mul(b.representative_count.max(b.added_reps.len()))
                     .saturating_add(intra_pairs)
             }
             _ => 1,
@@ -696,10 +696,25 @@ pub struct CurateScreenBatch {
     pub fp: FingerprintConfig,
     pub base_revision: u64,
     pub new_revision: u64,
+    pub representative_count: usize,
     pub added_reps: Vec<WireCurationRep>,
     pub removed_rep_ids: Vec<i64>,
     pub candidates: Vec<WireCurationRep>,
+    #[serde(skip)]
     pub blobs: Vec<u8>,
+}
+impl CurateScreenBatch {
+    pub fn expanded_bytes(&self) -> Result<usize, ProtoError> {
+        self.added_reps
+            .iter()
+            .chain(&self.candidates)
+            .try_fold(0usize, |total, rep| {
+                total
+                    .checked_add(rep.fingerprint.expanded_len()?)
+                    .filter(|&bytes| bytes <= crate::MAX_MESSAGE_BYTES)
+                    .ok_or(ProtoError::TooLarge)
+            })
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireCurationRep {

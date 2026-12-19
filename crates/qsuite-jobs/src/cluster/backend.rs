@@ -337,11 +337,34 @@ impl Dispatch {
         if !s.settle(&a, stats, false) {
             return Ok(());
         }
-        if s.batches[&a.batch_id].pinned_worker.is_some() {
+        let batch = s.batches.get_mut(&a.batch_id).unwrap();
+        if batch.pinned_worker.is_some() {
             return Err(error);
         }
         let mut c = a.chunk;
         c.failures += 1;
+        c.avoid = Some(a.worker);
+        c.memory_retry = matches!(error, ProtoError::InsufficientMemory(_));
+        if c.memory_retry || matches!(error, ProtoError::TooLarge) {
+            let mid = batch.input.split_point(&c.range);
+            let try_larger = c.memory_retry && c.failures == 1 && mid.is_some() && {
+                let local = self.cluster.local_limit() > 0;
+                self.cluster.nodes.lock().unwrap().values().any(|n| {
+                    n.usable(local)
+                        && n.hello.memory_limit_mb > a.memory
+                        && !n.telemetry.memory_pressure
+                        && n.hello.capabilities.supports(&batch.input.payload)
+                })
+            };
+            tracing::warn!(task_id = ?self.workload.task_id(), worker = a.worker,
+                kind = ?batch.input.payload.kind(), range = ?c.range, attempt = c.failures,
+                split = mid.is_some() && !try_larger, %error, "worker rejected chunk");
+            if !try_larger && let Some(mid) = mid {
+                batch.retry_smaller(c, mid);
+                self.cluster.updates.send_replace(());
+                return Ok(());
+            }
+        }
         if c.failures >= 3
             && let Some(id) = self.workload.task_id()
         {
@@ -355,17 +378,15 @@ impl Dispatch {
         if c.failures >= 4 {
             return Err(error);
         }
-        c.avoid = Some(a.worker);
         c.retry_at = Instant::now() + Duration::from_millis(100 << (c.failures - 1));
         match error {
-            ProtoError::InsufficientMemory(_) => {
-                c.min_memory = a.memory.saturating_add(1);
-                c.retry_at = Instant::now();
-            }
-            ProtoError::ManifestMismatch(_) | ProtoError::Storage(_) => {}
+            ProtoError::InsufficientMemory(_) if c.failures == 1 => c.retry_at = Instant::now(),
+            ProtoError::InsufficientMemory(_)
+            | ProtoError::ManifestMismatch(_)
+            | ProtoError::Storage(_) => {}
             _ => return Err(error),
         }
-        s.batches.get_mut(&a.batch_id).unwrap().retries.push(c);
+        batch.retries.push(c);
         self.cluster.updates.send_replace(());
         Ok(())
     }
@@ -442,29 +463,27 @@ impl Dispatch {
         state: &mut WorkerWait,
         pinned_worker: Option<u64>,
         payload: Option<&ComputeRequest>,
-        min_memory: u64,
+        waiting_for_memory: bool,
     ) -> Result<bool, ProtoError> {
         let cluster = &self.cluster;
         loop {
             self.check_drain()?;
-            let (local, online, capable, memory) = {
+            let (local, online, capable) = {
                 let nodes = cluster.nodes.lock().unwrap();
                 let local_enabled = cluster.local_limit() > 0;
                 let mut local = false;
                 let mut online = false;
                 let mut capable = false;
-                let mut memory = false;
                 for (&id, n) in nodes.iter() {
                     local |= !n.remote() && (n.active() || n.manual);
                     if n.usable(local_enabled) && pinned_worker.is_none_or(|target| target == id) {
                         online = true;
                         if payload.is_none_or(|req| n.hello.capabilities.supports(req)) {
                             capable = true;
-                            memory |= n.hello.memory_limit_mb >= min_memory;
                         }
                     }
                 }
-                (local, online, capable, memory)
+                (local, online, capable)
             };
             if let Some(id) = pinned_worker
                 && !online
@@ -504,17 +523,12 @@ impl Dispatch {
                     }
                 )));
             }
-            if min_memory > 0 && !memory && !can_scale {
-                return Err(ProtoError::InsufficientMemory(format!(
-                    "no compatible worker with at least {min_memory} MiB"
-                )));
-            }
             if !online && self.drain.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
             }
             let reason = if !online || !capable {
                 Some("worker")
-            } else if min_memory > 0 && !memory {
+            } else if waiting_for_memory {
                 Some("memory")
             } else {
                 None
@@ -536,7 +550,7 @@ impl Dispatch {
                 return Err(ProtoError::Cancelled);
             }
             self.epoch = Some(self.context()?.0);
-            if self.workers_ready(&mut state, None, None, 0).await? {
+            if self.workers_ready(&mut state, None, None, false).await? {
                 let nodes = self.cluster.nodes.lock().unwrap();
                 let local = self.cluster.local_limit() > 0;
                 let shards: Vec<_> = nodes
@@ -601,13 +615,10 @@ impl Dispatch {
                     ordered.push((worker, response));
                 }
             }
-            let (pending, min_memory) = {
+            let (pending, waiting_for_memory) = {
                 let s = cluster.scheduler.lock().unwrap();
                 let b = &s.batches[&ticket.1];
-                (
-                    b.pending(),
-                    b.retries.iter().map(|c| c.min_memory).max().unwrap_or(0),
-                )
+                (b.pending(), b.waiting_for_memory())
             };
             if !pending && tasks.is_empty() {
                 self.context()?;
@@ -620,9 +631,15 @@ impl Dispatch {
                 return Err(ProtoError::Cancelled);
             }
             if pending {
-                self.workers_ready(&mut state, pinned_worker, Some(&input.payload), min_memory)
-                    .await?;
+                self.workers_ready(
+                    &mut state,
+                    pinned_worker,
+                    Some(&input.payload),
+                    waiting_for_memory,
+                )
+                .await?;
                 if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
+                    state.set(None);
                     if let Err(e) = self.send(&input, &a) {
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
                             n.complete(a.req_id, cluster.grace);
@@ -660,6 +677,23 @@ pub(crate) struct ClusterComputeBackend {
     telemetry: WorkerTelemetry,
 }
 impl ClusterComputeBackend {
+    fn fork_backend(&self) -> Self {
+        let mut fork = Self::new(
+            self.dispatch.cluster.clone(),
+            self.dispatch.workload,
+            self.cancel.clone(),
+            self.dispatch.drain.clone(),
+        );
+        fork.runtime = self
+            .runtime
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        fork.dispatch.on_waiting = self.dispatch.on_waiting.clone();
+        fork.dispatch.epoch = self.dispatch.epoch;
+        fork.dispatch.manifest = self.dispatch.manifest.clone();
+        fork.dispatch.scope = self.dispatch.scope.clone();
+        fork
+    }
     #[cfg(test)]
     pub(super) fn expire_first_attempt(&mut self) {
         self.dispatch.timeout = Some(Duration::from_millis(20));
@@ -821,14 +855,10 @@ impl ClusterComputeBackend {
         if let ComputeRequest::ExactDedup(batch) = &req {
             self.dispatch.scope.clone_from(&batch.panel_scope)
         }
+        let input = Arc::new(Input::new(req, self.dispatch.manifest.clone())?);
         let (_ticket, results) = self
             .dispatch
-            .run(
-                Arc::new(Input::new(req, self.dispatch.manifest.clone())?),
-                pinned_worker,
-                None,
-                progress_tx,
-            )
+            .run(input.clone(), pinned_worker, None, progress_tx)
             .await?;
         let mut best = 0;
         let mut responses = Vec::new();
@@ -836,7 +866,7 @@ impl ClusterComputeBackend {
             self.observe_response(id, &out, &mut best);
             responses.push(out)
         }
-        merge_compute_responses(responses)
+        input.merge(responses)
     }
     fn observe_response(&mut self, id: u64, out: &ComputeResponse, best: &mut usize) {
         self.touched.insert(id);
@@ -1049,6 +1079,97 @@ fn run_until_cancelled<T>(
 }
 
 impl KernelBackend for ClusterComputeBackend {
+    fn execute_exact_stream(
+        &mut self,
+        stop: &AtomicBool,
+        feed: &mut ExactFeed<'_>,
+    ) -> Result<(), ProtoError> {
+        use std::collections::VecDeque;
+        self.refresh_manifest()?;
+        self.dispatch.epoch = Some(self.dispatch.context()?.0);
+        let handle = self
+            .runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current);
+        let mut tasks = JoinSet::new();
+        let mut queue = VecDeque::new();
+        let mut completed = None;
+        let mut exhausted = false;
+        let mut cancel = self.cancel.clone();
+        let result = (|| {
+            loop {
+                self.dispatch.check_drain()?;
+                if stop.load(Ordering::Acquire) || *cancel.borrow() {
+                    return Err(ProtoError::Cancelled);
+                }
+                if !exhausted || completed.is_some() {
+                    if let Some(batch) = feed(self, completed.take())? {
+                        let (tx, rx) = oneshot::channel();
+                        let mut fork = self.fork_backend();
+                        tasks.spawn_on(
+                            async move {
+                                let result = if batch.candidates.is_empty() {
+                                    Ok(ExactDedupOutput::default())
+                                } else {
+                                    match fork
+                                        .compute_on(ComputeRequest::ExactDedup(batch), None, None)
+                                        .await
+                                    {
+                                        Ok(ComputeResponse::DedupCompleted(out)) => Ok(out),
+                                        Ok(_) => {
+                                            Err(ProtoError::Invalid("expected DedupCompleted"))
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                };
+                                let _ = tx.send(result);
+                            },
+                            &handle,
+                        );
+                        queue.push_back(rx);
+                    } else {
+                        exhausted = true;
+                    }
+                }
+                if queue.is_empty() {
+                    return Ok(());
+                }
+                let threads = self
+                    .dispatch
+                    .cluster
+                    .nodes
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|n| n.usable(self.dispatch.cluster.local_limit() > 0))
+                    .map(Node::effective_threads)
+                    .sum::<usize>();
+                let depth = threads.div_ceil(16).clamp(2, 6);
+                let can_submit = !exhausted && queue.len() < depth;
+                let first = queue.front_mut().unwrap();
+                if can_submit {
+                    match first.try_recv() {
+                        Ok(out) => completed = Some(out?),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => continue,
+                        Err(_) => return Err(ProtoError::Invalid("exact stream closed")),
+                    }
+                } else {
+                    completed=Some(handle.block_on(async {
+                        tokio::select!{
+                            biased;
+                            Ok(_)=cancel.wait_for(|v|*v)=>Err(ProtoError::Cancelled),
+                            _=async {while !stop.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err(ProtoError::Cancelled),
+                            out=first=>out.map_err(|_|ProtoError::Invalid("exact stream closed"))?,
+                        }
+                    })?);
+                }
+                queue.pop_front();
+                while tasks.try_join_next().is_some() {}
+            }
+        })();
+        handle.block_on(tasks.shutdown());
+        result
+    }
     fn execute_request_stream(
         &mut self,
         req: ComputeRequest,
@@ -1105,21 +1226,7 @@ impl KernelBackend for ClusterComputeBackend {
         });
     }
     fn fork(&self) -> Option<Box<dyn KernelBackend + Send>> {
-        let mut fork = Self::new(
-            self.dispatch.cluster.clone(),
-            self.dispatch.workload,
-            self.cancel.clone(),
-            self.dispatch.drain.clone(),
-        );
-        fork.runtime = self
-            .runtime
-            .clone()
-            .or_else(|| tokio::runtime::Handle::try_current().ok());
-        fork.dispatch.on_waiting = self.dispatch.on_waiting.clone();
-        fork.dispatch.epoch = self.dispatch.epoch;
-        fork.dispatch.manifest = self.dispatch.manifest.clone();
-        fork.dispatch.scope = self.dispatch.scope.clone();
-        Some(Box::new(fork))
+        Some(Box::new(self.fork_backend()))
     }
     fn screen_nodes(&mut self, stop: &AtomicBool) -> Result<Vec<ScreenShardNode>, ProtoError> {
         let _enter = self.runtime.as_ref().map(|h| h.enter());

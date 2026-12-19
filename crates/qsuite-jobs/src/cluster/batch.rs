@@ -1,5 +1,7 @@
 use super::*;
 use std::ops::Range;
+mod exact;
+use exact::ExactPlan;
 
 #[derive(Default)]
 struct Size(usize);
@@ -41,6 +43,7 @@ pub(super) struct Input {
     offsets: Vec<usize>,
     frame_budget: usize,
     max_chunk_items: Option<usize>,
+    exact: Option<ExactPlan>,
 }
 
 fn offsets<T: Serialize>(items: &[T]) -> Result<Vec<usize>, ProtoError> {
@@ -66,6 +69,7 @@ impl Input {
         use ComputeRequest::*;
         let mut ends = Vec::new();
         let mut ref_version = None;
+        let mut exact = None;
         let mut work_units = payload.estimated_units().max(1);
         let mut max_parallelism = usize::MAX;
         let offsets = match &payload {
@@ -108,13 +112,19 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
+            ExactDedup(b) => {
+                let plan = ExactPlan::new(b)?;
+                work_units = plan.len().max(1);
+                max_parallelism = work_units;
+                exact = Some(plan);
+                Vec::new()
+            }
             RunGruTrain(_)
             | EvalGru(_)
             | RunCombine(_)
             | EvalSingleFactor(_)
             | EvalLgbm(_)
-            | RefreshFingerprints(_)
-            | ExactDedup(_) => Vec::new(),
+            | RefreshFingerprints(_) => Vec::new(),
             FinalizeRound(_) => {
                 return Err(ProtoError::Invalid("control message in compute queue"));
             }
@@ -137,6 +147,7 @@ impl Input {
             offsets,
             frame_budget: 0,
             max_chunk_items: max_chunk_items.map(|n| n.max(1)),
+            exact,
         };
         if !input.offsets.is_empty() {
             let len = input.offsets.len() - 1;
@@ -168,16 +179,31 @@ impl Input {
         Ok(())
     }
     pub fn len(&self) -> usize {
-        self.ends.last().copied().unwrap_or(1)
+        if self.exact.is_some() {
+            self.work_units
+        } else {
+            self.ends.last().copied().unwrap_or(1)
+        }
     }
     pub fn units(&self, range: Range<usize>) -> usize {
-        if self.ends.is_empty() {
+        if self.ends.is_empty() && self.exact.is_none() {
             self.work_units
         } else {
             range.len()
         }
     }
+    pub fn split_point(&self, range: &Range<usize>) -> Option<usize> {
+        if self.exact.is_some() {
+            return (range.len() > 1).then(|| range.start + range.len() / 2);
+        }
+        let first = self.ends.partition_point(|&n| n <= range.start);
+        let last = self.ends.partition_point(|&n| n < range.end);
+        (first < last).then(|| self.ends[first + (last - first - 1) / 2])
+    }
     pub fn end(&self, start: usize, target: usize) -> Result<usize, ProtoError> {
+        if let Some(plan) = &self.exact {
+            return Ok(plan.end(start, target));
+        }
         if self.ends.is_empty() {
             return Ok(1);
         }
@@ -194,10 +220,19 @@ impl Input {
         Ok(end)
     }
     pub fn slice(&self, range: Range<usize>) -> ComputeRequest {
+        if let (Some(plan), ComputeRequest::ExactDedup(b)) = (&self.exact, &self.payload) {
+            return ComputeRequest::ExactDedup(plan.slice(b, range));
+        }
         if self.ends.is_empty() {
             return self.payload.clone();
         }
         slice_request_range(&self.payload, range)
+    }
+    pub fn merge(&self, responses: Vec<ComputeResponse>) -> Result<ComputeResponse, ProtoError> {
+        match &self.payload {
+            ComputeRequest::ExactDedup(b) => ExactPlan::merge(b, responses),
+            _ => merge_compute_responses(responses),
+        }
     }
     pub fn validate(&self, range: Range<usize>, out: &ComputeResponse) -> Result<(), ProtoError> {
         use ComputeRequest::*;
@@ -295,17 +330,10 @@ impl Input {
                             .iter()
                             .map(|m| (m.fold_index, m.pred_start, m.pred_end)))
             }
-            (ExactDedup(b), DedupCompleted(o)) => {
-                b.candidates.len() == o.historical_conflicts_by_pos.len()
-                    && b.candidates.iter().all(|candidate| {
-                        o.historical_conflicts_by_pos
-                            .contains_key(&candidate.candidate_pos)
-                    })
-                    && b.intra_round_pairs.iter().copied().eq(o
-                        .intra_round_corrs
-                        .iter()
-                        .map(|&(left, right, _)| (left, right)))
-            }
+            (ExactDedup(b), DedupCompleted(o)) => self
+                .exact
+                .as_ref()
+                .is_some_and(|plan| plan.valid(b, range, o)),
             (PrepareSeedEval(_), SeedEvalPrepared(_))
             | (PrepareCuration(_), CurationPrepared(_))
             | (RunBacktest(_), BacktestCompleted(_))
@@ -328,6 +356,7 @@ fn check_blobs<'a>(
     for fp in fps {
         let bytes = fp.data.bytes(blobs)?;
         if fp.data.offset as usize != offset
+            || fp.encoding != FingerprintEncoding::Raw
             || fp.security_count.checked_mul(fp.sample_days) != Some(bytes.len())
             || (fp.security_count, fp.sample_days) != meta.expected_dims
             || fp.fp_config_hash != meta.fp_config_hash

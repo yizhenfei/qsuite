@@ -1,5 +1,265 @@
 use super::*;
 
+fn exact_sample(replace: bool) -> ExactDedupBatch {
+    ExactDedupBatch {
+        eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+        warmup_days: 4,
+        fp: Default::default(),
+        panel_scope: "scope".into(),
+        dedup_gate: DedupGateConfig {
+            allow_replace: replace,
+            ..Default::default()
+        },
+        candidates: [
+            (40, vec![8, 7, 6, 5]),
+            (11, vec![]),
+            (73, vec![7]),
+            (15, vec![]),
+        ]
+        .into_iter()
+        .map(|(pos, ids)| DedupCandidateSpec {
+            candidate_pos: pos,
+            historical_suspect_ids: ids,
+            expr_toml: pos.to_string(),
+            expr_hash: format!("h{pos}"),
+        })
+        .collect(),
+        historical_factors: (5..=8).map(|id| (id, id.to_string())).collect(),
+        intra_round_pairs: vec![(40, 11), (11, 73), (40, 11), (73, 40)],
+    }
+}
+
+fn exact_reply(b: &ExactDedupBatch) -> ComputeResponse {
+    let mut out = ExactDedupOutput::default();
+    for c in &b.candidates {
+        let mut hits = vec![];
+        for &id in &c.historical_suspect_ids {
+            assert!(b.historical_factors.iter().any(|i| i.0 == id));
+            out.dedup.history_pairs += 1;
+            hits.push((id, 0.9));
+            if !b.dedup_gate.allow_replace {
+                break;
+            }
+            out.replacement_portfolios.insert(id, (Some(0.5), None));
+        }
+        out.historical_conflicts_by_pos
+            .insert(c.candidate_pos, hits);
+    }
+    for &(a, z) in &b.intra_round_pairs {
+        assert!(
+            [a, z]
+                .iter()
+                .all(|pos| out.historical_conflicts_by_pos.contains_key(pos))
+        );
+        out.intra_round_corrs.push((a, z, 0.73));
+    }
+    ComputeResponse::DedupCompleted(out)
+}
+
+#[test]
+fn exact_dedup_every_split_preserves_priority_endpoints_and_replacements() {
+    for replace in [true, false] {
+        let sample = exact_sample(replace);
+        let input = Input::new(ComputeRequest::ExactDedup(sample.clone()), None).unwrap();
+        let ComputeResponse::DedupCompleted(expected) = exact_reply(&sample) else {
+            unreachable!()
+        };
+        for width in 1..=input.len() {
+            let mut results = vec![];
+            let mut start = 0;
+            while start < input.len() {
+                let end = input.end(start, width).unwrap();
+                assert!(end > start && end <= input.len());
+                let ComputeRequest::ExactDedup(part) = input.slice(start..end) else {
+                    panic!()
+                };
+                let output = exact_reply(&part);
+                input.validate(start..end, &output).unwrap();
+                results.push(output);
+                start = end;
+            }
+            let ComputeResponse::DedupCompleted(actual) = input.merge(results).unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                actual.historical_conflicts_by_pos,
+                expected.historical_conflicts_by_pos
+            );
+            assert_eq!(actual.intra_round_corrs, expected.intra_round_corrs);
+            assert_eq!(
+                actual.replacement_portfolios,
+                expected.replacement_portfolios
+            );
+        }
+        let mut bad = sample;
+        bad.intra_round_pairs.push((11, 99));
+        assert!(Input::new(ComputeRequest::ExactDedup(bad), None).is_err());
+    }
+}
+
+#[tokio::test]
+async fn exact_dedup_fans_out_with_reversed_replies_even_when_scale_down_is_pending() {
+    let (_dir, c) = cluster();
+    c.set_limit(0);
+    let mut receivers = Vec::new();
+    for id in 2..6 {
+        receivers.push((id, attach(&c, id)));
+    }
+    c.concentrate(HashSet::from([3, 4, 5]));
+    let mut backend = backend(&c);
+    let sample = exact_sample(false);
+    let serve = async {
+        let mut replies = Vec::new();
+        for (id, rx) in &mut receivers {
+            let Some((_, WsMessage::Binary(bytes))) = rx.recv().await else {
+                panic!()
+            };
+            let MasterToWorker::Request {
+                req_id,
+                payload: ComputeRequest::ExactDedup(part),
+                ..
+            } = MasterToWorker::decode(&bytes).unwrap()
+            else {
+                panic!()
+            };
+            replies.push((*id, req_id, exact_reply(&part)));
+        }
+        assert_eq!(replies.len(), 4);
+        for (id, req_id, out) in replies.into_iter().rev() {
+            let p = c
+                .nodes
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .unwrap()
+                .pending
+                .remove(&req_id)
+                .unwrap();
+            p.reply.send((Ok(out), Default::default())).unwrap();
+            c.changed();
+        }
+    };
+    let (out, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            backend.compute(ComputeRequest::ExactDedup(sample.clone()), None),
+            serve
+        )
+    })
+    .await
+    .unwrap();
+    let ComputeResponse::DedupCompleted(actual) = out.unwrap() else {
+        panic!()
+    };
+    assert_eq!(actual.historical_conflicts_by_pos[&40], [(8, 0.9)]);
+    assert_eq!(
+        actual
+            .intra_round_corrs
+            .iter()
+            .map(|&(a, z, _)| (a, z))
+            .collect::<Vec<_>>(),
+        sample.intra_round_pairs
+    );
+    assert_eq!(actual.historical_conflicts_by_pos.len(), 4);
+}
+
+#[test]
+fn screen_fingerprint_attachments_are_accounted_once() {
+    let n = 1024 * 1024;
+    let b = CurateScreenBatch {
+        bucket_key: None,
+        include_intra_candidates: true,
+        fp_config_hash: "fp".into(),
+        threshold: 0.75,
+        fp: Default::default(),
+        base_revision: 0,
+        new_revision: 1,
+        representative_count: 0,
+        added_reps: vec![],
+        removed_rep_ids: vec![],
+        candidates: vec![],
+        blobs: vec![255; n],
+    };
+    assert!(serde_json::to_value(&b).unwrap().get("blobs").is_none());
+    let input = Input::new(ComputeRequest::CurateScreen(b), None).unwrap();
+    assert!((n..n + 1024).contains(&input.bytes));
+    let frame = MasterToWorker::Request {
+        req_id: 1,
+        manifest_id: None,
+        payload: input.payload,
+    }
+    .encode()
+    .unwrap();
+    let MasterToWorker::Request {
+        payload: ComputeRequest::CurateScreen(b),
+        ..
+    } = MasterToWorker::decode(&frame).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(b.blobs, vec![255; n]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_stream_overlaps_two_waves_and_commits_in_input_order() {
+    let (_d, c) = cluster();
+    let mut remote = attach(&c, 1);
+    let mut backend = backend(&c);
+    let work = tokio::task::spawn_blocking(move || {
+        let mut next = vec![23, 17].into_iter();
+        let mut applied = Vec::new();
+        backend
+            .execute_exact_stream(&AtomicBool::new(false), &mut |_, reply| {
+                if let Some(out) = reply {
+                    applied.extend(out.historical_conflicts_by_pos.into_keys());
+                }
+                Ok(next.next().map(|pos| {
+                    let mut b = exact_sample(false);
+                    b.candidates.truncate(1);
+                    b.candidates[0].candidate_pos = pos;
+                    b.candidates[0].historical_suspect_ids.truncate(1);
+                    b.intra_round_pairs.clear();
+                    b
+                }))
+            })
+            .unwrap();
+        applied
+    });
+    let mut pending = Vec::new();
+    for _ in 0..2 {
+        let Some((_, WsMessage::Binary(bytes))) = timeout(Duration::from_secs(4), remote.recv())
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let MasterToWorker::Request {
+            req_id,
+            payload: ComputeRequest::ExactDedup(b),
+            ..
+        } = MasterToWorker::decode(&bytes).unwrap()
+        else {
+            panic!()
+        };
+        pending.push((b.candidates[0].candidate_pos, req_id, exact_reply(&b)));
+    }
+    pending.sort_by_key(|p| p.0);
+    for (_, req_id, out) in pending {
+        let p = c
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .pending
+            .remove(&req_id)
+            .unwrap();
+        p.reply.send((Ok(out), Default::default())).unwrap();
+        c.changed();
+    }
+    assert_eq!(work.await.unwrap(), [23, 17]);
+    assert!(c.scheduler.lock().unwrap().batches.is_empty());
+}
+
 #[tokio::test]
 async fn binary_fingerprints_preserve_bytes_and_offsets_across_nodes() {
     let (_d, c) = cluster();
@@ -40,6 +300,7 @@ async fn binary_fingerprints_preserve_bytes_and_offsets_across_nodes() {
                     (
                         factor,
                         WireFingerprint {
+                            encoding: FingerprintEncoding::Raw,
                             data,
                             fp_config_hash: "fp".into(),
                             data_latest_date: "2025-01-02".into(),
@@ -376,7 +637,7 @@ fn supply_is_capped_and_cleared_only_for_the_current_epoch() {
     let demand = c.demand_snapshot();
     assert_eq!(demand.forecast_core_secs, 4.);
     assert_eq!(demand.forecast_parallelism, 8);
-    let forecast = c.scheduler.lock().unwrap().forecasts[&task_id];
+    let forecast = c.scheduler.lock().unwrap().forecasts[&(task_id, ComputeKind::EvalSeeds)];
     c.forecast(SupplyForecast {
         units: 0,
         run_epoch: 0,
@@ -389,6 +650,13 @@ fn supply_is_capped_and_cleared_only_for_the_current_epoch() {
     backend.report_supply(ComputeKind::EvalSeeds, 8, 2);
     backend.report_supply(ComputeKind::EvalSeeds, 8, 0);
     assert!(c.scheduler.lock().unwrap().forecasts.is_empty());
+    backend.report_supply(ComputeKind::ExactDedup, 2000, 32);
+    backend.report_supply(ComputeKind::CurateScreen, 4000, 96);
+    assert_eq!(c.demand_snapshot().forecast_core_secs, 6.);
+    backend.report_supply(ComputeKind::CurateScreen, 0, 0);
+    assert_eq!(c.demand_snapshot().forecast_core_secs, 2.);
+    c.end_epoch(task_id, forecast.run_epoch);
+    assert_eq!(c.demand_snapshot().forecast_core_secs, 0.);
 }
 
 #[tokio::test]
@@ -694,18 +962,113 @@ async fn memory_failure_escalates_once_and_drain_is_reversible() {
         );
         let (retry, range) = request(&mut large).await;
         assert_eq!(range, items);
-        reply(
-            &c,
-            2,
-            retry,
-            &range,
-            Some(ProtoError::InsufficientMemory("large".into())),
-        );
+        reply(&c, 2, retry, &range, None);
     };
     let (result, ()) = tokio::join!(backend.compute(seeds(2), None), serve);
-    assert!(matches!(result, Err(ProtoError::InsufficientMemory(_))));
+    result.unwrap();
+    assert_eq!(c.demand_snapshot().retry_core_secs, 2.);
+    assert_eq!(
+        c.scheduler.lock().unwrap().costs["EvalSeeds"].sample_count,
+        1
+    );
+}
+#[tokio::test]
+async fn equal_memory_cloud_workers_split_rejected_prefix_without_stalling() {
+    let (_dir, c) = cluster();
+    c.set_limit(0);
+    c.cloud_enabled.store(true, Ordering::Release);
+    let (id, mut backend) = task_backend(&c);
+    let mut receivers = Vec::new();
+    for worker in 2..6 {
+        let (mut n, rx) = node(worker, 16);
+        n.hello.memory_limit_mb = 26624;
+        n.hello.total_memory_mb = 32768;
+        c.nodes.lock().unwrap().insert(worker, n);
+        receivers.push((worker, rx));
+    }
+    let serve = async {
+        let mut received = HashSet::new();
+        let mut rejected = false;
+        let mut splits = 0;
+        while received.len() < 1900 {
+            for (worker, rx) in &mut receivers {
+                if rx.is_empty() {
+                    continue;
+                }
+                let (req, items) = request(rx).await;
+                if !rejected && items[0] == 0 {
+                    assert_eq!(items.len(), 320);
+                    rejected = true;
+                    reply(
+                        &c,
+                        *worker,
+                        req,
+                        &items,
+                        Some(ProtoError::InsufficientMemory("busy".into())),
+                    );
+                    continue;
+                }
+                if items[0] < 320 {
+                    splits += 1;
+                    assert_eq!(items.len(), 160);
+                }
+                assert!(items.iter().all(|i| received.insert(*i)));
+                reply(&c, *worker, req, &items, None);
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(splits, 2);
+    };
+    let (out, ()) = timeout(Duration::from_secs(4), async {
+        tokio::join!(backend.compute(seeds(1900), None), serve)
+    })
+    .await
+    .unwrap();
+    let ComputeResponse::SeedsEvaluated(out) = out.unwrap() else {
+        panic!()
+    };
+    assert!(out.items.iter().map(|i| i.factor_id).eq(0..1900));
+    assert_eq!(c.demand_snapshot().retry_core_secs, 320.);
+    assert_eq!(c.demand_snapshot().scalable_core_secs(), 0.);
+    let record: (Option<String>, f64) = c.pool.read().query_row(
+        "SELECT wait_reason,total_core_secs FROM tasks JOIN task_stats USING(task_id) WHERE task_id=?",
+        [id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(record, (None, 2220.));
+}
+#[tokio::test]
+async fn indivisible_memory_failure_is_bounded_even_with_cloud_enabled() {
+    let (_dir, c) = cluster();
+    c.cloud_enabled.store(true, Ordering::Release);
+    let (id, mut backend) = task_backend(&c);
+    let mut local = attach(&c, 1);
+    let serve = async {
+        for _ in 0..4 {
+            let (req, items) = request(&mut local).await;
+            reply(
+                &c,
+                1,
+                req,
+                &items,
+                Some(ProtoError::InsufficientMemory("too big".into())),
+            );
+        }
+    };
+    let (out, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(backend.compute(seeds(1), None), serve)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(out,Err(ProtoError::InsufficientMemory(e)) if e=="too big"));
     assert_eq!(c.demand_snapshot().retry_core_secs, 4.);
     assert!(c.scheduler.lock().unwrap().costs.is_empty());
+    let wait: Option<String> = c
+        .pool
+        .read()
+        .query_row("SELECT wait_reason FROM tasks WHERE task_id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(wait, None);
 }
 #[test]
 fn scaling_candidates_receive_no_new_chunks_until_retained_again() {
@@ -723,6 +1086,29 @@ fn scaling_candidates_receive_no_new_chunks_until_retained_again() {
     let second = scheduler.next(&mut nodes, true, now).unwrap().unwrap();
     assert_eq!(second.worker, 2);
 }
+#[test]
+fn pinned_work_keeps_its_turn_while_its_worker_is_busy() {
+    let mut s = ComputeScheduler::default();
+    let mut nodes = BTreeMap::from([(1, node(1, 1).0), (2, node(2, 1).0)]);
+    let input = Arc::new(Input::new(seeds(1000), None).unwrap());
+    s.submit(batch(1, 1, input.clone()), TaskPriority::High);
+    let mut pinned = batch(2, 2, input);
+    pinned.task_id = WorkloadId::FactorSetBuild(2);
+    pinned.pinned_worker = Some(1);
+    s.submit(pinned, TaskPriority::Normal);
+    let now = Instant::now();
+    let first = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(first.batch, 1);
+    s.charge(first, &nodes[&1], 1, 1, now);
+    let target = nodes.remove(&1).unwrap();
+    let next = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(next.worker, 2);
+    s.charge(next, &nodes[&2], 2, 2, now);
+    nodes.insert(1, target);
+    let served = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!((served.batch, served.worker), (2, 1));
+}
+
 #[test]
 fn wfq_sustained_service_is_per_task_and_corrected_by_actual_cost() {
     let mut s = ComputeScheduler::default();
@@ -881,6 +1267,9 @@ fn caps_grouping_and_response_identity() {
     let probe = Input::new(req, None).unwrap();
     assert_eq!(probe.end(0, 1).unwrap(), 3);
     assert_eq!(probe.end(3, 1).unwrap(), 5);
+    assert_eq!(probe.split_point(&(0..3)), None);
+    assert_eq!(probe.split_point(&(0..5)), Some(3));
+    assert_eq!(probe.split_point(&(3..6)), Some(5));
 }
 
 #[test]
@@ -932,7 +1321,7 @@ fn stream_watermark_allows_gap_retries() {
         estimate: 1.,
         failures: 1,
         retry_at: now,
-        min_memory: 0,
+        memory_retry: false,
         avoid: None,
     });
     assert_eq!(

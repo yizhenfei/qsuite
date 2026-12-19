@@ -6,7 +6,10 @@ mod types;
 mod store;
 
 pub use error::FactorStoreError;
-pub use store::factor_sets::{FactorSetBuildCandidate, FactorSetBuildPlan, is_editable_study};
+pub use store::factor_sets::{
+    FactorSetBuildCandidate, FactorSetBuildPlan, FactorSetFingerprint, FactorSetProgress,
+    is_editable_study,
+};
 pub use store::mining::*;
 pub use store::{
     FACTOR_MIGRATIONS, FactorStore, RawFingerprintRow, active_blob_hashes_in,

@@ -1,7 +1,7 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use super::*;
 use FactorStoreError::{Conflict, Interrupted, InvalidInput, NotFound, StudyBoundaryViolation};
-use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
+use qsuite_storage::tasks::{TaskCheckpoint, TaskKind, TaskPriority, TaskStatus, TaskStore};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -939,8 +939,24 @@ pub struct FactorSetBuildCandidate {
     pub expr_toml: String,
 }
 
+#[derive(serde::Serialize, Deserialize)]
+pub struct FactorSetProgress {
+    pub input_digest: String,
+    pub processed: usize,
+    pub representatives: Vec<(i64, usize)>,
+    pub exact_pairs: usize,
+}
+
+pub struct FactorSetFingerprint {
+    pub blob_sha256: String,
+    pub expanded_bytes: usize,
+}
+
 pub struct FactorSetBuildPlan {
     pub task_id: i64,
+    pub run_epoch: i64,
+    pub commit_seq: i64,
+    pub progress: Option<FactorSetProgress>,
     pub study: StudyRecord,
     pub set_id: i64,
     pub segment_seq: i32,
@@ -964,11 +980,27 @@ impl FactorStore {
     pub fn prepare_factor_set_build(&self, task_id: i64) -> Result<FactorSetBuildPlan> {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
-        let (sid,set_id,segment_seq,json)=tx.query_row(
-            "SELECT fst.study_id,fst.set_id,fst.segment_seq,s.spec_json FROM study_factor_set_tasks fst
+        let (sid,set_id,segment_seq,json,run_epoch)=tx.query_row(
+            "SELECT fst.study_id,fst.set_id,fst.segment_seq,s.spec_json,t.run_epoch FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
              JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id WHERE fst.task_id=?",
-            [task_id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?))).optional()?
+            [task_id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get(4)?))).optional()?
             .ok_or_else(||NotFound(format!("factor set task #{task_id}")))?;
+        let checkpoint = TaskStore::get_checkpoint_in(&tx, task_id)?;
+        let commit_seq = checkpoint.as_ref().map_or(0, |cp| cp.commit_seq);
+        let progress = if let Some(cp) = checkpoint {
+            let mut cursor: serde_json::Value = serde_json::from_str(&cp.cursor_json)?;
+            let progress = cursor
+                .as_object_mut()
+                .and_then(|object| object.remove("orthogonal"));
+            if cp.schema_version != 1
+                || cursor != serde_json::json!({"set_id":set_id,"segment":segment_seq,"spec":json})
+            {
+                return Err(InvalidInput("factor set checkpoint inputs changed".into()));
+            }
+            progress.map(serde_json::from_value).transpose()?
+        } else {
+            None
+        };
         let study = build_study(&tx, sid, segment_seq)?;
         let spec: FactorSetFilterSpec = serde_json::from_str(&json)?;
         validate(&tx, sid, &spec)?;
@@ -1001,6 +1033,9 @@ impl FactorStore {
         }
         Ok(FactorSetBuildPlan {
             task_id,
+            run_epoch,
+            commit_seq,
+            progress,
             study,
             set_id,
             segment_seq,
@@ -1011,17 +1046,18 @@ impl FactorStore {
         })
     }
 
-    pub fn missing_fingerprint_factor_ids(
+    pub fn factor_set_fingerprints(
         &self,
         fp_config_hash: &str,
         factor_ids: &[i64],
-    ) -> Result<HashSet<i64>> {
-        let db = self.initialized_reader()?;
-        let mut missing: HashSet<_> = factor_ids.iter().copied().collect();
+    ) -> Result<HashMap<i64, FactorSetFingerprint>> {
+        let mut reader = self.initialized_reader()?;
+        let db = reader.transaction()?;
+        let mut fingerprints = HashMap::with_capacity(factor_ids.len());
         for chunk in factor_ids.chunks(SQL_BATCH_SIZE) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut stmt = db.prepare_cached(&format!(
-                "SELECT factor_id FROM factor_fingerprints
+                "SELECT factor_id,blob_sha256,sample_days,security_count FROM factor_fingerprints
                  WHERE fp_config_hash=?1 AND factor_id IN ({placeholders})"
             ))?;
             stmt.raw_bind_parameter(1, fp_config_hash)?;
@@ -1030,15 +1066,58 @@ impl FactorStore {
             }
             let mut rows = stmt.raw_query();
             while let Some(row) = rows.next()? {
-                missing.remove(&row.get::<_, i64>(0)?);
+                let expanded_bytes = row
+                    .get::<_, usize>(2)?
+                    .checked_mul(row.get(3)?)
+                    .ok_or_else(|| InvalidInput("fingerprint dimensions overflow".into()))?;
+                fingerprints.insert(
+                    row.get(0)?,
+                    FactorSetFingerprint {
+                        blob_sha256: row.get(1)?,
+                        expanded_bytes,
+                    },
+                );
             }
         }
-        Ok(missing)
+        Ok(fingerprints)
+    }
+
+    pub fn checkpoint_factor_set_build(
+        &self,
+        task_id: i64,
+        run_epoch: i64,
+        commit_seq: i64,
+        total: usize,
+        progress: &FactorSetProgress,
+    ) -> Result<bool> {
+        if progress.processed > total {
+            return Err(InvalidInput("invalid factor set progress".into()));
+        }
+        self.write_tx(|tx| {
+            let Some((set_id,segment,spec))=tx.query_row(
+                "SELECT fst.set_id,fst.segment_seq,s.spec_json FROM study_factor_set_tasks fst
+                 JOIN tasks t USING(task_id) JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id
+                 WHERE fst.task_id=? AND t.status='running' AND t.run_epoch=?
+                 AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=fst.set_id)",
+                params![task_id,run_epoch], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i32>(1)?,r.get::<_,String>(2)?))).optional()?
+            else { return Ok(false) };
+            let stamp=now();
+            let cp=TaskCheckpoint {
+                task_id, schema_version:1, commit_seq,
+                cursor_json:serde_json::json!({"set_id":set_id,"segment":segment,"spec":spec,"orthogonal":progress}).to_string(),
+                updated_at:stamp.clone(),snapshot_ref:None,artifact_refs:None,
+            };
+            if !TaskStore::upsert_checkpoint_in(tx,run_epoch,&cp)? {return Ok(false);}
+            tx.execute("UPDATE tasks SET progress_done=?,progress_total=?,progress_unit='因子',stage='正交去重',updated_at=?
+                WHERE task_id=? AND status='running' AND run_epoch=?",params![progress.processed,total,stamp,task_id,run_epoch])?;
+            Ok(true)
+        })
     }
 
     pub fn complete_factor_set_build(
         &self,
         task_id: i64,
+        run_epoch: i64,
         study_id: i64,
         segment_seq: i32,
         set_id: i64,
@@ -1049,10 +1128,10 @@ impl FactorStore {
                 .prepare(
                     "SELECT 1 FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
                  WHERE fst.task_id=?1 AND t.status='running' AND fst.study_id=?2
-                 AND fst.segment_seq=?3 AND fst.set_id=?4
+                 AND fst.segment_seq=?3 AND fst.set_id=?4 AND t.run_epoch=?5
                  AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?4)",
                 )?
-                .exists(params![task_id, study_id, segment_seq, set_id])?;
+                .exists(params![task_id, study_id, segment_seq, set_id, run_epoch])?;
             if !current {
                 return Ok(false);
             }

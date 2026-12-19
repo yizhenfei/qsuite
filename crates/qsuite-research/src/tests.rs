@@ -1161,6 +1161,111 @@ fn factor_set_backfills_and_resolves_greedy_waves() {
         .unwrap();
     assert_eq!(result.factor_ids, [1, 2, 3]);
     assert_eq!(result.items[0].folded_count, 256);
+    let task = create("resume", 0.99);
+    let interrupted = KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |backend| {
+        f.store.execute_study_factor_set_build_with_backend(
+            task,
+            backend,
+            None,
+            &mut |stage, done, _| {
+                if stage == "正交去重" && done == 256 {
+                    return Err(FactorStoreError::Interrupted("test interruption".into()));
+                }
+                Ok(())
+            },
+        )
+    });
+    assert!(matches!(interrupted, Err(FactorStoreError::Interrupted(_))));
+    let plan = f.store.prepare_factor_set_build(task).unwrap();
+    let saved = plan.progress.unwrap();
+    assert_eq!(saved.processed, 256);
+    assert_eq!(saved.representatives, [(1, 254), (2, 0)]);
+    assert_eq!(
+        db.query_row(
+            "SELECT progress_done FROM tasks WHERE task_id=?",
+            [task],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        256
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM study_factor_set_items WHERE set_id=?",
+            [plan.set_id],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute(
+        "UPDATE tasks SET run_epoch=run_epoch+1 WHERE task_id=?",
+        [task],
+    )
+    .unwrap();
+    assert!(
+        !f.store
+            .checkpoint_factor_set_build(task, plan.run_epoch, plan.commit_seq + 1, 258, &saved)
+            .unwrap()
+    );
+    assert!(
+        !f.store
+            .complete_factor_set_build(task, plan.run_epoch, study.id, 1, plan.set_id, &[(2, 0)])
+            .unwrap()
+    );
+    let cursor: String = db
+        .query_row(
+            "SELECT cursor_json FROM task_checkpoints WHERE task_id=?",
+            [task],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute("UPDATE task_checkpoints SET cursor_json=json_set(cursor_json,'$.orthogonal.input_digest','changed') WHERE task_id=?",[task]).unwrap();
+    assert!(matches!(
+        f.store
+            .execute_study_factor_set_build(task, &mut data, Some(&ComputePool::new(2)), None),
+        Err(FactorStoreError::InvalidInput(_))
+    ));
+    db.execute(
+        "UPDATE task_checkpoints SET cursor_json=? WHERE task_id=?",
+        rusqlite::params![cursor, task],
+    )
+    .unwrap();
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |inner| {
+        let mut backend = Observed {
+            inner,
+            sizes: vec![],
+            screens: vec![],
+            exact: vec![],
+        };
+        let mut done = vec![];
+        let result = f
+            .store
+            .execute_study_factor_set_build_with_backend(
+                task,
+                &mut backend,
+                None,
+                &mut |_, n, _| {
+                    done.push(n);
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(done, [256, 258]);
+        assert!(backend.sizes.is_empty());
+        assert!(backend.screens.iter().all(|&n| n == 2));
+        assert_eq!(backend.exact, [(1, 1)]);
+        assert_eq!(result.factor_ids, [1, 2, 3]);
+        assert_eq!(
+            result
+                .items
+                .iter()
+                .map(|i| i.folded_count)
+                .collect::<Vec<_>>(),
+            [256, 0, 0]
+        );
+    });
 }
 
 #[test]

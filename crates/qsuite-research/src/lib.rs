@@ -26,6 +26,33 @@ fn invalid(msg: impl ToString) -> FactorStoreError {
     FactorStoreError::InvalidInput(msg.to_string())
 }
 
+fn attach_stored(row: RawFingerprintRow, blobs: &mut Vec<u8>) -> Result<WireFingerprint> {
+    let len = row.compressed_blob.len();
+    if blobs.len().saturating_add(len) > MAX_MESSAGE_BYTES {
+        return Err(proto_error(ProtoError::TooLarge));
+    }
+    let data = BlobRef {
+        offset: blobs.len() as u32,
+        len: len as u32,
+    };
+    let fp = WireFingerprint {
+        fp_config_hash: row.fp_config_hash,
+        data_latest_date: row.data_latest_date,
+        start_date: row.start_date,
+        end_date: row.end_date,
+        universe: row.universe,
+        neutralize: parse_stored(row.neutralize)?,
+        sample_days: row.sample_days,
+        security_count: row.security_count,
+        coverage_ratio: row.coverage_ratio,
+        encoding: FingerprintEncoding::Zlib,
+        data,
+    };
+    fp.expanded_len().map_err(proto_error)?;
+    blobs.extend_from_slice(&row.compressed_blob);
+    Ok(fp)
+}
+
 mod combine;
 pub mod gru;
 pub use combine::{evaluate_archived_lgbm_factor, lgbm_eval_request, segment_template};

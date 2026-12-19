@@ -79,6 +79,8 @@ struct CachedFieldBlock {
 #[derive(Default)]
 struct FieldCacheState {
     blocks: HashMap<BlockKey, CachedFieldBlock>,
+    bases: HashMap<BaseKey, Arc<PartitionBase>>,
+    base_bytes: usize,
     order: BTreeMap<u64, BlockKey>,
     tick: u64,
     used_bytes: usize,
@@ -87,7 +89,15 @@ struct FieldCacheState {
 }
 
 impl FieldCacheState {
+    fn clear_bases(&mut self) {
+        self.bases.clear();
+        self.used_bytes -= self.base_bytes;
+        self.base_bytes = 0;
+    }
     fn trim(&mut self, limit: usize, evicted: &mut Vec<Arc<FieldBlock>>) {
+        if self.base_bytes > limit / 4 {
+            self.clear_bases();
+        }
         while self.used_bytes > limit {
             let (_, oldest) = self.order.pop_first().unwrap();
             let old = self.blocks.remove(&oldest).unwrap();
@@ -98,6 +108,7 @@ impl FieldCacheState {
 
     fn retain_manifest(&mut self, id: &ManifestId, evicted: &mut Vec<Arc<FieldBlock>>) {
         if self.manifest_id.as_ref() != Some(id) {
+            self.clear_bases();
             evicted.extend(self.blocks.drain().map(|(_, entry)| entry.block));
             self.order.clear();
             self.used_bytes = 0;
@@ -115,6 +126,17 @@ pub struct PartitionBase {
     pub sector_group: Arc<[u16]>,
     pub industry_group: Arc<[u16]>,
     pub subindustry_group: Arc<[u16]>,
+}
+impl PartitionBase {
+    fn heap_bytes(&self) -> usize {
+        size_of::<Self>()
+            + std::mem::size_of_val(&*self.adj_factor)
+            + std::mem::size_of_val(&*self.trade_status)
+            + std::mem::size_of_val(&*self.risk_status)
+            + std::mem::size_of_val(&*self.sector_group)
+            + std::mem::size_of_val(&*self.industry_group)
+            + std::mem::size_of_val(&*self.subindustry_group)
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DatasetKey {
@@ -237,6 +259,7 @@ impl SharedDataEngine {
     }
     pub fn evict_idle_fields(&self) {
         let mut state = self.cache_state();
+        state.clear_bases();
         let idle: Vec<_> = state
             .order
             .iter()
@@ -252,7 +275,30 @@ impl SharedDataEngine {
         self.cache_state().used_bytes
     }
     pub fn field_cache_len(&self) -> usize {
-        self.cache_state().blocks.len()
+        let state = self.cache_state();
+        state.blocks.len() + state.bases.len()
+    }
+    pub(super) fn cache_projection_bases(
+        &self,
+        id: &ManifestId,
+        bases: &HashMap<BaseKey, Arc<PartitionBase>>,
+    ) {
+        if self.max_field_cache_bytes == 0 {
+            return;
+        }
+        let bytes: usize = bases.values().map(|base| base.heap_bytes()).sum();
+        let mut evicted = Vec::new();
+        let mut state = self.cache_state();
+        let target = state.target.unwrap_or(self.max_field_cache_bytes);
+        if state.manifest_id.as_ref() != Some(id) || bytes > target / 4 {
+            return;
+        }
+        state.clear_bases();
+        state.bases.clone_from(bases);
+        state.base_bytes = bytes;
+        state.used_bytes += bytes;
+        state.trim(target, &mut evicted);
+        drop(state);
     }
     fn retain_manifest(&self, id: &ManifestId) {
         if self.max_field_cache_bytes != 0 {

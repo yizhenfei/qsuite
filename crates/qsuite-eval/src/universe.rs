@@ -209,6 +209,13 @@ impl<'a> EvalContext<'a> {
     }
 
     pub(crate) fn check_config(&self, c: &EvalConfig) -> Result<(), EvalError> {
+        if self.prices.is_empty() {
+            return Err(EvalError::InvalidConfig("missing simulation prices".into()));
+        }
+        self.check_projection_config(c)
+    }
+
+    pub(crate) fn check_projection_config(&self, c: &EvalConfig) -> Result<(), EvalError> {
         let mode = c.validate_mode()?;
         if !self.sim_context.is_some_and(|sim| {
             sim.neutralize == mode && sim.exec_price == c.exec_price && sim.decay == c.decay

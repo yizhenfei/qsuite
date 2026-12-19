@@ -614,6 +614,14 @@ async fn local_reuse_cancel_idle_and_daemon_drain() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 2).await;
     let manager = cluster.manager.clone();
+    manager
+        .update_site_settings(UpdateSiteSettingsInput {
+            memory_limit_mb: Some(Some(1024)),
+            field_cache_mb: Some(Some(256)),
+            dedup_panel_cache_mb: Some(Some(256)),
+            ..Default::default()
+        })
+        .unwrap();
     let first = cluster.job(1, None);
     respond(
         server.request().await.0,
@@ -621,7 +629,9 @@ async fn local_reuse_cancel_idle_and_daemon_drain() {
     )
     .await;
     let (_blocked, _) = server.request().await;
-    let pid = manager.cluster_status().workers[0].hello.pid;
+    let worker = &manager.cluster_status().workers[0].hello;
+    assert_eq!(worker.memory_limit_mb, 1024);
+    let pid = worker.pid;
     let second = cluster.submit();
     let (socket, body) = server.request().await;
     assert!(!body.to_string().contains("mock-toml-key"));
@@ -952,6 +962,104 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         assert_eq!(actual.fp_config_hash, expected.fp_config_hash);
     }
     cluster.finish().await;
+}
+
+#[tokio::test]
+async fn factor_set_distributed_exact_matches_single_worker_history_and_fold_counts() {
+    use qsuite_storage::tasks::TaskStatus;
+    let server = Server::with_stocks(0, 40).await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = FactorStore::open_cli_default(m.layout().db_path());
+    add_expressions(&store, 24);
+    seed_study(&store, "orthogonal");
+    let (_a, _b) = tokio::join!(
+        cluster.remote("orthogonal-a", 2),
+        cluster.remote("orthogonal-b", 2)
+    );
+    let run = m
+        .start_study_seed(
+            "orthogonal".into(),
+            StudySeedOptions {
+                auto_curate: false,
+                ..Default::default()
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, StudySeedRunStatus::Completed);
+    let input = |name: &str| {
+        serde_json::from_value(serde_json::json!({"name":name,"spec":{"max_abs_rank_corr":0.99}}))
+            .unwrap()
+    };
+    let submitted = m
+        .create_study_factor_set("orthogonal".into(), input("distributed"))
+        .await
+        .unwrap();
+    let task = submitted.set.build_task_id.unwrap();
+    wait(|| {
+        matches!(
+            m.task(task).unwrap().status,
+            TaskStatus::Completed | TaskStatus::Failed
+        )
+    })
+    .await;
+    let state = m.task(task).unwrap();
+    assert_eq!(state.status, TaskStatus::Completed, "{state:?}");
+    assert_eq!(state.progress_total, Some(state.progress_done));
+    let actual = store
+        .get_study_factor_set(Some("orthogonal"), submitted.set.id)
+        .unwrap();
+    let samples: i64 = m
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT sample_count FROM compute_cost_stats WHERE compute_kind='ExactDedup'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(samples > 1);
+    let saved = store
+        .prepare_factor_set_build(task)
+        .unwrap()
+        .progress
+        .unwrap();
+    assert_eq!(saved.processed, 24);
+    assert!(saved.exact_pairs > 0);
+    assert_eq!(m.scheduler_demand().forecast_core_secs, 0.);
+    cluster.finish().await;
+    let reference = store
+        .create_study_factor_set(Some("orthogonal"), &input("reference"))
+        .unwrap();
+    let id = reference.set.build_task_id.unwrap();
+    store
+        .write_tx(|tx| {
+            tx.execute("UPDATE tasks SET status='running' WHERE task_id=?", [id])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut data = qsuite_data_engine::DataEngine::new(qsuite_store::DataStore::new(
+        server.dir.path().join("market"),
+    ));
+    let expected = store
+        .execute_study_factor_set_build(
+            id,
+            &mut data,
+            Some(&qsuite_eval::ComputePool::new(1)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual.factor_ids, expected.factor_ids);
+    assert!(
+        actual
+            .items
+            .iter()
+            .map(|item| item.folded_count)
+            .eq(expected.items.iter().map(|item| item.folded_count))
+    );
 }
 
 #[tokio::test]

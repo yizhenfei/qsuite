@@ -106,7 +106,7 @@ pub(super) struct Chunk {
     pub estimate: f64,
     pub failures: u32,
     pub retry_at: Instant,
-    pub min_memory: u64,
+    pub memory_retry: bool,
     pub avoid: Option<u64>,
 }
 pub(super) struct ComputeBatch {
@@ -130,7 +130,36 @@ impl ComputeBatch {
         self.cursor < self.input.len() || !self.retries.is_empty()
     }
     fn retry(&self, now: Instant) -> Option<usize> {
-        self.retries.iter().position(|c| c.retry_at <= now)
+        self.retries
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.retry_at <= now)
+            .min_by_key(|(_, c)| c.range.start)
+            .map(|(i, _)| i)
+    }
+    pub fn waiting_for_memory(&self) -> bool {
+        self.active.is_empty()
+            && !self.retries.is_empty()
+            && self.retries.iter().all(|c| c.memory_retry)
+            && (self.cursor == self.input.len()
+                || (self.streaming && self.buffered_result_bytes >= STREAM_BUFFER_WATERMARK))
+    }
+    pub fn retry_smaller(&mut self, mut chunk: Chunk, mid: usize) {
+        let right = mid..chunk.range.end;
+        let total = self.input.units(chunk.range.clone());
+        let estimate =
+            chunk.estimate * self.input.units(right.clone()) as f64 / total.max(1) as f64;
+        chunk.range.end = mid;
+        chunk.estimate -= estimate;
+        chunk.failures = 0;
+        chunk.retry_at = Instant::now();
+        self.retries.push(Chunk {
+            range: right,
+            chunk_id: mid as u64,
+            estimate,
+            ..chunk.clone()
+        });
+        self.retries.push(chunk);
     }
 }
 #[derive(Clone)]
@@ -200,7 +229,11 @@ impl Node {
                 });
             }
         }
-        if count >= 32 {
+        if count >= 32
+            || (count > 0
+                && (self.telemetry.memory_pressure
+                    || self.telemetry.wait_reason.as_deref() == Some("memory")))
+        {
             return None;
         }
         let seconds = used / threads;
@@ -218,7 +251,7 @@ pub(super) struct ComputeScheduler {
     pub batches: BTreeMap<u64, ComputeBatch>,
     flows: HashMap<WorkloadId, Flow>,
     costs: HashMap<String, ComputeCostStat>,
-    forecasts: HashMap<i64, SupplyForecast>,
+    forecasts: HashMap<(i64, ComputeKind), SupplyForecast>,
     stats: SchedulerDemandSnapshot,
     surplus: HashSet<u64>,
 }
@@ -293,9 +326,8 @@ impl ComputeScheduler {
     }
     pub fn submit(&mut self, b: ComputeBatch, priority: TaskPriority) {
         if let Some(id) = b.task_id.task_id()
-            && let Some(f) = self.forecasts.get_mut(&id)
+            && let Some(f) = self.forecasts.get_mut(&(id, b.input.payload.kind()))
             && f.run_epoch == b.run_epoch
-            && f.kind == b.input.payload.kind()
         {
             f.units = f.units.saturating_sub(b.input.work_units);
         }
@@ -329,9 +361,12 @@ impl ComputeScheduler {
             let eligible = |id: u64, n: &Node| {
                 b.pinned_worker.is_none_or(|target| id == target)
                     && n.hello.capabilities.supports(&b.input.payload)
-                    && c.is_none_or(|c| n.hello.memory_limit_mb >= c.min_memory)
             };
-            let retained_capable = !self.surplus.is_empty()
+            let memory_retry = c.is_some_and(|c| c.memory_retry);
+            let exact = matches!(b.input.payload, ComputeRequest::ExactDedup(_));
+            let retained_capable = !memory_retry
+                && !exact
+                && !self.surplus.is_empty()
                 && nodes.iter().any(|(id, n)| {
                     !self.surplus.contains(id) && n.usable(local) && eligible(*id, n)
                 });
@@ -341,6 +376,28 @@ impl ComputeScheduler {
                     (!retained_capable || !self.surplus.contains(id)) && eligible(**id, &nodes[id])
                 })
                 .collect();
+            if memory_retry {
+                let score = |id: u64| {
+                    let n = &nodes[&id];
+                    let t = &n.telemetry;
+                    let limit = if t.memory_safe_limit_mb == 0 {
+                        n.hello.memory_limit_mb
+                    } else {
+                        t.memory_safe_limit_mb.min(n.hello.memory_limit_mb)
+                    };
+                    (
+                        !t.memory_pressure && t.wait_reason.as_deref() != Some("memory"),
+                        c.is_none_or(|c| c.avoid != Some(id)),
+                        n.pending.is_empty(),
+                        limit
+                            .saturating_sub(t.memory_used_mb)
+                            .saturating_sub(t.memory_reserved_mb),
+                    )
+                };
+                if let Some(best) = candidates.iter().map(|(id, _)| score(**id)).max() {
+                    candidates.retain(|(id, _)| score(**id) == best);
+                }
+            }
             use qsuite_factor_types::gru::{DevicePreference, GruBackendCapability};
             if let ComputeRequest::RunGruTrain(req) = &b.input.payload
                 && req.device_preference == DevicePreference::Auto
@@ -374,6 +431,11 @@ impl ComputeScheduler {
                     let left = b.input.len() - b.cursor;
                     let target = ((gap / unit).floor() as usize).max(1);
                     let share = left.div_ceil(idle.max(1));
+                    let share = if exact {
+                        share.min(threads.max(4))
+                    } else {
+                        share
+                    };
                     let end = b.input.end(b.cursor, target.min(share))?;
                     (end, b.input.units(b.cursor..end) as f64 * unit)
                 };
@@ -425,15 +487,11 @@ impl ComputeScheduler {
             })
             .reduce(f64::min)
             .unwrap_or_default();
-        for b in self.batches.values() {
-            let f = self.flows.get_mut(&b.task_id).unwrap();
-            if choices.contains_key(&b.task_id) {
-                if !f.ready {
-                    f.service = f.service.max(floor);
-                }
+        for id in choices.keys() {
+            let f = self.flows.get_mut(id).unwrap();
+            if !f.ready {
+                f.service = f.service.max(floor);
                 f.ready = true;
-            } else if !choices.is_empty() {
-                f.ready = false;
             }
         }
         Ok(choices
@@ -471,7 +529,7 @@ impl ComputeScheduler {
                 estimate: choice.estimate,
                 failures: 0,
                 retry_at: now,
-                min_memory: 0,
+                memory_retry: false,
                 avoid: None,
             }
         };
@@ -572,11 +630,11 @@ impl ComputeScheduler {
             s.available_threads += n.effective_threads().saturating_sub(reserved);
         }
         for b in self.batches.values() {
-            let slice = |core_secs, parallelism: usize, min_memory_mb| DemandSlice {
+            let slice = |core_secs, parallelism: usize| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: b.input.payload.kind(),
                 lightgbm: b.input.payload.requires_lightgbm(),
-                min_memory_mb,
+                min_memory_mb: 0,
                 core_secs,
                 parallelism: parallelism.max(1),
             };
@@ -589,21 +647,19 @@ impl ComputeScheduler {
                 } else {
                     b.input.work_units
                 };
-                s.work.push(slice(w, b.input.max_parallelism.min(limit), 0));
+                s.work.push(slice(w, b.input.max_parallelism.min(limit)));
             }
             for c in &b.retries {
                 s.unassigned += c.estimate;
                 s.work.push(slice(
                     c.estimate,
                     c.range.len().min(b.input.max_parallelism),
-                    c.min_memory,
                 ));
             }
             for a in b.active.values() {
                 let Some(n) = nodes.get(&a.worker) else {
                     s.unassigned += a.chunk.estimate;
-                    s.work
-                        .push(slice(a.chunk.estimate, a.load.threads, a.chunk.min_memory));
+                    s.work.push(slice(a.chunk.estimate, a.load.threads));
                     continue;
                 };
                 if !n.pending.contains_key(&a.req_id) {
@@ -611,8 +667,7 @@ impl ComputeScheduler {
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
                 if !waiting && (!running || !a.load.serial) {
-                    s.work
-                        .push(slice(remaining, a.load.threads, a.chunk.min_memory));
+                    s.work.push(slice(remaining, a.load.threads));
                 }
                 if waiting {
                     s.memory_wait_core_secs += remaining;
@@ -692,24 +747,27 @@ impl WorkerCluster {
         scheduler
             .forecasts
             .retain(|_, v| v.expires_at > now && v.units > 0);
+        let key = (f.task_id, f.kind);
         if f.units == 0 || f.max_parallelism == 0 {
             if scheduler
                 .forecasts
-                .get(&f.task_id)
+                .get(&key)
                 .is_some_and(|old| old.run_epoch == f.run_epoch)
             {
-                scheduler.forecasts.remove(&f.task_id);
+                scheduler.forecasts.remove(&key);
             }
             self.scale_wake.notify_one();
         } else if f.kind != ComputeKind::FinalizeRound && f.expires_at > now {
-            scheduler.forecasts.insert(f.task_id, f);
+            scheduler.forecasts.insert(key, f);
             self.scale_wake.notify_one();
         }
     }
     pub(crate) fn end_epoch(&self, id: i64, epoch: i64) {
         let mut s = self.scheduler.lock().unwrap();
-        if s.forecasts.get(&id).is_some_and(|f| f.run_epoch == epoch) {
-            s.forecasts.remove(&id);
+        let before = s.forecasts.len();
+        s.forecasts
+            .retain(|_, f| f.task_id != id || f.run_epoch != epoch);
+        if s.forecasts.len() != before {
             self.scale_wake.notify_one();
         }
         if !s.batches.values().any(|b| b.task_id.task_id() == Some(id)) {
