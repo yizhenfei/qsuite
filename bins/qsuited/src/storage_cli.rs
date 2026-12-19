@@ -61,11 +61,12 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             let db = layout.db_path().canonicalize()?;
             let db_bytes = fs::metadata(&db)?.len();
             let wal_bytes = wal_size(&db)?;
-            let active_blobs = check_live_or_closed_database(&db, &(&settings).into())?;
-            for sha in &active_blobs {
+            let (model_blobs, fp_blobs) = check_live_or_closed_database(&db, &(&settings).into())?;
+            for sha in model_blobs.union(&fp_blobs) {
                 qsuite_storage::blobs::verify_blob(&layout.blobs_dir(), sha)?;
             }
-            println!("Model blobs: ok ({} verified)", active_blobs.len());
+            println!("Model blobs: ok ({} verified)", model_blobs.len());
+            println!("Fingerprint blobs: ok ({} verified)", fp_blobs.len());
             let home_disk = disk_usage(&layout.home_dir)?;
             let backup_disk = disk_usage(&nearest_existing_dir(&layout.backup_dir)?)?;
 
@@ -162,7 +163,7 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
             );
             let prefix = if dry_run { "Dry run, " } else { "" };
             let active_blobs = qsuite_factor_store::FactorStore::from_pool(store.pool().clone())
-                .active_model_blob_hashes()?;
+                .active_blob_hashes()?;
             let blobs_report = qsuite_storage::blobs::gc_unreferenced_blobs(
                 &layout.blobs_dir(),
                 &active_blobs,
@@ -244,10 +245,12 @@ fn check_database(db: &Connection) -> Result<()> {
     check_database_schema(db, "main")
 }
 
-fn check_live_or_closed_database(
-    path: &Path,
-    cfg: &sqlite::SqliteConfig,
-) -> Result<std::collections::BTreeSet<String>> {
+type BlobHashes = (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+);
+
+fn check_live_or_closed_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<BlobHashes> {
     if wal_size(path)? == 0 && !shm_exists(path)? {
         let result = check_immutable_database(path, cfg);
         if wal_size(path)? == 0 && !shm_exists(path)? {
@@ -258,10 +261,7 @@ fn check_live_or_closed_database(
     check_database_connection(&db)
 }
 
-fn check_immutable_database(
-    path: &Path,
-    cfg: &sqlite::SqliteConfig,
-) -> Result<std::collections::BTreeSet<String>> {
+fn check_immutable_database(path: &Path, cfg: &sqlite::SqliteConfig) -> Result<BlobHashes> {
     let mut uri = read_only_uri(path)?;
     uri.push_str("&immutable=1");
     let db = Connection::open_with_flags(
@@ -280,10 +280,13 @@ fn check_immutable_database(
     check_database_connection(&db)
 }
 
-fn check_database_connection(db: &Connection) -> Result<std::collections::BTreeSet<String>> {
+fn check_database_connection(db: &Connection) -> Result<BlobHashes> {
     let tx = db.unchecked_transaction()?;
     check_database(&tx)?;
-    let hashes = qsuite_factor_store::active_model_blob_hashes_in(&tx)?;
+    let hashes = (
+        qsuite_factor_store::active_model_blob_hashes_in(&tx)?,
+        qsuite_factor_store::active_fingerprint_blob_hashes_in(&tx)?,
+    );
     tx.commit()?;
     Ok(hashes)
 }

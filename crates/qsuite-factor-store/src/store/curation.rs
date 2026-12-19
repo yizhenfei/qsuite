@@ -415,7 +415,10 @@ fn require_running(db: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
-pub struct ResearchSession(SessionBackend);
+pub struct ResearchSession {
+    backend: SessionBackend,
+    blobs_dir: PathBuf,
+}
 
 enum SessionBackend {
     Local(Connection),
@@ -424,14 +427,14 @@ enum SessionBackend {
 
 impl ResearchSession {
     fn read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        match &self.0 {
+        match &self.backend {
             SessionBackend::Local(conn) => work(conn),
             SessionBackend::Shared { pool, .. } => work(&pool.read()),
         }
     }
 
     fn write<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        match &self.0 {
+        match &self.backend {
             SessionBackend::Local(conn) => work(conn),
             SessionBackend::Shared {
                 read_only: true, ..
@@ -444,7 +447,7 @@ impl ResearchSession {
         &mut self,
         work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        match &mut self.0 {
+        match &mut self.backend {
             SessionBackend::Local(conn) => {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let out = work(&tx)?;
@@ -475,13 +478,16 @@ impl FactorStore {
                 read_only,
             },
             Backend::Lazy { path, config } => SessionBackend::Local(if read_only {
-                Self::open_reader(path, config, false)?
+                self.open_reader(path, config, false)?
                     .ok_or_else(|| invalid("missing factor database"))?
             } else {
-                Self::open_rw(path, config)?
+                self.open_rw(path, config)?
             }),
         };
-        Ok(ResearchSession(backend))
+        Ok(ResearchSession {
+            backend,
+            blobs_dir: self.blobs_dir(),
+        })
     }
     pub fn prepare_curation_run(
         &self,
@@ -577,7 +583,7 @@ impl ResearchSession {
                 let fp = fps
                     .query(params![c.factor_id, c.fp_config_hash])?
                     .next()?
-                    .map(fingerprint::read_fingerprint)
+                    .map(|row| fingerprint::read_fingerprint(row, &self.blobs_dir))
                     .transpose()?;
 
                 visit(c, parse_stored(row.get("source")?)?, fp);
@@ -661,6 +667,7 @@ impl ResearchSession {
         seed: Option<&SeedExecution<'_>>,
         start: Instant,
     ) -> Result<()> {
+        let blobs_dir = self.blobs_dir.clone();
         self.write_tx(|tx| {
             check_stop(opts.stop.as_deref())?;
             if let Some(seed) = seed
@@ -680,7 +687,7 @@ impl ResearchSession {
                 )?;
             }
             FactorStore::write_fingerprints(
-                tx,
+                tx, &blobs_dir,
                 &batch
                     .pending
                     .iter()
@@ -973,6 +980,7 @@ impl SeedExecution<'_> {
         results: Vec<SeedCheckpoint>,
         report: &mut StudySeedReport,
     ) -> Result<bool> {
+        let blobs_dir = db.blobs_dir.clone();
         db.write_tx(|tx| {
             if self.should_stop(tx)? {
                 return Ok(false);
@@ -1032,7 +1040,7 @@ impl SeedExecution<'_> {
                     )?;
                 }
                 if let Some(fp) = fingerprint {
-                    FactorStore::write_fingerprints(tx, &[(id, &fp)])?;
+                    FactorStore::write_fingerprints(tx, &blobs_dir, &[(id, &fp)])?;
                 }
                 insert.execute(params![
                     self.id,
