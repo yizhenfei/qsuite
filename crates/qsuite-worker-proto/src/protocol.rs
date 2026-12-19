@@ -509,6 +509,7 @@ impl WorkerToMaster {
             match response {
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
+                ComputeResponse::SeedsEvaluated(o) => Some(&mut o.blobs),
                 ComputeResponse::CurationInspected(o) => Some(&mut o.blobs),
                 ComputeResponse::CandidatesEvaluated(o) => Some(&mut o.blobs),
                 _ => None,
@@ -662,8 +663,6 @@ pub struct EvalSeedBatch {
     pub fp: FingerprintConfig,
     pub eval: EvalConfig,
     pub warmup_days: usize,
-    #[serde(default)]
-    pub shared_exprs: Vec<String>,
     pub items: Vec<EvalSeedItem>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -678,6 +677,7 @@ pub struct EvalSeedOutput {
     pub panel_scope: String,
     pub items: Vec<EvalSeedResult>,
     pub meta: ContextMeta,
+    #[serde(skip)]
     pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -792,4 +792,36 @@ fn backtest_request_uses_binary_plugin_attachment() {
     };
     assert_eq!(decoded.plugin_blob.bytes(&decoded.blobs).unwrap(), bytes);
     assert_eq!(decoded.slippage_bps, Decimal::new(12345, 7));
+}
+
+#[test]
+fn seeds_use_binary_attachment() {
+    let blobs = vec![255, 0, 128, 9];
+    let msg = WorkerToMaster::Response {
+        req_id: 9,
+        telemetry: Default::default(),
+        stats: Default::default(),
+        result: Ok(ComputeResponse::SeedsEvaluated(EvalSeedOutput {
+            panel_scope: "scope".into(),
+            items: vec![],
+            meta: ContextMeta {
+                warmup_days: 12,
+                fp_config_hash: "fp".into(),
+                panel_scope: "scope".into(),
+                expected_dims: (4, 1),
+            },
+            blobs: blobs.clone(),
+        })),
+    };
+    assert!(!serde_json::to_string(&msg).unwrap().contains("blobs"));
+    let frame = msg.encode().unwrap();
+    assert_eq!(decode_frame::<WorkerToMaster>(&frame).unwrap().1, blobs);
+    let WorkerToMaster::Response {
+        result: Ok(ComputeResponse::SeedsEvaluated(out)),
+        ..
+    } = WorkerToMaster::decode(&frame).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(out.blobs, blobs);
 }

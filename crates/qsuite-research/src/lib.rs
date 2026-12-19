@@ -272,14 +272,8 @@ impl Anchor {
         batch: &[Target],
         stop: Option<&AtomicBool>,
     ) -> Result<CurateInspectOutput> {
-        let warmup = batch
-            .iter()
-            .map(|t| t.cand.c.warmup_days)
-            .max()
-            .unwrap_or_default();
-        let ComputeResponse::CurationInspected(out) = self
-            .inspect_request(backend, batch, warmup, stop)
-            .map_err(proto_error)?
+        let ComputeResponse::CurationInspected(out) =
+            compute(backend, self.inspect_request(batch), stop)?
         else {
             return Err(proto_error(ProtoError::Invalid(
                 "expected CurationInspected",
@@ -293,14 +287,13 @@ impl Anchor {
         Ok(out)
     }
 
-    fn inspect_request(
-        &self,
-        backend: &mut dyn KernelBackend,
-        batch: &[Target],
-        warmup_days: usize,
-        stop: Option<&AtomicBool>,
-    ) -> std::result::Result<ComputeResponse, ProtoError> {
-        let req = CurateInspectBatch {
+    fn inspect_request(&self, batch: &[Target]) -> ComputeRequest {
+        let warmup_days = batch
+            .iter()
+            .map(|t| t.cand.c.warmup_days)
+            .max()
+            .unwrap_or_default();
+        ComputeRequest::CurateInspect(CurateInspectBatch {
             eval: self.cfg.clone(),
             fp: FP,
             warmup_days,
@@ -313,19 +306,7 @@ impl Anchor {
                     shortcut: t.shortcut,
                 })
                 .collect(),
-        };
-        let response = backend.execute_request(
-            ComputeRequest::CurateInspect(req),
-            stop.unwrap_or(&AtomicBool::new(false)),
-        );
-        if batch.len() > 1 && matches!(response, Err(ProtoError::TooLarge)) {
-            let (left, right) = batch.split_at(batch.len() / 2);
-            return merge_compute_responses(vec![
-                self.inspect_request(backend, left, warmup_days, stop)?,
-                self.inspect_request(backend, right, warmup_days, stop)?,
-            ]);
-        }
-        response
+        })
     }
 }
 
@@ -526,17 +507,6 @@ struct Checkpoints<'a, 's, 'cb> {
     start: Instant,
     total: usize,
     on_progress: Option<&'cb mut dyn FnMut(CurationProgress)>,
-}
-
-fn target_batch_size(opts: &CurateOptions, backend: &dyn KernelBackend) -> usize {
-    opts.batch_size
-        .unwrap_or_else(|| {
-            backend
-                .parallel_threads()
-                .saturating_mul(16)
-                .clamp(256, 1024)
-        })
-        .max(1)
 }
 
 struct SupplyClear<'a>(&'a mut dyn KernelBackend, ComputeKind);
@@ -766,138 +736,45 @@ fn curate_inner(
     }
     Ok(run)
 }
-fn eval_seed_request(
+fn stream_compute(
     backend: &mut dyn KernelBackend,
-    execution: &SeedExecution<'_>,
-    eval: &EvalConfig,
-    warmup_days: usize,
-    shared_exprs: &[String],
-    jobs: &[EvalSeedItem],
-) -> std::result::Result<ComputeResponse, ProtoError> {
-    let req = EvalSeedBatch {
-        eval: eval.clone(),
-        warmup_days,
-        shared_exprs: shared_exprs.to_vec(),
-        fp: FingerprintConfig::default(),
-        items: jobs.to_vec(),
-    };
-    match backend.execute_request(
-        ComputeRequest::EvalSeeds(req),
-        execution.stop.unwrap_or(&AtomicBool::new(false)),
-    ) {
-        Err(ProtoError::TooLarge) if jobs.len() > 1 => {
-            let (left, right) = jobs.split_at(jobs.len() / 2);
-            let left_shared = left.iter().map(|s| s.expr_toml.clone()).collect::<Vec<_>>();
-            let right_shared = right
-                .iter()
-                .map(|s| s.expr_toml.clone())
-                .collect::<Vec<_>>();
-            merge_compute_responses(vec![
-                eval_seed_request(backend, execution, eval, warmup_days, &left_shared, left)?,
-                eval_seed_request(backend, execution, eval, warmup_days, &right_shared, right)?,
-            ])
-        }
-        result => result,
+    req: ComputeRequest,
+    cap: Option<usize>,
+    stop: Option<&AtomicBool>,
+    mut consume: impl FnMut(
+        &mut dyn KernelBackend,
+        std::ops::Range<usize>,
+        ComputeResponse,
+    ) -> Result<()>,
+) -> Result<()> {
+    let mut error = None;
+    let total = request_stream_len(&req).unwrap_or(1);
+    let mut cursor = 0;
+    let result = backend.execute_request_stream(
+        req,
+        cap,
+        stop.unwrap_or(&AtomicBool::new(false)),
+        &mut |backend, range, out| {
+            if range.start != cursor || range.is_empty() || range.end > total {
+                return Err(ProtoError::Invalid("invalid stream range"));
+            }
+            cursor = range.end;
+            consume(backend, range, out).map_err(|e| {
+                error = Some(e);
+                ProtoError::Cancelled
+            })
+        },
+    );
+    if let Some(e) = error {
+        return Err(e);
     }
+    result.map_err(proto_error)?;
+    if cursor != total {
+        return Err(invalid("incomplete compute stream"));
+    }
+    Ok(())
 }
 
-struct SeedEvalChunk {
-    chunk: Vec<SeedCheckpoint>,
-    jobs: Vec<EvalSeedItem>,
-    warmup_days: usize,
-}
-fn collect_seed_chunk(
-    seeds: &mut impl Iterator<Item = SeedCandidate>,
-    mut lookup: impl FnMut(i64) -> Result<(Option<i64>, bool)>,
-) -> Result<SeedEvalChunk> {
-    let mut chunk = Vec::new();
-    let mut jobs = Vec::new();
-    let mut warmup_days = 0;
-    for seed in seeds.take(512) {
-        let (cached_eval_id, has_fp) = lookup(seed.id)?;
-        chunk.push(SeedCheckpoint {
-            factor_id: seed.id,
-            cached_eval_id,
-            report: None,
-            fingerprint: None,
-        });
-        if cached_eval_id.is_none() || !has_fp {
-            warmup_days = warmup_days.max(seed.checked.warmup_days);
-            jobs.push(EvalSeedItem {
-                factor_id: seed.id,
-                expr_toml: seed.raw,
-                need_eval: cached_eval_id.is_none(),
-                need_fingerprint: !has_fp,
-            });
-            if jobs.len() == 128 {
-                break;
-            }
-        }
-    }
-    Ok(SeedEvalChunk {
-        chunk,
-        jobs,
-        warmup_days,
-    })
-}
-fn evaluate_chunk(
-    backend: &mut dyn KernelBackend,
-    execution: &SeedExecution<'_>,
-    prepared: &PrepareSeedEvalOutput,
-    batch: SeedEvalChunk,
-) -> Result<Vec<SeedCheckpoint>> {
-    let SeedEvalChunk {
-        mut chunk,
-        jobs,
-        warmup_days,
-    } = batch;
-    if jobs.is_empty() {
-        return Ok(chunk);
-    }
-    let shared = jobs.iter().map(|j| j.expr_toml.clone()).collect::<Vec<_>>();
-    let ComputeResponse::SeedsEvaluated(out) = eval_seed_request(
-        backend,
-        execution,
-        &prepared.eval,
-        warmup_days,
-        &shared,
-        &jobs,
-    )
-    .map_err(proto_error)?
-    else {
-        return Err(invalid("expected SeedsEvaluated"));
-    };
-    if out.panel_scope != prepared.panel_scope
-        || out.meta.panel_scope != prepared.panel_scope
-        || out.meta.fp_config_hash != prepared.fp_config_hash
-        || jobs.len() != out.items.len()
-    {
-        return Err(invalid("sync batch context or size mismatch"));
-    }
-    let mut slots = chunk.iter_mut();
-    for (job, item) in jobs.iter().zip(out.items) {
-        if job.factor_id != item.factor_id
-            || job.need_eval != item.report.is_some()
-            || job.need_fingerprint != item.fingerprint.is_some()
-            || item
-                .fingerprint
-                .as_ref()
-                .is_some_and(|fp| fp.fp_config_hash != prepared.fp_config_hash)
-        {
-            return Err(invalid("sync result mismatch"));
-        }
-        let slot = slots
-            .find(|x| x.factor_id == item.factor_id)
-            .ok_or_else(|| invalid("missing sync candidate"))?;
-        slot.report = item.report;
-        slot.fingerprint = item
-            .fingerprint
-            .map(|fp| fp.unpack(&out.blobs))
-            .transpose()
-            .map_err(proto_error)?;
-    }
-    Ok(chunk)
-}
 pub fn seed_study(
     store: &FactorStore,
     study_target: Option<&str>,
@@ -955,8 +832,6 @@ fn execute_seed_inner(
 ) -> Result<StudySeedExecutionOutcome> {
     use StudySeedExecutionOutcome::*;
     use StudySeedRunPhase as Phase;
-    let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
-    let backend = &mut *supply.0;
     let started = Instant::now();
     let mut run = store.get_study_seed_run(run_id)?;
     if run.status == StudySeedRunStatus::Queued {
@@ -1046,23 +921,97 @@ fn execute_seed_inner(
     if !execution.start_evaluating(&db, seeds.len())? {
         return Ok(Interrupted);
     }
-    let mut remaining = seeds
+    let remaining = seeds
         .into_iter()
         .filter(|s| !done.contains(&s.id))
-        .collect::<VecDeque<_>>();
-    while !remaining.is_empty() {
-        backend.report_supply(ComputeKind::EvalSeeds, remaining.len(), remaining.len());
-        if execution.interrupted(&db)? {
-            return Ok(Interrupted);
+        .collect::<Vec<_>>();
+    let ids = remaining.iter().map(|s| s.id).collect::<Vec<_>>();
+    let cache =
+        db.seed_cache_snapshot(&ids, &prepared.eval_config_hash, &prepared.fp_config_hash)?;
+    let mut checkpoints = VecDeque::with_capacity(remaining.len());
+    let mut jobs = Vec::new();
+    let mut job_slots = Vec::new();
+    let mut warmup_days = 0;
+    for seed in remaining {
+        let (cached_eval_id, has_fp) = cache.get(&seed.id).copied().unwrap_or_default();
+        if cached_eval_id.is_none() || !has_fp {
+            job_slots.push((checkpoints.len(), !has_fp));
+            warmup_days = warmup_days.max(seed.checked.warmup_days);
+            jobs.push(EvalSeedItem {
+                factor_id: seed.id,
+                expr_toml: seed.raw,
+                need_eval: cached_eval_id.is_none(),
+                need_fingerprint: !has_fp,
+            });
         }
-        let mut seeds = std::iter::from_fn(|| remaining.pop_front());
-        let batch = collect_seed_chunk(&mut seeds, |id| {
-            db.seed_cache(id, &prepared.eval_config_hash, &prepared.fp_config_hash)
+        checkpoints.push_back(SeedCheckpoint {
+            factor_id: seed.id,
+            expr_hash: seed.expr_hash,
+            cached_eval_id,
+            report: None,
+            fingerprint: None,
+        });
+    }
+    let total = checkpoints.len();
+    let mut commit = |checkpoints: &mut VecDeque<SeedCheckpoint>, end: usize| -> Result<()> {
+        while total - checkpoints.len() < end {
+            let n = (end - (total - checkpoints.len())).min(2048);
+            if execution.interrupted(&db)?
+                || !execution.commit_chunk(
+                    &mut db,
+                    &study,
+                    checkpoints.drain(..n).collect(),
+                    &mut report,
+                )?
+            {
+                return Err(FactorStoreError::Interrupted("paused".into()));
+            }
+        }
+        Ok(())
+    };
+    commit(&mut checkpoints, job_slots.first().map_or(total, |s| s.0))?;
+    if !jobs.is_empty() {
+        let req = ComputeRequest::EvalSeeds(EvalSeedBatch {
+            eval: prepared.eval.clone(),
+            warmup_days,
+            fp: FingerprintConfig::default(),
+            items: jobs,
+        });
+        stream_compute(backend, req, None, execution.stop, |_, range, response| {
+            let ComputeResponse::SeedsEvaluated(out) = response else {
+                return Err(invalid("expected SeedsEvaluated"));
+            };
+            if out.panel_scope != prepared.panel_scope
+                || out.meta.panel_scope != prepared.panel_scope
+                || out.meta.fp_config_hash != prepared.fp_config_hash
+                || out.items.len() != range.len()
+            {
+                return Err(invalid("sync batch context or size mismatch"));
+            }
+            let committed_cursor = total - checkpoints.len();
+            let end = job_slots.get(range.end).map_or(total, |s| s.0);
+            for (index, item) in range.zip(out.items) {
+                let (slot, need_fp) = job_slots[index];
+                let checkpoint = &mut checkpoints[slot - committed_cursor];
+                if checkpoint.factor_id != item.factor_id
+                    || checkpoint.cached_eval_id.is_none() != item.report.is_some()
+                    || need_fp != item.fingerprint.is_some()
+                    || item
+                        .fingerprint
+                        .as_ref()
+                        .is_some_and(|fp| fp.fp_config_hash != prepared.fp_config_hash)
+                {
+                    return Err(invalid("sync result mismatch"));
+                }
+                checkpoint.report = item.report;
+                checkpoint.fingerprint = item
+                    .fingerprint
+                    .map(|fp| fp.unpack(&out.blobs))
+                    .transpose()
+                    .map_err(proto_error)?;
+            }
+            commit(&mut checkpoints, end)
         })?;
-        let results = evaluate_chunk(backend, &execution, &prepared, batch)?;
-        if !execution.commit_chunk(&mut db, &study, results, &mut report)? {
-            return Ok(Interrupted);
-        }
     }
     execution.complete(&mut db, &study, report, started)
 }

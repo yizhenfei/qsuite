@@ -421,7 +421,26 @@ pub(super) fn archive_eval(
     report: &FactorEvalReport,
 ) -> Result<i64> {
     let id = factor.id;
-    if factor.expr_hash != report.expr_hash {
+    let eval_id = archive_seed_eval(tx, study, seq, id, &factor.expr_hash, report)?;
+    if factor.status == FactorStatus::Draft && study.is_phase_active(production_phase(factor.kind))
+    {
+        tx.execute(
+            "UPDATE study_factors SET status='evaluated',updated_at=?
+             WHERE study_id=? AND factor_id=?",
+            params![now(), study.id, id],
+        )?;
+    }
+    Ok(eval_id)
+}
+pub(super) fn archive_seed_eval(
+    tx: &Connection,
+    study: &StudyRecord,
+    seq: i32,
+    id: i64,
+    expr_hash: &str,
+    report: &FactorEvalReport,
+) -> Result<i64> {
+    if expr_hash != report.expr_hash {
         return Err(FactorStoreError::Storage(format!(
             "evaluation expression hash differs from factor #{id}"
         )));
@@ -493,14 +512,6 @@ pub(super) fn archive_eval(
              SET eval_id=excluded.eval_id",
         params![study.id, id, seq, eval_id],
     )?;
-    if factor.status == FactorStatus::Draft && study.is_phase_active(production_phase(factor.kind))
-    {
-        tx.execute(
-            "UPDATE study_factors SET status='evaluated',updated_at=?
-             WHERE study_id=? AND factor_id=?",
-            params![timestamp, study.id, id],
-        )?;
-    }
     Ok(eval_id)
 }
 
