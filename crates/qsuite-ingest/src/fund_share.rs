@@ -32,6 +32,8 @@ pub fn build(
         endpoint: ENDPOINT,
         security_types: &[SecurityType::Etf],
         entry: |manifest| &mut manifest.tables.fund_share,
+        read_year: DataStore::read_fund_share_year,
+        trade_date: |row| row.trade_date,
         stage: DataStore::stage_fund_share,
         convert: |security_id, trade_date, row, warnings| {
             Some(FundShare {
