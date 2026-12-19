@@ -4297,3 +4297,148 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
         .unwrap();
     assert!(pb2.items.iter().all(|item| item.has_fingerprint));
 }
+
+#[test]
+fn holdout_audit_enforces_zero_tuning_contract_and_preserves_locked_eval() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let study = s
+        .create_study(CreateStudyInput {
+            name: "qa_audit",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: Some("2024-12-31".into()),
+                },
+                StudySegmentInput {
+                    name: "holdout".into(),
+                    start_date: "2025-01-02".into(),
+                    end_date: None,
+                },
+            ],
+            phases: &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+            set_default: true,
+        })
+        .unwrap();
+
+    let momentum = s
+        .create_factor_in_study(
+            study.id,
+            CreateFactorInput {
+                name: Some("momentum"),
+                source: FactorSource::Manual,
+                ..expr_input(
+                    "[params]\nfast_window = 20\n[steps]\noutput = 'ts_mean(close, fast_window)'",
+                )
+            },
+        )
+        .unwrap();
+    let tuned = s
+        .create_factor_in_study(
+            study.id,
+            CreateFactorInput {
+                name: Some("tuned"),
+                source: FactorSource::Manual,
+                ..expr_input(
+                    "[params]\nfast_window = 20\n[steps]\noutput = 'ts_ret(close, fast_window)'",
+                )
+            },
+        )
+        .unwrap();
+
+    let contract_eval = |rec: &FactorRecord, start: &str, end: &str, tag: &str| {
+        let mut ev = report(rec, "000300.SH");
+        ev.eval_config_hash = format!("cfg_{}_{tag}", rec.id);
+        ev.config.start_date = start.parse().unwrap();
+        ev.config.end_date = end.parse().unwrap();
+        ev.config.data_latest_date = end.parse().unwrap();
+        ev.config.benchmark = "000300.SH".into();
+        ev.config.min_list_days = 60;
+        ev.config.neutralize = NeutralizeMode::Market;
+        ev.config.exec_price = ExecPriceMode::Open;
+        ev
+    };
+
+    let train_momentum = contract_eval(&momentum, "2024-01-02", "2024-12-31", "train_m");
+    s.save_factor_eval_in_study(study.id, Some(1), "momentum", &train_momentum)
+        .unwrap();
+    s.update_factor_status_in_study(study.id, review("momentum", FactorStatus::Accepted))
+        .unwrap();
+
+    let mut train_tuned = contract_eval(&tuned, "2024-01-02", "2024-12-31", "train_t");
+    train_tuned.param_overrides_json = r#"{"fast_window":15}"#.into();
+    train_tuned.config.decay = 2;
+    s.save_factor_eval_in_study(study.id, Some(1), "tuned", &train_tuned)
+        .unwrap();
+    s.update_factor_status_in_study(study.id, review("tuned", FactorStatus::Accepted))
+        .unwrap();
+
+    let advanced = s.advance_study("qa_audit").unwrap();
+    assert_eq!(advanced.current_segment_seq, 2);
+
+    let holdout_ok = contract_eval(&momentum, "2025-01-02", "2025-06-30", "holdout_ok");
+    let (_, locked_eval_id) = s
+        .save_factor_eval_in_study(study.id, Some(2), "momentum", &holdout_ok)
+        .unwrap();
+
+    let mut bad_param = contract_eval(&momentum, "2025-01-02", "2025-06-30", "bad_param");
+    bad_param.param_overrides_json = r#"{"fast_window":3}"#.into();
+    bad_param.portfolio.ir = Some(-67.0);
+
+    let mut bad_decay = contract_eval(&momentum, "2025-01-02", "2025-06-30", "bad_decay");
+    bad_decay.config.decay = 4;
+
+    let mut bad_neut = contract_eval(&momentum, "2025-01-02", "2025-06-30", "bad_neut");
+    bad_neut.config.neutralize = NeutralizeMode::Industry;
+
+    let mut bad_universe = contract_eval(&momentum, "2025-01-02", "2025-06-30", "bad_univ");
+    bad_universe.config.universe = "000016.SH".into();
+
+    let mut bad_bench = contract_eval(&momentum, "2025-01-02", "2025-06-30", "bad_bench");
+    bad_bench.config.benchmark = "000016.SH".into();
+
+    let mut bad_exec = contract_eval(&momentum, "2025-01-02", "2025-06-30", "bad_exec");
+    bad_exec.config.exec_price = ExecPriceMode::Vwap;
+
+    for invalid in [
+        bad_param,
+        bad_decay,
+        bad_neut,
+        bad_universe,
+        bad_bench,
+        bad_exec,
+    ] {
+        assert!(matches!(
+            s.save_factor_eval_in_study(study.id, Some(2), "momentum", &invalid),
+            Err(FactorStoreError::StudyBoundaryViolation(_))
+        ));
+    }
+
+    let detail = s
+        .get_factor_detail_in_study(Some(study.id), "momentum")
+        .unwrap();
+    assert_eq!(detail.segment_evals.len(), 2);
+    assert_eq!(detail.segment_evals[1].eval.id, locked_eval_id);
+
+    // Tuned factor must replay its locked upstream parameters ({"fast_window":15}, decay=2).
+    let untuned_holdout = contract_eval(&tuned, "2025-01-02", "2025-06-30", "untuned");
+    assert!(matches!(
+        s.save_factor_eval_in_study(study.id, Some(2), "tuned", &untuned_holdout),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
+    let mut locked_tuned_holdout = untuned_holdout;
+    locked_tuned_holdout.param_overrides_json = r#"{"fast_window":15}"#.into();
+    locked_tuned_holdout.config.decay = 2;
+    s.save_factor_eval_in_study(study.id, Some(2), "tuned", &locked_tuned_holdout)
+        .unwrap();
+}

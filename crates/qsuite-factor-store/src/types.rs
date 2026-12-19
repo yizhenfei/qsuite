@@ -579,6 +579,27 @@ impl PhaseKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoldoutLockedEvalSettings {
+    pub param_overrides_json: String,
+    pub decay: usize,
+    pub truncation: f64,
+    pub booksize: f64,
+    pub ic_horizon: usize,
+}
+
+impl Default for HoldoutLockedEvalSettings {
+    fn default() -> Self {
+        Self {
+            param_overrides_json: "{}".into(),
+            decay: 0,
+            truncation: 0.08,
+            booksize: 10_000_000.0,
+            ic_horizon: 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StudyTemplateSegment {
     pub seq: i32,

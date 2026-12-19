@@ -231,7 +231,16 @@ pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let req = lgbm_eval_request(spec, factor.expr_hash, eval_template.clone(), blobs_dir)?;
+        let mut cfg = eval_template.clone();
+        if let Some(locked) =
+            store.holdout_locked_eval_settings(study_id, factor.id, segment_seq)?
+        {
+            cfg.decay = locked.decay;
+            cfg.truncation = locked.truncation;
+            cfg.booksize = locked.booksize;
+            cfg.ic_horizon = locked.ic_horizon;
+        }
+        let req = lgbm_eval_request(spec, factor.expr_hash, cfg, blobs_dir)?;
         let result = backend.execute_request_with_progress(req, stop, None);
         if stop.load(Ordering::Acquire) {
             break;

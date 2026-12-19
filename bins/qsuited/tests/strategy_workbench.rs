@@ -859,6 +859,63 @@ async fn external_factor_workflow() {
         .get_factor_detail_in_study(Some(id), "momentum")
         .unwrap();
     assert_eq!(detail.evals.len(), 1);
+
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{id}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    for rejected in [
+        json!({"factor": "momentum", "params": {"win": "2"}}),
+        json!({"factor": "momentum", "overrides": {"decay": 4}}),
+        json!({"factor": "momentum", "overrides": {"neutralize": "industry"}}),
+        json!({"factor": "momentum", "overrides": {"exec_price": "vwap"}}),
+        json!({"factor": "momentum", "overrides": {"min_list_days": 10}}),
+    ] {
+        api(
+            &router,
+            Method::POST,
+            &path,
+            Some(rejected),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
+    let holdout_job = api(
+        &router,
+        Method::POST,
+        &path,
+        Some(json!({"factor": "momentum"})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let holdout_url = format!("{path}/{}", holdout_job["eval_id"].as_str().unwrap());
+    let holdout_res = timeout(Duration::from_secs(30), async {
+        loop {
+            let r = get(&router, &holdout_url).await;
+            if r["finished_at"].is_string() {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(holdout_res["status"], "succeeded", "{holdout_res}");
+    assert_eq!(
+        holdout_res["report"]["param_overrides_json"],
+        r#"{"win":3}"#
+    );
+    assert_eq!(holdout_res["report"]["config"]["decay"], 1);
+    let after = manager
+        .factor_store()
+        .get_factor_detail_in_study(Some(id), "momentum")
+        .unwrap();
+    assert_eq!(after.segment_evals.len(), 2);
+
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
 }

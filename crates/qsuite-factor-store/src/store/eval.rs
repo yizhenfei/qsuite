@@ -45,6 +45,23 @@ struct FactorDetailParts<E> {
 }
 
 impl FactorStore {
+    pub fn holdout_locked_eval_settings(
+        &self,
+        study_id: i64,
+        factor_id: i64,
+        segment_seq: i32,
+    ) -> Result<Option<HoldoutLockedEvalSettings>> {
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        let tx = conn.transaction()?;
+        let study = load_study(&tx, Some(study_id))?;
+        if study.phase_segment_seq(PhaseKind::HoldoutAudit) != Some(segment_seq) {
+            return Ok(None);
+        }
+        load_holdout_locked_settings(&tx, study.id, factor_id, segment_seq).map(Some)
+    }
+
     pub fn save_factor_eval(
         &self,
         target: &str,
@@ -457,6 +474,136 @@ pub(super) fn archive_eval(
     }
     Ok(eval_id)
 }
+fn f64_bits(v: f64) -> u64 {
+    const NEG_ZERO_BITS: u64 = (-0.0_f64).to_bits();
+    let bits = v.to_bits();
+    if bits == NEG_ZERO_BITS {
+        0.0_f64.to_bits()
+    } else {
+        bits
+    }
+}
+
+fn load_holdout_locked_settings(
+    conn: &Connection,
+    study_id: i64,
+    factor_id: i64,
+    holdout_seq: i32,
+) -> Result<HoldoutLockedEvalSettings> {
+    let locked = conn
+        .query_row(
+            "SELECT e.param_overrides_json, e.decay, e.truncation, e.booksize, e.ic_horizon
+             FROM study_segment_evals a
+             JOIN factor_evals e ON e.id = a.eval_id
+             WHERE a.study_id = ?1 AND a.factor_id = ?2 AND a.segment_seq < ?3
+             ORDER BY a.segment_seq DESC
+             LIMIT 1",
+            params![study_id, factor_id, holdout_seq],
+            |r| {
+                Ok(HoldoutLockedEvalSettings {
+                    param_overrides_json: r.get(0)?,
+                    decay: r.get::<_, i64>(1)?.try_into().unwrap_or(0),
+                    truncation: r.get(2)?,
+                    booksize: r.get(3)?,
+                    ic_horizon: r.get::<_, i64>(4)?.try_into().unwrap_or(1),
+                })
+            },
+        )
+        .optional()?;
+    Ok(locked.unwrap_or_default())
+}
+
+fn check_holdout_eval_contract(
+    tx: &Connection,
+    study: &StudyRecord,
+    seq: i32,
+    factor_id: i64,
+    report: &FactorEvalReport,
+) -> Result<()> {
+    if study.phase_segment_seq(PhaseKind::HoldoutAudit) != Some(seq) {
+        return Ok(());
+    }
+    let c = &report.config;
+    for (mismatch, field, expected, actual) in [
+        (
+            c.universe != study.universe,
+            "universe",
+            study.universe.clone(),
+            c.universe.clone(),
+        ),
+        (
+            c.benchmark != study.benchmark,
+            "benchmark",
+            study.benchmark.clone(),
+            c.benchmark.clone(),
+        ),
+        (
+            c.min_list_days != study.min_list_days,
+            "min_list_days",
+            study.min_list_days.to_string(),
+            c.min_list_days.to_string(),
+        ),
+        (
+            c.neutralize.to_string() != study.neutralize,
+            "neutralize",
+            study.neutralize.clone(),
+            c.neutralize.to_string(),
+        ),
+        (
+            c.exec_price.to_string() != study.exec_price,
+            "exec_price",
+            study.exec_price.clone(),
+            c.exec_price.to_string(),
+        ),
+    ] {
+        if mismatch {
+            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                "holdout_audit segment {seq} locks {field} to study contract {expected}, got {actual}"
+            )));
+        }
+    }
+    let locked = load_holdout_locked_settings(tx, study.id, factor_id, seq)?;
+    if report.param_overrides_json != locked.param_overrides_json {
+        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            "holdout_audit segment {seq} locks param_overrides to {}, got {}",
+            locked.param_overrides_json, report.param_overrides_json
+        )));
+    }
+    for (mismatch, field, expected, actual) in [
+        (
+            c.decay != locked.decay,
+            "decay",
+            locked.decay.to_string(),
+            c.decay.to_string(),
+        ),
+        (
+            f64_bits(c.truncation) != f64_bits(locked.truncation),
+            "truncation",
+            locked.truncation.to_string(),
+            c.truncation.to_string(),
+        ),
+        (
+            f64_bits(c.booksize) != f64_bits(locked.booksize),
+            "booksize",
+            locked.booksize.to_string(),
+            c.booksize.to_string(),
+        ),
+        (
+            c.ic_horizon != locked.ic_horizon,
+            "ic_horizon",
+            locked.ic_horizon.to_string(),
+            c.ic_horizon.to_string(),
+        ),
+    ] {
+        if mismatch {
+            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+                "holdout_audit segment {seq} locks {field} to {expected}, got {actual}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn archive_seed_eval(
     tx: &Connection,
     study: &StudyRecord,
@@ -470,6 +617,7 @@ pub(super) fn archive_seed_eval(
             "evaluation expression hash differs from factor #{id}"
         )));
     }
+    check_holdout_eval_contract(tx, study, seq, id, report)?;
     let detail = serde_json::to_string(&StoredEvalDetail {
         yearly_breakdown: report.yearly_breakdown.clone(),
         quantiles: report.quantiles.clone(),

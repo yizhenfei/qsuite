@@ -45,6 +45,31 @@ pub struct SubmitFactorEval {
     pub overrides: FactorEvalOverrides,
 }
 
+fn f64_bits(v: f64) -> u64 {
+    const NEG_ZERO_BITS: u64 = (-0.0_f64).to_bits();
+    let bits = v.to_bits();
+    if bits == NEG_ZERO_BITS {
+        0.0_f64.to_bits()
+    } else {
+        bits
+    }
+}
+
+fn locked_param_map(json_text: &str) -> Result<BTreeMap<String, String>> {
+    let raw: BTreeMap<String, serde_json::Value> = serde_json::from_str(json_text)
+        .map_err(|e| JobsError::Invalid(format!("invalid locked param_overrides_json: {e}")))?;
+    Ok(raw
+        .into_iter()
+        .map(|(k, v)| {
+            let text = match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            };
+            (k, text)
+        })
+        .collect())
+}
+
 impl JobManager {
     pub fn get_factor_eval(&self, target: &str, id: &str) -> Result<FactorEvalJobRecord> {
         let study = self.factor_store().resolve_study(Some(target))?;
@@ -92,16 +117,58 @@ impl JobManager {
         }
         let opts = input.overrides;
         let defaults = qsuite_research::segment_template(&study, segment_seq)?;
-        let eval_config = EvalConfig {
-            neutralize: opts.neutralize.or(defaults.neutralize),
-            exec_price: opts.exec_price.unwrap_or(defaults.exec_price),
-            min_list_days: opts.min_list_days.unwrap_or(defaults.min_list_days),
-            truncation: opts.truncation.unwrap_or(defaults.truncation),
-            decay: opts.decay.unwrap_or(defaults.decay),
-            booksize: opts.booksize.unwrap_or(defaults.booksize),
-            ic_horizon: opts.ic_horizon.unwrap_or(defaults.ic_horizon),
-            quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
-            ..defaults
+        let (effective_params, eval_config) = if let Some(locked) =
+            store.holdout_locked_eval_settings(study_id, factor.id, segment_seq)?
+        {
+            let locked_params = locked_param_map(&locked.param_overrides_json)?;
+            if !input.params.is_empty() && input.params != locked_params {
+                return Err(JobsError::Conflict(format!(
+                    "holdout_audit segment {segment_seq} forbids parameter overrides (locked to {})",
+                    locked.param_overrides_json
+                )));
+            }
+            if opts
+                .neutralize
+                .is_some_and(|m| m.to_string() != study.neutralize)
+                || opts
+                    .exec_price
+                    .is_some_and(|m| m.to_string() != study.exec_price)
+                || opts.min_list_days.is_some_and(|d| d != study.min_list_days)
+                || opts.decay.is_some_and(|d| d != locked.decay)
+                || opts
+                    .truncation
+                    .is_some_and(|t| f64_bits(t) != f64_bits(locked.truncation))
+                || opts
+                    .booksize
+                    .is_some_and(|b| f64_bits(b) != f64_bits(locked.booksize))
+                || opts.ic_horizon.is_some_and(|h| h != locked.ic_horizon)
+            {
+                return Err(JobsError::Conflict(format!(
+                    "holdout_audit segment {segment_seq} forbids evaluation config overrides"
+                )));
+            }
+            let cfg = EvalConfig {
+                decay: locked.decay,
+                truncation: locked.truncation,
+                booksize: locked.booksize,
+                ic_horizon: locked.ic_horizon,
+                quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
+                ..defaults
+            };
+            (locked_params, cfg)
+        } else {
+            let cfg = EvalConfig {
+                neutralize: opts.neutralize.or(defaults.neutralize),
+                exec_price: opts.exec_price.unwrap_or(defaults.exec_price),
+                min_list_days: opts.min_list_days.unwrap_or(defaults.min_list_days),
+                truncation: opts.truncation.unwrap_or(defaults.truncation),
+                decay: opts.decay.unwrap_or(defaults.decay),
+                booksize: opts.booksize.unwrap_or(defaults.booksize),
+                ic_horizon: opts.ic_horizon.unwrap_or(defaults.ic_horizon),
+                quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
+                ..defaults
+            };
+            (input.params, cfg)
         };
         eval_config
             .validate_mode()
@@ -191,7 +258,7 @@ impl JobManager {
                         FactorKind::Expr => {
                             ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
                                 spec_toml: factor.expr_toml,
-                                params: input.params,
+                                params: effective_params,
                                 eval_config,
                                 include_series: input.include_series,
                             }))
