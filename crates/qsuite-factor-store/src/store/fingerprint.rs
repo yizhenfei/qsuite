@@ -14,18 +14,20 @@ impl FactorStore {
         }
         self.with_rw(|conn| {
             let tx = conn.transaction()?;
-            Self::write_fingerprints(&tx, batch)?;
+            Self::write_fingerprints(&tx, &self.blobs_dir(), batch)?;
             tx.commit()?;
             Ok(())
         })
     }
     pub(super) fn write_fingerprints(
         tx: &Connection,
+        blobs_dir: &Path,
         batch: &[(i64, &FactorFingerprint)],
     ) -> Result<()> {
-        let mut stmt=tx.prepare("INSERT INTO factor_fingerprints (
+        let mut stmt = tx.prepare(
+            "INSERT INTO factor_fingerprints (
                 factor_id, fp_config_hash, data_latest_date, start_date, end_date, universe,
-                neutralize, sample_days, security_count, coverage_ratio, fingerprint_blob, created_at
+                neutralize, sample_days, security_count, coverage_ratio, blob_sha256, created_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
             ON CONFLICT(factor_id, fp_config_hash) DO UPDATE SET
                 data_latest_date = excluded.data_latest_date,
@@ -36,7 +38,8 @@ impl FactorStore {
                 sample_days = excluded.sample_days,
                 security_count = excluded.security_count,
                 coverage_ratio = excluded.coverage_ratio,
-                fingerprint_blob = excluded.fingerprint_blob")?;
+                blob_sha256 = excluded.blob_sha256",
+        )?;
         for &(factor_id, fp) in batch {
             if fp.sample_days.checked_mul(fp.security_count) != Some(fp.data.len()) {
                 return Err(FactorStoreError::InvalidInput(
@@ -59,7 +62,7 @@ impl FactorStore {
                 fp.sample_days,
                 fp.security_count,
                 fp.coverage_ratio,
-                blob,
+                qsuite_storage::blobs::put_blob(blobs_dir, &blob)?,
                 now(),
             ])?;
         }
@@ -92,9 +95,10 @@ impl FactorStore {
             ORDER BY f.id ASC",
         )?;
         let mut rows = stmt.query(params![fp_config_hash, study_id])?;
+        let blobs_dir = self.blobs_dir();
         let mut fingerprints = Vec::new();
         while let Some(row) = rows.next()? {
-            fingerprints.push((row.get("factor_id")?, read_fingerprint(row)?));
+            fingerprints.push((row.get("factor_id")?, read_fingerprint(row, &blobs_dir)?));
         }
         Ok(fingerprints)
     }
@@ -126,6 +130,7 @@ impl FactorStore {
             return Ok(());
         };
         let tx = conn.transaction()?;
+        let blobs_dir = self.blobs_dir();
         let ids: Vec<_> = ids
             .iter()
             .copied()
@@ -148,7 +153,7 @@ impl FactorStore {
             }
             let mut rows = stmt.raw_query();
             while let Some(row) = rows.next()? {
-                visit(row.get("factor_id")?, read_fingerprint(row)?);
+                visit(row.get("factor_id")?, read_fingerprint(row, &blobs_dir)?);
             }
         }
         Ok(())
@@ -214,8 +219,11 @@ impl FactorStore {
     }
 }
 
-pub(super) fn read_fingerprint(row: &rusqlite::Row<'_>) -> Result<FactorFingerprint> {
-    Ok(RawFingerprintRow::read(row)?.decode()?.1)
+pub(super) fn read_fingerprint(
+    row: &rusqlite::Row<'_>,
+    blobs_dir: &Path,
+) -> Result<FactorFingerprint> {
+    Ok(RawFingerprintRow::read(row, blobs_dir)?.decode()?.1)
 }
 
 #[derive(Debug)]
@@ -234,7 +242,7 @@ pub struct RawFingerprintRow {
 }
 
 impl RawFingerprintRow {
-    fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
+    fn read(row: &rusqlite::Row<'_>, blobs_dir: &Path) -> Result<Self> {
         Ok(Self {
             factor_id: row.get("factor_id")?,
             fp_config_hash: row.get("fp_config_hash")?,
@@ -246,7 +254,10 @@ impl RawFingerprintRow {
             sample_days: row.get("sample_days")?,
             security_count: row.get("security_count")?,
             coverage_ratio: row.get("coverage_ratio")?,
-            compressed_blob: row.get("fingerprint_blob")?,
+            compressed_blob: qsuite_storage::blobs::read_blob(
+                blobs_dir,
+                &row.get::<_, String>("blob_sha256")?,
+            )?,
         })
     }
     pub fn decode(self) -> Result<(i64, FactorFingerprint)> {
@@ -307,12 +318,13 @@ impl FactorStore {
             return Ok(Vec::new());
         };
         let tx = conn.transaction()?;
+        let blobs_dir = self.blobs_dir();
         let mut output = Vec::new();
         for ids in factor_ids.chunks(500) {
             let params = vec!["?"; ids.len()].join(",");
             let mut stmt = tx.prepare_cached(&format!(
                 "SELECT factor_id, fp_config_hash, data_latest_date, start_date, end_date,
-                        universe, neutralize, sample_days, security_count, coverage_ratio, fingerprint_blob
+                        universe, neutralize, sample_days, security_count, coverage_ratio, blob_sha256
                  FROM factor_fingerprints WHERE fp_config_hash=?1 AND factor_id IN ({params})
                  ORDER BY factor_id ASC"
             ))?;
@@ -322,9 +334,99 @@ impl FactorStore {
             }
             let mut rows = stmt.raw_query();
             while let Some(row) = rows.next()? {
-                output.push(RawFingerprintRow::read(row)?);
+                output.push(RawFingerprintRow::read(row, &blobs_dir)?);
             }
         }
         Ok(output)
+    }
+}
+
+pub(super) fn migrate_fingerprint_blobs(
+    tx: &Transaction<'_>,
+    blobs_dir: Option<&Path>,
+) -> Result<usize> {
+    if !tx
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('factor_fingerprints') WHERE name='fingerprint_blob'",
+        )?
+        .exists([])?
+    {
+        return Ok(0);
+    }
+    let mut count = 0;
+    {
+        let mut select = tx.prepare("SELECT id, fingerprint_blob FROM factor_fingerprints WHERE id > ?1 ORDER BY id LIMIT 256")?;
+        let mut update =
+            tx.prepare("UPDATE factor_fingerprints SET blob_sha256 = ?1 WHERE id = ?2")?;
+        let mut last = i64::MIN;
+        loop {
+            let batch = select
+                .query_map([last], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if batch.is_empty() {
+                break;
+            }
+            let blobs = blobs_dir.ok_or_else(|| {
+                FactorStoreError::Storage("factor v16 migration requires blobs_dir".into())
+            })?;
+            for (id, blob) in batch {
+                let sha = qsuite_storage::blobs::put_blob(blobs, &blob)?;
+                count += update.execute(params![sha, id])?;
+                last = id;
+            }
+        }
+    }
+    if tx
+        .prepare("SELECT 1 FROM factor_fingerprints WHERE blob_sha256 = ''")?
+        .exists([])?
+    {
+        return Err(FactorStoreError::Storage(
+            "incomplete fingerprint blob migration".into(),
+        ));
+    }
+    tx.execute_batch("ALTER TABLE factor_fingerprints DROP COLUMN fingerprint_blob;")?;
+    Ok(count)
+}
+
+pub fn active_fingerprint_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
+    if !conn
+        .prepare("SELECT 1 FROM pragma_table_info('factor_fingerprints') WHERE name='blob_sha256'")?
+        .exists([])?
+    {
+        return Ok(BTreeSet::new());
+    }
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT blob_sha256 FROM factor_fingerprints WHERE blob_sha256 != ''")?;
+    Ok(stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn active_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
+    let mut hashes = active_model_blob_hashes_in(conn)?;
+    hashes.extend(active_fingerprint_blob_hashes_in(conn)?);
+    Ok(hashes)
+}
+
+impl FactorStore {
+    pub fn active_fingerprint_blob_hashes(&self) -> Result<BTreeSet<String>> {
+        match self.open_ro_if_exists()? {
+            Some(conn) => active_fingerprint_blob_hashes_in(&conn),
+            None => Ok(BTreeSet::new()),
+        }
+    }
+
+    pub fn active_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
+        active_blob_hashes_in(conn)
+    }
+
+    pub fn active_blob_hashes(&self) -> Result<BTreeSet<String>> {
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(BTreeSet::new());
+        };
+        let tx = conn.transaction()?;
+        active_blob_hashes_in(&tx)
     }
 }

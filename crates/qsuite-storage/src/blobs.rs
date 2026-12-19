@@ -90,19 +90,44 @@ pub fn sync_blobs_incremental(
     ensure_dir(dst_root, 0o700)?;
     let mut synced = 0;
     for sha in required {
-        let bytes = read_blob(src_root, sha)?;
+        let src = blob_path(src_root, sha)?;
         let dst = blob_path(dst_root, sha)?;
-        if matches_blob(&dst, sha)? {
-            continue;
+        let src_meta = fs::symlink_metadata(&src)
+            .map_err(|e| StorageError::io("inspect source blob", &src, e))?;
+        if !src_meta.is_file() {
+            return Err(StorageError::InvalidInput("expected a regular source blob"));
         }
+        let stale = match fs::symlink_metadata(&dst) {
+            Ok(meta) => {
+                if meta.is_file() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        if src_meta.dev() == meta.dev() && src_meta.ino() == meta.ino() {
+                            continue;
+                        }
+                    }
+                    if src_meta.len() == meta.len() {
+                        continue;
+                    }
+                }
+                Some(meta)
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(StorageError::io("inspect backup blob", &dst, e)),
+        };
+        let bytes = read_blob(src_root, sha)?;
         let shard = dst.parent().expect("blob path includes shard");
         ensure_dir(shard, 0o700)?;
-        if let Err(e) = fs::remove_file(&dst)
-            && e.kind() != ErrorKind::NotFound
-        {
-            return Err(StorageError::io("remove invalid backup blob", &dst, e));
+        if let Some(meta) = stale {
+            if meta.is_dir() {
+                fs::remove_dir(&dst)
+            } else {
+                fs::remove_file(&dst)
+            }
+            .map_err(|e| StorageError::io("remove invalid backup blob", &dst, e))?;
         }
-        if fs::hard_link(blob_path(src_root, sha)?, &dst).is_ok() {
+        if fs::hard_link(&src, &dst).is_ok() {
             sync_dir(shard)?;
         } else {
             atomic_write_bytes(&dst, &bytes)?;
@@ -227,6 +252,25 @@ mod tests {
         );
         assert_eq!(put_blob(root, b"abc").unwrap(), sha);
         assert_eq!(read_blob(root, &sha).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn sync_skips_hard_links_and_equal_length_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        let sha = put_blob(&src, b"data").unwrap();
+        let required = BTreeSet::from([sha.clone()]);
+        let sync = || sync_blobs_incremental(&src, &dst, &required).unwrap();
+        assert_eq!(sync(), 1);
+        assert_eq!(sync(), 0);
+        let path = blob_path(&dst, &sha).unwrap();
+        atomic_write_bytes(&path, b"same").unwrap();
+        assert_eq!(sync(), 0);
+        assert!(matches!(
+            verify_blob(&dst, &sha),
+            Err(StorageError::BlobHashMismatch { .. })
+        ));
     }
 
     #[test]

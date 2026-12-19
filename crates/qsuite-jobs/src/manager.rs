@@ -483,7 +483,7 @@ impl JobManager {
     }
 
     pub fn factor_store(&self) -> FactorStore {
-        FactorStore::from_pool(self.db_pool().clone())
+        FactorStore::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
     }
 
     async fn blocking<T: Send + 'static>(

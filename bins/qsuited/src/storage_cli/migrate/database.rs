@@ -12,7 +12,7 @@ use qsuite_storage::{StorageLayout, sqlite};
 use qsuite_store::hash_and_size_file;
 use rusqlite::{Connection, params};
 
-use super::super::{check_database_connection, check_immutable_database, read_only_uri};
+use super::super::read_only_uri;
 use super::{Assets, Result, checked_absolute, disjoint, regular_file};
 
 type Fingerprint = (u64, String);
@@ -259,24 +259,6 @@ fn attach(conn: &Connection, schema: &str, path: &Path, immutable: bool) -> Resu
     }
     conn.execute(&format!("ATTACH DATABASE ?1 AS {schema}"), [&uri])?;
     Ok(())
-}
-
-pub(in crate::storage_cli) fn check_source_database(
-    path: &Path,
-    cfg: &sqlite::SqliteConfig,
-) -> Result<BTreeSet<String>> {
-    let source = Source::read(path)?;
-    if !source.has_wal() {
-        let result = check_immutable_database(path, cfg);
-        source.verify_unchanged()?;
-        return result;
-    }
-    let directory = tempfile::tempdir()?;
-    let snapshot = directory.path().join("qsuite.db");
-    source.copy_snapshot(&snapshot)?;
-    source.verify_unchanged()?;
-    let db = sqlite::open_read_only(&snapshot, cfg)?;
-    check_database_connection(&db)
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
