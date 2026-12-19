@@ -64,19 +64,19 @@ export default function StudiesView({ status, onStatusChange, onOpen }: {
     <div className="surface table-scroll" aria-busy={loading}>
       <table className="data-table study-table">
         <thead><tr><th>ID</th><th>课题名称</th><th>股票池</th><th>状态</th><th>当前步骤</th>
-          <th className="numeric">采纳因子</th><th>更新时间</th></tr></thead>
+          <th className="numeric">公式因子</th><th>更新时间</th></tr></thead>
         <tbody>
           {!data?.items.length && <tr><td colSpan={7}><Empty>
             {loading ? '正在加载课题…' : error ? '课题列表暂不可用' : '暂无匹配的课题'}
           </Empty></td></tr>}
-          {data?.items.map(({ study, accepted_expr_count }) =>
+          {data?.items.map(({ study, evaluated_expr_count, accepted_expr_count }) =>
             <tr key={study.id} className="clickable-row" onClick={() => onOpen(study.id)}>
               <td className="mono muted">#{study.id}</td>
               <td><button className="text-button truncate" title={study.name}>{study.name}</button></td>
               <td className="mono">{study.universe}</td>
               <td><span className="icon-label nowrap"><span className={'dot ' + tones[study.status]} />{labels[study.status]}</span></td>
               <td>{currentStep(study)}</td>
-              <td className="numeric mono">{accepted_expr_count}</td>
+              <td className="numeric mono" title={`已评测 ${evaluated_expr_count} · 已采纳 ${accepted_expr_count}`}>{evaluated_expr_count}</td>
               <td className="mono muted nowrap">{dateLabel(study.updated_at)}</td>
             </tr>)}
         </tbody>

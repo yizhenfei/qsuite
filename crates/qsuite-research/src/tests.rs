@@ -422,7 +422,7 @@ fn curate_factors_four_stage_funnel_promotion_and_flat_pointers() {
 }
 
 #[test]
-fn seed_study_respects_curation_verdicts_asset_scope_time_firewall_and_orthogonality() {
+fn seed_study_respects_curation_verdicts_asset_scope_time_firewall() {
     let f = Fixture::new();
     let s = &f.store;
     let mut data = curation_market(&f);
@@ -460,7 +460,6 @@ fn seed_study_respects_curation_verdicts_asset_scope_time_firewall_and_orthogona
             &mut data,
             None,
             &StudySeedOptions {
-                min_fitness: 0.0,
                 compute_threads: Some(2),
                 ..Default::default()
             },
@@ -469,24 +468,24 @@ fn seed_study_respects_curation_verdicts_asset_scope_time_firewall_and_orthogona
     };
     let current = seed("current", "2024-01-25");
     assert_eq!(current.candidates_eligible, 2, "{current:?}");
-    assert_eq!(current.accepted_count, 1, "{current:?}");
-    assert_eq!(current.corr_rejected, 1);
-    assert_eq!(current.accepted_factor_ids, [winner]);
+    assert_eq!(current.accepted_count, 2, "{current:?}");
+    assert_eq!(current.corr_rejected, 0);
+    assert_eq!(current.accepted_factor_ids, [winner, similar]);
     let cached = seed("cached", "2024-01-25");
-    assert_eq!(cached.eval_cache_hits, 1);
+    assert_eq!(cached.eval_cache_hits, 2);
     let past = seed("past", "2024-01-19");
     assert_eq!(past.candidates_eligible, 3);
     for report in [&current, &past, &cached] {
-        assert_eq!(report.accepted_count, 1);
+        assert_eq!(report.accepted_count, report.candidates_eligible);
         let id = report.accepted_factor_ids[0];
         assert!(![dup, low, etf].contains(&id));
-        assert!(db.prepare("SELECT 1 FROM study_factors sf JOIN study_segment_evals e USING(study_id,factor_id) JOIN factor_evals v ON v.id=e.eval_id AND v.factor_id=sf.factor_id WHERE sf.study_id=? AND sf.factor_id=? AND sf.status='accepted' AND sf.origin='seeded' AND e.segment_seq=1").unwrap().exists([report.study_id,id]).unwrap());
+        assert!(db.prepare("SELECT 1 FROM study_factors sf JOIN study_segment_evals e USING(study_id,factor_id) JOIN factor_evals v ON v.id=e.eval_id AND v.factor_id=sf.factor_id WHERE sf.study_id=? AND sf.factor_id=? AND sf.status='evaluated' AND sf.origin='seeded' AND e.segment_seq=1").unwrap().exists([report.study_id,id]).unwrap());
     }
     assert_fk(&db);
 }
 
 #[test]
-fn curation_run_recovery_and_flipped_seed_match_stored_expression() {
+fn curation_run_recovery_and_sync_preserves_negative_ic() {
     let f = Fixture::new();
     let s = &f.store;
     let mut data = curation_market(&f);
@@ -526,14 +525,61 @@ fn curation_run_recovery_and_flipped_seed_match_stored_expression() {
             &mut data,
             Some(&pool),
             &StudySeedOptions {
-                min_fitness: 0.0,
                 ..Default::default()
             },
         )
         .unwrap();
     assert_eq!(result.accepted_count, 1);
     let id = result.accepted_factor_ids[0];
-    assert_ne!(id, original);
+    assert_eq!(id, original);
+    let db = Connection::open(s.path()).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM factors", [], |r| r.get::<_, usize>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(s.get_study_detail("flip").unwrap().pending_sync_count, 0);
+    assert_eq!(
+        s.seed_study(Some("flip"), &mut data, Some(&pool), &Default::default())
+            .unwrap()
+            .candidates_eligible,
+        0
+    );
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=?",
+        [study.id],
+    )
+    .unwrap();
+    db.execute("DELETE FROM factor_fingerprints WHERE factor_id=?", [id])
+        .unwrap();
+    let repaired = s
+        .seed_study(Some("flip"), &mut data, Some(&pool), &Default::default())
+        .unwrap();
+    assert_eq!((repaired.accepted_count, repaired.eval_cache_hits), (0, 1));
+    assert_eq!(s.get_study_detail("flip").unwrap().accepted_expr_count, 1);
+    assert!(
+        db.prepare("SELECT 1 FROM factor_fingerprints WHERE factor_id=?")
+            .unwrap()
+            .exists([id])
+            .unwrap()
+    );
+    db.execute(
+        "UPDATE study_factors SET status='rejected' WHERE study_id=?",
+        [study.id],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM study_segment_evals WHERE study_id=?",
+        [study.id],
+    )
+    .unwrap();
+    assert_eq!(
+        s.seed_study(Some("flip"), &mut data, Some(&pool), &Default::default())
+            .unwrap()
+            .candidates_eligible,
+        0
+    );
+
     let record = s
         .get_factor_in_study(Some(study.id), &id.to_string())
         .unwrap();
@@ -544,7 +590,7 @@ fn curation_run_recovery_and_flipped_seed_match_stored_expression() {
     cfg.min_list_days = 0;
     let actual = evaluate_factor_report(&mut data, &spec, &cfg).unwrap();
     assert_eq!(actual.expr_hash, record.expr_hash);
-    assert!(actual.rank_ic.mean.is_some_and(|x| x.is_sign_positive()));
+    assert!(actual.rank_ic.mean.is_some_and(|x| x.is_sign_negative()));
 }
 #[test]
 fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twice() {
@@ -570,7 +616,6 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
     let study = store.create_study(input).unwrap();
     let opts = StudySeedOptions {
         auto_curate: false,
-        min_fitness: 0.0,
         ..Default::default()
     };
     let run = store.create_study_seed_run(Some("resume"), &opts).unwrap();
@@ -596,8 +641,8 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
     assert_eq!(partial.phase, StudySeedRunPhase::Evaluating);
     assert_eq!(partial.evaluated_count, 128);
     assert_eq!(partial.candidates_total, 131);
-    assert_eq!(partial.quality_passed_count, 1);
-    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=? AND flipped AND eval_report_json IS NOT NULL").unwrap().exists([run.id,original]).unwrap());
+    assert_eq!(partial.quality_passed_count, 128);
+    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=? AND NOT flipped AND eval_report_json IS NULL").unwrap().exists([run.id,original]).unwrap());
     db.execute_batch("DROP TRIGGER take_over_after_chunk;
         UPDATE study_seed_run_items SET updated_at='checkpoint';
         CREATE TRIGGER reject_replay BEFORE INSERT ON study_seed_run_items
@@ -616,21 +661,13 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
     };
     assert_eq!(done.status, StudySeedRunStatus::Completed);
     assert_eq!(done.evaluated_count, 131);
-    assert_eq!(done.deduped_count, 1);
-    assert_eq!(done.flipped_count, 1);
+    assert_eq!(done.deduped_count, 0);
+    assert_eq!(done.flipped_count, 0);
     let report = done.report.unwrap();
-    assert_eq!(report.accepted_count, 1);
+    assert_eq!(report.accepted_count, report.candidates_eligible);
     let sets = store.list_study_factor_sets(study.id).unwrap();
-    assert_eq!(sets.len(), 1);
-    assert_eq!(sets[0].name, format!("导入批次 #{}", run.id));
-    assert_eq!(sets[0].source_seed_run_id, Some(run.id));
-    assert_eq!(
-        store
-            .get_study_factor_set(Some(&study.name), sets[0].id)
-            .unwrap()
-            .factor_ids,
-        report.accepted_factor_ids
-    );
+    assert!(sets.is_empty());
+    assert_eq!(report.accepted_factor_ids.len(), 131);
     assert!(matches!(execute(&mut data), Completed(_)));
     let counts: (usize, usize) = db
         .query_row(
@@ -640,96 +677,15 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
         )
         .unwrap();
     assert_eq!(counts, (131, 128));
-    assert_eq!(db.query_row("SELECT count(*) FROM study_factors JOIN study_segment_evals USING(study_id,factor_id) WHERE study_id=?",[study.id],|r|r.get::<_,usize>(0)).unwrap(),1);
+    assert_eq!(db.query_row("SELECT count(*) FROM study_factors JOIN study_segment_evals USING(study_id,factor_id) WHERE study_id=?",[study.id],|r|r.get::<_,usize>(0)).unwrap(),131);
     assert_fk(&db);
 }
 #[test]
-fn seed_quality_thresholds_apply_to_fresh_and_cached_evaluations() {
-    let f = Fixture::new();
-    let store = &f.store;
-    let mut data = curation_market(&f);
-    let pool = ComputePool::new(2);
-    let factor = expression(store, "close", FactorSource::Manual);
-    let mut run =
-        |name: &str, min_ir, max_two_sided_turnover, min_positive_year_ratio, hits, accepted| {
-            let segments = [StudySegmentInput {
-                name: "train".into(),
-                start_date: "2024-01-03".into(),
-                end_date: Some("2024-01-25".into()),
-            }];
-            let phases = [binding(PhaseKind::FactorMining, 1)];
-            let mut input = study_input(name, &segments, &phases);
-            input.neutralize = "none";
-            input.min_list_days = 0;
-            store.create_study(input).unwrap();
-            let options = StudySeedOptions {
-                auto_curate: false,
-                min_fitness: 0.0,
-                min_ir,
-                max_two_sided_turnover,
-                min_positive_year_ratio,
-                ..Default::default()
-            };
-            let report = store
-                .seed_study(Some(name), &mut data, Some(&pool), &options)
-                .unwrap();
-            assert_eq!(report.eval_cache_hits, hits, "{name}");
-            assert_eq!(report.signal_passed, 1, "{name}");
-            assert_eq!(report.quality_passed, accepted, "{name}");
-            assert_eq!(report.accepted_count, accepted, "{name}");
-        };
-    run("fresh", Some(0.0), Some(100.0), Some(1.0), 0, 1);
-    let db = Connection::open(store.path()).unwrap();
-    db.execute(
-        "UPDATE factor_evals SET ir=0.8,two_sided_turnover=1.2,
-         detail_json=json_insert(detail_json,'$.yearly_breakdown[#]',
-            json_set(detail_json->'$.yearly_breakdown[0]','$.excess_pnl',0.0,'$.year',2025))
-         WHERE factor_id=?",
-        [factor],
-    )
-    .unwrap();
-    run("boundary", Some(0.8), Some(1.2), Some(0.5), 1, 1);
-    run("ir", Some(0.81), None, None, 1, 0);
-    run("turnover", None, Some(1.19), None, 1, 0);
-    run("years", None, None, Some(0.6), 1, 0);
-    db.execute("UPDATE factor_evals SET ir=0,two_sided_turnover=NULL,detail_json=json_object('yearly_breakdown',json_array()) WHERE factor_id=?", [factor]).unwrap();
-    run("legacy", None, None, None, 1, 0);
-    run("zero", Some(0.0), None, None, 1, 1);
-    run("missing-turnover", Some(0.0), Some(1.2), None, 1, 0);
-    run("missing-years", Some(0.0), None, Some(0.0), 1, 0);
-}
-
-#[test]
-fn seed_thresholds_default_for_legacy_options_and_reject_invalid_values() {
-    let f = Fixture::new();
-    let legacy: StudySeedOptions = serde_json::from_str(r#"{"min_fitness":0.25}"#).unwrap();
-    assert_eq!(
-        (
-            legacy.min_ir,
-            legacy.max_two_sided_turnover,
-            legacy.min_positive_year_ratio
-        ),
-        (None, None, None)
-    );
-    for (ir, turnover, ratio) in [
-        (f64::NAN, 1.0, 0.6),
-        (0.8, -0.1, 0.6),
-        (0.8, f64::INFINITY, 0.6),
-        (0.8, 1.0, 1.1),
-        (0.8, 1.0, -0.1),
-        (0.8, 1.0, f64::NAN),
-    ] {
-        let options = StudySeedOptions {
-            min_ir: Some(ir),
-            max_two_sided_turnover: Some(turnover),
-            min_positive_year_ratio: Some(ratio),
-            ..legacy.clone()
-        };
-        assert!(matches!(
-            f.store.create_study_seed_run(Some("test"), &options),
-            Err(FactorStoreError::InvalidInput(_))
-        ));
-    }
+fn legacy_sync_options_ignore_removed_fields() {
+    let legacy: StudySeedOptions =
+        serde_json::from_str(r#"{"min_fitness":0.25,"max_abs_rank_corr":0.5}"#).unwrap();
+    assert!(legacy.auto_curate);
+    assert_eq!(legacy.compute_threads, None);
 }
 
 #[test]
@@ -1036,18 +992,8 @@ fn seed_batch_counts_uncached_jobs_and_bounds_cache_only_checkpoints() {
         source: "manual".into(),
         checked: checked.clone(),
     });
-    let cached = || super::CachedSeedEval {
-        id: 1,
-        mean: Some(0.0),
-        fitness: None,
-        ir: None,
-        two_sided_turnover: None,
-        detail: None,
-    };
-    let opts = StudySeedOptions::default();
-    let mixed =
-        super::collect_seed_chunk(&mut seeds, 128, &opts, |id| Ok((id % 3 != 0).then(cached)))
-            .unwrap();
+    let mixed = super::collect_seed_chunk(&mut seeds, |id| Ok(((id % 3 != 0).then_some(id), true)))
+        .unwrap();
     assert_eq!(mixed.chunk.len(), 384);
     assert_eq!(
         mixed
@@ -1057,41 +1003,19 @@ fn seed_batch_counts_uncached_jobs_and_bounds_cache_only_checkpoints() {
             .collect::<Vec<_>>(),
         (1..=128).map(|n| 3 * n).collect::<Vec<_>>()
     );
-    let hits = super::collect_seed_chunk(&mut seeds, 128, &opts, |_| Ok(Some(cached()))).unwrap();
+    let hits = super::collect_seed_chunk(&mut seeds, |id| Ok((Some(id), true))).unwrap();
     assert!(hits.jobs.is_empty());
     assert_eq!(hits.chunk.len(), 512);
     assert_eq!(seeds.next().unwrap().id, 897);
 }
 
 #[test]
-fn seed_exact_replay_ignores_rejected_predecessors_and_includes_gate_equality() {
-    let limit = 0.88_f64;
-    let exact = qsuite_worker_proto::ExactDedupOutput {
-        historical_conflicts_by_pos: [(3, vec![(42, limit)])].into(),
-        intra_round_corrs: vec![
-            (0, 1, limit),
-            (1, 2, 1.0),
-            (0, 2, limit.next_down()),
-            (3, 4, 1.0),
-            (2, 5, limit.next_up()),
-        ],
-        ..Default::default()
-    };
-    assert_eq!(
-        super::replay_seed_conflicts(6, limit, exact).unwrap(),
-        [true, false, true, false, true, false]
-    );
-}
-
-#[test]
-fn seed_split_batches_promote_the_first_winner_for_historical_dedup() {
+fn seed_split_batches_merge_fingerprints() {
     use qsuite_worker_proto::*;
     use std::sync::atomic::AtomicBool;
     struct Limited<'a> {
         inner: &'a mut dyn KernelBackend,
         eval: Vec<usize>,
-        exact: Vec<usize>,
-        hits: Vec<u64>,
     }
     impl KernelBackend for Limited<'_> {
         fn execute_request(
@@ -1099,30 +1023,13 @@ fn seed_split_batches_promote_the_first_winner_for_historical_dedup() {
             req: ComputeRequest,
             stop: &AtomicBool,
         ) -> Result<ComputeResponse, ProtoError> {
-            match &req {
-                ComputeRequest::EvalSeeds(b) => {
-                    self.eval.push(b.items.len());
-                    if b.items.len() > 3 {
-                        return Err(ProtoError::TooLarge);
-                    }
+            if let ComputeRequest::EvalSeeds(b) = &req {
+                self.eval.push(b.items.len());
+                if b.items.len() > 3 {
+                    return Err(ProtoError::TooLarge);
                 }
-                ComputeRequest::ExactDedup(b) => {
-                    self.exact.push(b.candidates.len());
-                    if b.candidates.len() > 3 {
-                        return Err(ProtoError::TooLarge);
-                    }
-                    assert_eq!(b.intra_round_pairs.len(), 3);
-                    assert_eq!(b.historical_factors.len(), self.hits.len());
-                }
-                _ => {}
             }
             let response = self.inner.execute_request(req, stop)?;
-            if let ComputeResponse::DedupCompleted(out) = &response {
-                self.hits.push(out.dedup.panel_cache_hits as u64);
-                for &(_, _, corr) in &out.intra_round_corrs {
-                    assert_eq!(corr.to_bits(), 1.0_f64.to_bits());
-                }
-            }
             Ok(response)
         }
     }
@@ -1148,7 +1055,6 @@ fn seed_split_batches_promote_the_first_winner_for_historical_dedup() {
             Some("split"),
             &StudySeedOptions {
                 auto_curate: false,
-                min_fitness: 0.0,
                 ..Default::default()
             },
         )
@@ -1157,8 +1063,6 @@ fn seed_split_batches_promote_the_first_winner_for_historical_dedup() {
         let mut backend = Limited {
             inner,
             eval: vec![],
-            exact: vec![],
-            hits: vec![],
         };
         let StudySeedExecutionOutcome::Completed(done) = f
             .store
@@ -1168,10 +1072,9 @@ fn seed_split_batches_promote_the_first_winner_for_historical_dedup() {
             panic!("interrupted")
         };
         assert_eq!(backend.eval, [6, 3, 3]);
-        assert_eq!(backend.exact, [6, 3, 3]);
-        assert_eq!(backend.hits, [0, 3]);
         let report = done.report.unwrap();
-        assert_eq!(report.accepted_factor_ids, [first]);
-        assert_eq!(report.corr_rejected, 5);
+        assert_eq!(report.accepted_factor_ids[0], first);
+        assert_eq!(report.accepted_count, 6);
+        assert_eq!(report.corr_rejected, 0);
     });
 }

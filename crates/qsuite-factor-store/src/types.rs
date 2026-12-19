@@ -142,17 +142,6 @@ pub struct CurateOptions {
 #[serde(default)]
 pub struct StudySeedOptions {
     pub auto_curate: bool,
-    #[serde(default)]
-    pub min_ir: Option<f64>,
-    #[serde(default)]
-    pub max_two_sided_turnover: Option<f64>,
-    #[serde(default)]
-    pub min_positive_year_ratio: Option<f64>,
-    pub min_autocorr: Option<f64>,
-    pub max_abs_rank_corr: f64,
-    pub min_fitness: f64,
-    pub min_rank_ic_mean: f64,
-    pub auto_flip_sign: bool,
     pub compute_threads: Option<usize>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -232,14 +221,6 @@ impl Default for StudySeedOptions {
     fn default() -> Self {
         Self {
             auto_curate: true,
-            min_ir: None,
-            max_two_sided_turnover: None,
-            min_positive_year_ratio: None,
-            min_autocorr: None,
-            max_abs_rank_corr: 0.70,
-            min_fitness: 1.0,
-            min_rank_ic_mean: 0.02,
-            auto_flip_sign: true,
             compute_threads: None,
         }
     }
@@ -649,6 +630,7 @@ pub struct StudyStatusCounts {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StudyListItem {
     pub study: StudyRecord,
+    pub evaluated_expr_count: usize,
     pub accepted_expr_count: usize,
     pub total_factor_count: usize,
 }
@@ -669,7 +651,9 @@ pub struct AdvanceWarning {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StudyDetail {
+    pub pending_sync_count: usize,
     pub study: StudyRecord,
+    pub evaluated_expr_count: usize,
     pub accepted_expr_count: usize,
     #[serde(default)]
     pub accepted_lgbm_count: usize,
@@ -725,6 +709,16 @@ impl Default for ListStudiesQuery {
     }
 }
 impl StudyRecord {
+    pub fn can_sync_factors(&self) -> bool {
+        self.status == StudyStatus::Active
+            && self.is_phase_active(
+                if self.phase_segment_seq(PhaseKind::FactorMining).is_some() {
+                    PhaseKind::FactorMining
+                } else {
+                    PhaseKind::FactorCombine
+                },
+            )
+    }
     pub fn segment(&self, seq: i32) -> Option<&StudySegmentRecord> {
         self.segments.iter().find(|s| s.seq == seq)
     }
@@ -838,6 +832,8 @@ fn default_derived_kind() -> FactorSetSourceKind {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FactorSetFilterSpec {
+    #[serde(default)]
+    pub accepted_only: bool,
     pub parent_set_id: Option<i64>,
     pub secondary_set_id: Option<i64>,
     pub combine_op: Option<FactorSetCombineOp>,

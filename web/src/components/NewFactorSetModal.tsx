@@ -25,17 +25,31 @@ const fields = [
   ['max_abs_rank_corr', '最大截面秩相关', 0.05, 1, '如 0.60'],
 ] as const;
 
-function SetChoice({ sets, value, change, count }: {
-  sets: StudyFactorSetRecord[]; value?: number | null; change: (id: number | null) => void; count?: number;
+function SetChoice({ sets, value, acceptedOnly, change, evaluatedCount, acceptedCount }: {
+  sets: StudyFactorSetRecord[];
+  value?: number | null;
+  acceptedOnly?: boolean;
+  change: (id: number | null, acceptedOnly?: boolean) => void;
+  evaluatedCount?: number;
+  acceptedCount?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const label = count == null ? '目标因子集' : '基底来源';
-  const empty = count == null ? '请选择目标因子集' : `全部已采纳公式因子 (${count} 项)`;
+  const isBase = evaluatedCount != null;
+  const label = isBase ? '基底来源' : '目标因子集';
+  const allPoolLabel = `全部已评测公式因子 (${evaluatedCount ?? 0} 项)`;
+  const acceptedPoolLabel = `仅已采纳公式因子 (${acceptedCount ?? 0} 项)`;
+  const showAcceptedOption = isBase && ((acceptedCount ?? 0) > 0 || acceptedOnly);
+  const empty = isBase ? (acceptedOnly ? acceptedPoolLabel : allPoolLabel) : '请选择目标因子集';
   const title = (s: StudyFactorSetRecord) => `#${s.id} ${s.name} (${s.factor_count} 项)`;
   const selected = sets.find(s => s.id === value);
+  const selectValue = value != null ? String(value) : acceptedOnly ? 'accepted' : '';
   if (sets.length <= 50) return <label>{label}
-    <select required={count == null} value={value ?? ''} onChange={e => change(Number(e.target.value) || null)}>
-      <option value="">{empty}</option>
+    <select required={!isBase} value={selectValue} onChange={e => {
+      if (e.target.value === 'accepted') change(null, true);
+      else change(Number(e.target.value) || null, false);
+    }}>
+      <option value="">{isBase ? allPoolLabel : '请选择目标因子集'}</option>
+      {showAcceptedOption && <option value="accepted">{acceptedPoolLabel}</option>}
       {sets.map(s => <option value={s.id} key={s.id}>{title(s)}</option>)}
     </select>
   </label>;
@@ -44,8 +58,13 @@ function SetChoice({ sets, value, change, count }: {
     <button type="button" className="button set-choice" onClick={() => setOpen(!open)}>{selected ? title(selected) : empty} ▾</button>
     {open && <Dialog wide title={label} onClose={() => setOpen(false)}>
       <div className="dialog-body form-stack">
-        {count != null && <button type="button" className="button" onClick={() => { change(null); setOpen(false); }}>{empty}</button>}
-        <SetTable sets={sets} selected={value} onOpen={id => { change(id); setOpen(false); }} />
+        {isBase && <div className="toolbar-actions">
+          <button type="button" className={!value && !acceptedOnly ? 'button primary' : 'button'}
+            onClick={() => { change(null, false); setOpen(false); }}>{allPoolLabel}</button>
+          {showAcceptedOption && <button type="button" className={!value && acceptedOnly ? 'button primary' : 'button'}
+            onClick={() => { change(null, true); setOpen(false); }}>{acceptedPoolLabel}</button>}
+        </div>}
+        <SetTable sets={sets} selected={value} onOpen={id => { change(id, false); setOpen(false); }} />
       </div>
     </Dialog>}
   </div>;
@@ -56,8 +75,9 @@ function mean(items: FactorSetItemSummary[], key: 'ir' | 'two_sided_turnover') {
   return values.length ? values.reduce((a, b) => a + b, 0) / values.length : null;
 }
 
-export default function NewFactorSetModal({ study, sets, acceptedExprCount, initialSpec, parentSetId, canCombine, onClose, onSaved }: {
-  study: StudyRecord; sets: StudyFactorSetRecord[]; acceptedExprCount: number; initialSpec?: Spec; parentSetId?: number;
+export default function NewFactorSetModal({ study, sets, evaluatedExprCount, acceptedExprCount, initialSpec, parentSetId, canCombine, onClose, onSaved }: {
+  study: StudyRecord; sets: StudyFactorSetRecord[]; evaluatedExprCount: number; acceptedExprCount: number;
+  initialSpec?: Spec; parentSetId?: number;
   canCombine: boolean; onClose: () => void; onSaved: (detail: StudyFactorSetDetail, startCombine: boolean) => void;
 }) {
   const [spec, setSpec] = useState<Spec>(() => ({ parent_set_id: parentSetId, ...initialSpec, exclude_ids: undefined }));
@@ -110,7 +130,9 @@ export default function NewFactorSetModal({ study, sets, acceptedExprCount, init
           <label>说明备注（选填）<input name="description" /></label>
         </div>
         <div className="field-grid two">
-          <SetChoice sets={sets} count={acceptedExprCount} value={parent_set_id} change={id => patch({ parent_set_id: id })} />
+          <SetChoice sets={sets} evaluatedCount={evaluatedExprCount} acceptedCount={acceptedExprCount}
+            value={parent_set_id} acceptedOnly={spec.accepted_only}
+            change={(id, acceptedOnly) => patch({ parent_set_id: id, accepted_only: Boolean(acceptedOnly) })} />
           <label>集合组合（选填）<select value={combine_op ?? ''} onChange={e => patch({
             combine_op: (e.target.value || null) as Spec['combine_op'], secondary_set_id: e.target.value ? secondary_set_id : null,
           })}>
@@ -121,7 +143,7 @@ export default function NewFactorSetModal({ study, sets, acceptedExprCount, init
         </div>
         <div className="toolbar-actions">{presets.map(([label, rules]) =>
           <button type="button" className="button" key={label} onClick={() => {
-            setSpec({ parent_set_id, secondary_set_id, combine_op, ...rules });
+            setSpec({ parent_set_id, accepted_only: spec.accepted_only, secondary_set_id, combine_op, ...rules });
             setExcluded(new Set());
           }}>{label}</button>)}</div>
         <div className="field-grid four">

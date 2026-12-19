@@ -26,11 +26,10 @@ use qsuite_factor_store::{
 };
 use qsuite_jobs::{
     AutoscalerSnapshot, BackgroundTask, BackgroundTaskFilter, BackgroundTaskKind,
-    BackgroundTaskPage, CombineRunListFilter, CostPolicy, FactorImportDefaults, JobManager,
-    JobSortField, JobSortOrder, JobStatus, JobStatusFilter, JobsError, MiningDefaults,
-    PricingSourceInput, ServiceStatus, SiteSettings, SubmitBackgroundTaskInput,
-    SubmitMiningJobRequest, UpdateAutoscalerSettingsInput, UpdateSiteSettingsInput,
-    maintenance::maintenance_timestamps,
+    BackgroundTaskPage, CombineRunListFilter, CostPolicy, JobManager, JobSortField, JobSortOrder,
+    JobStatus, JobStatusFilter, JobsError, MiningDefaults, PricingSourceInput, ServiceStatus,
+    SiteSettings, SubmitBackgroundTaskInput, SubmitMiningJobRequest, UpdateAutoscalerSettingsInput,
+    UpdateSiteSettingsInput, maintenance::maintenance_timestamps,
 };
 use qsuite_jobs::{LlmModelInput, LlmProviderInput};
 use qsuite_storage::fs::disk_usage;
@@ -79,6 +78,10 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route(
             "/studies/{target}/factor-sets/preview",
             post(preview_factor_set),
+        )
+        .route(
+            "/studies/{target}/factor-sets/{set_id}/accept",
+            post(accept_study_factor_set),
         )
         .route(
             "/studies/{target}/factor-sets/{set_id}",
@@ -149,10 +152,6 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .route(
             "/settings/mining",
             get(get_mining_defaults).put(update_mining_defaults),
-        )
-        .route(
-            "/settings/factor-import",
-            get(get_factor_import_defaults).put(update_factor_import_defaults),
         )
         .route("/settings/pricing-parser", get(get_parser).put(set_parser))
         .route(
@@ -1597,31 +1596,6 @@ async fn update_mining_defaults(
     ))
 }
 
-#[derive(serde::Serialize)]
-struct FactorImportSettings {
-    current: FactorImportDefaults,
-    defaults: FactorImportDefaults,
-}
-
-async fn get_factor_import_defaults(
-    State(manager): State<JobManager>,
-) -> Result<Json<FactorImportSettings>, ApiError> {
-    Ok(Json(FactorImportSettings {
-        current: blocking(move || manager.get_factor_import_defaults()).await?,
-        defaults: FactorImportDefaults::factory(),
-    }))
-}
-
-async fn update_factor_import_defaults(
-    State(manager): State<JobManager>,
-    ApiJson(body): ApiJson<FactorImportDefaults>,
-) -> Result<Json<FactorImportSettings>, ApiError> {
-    Ok(Json(FactorImportSettings {
-        current: blocking(move || manager.update_factor_import_defaults(body)).await?,
-        defaults: FactorImportDefaults::factory(),
-    }))
-}
-
 async fn autoscaler(State(manager): State<JobManager>) -> Json<AutoscalerSnapshot> {
     Json(manager.autoscaler_snapshot().await)
 }
@@ -1895,6 +1869,14 @@ async fn create_factor_set(
     })
     .await?;
     Ok((StatusCode::CREATED, Json(result)))
+}
+async fn accept_study_factor_set(
+    State(manager): State<JobManager>,
+    ApiPath((target, id)): ApiPath<(String, i64)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let count =
+        blocking(move || factor_store(&manager).accept_study_factor_set(Some(&target), id)).await?;
+    Ok(Json(serde_json::json!({"accepted_count":count})))
 }
 async fn get_factor_set(
     State(manager): State<JobManager>,

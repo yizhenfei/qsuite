@@ -1573,22 +1573,7 @@ fn global_curation_and_study_seed() {
     let mut other = BASELINE.to_vec();
     other[2] = "target";
     run(dir, &other, "", 0);
-    let result = json_run(&[
-        "study",
-        "seed",
-        "target",
-        "--min-autocorr",
-        "0",
-        "--max-corr",
-        "0.7",
-        "--min-fitness",
-        "0",
-        "--min-rank-ic",
-        "0",
-        "--no-auto-flip",
-        "--no-curate",
-        "--json",
-    ]);
+    let result = json_run(&["study", "sync", "target", "--no-curate", "--json"]);
     assert_eq!(result["study_name"], "target");
     assert!(result["accepted_factor_ids"].is_array());
 }

@@ -87,9 +87,9 @@ fn validated_inputs(
     let accepted = db
         .prepare(
             "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
- WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind='expr' AND (?2 IS NULL OR f.id IN (SELECT factor_id FROM study_factor_set_items WHERE set_id=?2)) ORDER BY f.id",
+ WHERE sf.study_id=?1 AND (sf.status='accepted' OR (?3 AND sf.status='evaluated')) AND f.kind='expr' AND (?2 IS NULL OR f.id IN (SELECT factor_id FROM study_factor_set_items WHERE set_id=?2)) ORDER BY f.id",
         )?
-        .query_map(params![study_id,set_id.filter(|_|requested.is_none())], |r| r.get(0))?
+        .query_map(params![study_id,set_id.filter(|_|requested.is_none()),requested.is_some()||set_id.is_some()], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     let ids = if let Some(ids) = requested {
         let mut ids = ids.to_vec();
@@ -97,7 +97,7 @@ fn validated_inputs(
         ids.dedup();
         if let Some(id) = ids.iter().find(|id| accepted.binary_search(id).is_err()) {
             return Err(InvalidInput(format!(
-                "factor #{id} is not an accepted expression in this study"
+                "factor #{id} is not an evaluated or accepted expression in this study"
             )));
         }
         ids
@@ -106,7 +106,12 @@ fn validated_inputs(
     };
     if ids.len() < 2 {
         return Err(InvalidInput(
-            "at least two accepted expressions are required".into(),
+            if requested.is_none() && set_id.is_none() {
+                "at least two accepted expressions are required"
+            } else {
+                "at least two evaluated or accepted expressions are required"
+            }
+            .into(),
         ));
     }
     Ok(ids)
@@ -516,7 +521,7 @@ impl FactorStore {
  FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
  JOIN study_segment_evals a ON a.study_id=sf.study_id AND a.factor_id=f.id
  JOIN factor_evals e ON e.id=a.eval_id
- WHERE sf.study_id=?1 AND a.segment_seq=?2 AND sf.status='accepted' AND f.kind='expr'
+ WHERE sf.study_id=?1 AND a.segment_seq=?2 AND sf.status IN ('evaluated','accepted') AND f.kind='expr'
  ORDER BY e.ir DESC NULLS LAST,e.fitness DESC NULLS LAST,f.id ASC LIMIT 1",
                 params![study_id, seq],
                 |r| {

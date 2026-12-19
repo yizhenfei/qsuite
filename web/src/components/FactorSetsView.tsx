@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { FactorSetFilterSpec, StudyRecord } from '../api/types';
+import type { FactorSetFilterSpec, StudyRecord, StudySeedRunRecord } from '../api/types';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import { formatFactorSetLineage, formatFactorSetRules, summarizeCycleMix } from './combine';
@@ -11,8 +11,15 @@ import { MemberTable, SetTable } from './FactorSetTables';
 
 interface Props {
   study: StudyRecord;
+  evaluatedExprCount: number;
   acceptedExprCount: number;
+  pendingSyncCount: number;
   canManageSets: boolean;
+  canAcceptSets: boolean;
+  canSync: boolean;
+  syncBusy: boolean;
+  activeSyncRun?: StudySeedRunRecord;
+  onStartSync: () => void;
   canCombine: boolean;
   notify: Notify;
   onMutated: () => void;
@@ -20,41 +27,95 @@ interface Props {
 }
 
 type Draft = { parentSetId?: number; initialSpec?: FactorSetFilterSpec };
-const filters = { all: '全部', seed_import: '因子导入', derived: '筛选派生', model_prune: '模型剪枝' };
 
 export default function FactorSetsView(props: Props) {
-  const { study, acceptedExprCount, canManageSets, canCombine, notify, onStartCombine } = props;
+  const {
+    study, evaluatedExprCount, acceptedExprCount, pendingSyncCount,
+    canManageSets, canSync, syncBusy, activeSyncRun, onStartSync,
+    canCombine, notify, onStartCombine,
+  } = props;
   const query = useQuery(useCallback((signal: AbortSignal) => api.studyFactorSets(study.id, signal), [study.id]));
   const [filter, setFilter] = useState('all');
   const [creating, setCreating] = useState<Draft>();
   const [opened, setOpened] = useState<number>();
   const sets = query.data ?? [];
+  const hasLegacySeedSets = sets.some(s => s.source_kind === 'seed_import');
+  const filters: Record<string, string> = {
+    all: '全部',
+    derived: '筛选派生',
+    model_prune: '模型剪枝',
+    ...(hasLegacySeedSets ? { seed_import: '历史导入' } : {}),
+  };
+  const activeFilter = filter in filters ? filter : 'all';
   const group = (key: string) => key === 'all' ? sets : sets.filter(s => s.source_kind === key);
+
   function refresh() {
     query.retry();
     props.onMutated();
   }
+
+  const syncProgressText = activeSyncRun
+    ? activeSyncRun.candidates_total > 0
+      ? `正在同步全局因子 (${Math.min(activeSyncRun.evaluated_count, activeSyncRun.candidates_total)}/${activeSyncRun.candidates_total})…`
+      : '正在同步全局因子…'
+    : undefined;
+  const syncLabel = syncBusy ? '启动中…' : pendingSyncCount > 0 ? `同步全局因子 (+${pendingSyncCount})` : '同步全局因子';
+  const highlightSync = evaluatedExprCount === 0 && pendingSyncCount > 0;
+
   return <section className="view combine-view" aria-label="因子集">
     <div className="toolbar">
       <div className="filter-list">{Object.entries(filters).map(([key, label]) =>
-        <button key={key} aria-pressed={filter === key} className={filter === key ? 'filter selected' : 'filter'}
+        <button key={key} aria-pressed={activeFilter === key} className={activeFilter === key ? 'filter selected' : 'filter'}
           onClick={() => setFilter(key)}>{label}<span className="mono muted">{group(key).length}</span></button>)}</div>
       <div className="toolbar-actions">
-        <span className="muted">已采纳原料池 <span className="mono">{acceptedExprCount}</span> 项</span>
-        {canManageSets && <button className="button primary" onClick={() => setCreating({})}>新建 / 派生因子集</button>}
+        <span className="muted">
+          已评测原料池 <span className="mono">{evaluatedExprCount}</span> 项
+          {acceptedExprCount > 0 && <> · 已采纳 <span className="mono">{acceptedExprCount}</span></>}
+        </span>
+        {syncProgressText ? (
+          <span className="muted mono" aria-live="polite">{syncProgressText}</span>
+        ) : canSync && (
+          <button
+            type="button"
+            className={highlightSync ? 'button primary' : 'button'}
+            disabled={syncBusy}
+            onClick={onStartSync}
+          >
+            {syncLabel}
+          </button>
+        )}
+        {canManageSets && (
+          <button
+            type="button"
+            className={highlightSync ? 'button' : 'button primary'}
+            disabled={evaluatedExprCount === 0 && sets.length === 0}
+            title={evaluatedExprCount === 0 && sets.length === 0 ? '请先同步全局因子或完成因子挖掘评测' : undefined}
+            onClick={() => setCreating({})}
+          >
+            新建 / 派生因子集
+          </button>
+        )}
       </div>
     </div>
     <ErrorText message={query.error} retry={query.retry} />
-    {query.loading ? <Empty>正在加载因子集…</Empty> : sets.length ? <SetTable key={filter} sets={group(filter)} onOpen={setOpened}
+    {query.loading ? <Empty>正在加载因子集…</Empty> : sets.length ? <SetTable key={activeFilter} sets={group(activeFilter)} onOpen={setOpened}
       actions={s => <>
         {canCombine && s.factor_count >= 2 && <button className="text-button blue" onClick={() => onStartCombine(s.id)}>发起合成 →</button>}{' '}
         {canManageSets && <button className="button" onClick={() => setCreating({ parentSetId: s.id })}>以此派生</button>}
         {!canManageSets && !canCombine && '—'}
-      </>} /> : !query.error && <Empty>暂无因子集</Empty>}
+      </>} /> : !query.error && (
+      <Empty>
+        {syncProgressText ? syncProgressText
+          : evaluatedExprCount === 0 && canSync
+            ? <>课题尚无已评测公式因子，请先点击右上角「{syncLabel}」将全局代表库增量评测入池后再筛选因子集。</>
+            : '暂无因子集，点击右上角「新建 / 派生因子集」可按指标与正交相关性秒级筛选特征集合。'}
+      </Empty>
+    )}
     {opened != null && <FactorSetDrawer {...props} id={opened} onMutated={refresh} onClose={() => setOpened(undefined)}
       onCreate={draft => { setOpened(undefined); setCreating(draft); }}
       onStartCombine={id => { setOpened(undefined); onStartCombine(id); }} />}
-    {creating && canManageSets && <NewFactorSetModal {...creating} study={study} sets={sets} acceptedExprCount={acceptedExprCount}
+    {creating && canManageSets && <NewFactorSetModal {...creating} study={study} sets={sets}
+      evaluatedExprCount={evaluatedExprCount} acceptedExprCount={acceptedExprCount}
       canCombine={canCombine} onClose={() => setCreating(undefined)} onSaved={(detail, start) => {
         setCreating(undefined);
         setFilter('all');
@@ -65,7 +126,7 @@ export default function FactorSetsView(props: Props) {
   </section>;
 }
 
-function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose, onCreate, onStartCombine, onMutated }: Props & {
+function FactorSetDrawer({ study, id, canManageSets, canAcceptSets, canCombine, notify, onClose, onCreate, onStartCombine, onMutated }: Props & {
   id: number; onClose: () => void; onCreate: (draft: Draft) => void;
 }) {
   const query = useQuery(useCallback((signal: AbortSignal) => api.studyFactorSet(study.id, id, signal), [study.id, id]));
@@ -75,6 +136,26 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
   const [error, setError] = useState<string>();
   const detail = query.data;
   const rules = detail ? formatFactorSetRules(detail.spec) : [];
+
+  async function acceptMembers() {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const { accepted_count } = await api.acceptStudyFactorSet(study.id, id);
+      notify(
+        accepted_count > 0
+          ? `已将因子集内 ${accepted_count} 个因子设为已采纳`
+          : '该因子集内成员均已是已采纳状态',
+        accepted_count > 0 ? 'green' : 'muted',
+      );
+      onMutated();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -109,6 +190,7 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
   return <Dialog drawer title={<span className="wrap-anywhere">因子集 #{id} {detail?.name}</span>} busy={busy} onClose={onClose}>
     <div className="drawer-body factor-drawer">
       <ErrorText message={query.error} retry={query.retry} />
+      {!action && <ErrorText message={error} />}
       {query.loading && <Empty>正在加载因子集…</Empty>}
       {detail && <>
         <div className="toolbar-actions">
@@ -118,6 +200,8 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
             <button className="button" disabled={busy} onClick={() => onCreate({ parentSetId: id })}>以此为基底派生新集</button>
             {detail.source_kind === 'derived' && <button className="button" disabled={busy}
               onClick={() => onCreate({ initialSpec: detail.spec })}>按原规则重算派生</button>}
+            {canAcceptSets && <button className="button" disabled={busy} onClick={() => void acceptMembers()}
+              title="将集合内已评测因子批量晋升为已采纳，作为后续 LLM 挖掘的相关性排斥基准">批量设为已采纳</button>}
             <button className="button" disabled={busy} onClick={() => { setError(undefined); setAction('edit'); }}>编辑信息</button>
             <button className="text-button red" disabled={busy} onClick={() => { setError(undefined); setAction('delete'); }}>删除</button>
           </>}

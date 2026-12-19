@@ -992,11 +992,6 @@ fn curate_inner(
     }
     Ok(run)
 }
-struct Winner {
-    seed: SeedCandidate,
-    score: (f64, f64),
-    flipped: bool,
-}
 fn eval_seed_request(
     backend: &mut dyn KernelBackend,
     execution: &SeedExecution<'_>,
@@ -1005,17 +1000,11 @@ fn eval_seed_request(
     shared_exprs: &[String],
     jobs: &[EvalSeedItem],
 ) -> std::result::Result<ComputeResponse, ProtoError> {
-    let opts = execution.opts;
     let req = EvalSeedBatch {
         eval: eval.clone(),
         warmup_days,
         shared_exprs: shared_exprs.to_vec(),
-        auto_flip_sign: opts.auto_flip_sign,
-        min_fitness: opts.min_fitness,
-        min_rank_ic_mean: opts.min_rank_ic_mean,
-        min_ir: opts.min_ir,
-        max_two_sided_turnover: opts.max_two_sided_turnover,
-        min_positive_year_ratio: opts.min_positive_year_ratio,
+        fp: FingerprintConfig::default(),
         items: jobs.to_vec(),
     };
     match backend.execute_request(
@@ -1039,535 +1028,101 @@ fn eval_seed_request(
 }
 
 struct SeedEvalChunk {
-    chunk: Vec<SeedCandidate>,
+    chunk: Vec<SeedCheckpoint>,
     jobs: Vec<EvalSeedItem>,
-    cached_scores: Vec<(Option<CachedSeedEval>, bool)>,
+    warmup_days: usize,
 }
 fn collect_seed_chunk(
     seeds: &mut impl Iterator<Item = SeedCandidate>,
-    target_jobs: usize,
-    opts: &StudySeedOptions,
-    mut lookup: impl FnMut(i64) -> Result<Option<CachedSeedEval>>,
+    mut lookup: impl FnMut(i64) -> Result<(Option<i64>, bool)>,
 ) -> Result<SeedEvalChunk> {
     let mut chunk = Vec::new();
     let mut jobs = Vec::new();
-    let mut cached_scores = Vec::new();
-
-    for seed in seeds.by_ref().take(target_jobs.saturating_mul(4)) {
-        let cached = lookup(seed.id)?;
-        let flip_only = seed_should_flip(
-            cached.as_ref().and_then(|c| c.mean),
-            opts.auto_flip_sign,
-            opts.min_rank_ic_mean,
-        );
-        if cached.is_none() || flip_only {
+    let mut warmup_days = 0;
+    for seed in seeds.take(512) {
+        let (cached_eval_id, has_fp) = lookup(seed.id)?;
+        chunk.push(SeedCheckpoint {
+            factor_id: seed.id,
+            cached_eval_id,
+            report: None,
+            fingerprint: None,
+        });
+        if cached_eval_id.is_none() || !has_fp {
+            warmup_days = warmup_days.max(seed.checked.warmup_days);
             jobs.push(EvalSeedItem {
                 factor_id: seed.id,
-                expr_toml: seed.raw.clone(),
-                flip_only,
+                expr_toml: seed.raw,
+                need_eval: cached_eval_id.is_none(),
+                need_fingerprint: !has_fp,
             });
-        }
-        cached_scores.push((cached, flip_only));
-        chunk.push(seed);
-        if jobs.len() >= target_jobs {
-            break;
+            if jobs.len() == 128 {
+                break;
+            }
         }
     }
-
     Ok(SeedEvalChunk {
         chunk,
         jobs,
-        cached_scores,
+        warmup_days,
     })
 }
-
-fn evaluate_seeds(
-    execution: &SeedExecution<'_>,
-    db: &mut ResearchSession,
+fn evaluate_chunk(
     backend: &mut dyn KernelBackend,
+    execution: &SeedExecution<'_>,
     prepared: &PrepareSeedEvalOutput,
-    seeds: Vec<SeedCandidate>,
-    report: &mut StudySeedReport,
-) -> Result<Option<Vec<Winner>>> {
-    let mut items = db.seed_items(execution.id)?;
-    let mut winners = Vec::new();
-    let mut remaining = Vec::new();
-    for mut seed in seeds {
-        let Some(item) = items.remove(&seed.id) else {
-            remaining.push(seed);
-            continue;
-        };
-        report.eval_cache_hits += usize::from(item.cache_hit);
-        report.signal_passed += usize::from(item.signal_passed);
-        if let Some(score) = item.score {
-            if item.flipped {
-                seed.flip()?;
-            }
-            winners.push(Winner {
-                seed,
-                score,
-                flipped: item.flipped,
-            });
-        }
+    batch: SeedEvalChunk,
+) -> Result<Vec<SeedCheckpoint>> {
+    let SeedEvalChunk {
+        mut chunk,
+        jobs,
+        warmup_days,
+    } = batch;
+    if jobs.is_empty() {
+        return Ok(chunk);
     }
-    report.quality_passed = winners.len();
-    let mut count = report.candidates_eligible - remaining.len();
-    if !execution.start_evaluating(db, report, count)? {
-        return Ok(None);
-    }
-    let mut seeds = remaining.into_iter();
-    while seeds.len() > 0 {
-        if execution.interrupted(db)? {
-            return Ok(None);
-        }
-        let target_jobs = 128;
-        let SeedEvalChunk {
-            chunk,
-            jobs,
-            cached_scores,
-        } = collect_seed_chunk(&mut seeds, target_jobs, execution.opts, |id| {
-            db.cached_seed_eval(
-                id,
-                &prepared.eval_config_hash,
-                execution.opts.min_positive_year_ratio.is_some(),
-            )
-        })?;
-        let gates = SeedScoreGates {
-            min_ic: execution.opts.min_rank_ic_mean,
-            min_fitness: execution.opts.min_fitness,
-            min_ir: execution.opts.min_ir,
-            max_two_sided_turnover: execution.opts.max_two_sided_turnover,
-            min_positive_year_ratio: execution.opts.min_positive_year_ratio,
-        };
-        let mut remote = if jobs.is_empty() {
-            Vec::new()
-        } else {
-            let warmup_days = chunk.iter().map(|s| s.checked.warmup_days).max().unwrap();
-            let shared_exprs = chunk.iter().map(|s| s.raw.clone()).collect::<Vec<_>>();
-            let ComputeResponse::SeedsEvaluated(out) = eval_seed_request(
-                backend,
-                execution,
-                &prepared.eval,
-                warmup_days,
-                &shared_exprs,
-                &jobs,
-            )
-            .map_err(proto_error)?
-            else {
-                return Err(proto_error(ProtoError::Invalid("expected SeedsEvaluated")));
-            };
-            if out.panel_scope != prepared.panel_scope {
-                return Err(proto_error(ProtoError::Invalid("seed panel scope")));
-            }
-            out.items
-        }
-        .into_iter();
-        let mut results = Vec::with_capacity(chunk.len());
-        for (mut seed, (cached, flip_only)) in chunk.into_iter().zip(cached_scores) {
-            let id = seed.id;
-            let hit = cached.is_some();
-            let (passed, winner, cached_id, json) = if let Some(c) = cached.filter(|_| !flip_only) {
-                let (passed, score) = seed_score(
-                    SeedScoreMetrics {
-                        mean: c.mean,
-                        fitness: c.fitness,
-                        ir: c.ir,
-                        two_sided_turnover: c.two_sided_turnover,
-                        positive_year_ratio: c
-                            .detail
-                            .as_ref()
-                            .and_then(|detail| seed_positive_year_ratio(&detail.yearly_breakdown)),
-                    },
-                    gates,
-                );
-                (
-                    passed,
-                    score.map(|score| Winner {
-                        seed,
-                        score,
-                        flipped: false,
-                    }),
-                    score.map(|_| c.id),
-                    None,
-                )
-            } else {
-                let result = remote
-                    .next()
-                    .filter(|r| r.factor_id == id)
-                    .ok_or(ProtoError::Invalid("seed result order"))
-                    .map_err(proto_error)?;
-                if let Some(w) = result.winner {
-                    if w.flipped {
-                        seed.raw = w.expr_toml;
-                        seed.checked = compile(&seed.raw).map_err(FactorStoreError::Factor)?;
-                    }
-                    (
-                        result.signal_passed,
-                        Some(Winner {
-                            seed,
-                            score: (w.fitness, w.ir),
-                            flipped: w.flipped,
-                        }),
-                        None,
-                        Some(serde_json::to_string(&w.report)?),
-                    )
-                } else {
-                    (result.signal_passed, None, None, None)
-                }
-            };
-            results.push((id, hit, passed, winner, cached_id, json));
-        }
-        if remote.next().is_some() {
-            return Err(proto_error(ProtoError::Invalid("extra seed results")));
-        }
-        let checkpoints = results.into_iter().map(|result| {
-            let (factor_id, cache_hit, signal_passed, winner, cached_eval_id, eval_report_json) =
-                result;
-            let item = SeedRunItem {
-                cache_hit,
-                signal_passed,
-                flipped: winner.as_ref().is_some_and(|w| w.flipped),
-                score: winner.as_ref().map(|w| w.score),
-            };
-            winners.extend(winner);
-            Ok(SeedCheckpoint {
-                factor_id,
-                item,
-                cached_eval_id,
-                eval_report_json,
-            })
-        });
-        if !execution.commit_chunk(db, checkpoints, report, &mut count)? {
-            return Ok(None);
-        }
-    }
-    winners.sort_by(|a, b| {
-        b.score
-            .0
-            .total_cmp(&a.score.0)
-            .then_with(|| b.score.1.total_cmp(&a.score.1))
-            .then_with(|| a.seed.id.cmp(&b.seed.id))
-    });
-    Ok(Some(winners))
-}
-struct Accepted {
-    raw: String,
-    warmup: usize,
-}
-type SelectedSeeds = Vec<(Winner, FactorFingerprint)>;
-fn unpack_fingerprints(
-    out: ComputeFingerprintsOutput,
-    prepared: &PrepareSeedEvalOutput,
-) -> Result<BTreeMap<i64, FactorFingerprint>> {
-    if out.meta.fp_config_hash != prepared.fp_config_hash
+    let shared = jobs.iter().map(|j| j.expr_toml.clone()).collect::<Vec<_>>();
+    let ComputeResponse::SeedsEvaluated(out) = eval_seed_request(
+        backend,
+        execution,
+        &prepared.eval,
+        warmup_days,
+        &shared,
+        &jobs,
+    )
+    .map_err(proto_error)?
+    else {
+        return Err(invalid("expected SeedsEvaluated"));
+    };
+    if out.panel_scope != prepared.panel_scope
         || out.meta.panel_scope != prepared.panel_scope
+        || out.meta.fp_config_hash != prepared.fp_config_hash
+        || jobs.len() != out.items.len()
     {
-        return Err(proto_error(ProtoError::Invalid("seed fingerprint context")));
+        return Err(invalid("sync batch context or size mismatch"));
     }
-    out.fingerprints
-        .into_iter()
-        .map(|(id, fp)| Ok((id, fp.unpack(&out.blobs).map_err(proto_error)?)))
-        .collect()
-}
-fn dedup_winners(
-    execution: &SeedExecution<'_>,
-    db: &ResearchSession,
-    store: &FactorStore,
-    backend: &mut dyn KernelBackend,
-    prepared: &PrepareSeedEvalOutput,
-    winners: Vec<Winner>,
-    report: &mut StudySeedReport,
-) -> Result<Option<SelectedSeeds>> {
-    if winners.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let limit = execution.opts.max_abs_rank_corr;
-    let fp_cfg = FingerprintConfig::default();
-    let mut cached: BTreeMap<_, _> = store
-        .list_accepted_fingerprints_in_study(report.study_id, &prepared.fp_config_hash)?
-        .into_iter()
-        .collect();
-    let mut missing = ComputeFingerprintsBatch {
-        eval: prepared.eval.clone(),
-        fp: fp_cfg.clone(),
-        warmup_days: 0,
-        items: Vec::new(),
-    };
-    let mut accepted = Vec::new();
-    for f in store.list_accepted_expressions_in_study(report.study_id)? {
-        if execution.interrupted(db)? {
-            return Ok(None);
-        }
-        let warmup = compile(&f.expr_toml)
-            .map_err(FactorStoreError::Factor)?
-            .warmup_days;
-        if !cached.contains_key(&f.id) {
-            missing.warmup_days = missing.warmup_days.max(warmup);
-            missing.items.push((f.id, f.expr_toml.clone()));
-        }
-        accepted.push((f.id, f.expr_toml, warmup));
-    }
-    if !missing.items.is_empty() {
-        let ComputeResponse::FingerprintsComputed(out) = compute(
-            backend,
-            ComputeRequest::ComputeFingerprints(missing),
-            execution.stop,
-        )?
-        else {
-            return Err(proto_error(ProtoError::Invalid(
-                "expected FingerprintsComputed",
-            )));
-        };
-        cached.extend(unpack_fingerprints(out, prepared)?);
-    }
-    let mut state = SeedDedup {
-        prepared,
-        fp_cfg,
-        limit,
-        library: RepLibrary::default(),
-        active: BTreeMap::new(),
-    };
-    for (id, raw, warmup) in accepted {
-        let fp = cached
-            .remove(&id)
-            .ok_or_else(|| proto_error(ProtoError::Invalid("missing accepted fingerprint")))?;
-        state.library.active.insert(id, fp);
-        state.active.insert(id, Accepted { raw, warmup });
-    }
-    let total = winners.len();
-    let mut winners = winners.into_iter();
-    let mut selected = Vec::new();
-    let mut dedup_chunk: usize = 128;
-    let no_stop = AtomicBool::new(false);
-    let stop = execution.stop.unwrap_or(&no_stop);
-    while winners.len() > 0 {
-        if execution.interrupted(db)? {
-            return Ok(None);
-        }
-        let chunk = &winners.as_slice()[..dedup_chunk.min(winners.len())];
-        let mut stashed = BTreeMap::new();
-        let result = state.screen_chunk(backend, chunk, stop, &mut stashed);
-        for (warmup_days, mut req) in stashed {
-            req.panel_scope = prepared.panel_scope.clone();
-            req.warmup_days = warmup_days;
-            if result.is_err() {
-                req.accepted_promotions.clear();
-            }
-            let ComputeResponse::RoundFinalized =
-                compute(backend, ComputeRequest::FinalizeRound(req), execution.stop)?
-            else {
-                return Err(proto_error(ProtoError::Invalid("expected RoundFinalized")));
-            };
-        }
-        let decisions = match result {
-            Err(ProtoError::TooLarge) if chunk.len() > 1 => {
-                dedup_chunk = chunk.len() / 2;
-                continue;
-            }
-            other => other.map_err(proto_error)?,
-        };
-        for (winner, decision) in winners.by_ref().take(decisions.len()).zip(decisions) {
-            let Some(fp) = decision else {
-                report.corr_rejected += 1;
-                continue;
-            };
-            let seed = &winner.seed;
-            state.active.insert(
-                seed.id,
-                Accepted {
-                    raw: seed.raw.clone(),
-                    warmup: seed.checked.warmup_days,
-                },
-            );
-            state.library.active.insert(seed.id, fp.clone());
-            state.library.added.insert(seed.id);
-            selected.push((winner, fp));
-        }
-        if !execution.record_dedup_progress(db, total - winners.len(), report)? {
-            return Ok(None);
-        }
-    }
-    Ok(Some(selected))
-}
-
-struct SeedDedup<'a> {
-    prepared: &'a PrepareSeedEvalOutput,
-    fp_cfg: FingerprintConfig,
-    limit: f64,
-    library: RepLibrary,
-    active: BTreeMap<i64, Accepted>,
-}
-impl SeedDedup<'_> {
-    fn screen_chunk(
-        &mut self,
-        backend: &mut dyn KernelBackend,
-        chunk: &[Winner],
-        stop: &AtomicBool,
-        stashed: &mut BTreeMap<usize, FinalizeRoundBatch>,
-    ) -> std::result::Result<Vec<Option<FactorFingerprint>>, ProtoError> {
-        let prepared = self.prepared;
-        let warmup_days = chunk
-            .iter()
-            .map(|w| w.seed.checked.warmup_days)
-            .max()
-            .unwrap();
-        let req = RefreshFingerprintsBatch {
-            eval: prepared.eval.clone(),
-            fp: self.fp_cfg.clone(),
-            warmup_days,
-            items: chunk
-                .iter()
-                .map(|w| (w.seed.id, w.seed.raw.clone()))
-                .collect(),
-        };
-        stashed.entry(warmup_days).or_default().clear_stash_hashes = chunk
-            .iter()
-            .map(|w| w.seed.checked.expr_hash.clone())
-            .collect();
-        let ComputeResponse::FingerprintsRefreshed(out) =
-            backend.execute_request(ComputeRequest::RefreshFingerprints(req), stop)?
-        else {
-            return Err(ProtoError::Invalid("expected FingerprintsRefreshed"));
-        };
-        if out.meta.fp_config_hash != prepared.fp_config_hash
-            || out.meta.panel_scope != prepared.panel_scope
+    let mut slots = chunk.iter_mut();
+    for (job, item) in jobs.iter().zip(out.items) {
+        if job.factor_id != item.factor_id
+            || job.need_eval != item.report.is_some()
+            || job.need_fingerprint != item.fingerprint.is_some()
+            || item
+                .fingerprint
+                .as_ref()
+                .is_some_and(|fp| fp.fp_config_hash != prepared.fp_config_hash)
         {
-            return Err(ProtoError::Invalid("seed fingerprint context"));
+            return Err(invalid("sync result mismatch"));
         }
-        let mut fps: HashMap<_, _> = out.fingerprints.into_iter().collect();
-        let reps = chunk
-            .iter()
-            .map(|w| {
-                let factor_id = w.seed.id;
-                Ok(WireCurationRep {
-                    factor_id,
-                    fingerprint: fps
-                        .remove(&factor_id)
-                        .ok_or(ProtoError::Invalid("missing seed fingerprint"))?,
-                })
-            })
-            .collect::<std::result::Result<Vec<_>, ProtoError>>()?;
-        let rows = self.library.screen(
-            backend,
-            &prepared.fp_config_hash,
-            self.limit,
-            &self.fp_cfg,
-            &reps,
-            &out.blobs,
-            Some(stop),
-        )?;
-        let mut req = ExactDedupBatch {
-            eval: prepared.eval.clone(),
-            fp: self.fp_cfg.clone(),
-            warmup_days,
-            panel_scope: prepared.panel_scope.clone(),
-            dedup_gate: DedupGateConfig {
-                max_abs_rank_corr: self.limit,
-                allow_replace: false,
-                ..Default::default()
-            },
-            candidates: vec![],
-            historical_factors: Default::default(),
-            intra_round_pairs: vec![],
-        };
-        let mut historical = BTreeMap::new();
-        let mut positions = HashMap::new();
-        let mut suspects = BTreeMap::<usize, Vec<i64>>::new();
-        for (i, hits) in rows.iter().enumerate() {
-            for hit in hits {
-                if let Some(&j) = positions.get(&hit.id) {
-                    req.intra_round_pairs.push((j, i));
-                    suspects.entry(j).or_default();
-                    suspects.entry(i).or_default();
-                } else {
-                    let active = self
-                        .active
-                        .get(&hit.id)
-                        .ok_or(ProtoError::Invalid("unknown historical suspect"))?;
-                    req.warmup_days = req.warmup_days.max(active.warmup);
-                    historical
-                        .entry(hit.id)
-                        .or_insert_with(|| active.raw.clone());
-                    suspects.entry(i).or_default().push(hit.id);
-                }
-            }
-            positions.insert(chunk[i].seed.id, i);
-        }
-        req.historical_factors = historical.into_iter().collect();
-        for (candidate_pos, historical_suspect_ids) in suspects {
-            let seed = &chunk[candidate_pos].seed;
-            req.candidates.push(DedupCandidateSpec {
-                candidate_pos,
-                expr_toml: seed.raw.clone(),
-                expr_hash: seed.checked.expr_hash.clone(),
-                historical_suspect_ids,
-            });
-        }
-        let accepted = if req.candidates.is_empty() {
-            vec![true; rows.len()]
-        } else {
-            if req.warmup_days != warmup_days {
-                stashed
-                    .entry(req.warmup_days)
-                    .or_default()
-                    .clear_stash_hashes =
-                    req.candidates.iter().map(|c| c.expr_hash.clone()).collect();
-            }
-            let pairs = req.intra_round_pairs.len();
-            let candidates = req.candidates.len();
-            let ComputeResponse::DedupCompleted(exact) =
-                backend.execute_request(ComputeRequest::ExactDedup(req), stop)?
-            else {
-                return Err(ProtoError::Invalid("expected DedupCompleted"));
-            };
-            if exact.intra_round_corrs.len() != pairs
-                || exact.historical_conflicts_by_pos.len() != candidates
-            {
-                return Err(ProtoError::Invalid("missing exact correlations"));
-            }
-            replay_seed_conflicts(rows.len(), self.limit, exact)?
-        };
-        reps.into_iter()
-            .zip(accepted)
-            .enumerate()
-            .map(|(i, (rep, keep))| {
-                if !keep {
-                    return Ok(None);
-                }
-                stashed
-                    .get_mut(&warmup_days)
-                    .unwrap()
-                    .accepted_promotions
-                    .push((chunk[i].seed.checked.expr_hash.clone(), rep.factor_id));
-                rep.fingerprint.unpack(&out.blobs).map(Some)
-            })
-            .collect()
+        let slot = slots
+            .find(|x| x.factor_id == item.factor_id)
+            .ok_or_else(|| invalid("missing sync candidate"))?;
+        slot.report = item.report;
+        slot.fingerprint = item
+            .fingerprint
+            .map(|fp| fp.unpack(&out.blobs))
+            .transpose()
+            .map_err(proto_error)?;
     }
-}
-
-fn replay_seed_conflicts(
-    len: usize,
-    limit: f64,
-    exact: ExactDedupOutput,
-) -> std::result::Result<Vec<bool>, ProtoError> {
-    let mut earlier = vec![Vec::new(); len];
-    for (j, i, corr) in exact.intra_round_corrs {
-        if j >= i || i >= len {
-            return Err(ProtoError::Invalid("pair position"));
-        }
-        if corr >= limit {
-            earlier[i].push(j);
-        }
-    }
-    let mut accepted = vec![false; len];
-    for (i, hits) in earlier.iter().enumerate() {
-        accepted[i] = exact
-            .historical_conflicts_by_pos
-            .get(&i)
-            .is_none_or(Vec::is_empty)
-            && !hits.iter().any(|&j| accepted[j]);
-    }
-    Ok(accepted)
+    Ok(chunk)
 }
 pub fn seed_study(
     store: &FactorStore,
@@ -1640,14 +1195,10 @@ fn execute_seed_inner(
     let execution = SeedExecution {
         id: run_id,
         resume_count: run.resume_count,
-        opts,
         stop,
     };
     let mut db = store.research_session(false)?;
-    if !execution.phase(&db, Phase::Curating)? {
-        return Ok(Interrupted);
-    }
-    let study = db.mining_study(run.study_id)?;
+    let study = db.sync_study(run.study_id)?;
     let seq = run.segment_seq;
     if study.current_segment_seq != seq {
         return Err(FactorStoreError::StudyBoundaryViolation(
@@ -1655,6 +1206,9 @@ fn execute_seed_inner(
         ));
     }
     if opts.auto_curate && store.curation_stats()?.pending_factors > 0 {
+        if !execution.phase(&db, Phase::Curating)? {
+            return Ok(Interrupted);
+        }
         let result = curate(
             store,
             backend,
@@ -1696,51 +1250,41 @@ fn execute_seed_inner(
             "expected SeedEvalPrepared",
         )));
     };
-    let seeds = db.seed_candidates(&study, prepared.resolved_end, &execution)?;
+    let seeds = db.seed_candidates(
+        &study,
+        prepared.resolved_end,
+        &prepared.fp_config_hash,
+        &execution,
+    )?;
     if execution.interrupted(&db)? {
         return Ok(Interrupted);
     }
-    let mut report = StudySeedReport {
+    let mut report = run.report.unwrap_or_else(|| StudySeedReport {
         study_id: study.id,
         study_name: study.name.clone(),
         segment_seq: seq,
         candidates_eligible: seeds.len(),
         ..Default::default()
-    };
-    let Some(winners) =
-        evaluate_seeds(&execution, &mut db, backend, &prepared, seeds, &mut report)?
-    else {
-        return Ok(Interrupted);
-    };
-    if !execution.phase(&db, Phase::Deduping)? {
+    });
+    let done = db.seed_items(run_id)?;
+    if !execution.start_evaluating(&db, seeds.len())? {
         return Ok(Interrupted);
     }
-    let Some(selected) = dedup_winners(
-        &execution,
-        &db,
-        store,
-        backend,
-        &prepared,
-        winners,
-        &mut report,
-    )?
-    else {
-        return Ok(Interrupted);
-    };
-    if !execution.phase(&db, Phase::Admitting)? {
-        return Ok(Interrupted);
+    let mut remaining = seeds
+        .into_iter()
+        .filter(|s| !done.contains(&s.id))
+        .peekable();
+    while remaining.peek().is_some() {
+        if execution.interrupted(&db)? {
+            return Ok(Interrupted);
+        }
+        let batch = collect_seed_chunk(&mut remaining, |id| {
+            db.seed_cache(id, &prepared.eval_config_hash, &prepared.fp_config_hash)
+        })?;
+        let results = evaluate_chunk(backend, &execution, &prepared, batch)?;
+        if !execution.commit_chunk(&mut db, &study, results, &mut report)? {
+            return Ok(Interrupted);
+        }
     }
-    execution.complete(
-        &mut db,
-        &study,
-        selected
-            .into_iter()
-            .map(|(winner, fingerprint)| SelectedSeed {
-                seed: winner.seed,
-                flipped: winner.flipped,
-                fingerprint,
-            }),
-        report,
-        started,
-    )
+    execution.complete(&mut db, &study, report, started)
 }

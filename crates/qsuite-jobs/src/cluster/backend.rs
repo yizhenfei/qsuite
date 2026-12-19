@@ -539,7 +539,7 @@ impl ClusterComputeBackend {
                     self.dispatch.scope.clone_from(&v.panel_scope)
                 }
                 ComputeResponse::SeedsEvaluated(v) => {
-                    self.dispatch.scope.clone_from(&v.panel_scope)
+                    self.dispatch.scope.clone_from(&v.meta.panel_scope)
                 }
                 ComputeResponse::CandidatesEvaluated(v) => {
                     let passed = v

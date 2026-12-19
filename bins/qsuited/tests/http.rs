@@ -1075,6 +1075,28 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
 }
 
 #[tokio::test]
+async fn factor_set_accept_promotes_evaluated_members_once() {
+    let (_dir, manager, router) = fixture(None);
+    let study = create_study(&router, "accept").await;
+    let (id, _) = factor_library(&manager);
+    let url = format!("/api/studies/{study}/factor-sets");
+    let set = api(
+        &router,
+        Method::POST,
+        &url,
+        Some(json!({"name":"pool"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(set["factor_ids"], json!([id]));
+    let action = format!("{url}/{}/accept", set["id"]);
+    for count in [1, 0] {
+        let result = api(&router, Method::POST, &action, None, StatusCode::OK).await;
+        assert_eq!(result["accepted_count"], count);
+    }
+}
+
+#[tokio::test]
 async fn curation_and_seed_http() {
     let (_dir, manager, router) = fixture(None);
     let stats = "/api/curation/stats";
@@ -1277,8 +1299,8 @@ async fn curation_and_seed_http() {
         &router,
         Method::POST,
         "/api/studies/baseline/seed",
-        Some(json!({"max_abs_rank_corr":1.5})),
-        StatusCode::BAD_REQUEST,
+        Some(json!({"auto_curate":"invalid"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
     )
     .await;
 }
@@ -1405,59 +1427,6 @@ async fn factors_http_updates_metadata_and_rejects_invalid_changes() {
     assert_eq!(full["factor"]["description"], Value::Null);
     assert_eq!(full["factor"]["status_note"], "Reviewed");
     assert_eq!(full["factor"]["status"], "accepted");
-}
-
-#[tokio::test]
-async fn factor_import_settings_persist_only_valid_updates() {
-    let (_dir, _manager, router) = fixture(None);
-    let url = "/api/settings/factor-import";
-    let defaults = json!({
-        "min_ir": 1.25, "min_fitness": 1.0, "min_rank_ic_mean": 0.02,
-        "max_two_sided_turnover": 1.40, "max_abs_rank_corr": 0.70,
-        "min_positive_year_ratio": 0.70, "min_autocorr": null, "auto_flip_sign": true
-    });
-    let initial = get(&router, url).await;
-    assert_eq!(initial["current"], defaults);
-    assert_eq!(initial["defaults"], defaults);
-
-    let input = json!({
-        "min_ir": null, "min_fitness": 0.5, "min_rank_ic_mean": 0.0,
-        "max_two_sided_turnover": null, "max_abs_rank_corr": 1.0,
-        "min_positive_year_ratio": null, "min_autocorr": -1.0, "auto_flip_sign": false
-    });
-    let saved = api(
-        &router,
-        Method::PUT,
-        url,
-        Some(input.clone()),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(saved["current"], input);
-    assert_eq!(saved["defaults"], defaults);
-    assert_eq!(get(&router, url).await, saved);
-
-    for (field, value) in [
-        ("max_two_sided_turnover", -0.1),
-        ("min_positive_year_ratio", 1.5),
-        ("min_rank_ic_mean", 1.01),
-        ("max_abs_rank_corr", 0.0),
-        ("min_autocorr", -1.01),
-    ] {
-        let mut invalid = input.clone();
-        invalid[field] = json!(value);
-        api(
-            &router,
-            Method::PUT,
-            url,
-            Some(invalid),
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-        assert_eq!(get(&router, url).await, saved);
-    }
-    api(&router, Method::PUT, url, Some(defaults), StatusCode::OK).await;
-    assert_eq!(get(&router, url).await, initial);
 }
 
 #[tokio::test]

@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { PhaseKind, ServiceStatus, StudyDetail, StudyRecord, StudySeedRunRecord, StudySegment } from '../api/types';
+import type { PhaseKind, ServiceStatus, StudyDetail, StudySegment } from '../api/types';
 import type { FactorTab, JobTab, StudyRoute, StudySubview } from '../routes';
 import { Dialog, Empty, ErrorText, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
-import { currentStep, phaseLabels, phases, phaseSeq, resolveSubview } from './study';
+import { canSyncStudyFactors, currentStep, phaseLabels, phases, phaseSeq, resolveSubview } from './study';
 import FactorSetsView from './FactorSetsView';
 import CombineJobsView from './CombineJobsView';
 import CombineModelsView from './CombineModelsView';
@@ -16,8 +15,7 @@ import type { StudyCombineRunRecord } from '../api/types';
 import { useStudyLabels } from './studyLabels';
 import JobsView from './JobsView';
 import FactorsView from './FactorsView';
-import { FactorImportFields, factorImportDraft, parseFactorImport, type FactorImportDraft } from './FactorImportFields';
-import StudySeedsView from './StudySeedsView';
+import StudySeedsView, { isActiveSyncRun } from './StudySeedsView';
 import StudyBacktestsView from './StudyBacktestsView';
 import StudyBacktestCompareView from './StudyBacktestCompareView';
 
@@ -32,10 +30,12 @@ function range(segment: StudySegment) {
   return `${segment.start_date} ~ ${segment.end_date ?? '最新'}`;
 }
 
-function Overview({ detail, canSeed, onSeed, onVoid }: {
+function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid }: {
   detail: StudyDetail;
-  canSeed: boolean;
-  onSeed: () => void;
+  canSync: boolean;
+  syncBusy: boolean;
+  hasActiveSync: boolean;
+  onSync: () => void;
   onVoid: () => void;
 }) {
   const { study } = detail;
@@ -43,12 +43,15 @@ function Overview({ detail, canSeed, onSeed, onVoid }: {
   const fields = [['股票池', labels.universe(study.universe)], ['基准指数', labels.benchmark(study.benchmark)],
     ['行业中性化', labels.neutralize(study.neutralize)], ['成交价口径', labels.exec_price(study.exec_price)]];
   return <section className="view" aria-label="概览">
-    {canSeed && (
+    {canSync && (
       <div className="toolbar">
         <span className="muted">
-          当前已采纳 <span className="mono">{detail.accepted_expr_count}</span> 个公式因子（共 <span className="mono">{detail.total_factor_count}</span> 项）
+          课题原料池 <span className="mono">{detail.evaluated_expr_count}</span> 个已评测公式因子（已采纳 <span className="mono">{detail.accepted_expr_count}</span> 项）
+          {detail.pending_sync_count > 0 && <> · 全局库待同步 <span className="mono">{detail.pending_sync_count}</span> 项</>}
         </span>
-        <button type="button" className="button primary" onClick={onSeed}>导入存量因子</button>
+        <button type="button" className="button primary" disabled={syncBusy || hasActiveSync} onClick={onSync}>
+          {hasActiveSync ? '正在同步…' : syncBusy ? '启动中…' : detail.pending_sync_count > 0 ? `同步全局因子 (+${detail.pending_sync_count})` : '同步全局因子'}
+        </button>
       </div>
     )}
     <div className="factor-grid">
@@ -117,53 +120,6 @@ function AdvanceStudyDialog({ detail, action, current, next, onClose, onSuccess 
   </Dialog>;
 }
 
-function SeedStudyDialog({ study, segment, onClose, onSuccess }: {
-  study: StudyRecord;
-  segment: StudySegment;
-  onClose: () => void;
-  onSuccess: (run: StudySeedRunRecord) => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  const settings = useQuery(api.factorImportSettings);
-  const [draft, setDraft] = useState<FactorImportDraft>();
-  const fields = draft ?? factorImportDraft(settings.data?.current);
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setBusy(true);
-    setError(undefined);
-    try {
-      const input = { auto_curate: true, ...parseFactorImport(fields) };
-      onSuccess(await api.seedStudy(study.id, input));
-    } catch (cause) {
-      setError(errorMessage(cause));
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Dialog title="导入存量因子" busy={busy} onClose={onClose}>
-      <form className="dialog-form" onSubmit={(event) => void submit(event)}>
-        <div className="dialog-body form-stack">
-          <p className="muted">
-            将从全局代表因子池筛选适配 <span className="mono">{study.universe}</span> 的候选因子，并在「{segment.name}」（<span className="mono">{range(segment)}</span>）内执行正交化回测准入，严禁跨越当前样本段边界。
-          </p>
-          <ErrorText message={settings.error} retry={settings.retry} />
-          <FactorImportFields fields={fields} onChange={setDraft} busy={busy} />
-          <ErrorText message={error} />
-        </div>
-        <footer className="dialog-footer">
-          <button type="button" className="button muted" disabled={busy} onClick={onClose}>取消</button>
-          <button type="submit" className="button primary" disabled={busy || settings.loading}>
-            {busy ? '正在提交…' : '开始导入'}
-          </button>
-        </footer>
-      </form>
-    </Dialog>
-  );
-}
-
 interface Props {
   route: StudyRoute;
   openLibrary: () => void;
@@ -187,14 +143,52 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   const [importance, setImportance] = useState<number>();
   const [poll, setPoll] = useState(true);
   const [action, setAction] = useState<Action>();
-  const [seeding, setSeeding] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
   const [seedRevision, setSeedRevision] = useState(0);
+  const [seedPoll, setSeedPoll] = useState(false);
+  const prevActiveSyncIds = useRef<Set<number>>(new Set());
   const [expandedPhase, setExpandedPhase] = useState<PhaseKind | null>(null);
+
   const read = useCallback((signal: AbortSignal) => api.study(route.studyId, signal), [route.studyId]);
   const query = useQuery(read, { interval: poll ? 5000 : undefined });
   const detail = query.data;
   const study = detail?.study;
   const view = study && resolveSubview(study, route.subview);
+
+  const readSeedRuns = useCallback(
+    (signal: AbortSignal) => api.studySeedRuns(route.studyId, signal),
+    [route.studyId],
+  );
+  const seedQuery = useQuery(readSeedRuns, {
+    refresh: seedRevision,
+    interval: seedPoll ? 2000 : undefined,
+  });
+  const seedRuns = seedQuery.data ?? [];
+  const activeSyncRun = seedRuns.find(isActiveSyncRun);
+
+  useEffect(() => {
+    setSeedPoll(Boolean(activeSyncRun));
+    const currentActive = new Set(seedRuns.filter(isActiveSyncRun).map((r) => r.id));
+    let completedRun = undefined;
+    for (const id of prevActiveSyncIds.current) {
+      if (!currentActive.has(id)) {
+        const finished = seedRuns.find((r) => r.id === id);
+        if (finished?.status === 'completed') completedRun = finished;
+      }
+    }
+    prevActiveSyncIds.current = currentActive;
+    if (completedRun) {
+      setSeedRevision((v) => v + 1);
+      query.retry();
+      refreshStatus();
+      notify(
+        completedRun.accepted_count > 0
+          ? `全局因子同步完成，新增入池 +${completedRun.accepted_count} 项`
+          : '全局因子同步完成，当前课题原料池已是最新',
+        'green',
+      );
+    }
+  }, [seedRuns, activeSyncRun, query, refreshStatus, notify]);
 
   useEffect(() => {
     if (study) {
@@ -211,7 +205,6 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   }, [view]);
   useEffect(() => {
     setAction(undefined);
-    setSeeding(false);
     setDraft(undefined);
   }, [study?.current_segment_seq, study?.status]);
 
@@ -227,7 +220,9 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
   const current = study.segments.find((s) => s.seq === study.current_segment_seq)!;
   const next = study.segments.find((s) => s.seq === current.seq + 1);
   const active = study.status === 'active';
+  const hasMiningPhase = phaseSeq(study, 'factor_mining') != null;
   const canCreate = active && phaseSeq(study, 'factor_mining') === current.seq;
+  const canSync = canSyncStudyFactors(study);
 
   const canManageSets = active && current.seq <= Math.max(phaseSeq(study, 'factor_mining') ?? 0, phaseSeq(study, 'factor_combine') ?? 0);
   const combineUnlocked = (phaseSeq(study, 'factor_combine') ?? Infinity) <= current.seq;
@@ -238,19 +233,36 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     setAction(undefined);
     query.update(() => updated);
     query.retry();
+    seedQuery.retry();
     refreshStatus();
     onSubviewChange(resolveSubview(updated.study), { replace: true });
     notify(updated.study.status === 'voided' ? '课题已作废' : updated.study.status === 'completed'
       ? '课题已完成' : `已推进至 ${next?.name}`);
   }
 
-  function seeded(run: StudySeedRunRecord) {
-    setSeeding(false);
+  async function startSync(openSyncTab: boolean) {
+    if (!study || syncBusy || activeSyncRun) return;
+    setSyncBusy(true);
+    try {
+      const run = await api.seedStudy(study.id, { auto_curate: true });
+      setSeedRevision((v) => v + 1);
+      seedQuery.retry();
+      query.retry();
+      refreshStatus();
+      if (openSyncTab && hasMiningPhase) onSubviewChange('mining-seeds');
+      notify(`已启动全局因子同步任务 #${run.id}`, 'green');
+    } catch (cause) {
+      notify(`启动因子同步失败 · ${errorMessage(cause)}`, 'red');
+    } finally {
+      setSyncBusy(false);
+    }
+  }
+
+  function refreshSeeds() {
     setSeedRevision((v) => v + 1);
+    seedQuery.retry();
     query.retry();
     refreshStatus();
-    onSubviewChange('mining-seeds');
-    notify(`已启动因子导入任务 #${run.id}，可在「因子导入」查看实时进度`, 'green');
   }
 
   return <div className="study-workspace">
@@ -293,21 +305,29 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
     </aside>
     <div className="study-canvas view">
       <ErrorText message={query.error} retry={query.retry} />
-      {view === 'overview' ? <Overview detail={detail} canSeed={canCreate} onSeed={() => setSeeding(true)} onVoid={() => setAction('voided')} />
+      {view === 'overview' ? <Overview detail={detail} canSync={canSync} syncBusy={syncBusy}
+        hasActiveSync={Boolean(activeSyncRun)} onSync={() => void startSync(true)} onVoid={() => setAction('voided')} />
         : view === 'backtest-runs' ? <StudyBacktestsView key={current.seq} study={study} openLibrary={openLibrary} onCompare={onCompare} />
         : view === 'backtest-compare' ? <StudyBacktestCompareView study={study} compareIds={route.compareIds} />
         : view === 'mining-jobs' ? <JobsView study={study} jobCounts={detail.job_counts} canCreate={canCreate}
           tab={route.jobTab} onTabChange={onJobTabChange} onMutated={query.retry} status={status} pending={pending}
           openMaintenance={openMaintenance} refreshStatus={refreshStatus} notify={notify} />
-        : view === 'mining-seeds' ? <StudySeedsView onOpenFactorSets={combineUnlocked ? () => onSubviewChange('combine-sets') : undefined}
-          study={study} canCreate={canCreate} refreshKey={seedRevision}
-          onStartSeed={() => setSeeding(true)} onMutated={() => { setSeedRevision((v) => v + 1); query.retry(); refreshStatus(); }}
-          notify={notify} />
+        : view === 'mining-seeds' ? <StudySeedsView
+          study={study} runs={seedRuns} loading={seedQuery.loading} error={seedQuery.error} onRetryQuery={seedQuery.retry}
+          evaluatedExprCount={detail.evaluated_expr_count} pendingSyncCount={detail.pending_sync_count}
+          canSync={canSync} syncBusy={syncBusy} onStartSync={() => void startSync(false)}
+          onOpenFactorSets={combineUnlocked ? () => onSubviewChange('combine-sets') : undefined}
+          onMutated={refreshSeeds} notify={notify} />
         : view === 'mining-factors' ? <FactorsView study={study} statusTab={route.factorTab === 'all' ? undefined : route.factorTab}
-          onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')} onSeed={canCreate ? () => setSeeding(true) : undefined}
+          onStatusTabChange={(tab) => onFactorTabChange(tab ?? 'all')}
+          onSeed={canSync && !activeSyncRun && !syncBusy ? () => void startSync(true) : undefined}
           refreshKey={seedRevision} notify={notify} onMutated={query.retry} />
-        : view === 'combine-sets' ? <FactorSetsView study={study} acceptedExprCount={detail.accepted_expr_count}
-          canManageSets={canManageSets} canCombine={canCombine} notify={notify} onMutated={query.retry}
+        : view === 'combine-sets' ? <FactorSetsView study={study}
+          evaluatedExprCount={detail.evaluated_expr_count} acceptedExprCount={detail.accepted_expr_count}
+          pendingSyncCount={detail.pending_sync_count}
+          canManageSets={canManageSets} canAcceptSets={canCreate} canSync={canSync}
+          syncBusy={syncBusy} activeSyncRun={activeSyncRun} onStartSync={() => void startSync(false)}
+          canCombine={canCombine} notify={notify} onMutated={query.retry}
           onStartCombine={(factorSetId) => setDraft({ factorSetId })} />
         : view === 'combine-jobs' ? <CombineJobsView {...combineProps} key={submitted?.id} submitted={submitted}
           onModel={(id) => { setOpenModel(id); onSubviewChange('combine-models'); }} />
@@ -326,7 +346,5 @@ export default function StudyWorkspaceView({ route, onStudyLoaded, onSubviewChan
       }} />}
     {action && active && <AdvanceStudyDialog detail={detail} current={current} next={next} action={action}
       onClose={() => setAction(undefined)} onSuccess={changed} />}
-    {seeding && canCreate && <SeedStudyDialog study={study} segment={current}
-      onClose={() => setSeeding(false)} onSuccess={seeded} />}
   </div>;
 }

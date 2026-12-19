@@ -975,7 +975,17 @@ impl EvalContext<'_> {
         self.check_config(config)?;
         let (_, checked) = prepare_factor(spec, config)?;
         let (values, _) = self.evaluate_factor_signal(&checked)?;
-        let signal = self.observation_values(&values, checked.warmup_days)?;
+        self.fingerprint_from_signal(&values, checked.warmup_days, config, fp_config)
+    }
+    pub fn fingerprint_from_signal(
+        &self,
+        values: &[f64],
+        warmup_days: usize,
+        config: &EvalConfig,
+        fp_config: &FingerprintConfig,
+    ) -> Result<FactorFingerprint, EvalError> {
+        self.check_config(config)?;
+        let signal = self.observation_values(values, warmup_days)?;
         let days = self.sample_observation_range().len();
         let width = self.security_count();
         let mut rows = FingerprintRows::new(days, width, fp_config.sample_days);

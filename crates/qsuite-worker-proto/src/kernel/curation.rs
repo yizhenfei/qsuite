@@ -254,21 +254,9 @@ impl KernelSession<'_> {
             eval,
             warmup_days,
             shared_exprs,
-            min_rank_ic_mean,
-            min_fitness,
-            min_ir,
-            max_two_sided_turnover,
-            min_positive_year_ratio,
-            auto_flip_sign,
+            fp,
             items,
         } = r;
-        let gates = SeedScoreGates {
-            min_ic: min_rank_ic_mean,
-            min_fitness,
-            min_ir,
-            max_two_sided_turnover,
-            min_positive_year_ratio,
-        };
         let shared = shared_exprs
             .iter()
             .map(|s| compile(s))
@@ -281,118 +269,62 @@ impl KernelSession<'_> {
         let view = self
             .data
             .prepare_shared(&eval.data_request(warmup_days, fields)?)?;
-        let panel_scope = EvalContext(&view).panel_cache_scope(&eval);
+        let meta = super::meta(&view, &eval, &fp);
+        let panel_scope = meta.panel_scope.clone();
         let batch = EvalBatch::new(self.pool, view, eval, shared.len().max(jobs.len()))
             .with_shared_expressions(&shared);
         let (results, _) =
             self.pool
                 .evaluate_cancellable(jobs, stop, move |(checked, item), stop| -> Result<_> {
                     check_stop(stop)?;
-                    let mut out = EvalSeedResult {
-                        factor_id: item.factor_id,
-                        signal_passed: false,
-                        winner: None,
+                    let ctx = batch.context();
+                    let (report, fingerprint) = if item.need_eval {
+                        let (report, signal, _) =
+                            batch.evaluate_with_signal_and_timing(&checked.spec)?;
+                        let fingerprint = item
+                            .need_fingerprint
+                            .then(|| {
+                                ctx.fingerprint_from_signal(
+                                    &signal,
+                                    report.config.warmup_days,
+                                    batch.config(),
+                                    &fp,
+                                )
+                            })
+                            .transpose()?;
+                        (Some(report), fingerprint)
+                    } else {
+                        (
+                            None,
+                            item.need_fingerprint
+                                .then(|| {
+                                    ctx.extract_fingerprint(&checked.spec, batch.config(), &fp)
+                                })
+                                .transpose()?,
+                        )
                     };
-                    let mut expr_toml = item.expr_toml;
-                    let mut report = None;
-                    if !item.flip_only {
-                        report = batch
-                            .evaluate_screened(&checked.spec, None, |ic, _| {
-                                ic.mean.is_some_and(|m| m.abs() >= min_rank_ic_mean)
-                            })?
-                            .report;
-                    }
-                    let flipped = item.flip_only
-                        || seed_should_flip(
-                            report.as_ref().and_then(|r| r.rank_ic.mean),
-                            auto_flip_sign,
-                            min_rank_ic_mean,
-                        );
-                    if flipped {
-                        check_stop(stop)?;
-                        expr_toml = negate_factor_toml(&expr_toml)?;
-                        report = batch
-                            .evaluate_screened(&compile(&expr_toml)?.spec, None, |ic, _| {
-                                ic.mean.is_some_and(|m| m >= min_rank_ic_mean)
-                            })?
-                            .report;
-                    }
-                    if let Some(report) = report {
-                        let (passed, score) = seed_score(
-                            SeedScoreMetrics {
-                                mean: report.rank_ic.mean,
-                                fitness: report.portfolio.fitness,
-                                ir: report.portfolio.ir,
-                                two_sided_turnover: report.portfolio.two_sided_turnover,
-                                positive_year_ratio: seed_positive_year_ratio(
-                                    &report.yearly_breakdown,
-                                ),
-                            },
-                            gates,
-                        );
-                        out.signal_passed = passed;
-                        out.winner = score.map(|(fitness, ir)| EvalSeedWinner {
-                            flipped,
-                            expr_toml,
-                            fitness,
-                            ir,
-                            report,
-                        });
-                    }
-                    Ok(out)
+                    Ok((item.factor_id, report, fingerprint))
                 });
         check_stop(stop)?;
+        let mut blobs = Vec::new();
+        let mut items = Vec::with_capacity(results.len());
+        for result in results {
+            let (factor_id, report, fingerprint) = result?;
+            items.push(EvalSeedResult {
+                factor_id,
+                report,
+                fingerprint: fingerprint
+                    .map(|v| WireFingerprint::attach(v, &mut blobs))
+                    .transpose()?,
+            });
+        }
         Ok(EvalSeedOutput {
             panel_scope,
-            items: results.into_iter().collect::<Result<_>>()?,
+            meta,
+            items,
+            blobs,
         })
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct SeedScoreMetrics {
-    pub mean: Option<f64>,
-    pub fitness: Option<f64>,
-    pub ir: Option<f64>,
-    pub two_sided_turnover: Option<f64>,
-    pub positive_year_ratio: Option<f64>,
-}
-
-#[derive(Clone, Copy)]
-pub struct SeedScoreGates {
-    pub min_ic: f64,
-    pub min_fitness: f64,
-    pub min_ir: Option<f64>,
-    pub max_two_sided_turnover: Option<f64>,
-    pub min_positive_year_ratio: Option<f64>,
-}
-
-pub fn seed_positive_year_ratio(yearly: &[qsuite_eval::YearlyMetrics]) -> Option<f64> {
-    if yearly.is_empty() || yearly.iter().any(|y| !y.excess_pnl.is_finite()) {
-        return None;
-    }
-    Some(yearly.iter().filter(|y| y.excess_pnl > 0.0).count() as f64 / yearly.len() as f64)
-}
-
-pub fn seed_should_flip(mean: Option<f64>, auto: bool, min_ic: f64) -> bool {
-    auto && mean.is_some_and(|m| m <= -min_ic)
-}
-pub fn seed_score(metrics: SeedScoreMetrics, gates: SeedScoreGates) -> (bool, Option<(f64, f64)>) {
-    let passed = metrics.mean.is_some_and(|m| m >= gates.min_ic);
-    let score = metrics.fitness.zip(metrics.ir).filter(|&(f, i)| {
-        passed
-            && f >= gates.min_fitness
-            && gates.min_ir.map_or(i > 0.0, |min| i >= min)
-            && gates.max_two_sided_turnover.is_none_or(|max| {
-                metrics
-                    .two_sided_turnover
-                    .is_some_and(|t| t.is_finite() && t <= max)
-            })
-            && gates
-                .min_positive_year_ratio
-                .is_none_or(|min| metrics.positive_year_ratio.is_some_and(|r| r >= min))
-    });
-    (passed, score)
 }
 
 use qsuite_eval::{PreparedFingerprint, screen_prepared};

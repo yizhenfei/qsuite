@@ -28,8 +28,8 @@ mod worker;
 use worker::binary;
 #[tokio::test]
 async fn scheduler_runs_curation_and_seed_without_llm() {
-    use qsuite_factor_store::{CurationRunMode, CurationRunStatus, StudySeedOptions};
-    use qsuite_jobs::{JobManager, JobsConfig, JobsError};
+    use qsuite_factor_store::{CurationRunMode, CurationRunStatus};
+    use qsuite_jobs::{JobManager, JobsConfig};
     let server = Server::new(0).await;
     let mut cfg =
         JobsConfig::new(qsuite_storage::config::resolve(Some(server.path.clone())).unwrap());
@@ -60,18 +60,6 @@ async fn scheduler_runs_curation_and_seed_without_llm() {
             store.get_curation_run(run.id).unwrap().status,
             CurationRunStatus::Completed
         );
-        assert!(matches!(
-            manager
-                .seed_study(
-                    study.name.clone(),
-                    StudySeedOptions {
-                        max_abs_rank_corr: 2.0,
-                        ..Default::default()
-                    }
-                )
-                .await,
-            Err(JobsError::Invalid(_))
-        ));
         let report = manager
             .seed_study(study.name, Default::default())
             .await
@@ -930,7 +918,6 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
             "destination".into(),
             StudySeedOptions {
                 auto_curate: false,
-                min_fitness: 0.0,
                 ..Default::default()
             },
             false,
@@ -1038,7 +1025,7 @@ async fn seed_batches_are_independent_of_thread_capacity() {
 }
 
 #[tokio::test]
-async fn cached_seed_scores_dispatch_only_flips_and_misses() {
+async fn cached_sync_requests_only_missing_outputs() {
     use qsuite_eval::{EvalConfig, NeutralizeMode, UniverseSpec};
     use qsuite_factor_store::StudySeedExecutionOutcome;
     use qsuite_mining::ShardedComputeBackend;
@@ -1122,7 +1109,6 @@ async fn cached_seed_scores_dispatch_only_flips_and_misses() {
             Some("target"),
             &StudySeedOptions {
                 auto_curate: false,
-                min_fitness: 0.0,
                 ..Default::default()
             },
         )
@@ -1143,14 +1129,19 @@ async fn cached_seed_scores_dispatch_only_flips_and_misses() {
         batch
             .items
             .iter()
-            .map(|i| (i.factor_id, i.flip_only))
+            .map(|i| (i.factor_id, i.need_eval, i.need_fingerprint))
             .collect::<Vec<_>>(),
-        [(2, true), (3, false), (4, false)]
+        [
+            (1, false, true),
+            (2, false, true),
+            (3, true, true),
+            (4, true, true)
+        ]
     );
-    assert!(backend.finalized);
+    assert!(!backend.finalized);
     let db = rusqlite::Connection::open(store.path()).unwrap();
     assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=1 AND eval_cache_hit AND cached_eval_id IS NOT NULL AND eval_report_json IS NULL").unwrap().exists([run.id]).unwrap());
-    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=2 AND eval_cache_hit AND flipped AND cached_eval_id IS NULL AND eval_report_json IS NOT NULL").unwrap().exists([run.id]).unwrap());
+    assert!(db.prepare("SELECT 1 FROM study_seed_run_items WHERE run_id=? AND factor_id=2 AND eval_cache_hit AND NOT flipped AND cached_eval_id IS NOT NULL AND eval_report_json IS NULL").unwrap().exists([run.id]).unwrap());
 }
 
 #[tokio::test]

@@ -646,45 +646,32 @@ pub struct PrepareSeedEvalOutput {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSeedBatch {
+    pub fp: FingerprintConfig,
     pub eval: EvalConfig,
     pub warmup_days: usize,
     #[serde(default)]
     pub shared_exprs: Vec<String>,
-    pub min_rank_ic_mean: f64,
-    pub min_fitness: f64,
-    #[serde(default)]
-    pub min_ir: Option<f64>,
-    #[serde(default)]
-    pub max_two_sided_turnover: Option<f64>,
-    #[serde(default)]
-    pub min_positive_year_ratio: Option<f64>,
-    pub auto_flip_sign: bool,
     pub items: Vec<EvalSeedItem>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSeedItem {
     pub factor_id: i64,
     pub expr_toml: String,
-    pub flip_only: bool,
+    pub need_eval: bool,
+    pub need_fingerprint: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSeedOutput {
     pub panel_scope: String,
     pub items: Vec<EvalSeedResult>,
+    pub meta: ContextMeta,
+    pub blobs: Vec<u8>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSeedResult {
     pub factor_id: i64,
-    pub signal_passed: bool,
-    pub winner: Option<EvalSeedWinner>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvalSeedWinner {
-    pub flipped: bool,
-    pub expr_toml: String,
-    pub fitness: f64,
-    pub ir: f64,
-    pub report: FactorEvalReport,
+    pub report: Option<FactorEvalReport>,
+    pub fingerprint: Option<WireFingerprint>,
 }
 
 use qsuite_factor_types::combine::{FeaturePreprocess, FoldModelSnapshot};

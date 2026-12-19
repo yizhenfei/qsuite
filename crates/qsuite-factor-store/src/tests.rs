@@ -2858,7 +2858,7 @@ fn combine_queue_validates_reservations_and_study_boundaries() {
 }
 
 #[test]
-fn benchmark_orders_accepted_expressions_within_unlocked_segment() {
+fn benchmark_orders_evaluated_and_accepted_expressions_within_unlocked_segment() {
     let f = Fixture::empty();
     let s = &f.store;
     let id = seed_test_study(s, "split", true).id;
@@ -2884,7 +2884,7 @@ fn benchmark_orders_accepted_expressions_within_unlocked_segment() {
         }
     }
     let best = s.study_single_factor_benchmark(id, None).unwrap().unwrap();
-    assert_eq!(best.name.as_deref(), Some("c"));
+    assert_eq!(best.name.as_deref(), Some("e"));
     assert_eq!(best.segment_seq, 1);
     assert_eq!(best.rank_ic_ir, Some(0.4));
     s.advance_study("split").unwrap();
@@ -3112,60 +3112,38 @@ fn factor_set_metrics_clustering_and_operations() {
 }
 
 #[test]
-fn seed_completion_creates_import_set_in_target_study() {
-    use curation::{SeedCandidate, SeedExecution, SelectedSeed};
-    let f = Fixture::new();
+fn sync_phase_depends_on_mining_binding() {
+    let f = Fixture::empty();
     let s = &f.store;
-    let factor = create_accepted(s, "imported", "open");
-    let target = seed_test_study(s, "target", false);
-    let run = s
-        .create_study_seed_run(Some("target"), &Default::default())
+    let combine = s
+        .create_study(study_input(
+            "combine",
+            &test_segments(),
+            &[
+                binding(PhaseKind::FactorCombine, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+        ))
         .unwrap();
-    s.mark_study_seed_run_running(run.id, false).unwrap();
-    let db = Connection::open(s.path()).unwrap();
-    db.execute("INSERT INTO study_seed_run_items(run_id,factor_id,cached_eval_id,updated_at) SELECT ?,factor_id,id,'d' FROM factor_evals WHERE factor_id=?",[run.id,factor.id]).unwrap();
-    let seed = SeedCandidate {
-        id: factor.id,
-        raw: factor.expr_toml.clone(),
-        source: "manual".into(),
-        checked: curation::compile(&factor.expr_toml).unwrap(),
-    };
-    let selected = SelectedSeed {
-        seed,
-        flipped: false,
-        fingerprint: fingerprint("seed"),
-    };
-    let execution = SeedExecution {
-        id: run.id,
-        resume_count: 0,
-        opts: &run.options,
-        stop: None,
-    };
-    let outcome = execution
-        .complete(
-            &mut s.research_session(false).unwrap(),
-            &target,
-            std::iter::once(selected),
-            StudySeedReport {
-                study_id: target.id,
-                segment_seq: 1,
-                ..Default::default()
-            },
-            std::time::Instant::now(),
-        )
+    assert!(combine.can_sync_factors());
+    s.create_study_seed_run(Some("combine"), &Default::default())
         .unwrap();
-    assert!(matches!(outcome, StudySeedExecutionOutcome::Completed(_)));
-    let sets = s.list_study_factor_sets(target.id).unwrap();
-    assert_eq!(sets.len(), 1);
-    assert_eq!(sets[0].name, format!("导入批次 #{}", run.id));
-    assert_eq!(sets[0].source_kind, FactorSetSourceKind::SeedImport);
-    assert_eq!(sets[0].source_seed_run_id, Some(run.id));
-    assert_eq!(
-        s.get_study_factor_set(Some("target"), sets[0].id)
-            .unwrap()
-            .factor_ids,
-        [factor.id]
-    );
+    let staged = s
+        .create_study(study_input(
+            "staged",
+            &test_segments(),
+            &[
+                binding(PhaseKind::FactorMining, 1),
+                binding(PhaseKind::FactorCombine, 2),
+            ],
+        ))
+        .unwrap();
+    assert!(staged.can_sync_factors());
+    assert!(!s.advance_study("staged").unwrap().can_sync_factors());
+    assert!(matches!(
+        s.create_study_seed_run(Some("staged"), &Default::default()),
+        Err(FactorStoreError::StudyBoundaryViolation(_))
+    ));
 }
 
 #[test]
@@ -3241,6 +3219,33 @@ fn factor_set_bounds_visibility_and_combine_membership() {
             Err(FactorStoreError::InvalidInput(_))
         ));
     }
+    db.execute(
+        "UPDATE study_factors SET status='evaluated' WHERE factor_id IN (?,?)",
+        [a.id, b.id],
+    )
+    .unwrap();
+    assert_eq!(
+        s.preview_study_factor_set(None, &Default::default())
+            .unwrap()
+            .selected_count,
+        3
+    );
+    assert_eq!(
+        s.preview_study_factor_set(
+            None,
+            &FactorSetFilterSpec {
+                accepted_only: true,
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .selected_count,
+        1
+    );
+    assert!(
+        s.create_study_combine_run(None, &Default::default())
+            .is_err()
+    );
     let set = s
         .create_study_factor_set(None, &input("pool", vec![a.id, b.id]))
         .unwrap();
@@ -3254,8 +3259,10 @@ fn factor_set_bounds_visibility_and_combine_membership() {
             .input_factor_ids,
         [a.id, b.id]
     );
+    assert_eq!(s.accept_study_factor_set(None, set.set.id).unwrap(), 2);
+    assert_eq!(s.accept_study_factor_set(None, set.set.id).unwrap(), 0);
     db.execute(
-        "UPDATE study_factors SET status='rejected' WHERE factor_id=?",
+        "UPDATE study_factors SET status='rejected'  WHERE factor_id=?",
         [b.id],
     )
     .unwrap();

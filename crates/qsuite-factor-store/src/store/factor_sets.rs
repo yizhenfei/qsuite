@@ -103,7 +103,7 @@ fn validate(db: &Connection, sid: i64, s: &FactorSetFilterSpec) -> Result<()> {
 fn pool(
     db: &Connection,
     s: &StudyRecord,
-    accepted_only: bool,
+    eligible_pool: bool,
     set_id: Option<i64>,
 ) -> Result<Pool> {
     let mut stmt = db.prepare("SELECT f.id,f.name,f.description,e.ir,e.fitness,e.rank_ic_mean,e.rank_ic_ir,e.ann_excess_return,e.two_sided_turnover,c.rank_autocorr_1d,
@@ -116,7 +116,7 @@ fn pool(
  SELECT a.eval_id FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id
  WHERE a.study_id=sf.study_id AND a.factor_id=f.id AND a.segment_seq<=?2 AND (?3 IS NULL OR v.end_date<=?3)
  ORDER BY a.segment_seq IN (SELECT segment_seq FROM study_phases WHERE study_id=?1 AND phase_kind IN ('factor_mining','factor_combine')) DESC,a.segment_seq DESC LIMIT 1)
- WHERE sf.study_id=?1 AND f.kind='expr' AND ((?5 AND sf.status='accepted') OR
+ WHERE sf.study_id=?1 AND f.kind='expr' AND ((?5 AND sf.status IN ('evaluated','accepted')) OR
  (NOT ?5 AND f.id IN (SELECT i.factor_id FROM study_factor_set_items i JOIN study_factor_sets fs
  ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?6 IS NULL OR i.set_id=?6))))")?;
     Ok(stmt
@@ -126,7 +126,7 @@ fn pool(
                 s.current_segment_seq,
                 s.current_segment().and_then(|v| v.end_date.as_deref()),
                 s.universe,
-                accepted_only,
+                eligible_pool,
                 set_id
             ],
             |r| {
@@ -302,6 +302,9 @@ fn preview(
 ) -> Result<FactorSetPreview> {
     let members = |id: Option<i64>| -> Result<BTreeSet<i64>> {
         let Some(id) = id else {
+            if s.accepted_only {
+                return Ok(db.prepare("SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted'")?.query_map([study.id],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?);
+            }
             return Ok(all.keys().copied().collect());
         };
         Ok(db
@@ -364,34 +367,6 @@ fn save_items(db: &Connection, id: i64, items: impl Iterator<Item = (i64, usize)
     }
     Ok(())
 }
-pub(super) fn create_seed_import_set(
-    db: &Connection,
-    sid: i64,
-    run: i64,
-    summary: &str,
-    ids: &[i64],
-) -> Result<()> {
-    let base = format!("导入批次 #{run}");
-    let mut name = base.clone();
-    let mut suffix = 2;
-    loop {
-        match check_name(db, sid, &name, 0) {
-            Ok(_) => break,
-            Err(Conflict(_)) => (),
-            Err(e) => return Err(e),
-        }
-        name = format!("{base} ({suffix})");
-        suffix += 1;
-    }
-    db.execute(
-        "INSERT INTO study_factor_sets(study_id,name,description,source_kind,
-  source_seed_run_id,factor_count,created_at,updated_at)
-  VALUES(?1,?2,?3,'seed_import',?4,?5,?6,?6)",
-        params![sid, name, summary, run, ids.len(), now()],
-    )?;
-    save_items(db, db.last_insert_rowid(), ids.iter().map(|&id| (id, 0)))
-}
-
 fn records(
     db: &Connection,
     study: &StudyRecord,
@@ -474,6 +449,28 @@ impl FactorStore {
         validate(&tx, study.id, spec)?;
         preview(&tx, &study, spec, &pool(&tx, &study, true, None)?)
     }
+    pub fn accept_study_factor_set(&self, target: Option<&str>, set_id: i64) -> Result<usize> {
+        self.write_tx(|db| {
+            let study = resolve(db, target)?;
+            if study.status != StudyStatus::Active
+                || !study.is_phase_active(PhaseKind::FactorMining)
+            {
+                return Err(StudyBoundaryViolation(
+                    "factor mining phase is locked or inactive".into(),
+                ));
+            }
+            if !exists(db, study.id, set_id)? {
+                return Err(NotFound(format!("set #{set_id}")));
+            }
+            Ok(db.execute(
+                "UPDATE study_factors SET status='accepted', updated_at=?1 WHERE
+                study_id=?2 AND status='evaluated' AND factor_id IN (SELECT
+                i.factor_id FROM study_factor_set_items i JOIN factors f ON
+                f.id=i.factor_id WHERE i.set_id=?3 AND f.kind='expr')",
+                params![now(), study.id, set_id],
+            )?)
+        })
+    }
     pub fn list_study_factor_sets(&self, study_id: i64) -> Result<Vec<StudyFactorSetRecord>> {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
@@ -506,7 +503,7 @@ impl FactorStore {
                 let valid = db
                     .prepare(
                         "SELECT 1 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
- WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm'",
+                WHERE sf.study_id=? AND f.id=? AND f.kind='lgbm'",
                     )?
                     .exists([sid, mid])?;
                 if !valid {
@@ -529,7 +526,7 @@ impl FactorStore {
                     .map(|&id| {
                         if !all.contains_key(&id) {
                             return Err(InvalidInput(format!(
-                                "factor #{id} is not an accepted expression in this study"
+                                "factor #{id} is not an evaluated or accepted expression in this study"
                             )));
                         }
                         Ok((id, counts.get(&id).copied().unwrap_or_default()))
@@ -542,9 +539,10 @@ impl FactorStore {
                 ));
             }
             db.execute(
-                "INSERT INTO study_factor_sets(study_id,name,description,source_kind,
-  parent_set_id,secondary_set_id,source_model_id,spec_json,factor_count,created_at,updated_at)
- VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+                "INSERT INTO study_factor_sets(study_id, name, description,
+                source_kind,   parent_set_id, secondary_set_id, source_model_id,
+                spec_json, factor_count, created_at, updated_at)  VALUES(?1, ?2,
+                ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
                 params![
                     sid,
                     name,
@@ -580,8 +578,8 @@ impl FactorStore {
                 .map(|name| check_name(db, study.id, name, id))
                 .transpose()?;
             db.execute(
-                "UPDATE study_factor_sets SET name=coalesce(?,name),
- description=coalesce(?,description),updated_at=? WHERE id=?",
+                "UPDATE study_factor_sets SET name=coalesce(?, name),
+                description=coalesce(?, description), updated_at=? WHERE id=?",
                 params![name, input.description, now(), id],
             )?;
             detail(db, &study, id)

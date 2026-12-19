@@ -109,7 +109,7 @@ export default function FactorsView({ study, onMutated, onSeed, refreshKey = 0, 
         <div className="toolbar-actions">
           <span className="muted" aria-live="polite">符合条件 <span className="mono">{data?.total ?? '—'}</span> 项</span>
           {onSeed && (
-            <button type="button" className="button primary" onClick={onSeed}>导入存量因子</button>
+            <button type="button" className="button primary" onClick={onSeed}>同步全局因子</button>
           )}
         </div>
       </div>

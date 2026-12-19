@@ -27,13 +27,17 @@ export interface CombineViewProps {
 
 export async function loadFactors(studyId: number, kind: 'expr' | 'lgbm', signal: AbortSignal) {
   const rows: FactorListItem[] = [];
+  let offset = 0;
   do {
     const page = await api.factors({
-      study_id: studyId, kind, status: kind === 'expr' ? 'accepted' : undefined,
-      sort: 'ir', order: 'desc', limit: 200, offset: rows.length,
+      study_id: studyId, kind,
+      sort: 'ir', order: 'desc', limit: 200, offset,
     }, signal);
-    rows.push(...page.items);
-    if (!page.items.length || rows.length >= page.total) break;
+    offset += page.items.length;
+    rows.push(...(kind === 'expr'
+      ? page.items.filter(({ factor }) => factor.status === 'evaluated' || factor.status === 'accepted')
+      : page.items));
+    if (!page.items.length || offset >= page.total) break;
   } while (!signal.aborted);
   return rows;
 }
@@ -52,11 +56,13 @@ export const priorities = {
 
 export function formatFactorSetLineage(set: StudyFactorSetRecord): string {
   switch (set.source_kind) {
-    case 'seed_import': return set.source_seed_run_id ? `因子导入 #${set.source_seed_run_id}` : '因子导入';
+    case 'seed_import': return set.source_seed_run_id ? `历史导入 #${set.source_seed_run_id}` : '历史导入';
     case 'model_prune': return set.source_model_id ? `模型 #${set.source_model_id} 剪枝` : '模型特征剪枝';
     case 'manual': return '手动挑选';
     case 'derived': {
-      const base = set.parent_set_id ? `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}` : '全部已采纳';
+      const base = set.parent_set_id
+        ? `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}`
+        : set.spec.accepted_only ? '仅已采纳' : '全部已评测';
       const op = set.spec.combine_op;
       const verb = { union: '并入', intersect: '交集', subtract: '排除' };
       const extra = op && set.secondary_set_id ? ` ${verb[op]} ${set.secondary_set_name ?? '#' + set.secondary_set_id}` : '';

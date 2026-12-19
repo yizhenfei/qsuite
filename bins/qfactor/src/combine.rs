@@ -25,6 +25,8 @@ use std::{
 
 #[derive(Args)]
 pub(super) struct CombineArgs {
+    #[arg(long,value_name="ID_OR_NAME",conflicts_with_all=["targets","status","all"])]
+    factor_set: Option<String>,
     #[arg(conflicts_with_all = ["status", "all"])]
     targets: Vec<String>,
     #[arg(long, conflicts_with = "all")]
@@ -163,6 +165,28 @@ pub(super) fn execute(
     let seq = study.as_ref().and_then(|s| s.phase_segment_seq(phase));
     let scope = args.eval.resolve(study.as_ref(), seq, Vec::new())?;
     let study_id = scope.study_id;
+    let factor_set_id = if let Some(key) = args.factor_set.as_deref() {
+        let sid = study_id.ok_or_else(|| Failure(1, "--factor-set requires a study".into()))?;
+        let id = match key.parse::<i64>() {
+            Ok(id) => id,
+            Err(_) => {
+                store
+                    .list_study_factor_sets(sid)?
+                    .into_iter()
+                    .find(|set| set.name == key)
+                    .ok_or_else(|| Failure(1, format!("unknown factor set {key}")))?
+                    .id
+            }
+        };
+        let set = store.get_study_factor_set(Some(&sid.to_string()), id)?;
+        if set.factor_ids.is_empty() {
+            return Err(Failure(1, "empty factor set".into()));
+        }
+        args.targets = set.factor_ids.iter().map(ToString::to_string).collect();
+        Some(id)
+    } else {
+        None
+    };
     if args.targets.is_empty() && args.status.is_none() && !args.all {
         if study.is_none() {
             return Err(Failure(1, "provide targets, --status or --all".into()));
@@ -199,6 +223,17 @@ pub(super) fn execute(
     let inputs = factors
         .iter()
         .map(|factor| {
+            if factor_set_id.is_some()
+                && !matches!(
+                    factor.status,
+                    FactorStatus::Evaluated | FactorStatus::Accepted
+                )
+            {
+                return Err(Failure(
+                    1,
+                    format!("factor #{} is not evaluated or accepted", factor.id),
+                ));
+            }
             if factor.kind == FactorKind::Lgbm {
                 return Err(Failure(
                     1,
@@ -244,7 +279,7 @@ pub(super) fn execute(
             study_id.unwrap(),
             &layout.models_artifacts_dir(),
             CreateLgbmFactorInput {
-                factor_set_id: None,
+                factor_set_id,
                 base_factor_id: None,
                 name: args.name.as_deref(),
                 description: args.desc.as_deref(),
