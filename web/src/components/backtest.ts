@@ -18,6 +18,7 @@ export function equityPoint(row: DailyEquityRow) {
   return {
     date: row.trade_date,
     nav: Number(row.total_equity),
+    drawdown: row.drawdown,
     benchmark: row.benchmark_nav ?? 0,
   };
 }
