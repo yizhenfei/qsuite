@@ -4,13 +4,15 @@
 )]
 use super::*;
 use crate::SchedulerDemandSnapshot;
-use qsuite_worker_proto::{ComputeKind, WorkerCapabilities};
+use qsuite_worker_proto::{ComputeKind, GruBackendCapability, WorkerCapabilities};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DemandSlice {
     pub task_id: Option<i64>,
     pub kind: ComputeKind,
     pub lightgbm: bool,
+    #[serde(default)]
+    pub required_gru_backend: Option<GruBackendCapability>,
     pub min_memory_mb: u64,
     pub core_secs: f64,
     pub parallelism: usize,
@@ -30,6 +32,8 @@ impl Capacity {
             && self.memory_mb >= w.min_memory_mb
             && self.capabilities.compute_kinds.contains(&w.kind)
             && (!w.lightgbm || self.capabilities.lightgbm_available)
+            && w.required_gru_backend
+                .is_none_or(|req| self.capabilities.gru_backend == req)
     }
 }
 
@@ -346,6 +350,7 @@ fn minimum_retention_precedes_cache_preference_for_mixed_sizes() {
             task_id: None,
             kind: ComputeKind::EvalSeeds,
             lightgbm: false,
+            required_gru_backend: None,
             min_memory_mb: 0,
             core_secs: 3000.,
             parallelism: 32,

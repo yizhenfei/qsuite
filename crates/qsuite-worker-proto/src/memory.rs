@@ -366,8 +366,8 @@ impl IncrementalMemoryGuard {
         })
     }
     pub(crate) fn report(&self, t: &mut WorkerTelemetry) {
-        let state = self.lock_state();
         let (rss, safe) = self.limits();
+        let state = self.lock_state();
         t.memory_used_mb = rss / MIB;
         t.memory_safe_limit_mb = safe / MIB;
         t.memory_reserved_mb = state.reserved.div_ceil(MIB);
@@ -414,11 +414,13 @@ impl ChunkAdmission {
                     });
                 }
                 if !evicted {
+                    drop(state);
                     (g.evict)();
+                    state = g.lock_state();
                     evicted = true;
                     continue;
                 }
-                if state.executing == 1 {
+                if state.executing == 1 && state.waiting == 0 {
                     return Err(ProtoError::InsufficientMemory(format!(
                         "rss={} MiB, missing peak={} MiB, safe={} MiB",
                         rss / MIB,

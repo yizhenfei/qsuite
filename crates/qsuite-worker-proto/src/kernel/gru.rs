@@ -127,6 +127,7 @@ impl KernelSession<'_> {
         stop: &AtomicBool,
     ) -> Result<RunGruTrainResponse, ProtoError> {
         req.gru_config.gru.device = req.device_preference;
+        let _lease = self.lease_external(1, stop)?;
         let out = run_gru_train_cancellable(
             self.data,
             &parse_inputs(&req.extra_factors)?,
@@ -192,6 +193,7 @@ impl KernelSession<'_> {
                 }
             }
             GruEvalTask::Evaluate(source) => {
+                let _lease = self.lease_external(1, stop)?;
                 let WireBacktestFactorSource::Gru { spec_hash, .. } = source.as_ref() else {
                     return Err(ProtoError::Invalid("expected GRU source"));
                 };

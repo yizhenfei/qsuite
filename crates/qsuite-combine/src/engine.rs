@@ -250,6 +250,7 @@ impl FeatureGrid {
         samples: Range<usize>,
         booster: &Booster,
         best_iteration: usize,
+        num_threads: usize,
     ) -> Result<Vec<f64>, CombineError> {
         let matrix;
         let features = self.features;
@@ -262,7 +263,13 @@ impl FeatureGrid {
                 &matrix[..]
             }
         };
-        Ok(booster.predict_row_major_f32(x, samples.len(), features, best_iteration)?)
+        Ok(booster.predict_row_major_f32_with_threads(
+            x,
+            samples.len(),
+            features,
+            best_iteration,
+            Some(num_threads.max(1)),
+        )?)
     }
 
     fn dataset(
@@ -684,8 +691,12 @@ fn run_inner(
         let pred_samples_len = if let Some(oos_grid) = &mut oos_grid {
             let pred_rows = (fold.pred.start - oos_start)..(fold.pred.end - oos_start);
             let pred_samples = oos_grid.samples(pred_rows);
-            let predictions =
-                oos_grid.predict_rows(pred_samples.clone(), &archived, summary.best_iteration)?;
+            let predictions = oos_grid.predict_rows(
+                pred_samples.clone(),
+                &archived,
+                summary.best_iteration,
+                threads,
+            )?;
             check_stop()?;
             for (&cell, prediction) in oos_grid.sample_cells[pred_samples.clone()]
                 .iter()
@@ -696,8 +707,12 @@ fn run_inner(
             pred_samples.len()
         } else {
             let pred_samples = grid.samples(fold.pred.clone());
-            let predictions =
-                grid.predict_rows(pred_samples.clone(), &archived, summary.best_iteration)?;
+            let predictions = grid.predict_rows(
+                pred_samples.clone(),
+                &archived,
+                summary.best_iteration,
+                threads,
+            )?;
             check_stop()?;
             for (&cell, prediction) in grid.sample_cells[pred_samples.clone()]
                 .iter()
@@ -881,6 +896,53 @@ pub fn predict_combo_signals_cancellable(
         || stop.load(Ordering::Acquire),
     )
 }
+#[expect(clippy::too_many_arguments)]
+pub fn predict_combo_signals_with_threads(
+    store: &mut DataEngine,
+    start: TradeDate,
+    end: TradeDate,
+    universe: &UniverseSpec,
+    benchmark: Option<SecurityId>,
+    min_list_days: i32,
+    preprocess: FeaturePreprocess,
+    input_specs: &[FactorSpec],
+    fold_models: &[FoldModelSnapshot],
+    library_path: Option<&Path>,
+    compute_threads: Option<usize>,
+    stop: &AtomicBool,
+) -> Result<Signals, CombineError> {
+    if stop.load(Ordering::Acquire) {
+        return Err(CombineError::Cancelled);
+    }
+    let checked = input_specs
+        .iter()
+        .map(check_factor)
+        .collect::<Result<Vec<_>, _>>()?;
+    let warmup = checked
+        .iter()
+        .map(|factor| factor.warmup_days)
+        .max()
+        .unwrap_or(0);
+    let view = store.prepare(&DataRequest {
+        eval_start: start,
+        eval_end: Some(end),
+        warmup_days: warmup,
+        universe: universe.clone(),
+        benchmark,
+        min_list_days,
+        fields: FieldSet::from_batch(&checked),
+        sim_context: None,
+    })?;
+    predict_on_view_with_runtime(
+        view,
+        preprocess,
+        &checked,
+        fold_models,
+        library_path,
+        compute_threads,
+        || stop.load(Ordering::Acquire),
+    )
+}
 pub fn predict_on_view(
     view: &DataView,
     preprocess: FeaturePreprocess,
@@ -962,7 +1024,8 @@ pub fn predict_on_view_with_runtime(
             Some(booster) => booster,
             slot => slot.insert(Booster::load_from_string(&library, &snapshot.model_str)?.0),
         };
-        let scores = grid.predict_rows(samples.clone(), booster, snapshot.best_iteration)?;
+        let scores =
+            grid.predict_rows(samples.clone(), booster, snapshot.best_iteration, threads)?;
         let daily = grid.sample_cells[samples]
             .iter()
             .copied()

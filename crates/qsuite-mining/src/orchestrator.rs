@@ -796,6 +796,7 @@ impl<'a> MineOrchestrator<'a> {
                         lgbm_library_path: None,
                         data: &mut data,
                         pool,
+                        broker: None,
                         panel_cache,
                         stash: &stash,
                         curation: &curation,

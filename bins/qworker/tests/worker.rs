@@ -62,6 +62,7 @@ async fn cas_upgrade_is_terminal() {
         let request = MasterToWorker::Request {
             req_id: 11,
             manifest_id: None,
+            estimated_core_secs: None,
             payload: ComputeRequest::FinalizeRound(Default::default()),
         };
         ws.send(WsMessage::Binary(encode_frame(&request, &[]).unwrap()))

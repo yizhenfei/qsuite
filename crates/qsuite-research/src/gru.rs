@@ -256,63 +256,183 @@ fn run_trials(
         .filter(|a| a.outcome == Outcome::TrainFailed)
         .count();
     let mut last_failure = None;
-    for batch in trials.chunks(16) {
-        ctx.running()?;
-        let units = batch.iter().filter(|t| !t.duplicate).count();
-        backend.report_supply(ComputeKind::RunGruTrain, units, units);
-        std::thread::scope(|scope| -> Result<()> {
-            let mut work = Vec::with_capacity(batch.len());
-            for trial in batch {
-                let started = Instant::now();
-                let job = if !trial.duplicate && units > 1 {
-                    backend.fork().map(|mut worker| {
-                        let req = ctx.request(trial);
-                        scope.spawn(move || train(worker.as_mut(), req, stop))
-                    })
-                } else {
-                    None
-                };
-                work.push((trial, started, job));
+    let mut remaining_non_dup = trials.iter().filter(|t| !t.duplicate).count();
+    backend.report_supply(
+        ComputeKind::RunGruTrain,
+        remaining_non_dup,
+        remaining_non_dup,
+    );
+    let can_fork = remaining_non_dup > 1 && backend.fork().is_some();
+    let window_cap = if can_fork { 16 } else { 1 };
+    if window_cap <= 1 {
+        for trial in &trials {
+            ctx.running()?;
+            let started = Instant::now();
+            if trial.duplicate {
+                ctx.record(trial, started, Outcome::HashDup, json!({}))?;
+                continue;
             }
-            for (trial, started, job) in work {
-                ctx.running()?;
-                if trial.duplicate {
-                    ctx.record(trial, started, Outcome::HashDup, json!({}))?;
-                    continue;
+            let result = train(backend, ctx.request(trial), stop);
+            remaining_non_dup = remaining_non_dup.saturating_sub(1);
+            backend.report_supply(
+                ComputeKind::RunGruTrain,
+                remaining_non_dup,
+                remaining_non_dup,
+            );
+            ctx.running()?;
+            match result {
+                Err(ProtoError::Cancelled) => return Err(proto_error(ProtoError::Cancelled)),
+                Err(error) => {
+                    let message = error.to_string();
+                    ctx.record(
+                        trial,
+                        started,
+                        Outcome::TrainFailed,
+                        json!({"error": message}),
+                    )?;
+                    failures += 1;
+                    last_failure = Some(message);
                 }
-                let result = match job {
-                    Some(handle) => handle.join().map_err(|_| invalid("GRU backend panicked"))?,
-                    None => train(backend, ctx.request(trial), stop),
-                };
-                ctx.running()?;
-                match result {
-                    Err(ProtoError::Cancelled) => return Err(proto_error(ProtoError::Cancelled)),
-                    Err(error) => {
-                        let message = error.to_string();
-                        ctx.record(
-                            trial,
-                            started,
-                            Outcome::TrainFailed,
-                            json!({"error": message}),
-                        )?;
-                        failures += 1;
-                        last_failure = Some(message);
-                    }
-                    Ok(output) => {
-                        if ctx.decide(backend, trial, started, *output)? {
-                            accepted += 1;
-                            if accepted >= target {
-                                break;
-                            }
+                Ok(output) => {
+                    if ctx.decide(backend, trial, started, *output)? {
+                        accepted += 1;
+                        if accepted >= target {
+                            break;
                         }
                     }
                 }
             }
-            Ok(())
-        })?;
-        if accepted >= target {
-            break;
         }
+    } else {
+        let local_stop = AtomicBool::new(false);
+        let loop_result: Result<()> = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<(
+                usize,
+                Instant,
+                std::result::Result<Box<RunGruTrainResponse>, ProtoError>,
+            )>();
+            let mut next_idx = 0usize;
+            let mut in_flight = 0usize;
+            let mut pending = std::collections::BTreeMap::<
+                usize,
+                (
+                    Instant,
+                    std::result::Result<Box<RunGruTrainResponse>, ProtoError>,
+                ),
+            >::new();
+            let mut next_commit = 0usize;
+
+            let run = (|| -> Result<()> {
+                let spawn_next = |backend: &mut dyn KernelBackend,
+                                  next_idx: &mut usize,
+                                  in_flight: &mut usize|
+                 -> Result<()> {
+                    while *in_flight < window_cap && *next_idx < trials.len() {
+                        if stop.load(Ordering::Acquire) || local_stop.load(Ordering::Acquire) {
+                            local_stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        let idx = *next_idx;
+                        *next_idx += 1;
+                        let trial = &trials[idx];
+                        let started = Instant::now();
+                        if trial.duplicate {
+                            continue;
+                        }
+                        let Some(mut worker) = backend.fork() else {
+                            let req = ctx.request(trial);
+                            let res = train(backend, req, &local_stop);
+                            let _ = tx.send((idx, started, res));
+                            *in_flight += 1;
+                            continue;
+                        };
+                        let req = ctx.request(trial);
+                        let tx = tx.clone();
+                        let stop_ref = &local_stop;
+                        scope.spawn(move || {
+                            let res = train(worker.as_mut(), req, stop_ref);
+                            let _ = tx.send((idx, started, res));
+                        });
+                        *in_flight += 1;
+                    }
+                    Ok(())
+                };
+                spawn_next(backend, &mut next_idx, &mut in_flight)?;
+                while next_commit < trials.len() {
+                    if stop.load(Ordering::Acquire) {
+                        local_stop.store(true, Ordering::Release);
+                        return Err(proto_error(ProtoError::Cancelled));
+                    }
+                    ctx.running()?;
+                    while next_commit < next_idx && trials[next_commit].duplicate {
+                        let trial = &trials[next_commit];
+                        ctx.record(trial, Instant::now(), Outcome::HashDup, json!({}))?;
+                        next_commit += 1;
+                    }
+                    if next_commit >= trials.len() {
+                        break;
+                    }
+                    if let Some((started, result)) = pending.remove(&next_commit) {
+                        let trial = &trials[next_commit];
+                        next_commit += 1;
+                        match result {
+                            Err(ProtoError::Cancelled) => {
+                                local_stop.store(true, Ordering::Release);
+                                return Err(proto_error(ProtoError::Cancelled));
+                            }
+                            Err(error) => {
+                                let message = error.to_string();
+                                ctx.record(
+                                    trial,
+                                    started,
+                                    Outcome::TrainFailed,
+                                    json!({"error": message}),
+                                )?;
+                                failures += 1;
+                                last_failure = Some(message);
+                            }
+                            Ok(output) => {
+                                if ctx.decide(backend, trial, started, *output)? {
+                                    accepted += 1;
+                                    if accepted >= target {
+                                        local_stop.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        spawn_next(backend, &mut next_idx, &mut in_flight)?;
+                        continue;
+                    }
+                    if in_flight == 0 {
+                        spawn_next(backend, &mut next_idx, &mut in_flight)?;
+                        if in_flight == 0 && next_commit >= next_idx {
+                            break;
+                        }
+                        continue;
+                    }
+                    match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        Ok((idx, started, res)) => {
+                            in_flight = in_flight.saturating_sub(1);
+                            remaining_non_dup = remaining_non_dup.saturating_sub(1);
+                            backend.report_supply(
+                                ComputeKind::RunGruTrain,
+                                remaining_non_dup,
+                                remaining_non_dup,
+                            );
+                            pending.insert(idx, (started, res));
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                Ok(())
+            })();
+            local_stop.store(true, Ordering::Release);
+            run
+        });
+        backend.report_supply(ComputeKind::RunGruTrain, 0, 0);
+        loop_result?;
     }
     if failures == run.trials_total {
         return Err(invalid(

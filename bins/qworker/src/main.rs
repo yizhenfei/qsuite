@@ -43,14 +43,25 @@ enum Command {
     },
 }
 
+struct InflightEstimate {
+    started: Option<Instant>,
+    est_core_secs: f64,
+    parallelism: usize,
+}
+
 struct SessionReports {
     session_id: String,
     sequence: Mutex<u64>,
     drain: Arc<AtomicBool>,
-    estimates: Mutex<HashMap<u64, (Option<Instant>, Duration)>>,
+    last_degraded: AtomicBool,
+    estimates: Mutex<HashMap<u64, InflightEstimate>>,
     output: mpsc::UnboundedSender<WsMessage>,
 }
 impl SessionReports {
+    fn needs_recovery_report(&self) -> bool {
+        self.last_degraded.load(Ordering::Acquire)
+    }
+
     fn send(
         &self,
         worker: &Worker,
@@ -60,42 +71,54 @@ impl SessionReports {
             ChunkExecStats,
         )>,
     ) -> Result<(), ProtoError> {
-        let mut seq = self.sequence.lock().unwrap();
         let mut telemetry = worker.kernel.report(&worker.guard);
         telemetry.warm_scopes = worker.warm.lock().unwrap().clone();
         if let Some(cas) = &worker.cas {
             telemetry.cas_disk_used_mb = cas.used_disk_bytes() / 1048576;
         }
-        *seq += 1;
         telemetry.session_id.clone_from(&self.session_id);
-        telemetry.report_seq = *seq;
         {
+            let mut seq = self.sequence.lock().unwrap();
+            *seq += 1;
+            telemetry.report_seq = *seq;
             let mut estimates = self.estimates.lock().unwrap();
             if let Some((id, _, _)) = &done {
                 estimates.remove(id);
             }
             telemetry.request_running_ms = estimates
                 .iter()
-                .filter_map(|(&id, (start, _))| start.map(|t| (id, t.elapsed().as_millis() as u64)))
+                .filter_map(|(&id, est)| est.started.map(|t| (id, t.elapsed().as_millis() as u64)))
                 .collect();
             telemetry.inflight_chunks = estimates.len();
             if estimates.is_empty() {
                 telemetry.busy_threads = 0;
             }
-            telemetry.remaining_core_secs = estimates
-                .values()
-                .map(|(start, estimate)| {
-                    if telemetry.wait_reason.is_some() {
-                        *estimate
-                    } else {
-                        estimate
-                            .saturating_sub(start.map_or(Duration::ZERO, |s| s.elapsed()))
-                            .max(Duration::from_millis(1))
-                    }
-                })
-                .sum::<Duration>()
-                .as_secs_f64();
+            #[allow(
+                clippy::float_arithmetic,
+                reason = "Estimated remaining core-seconds telemetry"
+            )]
+            {
+                let inflight_n = estimates.len().max(1) as f64;
+                let eff_threads = telemetry.effective_threads.max(1) as f64;
+                telemetry.remaining_core_secs = estimates
+                    .values()
+                    .map(|est| {
+                        if telemetry.wait_reason.is_some() {
+                            est.est_core_secs
+                        } else {
+                            let elapsed = est.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
+                            let share =
+                                (eff_threads / inflight_n).min(est.parallelism.max(1) as f64);
+                            (est.est_core_secs - elapsed * share).max(est.est_core_secs.min(0.001))
+                        }
+                    })
+                    .sum::<f64>();
+            }
         }
+        self.last_degraded.store(
+            telemetry.memory_pressure || telemetry.effective_threads < worker.kernel.num_threads(),
+            Ordering::Release,
+        );
         let frame = if let Some((req_id, result, stats)) = done {
             WorkerToMaster::Response {
                 req_id,
@@ -210,7 +233,7 @@ impl Worker {
                 _ => ProtoError::Storage(e.to_string()),
             })?;
             if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
-                entry.0 = Some(Instant::now());
+                entry.started = Some(Instant::now());
             }
             self.kernel.execute_chunk(
                 payload,
@@ -309,6 +332,7 @@ async fn session(
         session_id: cfg.hello.session_id.clone(),
         sequence: Mutex::default(),
         drain: Arc::default(),
+        last_degraded: AtomicBool::new(false),
         estimates: Mutex::default(),
         output: output.clone(),
     });
@@ -329,6 +353,8 @@ async fn session(
     let mut deadline = None;
     let mut refresh = tokio::time::interval(Duration::from_secs(1));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut recovery_refresh = tokio::time::interval(Duration::from_secs(5));
+    recovery_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut incoming = Box::pin(read.recv());
     loop {
         if deadline.is_some_and(|d| active.0.is_empty() || Instant::now() >= d) {
@@ -343,6 +369,12 @@ async fn session(
                 if deadline.is_none() && active.0.is_empty() && cfg.idle > 0 => 0,
             _ = sleep_until(deadline.unwrap_or(idle)), if deadline.is_some() => continue,
             _ = refresh.tick(), if !active.0.is_empty() => {
+                let reports=reports.clone();
+                let worker=worker.clone();
+                tokio::task::spawn_blocking(move||{let _=reports.send(&worker,None);});
+                continue;
+            }
+            _ = recovery_refresh.tick(), if active.0.is_empty() && reports.needs_recovery_report() => {
                 let reports=reports.clone();
                 let worker=worker.clone();
                 tokio::task::spawn_blocking(move||{let _=reports.send(&worker,None);});
@@ -368,8 +400,22 @@ async fn session(
                     _ => continue,
                 };
                 match MasterToWorker::decode(&bytes)? {
-                    MasterToWorker::Request { req_id, payload, manifest_id } => {
-                        if deadline.is_some() { continue }
+                    MasterToWorker::Request { req_id, payload, manifest_id, estimated_core_secs } => {
+                        if deadline.is_some() {
+                            let reports = reports.clone();
+                            let worker = worker.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = reports.send(
+                                    &worker,
+                                    Some((
+                                        req_id,
+                                        Err(ProtoError::DrainingRejected.into()),
+                                        ChunkExecStats::default(),
+                                    )),
+                                );
+                            });
+                            continue;
+                        }
                         if active.0.contains_key(&req_id) {
                             return Err(ProtoError::Invalid("duplicate request"));
                         }
@@ -380,7 +426,31 @@ async fn session(
                         let reports=reports.clone();
                         let queued=Instant::now();
                         if !matches!(payload,ComputeRequest::FinalizeRound(_)) {
-                            reports.estimates.lock().unwrap().insert(req_id,(None,Duration::from_millis((payload.estimated_units().max(1) as u64).saturating_mul(100))));
+                            #[allow(
+                                clippy::float_arithmetic,
+                                reason = "Fallback estimated core-seconds from work units"
+                            )]
+                            let est_core_secs = estimated_core_secs
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                                .unwrap_or_else(|| (payload.estimated_units().max(1) as f64) * 0.1);
+                            let parallelism = match &payload {
+                                ComputeRequest::RunGruTrain(_)
+                                | ComputeRequest::RunBacktest(_)
+                                | ComputeRequest::EvalSingleFactor(_)
+                                | ComputeRequest::PrepareCuration(_)
+                                | ComputeRequest::PrepareSeedEval(_) => 1,
+                                ComputeRequest::EvalGru(r)
+                                    if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_)) => 1,
+                                _ => worker.kernel.num_threads().max(1),
+                            };
+                            reports.estimates.lock().unwrap().insert(
+                                req_id,
+                                InflightEstimate {
+                                    started: None,
+                                    est_core_secs,
+                                    parallelism,
+                                },
+                            );
                         }
                         tokio::task::spawn_blocking(move || {
                             let result = worker.execute(req_id, manifest_id, payload, flag,&reports,queued);

@@ -719,10 +719,18 @@ impl JobManager {
     }
 
     async fn autoscaler_loop(&self, mut shutdown: watch::Receiver<bool>) {
+        let min_event_interval = Duration::from_secs(5).min(Duration::from_millis(
+            self.inner
+                .cfg
+                .autoscaler
+                .reconcile_interval_secs
+                .saturating_mul(250),
+        ));
         let scaler = &self.inner.autoscaler;
         scaler.begin();
         let cluster = &self.inner.cluster;
         while !shutting_down(&shutdown) {
+            let started = Instant::now();
             cluster.start_forecast_local();
             let stop = shutdown.clone();
             if let Err(e) = self
@@ -735,11 +743,21 @@ impl JobManager {
             {
                 scaler.error(e);
             }
-            tokio::select! {
+            let wait_event = tokio::select! {
                 _ = shutdown_requested(&mut shutdown) => break,
-                _ = tokio::time::sleep(scaler.next_delay()) => {},
-                _ = scaler.wake.notified() => {},
-                _ = cluster.scale_wake.notified() => {},
+                _ = tokio::time::sleep(scaler.next_delay()) => false,
+                _ = scaler.wake.notified() => false,
+                _ = cluster.scale_wake.notified() => true,
+            };
+            if wait_event {
+                let remaining = min_event_interval.saturating_sub(started.elapsed());
+                if !remaining.is_zero() {
+                    tokio::select! {
+                        _ = shutdown_requested(&mut shutdown) => break,
+                        _ = scaler.wake.notified() => {},
+                        _ = tokio::time::sleep(remaining) => {},
+                    }
+                }
             }
         }
     }

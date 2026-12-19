@@ -71,6 +71,7 @@ pub trait ComputeBackend {
     fn telemetry(&self) -> WorkerTelemetry {
         WorkerTelemetry::default()
     }
+    fn report_supply(&mut self, _kind: ComputeKind, _units: usize, _parallelism: usize) {}
     operation!(
         eval_candidates,
         EvalCandidates,

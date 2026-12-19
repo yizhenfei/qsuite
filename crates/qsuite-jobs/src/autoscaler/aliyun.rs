@@ -451,13 +451,22 @@ impl AliyunEcsClient {
         let userdata = build_worker_userdata(cfg, &host_name, worker_port, worker_token)?;
         let size = cfg.system_disk_size_gb.to_string();
         let mut last = AliyunError::Invalid("无可用 ECS 规格或交换机");
+        let mut saw_stock_shortage = false;
+        let is_stock_error = |e: &AliyunError| {
+            matches!(
+                e,
+                AliyunError::Api { code, .. }
+                    if code.contains("NoStock")
+                        || code.contains("StockNotEnough")
+                        || code.contains("Insufficient")
+            )
+        };
         for (billing, strategy, tag) in [
             (CloudBillingKind::Spot, "SpotAsPriceGo", "spot"),
             (CloudBillingKind::PayAsYouGo, "NoSpot", "pay_as_you_go"),
         ] {
             if billing == CloudBillingKind::PayAsYouGo
-                && (!allow_payg_fallback
-                    || !matches!(&last,AliyunError::Api{code,..} if code.contains("NoStock") || code.contains("StockNotEnough") || code.contains("Insufficient")))
+                && (!allow_payg_fallback || !saw_stock_shortage)
             {
                 break;
             }
@@ -468,6 +477,9 @@ impl AliyunEcsClient {
                 let image = match self.resolve_image_id(ty) {
                     Ok(id) => id,
                     Err(e) if e.retry_candidate() => {
+                        if billing == CloudBillingKind::Spot && is_stock_error(&e) {
+                            saw_stock_shortage = true;
+                        }
                         last = e;
                         continue;
                     }
@@ -539,6 +551,9 @@ impl AliyunEcsClient {
                                 disk = "cloud_efficiency";
                             }
                             Err(e) if e.retry_candidate() => {
+                                if billing == CloudBillingKind::Spot && is_stock_error(&e) {
+                                    saw_stock_shortage = true;
+                                }
                                 last = e;
                                 break;
                             }

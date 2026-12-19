@@ -52,6 +52,7 @@ pub struct WorkerNodeSnapshot {
     pub active_batches: usize,
     pub telemetry: WorkerTelemetry,
     pub active_jobs: HashSet<i64>,
+    pub active_task_ids: HashSet<i64>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ClusterStatusSnapshot {
@@ -262,6 +263,7 @@ pub(crate) struct WorkerCluster {
     scheduler: Mutex<ComputeScheduler>,
     pub(crate) scale_wake: Notify,
     pub(crate) cloud_enabled: AtomicBool,
+    cloud_capabilities: Mutex<Vec<WorkerCapabilities>>,
     local_failed: AtomicBool,
     starting: AtomicBool,
     pool: SqlitePool,
@@ -322,6 +324,18 @@ impl WorkerCluster {
                 cfg.autoscaler.aliyun.is_some()
                     && cfg.autoscaler.enabled
                     && cfg.autoscaler.max_instances > 0,
+            ),
+            cloud_capabilities: Mutex::new(
+                cfg.autoscaler
+                    .aliyun
+                    .as_ref()
+                    .map(|a| {
+                        a.instance_types
+                            .iter()
+                            .map(|ty| crate::autoscaler::cloud_capabilities_for_instance(ty))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             ),
             local_failed: AtomicBool::new(false),
             starting: AtomicBool::new(false),
@@ -429,12 +443,33 @@ impl WorkerCluster {
         self.updates.subscribe()
     }
 
+    pub(crate) fn cloud_can_satisfy(&self, req: &ComputeRequest) -> bool {
+        if !self.cloud_enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let caps = self.cloud_capabilities.lock().unwrap();
+        if caps.is_empty() {
+            return WorkerCapabilities::new(true).supports(req);
+        }
+        caps.iter().any(|c| c.supports(req))
+    }
+
     pub(crate) fn drain_worker(&self, worker_id: u64) {
         if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
             && node.remote()
             && (node.active() || node.manual || !node.drain_requested)
         {
             node.drain(self.grace);
+            self.changed();
+        }
+    }
+
+    pub(crate) fn retire_worker(&self, worker_id: u64) {
+        if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
+            && node.remote()
+            && (node.active() || node.manual)
+        {
+            node.retire(self.grace);
             self.changed();
         }
     }
@@ -610,6 +645,12 @@ impl WorkerCluster {
                                 WorkloadId::MiningJob(id) => Some(id),
                                 _ => None,
                             })
+                            .collect(),
+                        active_task_ids: n
+                            .pending
+                            .values()
+                            .filter(|p| p.load.is_some() && !p.reply.is_closed())
+                            .filter_map(|p| p.workload.task_id())
                             .collect(),
                     },
                 )

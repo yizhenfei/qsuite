@@ -679,6 +679,7 @@ fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
         let msg = MasterToWorker::Request {
             req_id: 1,
             manifest_id: None,
+            estimated_core_secs: None,
             payload: ComputeRequest::CurateScreen(req),
         };
         let MasterToWorker::Request { payload, .. } =

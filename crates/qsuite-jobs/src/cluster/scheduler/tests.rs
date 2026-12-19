@@ -185,6 +185,7 @@ fn screen_fingerprint_attachments_are_accounted_once() {
     let frame = MasterToWorker::Request {
         req_id: 1,
         manifest_id: None,
+        estimated_core_secs: None,
         payload: input.payload,
     }
     .encode()
@@ -466,6 +467,7 @@ fn seeds(len: usize) -> ComputeRequest {
 fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
     ComputeBatch {
         streaming: false,
+        backpressure_paused: false,
         buffered_result_bytes: 0,
         task_id: WorkloadId::SeedRun(task),
         run_epoch: 1,
@@ -1140,10 +1142,16 @@ fn wfq_sustained_service_is_per_task_and_corrected_by_actual_cost() {
         assert!(!s.settle(&a, Default::default(), true));
     }
     assert_eq!(counts, [200, 200, 400, 100]);
-    assert_eq!(s.flows[&WorkloadId::SeedRun(0)].service, 800.);
+    assert_eq!(
+        s.flows[&FlowKey::Workload(WorkloadId::SeedRun(0))].service,
+        800.
+    );
     s.submit(batch(4, 20, input), Normal);
     s.next(&mut nodes, true, Instant::now()).unwrap();
-    assert_eq!(s.flows[&WorkloadId::SeedRun(4)].service, 800.);
+    assert_eq!(
+        s.flows[&FlowKey::Workload(WorkloadId::SeedRun(4))].service,
+        800.
+    );
 }
 #[test]
 fn reserve_hysteresis_serial_capacity_and_monotonic_demand() {
@@ -1322,6 +1330,7 @@ fn stream_watermark_allows_gap_retries() {
         failures: 1,
         retry_at: now,
         memory_retry: false,
+        min_memory_mb: 0,
         avoid: None,
     });
     assert_eq!(
@@ -1465,4 +1474,204 @@ async fn register_local_does_not_spawn_or_write_config_after_shutdown() {
         Err(ProtoError::Cancelled)
     ));
     assert!(!c.local_config_path.exists());
+}
+
+#[test]
+fn streaming_backpressure_never_deadlocks_nested_batch_on_same_workload() {
+    let mut s = ComputeScheduler::default();
+    let (n, _rx) = node(1, 4);
+    let mut nodes = BTreeMap::from([(1, n)]);
+    let mut outer = batch(7, 1, Arc::new(Input::new(seeds(20), None).unwrap()));
+    outer.task_id = WorkloadId::BackgroundTask(7);
+    outer.streaming = true;
+    outer.backpressure_paused = true;
+    s.submit(outer, TaskPriority::Normal);
+
+    let mut nested = batch(7, 2, Arc::new(Input::new(seeds(2), None).unwrap()));
+    nested.task_id = WorkloadId::BackgroundTask(7);
+    nested.streaming = false;
+    s.submit(nested, TaskPriority::Normal);
+
+    let now = Instant::now();
+    let choice = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(choice.batch, 2);
+
+    // Even before outer hits backpressure, non-streaming nested child batch is prioritized.
+    s.batches.get_mut(&1).unwrap().backpressure_paused = false;
+    let choice2 = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(choice2.batch, 2);
+}
+
+#[test]
+fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
+    let mut s = ComputeScheduler::default();
+    let (n, _rx) = node(1, 16);
+    let mut nodes = BTreeMap::from([(1, n)]);
+    let start: qsuite_core::TradeDate = "2023-01-03".parse().unwrap();
+    let end: qsuite_core::TradeDate = "2025-01-03".parse().unwrap();
+
+    let mut gru_eval = qsuite_eval::EvalConfig::new(start);
+    gru_eval.end = Some(end);
+    let gru_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        eval: gru_eval.clone(),
+        gru_config: Default::default(),
+        extra_factors: vec![],
+        device_preference: qsuite_factor_types::gru::DevicePreference::Cpu,
+        fingerprint: None,
+    });
+    let gru_in = Arc::new(Input::new(gru_req, None).unwrap());
+    assert_eq!(gru_in.max_parallelism, 1);
+    assert!(gru_in.work_units > 1);
+    let mut gru_b = batch(10, 10, gru_in);
+    gru_b.task_id = WorkloadId::GruRun(10);
+    s.submit(gru_b, TaskPriority::Normal);
+
+    let now = Instant::now();
+    let c = s.next(&mut nodes, true, now).unwrap().unwrap();
+    let a = s.charge(c, &nodes[&1], 1, 1, now);
+    assert!(a.load.serial);
+    assert_eq!(a.load.threads, 1);
+    assert!(a.deadline >= now + Duration::from_secs(7200));
+
+    let comb_req = ComputeRequest::RunCombine(RunCombineRequest {
+        segment_start: start,
+        segment_end: Some(end),
+        eval_template: gru_eval,
+        combine_config: Default::default(),
+        inputs: vec![],
+    });
+    let comb_in = Arc::new(Input::new(comb_req, None).unwrap());
+    assert!(comb_in.work_units > 1);
+    let mut comb_b = batch(11, 11, comb_in);
+    comb_b.task_id = WorkloadId::CombineRun(11);
+    s.submit(comb_b, TaskPriority::Normal);
+    let c2 = s.next(&mut nodes, true, now).unwrap().unwrap();
+    let a2 = s.charge(c2, &nodes[&1], 2, 2, now);
+    assert!(a2.deadline >= now + Duration::from_secs(3600));
+}
+
+#[tokio::test]
+async fn draining_rejected_retries_immediately_without_burning_failure_budget() {
+    let (_d, c) = cluster();
+    let mut w1 = attach(&c, 1);
+    let mut w2 = attach(&c, 2);
+    let mut backend = backend(&c);
+    let serve = async {
+        for i in 0..5 {
+            let (id, rx) = if i % 2 == 0 {
+                (1, &mut w1)
+            } else {
+                (2, &mut w2)
+            };
+            let (req_id, items) = request(rx).await;
+            reply(&c, id, req_id, &items, Some(ProtoError::DrainingRejected));
+        }
+        let (req_id, items) = request(&mut w2).await;
+        reply(&c, 2, req_id, &items, None);
+    };
+    let (out, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(backend.compute(seeds(1), None), serve)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(out, Ok(ComputeResponse::SeedsEvaluated(_))));
+}
+
+#[test]
+fn many_concurrent_factor_evals_share_one_wfq_flow_and_do_not_starve_high_task() {
+    let mut s = ComputeScheduler::default();
+    let (n, _rx) = node(1, 1);
+    let mut nodes = BTreeMap::from([(1, n)]);
+    let input = Arc::new(Input::new(seeds(10000), None).unwrap());
+    s.submit(batch(1, 1, input.clone()), TaskPriority::High);
+    for seq in 1..=32u64 {
+        let mut b = batch(0, 100 + seq, input.clone());
+        b.task_id = WorkloadId::FactorEval(seq);
+        s.submit(b, TaskPriority::Normal);
+    }
+    let mut high_count = 0usize;
+    let mut eval_count = 0usize;
+    for i in 1..=600u64 {
+        let now = Instant::now();
+        let choice = s.next(&mut nodes, true, now).unwrap().unwrap();
+        let a = s.charge(choice, &nodes[&1], i, i, now);
+        match s.batches[&a.batch_id].task_id {
+            WorkloadId::SeedRun(1) => high_count += 1,
+            WorkloadId::FactorEval(_) => eval_count += 1,
+            other => panic!("unexpected workload {other:?}"),
+        }
+        assert!(s.settle(
+            &a,
+            ChunkExecStats {
+                compute_core_secs: 4.,
+                ..Default::default()
+            },
+            true
+        ));
+    }
+    // High (weight=4) vs shared FactorEvalPool (weight=2) => 2:1 ratio (~400 vs ~200).
+    assert!(high_count >= 390, "high={high_count}, eval={eval_count}");
+    assert!(eval_count <= 210, "high={high_count}, eval={eval_count}");
+}
+
+#[tokio::test]
+async fn cuda_gru_fails_fast_when_only_cpu_cloud_specs_configured() {
+    let (_d, c) = cluster();
+    c.set_limit(0);
+    c.cloud_enabled.store(true, Ordering::Release);
+    let _cpu = attach(&c, 2);
+    let mut backend = backend(&c);
+    let req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+        gru_config: Default::default(),
+        extra_factors: vec![],
+        device_preference: qsuite_factor_types::gru::DevicePreference::Cuda,
+        fingerprint: None,
+    });
+    assert!(matches!(
+        backend.compute(req, None).await,
+        Err(ProtoError::CapabilityUnavailable(_))
+    ));
+}
+
+#[test]
+fn active_task_ids_tracks_all_task_kinds_and_retire_waits_for_inflight() {
+    let (_d, c) = cluster();
+    let mut remote = attach(&c, 2);
+    let (reply_tx, _reply_rx) = oneshot::channel();
+    c.nodes.lock().unwrap().get_mut(&2).unwrap().pending.insert(
+        77,
+        Pending {
+            load: Some(Load {
+                estimate: 100.,
+                threads: 1,
+                serial: true,
+                report_seq: 0,
+            }),
+            progress_tx: None,
+            workload: WorkloadId::GruRun(42),
+            reply: reply_tx,
+        },
+    );
+    let snap = c.snapshot();
+    assert!(snap.workers[0].active_jobs.is_empty());
+    assert!(snap.workers[0].active_task_ids.contains(&42));
+
+    c.retire_worker(2);
+    assert_eq!(c.snapshot().workers[0].state, WorkerState::Draining);
+    // retire_worker must NOT send bounded Drain frame while in-flight work is running.
+    assert!(remote.try_recv().is_err());
+    c.nodes
+        .lock()
+        .unwrap()
+        .get_mut(&2)
+        .unwrap()
+        .complete(77, c.grace);
+    let (_, WsMessage::Binary(frame)) = remote.try_recv().unwrap() else {
+        panic!("expected Drain frame after last request completes")
+    };
+    assert!(matches!(
+        MasterToWorker::decode(&frame).unwrap(),
+        MasterToWorker::Drain { .. }
+    ));
 }

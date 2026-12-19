@@ -67,6 +67,7 @@ impl KernelBackend for Framed<'_> {
         let frame = MasterToWorker::Request {
             req_id: 1,
             manifest_id: None,
+            estimated_core_secs: None,
             payload: req,
         }
         .encode()?;

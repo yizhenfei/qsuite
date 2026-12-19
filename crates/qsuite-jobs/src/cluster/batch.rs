@@ -119,12 +119,44 @@ impl Input {
                 exact = Some(plan);
                 Vec::new()
             }
-            RunGruTrain(_)
-            | EvalGru(_)
-            | RunCombine(_)
-            | EvalSingleFactor(_)
-            | EvalLgbm(_)
-            | RefreshFingerprints(_) => Vec::new(),
+            RunCombine(b) => {
+                let end = b
+                    .segment_end
+                    .map_or_else(|| Utc::now().date_naive(), |d| d.as_naive_date());
+                let days =
+                    ((end - b.segment_start.as_naive_date()).num_days().max(0) * 5 / 7) as usize;
+                let step = b.combine_config.retrain_every.max(1);
+                work_units = days.div_ceil(step).max(1);
+                Vec::new()
+            }
+            RunGruTrain(b) => {
+                let end = b
+                    .eval
+                    .end
+                    .map_or_else(|| Utc::now().date_naive(), |d| d.as_naive_date());
+                let days =
+                    ((end - b.eval.start.as_naive_date()).num_days().max(0) * 5 / 7) as usize;
+                let step = b.gru_config.retrain_every.max(1);
+                let folds = days.div_ceil(step).max(1);
+                work_units = folds
+                    .saturating_mul(b.gru_config.gru.seeds.len().max(1))
+                    .max(1);
+                max_parallelism = 1;
+                Vec::new()
+            }
+            EvalGru(b) => {
+                if matches!(b.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_)) {
+                    max_parallelism = 1;
+                } else {
+                    max_parallelism = work_units;
+                }
+                Vec::new()
+            }
+            EvalSingleFactor(_) => {
+                max_parallelism = 1;
+                Vec::new()
+            }
+            EvalLgbm(_) | RefreshFingerprints(_) => Vec::new(),
             FinalizeRound(_) => {
                 return Err(ProtoError::Invalid("control message in compute queue"));
             }
@@ -162,6 +194,7 @@ impl Input {
             let header = MasterToWorker::Request {
                 req_id: u64::MAX,
                 manifest_id: input.manifest_id.clone(),
+                estimated_core_secs: None,
                 payload: input.slice(0..0),
             };
             input.frame_budget = MAX_MESSAGE_BYTES.saturating_sub(size(&header)? + 4);

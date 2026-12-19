@@ -37,6 +37,19 @@ impl Drop for Ticket {
     }
 }
 
+struct BackpressureGuard<'a>(&'a WorkerCluster, u64);
+impl<'a> BackpressureGuard<'a> {
+    fn enter(cluster: &'a WorkerCluster, batch_id: u64) -> Self {
+        cluster.set_backpressure(batch_id, true);
+        Self(cluster, batch_id)
+    }
+}
+impl Drop for BackpressureGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_backpressure(self.1, false);
+    }
+}
+
 struct BatchAccounting {
     cluster: Arc<WorkerCluster>,
     kind: ComputeKind,
@@ -151,6 +164,7 @@ impl Drop for WorkerWait {
 fn wire_error(e: ComputeErrorWire) -> ProtoError {
     match e.kind {
         ErrorKind::Cancelled => ProtoError::Cancelled,
+        ErrorKind::DrainingRejected => ProtoError::DrainingRejected,
         ErrorKind::InsufficientMemory => ProtoError::InsufficientMemory(e.message),
         ErrorKind::CapabilityUnavailable => ProtoError::CapabilityUnavailable(e.message),
         ErrorKind::ManifestMismatch => ProtoError::ManifestMismatch(e.message),
@@ -284,6 +298,7 @@ impl Dispatch {
                             pinned_worker,
                             bytes: input.bytes,
                             streaming,
+                            backpressure_paused: false,
                             buffered_result_bytes: 0,
                             input,
                         },
@@ -301,6 +316,7 @@ impl Dispatch {
         let frame = MasterToWorker::Request {
             req_id: a.req_id,
             manifest_id: input.manifest_id.clone(),
+            estimated_core_secs: Some(a.chunk.estimate),
             payload: input.slice(a.chunk.range.clone()),
         }
         .encode()?;
@@ -342,9 +358,20 @@ impl Dispatch {
             return Err(error);
         }
         let mut c = a.chunk;
+        if matches!(error, ProtoError::DrainingRejected) {
+            c.avoid = Some(a.worker);
+            c.retry_at = Instant::now();
+            batch.retries.push(c);
+            self.cluster.updates.send_replace(());
+            return Ok(());
+        }
         c.failures += 1;
         c.avoid = Some(a.worker);
         c.memory_retry = matches!(error, ProtoError::InsufficientMemory(_));
+        if c.memory_retry {
+            let bumped = a.memory.saturating_mul(5).div_ceil(4);
+            c.min_memory_mb = c.min_memory_mb.max(bumped);
+        }
         if c.memory_retry || matches!(error, ProtoError::TooLarge) {
             let mid = batch.input.split_point(&c.range);
             let try_larger = c.memory_retry && c.failures == 1 && mid.is_some() && {
@@ -506,11 +533,16 @@ impl Dispatch {
                 }
                 continue;
             }
-            let can_scale =
-                pinned_worker.is_none() && cluster.cloud_enabled.load(Ordering::Acquire);
-            if online
-                && !capable
+            let can_scale = pinned_worker.is_none()
+                && payload.map_or_else(
+                    || cluster.cloud_enabled.load(Ordering::Acquire),
+                    |req| cluster.cloud_can_satisfy(req),
+                );
+            if !capable
                 && !can_scale
+                && (online
+                    || (cluster.cloud_enabled.load(Ordering::Acquire)
+                        && (cluster.local_limit() == 0 || state.startup_failed)))
                 && let Some(payload) = payload
             {
                 return Err(ProtoError::CapabilityUnavailable(format!(
@@ -608,6 +640,7 @@ impl Dispatch {
                         bytes,
                     };
                     accounting.flush();
+                    let _bp = BackpressureGuard::enter(cluster, ticket.1);
                     tx.send(Ok((start..end, worker, response, lease)))
                         .await
                         .map_err(|_| ProtoError::Cancelled)?;
@@ -777,6 +810,7 @@ impl ClusterComputeBackend {
             let frame = MasterToWorker::Request {
                 req_id,
                 manifest_id: None,
+                estimated_core_secs: None,
                 payload: ComputeRequest::FinalizeRound(req),
             }
             .encode()?;
@@ -1018,7 +1052,11 @@ impl ClusterComputeBackend {
         }
         let runtime = self.runtime.clone();
         let _enter = runtime.as_ref().map(|h| h.enter());
-        let prefetch = runtime.is_some() && matches!(&req, ComputeRequest::CurateInspect(_));
+        let prefetch = runtime.is_some()
+            && matches!(
+                &req,
+                ComputeRequest::CurateInspect(_) | ComputeRequest::RunGruTrain(_)
+            );
         let cancel = self.cancel.clone();
         let execute = async {
             let Some(callback) = on_progress else {
@@ -1274,5 +1312,8 @@ impl ComputeBackend for ClusterComputeBackend {
     }
     fn telemetry(&self) -> WorkerTelemetry {
         self.telemetry.clone()
+    }
+    fn report_supply(&mut self, kind: ComputeKind, units: usize, parallelism: usize) {
+        <Self as KernelBackend>::report_supply(self, kind, units, parallelism);
     }
 }

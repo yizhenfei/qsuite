@@ -1333,6 +1333,7 @@ pub struct WorkerView {
     pub total_memory_mb: u64,
     pub active_batches: usize,
     pub active_jobs: Vec<i64>,
+    pub active_task_ids: Vec<i64>,
     pub field_cache_used_mb: u64,
     pub field_cache_limit_mb: u64,
     pub dedup_cache_used_mb: u64,
@@ -1361,6 +1362,8 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
         let telemetry = node.telemetry;
         let mut active_jobs: Vec<_> = node.active_jobs.into_iter().collect();
         active_jobs.sort_unstable();
+        let mut active_task_ids: Vec<_> = node.active_task_ids.into_iter().collect();
+        active_task_ids.sort_unstable();
         let effective_threads = match telemetry.effective_threads {
             0 => hello.compute_threads,
             n => n.min(hello.compute_threads),
@@ -1386,6 +1389,7 @@ impl From<qsuite_jobs::WorkerNodeSnapshot> for WorkerView {
             total_memory_mb: hello.total_memory_mb,
             active_batches: node.active_batches,
             active_jobs,
+            active_task_ids,
             field_cache_used_mb: telemetry.field_cache_used_mb,
             field_cache_limit_mb: hello.field_cache_limit_mb,
             dedup_cache_used_mb: telemetry.dedup_cache_used_mb,
